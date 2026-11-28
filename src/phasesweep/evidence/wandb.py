@@ -11,7 +11,7 @@ import importlib
 import json
 import math
 import time
-from bisect import bisect_left
+from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -742,7 +742,8 @@ def _attempt_series(
             )
         track.sort()
         for step, metric in unplaced.items():
-            index = bisect_left(track, step, key=lambda entry: entry[0])
+            # The axis scan can already include a row the joint scan had yet to serve.
+            index = bisect_right(track, step, key=lambda entry: entry[0])
             points[step] = (track[max(index - 1, 0)][1], metric)
     return [points[step] for step in sorted(points)]
 

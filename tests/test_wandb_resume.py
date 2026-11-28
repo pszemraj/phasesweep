@@ -407,6 +407,30 @@ def test_a_complete_history_that_reproduces_the_retry_extremum_is_native(
     assert "deadline_verdict" not in capture
 
 
+def test_a_metric_served_between_scans_keeps_its_own_trainer_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A row first seen by the later metric and axis scans still falls inside the rollback."""
+    key = "eval/loss.min"
+    opener = _run("killed", {"_step": 2, key: 0.0}, _rows(4.0, 0.25, 0.0, axis=(1, 2, 3)))
+    retry = _run("finished", {"_step": 1, key: 2.25}, _rows(2.25, 4.0, axis=(3, 4)))
+    _serve(monkeypatch, {"opener": opener, "rerun": retry})
+    read = opener.scan_history
+    first_read = True
+
+    def scan(*, keys: list[str], **kwargs: object) -> list[dict[str, object]]:
+        nonlocal first_read
+        rows = read(keys=keys, **kwargs)
+        if first_read and keys == ["eval/loss", "eval/step", "_step"]:
+            first_read = False
+            return rows[:2]
+        return rows
+
+    opener.scan_history = scan
+    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+    assert capture["values"] == {key: 0.25}
+
+
 @pytest.mark.parametrize("summary_only", ["rerun", "second"])
 def test_a_summary_only_run_without_the_objective_does_not_inherit_it(
     monkeypatch: pytest.MonkeyPatch, summary_only: str
