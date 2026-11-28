@@ -572,7 +572,6 @@ def _read_series(
     *,
     last_step: int | float,
     deadline: float,
-    scan: bool = False,
 ) -> list[Mapping[str, object]] | None:
     """Read the history rows that log the requested keys.
 
@@ -584,15 +583,12 @@ def _read_series(
     :param list[str] keys: History keys to read, metric series first.
     :param int | float last_step: The summary's ``_step``, the last row's step.
     :param float deadline: ``time.monotonic()`` time at which the read gives up.
-    :param bool scan: Use the unsampled read for scoring evidence.
     :return list[Mapping[str, object]] | None: The rows carrying the series, or ``None``
         when the deadline passed mid-read.
     """
-    if scan and time.monotonic() >= deadline:
-        return None
     series = keys[0]
     rows: list[Mapping[str, object]] = []
-    if not scan and last_step + 1 < _HISTORY_SAMPLES:
+    if last_step + 1 < _HISTORY_SAMPLES:
         for row in run.history(keys=keys, samples=_HISTORY_SAMPLES, pandas=False):
             if time.monotonic() >= deadline:
                 return None
@@ -603,13 +599,13 @@ def _read_series(
     for row in run.scan_history(keys=keys, page_size=_HISTORY_SAMPLES, use_cache=False):
         if time.monotonic() >= deadline:
             return None
-        if series in row and (not scan or row[series] is not None):
+        if series in row:
             rows.append(row)
-    return None if scan and time.monotonic() >= deadline else rows
+    return rows
 
 
 def _contains_series(
-    run: _HistoryReader, key: str, *, last_step: int | float, deadline: float, scan: bool = False
+    run: _HistoryReader, key: str, *, last_step: int | float, deadline: float
 ) -> bool | None:
     """Check the exact series without requiring an evaluation axis on the same row.
 
@@ -617,10 +613,9 @@ def _contains_series(
     :param str key: Literal history key, potentially also a summary key.
     :param int | float last_step: The summary's last W&B history step.
     :param float deadline: Monotonic deadline for history queries.
-    :param bool scan: Use the unsampled read for scoring evidence.
     :return bool | None: Whether a row carries the series, or ``None`` after deadline.
     """
-    rows = _read_series(run, [key, "_step"], last_step=last_step, deadline=deadline, scan=scan)
+    rows = _read_series(run, [key, "_step"], last_step=last_step, deadline=deadline)
     return None if rows is None else any(row.get(key) is not None for row in rows)
 
 
@@ -729,37 +724,6 @@ def _matches_extremum(observed: float, summary: float) -> bool:
     return math.nextafter(observed, summary) == summary
 
 
-def _declared_extrema(run: _Run) -> dict[str, list[str]] | None:
-    """Read the min/max reducers declared for metric names and wildcard prefixes.
-
-    W&B serves a finished run's config a few seconds after its summary and history index,
-    as an empty mapping until then. The SDK's own ``_wandb`` entry marks a served config.
-
-    :param _Run run: Run fetched with its config and summary.
-    :return dict[str, list[str]] | None: The definitions, or None while W&B has not served
-        the run's config.
-    """
-    # W&B 0.28 encodes MetricRecord by protobuf field number: name (1), glob (2),
-    # summary (7), and the enabled MetricSummary flags min (1) and max (2).
-    match getattr(run, "rawconfig", None):
-        case {"_wandb": {"m": list() as definitions}}:
-            result = {}
-            for definition in definitions:
-                match definition:
-                    case {"1": str() as name, "7": list() as flags} | {
-                        "2": str() as name,
-                        "7": list() as flags,
-                    }:
-                        # W&B escapes literal dots in definitions but serves them as dots in rows.
-                        result[name.replace(r"\.", ".")] = [
-                            op for i, op in ((1, "min"), (2, "max")) if i in flags
-                        ]
-            return result
-        case {"_wandb": _}:
-            return {}
-    return None
-
-
 def _merged_extrema(
     runs: Sequence[_Run],
     sources: Mapping[str, int],
@@ -770,16 +734,21 @@ def _merged_extrema(
 ) -> dict[str, float]:
     """Reduce required native aggregates over a trial's runs, sharing reads of each series.
 
+    A ``.min`` or ``.max`` summary value is native when the history of the run supplying it
+    reproduces it from the series it names. The history decides because nothing else W&B
+    serves does: its summary reports the latest plain value beside a native reducer as beside
+    a scalar the trainer wrote, and it serves a run's ``define_metric`` records late, and
+    older ones again after newer ones. A literal dotted series, and a value its run's history
+    does not reproduce, keep their summary value.
+
     With an evaluation axis, each run's rows are its attempt's history, and the reduction runs
     over the series :func:`merge_attempt_histories` retains from them, the rule MLflow
     histories use. W&B's own ``_step`` restarts in every run, so without an axis the reduction
-    runs over the runs' summary values. A literal dotted series, and a summary value the
-    source run's complete history does not reproduce, keep their summary value.
+    runs over the runs' summary values.
 
-    W&B can serve history and metric definitions after a summary. With a trainer axis, one
-    scan per run supplies both progress and all required metrics. A closed run with
-    outstanding rows, or a source run whose definitions are not served, leaves the read
-    pending. An earlier run that never closed is read as W&B holds it.
+    W&B can serve history after its summary. One scan per run supplies progress and all
+    required metrics. A closed run with outstanding rows leaves the read pending. An earlier
+    run that never closed is read as W&B holds it.
 
     :param Sequence[_Run] runs: The trial's runs through the scoring run, oldest first.
     :param Mapping[str, int] sources: Index of the newest run holding each required value.
@@ -790,50 +759,32 @@ def _merged_extrema(
     :raises TimeoutError: History could not be read before the deadline.
     :raises _RetainedHistoryError: A run's series rows cannot be placed on the axis or the
         retained series has no finite observation.
-    :raises _NoAnswer: A closed run's history or a source run's metric definitions are
-        still being served.
+    :raises _NoAnswer: A closed run's history is still being served.
     """
     operations = {}
     for key in values:
         series, _, operation = key.rpartition(".")
-        if not series or operation not in {"min", "max"}:
-            continue
-        source_run = runs[sources[key]]
-        declared = _declared_extrema(source_run)
-        if declared is None:
-            # The summary cannot tell a native reducer from a trainer-written scalar: W&B
-            # reports the latest plain value beside both.
-            raise _NoAnswer(f"W&B has not served the metric definitions behind {key!r}.")
-        if series in declared:
-            native = operation in declared[series]
-        else:
-            native = any(
-                name.endswith("*") and series.startswith(name[:-1]) and operation in flags
-                for name, flags in declared.items()
-            )
-        if native:
+        if series and operation in {"min", "max"}:
             operations[key] = series, operation
     if not operations:
         return {}
 
-    reduced: dict[str, float] = {}
+    fields = {*operations, *(series for series, _ in operations.values())}
     if axis == "_step":
-        for key, (_, operation) in operations.items():
-            index = sources[key]
-            literal = _contains_series(runs[index], key, last_step=0, deadline=deadline, scan=True)
-            if literal is None:
-                raise TimeoutError("W&B history read expired.")
-            if not literal:
-                numbers = (_finite_metric(run.summary_metrics, key) for run in runs[:index])
-                reduce = min if operation == "min" else max
-                reduced[key] = reduce([values[key], *(n for n in numbers if n is not None)])
-        return reduced
-
-    fields = {axis, *operations, *(series for series, _ in operations.values())}
-    attempts = [_read_history(run, fields=fields, deadline=deadline) for run in runs]
+        # Only the runs supplying a key are read: the reduction uses the others' summaries.
+        needed = set(sources[key] for key in operations)
+    else:
+        fields.add(axis)
+        needed = set(range(len(runs)))
+    attempts = {
+        index: _read_history(runs[index], fields=fields, deadline=deadline)
+        for index in sorted(needed)
+    }
+    reduced: dict[str, float] = {}
     retained: dict[str, list[float]] = {}
     for key, (series, operation) in operations.items():
-        source = attempts[sources[key]]
+        index = sources[key]
+        source = attempts[index]
         if any(key in row for row in source):
             continue
         reduce = min if operation == "min" else max
@@ -841,8 +792,12 @@ def _merged_extrema(
         extremum = reduce(measurements, default=None)
         if extremum is None or not _matches_extremum(extremum, values[key]):
             continue  # The source wrote the summary scalar directly.
+        if axis == "_step":
+            numbers = (_finite_metric(run.summary_metrics, key) for run in runs[:index])
+            reduced[key] = reduce([values[key], *(n for n in numbers if n is not None)])
+            continue
         if series not in retained:
-            histories = [_attempt_series(rows, series, axis) for rows in attempts]
+            histories = [_attempt_series(attempts[i], series, axis) for i in range(len(runs))]
             retained[series] = [n for n in merge_attempt_histories(histories) if math.isfinite(n)]
         if not retained[series]:
             raise _RetainedHistoryError(
@@ -1009,8 +964,7 @@ def _answer_key(run: _Run | None) -> str | None:
     """Snapshot one lookup so later polls can tell whether its evidence changed.
 
     :param _Run | None run: The run returned by the lookup, or None for a missing run.
-    :return str | None: The run's state, row count, indexed step, summary and metric
-        definitions, or None.
+    :return str | None: The run's state, row count, indexed step and summary, or None.
     """
     if run is None:
         return None
@@ -1020,7 +974,6 @@ def _answer_key(run: _Run | None) -> str | None:
             _row_count(run),
             _last_history_step(run),
             dict(run.summary_metrics),
-            _declared_extrema(run),
         ],
         sort_keys=True,
         default=str,

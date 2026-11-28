@@ -144,11 +144,8 @@ def test_native_extrema_reduce_over_the_trial_runs(
         ),
     }
     clock, paths = _serve(monkeypatch, runs)
-    # The hosted API can include the latest observation alongside both declared reducers.
+    # The hosted API reports the latest observation beside both native reducers.
     runs["rerun"].summary_metrics["eval/loss"] = 0.15
-    runs["rerun"].rawconfig = {
-        "_wandb": {"m": [{"1": "eval/loss", "7": [1, 2]}, {"2": "eval/*", "7": []}]}
-    }
     capture = _poll("opener", required=keys, objective_key="eval/loss.min", evaluation_axis=axis)
     assert capture["values"] == {"eval/loss.max": expected[1], "eval/loss.min": expected[0]}
     # Settled on the first poll: one lookup of each run, and no wait.
@@ -230,21 +227,41 @@ def test_summary_extrema_with_only_one_measured_attempt(monkeypatch: pytest.Monk
     assert "deadline_verdict" not in result
 
 
-@pytest.mark.parametrize("base_summary", ["copy", "last", "wildcard-last"])
-def test_trainer_written_window_minimum_can_equal_the_retry_minimum(
-    monkeypatch: pytest.MonkeyPatch, base_summary: str
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        {},
+        {"_wandb": {"m": [{"1": "train/loss", "7": [5]}]}},
+        {"_wandb": {"m": [{"1": "eval/loss", "7": [1]}]}},
+    ],
+    ids=["no-config", "unserved", "served-before-the-reducer-was-declared", "current"],
+)
+def test_a_minimum_its_run_reproduces_is_merged_whatever_config_w_and_b_serves(
+    monkeypatch: pytest.MonkeyPatch, config: dict[str, object] | None
 ) -> None:
-    """A trainer's best of its final two validations competes with the control as written."""
-    series, key = "eval/loss", "eval/loss.min"
-    copied = series if base_summary == "copy" else "eval/loss.last"
+    """W&B serves a run's metric definitions late and stale, and the latest plain value beside any minimum, so the retry's history decides: a minimum it reproduces is native and merged with the opener's retained history, at once."""
+    key = "eval/loss.min"
     opener = _run(
-        "killed", {"_step": 2, key: 0.7, copied: 0.75}, _rows(0.4, 0.7, 0.75, axis=(1, 2, 3))
+        "killed", {"_step": 2, key: 0.4, "eval/loss": 0.75}, _rows(0.4, 0.7, 0.75, axis=(1, 2, 3))
     )
-    retry = _run("finished", {"_step": 1, key: 0.8, copied: 0.8}, _rows(0.9, 0.8, axis=(2, 3)))
-    if base_summary == "last":
-        retry.rawconfig = {"_wandb": {"m": [{"1": series, "7": [5]}]}}
-    elif base_summary == "wildcard-last":
-        retry.rawconfig = {"_wandb": {"m": [{"2": "eval/*", "7": [5]}]}}
+    retry = _run("finished", {"_step": 1, key: 0.8, "eval/loss": 0.8}, _rows(0.9, 0.8, axis=(2, 3)))
+    if config is not None:
+        retry.rawconfig = config
+    clock, _ = _serve(monkeypatch, {"opener": opener, "rerun": retry})
+    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+    assert capture["values"] == {key: 0.4} and clock.now == 0
+
+
+def test_a_minimum_its_run_does_not_reproduce_keeps_the_value_the_trainer_wrote(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A trainer's best of its final two validations differs from its run's full minimum, so it competes as written."""
+    key = "eval/loss.min"
+    opener = _run("killed", {"_step": 1, key: 0.1}, _rows(0.1, 0.5, axis=(1, 2)))
+    retry = _run(
+        "finished", {"_step": 2, key: 0.8, "eval/loss": 0.8}, _rows(0.6, 0.9, 0.8, axis=(2, 3, 4))
+    )
     _serve(monkeypatch, {"opener": opener, "rerun": retry})
     capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
     assert capture["values"] == {key: 0.8}
@@ -264,38 +281,17 @@ def test_borrowed_extremum_with_no_retained_finite_row(monkeypatch: pytest.Monke
         _poll("opener", required=("x", key), evaluation_axis="eval/step")
 
 
-def test_a_literal_dot_in_a_metric_definition_matches_its_history_key(
+def test_a_literal_dot_in_a_series_name_reduces_like_any_other(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A native reducer for a literal dotted name keeps the earlier checkpoint prefix."""
     key = "eval.loss.min"
     opener = _run("killed", {"_step": 0, key: 0.4}, ({"_step": 0, "p": 1, "eval.loss": 0.4},))
     retry = _run("finished", {"_step": 0, key: 0.8}, ({"_step": 0, "p": 2, "eval.loss": 0.8},))
-    retry.rawconfig = {"_wandb": {"m": [{"1": r"eval\.loss", "7": [1]}]}}
     _serve(monkeypatch, {"opener": opener, "rerun": retry})
     assert _poll("opener", required=(key,), objective_key=key, evaluation_axis="p")["values"] == {
         key: 0.4
     }
-
-
-def test_metric_definitions_served_after_the_summary_are_waited_for(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """W&B serves a finished run's config after its summary and index, and its summary shows the latest plain value beside a native minimum as beside a trainer-written one. Until the definitions arrive the retry is not scored; then its minimum is merged with the opener's."""
-    key = "eval/loss.min"
-    served = {"_wandb": {"m": [{"1": "eval/loss", "7": [1]}]}}
-    opener = _run("crashed", {"_step": 0, "eval/loss": 0.1, key: 0.1}, _rows(0.1, axis=(1,)))
-    retry = _run("finished", {"_step": 0, "eval/loss": 0.9, key: 0.9}, _rows(0.9, axis=(2,)))
-    opener.rawconfig, retry.rawconfig = served, {}
-    clock, _ = _serve(monkeypatch, {"opener": opener, "rerun": retry})
-
-    def sleep(seconds: float) -> None:
-        clock.sleep(seconds)
-        retry.rawconfig = served
-
-    monkeypatch.setattr("phasesweep.evidence.wandb.time.sleep", sleep)
-    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
-    assert capture["values"] == {key: 0.1} and clock.now == 5
 
 
 def _late_runs(

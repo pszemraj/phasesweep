@@ -271,6 +271,8 @@ These have been requested and declined. Check this list before proposing one aga
 
 - **Rejecting a touched result file on a retry.** A trainer can legitimately rewrite identical bytes in place, and a value file in the trial directory is the trial's result whichever attempt wrote it.
 
+- **Keeping a trainer-written W&B `.min` or `.max` unmerged on a retry when it equals its own run's history extremum.** Only W&B's `define_metric` records tell such a value from a native reducer, and W&B serves them after the summary and can serve an older set again, which scored a retry's native minimum without its earlier attempt's history. The run's complete history decides instead; a trainer statistic that must not be merged needs a key that does not end in `.min` or `.max`.
+
 - **Extending pooled noise calculations to objectives near `1e155`.** These values fall outside the numerical range targeted for sweep advice.
 - **Distinguishing integers past `2**53` in numeric edge advice.** Sweep reporting does not require that precision for integer hyperparameters.
 - **Escaping newlines inside a displayed categorical value.** Multiline categorical labels are outside the table's intended use.

@@ -578,12 +578,8 @@ def test_native_extrema_exclude_the_history_a_rerun_replaced(
         zip(keys, expected, strict=True)
     )
     if axis == "_step":
-        # The unkeyed read counts the rerun's served rows; the keyed ones look for literal series.
-        assert {tuple(keys) for keys in readings} == {
-            (),
-            (_KEY, "_step"),
-            ("eval/loss.max", "_step"),
-        }
+        # Unkeyed reads alone count the rerun's rows and check them against its summary.
+        assert {tuple(keys) for keys in readings} == {()}
     if mode == "history-outage":
         assert clock.now == 5
 
