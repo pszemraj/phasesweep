@@ -771,7 +771,7 @@ def _merged_extrema(
     over the series :func:`merge_attempt_histories` retains from them, the rule MLflow
     histories use. W&B's own ``_step`` restarts in every run, so without an axis the reduction
     runs over the runs' summary values. A literal dotted series, and a summary value the
-    scoring run's complete history does not reproduce, keep their summary value.
+    source run's complete history does not reproduce, keep their summary value.
 
     W&B serves a run's keyed history up to a minute after its summary, so with an axis a run
     whose summary holds the aggregate but whose served rows do not reproduce it may not be
@@ -807,7 +807,7 @@ def _merged_extrema(
         return bool(rows) and _matches_extremum(reduce(rows), number)
 
     reduced: dict[str, float] = {}
-    unconfirmed: dict[str, float] = {}
+    unconfirmed: dict[int, dict[str, float]] = {}
     for series, kinds in operations.items():
         histories = (
             []
@@ -828,29 +828,24 @@ def _merged_extrema(
                 numbers = (_finite_metric(run.summary_metrics, key) for run in runs[:source_index])
                 reduced[key] = reduce([values[key], *(n for n in numbers if n is not None)])
                 continue
-            for run, rows in zip(runs[:-1], finite[:-1], strict=True):
+            for index, run in enumerate(runs):
                 number = _finite_metric(run.summary_metrics, key)
                 if (
                     run.state in _CLOSED_STATES
                     and number is not None
-                    and not reproduces(rows, number, reduce)
+                    and not reproduces(finite[index], number, reduce)
+                    and len(histories[index]) != _row_count(run)
                 ):
-                    raise _NoAnswer(
-                        f"A closed earlier run's history does not yet reproduce {key!r}."
-                    )
+                    # If every counted row measured the series, the keyed scan is complete.
+                    unconfirmed.setdefault(index, {})[key] = number
             if reproduces(finite[source_index], values[key], reduce):
                 if not retained:
                     raise _RetainedHistoryError(
                         f"W&B metric {key!r} has no finite observation in the retained history."
                     )
                 reduced[key] = reduce(retained)
-            elif source_index == len(runs) - 1 and len(histories[source_index]) != _row_count(
-                runs[-1]
-            ):
-                # If every counted row measured the series, the keyed scan is already complete.
-                unconfirmed[key] = values[key]
-    if unconfirmed:
-        _confirm_history(runs[-1], deadline=deadline, summary_only=unconfirmed)
+    for index, keys in unconfirmed.items():
+        _confirm_history(runs[index], deadline=deadline, summary_only=keys)
     return reduced
 
 
@@ -897,13 +892,14 @@ def _confirm_history(
     if time.monotonic() >= deadline:
         raise TimeoutError("W&B history read expired.")
     if served != expected or last_step != indexed:
+        detail = f" while checking {', '.join(values)}" if values else ""
         raise _NoAnswer(
             f"W&B serves {served} history rows through step {last_step!r}; "
-            f"the run lookup requires {expected} rows through step {indexed!r}."
+            f"the run lookup requires {expected} rows through step {indexed!r}{detail}."
         )
     for key, extremum in extrema.items():
         if _matches_extremum(extremum, values[key]):
-            raise _NoAnswer(f"The scoring run's keyed history has yet to reproduce {key!r}.")
+            raise _NoAnswer(f"The run's keyed history has yet to reproduce {key!r}.")
 
 
 def _score(

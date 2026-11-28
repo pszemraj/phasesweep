@@ -188,6 +188,28 @@ def test_a_borrowed_literal_dotted_key_keeps_its_summary_value(
     assert _poll("opener", "second", required=("x", key))["values"] == {"x": 1.0, key: 30}
 
 
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_direct_extrema_in_closed_attempts_keep_the_newest_summary(
+    monkeypatch: pytest.MonkeyPatch, borrowed: bool
+) -> None:
+    """Direct summary assignments with no underlying series settle for own and borrowed keys."""
+    keys = ("direct.min", "direct.max")
+    rows = _rows(0.2, axis=(1,))
+    scans: list[list[str]] = []
+    earlier = _run("killed", {"_step": 0, keys[0]: 0.0, keys[1]: 5.0}, rows, scans.append)
+    summary = {"_step": 0, "x": 1.0}
+    if not borrowed:
+        summary.update({keys[0]: 2.25, keys[1]: 3.0})
+    _serve(monkeypatch, {"opener": earlier, "rerun": _run("finished", summary, rows)})
+    capture = _poll("opener", required=("x", *keys), evaluation_axis="eval/step")
+    assert capture["values"] == {
+        "x": 1.0,
+        keys[0]: 0.0 if borrowed else 2.25,
+        keys[1]: 5.0 if borrowed else 3.0,
+    }
+    assert scans.count([]) == 1
+
+
 def test_summary_extrema_with_only_one_measured_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
     """An initial attempt with no extrema leaves the rerun's minimum and maximum intact."""
     low, high = "eval/loss.min", "eval/loss.max"
