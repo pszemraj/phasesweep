@@ -144,6 +144,7 @@ def test_native_extrema_reduce_over_the_trial_runs(
         ),
     }
     clock, paths = _serve(monkeypatch, runs)
+    runs["rerun"].rawconfig = {"_wandb": {"m": [{"1": "eval/loss", "7": [1, 2]}]}}
     capture = _poll("opener", required=keys, objective_key="eval/loss.min", evaluation_axis=axis)
     assert capture["values"] == {"eval/loss.max": expected[1], "eval/loss.min": expected[0]}
     # Settled on the first poll: one lookup of each run, and no wait.
@@ -223,6 +224,24 @@ def test_summary_extrema_with_only_one_measured_attempt(monkeypatch: pytest.Monk
     result = _poll("opener", required=(low, high), objective_key=low)
     assert result["values"] == {low: 0.2, high: 0.8}
     assert "deadline_verdict" not in result
+
+
+@pytest.mark.parametrize("base_summary", ["copy", "last"])
+def test_trainer_written_window_minimum_can_equal_the_retry_minimum(
+    monkeypatch: pytest.MonkeyPatch, base_summary: str
+) -> None:
+    """A trainer's best of its final two validations competes with the control as written."""
+    series, key = "eval/loss", "eval/loss.min"
+    copied = series if base_summary == "copy" else "eval/loss.last"
+    opener = _run(
+        "killed", {"_step": 2, key: 0.7, copied: 0.75}, _rows(0.4, 0.7, 0.75, axis=(1, 2, 3))
+    )
+    retry = _run("finished", {"_step": 1, key: 0.8, copied: 0.8}, _rows(0.9, 0.8, axis=(2, 3)))
+    if base_summary == "last":
+        retry.rawconfig = {"_wandb": {"m": [{"1": series, "7": [5]}]}}
+    _serve(monkeypatch, {"opener": opener, "rerun": retry})
+    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+    assert capture["values"] == {key: 0.8}
 
 
 def test_borrowed_extremum_with_no_retained_finite_row(monkeypatch: pytest.MonkeyPatch) -> None:

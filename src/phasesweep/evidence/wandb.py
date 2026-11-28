@@ -729,6 +729,24 @@ def _matches_extremum(observed: float, summary: float) -> bool:
     return math.nextafter(observed, summary) == summary
 
 
+def _declared_extrema(run: _Run) -> dict[str, list[str]]:
+    """Read the min/max reducers W&B recorded for explicitly named metrics.
+
+    :param _Run run: Run fetched with its config and summary.
+    :return dict[str, list[str]]: Known metric definitions, including those with no extrema.
+    """
+    result: dict[str, list[str]] = {}
+    # W&B 0.28 encodes MetricRecord by protobuf field number: name (1), summary (7),
+    # and the enabled MetricSummary flags min (1) and max (2).
+    match getattr(run, "rawconfig", None):
+        case {"_wandb": {"m": list() as definitions}}:
+            for definition in definitions:
+                match definition:
+                    case {"1": str() as name, "7": list() as flags}:
+                        result[name] = [op for i, op in ((1, "min"), (2, "max")) if i in flags]
+    return result
+
+
 def _merged_extrema(
     runs: Sequence[_Run],
     sources: Mapping[str, int],
@@ -763,7 +781,15 @@ def _merged_extrema(
     operations = {}
     for key in values:
         series, _, operation = key.rpartition(".")
-        if series and operation in {"min", "max"}:
+        if not series or operation not in {"min", "max"}:
+            continue
+        source_run = runs[sources[key]]
+        # W&B emits either a bare scalar for the series or its native reducers. An
+        # independently assigned dotted key can coincide with the run's extremum.
+        if _finite_metric(source_run.summary_metrics, series) is not None:
+            continue
+        declared = _declared_extrema(source_run).get(series)
+        if declared is None or operation in declared:
             operations[key] = series, operation
     if not operations:
         return {}
@@ -975,6 +1001,7 @@ def _answer_key(run: _Run | None) -> str | None:
             _last_history_step(run),
             _indexed_row_count(run),
             dict(run.summary_metrics),
+            _declared_extrema(run),
         ],
         sort_keys=True,
         default=str,
