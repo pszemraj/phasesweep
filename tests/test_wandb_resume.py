@@ -412,6 +412,29 @@ def test_matching_summary_and_index_must_account_for_the_counted_rows(
     assert capture["values"] == {key: 0.1}
 
 
+@pytest.mark.parametrize("row_count_available", [False, True])
+def test_index_type_sample_can_be_smaller_than_the_served_history(
+    monkeypatch: pytest.MonkeyPatch, row_count_available: bool
+) -> None:
+    """A closed run's sampled step types can count two entries for four served rows."""
+    key = "eval/loss.min"
+    rows = _rows(0.4, 0.1, 0.2, 0.35, axis=(1, 2, 3, 4))
+    opener = _run("finished", {"_step": 3, key: 0.1}, rows)
+    opener.history_keys["keys"]["_step"]["typeCounts"][0]["count"] = 2
+    if not row_count_available:
+        del opener.historyLineCount
+    runs = {"rerun": opener}
+    clock, _ = _serve(monkeypatch, runs)
+    assert _poll(required=(key,), objective_key=key)["values"] == {key: 0.1}
+    runs.update(
+        opener=opener, rerun=_run("finished", {"_step": 0, key: 0.3}, _rows(0.3, axis=(3,)))
+    )
+    assert _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")[
+        "values"
+    ] == {key: 0.1}
+    assert clock.now == 0
+
+
 def test_a_complete_history_that_reproduces_the_retry_extremum_is_native(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

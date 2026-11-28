@@ -877,8 +877,6 @@ def _read_history(run: _Run, *, fields: set[str], deadline: float) -> list[dict[
         indexed = _last_history_step(run)
         expected: int | float | None = _row_count(run)
         if expected is None:
-            expected = _indexed_row_count(run)
-        if expected is None:
             if indexed is None:
                 raise _NoAnswer("W&B has not reported the run's history row count or last step.")
             # Without a count, only a row at every possible step proves coverage.
@@ -1010,7 +1008,7 @@ def _answer_key(run: _Run | None) -> str | None:
             run.state,
             _row_count(run),
             _last_history_step(run),
-            _indexed_row_count(run),
+            _indexed_step_sample_count(run),
             dict(run.summary_metrics),
             _declared_extrema(run),
         ],
@@ -1138,9 +1136,8 @@ def _poll_wandb_summary(
             return indexed is None
         if indexed is None or count > indexed + 1:
             return False
-        indexed_count = _indexed_row_count(run)
-        if indexed_count is not None:
-            return indexed_count == count
+        if _indexed_step_sample_count(run) == count:
+            return True
         # A single indexed row accounts for a count of one. With two or more, gaps in
         # explicit W&B steps can let even a matching summary and index hide a missing row.
         if count > 1 and verified.get(run_id) != (count, indexed):
@@ -1328,11 +1325,11 @@ def _last_history_step(run: object) -> int | float | None:
     return finite_nonnegative(index.get("lastStep"))
 
 
-def _indexed_row_count(run: object) -> int | None:
-    """Read the index's count of numeric W&B steps, one per indexed row.
+def _indexed_step_sample_count(run: object) -> int | None:
+    """Read how many numeric steps W&B sampled when building its history index.
 
     :param object run: Public-API run fetched with its history index.
-    :return int | None: Indexed rows when the index includes a count for the step column.
+    :return int | None: The sample size, which can be smaller than a finished run's row count.
     """
     match getattr(run, "history_keys", None):
         case {"keys": {"_step": {"typeCounts": [{"type": "number", "count": count}]}}}:
