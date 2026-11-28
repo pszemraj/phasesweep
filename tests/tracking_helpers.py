@@ -531,6 +531,9 @@ def wandb_run(
     def read(*, keys: list[str], **_: object) -> list[Mapping[str, object]]:
         if on_read is not None:
             on_read(keys)
+        # W&B served no rows of 15 of 20 settled runs to a scan keyed on ``_step`` alone.
+        if keys == ["_step"]:
+            return []
         return [row for row in rows if all(key in row for key in keys)]
 
     last = max((row["_step"] for row in rows if isinstance(row["_step"], int)), default=None)
@@ -541,7 +544,8 @@ def wandb_run(
         if last is None
         else {
             "lastStep": last,
-            "keys": {"_step": {"typeCounts": [{"type": "number", "count": len(rows)}]}},
+            # The index counts a type sample per key, two whatever the history's length.
+            "keys": {"_step": {"typeCounts": [{"type": "number", "count": 2}]}},
         },
         historyLineCount=len(rows),
         history=read,

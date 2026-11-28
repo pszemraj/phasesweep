@@ -83,7 +83,7 @@ def _rows(*values: float, axis: tuple[int, ...] = ()) -> tuple[dict[str, int | f
 
 
 def test_a_first_attempt_reads_only_its_own_run_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With no earlier runs, a finished summary holding a native min is read at once from the attempt's own run, without reading history or any other run."""
+    """With no earlier runs, a finished summary holding a native min is read at once from the attempt's own run, counting its served rows once and reading no other run."""
     reads: list[list[str]] = []
     rows = _rows(0.3, 0.1, axis=(10, 20))
     own = _run("finished", {"_step": 1, "eval/loss.min": 0.1}, rows, reads.append)
@@ -92,7 +92,7 @@ def test_a_first_attempt_reads_only_its_own_run_as_before(monkeypatch: pytest.Mo
         required=("eval/loss.min",), objective_key="eval/loss.min", evaluation_axis="eval/step"
     )
     assert capture["values"] == {"eval/loss.min": 0.1} and "deadline_verdict" not in capture
-    assert paths == ["e/p/rerun"] and reads == [] and clock.now == 0
+    assert paths == ["e/p/rerun"] and reads == [[]] and clock.now == 0
 
 
 def test_a_rerun_that_logged_the_objective_takes_a_key_its_summary_lacks_from_an_earlier_run(
@@ -378,7 +378,7 @@ def test_a_closed_earlier_runs_unserved_aggregate_remains_pending_until_recovery
     key = "eval/loss.min"
     with pytest.raises(WandbPollTimeout) as caught:
         _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
-    assert key in str(caught.value.last_error)
+    assert "requires 3 rows through step 2" in str(caught.value.last_error)
     assert not caught.value.reached
     served.extend(_rows(0.4, 0.05, 0.01, axis=(10, 20, 30)))
     recovered = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
@@ -387,9 +387,8 @@ def test_a_closed_earlier_runs_unserved_aggregate_remains_pending_until_recovery
 
 @pytest.mark.parametrize("first_step", [0, 1, 100])
 @pytest.mark.parametrize("empty_retry", [False, True])
-@pytest.mark.parametrize("indexed_count", [False, True])
 def test_matching_summary_and_index_must_account_for_the_counted_rows(
-    monkeypatch: pytest.MonkeyPatch, first_step: int, empty_retry: bool, indexed_count: bool
+    monkeypatch: pytest.MonkeyPatch, first_step: int, empty_retry: bool
 ) -> None:
     """A stale sparse prefix cannot score a measured or empty retry, even as history catches up."""
     from phasesweep.evidence.wandb import WandbPollTimeout
@@ -399,8 +398,6 @@ def test_matching_summary_and_index_must_account_for_the_counted_rows(
     first["_step"], second["_step"] = first_step, first_step + 100
     opener = _run("killed", {"_step": first_step, key: 0.8}, (first,))
     opener.historyLineCount = 2
-    if not indexed_count:
-        opener.history_keys["keys"]["_step"].clear()
     runs = {
         "opener": opener,
         "rerun": _run("finished", {})
@@ -414,8 +411,6 @@ def test_matching_summary_and_index_must_account_for_the_counted_rows(
 
     # The scan can advance before the summary and index in the run lookup.
     complete = _run("killed", {"_step": second["_step"], key: 0.1}, (first, second))
-    if not indexed_count:
-        complete.history_keys["keys"]["_step"].clear()
     opener.scan_history = complete.scan_history
     with pytest.raises(WandbPollTimeout) as caught:
         _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
@@ -430,11 +425,12 @@ def test_matching_summary_and_index_must_account_for_the_counted_rows(
 def test_index_type_sample_can_be_smaller_than_the_served_history(
     monkeypatch: pytest.MonkeyPatch, row_count_available: bool
 ) -> None:
-    """A closed run's sampled step types can count two entries for four served rows."""
+    """A closed run's index samples two step types for four rows, and a scan keyed on the step alone serves none of them; the run is scored once an unkeyed scan serves all four."""
     key = "eval/loss.min"
     rows = _rows(0.4, 0.1, 0.2, 0.35, axis=(1, 2, 3, 4))
     opener = _run("finished", {"_step": 3, key: 0.1}, rows)
-    opener.history_keys["keys"]["_step"]["typeCounts"][0]["count"] = 2
+    assert opener.history_keys["keys"]["_step"]["typeCounts"][0]["count"] == 2
+    assert opener.scan_history(keys=["_step"]) == []
     if not row_count_available:
         del opener.historyLineCount
     runs = {"rerun": opener}

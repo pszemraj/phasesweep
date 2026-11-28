@@ -849,7 +849,8 @@ def _read_history(run: _Run, *, fields: set[str], deadline: float) -> list[dict[
 
     W&B filters keyed scans to rows containing the requested keys. Reading whole rows
     keeps a metric with the progress logged beside it, also when the two occur separately.
-    An empty field set checks coverage using just the step column.
+    An empty field set checks coverage alone, with the same unkeyed scan: W&B serves no
+    rows of many settled runs to a scan keyed on ``_step`` alone.
 
     :param _Run run: W&B run as fetched with its summary and history index.
     :param set[str] fields: Series, literal summary names and trainer axis to keep.
@@ -863,9 +864,7 @@ def _read_history(run: _Run, *, fields: set[str], deadline: float) -> list[dict[
     served = 0
     last_step = None
     rows = []
-    for row in run.scan_history(
-        keys=[] if fields else ["_step"], page_size=_HISTORY_SAMPLES, use_cache=False
-    ):
+    for row in run.scan_history(keys=[], page_size=_HISTORY_SAMPLES, use_cache=False):
         if time.monotonic() >= deadline:
             raise TimeoutError("W&B history read expired.")
         served += 1
@@ -1002,7 +1001,8 @@ def _answer_key(run: _Run | None) -> str | None:
     """Snapshot one lookup so later polls can tell whether its evidence changed.
 
     :param _Run | None run: The run returned by the lookup, or None for a missing run.
-    :return str | None: The run's state, row counts, indexed step and summary, or None.
+    :return str | None: The run's state, row count, indexed step, summary and metric
+        definitions, or None.
     """
     if run is None:
         return None
@@ -1011,7 +1011,6 @@ def _answer_key(run: _Run | None) -> str | None:
             run.state,
             _row_count(run),
             _last_history_step(run),
-            _indexed_step_sample_count(run),
             dict(run.summary_metrics),
             _declared_extrema(run),
         ],
@@ -1139,10 +1138,10 @@ def _poll_wandb_summary(
             return indexed is None
         if indexed is None or count > indexed + 1:
             return False
-        if _indexed_step_sample_count(run) == count:
-            return True
         # A single indexed row accounts for a count of one. With two or more, gaps in
-        # explicit W&B steps can let even a matching summary and index hide a missing row.
+        # explicit W&B steps can let even a matching summary and index hide a missing row,
+        # so the served rows are counted. The index's own per-key counts cannot stand in:
+        # they are a type sample, two for a history of any length.
         if count > 1 and verified.get(run_id) != (count, indexed):
             _read_history(run, fields=set(), deadline=deadline)
             verified[run_id] = (count, indexed)
@@ -1326,18 +1325,6 @@ def _last_history_step(run: object) -> int | float | None:
     if not isinstance(keys, Mapping) or not keys:
         return None
     return finite_nonnegative(index.get("lastStep"))
-
-
-def _indexed_step_sample_count(run: object) -> int | None:
-    """Read how many numeric steps W&B sampled when building its history index.
-
-    :param object run: Public-API run fetched with its history index.
-    :return int | None: The sample size, which can be smaller than a finished run's row count.
-    """
-    match getattr(run, "history_keys", None):
-        case {"keys": {"_step": {"typeCounts": [{"type": "number", "count": count}]}}}:
-            return count if type(count) is int and count >= 0 else None
-    return None
 
 
 def _row_count(run: object) -> int | None:
