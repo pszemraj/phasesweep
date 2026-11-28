@@ -399,7 +399,7 @@ def test_a_complete_history_that_reproduces_the_retry_extremum_is_native(
 
     def scan(*, keys: list[str], **kwargs: object) -> list[dict[str, object]]:
         rows = read(keys=keys, **kwargs)
-        return rows[:1] if keys and clock.now == 0 else rows
+        return rows[:1] if clock.now == 0 else rows
 
     retry.scan_history = scan
     capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
@@ -407,10 +407,43 @@ def test_a_complete_history_that_reproduces_the_retry_extremum_is_native(
     assert "deadline_verdict" not in capture
 
 
+@pytest.mark.parametrize("missing", ["axis", "finite-prefix"])
+def test_incomplete_closed_history_cannot_fail_finished_training(
+    monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    """An incomplete opener can still supply the progress or retained value a verdict needs."""
+    from phasesweep.evidence.wandb import WandbPollTimeout
+
+    key = "eval/loss.min"
+    rows = (
+        ({"_step": 0, "eval/loss": 0.2}, {"_step": 1, "eval/step": 1})
+        if missing == "axis"
+        else _rows(0.2, 0.5, axis=(1, 2))
+    )
+    runs = {
+        "opener": _run("killed", {"_step": 1, key: 0.2}, rows),
+        "middle": _run("killed", {"_step": 0, key: 0.1}, _rows(0.1, axis=(3,))),
+        "rerun": _run("finished", {"_step": 0, "x": 0.8}, _rows(float("nan"), axis=(3,))),
+    }
+    _serve(monkeypatch, runs)
+    earlier = ("opener", "middle")
+    complete = runs["opener"].scan_history
+    prefix = rows[:1] if missing == "axis" else ()
+    runs["opener"].scan_history = _run("killed", {}, prefix).scan_history
+    with pytest.raises(WandbPollTimeout) as pending:
+        _poll(*earlier, required=("x", key), evaluation_axis="eval/step")
+    assert not pending.value.reached
+    runs["opener"].scan_history = complete
+    assert _poll(*earlier, required=("x", key), evaluation_axis="eval/step")["values"] == {
+        "x": 0.8,
+        key: 0.2,
+    }
+
+
 def test_a_metric_served_between_scans_keeps_its_own_trainer_step(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A row first seen by the later metric and axis scans still falls inside the rollback."""
+    """A row served after the first scan still falls inside the checkpoint rollback."""
     key = "eval/loss.min"
     opener = _run("killed", {"_step": 2, key: 0.0}, _rows(4.0, 0.25, 0.0, axis=(1, 2, 3)))
     retry = _run("finished", {"_step": 1, key: 2.25}, _rows(2.25, 4.0, axis=(3, 4)))
@@ -421,7 +454,7 @@ def test_a_metric_served_between_scans_keeps_its_own_trainer_step(
     def scan(*, keys: list[str], **kwargs: object) -> list[dict[str, object]]:
         nonlocal first_read
         rows = read(keys=keys, **kwargs)
-        if first_read and keys == ["eval/loss", "eval/step", "_step"]:
+        if first_read:
             first_read = False
             return rows[:2]
         return rows

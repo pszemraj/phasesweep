@@ -11,8 +11,7 @@ import importlib
 import json
 import math
 import time
-from bisect import bisect_right
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NamedTuple, Protocol, TypedDict
@@ -684,68 +683,40 @@ def _finite_metric(metrics: Mapping[str, object], key: str) -> float | None:
 
 
 def _attempt_series(
-    run: _HistoryReader, series: str, *, axis: str, deadline: float
+    rows: Sequence[Mapping[str, object]], series: str, axis: str
 ) -> list[tuple[int | float, float]]:
-    """Read one run's measurements of a series at the trainer progress each was logged at.
+    """Place measurements on the trainer axis in W&B logging order.
 
-    A row without the axis sits at the progress the run logged last before it, where W&B's
-    ``define_metric(step_sync=True)`` records it, or first after it when the run had logged
-    none yet. Reading the series with and without the axis finds those rows, and the run's
-    whole axis is read only when there are some.
-
-    :param _HistoryReader run: Public-API run, in any state.
+    :param Sequence[Mapping[str, object]] rows: The run's history rows.
     :param str series: History key underlying a native min or max.
     :param str axis: Trainer's progress key.
-    :param float deadline: Monotonic deadline for history queries.
-    :return list[tuple[int | float, float]]: Progress and value of each measurement, in
-        logging order.
-    :raises TimeoutError: History could not be read before the deadline.
-    :raises _RetainedHistoryError: The run logged the series but never the axis.
+    :return list[tuple[int | float, float]]: Trainer progress and measured value per row.
+    :raises _RetainedHistoryError: The run measured the series but never logged the axis.
     """
     from phasesweep.evidence.evaluation import json_float
 
-    def scan(keys: list[str]) -> list[Mapping[str, object]]:
-        rows = _read_series(run, keys, last_step=0, deadline=deadline, scan=True)
-        if rows is None:
-            raise TimeoutError("W&B history read expired.")
-        return rows
-
-    def measurement(row: Mapping[str, object]) -> tuple[int | float, float] | None:
-        step = finite_nonnegative(row.get("_step"))
+    # Before a trainer first logs its axis, its measurements belong to that first position.
+    progress = next(
+        (value for row in rows if (value := finite_nonnegative(row.get(axis))) is not None), None
+    )
+    points = []
+    for row in rows:
+        if (value := finite_nonnegative(row.get(axis))) is not None:
+            progress = value
+        if series not in row:
+            continue
         try:
             metric = json_float(row[series], label=series)
         except ValueError:
-            return None
-        return None if step is None else (step, metric)
-
-    points: dict[int | float, tuple[int | float, float]] = {}
-    for row in scan([series, axis, "_step"]):
-        found, progress = measurement(row), finite_nonnegative(row.get(axis))
-        if found is not None and progress is not None:
-            points[found[0]] = (progress, found[1])
-    unplaced: dict[int | float, float] = {}
-    for row in scan([series, "_step"]):
-        found = measurement(row)
-        if found is not None and found[0] not in points:
-            unplaced[found[0]] = found[1]
-    if unplaced:
-        track: list[tuple[int | float, int | float]] = []
-        for row in scan([axis, "_step"]):
-            step, progress = finite_nonnegative(row.get("_step")), finite_nonnegative(row.get(axis))
-            if step is not None and progress is not None:
-                track.append((step, progress))
-        if not track:
+            continue
+        if progress is None:
             raise _RetainedHistoryError(
                 f"W&B metric {series!r} has rows in a run that never logged {axis!r}, so the "
                 "attempts' histories cannot be merged. Set metric.extractor.evaluation_axis to "
                 "a key every attempt logs."
             )
-        track.sort()
-        for step, metric in unplaced.items():
-            # The axis scan can already include a row the joint scan had yet to serve.
-            index = bisect_right(track, step, key=lambda entry: entry[0])
-            points[step] = (track[max(index - 1, 0)][1], metric)
-    return [points[step] for step in sorted(points)]
+        points.append((progress, metric))
+    return points
 
 
 def _matches_extremum(observed: float, summary: float) -> bool:
@@ -774,10 +745,9 @@ def _merged_extrema(
     runs over the runs' summary values. A literal dotted series, and a summary value the
     source run's complete history does not reproduce, keep their summary value.
 
-    W&B serves a run's keyed history up to a minute after its summary, so with an axis a run
-    whose summary holds the aggregate but whose served rows do not reproduce it may not be
-    fully served yet. A closed run with outstanding evidence leaves the read pending. An earlier
-    run that is not closed may never receive its last rows and is read as W&B holds it.
+    W&B can serve history after its summary. With a trainer axis, one scan per run supplies
+    both progress and all required metrics. A closed run with outstanding rows leaves the
+    read pending. An earlier run that never closed is read as W&B holds it.
 
     :param Sequence[_Run] runs: The trial's runs through the scoring run, oldest first.
     :param Mapping[str, int] sources: Index of the newest run holding each required value.
@@ -790,117 +760,99 @@ def _merged_extrema(
         retained series has no finite observation.
     :raises _NoAnswer: A closed run's history is still being served.
     """
-    operations: dict[str, list[str]] = {}
+    operations = {}
     for key in values:
         series, _, operation = key.rpartition(".")
-        if not series or operation not in {"min", "max"}:
-            continue
-        source = runs[sources[key]]
-        literal = _contains_series(
-            source, key, last_step=_last_history_step(source) or 0, deadline=deadline, scan=True
-        )
-        if literal is None:
-            raise TimeoutError("W&B history read expired.")
-        if not literal:
-            operations.setdefault(series, []).append(operation)
-
-    def reproduces(rows: Sequence[float], number: float, reduce: Callable[..., float]) -> bool:
-        return bool(rows) and _matches_extremum(reduce(rows), number)
+        if series and operation in {"min", "max"}:
+            operations[key] = series, operation
+    if not operations:
+        return {}
 
     reduced: dict[str, float] = {}
-    unconfirmed: dict[int, dict[str, float]] = {}
-    for series, kinds in operations.items():
-        histories = (
-            []
-            if axis == "_step"
-            else [_attempt_series(run, series, axis=axis, deadline=deadline) for run in runs]
-        )
-        finite = [
-            [metric for _, metric in history if math.isfinite(metric)] for history in histories
-        ]
-        retained = [
-            metric for metric in merge_attempt_histories(histories) if math.isfinite(metric)
-        ]
-        for operation in kinds:
-            key = f"{series}.{operation}"
-            reduce = min if operation == "min" else max
-            source_index = sources[key]
-            if axis == "_step":
-                numbers = (_finite_metric(run.summary_metrics, key) for run in runs[:source_index])
+    if axis == "_step":
+        for key, (_, operation) in operations.items():
+            index = sources[key]
+            literal = _contains_series(runs[index], key, last_step=0, deadline=deadline, scan=True)
+            if literal is None:
+                raise TimeoutError("W&B history read expired.")
+            if not literal:
+                numbers = (_finite_metric(run.summary_metrics, key) for run in runs[:index])
+                reduce = min if operation == "min" else max
                 reduced[key] = reduce([values[key], *(n for n in numbers if n is not None)])
-                continue
-            for index, run in enumerate(runs):
-                number = _finite_metric(run.summary_metrics, key)
-                if (
-                    run.state in _CLOSED_STATES
-                    and number is not None
-                    and not reproduces(finite[index], number, reduce)
-                    and len(histories[index]) != _row_count(run)
-                ):
-                    # If every counted row measured the series, the keyed scan is complete.
-                    unconfirmed.setdefault(index, {})[key] = number
-            if reproduces(finite[source_index], values[key], reduce):
-                if not retained:
-                    raise _RetainedHistoryError(
-                        f"W&B metric {key!r} has no finite observation in the retained history."
-                    )
-                reduced[key] = reduce(retained)
-    for index, keys in unconfirmed.items():
-        _confirm_history(runs[index], deadline=deadline, summary_only=keys)
+        return reduced
+
+    fields = {axis, *operations, *(series for series, _ in operations.values())}
+    attempts = [_read_history(run, fields=fields, deadline=deadline) for run in runs]
+    retained: dict[str, list[float]] = {}
+    for key, (series, operation) in operations.items():
+        source = attempts[sources[key]]
+        if any(key in row for row in source):
+            continue
+        reduce = min if operation == "min" else max
+        measurements = (n for row in source if (n := _finite_metric(row, series)) is not None)
+        extremum = reduce(measurements, default=None)
+        if extremum is None or not _matches_extremum(extremum, values[key]):
+            continue  # The source wrote the summary scalar directly.
+        if series not in retained:
+            histories = [_attempt_series(rows, series, axis) for rows in attempts]
+            retained[series] = [n for n in merge_attempt_histories(histories) if math.isfinite(n)]
+        if not retained[series]:
+            raise _RetainedHistoryError(
+                f"W&B metric {key!r} has no finite observation in the retained history."
+            )
+        reduced[key] = reduce(retained[series])
     return reduced
 
 
-def _confirm_history(
-    run: _Run, *, deadline: float, summary_only: Mapping[str, float] | None = None
-) -> None:
-    """Check the count and final step of the served rows against the run lookup.
+def _read_history(run: _Run, *, fields: set[str], deadline: float) -> list[dict[str, object]]:
+    """Read the fields for every aggregate from one scan and confirm a closed run's coverage.
 
-    Only the step column is needed to confirm coverage. When distinguishing direct summary
-    values from native extrema, reduce the values in the same scan that proves it complete.
+    W&B filters keyed scans to rows containing the requested keys. Reading whole rows
+    keeps a metric with the progress logged beside it, also when the two occur separately.
+    An empty field set checks coverage using just the step column.
 
-    :param _Run run: Closed run whose summary and history index were fetched together.
-    :param float deadline: Monotonic deadline for history queries.
-    :param Mapping[str, float] | None summary_only: Summary extrema the keyed reads did not reproduce.
-    :raises _NoAnswer: The scan is incomplete or the keyed read missed a native extremum.
+    :param _Run run: W&B run as fetched with its summary and history index.
+    :param set[str] fields: Series, literal summary names and trainer axis to keep.
+    :param float deadline: Monotonic deadline for the scan.
+    :return list[dict[str, object]]: Rows carrying any of the requested fields, in order.
+    :raises _NoAnswer: The scan of a closed run does not cover its reported history.
     :raises TimeoutError: The history read exceeded the deadline.
     """
-    indexed = _last_history_step(run)
-    expected: int | float | None = _row_count(run)
-    if expected is None:
-        if indexed is None:
-            raise _NoAnswer("W&B has not reported the run's history row count or last step.")
-        # Without a count, only a row at every possible step proves the scan is complete.
-        expected = indexed + 1
-    values = summary_only or {}
-    operations = {key: key.rsplit(".", 1) for key in values}
-    extrema: dict[str, float] = {}
-    served = 0
-    last_step = None
     if time.monotonic() >= deadline:
         raise TimeoutError("W&B history read expired.")
+    served = 0
+    last_step = None
+    rows = []
     for row in run.scan_history(
-        keys=[] if values else ["_step"], page_size=_HISTORY_SAMPLES, use_cache=False
+        keys=[] if fields else ["_step"], page_size=_HISTORY_SAMPLES, use_cache=False
     ):
         if time.monotonic() >= deadline:
             raise TimeoutError("W&B history read expired.")
         served += 1
         last_step = row.get("_step")
-        for key, (series, operation) in operations.items():
-            metric = _finite_metric(row, series)
-            if metric is not None:
-                reduce = min if operation == "min" else max
-                extrema[key] = reduce(extrema.get(key, metric), metric)
+        if fields and finite_nonnegative(last_step) is not None:
+            kept = {key: row[key] for key in fields if row.get(key) is not None}
+            if kept:
+                rows.append(kept)
     if time.monotonic() >= deadline:
         raise TimeoutError("W&B history read expired.")
-    if served != expected or last_step != indexed:
-        detail = f" while checking {', '.join(values)}" if values else ""
-        raise _NoAnswer(
-            f"W&B serves {served} history rows through step {last_step!r}; "
-            f"the run lookup requires {expected} rows through step {indexed!r}{detail}."
-        )
-    for key, extremum in extrema.items():
-        if _matches_extremum(extremum, values[key]):
-            raise _NoAnswer(f"The run's keyed history has yet to reproduce {key!r}.")
+    if run.state in _CLOSED_STATES:
+        indexed = _last_history_step(run)
+        expected: int | float | None = _row_count(run)
+        if expected is None:
+            expected = _indexed_row_count(run)
+        if expected is None:
+            if indexed is None:
+                raise _NoAnswer("W&B has not reported the run's history row count or last step.")
+            # Without a count, only a row at every possible step proves coverage.
+            expected = indexed + 1
+        if served != expected or last_step != indexed:
+            detail = f" while reading {', '.join(sorted(fields))}" if fields else ""
+            raise _NoAnswer(
+                f"W&B serves {served} history rows through step {last_step!r}; "
+                f"the run lookup requires {expected} rows through step {indexed!r}{detail}."
+            )
+    return rows
 
 
 def _score(
@@ -1154,7 +1106,7 @@ def _poll_wandb_summary(
         # A single indexed row accounts for a count of one. With two or more, gaps in
         # explicit W&B steps can let even a matching summary and index hide a missing row.
         if count > 1 and verified.get(run_id) != (count, indexed):
-            _confirm_history(run, deadline=deadline)
+            _read_history(run, fields=set(), deadline=deadline)
             verified[run_id] = (count, indexed)
         return True
 
