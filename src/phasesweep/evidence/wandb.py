@@ -732,8 +732,12 @@ def _matches_extremum(observed: float, summary: float) -> bool:
 def _declared_extrema(run: _Run) -> dict[str, list[str]] | None:
     """Read the min/max reducers declared for metric names and wildcard prefixes.
 
+    W&B serves a finished run's config a few seconds after its summary and history index,
+    as an empty mapping until then. The SDK's own ``_wandb`` entry marks a served config.
+
     :param _Run run: Run fetched with its config and summary.
-    :return dict[str, list[str]] | None: Known definitions, or None without metric metadata.
+    :return dict[str, list[str]] | None: The definitions, or None while W&B has not served
+        the run's config.
     """
     # W&B 0.28 encodes MetricRecord by protobuf field number: name (1), glob (2),
     # summary (7), and the enabled MetricSummary flags min (1) and max (2).
@@ -751,6 +755,8 @@ def _declared_extrema(run: _Run) -> dict[str, list[str]] | None:
                             op for i, op in ((1, "min"), (2, "max")) if i in flags
                         ]
             return result
+        case {"_wandb": _}:
+            return {}
     return None
 
 
@@ -770,9 +776,10 @@ def _merged_extrema(
     runs over the runs' summary values. A literal dotted series, and a summary value the
     source run's complete history does not reproduce, keep their summary value.
 
-    W&B can serve history after its summary. With a trainer axis, one scan per run supplies
-    both progress and all required metrics. A closed run with outstanding rows leaves the
-    read pending. An earlier run that never closed is read as W&B holds it.
+    W&B can serve history and metric definitions after a summary. With a trainer axis, one
+    scan per run supplies both progress and all required metrics. A closed run with
+    outstanding rows, or a source run whose definitions are not served, leaves the read
+    pending. An earlier run that never closed is read as W&B holds it.
 
     :param Sequence[_Run] runs: The trial's runs through the scoring run, oldest first.
     :param Mapping[str, int] sources: Index of the newest run holding each required value.
@@ -783,7 +790,8 @@ def _merged_extrema(
     :raises TimeoutError: History could not be read before the deadline.
     :raises _RetainedHistoryError: A run's series rows cannot be placed on the axis or the
         retained series has no finite observation.
-    :raises _NoAnswer: A closed run's history is still being served.
+    :raises _NoAnswer: A closed run's history or a source run's metric definitions are
+        still being served.
     """
     operations = {}
     for key in values:
@@ -793,10 +801,10 @@ def _merged_extrema(
         source_run = runs[sources[key]]
         declared = _declared_extrema(source_run)
         if declared is None:
-            # Without metric definitions, a copied base scalar is the available
-            # signal for an independently assigned dotted summary key.
-            native = _finite_metric(source_run.summary_metrics, series) is None
-        elif series in declared:
+            # The summary cannot tell a native reducer from a trainer-written scalar: W&B
+            # reports the latest plain value beside both.
+            raise _NoAnswer(f"W&B has not served the metric definitions behind {key!r}.")
+        if series in declared:
             native = operation in declared[series]
         else:
             native = any(

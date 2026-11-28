@@ -512,6 +512,30 @@ def killed_sweep(
     return experiment, uploads, [trial.user_attrs[ATTEMPT_ID_ATTR] for trial in trials]
 
 
+class _WandbRun(SimpleNamespace):
+    """A run whose config, unless a test assigns ``rawconfig``, is one W&B has served."""
+
+    def __getattr__(self, name: str) -> object:
+        """Serve the config of a trainer that declared each reducer its summary shows.
+
+        W&B reports the latest plain value beside a native ``.min`` or ``.max``, so a summary
+        holding the plain value marks an aggregate the trainer wrote itself, with no reducer.
+
+        :param str name: The attribute no assignment supplied.
+        :raises AttributeError: The attribute is not ``rawconfig``.
+        :return object: The config, with W&B's field-numbered metric definitions.
+        """
+        if name != "rawconfig":
+            raise AttributeError(name)
+        flags: dict[str, list[int]] = {}
+        for key in self.summary_metrics:
+            series, _, operation = key.rpartition(".")
+            if series and operation in {"min", "max"} and series not in self.summary_metrics:
+                flags.setdefault(series, []).append(1 if operation == "min" else 2)
+        definitions = [{"1": series.replace(".", r"\."), "7": ops} for series, ops in flags.items()]
+        return {"_wandb": {"m": definitions}}
+
+
 def wandb_run(
     state: str,
     summary: dict[str, object],
@@ -537,7 +561,7 @@ def wandb_run(
         return [row for row in rows if all(key in row for key in keys)]
 
     last = max((row["_step"] for row in rows if isinstance(row["_step"], int)), default=None)
-    return SimpleNamespace(
+    return _WandbRun(
         state=state,
         summary_metrics=summary,
         history_keys=None

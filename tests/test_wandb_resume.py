@@ -278,6 +278,26 @@ def test_a_literal_dot_in_a_metric_definition_matches_its_history_key(
     }
 
 
+def test_metric_definitions_served_after_the_summary_are_waited_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W&B serves a finished run's config after its summary and index, and its summary shows the latest plain value beside a native minimum as beside a trainer-written one. Until the definitions arrive the retry is not scored; then its minimum is merged with the opener's."""
+    key = "eval/loss.min"
+    served = {"_wandb": {"m": [{"1": "eval/loss", "7": [1]}]}}
+    opener = _run("crashed", {"_step": 0, "eval/loss": 0.1, key: 0.1}, _rows(0.1, axis=(1,)))
+    retry = _run("finished", {"_step": 0, "eval/loss": 0.9, key: 0.9}, _rows(0.9, axis=(2,)))
+    opener.rawconfig, retry.rawconfig = served, {}
+    clock, _ = _serve(monkeypatch, {"opener": opener, "rerun": retry})
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(seconds)
+        retry.rawconfig = served
+
+    monkeypatch.setattr("phasesweep.evidence.wandb.time.sleep", sleep)
+    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+    assert capture["values"] == {key: 0.1} and clock.now == 5
+
+
 def _late_runs(
     opener_summary: dict[str, object], on_read: Callable[[list[str]], None] | None = None
 ) -> tuple[dict[str, SimpleNamespace], list[dict[str, int | float]]]:
