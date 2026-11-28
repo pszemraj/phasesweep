@@ -729,22 +729,26 @@ def _matches_extremum(observed: float, summary: float) -> bool:
     return math.nextafter(observed, summary) == summary
 
 
-def _declared_extrema(run: _Run) -> dict[str, list[str]]:
-    """Read the min/max reducers W&B recorded for explicitly named metrics.
+def _declared_extrema(run: _Run) -> dict[str, list[str]] | None:
+    """Read the min/max reducers declared for metric names and wildcard prefixes.
 
     :param _Run run: Run fetched with its config and summary.
-    :return dict[str, list[str]]: Known metric definitions, including those with no extrema.
+    :return dict[str, list[str]] | None: Known definitions, or None without metric metadata.
     """
-    result: dict[str, list[str]] = {}
-    # W&B 0.28 encodes MetricRecord by protobuf field number: name (1), summary (7),
-    # and the enabled MetricSummary flags min (1) and max (2).
+    # W&B 0.28 encodes MetricRecord by protobuf field number: name (1), glob (2),
+    # summary (7), and the enabled MetricSummary flags min (1) and max (2).
     match getattr(run, "rawconfig", None):
         case {"_wandb": {"m": list() as definitions}}:
+            result = {}
             for definition in definitions:
                 match definition:
-                    case {"1": str() as name, "7": list() as flags}:
+                    case {"1": str() as name, "7": list() as flags} | {
+                        "2": str() as name,
+                        "7": list() as flags,
+                    }:
                         result[name] = [op for i, op in ((1, "min"), (2, "max")) if i in flags]
-    return result
+            return result
+    return None
 
 
 def _merged_extrema(
@@ -784,12 +788,19 @@ def _merged_extrema(
         if not series or operation not in {"min", "max"}:
             continue
         source_run = runs[sources[key]]
-        # W&B emits either a bare scalar for the series or its native reducers. An
-        # independently assigned dotted key can coincide with the run's extremum.
-        if _finite_metric(source_run.summary_metrics, series) is not None:
-            continue
-        declared = _declared_extrema(source_run).get(series)
-        if declared is None or operation in declared:
+        declared = _declared_extrema(source_run)
+        if declared is None:
+            # Without metric definitions, a copied base scalar is the available
+            # signal for an independently assigned dotted summary key.
+            native = _finite_metric(source_run.summary_metrics, series) is None
+        elif series in declared:
+            native = operation in declared[series]
+        else:
+            native = any(
+                name.endswith("*") and series.startswith(name[:-1]) and operation in flags
+                for name, flags in declared.items()
+            )
+        if native:
             operations[key] = series, operation
     if not operations:
         return {}

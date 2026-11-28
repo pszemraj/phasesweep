@@ -144,7 +144,11 @@ def test_native_extrema_reduce_over_the_trial_runs(
         ),
     }
     clock, paths = _serve(monkeypatch, runs)
-    runs["rerun"].rawconfig = {"_wandb": {"m": [{"1": "eval/loss", "7": [1, 2]}]}}
+    # The hosted API can include the latest observation alongside both declared reducers.
+    runs["rerun"].summary_metrics["eval/loss"] = 0.15
+    runs["rerun"].rawconfig = {
+        "_wandb": {"m": [{"1": "eval/loss", "7": [1, 2]}, {"2": "eval/*", "7": []}]}
+    }
     capture = _poll("opener", required=keys, objective_key="eval/loss.min", evaluation_axis=axis)
     assert capture["values"] == {"eval/loss.max": expected[1], "eval/loss.min": expected[0]}
     # Settled on the first poll: one lookup of each run, and no wait.
@@ -226,7 +230,7 @@ def test_summary_extrema_with_only_one_measured_attempt(monkeypatch: pytest.Monk
     assert "deadline_verdict" not in result
 
 
-@pytest.mark.parametrize("base_summary", ["copy", "last"])
+@pytest.mark.parametrize("base_summary", ["copy", "last", "wildcard-last"])
 def test_trainer_written_window_minimum_can_equal_the_retry_minimum(
     monkeypatch: pytest.MonkeyPatch, base_summary: str
 ) -> None:
@@ -239,6 +243,8 @@ def test_trainer_written_window_minimum_can_equal_the_retry_minimum(
     retry = _run("finished", {"_step": 1, key: 0.8, copied: 0.8}, _rows(0.9, 0.8, axis=(2, 3)))
     if base_summary == "last":
         retry.rawconfig = {"_wandb": {"m": [{"1": series, "7": [5]}]}}
+    elif base_summary == "wildcard-last":
+        retry.rawconfig = {"_wandb": {"m": [{"2": "eval/*", "7": [5]}]}}
     _serve(monkeypatch, {"opener": opener, "rerun": retry})
     capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
     assert capture["values"] == {key: 0.8}
