@@ -746,7 +746,10 @@ def _declared_extrema(run: _Run) -> dict[str, list[str]] | None:
                         "2": str() as name,
                         "7": list() as flags,
                     }:
-                        result[name] = [op for i, op in ((1, "min"), (2, "max")) if i in flags]
+                        # W&B escapes literal dots in definitions but serves them as dots in rows.
+                        result[name.replace(r"\.", ".")] = [
+                            op for i, op in ((1, "min"), (2, "max")) if i in flags
+                        ]
             return result
     return None
 

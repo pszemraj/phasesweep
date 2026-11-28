@@ -264,6 +264,20 @@ def test_borrowed_extremum_with_no_retained_finite_row(monkeypatch: pytest.Monke
         _poll("opener", required=("x", key), evaluation_axis="eval/step")
 
 
+def test_a_literal_dot_in_a_metric_definition_matches_its_history_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A native reducer for a literal dotted name keeps the earlier checkpoint prefix."""
+    key = "eval.loss.min"
+    opener = _run("killed", {"_step": 0, key: 0.4}, ({"_step": 0, "p": 1, "eval.loss": 0.4},))
+    retry = _run("finished", {"_step": 0, key: 0.8}, ({"_step": 0, "p": 2, "eval.loss": 0.8},))
+    retry.rawconfig = {"_wandb": {"m": [{"1": r"eval\.loss", "7": [1]}]}}
+    _serve(monkeypatch, {"opener": opener, "rerun": retry})
+    assert _poll("opener", required=(key,), objective_key=key, evaluation_axis="p")["values"] == {
+        key: 0.4
+    }
+
+
 def _late_runs(
     opener_summary: dict[str, object], on_read: Callable[[list[str]], None] | None = None
 ) -> tuple[dict[str, SimpleNamespace], list[dict[str, int | float]]]:
