@@ -734,12 +734,15 @@ def _merged_extrema(
 ) -> dict[str, float]:
     """Reduce required native aggregates over a trial's runs, sharing reads of each series.
 
-    A ``.min`` or ``.max`` summary value is native when the history of the run supplying it
-    reproduces it from the series it names. The history decides because nothing else W&B
-    serves does: its summary reports the latest plain value beside a native reducer as beside
-    a scalar the trainer wrote, and it serves a run's ``define_metric`` records late, and
-    older ones again after newer ones. A literal dotted series, and a value its run's history
-    does not reproduce, keep their summary value.
+    A ``.min`` or ``.max`` summary key is native when the history of the run supplying it, and
+    of every closed earlier run whose summary holds it, reproduces that run's value from the
+    series the key names: W&B's reducer covers exactly its own run's rows. The history decides
+    because nothing else W&B serves does: its summary reports the latest plain value beside a
+    native reducer as beside a scalar the trainer wrote, and it serves a run's
+    ``define_metric`` records late, and older ones again after newer ones. A literal dotted
+    series, and a key some such run's history does not reproduce, keep their summary value. An
+    earlier run that never closed is no witness, as W&B does not hold its summary and rows
+    at one point of the session.
 
     With an evaluation axis, each run's rows are its attempt's history, and the reduction runs
     over the series :func:`merge_attempt_histories` retains from them, the rule MLflow
@@ -769,10 +772,23 @@ def _merged_extrema(
     if not operations:
         return {}
 
+    # The runs whose history must reproduce each key: its source and the closed runs before it.
+    witnesses = {
+        key: [
+            *(
+                i
+                for i in range(sources[key])
+                if runs[i].state in _CLOSED_STATES
+                and _finite_metric(runs[i].summary_metrics, key) is not None
+            ),
+            sources[key],
+        ]
+        for key in operations
+    }
     fields = {*operations, *(series for series, _ in operations.values())}
     if axis == "_step":
-        # Only the runs supplying a key are read: the reduction uses the others' summaries.
-        needed = set(sources[key] for key in operations)
+        # No other run is read: the reduction uses their summaries.
+        needed = {index for indexes in witnesses.values() for index in indexes}
     else:
         fields.add(axis)
         needed = set(range(len(runs)))
@@ -780,18 +796,26 @@ def _merged_extrema(
         index: _read_history(runs[index], fields=fields, deadline=deadline)
         for index in sorted(needed)
     }
+
+    def reproduced(index: int, key: str) -> bool:
+        series, operation = operations[key]
+        rows = attempts[index]
+        if any(key in row for row in rows):
+            return False  # The run logged the dotted name as a series of its own.
+        measurements = (n for row in rows if (n := _finite_metric(row, series)) is not None)
+        extremum = (min if operation == "min" else max)(measurements, default=None)
+        reported = _finite_metric(runs[index].summary_metrics, key)
+        return (
+            extremum is not None and reported is not None and _matches_extremum(extremum, reported)
+        )
+
     reduced: dict[str, float] = {}
     retained: dict[str, list[float]] = {}
     for key, (series, operation) in operations.items():
+        if not all(reproduced(index, key) for index in witnesses[key]):
+            continue  # The trainer wrote the summary scalar directly.
         index = sources[key]
-        source = attempts[index]
-        if any(key in row for row in source):
-            continue
         reduce = min if operation == "min" else max
-        measurements = (n for row in source if (n := _finite_metric(row, series)) is not None)
-        extremum = reduce(measurements, default=None)
-        if extremum is None or not _matches_extremum(extremum, values[key]):
-            continue  # The source wrote the summary scalar directly.
         if axis == "_step":
             numbers = (_finite_metric(run.summary_metrics, key) for run in runs[:index])
             reduced[key] = reduce([values[key], *(n for n in numbers if n is not None)])

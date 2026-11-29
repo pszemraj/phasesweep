@@ -267,6 +267,33 @@ def test_a_minimum_its_run_does_not_reproduce_keeps_the_value_the_trainer_wrote(
     assert capture["values"] == {key: 0.8}
 
 
+@pytest.mark.parametrize(
+    ("state", "axis", "expected"),
+    [
+        ("killed", "eval/step", 0.8),
+        ("killed", "_step", 0.8),
+        ("crashed", "eval/step", 0.4),
+        ("crashed", "_step", 0.7),
+    ],
+)
+def test_a_minimum_a_closed_earlier_run_does_not_reproduce_is_the_trainers_in_every_attempt(
+    monkeypatch: pytest.MonkeyPatch, state: str, axis: str, expected: float
+) -> None:
+    """A trainer's best of its last two validations equals its run's minimum in a retry that validated twice, but not in the opener, whose history holds 0.4 against a written 0.7. A closed opener therefore shows the trainer writes the key, and the retry's value competes as written; one that never closed is no witness, and the key reduces like a native one.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture replacing the SDK client and clock.
+    :param str state: The opener's run state.
+    :param str axis: The evaluation axis.
+    :param float expected: The scored minimum.
+    """
+    key = "eval/loss.min"
+    opener = _run(state, {"_step": 2, key: 0.7}, _rows(0.4, 0.7, 0.75, axis=(1, 2, 3)))
+    retry = _run("finished", {"_step": 1, key: 0.8}, _rows(0.9, 0.8, axis=(2, 3)))
+    _serve(monkeypatch, {"opener": opener, "rerun": retry})
+    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis=axis)
+    assert capture["values"] == {key: expected}
+
+
 def test_borrowed_extremum_with_no_retained_finite_row(monkeypatch: pytest.MonkeyPatch) -> None:
     """A rollback replacing the whole series with NaN cannot score from the abandoned prefix."""
     key = "eval/loss.min"
