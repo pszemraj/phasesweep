@@ -293,20 +293,46 @@ def _published_phase_trial_refs(
     return refs
 
 
-def _meets_published_trial_history_boundary(
-    finished: int, measured: int, expected: _TrialRef
-) -> bool:
-    """Return whether a study still holds the history a publication recorded.
+def published_history_issue(
+    studies: Sequence[optuna.Study], expected: _TrialRef | None
+) -> str | None:
+    """Check the published winner and completion counts in the study that selected it.
 
-    :param int finished: Finished trials the study holds now.
-    :param int measured: Trials the study holds now that measured their values
-        (:func:`_measured_trial_count`).
-    :param _TrialRef expected: Published trial whose recorded counts, when
-        present, are the minimum.
-    :return bool: ``True`` when both counts meet the recorded boundary.
+    :param Sequence[optuna.Study] studies: Captured studies of the published phase.
+    :param _TrialRef | None expected: Published trial identity and count boundary.
+    :return str | None: How the selecting study falls short, or ``None`` if it retains the history.
     """
-    return (expected.finished_trials is None or finished >= expected.finished_trials) and (
+    if expected is None:
+        return "is missing"
+    study = next((item for item in studies if item.study_name == expected.study_name), None)
+    if study is None:
+        return "is missing"
+    trials = study.get_trials(deepcopy=False)
+    if not trials:
+        return "contains no trials"
+    if not any(_published_trial_matches(trial, expected) for trial in trials):
+        return (
+            "does not contain the published trial identity "
+            f"(trial {expected.trial_number}, generation {expected.generation_id!r}, "
+            f"attempt {expected.attempt_id!r})"
+        )
+    finished = _finished_trial_count(trials)
+    measured = _measured_trial_count(trials)
+    if (expected.finished_trials is None or finished >= expected.finished_trials) and (
         expected.measured_trials is None or measured >= expected.measured_trials
+    ):
+        return None
+    boundary = ", ".join(
+        f"{count} {label}"
+        for count, label in (
+            (expected.finished_trials, "finished"),
+            (expected.measured_trials, "measured"),
+        )
+        if count is not None
+    )
+    return (
+        f"has only {finished} finished and {measured} measured trials, "
+        f"below the published completion boundary ({boundary})"
     )
 
 

@@ -52,14 +52,11 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.optuna import (
     _belongs_to_phase,
     _build_sampler,
-    _finished_trial_count,
-    _measured_trial_count,
-    _meets_published_trial_history_boundary,
     _phase_namespace,
     _PhaseTrialStats,
-    _published_trial_matches,
     _trial_count_state,
     _TrialRef,
+    published_history_issue,
 )
 from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.state import (
@@ -734,40 +731,6 @@ def _unavailable_phase_trial_stats(
     return _PhaseTrialStats({}, False, {}, None)
 
 
-def _published_history_retained(
-    snapshot: JournalStorage,
-    expected: _TrialRef | None,
-    addressed: optuna.Study | None,
-) -> bool:
-    """Say whether a phase's published trial and its history survive in a captured snapshot.
-
-    Read the selecting study recorded in the winner. Other reading settings can copy the same
-    attempt identity into a sibling study. Reuse the addressed study if it is the selecting one.
-
-    :param JournalStorage snapshot: Captured journal replay to read.
-    :param _TrialRef | None expected: The published trial and its count boundary.
-    :param optuna.Study | None addressed: The study the phase addresses now, if it exists.
-    :return bool: Whether the selecting study holds the trial and meets the boundary.
-    :raises StudySchemaMismatchError: The selecting study is populated under an unsupported schema.
-    """
-    if expected is None or expected.study_name is None:
-        return False
-
-    study = (
-        addressed
-        if addressed is not None and addressed.study_name == expected.study_name
-        else _load_snapshot_study(snapshot, expected.study_name)
-    )
-    if study is None:
-        return False
-    trials = study.get_trials(deepcopy=False)
-    if not any(_published_trial_matches(trial, expected) for trial in trials):
-        return False
-    return _meets_published_trial_history_boundary(
-        _finished_trial_count(trials), _measured_trial_count(trials), expected
-    )
-
-
 def phase_trial_stats(
     study: optuna.Study | None, experiment: Experiment, studies: tuple[optuna.Study, ...]
 ) -> _PhaseTrialStats:
@@ -1068,11 +1031,10 @@ def read_trial_stats(
             )
             stats[phase.name] = replace(
                 phase_trial_stats(addressed, ledger.experiment, phase_studies),
-                published_trial_available=_published_history_retained(
-                    snapshot,
-                    published_trials.get(phase.name),
-                    addressed,
-                ),
+                published_trial_available=published_history_issue(
+                    phase_studies, published_trials.get(phase.name)
+                )
+                is None,
             )
         except StudySchemaMismatchError:
             raise

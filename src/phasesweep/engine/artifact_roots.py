@@ -19,11 +19,8 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
 )
 from phasesweep.engine.optuna import (
-    _finished_trial_count,
-    _measured_trial_count,
-    _meets_published_trial_history_boundary,
     _published_phase_trial_refs,
-    _published_trial_matches,
+    published_history_issue,
 )
 from phasesweep.engine.paths import (
     _artifact_root_binding_path,
@@ -396,56 +393,17 @@ def _check_published_phase_studies(
         phase_name = phase.name
         if phase_name not in published_trials:
             continue
-        expected = published_trials[phase_name]
-        study = (
-            None
-            if expected is None
-            else next(
-                (
-                    study
-                    for study in loaded.get(phase_name, ())
-                    if study.study_name == expected.study_name
-                ),
-                None,
+        try:
+            missing = published_history_issue(
+                loaded.get(phase_name, ()), published_trials[phase_name]
             )
-        )
-        missing = "is missing"
-        if study is not None and expected is not None:
-            try:
-                trials = study.get_trials(deepcopy=False)
-                matched = any(_published_trial_matches(trial, expected) for trial in trials)
-                if matched:
-                    finished = _finished_trial_count(trials)
-                    measured = _measured_trial_count(trials)
-                    if _meets_published_trial_history_boundary(finished, measured, expected):
-                        continue
-                    boundary = ", ".join(
-                        f"{count} {label}"
-                        for count, label in (
-                            (expected.finished_trials, "finished"),
-                            (expected.measured_trials, "measured"),
-                        )
-                        if count is not None
-                    )
-                    missing = (
-                        f"has only {finished} finished and {measured} measured trials, "
-                        f"below the published completion boundary ({boundary})"
-                    )
-            except Exception as exc:
-                raise StudyStorageUnavailableError.rewrap(
-                    exc,
-                    "Could not inspect persistent study storage for published phase "
-                    f"{phase_name!r}.",
-                ) from exc
-            if not matched:
-                if not trials:
-                    missing = "contains no trials"
-                else:
-                    missing = (
-                        "does not contain the published trial identity "
-                        f"(trial {expected.trial_number}, generation {expected.generation_id!r}, "
-                        f"attempt {expected.attempt_id!r})"
-                    )
+        except Exception as exc:
+            raise StudyStorageUnavailableError.rewrap(
+                exc,
+                f"Could not inspect persistent study storage for published phase {phase_name!r}.",
+            ) from exc
+        if missing is None:
+            continue
         raise PublishedStudyMissingError(
             f"Published generation {publication.generation_id!r} records a selected trial for "
             f"phase {phase_name!r}, but its persistent study {missing}."
