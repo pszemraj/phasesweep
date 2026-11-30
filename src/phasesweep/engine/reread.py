@@ -67,12 +67,12 @@ from phasesweep.engine.fingerprints import (
     phase_study_name,
     reading_settings,
 )
-from phasesweep.engine.grid_order import grid_cell_order
 from phasesweep.engine.optuna import (
     _distribution,
     _draw_positions,
     _finished_trial_count,
     _measured_trial_count,
+    _PositionGridSampler,
     _sampling_trial_for_reread,
     _suggest_all,
     _trial_run_state,
@@ -989,16 +989,10 @@ def walk(
     positioned = phase.sampler.type == "random" and phase_draws(phase)
     cells = None
     if phase.sampler.type == "grid" and phase_draws(phase):
-        record = _recorded_identity(mirror)
-        assert record is not None
-        cells = len(
-            grid_cell_order(
-                record["search_spaces"],
-                seed=phase.sampler.seed,
-                repeats=phase.repeats,
-                phase_name=mirror.study_name,
-            )
-        )
+        sampler = mirror.sampler
+        assert isinstance(sampler, _PositionGridSampler)
+        assert _recorded_identity(mirror) is not None
+        cells = sampler.cell_count(mirror)
     launching: set[int] = set()
     while pool:
         trials = mirror.get_trials(deepcopy=False)

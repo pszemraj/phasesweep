@@ -580,6 +580,14 @@ class _PositionGridSampler(optuna.samplers.GridSampler):
             )
         return self._orders[key]
 
+    def cell_count(self, study: optuna.Study) -> int:
+        """Count the draw positions in the same order the sampler uses to assign cells.
+
+        :param optuna.Study study: The active study or an in-memory projection.
+        :return int: The number of cells in the study's grid history.
+        """
+        return len(self._order(study))
+
     def before_trial(self, study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
         """Assign the cell at the trial's draw position, unless the trial already has one.
 
@@ -595,7 +603,7 @@ class _PositionGridSampler(optuna.samplers.GridSampler):
         if "grid_id" in trial.system_attrs:
             return
         position = _draw_position(study, trial)
-        cells = len(self._order(study))
+        cells = self.cell_count(study)
         if position >= cells:
             raise RuntimeError(
                 f"Trial {trial.number} of study {study.study_name!r} has draw position "
