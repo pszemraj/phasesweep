@@ -394,6 +394,9 @@ def stamp_adoption_identity(
 ) -> None:
     """Bind an empty study to the identity :func:`adoption_identity` chooses, before any row.
 
+    A stopped first read can leave a stamped identity without rows. The next run chooses again
+    so a growth edit cannot replace the donor's recorded draw history.
+
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param Mapping[str, object] inherited: The parent layer the phase inherits now.
@@ -401,10 +404,10 @@ def stamp_adoption_identity(
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
     :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
     """
-    if _recorded_identity(study) is not None or study.get_trials(deepcopy=False):
+    if study.get_trials(deepcopy=False):
         return
     chosen = adoption_identity(experiment, phase, inherited, others)
-    if chosen is not None:
+    if chosen is not None and chosen[0] != _recorded_identity(study):
         _initialize_study_schema(study)
         _stamp_identity(study, chosen[0])
 
@@ -1756,15 +1759,15 @@ def plan_adoption(
         return None
     source = None
     record = None if study is None else _recorded_identity(study)
-    if record is None:
-        if study is not None and study.get_trials(deepcopy=False):
-            return None
+    if study is None or not study.get_trials(deepcopy=False):
         chosen = adoption_identity(experiment, phase, inherited, others)
         if chosen is None:
             return None
         record, source = chosen
-    elif study is not None:
+    elif record is not None:
         record = _identity_after_growth(experiment, phase, inherited, study, record)
+    else:
+        return None
     projections = []
     replay = None
     for assumed in (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL):

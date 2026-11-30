@@ -9,12 +9,13 @@ from __future__ import annotations
 import logging
 import signal
 from pathlib import Path
+from unittest.mock import patch
 
 import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import (
     CategoricalParam,
     FloatParam,
@@ -24,6 +25,7 @@ from phasesweep.config.search import (
     SearchParam,
     sampler_search_space,
 )
+from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialTargetRefusedError
 from phasesweep.engine.fingerprints import _verify_fingerprint
 from phasesweep.engine.growth import (
@@ -35,7 +37,13 @@ from phasesweep.engine.growth import (
 from phasesweep.engine.optuna import _build_sampler, _draw_positions, _suggest_all
 from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.selection import PhaseTrialsFailedError
-from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR, _recorded_identity
+from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
+    RERUN_OF_ATTR,
+    TRIAL_DIR_ATTR,
+    _recorded_identity,
+)
+from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import dump_json
 from tests.conftest import (
     addressed_phase_study,
@@ -404,6 +412,55 @@ def test_unused_growth_reverts_without_refusal(tmp_path: Path) -> None:
     assert record is not None
     assert [entry["first_position"] for entry in record["search_spaces"]] == [0, len(_ORIGINAL)]
     assert _calls(calls)[len(_ORIGINAL) :] == [1e-2]
+
+
+@pytest.mark.integration
+def test_an_empty_reread_keeps_the_donors_draws_when_growth_changes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An interrupted read before its first row can change unused growth and still keep its donor's draws."""
+    trainer, calls = _trainer(tmp_path)
+    phase = _phase(
+        [],
+        n_trials=2,
+        sampler=Sampler(type="random", seed=11),
+        param=IntParam(type="int", low=10, high=20),
+    )
+    original = _experiment(tmp_path, trainer, phase)
+    run_experiment(original)
+    donors = addressed_phase_study(original).trials
+
+    changed = Metric(
+        extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)$")
+    )
+    grown = phase.model_copy(update={"search_space": {"lr": IntParam(type="int", low=10, high=40)}})
+    stopped = _experiment(tmp_path, trainer, grown).model_copy(update={"metric": changed})
+    with (
+        patch.object(reread_ops, "read_finished_attempt", side_effect=KeyboardInterrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        run_experiment(stopped)
+    empty = addressed_phase_study(stopped)
+    assert not empty.trials
+    assert _recorded_identity(empty) is not None
+
+    grown_again = phase.model_copy(
+        update={"n_trials": 3, "search_space": {"lr": IntParam(type="int", low=10, high=60)}}
+    )
+    target = stopped.model_copy(update={"phases": [grown_again]})
+    journal = tmp_path / "studies.journal"
+    before = journal.read_bytes()
+    caplog.set_level(logging.INFO, logger="phasesweep")
+    run_experiment(target, dry_run=True)
+    assert "DRY RUN phase=p would launch 1 trial" in caplog.messages
+    assert journal.read_bytes() == before
+
+    run_experiment(target)
+    rows = addressed_phase_study(target).trials
+    assert [row.user_attrs[ATTEMPT_ID_ATTR] for row in rows[:2]] == [
+        donor.user_attrs[ATTEMPT_ID_ATTR] for donor in donors
+    ]
+    assert len(rows) == len(_calls(calls)) == 3
 
 
 @pytest.mark.integration
