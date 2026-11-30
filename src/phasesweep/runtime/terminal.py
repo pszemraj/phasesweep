@@ -327,7 +327,12 @@ def directory_lines(directories: Sequence[str], *, width: int | None, color: boo
     """
 
     def drawn(text: str, *, indent: str = "") -> list[str]:
-        """Break ``text`` to fit when a width is given and style it."""
+        """Break text to fit when a width is given and style it.
+
+        :param str text: Path to draw.
+        :param str indent: Prefix for each line.
+        :return list[str]: Indented and styled lines.
+        """
         fitted = [text] if width is None else break_path(text, max(width - len(indent), 1))
         return [indent + paint(line, "path", color=color) for line in fitted]
 

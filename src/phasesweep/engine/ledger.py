@@ -1362,7 +1362,7 @@ def open_phase_study(ledger: ClaimedLedger, phase: Phase, study_name: str) -> op
 def _quiet_optuna_study_creation() -> Iterator[None]:
     """Keep Optuna's study-creation announcements out of read-only output.
 
-    :yield None: Study creation with Optuna logging at WARNING or above.
+    :return Iterator[None]: Context for study creation with Optuna logging at WARNING or above.
     """
     previous = optuna.logging.get_verbosity()
     optuna.logging.set_verbosity(max(previous, optuna.logging.WARNING))

@@ -190,7 +190,12 @@ def _read_delivery(path: Path) -> _Delivery:
     record = read_record(path)
 
     def member(key: str) -> JsonObject:
-        """Return the record's ``key`` object, refusing anything else."""
+        """Return the record's object at a key, refusing anything else.
+
+        :param str key: Record field to read.
+        :raises ValueError: The field is not an object.
+        :return JsonObject: The field's object.
+        """
         value = record.get(key)
         if not isinstance(value, dict):
             raise ValueError(f"MLflow delivery record {path} has no {key!r} object.")
@@ -803,6 +808,12 @@ def _save_attempt_intents(
         select it is sent to remove the tag even when it changes nothing else. A reading older
         than its run's newest sends only its metrics, as history, so it is sent unless it has
         none or repeats that reading. An equivalent pending upload applies the newest verdict.
+
+        :param str name: Name of the delivery record.
+        :param RunBinding binding: Attempt's tracker run binding.
+        :param Projection projection: Metrics and tags to deliver.
+        :param str | None finish: Terminal status to send, or ``None`` to preserve the run's status.
+        :return Path: Path to the saved delivery record.
         """
         if timestamp is not None:
             projection["timestamp"] = timestamp

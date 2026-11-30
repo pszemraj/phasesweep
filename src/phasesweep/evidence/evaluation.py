@@ -400,13 +400,14 @@ _KEYS_SHOWN = 5
 
 
 class JsonKeyMissingError(KeyError):
-    """A segment of a dotted key is missing from a JSON file, with what the file holds there.
-
-    :param str segment: The segment the lookup failed at, also ``args[0]``.
-    :param str found: What the file holds where the lookup failed, a clause for the diagnostic.
-    """
+    """A segment of a dotted key is missing from a JSON file."""
 
     def __init__(self, segment: str, found: str) -> None:
+        """Record where the lookup failed for the missing-key diagnostic.
+
+        :param str segment: The segment the lookup failed at, also ``args[0]``.
+        :param str found: Description of what the file holds where the lookup failed.
+        """
         super().__init__(segment)
         self.segment = segment
         self.found = found
