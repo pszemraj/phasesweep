@@ -27,7 +27,7 @@ from phasesweep.config.common import SAFE_NAME_PATTERN, _validate_safe_name
 from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.artifacts import read_yaml_or_none
-from phasesweep.engine.bounds import measured_reason
+from phasesweep.engine.bounds import trial_outcome_reason
 from phasesweep.engine.confound import (
     _confound_summary,
     _validate_confound_block,
@@ -98,14 +98,12 @@ from phasesweep.engine.state import (
     GENERATION_SUMMARY_SCHEMA_VERSION,
     OBSERVED_PREFIX,
     RERUN_OF_ATTR,
-    TRIAL_OUTCOME_ATTR,
     TRIAL_STATE_NAMES,
     InterruptedReruns,
     PublicationState,
     WinnerSource,
     _interrupted_reruns,
     _parse_winner_source,
-    _parsed_trial_outcome,
     _recorded_identity,
     _recorded_trial_dir,
     _stands_under_winner,
@@ -1429,15 +1427,13 @@ def _trial_reason(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> st
 
     :param optuna.trial.FrozenTrial trial: Trial whose diagnostic is displayed.
     :param Experiment experiment: Config whose bounds judge a measured trial.
-    :return str | None: Recorded cause, else :func:`~phasesweep.engine.bounds.measured_reason`.
+    :return str | None: Recorded execution failure, else
+        :func:`~phasesweep.engine.bounds.trial_outcome_reason`.
     """
     failure = trial.user_attrs.get(FAILURE_REASON_ATTR)
     if isinstance(failure, str) and failure:
         return failure
-    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-    if outcome is not None and outcome.cause is not None:
-        return outcome.cause
-    return measured_reason(trial, experiment)
+    return trial_outcome_reason(trial, experiment)
 
 
 def _trial_dir_text(trial: optuna.trial.FrozenTrial) -> str | None:

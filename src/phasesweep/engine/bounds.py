@@ -14,7 +14,12 @@ from collections.abc import Iterable, Mapping
 import optuna
 
 from phasesweep.config.models import Constraint, Experiment, Metric
-from phasesweep.engine.state import EARLIER_ATTEMPT_RESULT_ATTR, constraint_attr
+from phasesweep.engine.state import (
+    EARLIER_ATTEMPT_RESULT_ATTR,
+    TRIAL_OUTCOME_ATTR,
+    _parsed_trial_outcome,
+    constraint_attr,
+)
 from phasesweep.runtime.json import JsonObject
 
 
@@ -112,17 +117,19 @@ def trial_bound_violations(trial: optuna.trial.FrozenTrial, experiment: Experime
     return bound_violations(trial.value, recorded_constraints(trial, experiment), experiment)
 
 
-def measured_reason(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str | None:
-    """State what a measured trial's reason line says, in ``run`` and ``status --trials`` alike.
+def trial_outcome_reason(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str | None:
+    """Give the recorded outcome cause or explain the measured result.
 
-    That is why it is infeasible under the current bounds, and that it was scored from a
-    result an earlier attempt of the trial wrote, which the measured attempt did not rewrite.
+    For a measured trial, explain violations of the current bounds and whether an earlier
+    attempt wrote its result.
 
     :param optuna.trial.FrozenTrial trial: Trial to describe.
     :param Experiment experiment: Config supplying the current bounds.
-    :return str | None: The statements, or ``None`` for a trial that is not ``COMPLETE`` or
-        has neither to state.
+    :return str | None: The recorded cause, measurement notes, or ``None`` when neither applies.
     """
+    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
+    if outcome is not None and outcome.cause is not None:
+        return outcome.cause
     if trial.state != optuna.trial.TrialState.COMPLETE:
         return None
     notes = []

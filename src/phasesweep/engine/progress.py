@@ -13,15 +13,10 @@ from collections.abc import Hashable, Mapping, Sequence
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.engine.bounds import measured_reason
+from phasesweep.engine.bounds import trial_outcome_reason
 from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.repeats import repeat_axis
-from phasesweep.engine.state import (
-    DURATION_ATTR,
-    RERUN_OF_ATTR,
-    TRIAL_OUTCOME_ATTR,
-    _parsed_trial_outcome,
-)
+from phasesweep.engine.state import DURATION_ATTR, RERUN_OF_ATTR
 from phasesweep.run_report import report, rerun_line, trial_line, trial_start_line
 
 # Warnings keep the phase channel that run.log readers match on.
@@ -225,11 +220,10 @@ def _first_cause_line(trial: optuna.trial.FrozenTrial, experiment: Experiment) -
 
     :param optuna.trial.FrozenTrial trial: Trial whose outcome record is read.
     :param Experiment experiment: Config whose bounds judge a measured trial.
-    :return str | None: The cause's first nonblank line, else
-        :func:`~phasesweep.engine.bounds.measured_reason`, else None.
+    :return str | None: The first line of :func:`~phasesweep.engine.bounds.trial_outcome_reason`,
+        or ``None`` when it supplies no text.
     """
-    parsed = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-    cause = parsed.cause if parsed and parsed.cause else measured_reason(trial, experiment)
+    cause = trial_outcome_reason(trial, experiment)
     lines = cause.strip().splitlines() if cause else []
     return lines[0] if lines else None
 
