@@ -117,8 +117,6 @@ from phasesweep.engine.status_refusals import (
     PhaseRefusal,
     _pending_study_notices,
     _phase_refusals,
-    _point_children_at_refused_parents,
-    _study_diagnostics,
 )
 from phasesweep.engine.trial_dirs import (
     producing_attempts,
@@ -1687,12 +1685,17 @@ def read_trial_tables(
     unreadable: StudyStorageUnavailableError | None = None
     every: dict[str, list[optuna.Study]] = {phase.name: [] for phase in experiment.phases}
     parent_overrides = _latest_parent_overrides(experiment, publication, current_generation_id)
-    study_names: dict[str, str] = {}
+    studies: dict[str, optuna.Study] = {}
     pending: Mapping[str, PhaseRefusal] = {}
     try:
         every = read_every_phase_study(ledger, [phase.name for phase in experiment.phases])
         study_names, unresolved = replay_study_names(experiment, every, parent_overrides)
         pending = _pending_study_notices(experiment, every, study_names, unresolved)
+        studies = {
+            phase: study
+            for phase, name in study_names.items()
+            if (study := study_named(every.get(phase, ()), name)) is not None
+        }
     except StudyStorageUnavailableError as exc:
         unreadable = exc
     winners = {
@@ -1707,26 +1710,13 @@ def read_trial_tables(
             fallback_published=latest and generation_id is None,
         )
     }
-    studies: dict[str, optuna.Study | None] = {}
-    refusals: dict[str, PhaseRefusal] = dict(pending)
-    prunings: dict[str, tuple[int, ...]] = {}
-    for phase in experiment.phases:
-        if unreadable is not None:
-            break
-        name = study_names.get(phase.name)
-        study = study_named(every[phase.name], name)
-        studies[phase.name] = study
-        if study is not None and phase.name not in refusals:
-            refusal, prunings[phase.name] = _study_diagnostics(experiment, phase, study)
-            if refusal is not None:
-                refusals[phase.name] = refusal
-    refusals = _point_children_at_refused_parents(experiment, refusals)
+    refusals, prunings = _phase_refusals(experiment, studies, pending)
     for phase in experiment.phases:
         if unreadable is not None:
             log_storage_read_failure(ledger, phase, unreadable, logger=log)
             tables.append(_trial_table(experiment, phase, [], None, available=False))
             continue
-        study = studies[phase.name]
+        study = studies.get(phase.name)
         refusal = refusals.get(phase.name)
         if study is None:
             tables.append(
