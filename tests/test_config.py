@@ -22,6 +22,7 @@ from phasesweep.config.models import (
 from phasesweep.config.search import Sampler, sampler_capability_line
 from phasesweep.evidence.models import (
     JsonEnvelopeExtractor,
+    JsonExtractor,
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
@@ -119,14 +120,59 @@ def test_evaluation_axis_defaults_and_misplacements_are_rejected():
     for axis in ("eval/loss.min", "eval/loss"):
         with pytest.raises(ValueError, match="names the metric's own series"):
             wandb.model_validate({**wandb.model_dump(), "evaluation_axis": axis})
-    for extractor in (
-        envelope.model_copy(update={"evaluation_axis": "tokens"}),
-        wandb.model_copy(update={"evaluation_axis": "eval/step"}),
+    for extractor, message in (
+        (
+            envelope.model_copy(update={"evaluation_axis": "tokens"}),
+            "only the metric extractor's evaluation_point",
+        ),
+        (
+            wandb.model_copy(update={"evaluation_axis": "eval/step"}),
+            "Configure the trainer progress axis on the W&B objective",
+        ),
     ):
-        with pytest.raises(ValueError, match="only the metric extractor's evaluation_point"):
+        with pytest.raises(ValueError, match=message):
             Constraint.model_validate(
                 {"name": "memory", "extractor": extractor.model_dump(), "max": 5}
             )
+
+
+@pytest.mark.parametrize("metric_key", ["eval/loss", "eval/loss.mean", ".min", ".max"])
+def test_wandb_merge_attempts_requires_a_named_min_or_max_series(metric_key: str) -> None:
+    """Exact summary keys require a named min/max series only when merging is enabled."""
+    exact = WandbExtractor(type="wandb", entity="e", project="p", metric_key=metric_key)
+    assert exact.merge_attempts is False
+    with pytest.raises(ValidationError, match="merge_attempts"):
+        WandbExtractor.model_validate({**exact.model_dump(), "merge_attempts": True})
+
+
+def test_an_envelope_at_a_captured_stream_fails_config_load() -> None:
+    """A ``json_envelope`` path naming a captured stream is refused: report_objective cannot write it."""
+    with pytest.raises(ValidationError, match="'stderr.log' names a captured stream"):
+        JsonEnvelopeExtractor(
+            type="json_envelope",
+            path="stderr.log",
+            objective_name="loss",
+            split="validation",
+            policy="final",
+        )
+
+
+def test_config_load_normalizes_evidence_paths_and_refuses_one_outside_the_trial(
+    tmp_path: Path,
+) -> None:
+    """Load stores ``./x.json`` as ``x.json`` and refuses a path that is absolute or has a ``..`` part."""
+    payload = make_experiment(
+        metric=Metric(extractor=JsonExtractor(type="json", path="x.json", key="loss"))
+    ).model_dump(mode="json")
+    payload["metric"]["extractor"]["path"] = "./x.json"
+    loaded = load_experiment(write_yaml(tmp_path, yaml.safe_dump(payload)))
+    assert isinstance(loaded.metric.extractor, JsonExtractor)
+    assert loaded.metric.extractor.path == "x.json"
+
+    for outside in ("/tmp/x.json", "a/../x.json"):
+        payload["metric"]["extractor"]["path"] = outside
+        with pytest.raises(ValidationError, match="trial-relative path required"):
+            load_experiment(write_yaml(tmp_path, yaml.safe_dump(payload)))
 
 
 def test_evaluation_axis_is_part_of_study_identity():
@@ -177,6 +223,66 @@ def test_wandb_query_normalizes_targets_and_collects_exact_keys():
     assert query.source.base_url == "https://api.wandb.ai"
     assert query.numeric_keys == ("eval/loss",)
     assert query.presence_keys == ("complete",)
+    assert query.merged_keys == ()
+
+
+def test_wandb_query_compiles_each_merged_numeric_key_once() -> None:
+    """Agreed numeric references share their policy and a gate can require the same key."""
+    from phasesweep.config.models import _wandb_query
+
+    objective = WandbExtractor(
+        type="wandb", entity="e", project="p", metric_key="eval/loss.min", merge_attempts=True
+    )
+    memory = WandbExtractor(
+        type="wandb", entity="e", project="p", metric_key="allocated.max", merge_attempts=True
+    )
+    exact = WandbExtractor(type="wandb", entity="e", project="p", metric_key="duration.max")
+    gate = WandbSummaryRequiredGate(
+        type="wandb_summary_required", entity="e", project="p", keys=["eval/loss.min"]
+    )
+    experiment = make_experiment(
+        metric=Metric(extractor=objective),
+        constraints=[
+            Constraint(name="loss", extractor=objective, max=1),
+            Constraint(name="memory", extractor=memory, max=5),
+            Constraint(name="duration", extractor=exact, max=10),
+        ],
+        gates=[gate],
+    )
+    query = _wandb_query(experiment, experiment.phases[0].gates)
+    assert query is not None
+    assert query.numeric_keys == ("allocated.max", "duration.max", "eval/loss.min")
+    assert query.presence_keys == ("eval/loss.min",)
+    assert query.merged_keys == ("allocated.max", "eval/loss.min")
+
+
+def test_wandb_numeric_duplicates_must_agree_on_merging_attempts() -> None:
+    """An objective and a constraint using the same key must agree on its numeric policy."""
+    objective = WandbExtractor(
+        type="wandb", entity="e", project="p", metric_key="eval/loss.min", merge_attempts=True
+    )
+    exact = WandbExtractor(type="wandb", entity="e", project="p", metric_key="eval/loss.min")
+    with pytest.raises(ValidationError, match="merge_attempts"):
+        make_experiment(
+            metric=Metric(extractor=objective),
+            constraints=[Constraint(name="loss", extractor=exact, max=1)],
+        )
+
+
+def test_wandb_merged_constraint_uses_default_axis_with_local_objective() -> None:
+    """A W&B constraint can request merging even when the objective is read locally."""
+    from phasesweep.config.models import _wandb_query
+
+    remote = WandbExtractor(
+        type="wandb", entity="e", project="p", metric_key="allocated.max", merge_attempts=True
+    )
+    experiment = make_experiment(constraints=[Constraint(name="memory", extractor=remote, max=5)])
+    query = _wandb_query(experiment, experiment.phases[0].gates)
+    assert query is not None
+    assert query.merged_keys == ("allocated.max",)
+    assert query.objective_key is None
+    assert isinstance(query.source, WandbExtractor)
+    assert query.source.evaluation_axis == "_step"
 
 
 def test_wandb_gate_query_identity_ignores_gate_list_order():
@@ -1101,12 +1207,12 @@ def test_metric_bounds_are_optional_finite_and_ordered() -> None:
     with pytest.raises(ValidationError, match="must be numbers, not booleans"):
         metric(max=True)
 
-    plain = experiment_contract_lines(make_experiment(metric=unbounded))[0]
-    bounded = experiment_contract_lines(make_experiment(metric=metric(min=0.5, max=2)))[0]
-    assert "bounds" not in plain
-    assert "bounds={'max': 2.0, 'min': 0.5}" in bounded
-    only_max = experiment_contract_lines(make_experiment(metric=metric(max=2)))[0]
-    assert "bounds={'max': 2.0}" in only_max
+    plain = str(experiment_contract_lines(make_experiment(metric=unbounded))[0])
+    bounded = str(experiment_contract_lines(make_experiment(metric=metric(min=0.5, max=2)))[0])
+    assert "max=" not in plain and "min=" not in plain
+    assert " max=2.0 min=0.5 " in bounded
+    only_max = str(experiment_contract_lines(make_experiment(metric=metric(max=2)))[0])
+    assert " max=2.0 " in only_max and "min=" not in only_max
 
 
 _LOG_EXTRACTOR: JsonObject = {"type": "log_regex", "pattern": r"m=(?P<value>[0-9.]+)"}

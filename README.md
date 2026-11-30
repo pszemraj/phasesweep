@@ -25,7 +25,7 @@ phasesweep init                           # writes starter.yaml without overwrit
 phasesweep validate starter.yaml          # checks the config without launching work
 phasesweep run starter.yaml               # runs the four trials
 phasesweep status starter.yaml --trials   # lists every recorded trial and marks each winner
-phasesweep show-winners starter.yaml      # prints each phase's full winner record
+phasesweep show-winners starter.yaml      # prints each phase's winner and the path to its full record
 ```
 
 The starter compares two depths, then two learning rates. `status --trials` then prints (the generation and attempt IDs and the durations vary):
@@ -39,14 +39,14 @@ depth: 2 of 2 trials, eval_loss (lower is better)
               1        0.5               6  COMPLETE  0.5s
   winner      0        0.3               8  COMPLETE  0.5s
   winner trial 0 directory:
-    runs/phasesweep_starter/depth/trial_00000__generation_344606b50f8940bd8b81f4ae3e838bd4__attempt_d5a3153f2a1049998f24289fa2136e7d
+    runs/phasesweep_starter/depth/trial_00000__d5a3153f2a1049998f24289fa2136e7d
 
 learning_rate: 2 of 2 trials, eval_loss (lower is better)
           trial  eval_loss  optimizer.lr  state     time
               1   0.413822        0.0001  COMPLETE  0.5s
   winner      0        0.3        0.0003  COMPLETE  0.5s
   winner trial 0 directory:
-    runs/phasesweep_starter/learning_rate/trial_00000__generation_344606b50f8940bd8b81f4ae3e838bd4__attempt_e762c86f3ffa4f6a95bcfc07fc77388b
+    runs/phasesweep_starter/learning_rate/trial_00000__e762c86f3ffa4f6a95bcfc07fc77388b
 ```
 
 The depth winner's `model.n_layers: 8` becomes a fixed input to every learning-rate trial: phases inherit parameter values, not weights. The complete [starter YAML](https://github.com/pszemraj/phasesweep/blob/main/src/phasesweep/templates/starter.yaml) and [phase composition guide](https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#phase-composition) explain the configuration and its tradeoffs.

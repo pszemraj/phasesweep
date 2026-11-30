@@ -223,6 +223,7 @@ def _catalog_path_errors(label: str) -> Iterator[None]:
 
     :param str label: Catalog field or entry whose paths are being loaded.
     :raises CatalogError: If a configured path cannot be resolved or accessed.
+    :return Iterator[None]: Context for accessing catalog paths.
     """
     try:
         yield

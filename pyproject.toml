@@ -43,7 +43,7 @@ dependencies = [
 
 [project.optional-dependencies]
 wandb = ["wandb>=0.28,<0.29"]
-mlflow = ["mlflow-skinny>=3.17,<3.18"]
+mlflow = ["mlflow-skinny>=3.17,<4"]
 mcp = ["mcp>=1.27,<1.28"]
 dev = [
     "hydra-core>=1.3,<1.4",
@@ -158,5 +158,5 @@ markers = [
     "live: tests that use real host hardware or a live external service; explicit opt-in with -m live",
     "signals_own_pid: tests that signal pytest's own PID on purpose; lifts that one target from the runner signal guard in tests/conftest.py",
     "integration: slow tests with real process management, durable recovery workflows, or backend integration; excluded from the fast review tier; classification is documented in docs/development.md",
-    "contract: test modules that pin a cross-module contract; the commit hook and CI run them with -m 'contract and not live'",
+    "contract: tests that pin a cross-module contract; the commit hook and CI run them with -m 'contract and not live'",
 ]

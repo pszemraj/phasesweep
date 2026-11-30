@@ -11,12 +11,13 @@ import importlib
 import json
 import math
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal, NamedTuple, Protocol, TypedDict
 
-from phasesweep.runtime.json import finite_nonnegative, json_text, json_text_list
+from phasesweep.evidence.history import merge_attempt_histories
+from phasesweep.runtime.json import JsonObject, finite_nonnegative, json_text, json_text_list
 from phasesweep.runtime.remote_worker import report_reserve, run_worker
 
 _HistoryRead = Literal["settled", "lagging", "retry"]
@@ -24,10 +25,6 @@ _HistoryRead = Literal["settled", "lagging", "retry"]
 transient failure worth another read."""
 
 _RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
-# How long the public API may lag a run it already reports finished: a summary
-# still missing required keys, or history behind the summary. Complete history
-# reads may use the remaining deadline.
-_FINISH_SETTLE_SECONDS = 30.0
 _HISTORY_RETRY_SECONDS = 2.0
 # Server row cap for unsampled history requests and scan pages.
 _HISTORY_SAMPLES = 10_000
@@ -36,15 +33,25 @@ _HISTORY_SAMPLES = 10_000
 # still in flight at the polling deadline ends within about a second of it, and the report
 # follows in what remains.
 _REPORT_SECONDS = 2.0
+# States only a closed session leaves, so the run holds every row the session logged.
+_CLOSED_STATES = frozenset({"finished", "failed", "killed", "preempted"})
+
+
+class WandbRunAddress(TypedDict):
+    """An earlier attempt's W&B run: the destination that attempt recorded, and its ID."""
+
+    base_url: str
+    entity: str
+    project: str
+    run_id: str
 
 
 @dataclass(eq=False)
 class WandbPollTimeout(TimeoutError):
     """The complete worker exhausted its summary visibility budget.
 
-    ``reached`` says whether the last poll got an answer about the run: a run seen but
-    never finished, or finished without its keys, is a verdict on the trial, while polls
-    that all failed in transport or setup say nothing about it.
+    ``reached`` says whether the last poll got a usable answer about the run. A transport
+    failure or a finished run whose summary is still being ingested leaves the read pending.
     """
 
     run_id: str
@@ -69,6 +76,17 @@ class WandbRunTerminalError(RuntimeError):
 
 
 @dataclass(eq=False)
+class WandbNothingToScoreError(RuntimeError):
+    """At the poll deadline a rerun's run and its trial's earlier runs leave no result to score.
+
+    ``cause`` is a predicate for the rerun's run, saying what it and the earlier runs show.
+    """
+
+    run_id: str
+    cause: str
+
+
+@dataclass(eq=False)
 class WandbSetupError(RuntimeError):
     """W&B rejected authentication or client configuration permanently."""
 
@@ -78,11 +96,24 @@ class WandbSetupError(RuntimeError):
 
 @dataclass(eq=False)
 class WandbMissingKeysError(RuntimeError):
-    """The finished run's summary still lacked required keys after the settle window."""
+    """The finished run's summary still lacked required keys at the deadline."""
 
     run_id: str
     missing: list[str]
     available: list[str]
+    waited_seconds: float
+
+
+class _RetainedHistoryError(ValueError):
+    """A run's series rows cannot be placed on the trainer's evaluation axis."""
+
+
+class _NoAnswer(RuntimeError):
+    """A lookup failed transiently, so the poll got no answer about the run."""
+
+
+class _PastDeadline(Exception):
+    """The polling deadline passed before a lookup could start."""
 
 
 WANDB_SDK_MISSING = 'W&B evidence requires the optional SDK: pip install "phasesweep[wandb]".'
@@ -183,13 +214,19 @@ def _error_detail(exc: Exception) -> str:
 
 
 def _is_missing_run_error(exc: Exception) -> bool:
-    """Recognize the public API's absent-run ValueError through SDK wrappers.
+    """Recognize the public API's absent-run answer by its message.
+
+    The SDK raises a ``ValueError`` and its error wrapper re-raises it as a ``CommError``
+    with the same message, keeping the original as the cause; either one in the chain
+    is the answer.
 
     :param Exception exc: Error raised by an exact ``Api.run`` lookup.
     :return bool: Whether W&B reported that the requested run could not be found.
     """
+    from wandb.errors import CommError
+
     return any(
-        isinstance(error, ValueError) and str(error).startswith("Could not find run ")
+        isinstance(error, (ValueError, CommError)) and str(error).startswith("Could not find run ")
         for error in _error_chain(exc)
     )
 
@@ -200,36 +237,54 @@ def poll_wandb_summary(
     entity: str,
     project: str,
     run_id: str,
-    trial_dir: Path,
+    attempt_id: str,
+    attempt_dir: Path,
     poll_seconds: float,
     timeout_seconds: float,
     required_keys: Iterable[str] = (),
+    merged_keys: Iterable[str] = (),
     presence_keys: Iterable[str] = (),
+    objective_key: str | None = None,
+    earlier: Sequence[WandbRunAddress] = (),
+    evaluation_axis: str = "_step",
     environment: Mapping[str, str] | None = None,
     deadline: float | None = None,
-) -> dict[str, Any]:
+) -> JsonObject:
     """Capture requested evidence after confirmed trainer cleanup.
+
+    The capture is assembled from the attempt's run and its trial's earlier runs by the rules
+    of :func:`_poll_wandb_summary`. It carries ``deadline_verdict`` when it was decided at the
+    poll's deadline, and ``earlier_attempt``, the run ID, when an earlier run scored it.
 
     :param str base_url: Normalized W&B API endpoint.
     :param str entity: W&B entity that owns the project.
     :param str project: W&B project containing the run.
-    :param str run_id: Immutable attempt ID, also used by process recovery.
-    :param Path trial_dir: Existing attempt directory and durable process slot.
+    :param str run_id: The attempt's own W&B run.
+    :param str attempt_id: Attempt whose process slot runs the reader.
+    :param Path attempt_dir: Existing attempt directory and durable process slot.
     :param float poll_seconds: Delay between summary polls.
     :param float timeout_seconds: Visibility budget for the whole capture.
     :param Iterable[str] required_keys: Numeric keys required before accepting a capture.
+    :param Iterable[str] merged_keys: Numeric min/max keys to reduce across attempts.
     :param Iterable[str] presence_keys: Keys whose presence is recorded without their values.
+    :param str | None objective_key: The objective's summary key when W&B supplies the
+        objective, defaults to None.
+    :param Sequence[WandbRunAddress] earlier: The runs of the earlier attempts that trained
+        in the attempt's directory, oldest first; empty for a first attempt.
+    :param str evaluation_axis: Trainer progress key shared by the configured cross-attempt reductions.
     :param Mapping[str, str] | None environment: Actual composed trainer environment.
     :param float | None deadline: Absolute deadline including worker startup.
-    :return dict[str, Any]: Numeric values, present keys, and retrieval time.
+    :return JsonObject: Numeric values, present keys, and retrieval time.
     :raises WandbPollTimeout: Startup, SDK work, or visibility exceeded the budget; it was
-        reached only when the worker reports that its last poll got an answer about the run.
+        reached only when the worker reports that its last poll got a usable answer.
     :raises WandbRunMissingError: The final lookup at the deadline found no matching run.
+    :raises WandbNothingToScoreError: At the deadline a rerun's run and its trial's earlier
+        runs leave no result to score.
     :raises WandbSetupError: Authentication or setup was denied.
     :raises WandbRunTerminalError: The expected run terminated unsuccessfully.
-    :raises WandbMissingKeysError: The finished run's summary still lacked
-        required keys once the settle window passed.
-    :raises ValueError: A requested scalar is invalid.
+    :raises WandbMissingKeysError: At the deadline the finished run's summary still lacked
+        required keys.
+    :raises ValueError: A requested scalar is invalid or a configured reduction has no retained row.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
     """
     deadline = min(
@@ -247,7 +302,11 @@ def poll_wandb_summary(
             "poll_seconds": poll_seconds,
             "timeout_seconds": timeout_seconds,
             "required_keys": list(required_keys),
+            "merged_keys": list(merged_keys),
             "presence_keys": list(presence_keys),
+            "objective_key": objective_key,
+            "earlier": [dict(address) for address in earlier],
+            "evaluation_axis": evaluation_axis,
             "deadline": deadline,
         },
         Path(__file__).resolve(),
@@ -262,10 +321,11 @@ def poll_wandb_summary(
                 "import_error",
                 "timeout",
                 "run_missing",
+                "nothing_to_score",
             }
         ),
-        run_id=run_id,
-        trial_dir=trial_dir,
+        run_id=attempt_id,
+        attempt_dir=attempt_dir,
         environment=environment,
         deadline=deadline,
     )
@@ -276,14 +336,17 @@ def poll_wandb_summary(
         raise WandbRunTerminalError(run_id, json_text(response, "state"))
     if response.get("status") == "run_missing":
         raise WandbRunMissingError(run_id)
+    if response.get("status") == "nothing_to_score":
+        raise WandbNothingToScoreError(run_id, json_text(response, "cause"))
+    waited = finite_nonnegative(response.get("waited_seconds"))
     if response.get("status") == "missing_keys":
         missing = json_text_list(response.get("missing"))
         available = json_text_list(response.get("available"))
-        if missing is None or available is None:
+        if missing is None or available is None or waited is None:
             raise RuntimeError(
-                f"W&B evidence worker returned a malformed missing-keys report for attempt {run_id!r}."
+                f"W&B evidence worker returned a malformed missing-keys report for attempt {attempt_id!r}."
             )
-        raise WandbMissingKeysError(run_id, missing, available)
+        raise WandbMissingKeysError(run_id, missing, available, float(waited))
     if response.get("status") == "invalid_evidence":
         raise ValueError(response["cause"])
     if response.get("status") == "import_error":
@@ -301,13 +364,13 @@ def poll_wandb_summary(
             )
         diagnostic = f" Diagnostic preserved at {diagnostic_path}." if diagnostic_path else ""
         raise RuntimeError(
-            f"W&B evidence worker failed for attempt {run_id!r} (exit {result.return_code})."
+            f"W&B evidence worker failed for attempt {attempt_id!r} (exit {result.return_code})."
             f"{diagnostic}"
         )
     capture = response["capture"]
     if not isinstance(capture, dict):
         raise RuntimeError(
-            f"W&B evidence worker returned a malformed capture for attempt {run_id!r}."
+            f"W&B evidence worker returned a malformed capture for attempt {attempt_id!r}."
         )
     return capture
 
@@ -318,7 +381,8 @@ def locate_wandb_position(
     entity: str,
     project: str,
     run_id: str,
-    trial_dir: Path,
+    attempt_id: str,
+    attempt_dir: Path,
     poll_seconds: float,
     timeout_seconds: float,
     metric_key: str,
@@ -334,8 +398,9 @@ def locate_wandb_position(
     :param str base_url: Normalized W&B API endpoint.
     :param str entity: W&B entity that owns the project.
     :param str project: W&B project containing the run.
-    :param str run_id: Immutable attempt ID, also used by process recovery.
-    :param Path trial_dir: Existing attempt directory and durable process slot.
+    :param str run_id: The W&B run whose summary supplied the objective.
+    :param str attempt_id: Attempt whose process slot runs the reader.
+    :param Path attempt_dir: Existing attempt directory and durable process slot.
     :param float poll_seconds: Summary poll interval, the delay between
         history reads up to ``_HISTORY_RETRY_SECONDS``.
     :param float timeout_seconds: Budget for the whole read.
@@ -369,8 +434,8 @@ def locate_wandb_position(
         Path(__file__).resolve(),
         "wandb",
         statuses=frozenset({"position", "import_error"}),
-        run_id=run_id,
-        trial_dir=trial_dir,
+        run_id=attempt_id,
+        attempt_dir=attempt_dir,
         environment=environment,
         deadline=deadline,
     )
@@ -380,8 +445,7 @@ def locate_wandb_position(
 
 
 def _history_position(
-    run: Any,
-    summary: Mapping[str, Any],
+    run: _LoadableRun,
     *,
     metric_key: str,
     axis: str,
@@ -395,13 +459,20 @@ def _history_position(
     neighbors or a malformed final row disqualify this fallback. Recognized
     aggregate suffixes use the underlying series' final position.
 
-    History is lagging until its index reaches the summary step and all counted
-    series rows are read. The axis must be logged alongside the metric. Transient
-    read failures and deadline expiry request retry; other failures settle with
-    no position. The captured objective is never changed.
+    The rows decide, not the index: W&B's index lists an aggregate summary key such as
+    ``eval/loss.min`` that no row carries, and its per-key counts are not row counts. So
+    rows are checked for ``metric_key`` first, independently of the axis when the key
+    looks like an aggregate. Use the head of an aggregate only when no row carries
+    the literal key. Positions come from rows that carry the series with its axis.
+    The summary and the history index are read from the same fresh load of the run on
+    every call, so a retry never reuses an earlier answer. History is lagging while
+    that summary is still empty or its index is behind the summary's ``_step``, which the
+    summary capture has normally already waited out; a populated summary without a
+    ``_step``, an axis the index does not list, or a series no row carries, settles with
+    no position at once. Transient read failures and deadline expiry request retry;
+    other failures settle with no position. The captured objective is never changed.
 
-    :param Any run: Finished public-API run.
-    :param Mapping[str, Any] summary: Its decoded summary.
+    :param _LoadableRun run: Finished public-API run.
     :param str metric_key: Configured objective summary key.
     :param str axis: History key marking where the metric was measured.
     :param float value: Captured objective value.
@@ -412,41 +483,52 @@ def _history_position(
     """
     from phasesweep.evidence.evaluation import json_float
 
-    last_step = finite_nonnegative(summary.get("_step"))
-    if last_step is None:
-        return "settled", None
     head, dot, aggregation = metric_key.rpartition(".")
     position: int | float | None = None
     try:
         run.load(force=True)
-        index = run.history_keys
-        if index["lastStep"] < last_step:
+        summary = run.summary_metrics
+        if not summary:
             return "lagging", None
-        logged_keys = index["keys"]
-        if metric_key in logged_keys:
-            series = metric_key
-        elif dot and aggregation in {"min", "max", "mean", "last", "first"} and head in logged_keys:
-            series = head
-        else:
+        last_step = finite_nonnegative(summary.get("_step"))
+        if last_step is None:
             return "settled", None
-        count = sum(entry["count"] for entry in logged_keys[series]["typeCounts"])
-        # Below-cap requests return the complete series; longer series require scan pages.
-        keys = [series, axis]
-        if count < _HISTORY_SAMPLES:
-            rows = run.history(keys=keys, samples=_HISTORY_SAMPLES, pandas=False)
-        else:
-            rows = run.scan_history(keys=keys, page_size=_HISTORY_SAMPLES, use_cache=False)
-        read = 0
+        indexed = _last_history_step(run)
+        if indexed is None or indexed < last_step:
+            return "lagging", None
+        # _last_history_step found an index whose keys are a mapping.
+        index = getattr(run, "history_keys", None)
+        logged_keys = index.get("keys") if isinstance(index, Mapping) else None
+        if not isinstance(logged_keys, Mapping) or axis not in logged_keys:
+            return "settled", None
+        candidates = [metric_key]
+        if dot and aggregation in {"min", "max", "mean", "last", "first"}:
+            candidates.append(head)
+        series = ""
+        rows: list[Mapping[str, object]] = []
+        for candidate in candidates:
+            if candidate not in logged_keys:
+                continue
+            literal: bool | None = False
+            if candidate == metric_key and len(candidates) > 1 and axis != "_step":
+                literal = _contains_series(run, candidate, last_step=last_step, deadline=deadline)
+                if literal is None:
+                    return "retry", None
+                if not literal:
+                    continue
+            read = _read_series(run, [candidate, axis], last_step=last_step, deadline=deadline)
+            if read is None:
+                return "retry", None
+            if read or literal:
+                series, rows = candidate, read
+                break
+        if not rows:
+            return "settled", None
         exact_match = False
         neighbors: set[float] = set()
         final_value: float | None = None
         final_position: int | float | None = None
         for row in rows:
-            if time.monotonic() >= deadline:
-                return "retry", None
-            if series not in row:
-                continue
-            read += 1
             if series != metric_key:
                 position = finite_nonnegative(row.get(axis))
                 continue
@@ -464,13 +546,380 @@ def _history_position(
                 position = final_position
             elif math.nextafter(value, logged) == logged:
                 neighbors.add(logged)
-        if read < count:
-            return "lagging", None
         if not exact_match and len(neighbors) == 1 and final_value in neighbors:
             position = final_position
     except Exception as exc:
         return ("retry" if _is_retryable_setup_error(exc) else "settled"), None
     return "settled", position
+
+
+class _HistoryReader(Protocol):
+    """The public-API run's two history reads."""
+
+    def history(
+        self, *, keys: list[str], samples: int, pandas: bool
+    ) -> Iterable[Mapping[str, object]]:
+        """Return a sample of rows logging every key in ``keys``."""
+        ...
+
+    def scan_history(
+        self, *, keys: list[str], page_size: int, use_cache: bool
+    ) -> Iterable[Mapping[str, object]]:
+        """Return every row logging every key in ``keys``, in pages."""
+        ...
+
+
+def _read_series(
+    run: _HistoryReader,
+    keys: list[str],
+    *,
+    last_step: int | float,
+    deadline: float,
+) -> list[Mapping[str, object]] | None:
+    """Read the history rows that log the requested keys.
+
+    A run has at most ``last_step + 1`` rows, so below the server's sample cap the
+    sampled call returns them all and longer histories are scanned in pages. W&B has
+    served scanned rows before sampled ones, so an empty sampled read is scanned once.
+
+    :param _HistoryReader run: Finished public-API run.
+    :param list[str] keys: History keys to read, metric series first.
+    :param int | float last_step: The summary's ``_step``, the last row's step.
+    :param float deadline: ``time.monotonic()`` time at which the read gives up.
+    :return list[Mapping[str, object]] | None: The rows carrying the series, or ``None``
+        when the deadline passed mid-read.
+    """
+    series = keys[0]
+    rows: list[Mapping[str, object]] = []
+    if last_step + 1 < _HISTORY_SAMPLES:
+        for row in run.history(keys=keys, samples=_HISTORY_SAMPLES, pandas=False):
+            if time.monotonic() >= deadline:
+                return None
+            if series in row:
+                rows.append(row)
+        if rows:
+            return rows
+    for row in run.scan_history(keys=keys, page_size=_HISTORY_SAMPLES, use_cache=False):
+        if time.monotonic() >= deadline:
+            return None
+        if series in row:
+            rows.append(row)
+    return rows
+
+
+def _contains_series(
+    run: _HistoryReader, key: str, *, last_step: int | float, deadline: float
+) -> bool | None:
+    """Check the exact series without requiring an evaluation axis on the same row.
+
+    :param _HistoryReader run: Finished public-API run.
+    :param str key: Literal history key, potentially also a summary key.
+    :param int | float last_step: The summary's last W&B history step.
+    :param float deadline: Monotonic deadline for history queries.
+    :return bool | None: Whether a row carries the series, or ``None`` after deadline.
+    """
+    rows = _read_series(run, [key, "_step"], last_step=last_step, deadline=deadline)
+    return None if rows is None else any(row.get(key) is not None for row in rows)
+
+
+class _Run(_HistoryReader, Protocol):
+    """The public-API run fields the summary reader uses."""
+
+    @property
+    def state(self) -> str:
+        """Return the run's state, such as ``running`` or ``finished``."""
+        ...
+
+    @property
+    def summary_metrics(self) -> Mapping[str, object]:
+        """Return the run's decoded summary."""
+        ...
+
+
+class _LoadableRun(_Run, Protocol):
+    """A public-API run that can fetch its state, summary and history index again."""
+
+    def load(self, force: bool = False) -> object:
+        """Fetch the run's attributes from the service again."""
+        ...
+
+
+class _Api(Protocol):
+    """The public-API client's exact run lookup."""
+
+    def run(self, path: str) -> _Run:
+        """Return the run at ``entity/project/run_id``."""
+        ...
+
+
+class _Scored(NamedTuple):
+    """What a scoring run and the trial's runs before it supply."""
+
+    values: dict[str, float]
+    present: list[str]
+    # Required keys no run holds, and keys taken from an earlier run's summary.
+    missing: list[str]
+    borrowed: list[str]
+
+
+def _metric_number(value: object, key: str) -> float:
+    """Decode a W&B number, including the SDK's string encoding of non-finite values.
+
+    :param object value: Summary or history value.
+    :param str key: Metric name for an invalid-value error.
+    :raises ValueError: The value is not numeric.
+    :return float: The recorded number.
+    """
+    from phasesweep.evidence.evaluation import json_float
+
+    if isinstance(value, str) and value in {"NaN", "Infinity", "-Infinity"}:
+        return float(value)
+    return json_float(value, label=key)
+
+
+def _finite_metric(metrics: Mapping[str, object], key: str) -> float | None:
+    """Return a finite numeric metric from a summary or a history row.
+
+    :param Mapping[str, object] metrics: W&B summary or history row.
+    :param str key: Metric key.
+    :return float | None: The value when it exists and is a finite number.
+    """
+    if key not in metrics:
+        return None
+    try:
+        value = _metric_number(metrics[key], key)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _attempt_series(
+    rows: Sequence[Mapping[str, object]], series: str, axis: str
+) -> list[tuple[int | float, float]]:
+    """Place measurements on the trainer axis in W&B logging order.
+
+    :param Sequence[Mapping[str, object]] rows: The run's history rows.
+    :param str series: History key underlying the configured min or max.
+    :param str axis: Trainer's progress key.
+    :return list[tuple[int | float, float]]: Trainer progress and measured value per row.
+    :raises _RetainedHistoryError: The run measured the series but never logged the axis.
+    """
+    # Before a trainer first logs its axis, its measurements belong to that first position.
+    progress = next(
+        (value for row in rows if (value := finite_nonnegative(row.get(axis))) is not None), None
+    )
+    points = []
+    for row in rows:
+        if (value := finite_nonnegative(row.get(axis))) is not None:
+            progress = value
+        if series not in row:
+            continue
+        try:
+            metric = _metric_number(row[series], series)
+        except ValueError:
+            continue
+        if progress is None:
+            raise _RetainedHistoryError(
+                f"W&B metric {series!r} has rows in a run that never logged {axis!r}, so the "
+                "attempts' histories cannot be merged. Set metric.extractor.evaluation_axis to "
+                "a key every attempt logs."
+            )
+        points.append((progress, metric))
+    return points
+
+
+def _merged_extrema(
+    runs: Sequence[_Run],
+    keys: tuple[str, ...],
+    *,
+    axis: str,
+    histories: Sequence[list[dict[str, object]]],
+) -> dict[str, float]:
+    """Reduce explicitly selected extrema over checkpoint attempts.
+
+    :param Sequence[_Run] runs: The trial's runs through the scoring run, oldest first.
+    :param tuple[str, ...] keys: Configured min/max keys, each present in at least one summary.
+    :param str axis: Trainer progress key, or ``_step`` to reduce the per-run summaries.
+    :param Sequence[list[dict[str, object]]] histories: Rows for each run in order on a trainer axis.
+    :return dict[str, float]: Reduced extrema keyed by their exact summary names.
+    :raises _RetainedHistoryError: A series cannot be placed on the axis or has no finite observation.
+    """
+    reduced: dict[str, float] = {}
+    if axis == "_step":
+        for key in keys:
+            reduce = min if key.endswith(".min") else max
+            numbers = (_finite_metric(run.summary_metrics, key) for run in runs)
+            reduced[key] = reduce(n for n in numbers if n is not None)
+        return reduced
+
+    retained: dict[str, list[float]] = {}
+    for key in keys:
+        series = key.rsplit(".", 1)[0]
+        if series not in retained:
+            points = [_attempt_series(rows, series, axis) for rows in histories]
+            retained[series] = [n for n in merge_attempt_histories(points) if math.isfinite(n)]
+        if not retained[series]:
+            raise _RetainedHistoryError(
+                f"W&B metric {key!r} has no finite observation in the retained history."
+            )
+        reduce = min if key.endswith(".min") else max
+        reduced[key] = reduce(retained[series])
+    return reduced
+
+
+def _read_history(run: _Run, *, fields: set[str], deadline: float) -> list[dict[str, object]]:
+    """Read the fields for every aggregate from one scan and confirm a closed run's coverage.
+
+    W&B filters keyed scans to rows containing the requested keys. Reading whole rows
+    keeps a metric with the progress logged beside it, also when the two occur separately.
+    An empty field set checks coverage alone, with the same unkeyed scan: W&B serves no
+    rows of many settled runs to a scan keyed on ``_step`` alone.
+
+    :param _Run run: W&B run as fetched with its summary and history index.
+    :param set[str] fields: Series, literal summary names and trainer axis to keep.
+    :param float deadline: Monotonic deadline for the scan.
+    :return list[dict[str, object]]: Rows carrying any of the requested fields, in order.
+    :raises _NoAnswer: The scan of a closed run does not cover its reported history.
+    :raises TimeoutError: The history read exceeded the deadline.
+    """
+    if time.monotonic() >= deadline:
+        raise TimeoutError("W&B history read expired.")
+    served = 0
+    last_step = None
+    rows = []
+    for row in run.scan_history(keys=[], page_size=_HISTORY_SAMPLES, use_cache=False):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("W&B history read expired.")
+        served += 1
+        last_step = row.get("_step")
+        if fields and finite_nonnegative(last_step) is not None:
+            kept = {key: row[key] for key in fields if row.get(key) is not None}
+            if kept:
+                rows.append(kept)
+    if time.monotonic() >= deadline:
+        raise TimeoutError("W&B history read expired.")
+    if run.state in _CLOSED_STATES:
+        indexed = _last_history_step(run)
+        expected: int | float | None = _row_count(run)
+        if expected is None:
+            if indexed is None:
+                raise _NoAnswer("W&B has not reported the run's history row count or last step.")
+            # Without a count, only a row at every possible step proves coverage.
+            expected = indexed + 1
+        if served != expected or last_step != indexed:
+            detail = f" while reading {', '.join(sorted(fields))}" if fields else ""
+            raise _NoAnswer(
+                f"W&B serves {served} history rows through step {last_step!r}; "
+                f"the run lookup requires {expected} rows through step {indexed!r}{detail}."
+            )
+    return rows
+
+
+def _score_summaries(
+    runs: Sequence[_Run],
+    *,
+    required: tuple[str, ...],
+    presence: tuple[str, ...],
+    history_keys: tuple[str, ...],
+) -> _Scored:
+    """Read the required values from a scoring run's summary and the trial's runs before it.
+
+    A required key the scoring run's summary lacks comes from the newest earlier summary that
+    holds it, whatever that run's state. A trainer may log a value only on a fresh start.
+
+    :param Sequence[_Run] runs: The trial's runs through the scoring run, oldest first.
+    :param tuple[str, ...] required: Numeric keys the capture requires.
+    :param tuple[str, ...] presence: Keys whose presence is recorded.
+    :param tuple[str, ...] history_keys: Keys whose values come from retained history.
+    :return _Scored: The values, present keys, and keys missing or borrowed.
+    :raises ValueError: A required value is not numeric or a directly scored value is non-finite.
+    """
+    values: dict[str, float] = {}
+    missing: list[str] = []
+    borrowed: list[str] = []
+    for key in required:
+        source_index = next(
+            (i for i in reversed(range(len(runs))) if key in runs[i].summary_metrics), None
+        )
+        if source_index is None:
+            missing.append(key)
+            continue
+        if source_index < len(runs) - 1:
+            borrowed.append(key)
+        value = _metric_number(runs[source_index].summary_metrics[key], key)
+        if key not in history_keys:
+            if not math.isfinite(value):
+                raise ValueError(f"W&B metric {key!r} is non-finite.")
+            values[key] = value
+    present = sorted(key for key in presence if any(key in run.summary_metrics for run in runs))
+    return _Scored(values, present, missing, borrowed)
+
+
+def _lookup(clients: dict[str, _Api], address: WandbRunAddress, deadline: float) -> _Run | None:
+    """Look a run up with this poll's client for its endpoint.
+
+    Every poll builds new clients, because a client keeps the run it first fetched.
+
+    :param dict[str, _Api] clients: This poll's clients by endpoint, extended in place.
+    :param WandbRunAddress address: The run's endpoint, entity, project and ID.
+    :param float deadline: ``time.monotonic()`` time after which no lookup starts.
+    :raises _PastDeadline: The deadline passed before the lookup could start.
+    :raises WandbSetupError: W&B refused authentication or the client configuration.
+    :raises _NoAnswer: Building the client or the lookup failed transiently.
+    :return _Run | None: The run, or ``None`` when W&B answered that it does not exist.
+    """
+    from wandb.apis.public import Api
+    from wandb.errors import AuthenticationError, UsageError
+
+    run_id = address["run_id"]
+    api = clients.get(address["base_url"])
+    if api is None:
+        if time.monotonic() >= deadline:
+            raise _PastDeadline
+        try:
+            api = Api(
+                overrides={"base_url": address["base_url"]},
+                timeout=max(1, math.ceil(deadline - time.monotonic())),
+            )
+        except Exception as exc:
+            if not _is_retryable_setup_error(exc):
+                raise WandbSetupError(run_id, _error_detail(exc)) from exc
+            raise _NoAnswer(_error_detail(exc)) from exc
+        clients[address["base_url"]] = api
+    if time.monotonic() >= deadline:
+        raise _PastDeadline
+    try:
+        return api.run(f"{address['entity']}/{address['project']}/{run_id}")
+    except Exception as exc:
+        if any(_http_status(error) in {400, 401, 403, 422} for error in _error_chain(exc)) or (
+            isinstance(exc, (AuthenticationError, UsageError))
+            and not _is_retryable_setup_error(exc)
+        ):
+            raise WandbSetupError(run_id, _error_detail(exc)) from exc
+        # "No such run" answers the lookup; any other failure leaves it unanswered.
+        if _is_missing_run_error(exc):
+            return None
+        raise _NoAnswer(_error_detail(exc)) from exc
+
+
+def _answer_key(run: _Run | None) -> str | None:
+    """Snapshot one lookup so later polls can tell whether its evidence changed.
+
+    :param _Run | None run: The run returned by the lookup, or None for a missing run.
+    :return str | None: The run's state, row count, indexed step and summary, or None.
+    """
+    if run is None:
+        return None
+    return json.dumps(
+        [
+            run.state,
+            _row_count(run),
+            _last_history_step(run),
+            dict(run.summary_metrics),
+        ],
+        sort_keys=True,
+        default=str,
+    )
 
 
 def _poll_wandb_summary(
@@ -482,116 +931,404 @@ def _poll_wandb_summary(
     poll_seconds: float,
     timeout_seconds: float,
     required_keys: Iterable[str] = (),
+    merged_keys: Iterable[str] = (),
     presence_keys: Iterable[str] = (),
+    objective_key: str | None = None,
+    earlier: Sequence[WandbRunAddress] = (),
+    evaluation_axis: str = "_step",
     deadline: float | None = None,
-) -> dict[str, Any]:
-    """Poll an exact run using refreshed SDK clients within the parent's deadline.
+) -> dict[str, object]:
+    """Poll an attempt's run, and its trial's earlier runs, within the parent's deadline.
 
-    No lookup starts after the deadline, but the answer to one in flight is used. A finished
-    summary may still gain values while the public API catches up,
-    so a finished summary can establish missing required keys only once
-    ``_FINISH_SETTLE_SECONDS`` have passed since the first finished read that
-    lacked them. An unanswered poll at that boundary keeps polling until the
-    tracker answers or the deadline arrives.
+    No lookup starts after the deadline, but the answer to one in flight is used. The public
+    API can report a run ``finished`` before it serves the history index or the summary, and
+    the summary may take minutes to arrive, so nothing short of the deadline establishes that
+    a finished summary lacks a key. A summary counts only once it is as far as the history the
+    same answer reports, including the number of rows served, so a half-ingested one is never
+    captured.
+
+    Every attempt logs to a run of its own. A rerun continues its trial's earlier attempts
+    from their checkpoint in the same directory, so its result is assembled from its run and
+    their runs (``earlier``, oldest first, skipping any W&B does not hold):
+
+    1. The rerun's finished run, its summary matching its history and holding the objective,
+       scores the trial. A required key that summary still lacks at the deadline comes from
+       the newest earlier summary that holds it (:func:`_score_summaries`).
+    2. Only explicitly selected min/max keys are reduced over the trial's runs
+       (:func:`_merged_extrema`).
+    3. A rerun's run that is missing at the deadline, or finished with zero rows and
+       no user summary key, logged nothing: its trainer found the training finished. The newest earlier
+       run then scores the trial by rules 1 and 2 over the earlier runs alone, if its session
+       closed and its summary matches its history and holds the objective, and the capture
+       carries ``earlier_attempt``. Otherwise nothing is scored, saying why. An earlier run
+       that closed with zero rows and no user summary key is skipped as a
+       missing one is. A row-less run that is ``running`` or ``crashed`` is not skipped: W&B
+       never receives what a session killed outright had not uploaded, so it cannot say
+       whether that session trained.
+    4. A rerun's finished run whose summary matches its history but lacks the objective at the
+       deadline ran without reporting it, so no earlier run scores it.
+
+    Rules 3 and 4 and a key taken from an earlier run are decided by the last complete poll,
+    provided no later lookup changed its evidence. The capture carries ``deadline_verdict``. A closed run whose
+    summary or history is unsettled leaves the read pending. An earlier run that is not
+    closed is read as W&B holds it, since a session killed outright stays ``crashed`` and
+    never uploads its remaining rows. A rerun whose own summary holds every required key
+    and needs no cross-attempt reduction reads no earlier run and returns at once. A first attempt has no
+    earlier runs and only rule 1 applies.
 
     :param str base_url: Normalized W&B API endpoint.
     :param str entity: W&B entity that owns the project.
     :param str project: W&B project containing the run.
-    :param str run_id: Exact W&B run ID to read.
+    :param str run_id: The attempt's own W&B run.
     :param float poll_seconds: Delay between summary polls.
     :param float timeout_seconds: Budget used when no ``deadline`` is given.
     :param Iterable[str] required_keys: Numeric keys required before accepting a capture.
+    :param Iterable[str] merged_keys: Numeric min/max keys to reduce across attempts.
     :param Iterable[str] presence_keys: Keys whose presence is recorded without their values.
+    :param str | None objective_key: The objective's summary key when W&B supplies the
+        objective, defaults to None.
+    :param Sequence[WandbRunAddress] earlier: The trial's earlier runs, oldest first.
+    :param str evaluation_axis: Trainer progress key shared by the configured cross-attempt reductions.
     :param float | None deadline: Absolute ``time.monotonic()`` deadline from the parent.
-    :return dict[str, Any]: Numeric values, present keys, and retrieval time.
+    :return dict[str, object]: Numeric values, present keys, and retrieval time.
     :raises WandbPollTimeout: The run did not finish with the required keys in time,
-        reached when the last poll got an answer about the run.
+        reached when the last poll got a usable answer about the run.
     :raises WandbRunMissingError: The final lookup at the deadline found no matching run.
+    :raises WandbNothingToScoreError: At the deadline a rerun's run and its trial's earlier
+        runs leave no result to score.
     :raises WandbSetupError: Authentication or setup was denied.
-    :raises WandbRunTerminalError: The expected run terminated unsuccessfully.
-    :raises WandbMissingKeysError: The finished run's summary still lacked
-        required keys once the settle window passed.
-    :raises ValueError: A requested scalar is invalid or non-finite.
+    :raises WandbRunTerminalError: The attempt's run terminated unsuccessfully.
+    :raises WandbMissingKeysError: At the deadline no run's summary held a required key.
+    :raises ValueError: A requested scalar is invalid or a series cannot be placed on the axis.
     """
-    from wandb.apis.public import Api
-    from wandb.errors import AuthenticationError, UsageError
-
-    from phasesweep.evidence.evaluation import json_float
     from phasesweep.runtime.time import utc_now_iso
 
-    deadline = time.monotonic() + timeout_seconds if deadline is None else deadline
+    started = time.monotonic()
+    deadline = started + timeout_seconds if deadline is None else deadline
     last_error: Exception | None = None
-    # Whether the latest poll got an answer about the run rather than failing in transport.
+    # Whether the latest poll got an answer that can settle the trial at the deadline.
     reached = False
-    settle_by = math.inf
+    # What the latest answered poll decides at the deadline: the keys no run held and the
+    # keys the scoring summary had, or a capture or the reason nothing is scored.
+    missing: list[str] = []
+    available: list[str] = []
+    verdict: dict[str, object] | str | None = None
     required = tuple(required_keys)
-    while time.monotonic() < deadline:
-        try:
-            api = Api(
-                overrides={"base_url": base_url},
-                timeout=max(1, math.ceil(deadline - time.monotonic())),
-            )
-        except Exception as exc:
-            if not _is_retryable_setup_error(exc):
-                raise WandbSetupError(run_id, _error_detail(exc)) from exc
-            last_error = RuntimeError(_error_detail(exc))
-            reached = False
-        else:
-            if time.monotonic() >= deadline:
-                break
-            try:
-                run = api.run(f"{entity}/{project}/{run_id}")
-            except Exception as exc:
-                if any(
-                    _http_status(error) in {400, 401, 403, 422} for error in _error_chain(exc)
-                ) or (
-                    isinstance(exc, (AuthenticationError, UsageError))
-                    and not _is_retryable_setup_error(exc)
-                ):
-                    raise WandbSetupError(run_id, _error_detail(exc)) from exc
-                # "No such run" answers the lookup; any other failure leaves it unanswered.
-                reached = _is_missing_run_error(exc)
-                last_error = (
-                    WandbRunMissingError(run_id) if reached else RuntimeError(_error_detail(exc))
+    merged = tuple(merged_keys)
+    presence = tuple(presence_keys)
+    own: WandbRunAddress = {
+        "base_url": base_url,
+        "entity": entity,
+        "project": project,
+        "run_id": run_id,
+    }
+    # The latest settled scoring and the answers it read, so unchanged runs waited on to the
+    # deadline are not read through their histories again on every poll. An unsettled one
+    # is read again, since history W&B serves late changes no answer the key sees.
+    cache: tuple[list[str | None], _Scored] | None = None
+    previous_answers: list[str | None] = []
+
+    # Once every counted row of a closed run is served, its coverage stays valid while its
+    # count and indexed step are unchanged. Summary values are still read afresh.
+    verified: dict[str, tuple[int, int | float]] = {}
+    # A coverage scan can also supply the series needed for this poll's reduction.
+    fields = (
+        {evaluation_axis, *(key.rsplit(".", 1)[0] for key in merged)}
+        if earlier and merged and evaluation_axis != "_step"
+        else set()
+    )
+    rows_by_run: dict[str, list[dict[str, object]]] = {}
+
+    def read_rows(run_id: str, run: _Run) -> list[dict[str, object]]:
+        """Reuse one history scan per run in this poll for coverage and reduction.
+
+        :param str run_id: ID used to cache the scan for this poll.
+        :param _Run run: Run as fetched with its summary and history index.
+        :return list[dict[str, object]]: Requested fields from history rows, in order.
+        :raises _NoAnswer: A closed run's scan does not cover its reported history.
+        :raises TimeoutError: The scan exceeded the deadline.
+        """
+        if run_id not in rows_by_run:
+            rows_by_run[run_id] = _read_history(run, fields=fields, deadline=deadline)
+        return rows_by_run[run_id]
+
+    def summary_matches_history(run_id: str, run: _Run) -> bool:
+        """Check the summary against the indexed step and any reported row count.
+
+        :param str run_id: ID used to track verified history coverage.
+        :param _Run run: Run as fetched with its summary and history index.
+        :return bool: Whether the summary agrees with the available history evidence.
+        :raises _NoAnswer: The required scan does not cover the reported history.
+        :raises TimeoutError: The required scan exceeded the deadline.
+        """
+        summary = run.summary_metrics
+        indexed = _last_history_step(run)
+        if not summary or finite_nonnegative(summary.get("_step")) != indexed:
+            return False
+        count = _row_count(run)
+        if count is None:
+            return True
+        if count == 0:
+            return indexed is None
+        if indexed is None or count > indexed + 1:
+            return False
+        # A single indexed row accounts for a count of one. With two or more, gaps in
+        # explicit W&B steps can let even a matching summary and index hide a missing row,
+        # so the served rows are counted. The index's own per-key counts cannot stand in:
+        # they are a type sample, two for a history of any length.
+        if count > 1 and verified.get(run_id) != (count, indexed):
+            read_rows(run_id, run)
+            verified[run_id] = (count, indexed)
+        return True
+
+    def score(
+        scoring_address: WandbRunAddress,
+        scoring: _Run,
+        older: Sequence[tuple[WandbRunAddress, _Run]],
+    ) -> _Scored:
+        """Score the trial's available evidence, reusing the result while all lookup answers match.
+
+        :param WandbRunAddress scoring_address: Address of the run that supplies the score.
+        :param _Run scoring: Run whose summary takes precedence.
+        :param Sequence[tuple[WandbRunAddress, _Run]] older: Earlier runs and their addresses, oldest first.
+        :return _Scored: Numeric values, present keys, and required keys missing or borrowed.
+        :raises _NoAnswer: Earlier evidence or a required history scan is still unsettled.
+        :raises TimeoutError: A history scan exceeded the deadline.
+        :raises ValueError: A required value is invalid or a series cannot be reduced.
+        """
+        nonlocal cache
+        if cache is not None and answers == cache[0]:
+            return cache[1]
+        for address, run in older:
+            if (
+                run.state in _CLOSED_STATES
+                and not _logged_nothing(run)
+                and not summary_matches_history(address["run_id"], run)
+            ):
+                raise _NoAnswer(
+                    "A closed earlier run's summary does not yet match its history index."
                 )
+        addressed_runs = [*older, (scoring_address, scoring)]
+        runs = [run for _, run in addressed_runs]
+        scored = _score_summaries(
+            runs,
+            required=required,
+            presence=presence,
+            history_keys=merged if older and fields else (),
+        )
+        if older and merged and not scored.missing:
+            histories = (
+                [read_rows(address["run_id"], run) for address, run in addressed_runs]
+                if fields
+                else []
+            )
+            scored.values.update(
+                _merged_extrema(runs, merged, axis=evaluation_axis, histories=histories)
+            )
+        cache = answers, scored
+        return scored
+
+    def capture(scored: _Scored) -> dict[str, object]:
+        """Snapshot the scored metrics with their retrieval timestamp.
+
+        :param _Scored scored: Scored values and keys present in the summaries.
+        :return dict[str, object]: Copied values and present keys with the UTC retrieval time.
+        """
+        return {
+            "values": dict(scored.values),
+            "present_keys": list(scored.present),
+            "retrieved_at": utc_now_iso(timespec="microseconds"),
+        }
+
+    def lookup(address: WandbRunAddress) -> _Run | None:
+        """Look up a run and record its answer for comparison across polls.
+
+        :param WandbRunAddress address: Endpoint, entity, project and ID of the run.
+        :return _Run | None: The fetched run, or ``None`` when W&B reports it missing.
+        """
+        run = _lookup(clients, address, deadline)
+        answers.append(_answer_key(run))
+        return run
+
+    def earlier_runs() -> list[tuple[WandbRunAddress, _Run]]:
+        """Look up earlier attempts in order, skipping runs W&B reports as missing.
+
+        :return list[tuple[WandbRunAddress, _Run]]: Addresses paired with found runs, oldest first.
+        """
+        found = ((address, lookup(address)) for address in earlier)
+        return [(address, prior) for address, prior in found if prior is not None]
+
+    def judge_earlier(subject: str) -> tuple[dict[str, object] | str | None, list[str], list[str]]:
+        """Form a deadline verdict when the current run is missing or empty.
+
+        Skip empty closed runs. The newest remaining run determines whether the trial has
+        anything to score. Its summary must settle before a closed run can decide the verdict.
+
+        :param str subject: Description of the current run's absence or empty result.
+        :return tuple[dict[str, object] | str | None, list[str], list[str]]: A capture or reason nothing can be scored, or ``None`` with the missing and available keys.
+        :raises _NoAnswer: A lookup failed transiently or closed-run evidence is unsettled.
+        """
+        runs = [
+            (address, run)
+            for address, run in earlier_runs()
+            if not (run.state in _CLOSED_STATES and _logged_nothing(run))
+        ]
+        if not runs:
+            return f"{subject}, and no earlier attempt of its trial logged to a W&B run", [], []
+        address, newest = runs[-1]
+        name = f"{address['entity']}/{address['project']}/{address['run_id']}"
+        summary = newest.summary_metrics
+        if newest.state not in _CLOSED_STATES:
+            return (
+                f"{subject}, and its trial's newest earlier run {name} is {newest.state!r}, so "
+                "it may lack its session's last row",
+                [],
+                [],
+            )
+        if not summary_matches_history(address["run_id"], newest):
+            raise _NoAnswer(
+                f"The closed earlier run {name}'s summary does not yet match its history index."
+            )
+        if objective_key is not None and objective_key not in summary:
+            return (
+                f"{subject}, and its trial's newest earlier run {name} does not hold "
+                f"{objective_key!r}",
+                [],
+                [],
+            )
+        scored = score(address, newest, runs[:-1])
+        if scored.missing:
+            return None, scored.missing, sorted(summary)
+        found = {**capture(scored), "deadline_verdict": True, "earlier_attempt": address["run_id"]}
+        return found, [], []
+
+    while time.monotonic() < deadline:
+        clients: dict[str, _Api] = {}
+        # Lookup order is fixed: own run first, then earlier attempts oldest first.
+        answers: list[str | None] = []
+        poll_error: Exception | None = None
+        poll_verdict: dict[str, object] | str | None = None
+        poll_missing: list[str] = []
+        poll_available: list[str] = []
+        try:
+            run = lookup(own)
+            if run is None:
+                poll_error = WandbRunMissingError(run_id)
+                if earlier:
+                    poll_verdict, poll_missing, poll_available = judge_earlier("was not found")
             else:
-                # An answer in hand is used even when it arrived after the polling deadline:
-                # the reserve before the supervisor's deadline exists to report it.
-                last_error = None
-                reached = True
-                if run.state in {"failed", "crashed", "killed", "preempted"}:
-                    raise WandbRunTerminalError(run_id, run.state)
-                if run.state == "finished":
-                    summary = run.summary_metrics
-                    if all(key in summary for key in required):
-                        values = {}
-                        for key in required:
-                            value = json_float(summary[key], label=key)
-                            if not math.isfinite(value):
-                                raise ValueError(f"W&B metric {key!r} is non-finite.")
-                            values[key] = value
-                        return {
-                            "values": values,
-                            "present_keys": sorted(key for key in presence_keys if key in summary),
-                            "retrieved_at": utc_now_iso(timespec="microseconds"),
-                        }
-                    missing = sorted(key for key in required if key not in summary)
-                    available = sorted(summary)
-                    observed_at = time.monotonic()
-                    settle_by = min(settle_by, observed_at + _FINISH_SETTLE_SECONDS)
-                    # An earlier incomplete summary cannot establish absence while reads fail.
-                    if settle_by <= observed_at:
-                        raise WandbMissingKeysError(run_id, missing, available)
-                    last_error = RuntimeError(
-                        f"Missing required summary keys: {missing!r}; "
-                        f"available summary keys: {available!r}."
+                summary = run.summary_metrics
+                finished = run.state == "finished"
+                unreported = objective_key is not None and objective_key not in summary
+                if earlier and finished and unreported and _logged_nothing(run):
+                    poll_verdict, poll_missing, poll_available = judge_earlier(
+                        "finished without logging any rows or user summary keys"
                     )
-        now = time.monotonic()
-        wake_by = min(deadline, settle_by) if now < settle_by else deadline
-        time.sleep(min(poll_seconds, max(0.0, wake_by - now)))
+                elif finished and not summary_matches_history(run_id, run):
+                    raise _NoAnswer(
+                        "The finished run's summary is still empty."
+                        if not summary
+                        else "W&B has not served a consistent summary and history index "
+                        f"(summary _step={summary.get('_step')!r}, indexed step={_last_history_step(run)!r}, "
+                        f"history rows={_row_count(run)!r})."
+                    )
+                elif run.state in {"failed", "crashed", "killed", "preempted"}:
+                    raise WandbRunTerminalError(run_id, run.state)
+                elif finished and earlier and unreported:
+                    poll_verdict = (
+                        f"finished with logged data but without {objective_key!r}, so its "
+                        "trial's earlier runs do not score it"
+                    )
+                elif finished:
+                    needs_earlier = bool(merged) or any(
+                        key not in summary for key in (*required, *presence)
+                    )
+                    older = earlier_runs() if needs_earlier else []
+                    scored = score(own, run, older)
+                    if scored.missing:
+                        poll_missing, poll_available = scored.missing, sorted(summary)
+                    elif not scored.borrowed:
+                        return capture(scored)
+                    else:
+                        poll_verdict = {**capture(scored), "deadline_verdict": True}
+        except _PastDeadline:
+            # The last complete poll can decide only while every new answer agrees with it.
+            if reached and answers != previous_answers[: len(answers)]:
+                reached, verdict, missing = False, None, []
+                last_error = RuntimeError(
+                    "W&B evidence changed before the remaining runs could be read."
+                )
+            break
+        except (WandbSetupError, WandbRunTerminalError):
+            raise
+        except Exception as exc:
+            if not isinstance(exc, _NoAnswer) and not _is_retryable_setup_error(exc):
+                raise
+            reached, verdict, missing = False, None, []
+            last_error = RuntimeError(
+                str(exc) if isinstance(exc, _NoAnswer) else _error_detail(exc)
+            )
+        else:
+            # An answer in hand is used even when it arrived after the polling deadline: the
+            # reserve before the supervisor's deadline exists to report it.
+            reached, last_error, verdict = True, poll_error, poll_verdict
+            missing, available = poll_missing, poll_available
+            previous_answers = answers
+        rows_by_run.clear()
+        time.sleep(min(poll_seconds, max(0.0, deadline - time.monotonic())))
+    waited = time.monotonic() - started
+    if isinstance(verdict, dict):
+        return verdict
+    if isinstance(verdict, str):
+        raise WandbNothingToScoreError(run_id, verdict)
+    if reached and missing:
+        raise WandbMissingKeysError(run_id, missing, available, waited)
     if isinstance(last_error, WandbRunMissingError):
         raise last_error
     raise WandbPollTimeout(run_id, timeout_seconds, reached=reached, last_error=last_error)
+
+
+def _last_history_step(run: object) -> int | float | None:
+    """Return the last step of the history index in the same answer as the run's summary.
+
+    ``Api.run`` fetches the run's ``historyKeys`` index with its state and summary, so the
+    two describe one moment, unlike a separate ``lastHistoryStep`` query. W&B serves the
+    index after the summary, as ``null``, a ``lastStep`` of -1 or no keys, so any of
+    those reads as no indexed history.
+
+    :param object run: Public-API run.
+    :return int | float | None: The step, or ``None`` when no history is indexed.
+    """
+    index = getattr(run, "history_keys", None)
+    if not isinstance(index, Mapping):
+        return None
+    keys = index.get("keys")
+    if not isinstance(keys, Mapping) or not keys:
+        return None
+    return finite_nonnegative(index.get("lastStep"))
+
+
+def _row_count(run: object) -> int | None:
+    """Return the number of history rows the service holds for a run.
+
+    ``historyLineCount`` arrives in the same ``Api.run`` answer as the state and summary and
+    is exact within a second of a trainer's exit, while the summary and history index can
+    take half a minute, so it tells a run that logged no row from one still being ingested.
+
+    :param object run: Public-API run.
+    :return int | None: The count, or ``None`` when it is not a non-negative integer.
+    """
+    rows = getattr(run, "historyLineCount", None)
+    return rows if type(rows) is int and rows >= 0 else None
+
+
+def _logged_nothing(run: _Run) -> bool:
+    """Return whether W&B reports zero rows and only its own underscore-prefixed summary keys.
+
+    :param _Run run: The run as served in this poll.
+    :return bool: Whether the trainer logged neither history nor a summary value.
+    """
+    return _row_count(run) == 0 and all(key.startswith("_") for key in run.summary_metrics)
 
 
 def _locate_wandb_position(
@@ -608,8 +1345,9 @@ def _locate_wandb_position(
 ) -> int | float | None:
     """Read a finished run's objective position within the parent's deadline.
 
-    History has _FINISH_SETTLE_SECONDS to catch up; reads and transient retries
-    may use the rest of the deadline. Other failures return no position.
+    Lagging history and transient failures are read again until the deadline; other
+    failures return no position. The summary capture already waited for the history
+    index, so history normally settles on the first read.
 
     :param str base_url: Normalized W&B API endpoint.
     :param str entity: W&B entity that owns the project.
@@ -626,9 +1364,8 @@ def _locate_wandb_position(
     """
     from wandb.apis.public import Api
 
-    settle_by = min(deadline, time.monotonic() + _FINISH_SETTLE_SECONDS)
     interval = min(poll_seconds, _HISTORY_RETRY_SECONDS)
-    run: Any = None
+    run: _LoadableRun | None = None
     while True:
         read: _HistoryRead = "retry"
         try:
@@ -644,7 +1381,6 @@ def _locate_wandb_position(
         else:
             read, position = _history_position(
                 run,
-                run.summary_metrics,
                 metric_key=metric_key,
                 axis=axis,
                 value=value,
@@ -652,8 +1388,7 @@ def _locate_wandb_position(
             )
             if read == "settled":
                 return position
-        retry_by = settle_by if read == "lagging" else deadline
-        if time.monotonic() + interval >= retry_by:
+        if time.monotonic() + interval >= deadline:
             return None
         time.sleep(interval)
 
@@ -676,7 +1411,7 @@ def main(argv: list[str] | None = None) -> int:
     request = json.loads(args.request.read_text(encoding="utf-8"))
     task = request.pop("task")
 
-    response: dict[str, Any]
+    response: dict[str, object]
     try:
         if task == "position":
             response = {"status": "position", "value": _locate_wandb_position(**request)}
@@ -693,15 +1428,24 @@ def main(argv: list[str] | None = None) -> int:
     except WandbRunTerminalError as exc:
         response = {"status": "terminal_error", "state": exc.state}
     except WandbMissingKeysError as exc:
-        response = {"status": "missing_keys", "missing": exc.missing, "available": exc.available}
+        response = {
+            "status": "missing_keys",
+            "missing": exc.missing,
+            "available": exc.available,
+            "waited_seconds": exc.waited_seconds,
+        }
     except WandbRunMissingError:
         response = {"status": "run_missing"}
+    except WandbNothingToScoreError as exc:
+        response = {"status": "nothing_to_score", "cause": exc.cause}
     except WandbPollTimeout as exc:
         response = {
             "status": "timeout",
             "cause": str(exc.last_error) if exc.last_error else None,
             "reached": exc.reached,
         }
+    except _RetainedHistoryError as exc:
+        response = {"status": "invalid_evidence", "cause": str(exc)}
     except ValueError:
         response = {
             "status": "invalid_evidence",
