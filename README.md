@@ -25,7 +25,7 @@ phasesweep init                           # writes starter.yaml without overwrit
 phasesweep validate starter.yaml          # checks the config without launching work
 phasesweep run starter.yaml               # runs the four trials
 phasesweep status starter.yaml --trials   # lists every recorded trial and marks each winner
-phasesweep show-winners starter.yaml      # prints each phase's full winner record
+phasesweep show-winners starter.yaml      # prints each phase's winner and the path to its full record
 ```
 
 The starter compares two depths, then two learning rates. `status --trials` then prints (the generation and attempt IDs and the durations vary):
