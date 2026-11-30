@@ -1188,8 +1188,8 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     # Status agrees with the dry run: the child's re-read holds only if the parent keeps x.
     child = inspect_status(changed, validate_ledger(changed)).refusals["c"]
     assert child.remediation == (
-        "Run the same configuration. If 'p' keeps its winner, this phase re-reads 2 finished trials "
-        "from kept evidence without retraining them. Different inherited values select a different study."
+        "Run the same configuration. If 'p' keeps its winner, this phase reuses 2 finished trials "
+        "without retraining them. Different inherited values select a different study."
     )
 
     winners = run_experiment(changed)
@@ -1324,8 +1324,7 @@ def test_status_names_the_run_that_fills_a_phase_before_it_runs(
         '(metric.extractor.key: "loss" -> "acc").'
     )
     assert notice.remediation == (
-        "Run the same configuration to re-read 3 finished trials from kept evidence without "
-        "retraining those trials."
+        "Run the same configuration to reuse 3 finished trials without retraining those trials."
     )
     config = write_experiment_config(tmp_path / "sweep config.yaml", original)
     overrides = ["--set", 'metric.extractor.key="acc"']
@@ -1333,7 +1332,7 @@ def test_status_names_the_run_that_fills_a_phase_before_it_runs(
         assert invoke_cli_boundary(["status", str(config), *overrides, *options], monkeypatch) == 0
         status = capsys.readouterr().out
         (command,) = [line.lstrip("# ") for line in status.splitlines() if "phasesweep run" in line]
-        assert "fix: Run the same configuration to re-read" in status
+        assert "fix: Run the same configuration to reuse" in status
         assert shlex.split(command) == ["phasesweep", "run", str(config), *overrides]
 
 

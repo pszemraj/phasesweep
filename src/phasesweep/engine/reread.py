@@ -1902,21 +1902,19 @@ def _pending_notice(
         names = " and ".join(repr(name) for name in unsettled)
         keeps = "keeps its winner" if len(unsettled) == 1 else "keep their winners"
         remediation = (
-            f"Run the same configuration. If {names} {keeps}, this phase re-reads {trials} "
-            "from kept evidence without retraining them. Different inherited values select a different study."
+            f"Run the same configuration. If {names} {keeps}, this phase reuses {trials} "
+            "without retraining them. Different inherited values select a different study."
         )
         statement = (
-            f"{opening} ({settings} changed); the next run re-reads {trials} from kept evidence "
+            f"{opening} ({settings} changed); the next run reuses {trials} "
             f"if {names} {keeps}. Different inherited values select a different study."
         )
     else:
         remediation = (
-            f"Run the same configuration to re-read {trials} from kept evidence without "
-            "retraining those trials."
+            f"Run the same configuration to reuse {trials} without retraining those trials."
         )
         statement = (
-            f"{opening} ({settings} changed); the next run re-reads {trials} from kept evidence "
-            "without retraining them."
+            f"{opening} ({settings} changed); the next run reuses {trials} without retraining them."
         )
     notice = PendingRereadNotice(
         f"{opening} ({format_changed_keys(changes) or 'reading settings'}).",

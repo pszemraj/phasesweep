@@ -433,10 +433,15 @@ class GetLatestRunResult(_ToolPayload):
 
 
 class RereadPendingPayload(_ToolPayload):
-    """Finished trials the next run re-reads from kept evidence instead of retraining."""
+    """Finished trials the next run can reuse under the current reading settings."""
 
-    statement: str = Field(description="Which settings changed and what the next run re-reads.")
-    finished_trials: int = Field(ge=0, description="Finished trials the next run re-reads.")
+    statement: str = Field(
+        description="Which settings changed and when the next run can reuse the trials."
+    )
+    finished_trials: int = Field(
+        ge=0,
+        description="Finished trials whose outcomes can be carried or whose evidence can be read again.",
+    )
 
 
 class PhaseStatusPayload(_ToolPayload):
@@ -520,7 +525,7 @@ class PhaseStatusPayload(_ToolPayload):
         description=(
             "Set when a reading setting (metric extractor or goal, constraints, gates) changed "
             "since this phase's trials were measured: its counts are empty until the next run "
-            "re-reads them from kept evidence, which launches no trainer. Null otherwise."
+            "carries recorded outcomes or re-reads kept evidence. Null otherwise."
         ),
     )
 

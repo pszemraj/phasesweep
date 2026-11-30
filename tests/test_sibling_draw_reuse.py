@@ -1221,8 +1221,7 @@ def test_the_pending_notice_promises_no_retraining_only_of_the_trials_it_re_read
     assert isinstance(notice, reread_ops.PendingRereadNotice)
     assert notice.statement == (
         "Phase 'p' has not started under the current reading settings (metric.extractor.key "
-        "changed); the next run re-reads 1 finished trial from kept evidence without "
-        "retraining them."
+        "changed); the next run reuses 1 finished trial without retraining them."
     )
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(changed)
