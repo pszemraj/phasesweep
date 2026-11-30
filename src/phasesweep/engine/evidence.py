@@ -36,7 +36,6 @@ from phasesweep.engine.state import (
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _expected_trial_dir_name,
-    _rerun_directory_sources,
     _unavailable_trial_directory,
     producing_attempts,
 )
@@ -109,31 +108,6 @@ def _selection_candidate_identity(trial: optuna.trial.FrozenTrial) -> tuple[str,
     if not isinstance(attempt_id, str) or not attempt_id:
         return None
     return generation_id, attempt_id
-
-
-def _earlier_attempts(
-    trials: Mapping[int, optuna.trial.FrozenTrial],
-    trial: optuna.trial.FrozenTrial,
-    *,
-    attempts: Mapping[str, ProducingAttempt] | None = None,
-) -> tuple[tuple[str, str], ...]:
-    """Name the earlier attempts that recorded the directory a rerun continues.
-
-    :param Mapping[int, optuna.trial.FrozenTrial] trials: The study's trials by number.
-    :param optuna.trial.FrozenTrial trial: A trial continuing its source's directory, or
-        one that recorded its directory.
-    :param Mapping[str, ProducingAttempt] | None attempts: Producers for copied rows.
-    :raises ProcessCleanupUncertainError: A source is invalid or its recorded directory is malformed.
-    :return tuple[tuple[str, str], ...]: ``(generation_id, attempt_id)`` per earlier attempt,
-        oldest first; empty for a trial in a directory of its own.
-    """
-    earlier: list[tuple[str, str]] = []
-    for source in _rerun_directory_sources(trials, trial, attempts=attempts):
-        generation_id = source.user_attrs.get(GENERATION_ID_ATTR)
-        attempt_id = source.user_attrs.get(ATTEMPT_ID_ATTR)
-        if isinstance(generation_id, str) and isinstance(attempt_id, str):
-            earlier.append((generation_id, attempt_id))
-    return tuple(reversed(earlier))
 
 
 def _trial_objective_provenance(trial: optuna.trial.FrozenTrial) -> dict[str, Any]:

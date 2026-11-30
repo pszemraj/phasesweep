@@ -1346,7 +1346,6 @@ def _recover_completed_trial(
     :raises ProcessCleanupUncertainError: The attempt or a source the rerun continued records
         a malformed directory, so the attempts whose histories it continues cannot be named.
     """
-    from phasesweep.engine.evidence import _earlier_attempts
     from phasesweep.engine.ledger import phase_studies_for
     from phasesweep.engine.trial import _fresh_rerun_reason, record_trial_result
     from phasesweep.engine.trial_dirs import (
@@ -1401,14 +1400,13 @@ def _recover_completed_trial(
         attempts = producing_attempts(phase_studies_for(study))
         launches = directory_launches(attempts, directory=record.trial_dir)
         history = directory_history(
-            launches.get(record.trial_dir.name, ()),
+            launches,
+            record.trial_dir,
+            {other.number: other for other in study.get_trials(deepcopy=False)},
+            trial,
+            attempts,
             attempt_id=record.attempt_id,
-            launched_at=baseline.launched_at,
-            ancestors=_earlier_attempts(
-                {other.number: other for other in study.get_trials(deepcopy=False)},
-                trial,
-                attempts=attempts,
-            ),
+            baseline=baseline,
         )
     try:
         result, overrides_json = read_finished_attempt(

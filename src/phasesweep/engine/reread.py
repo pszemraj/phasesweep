@@ -47,7 +47,7 @@ from phasesweep.engine.errors import (
     WinnerIntegrityError,
     phase_timeout,
 )
-from phasesweep.engine.evidence import _earlier_attempts, _selection_evidence
+from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
     READING_KEY,
     _changed_payload_keys,
@@ -260,10 +260,13 @@ def _reread_trial(
             raise ValueError(str(launched))
         result, _ = read_finished_attempt(
             directory_history(
-                launches.get(directory.name, ()),
+                launches,
+                directory,
+                trials,
+                trial,
+                attempts,
                 attempt_id=record.attempt_id,
-                launched_at=baseline.launched_at,
-                ancestors=_earlier_attempts(trials, trial, attempts=attempts),
+                baseline=baseline,
             ),
             physical,
             record,

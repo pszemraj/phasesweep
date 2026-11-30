@@ -39,7 +39,7 @@ from phasesweep.engine.state import (
     _unreplaced_attempts,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
-from phasesweep.evidence.baseline import read_evidence_baseline
+from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline
 from phasesweep.runtime.files import broken_symlink_detail
 from phasesweep.runtime.process import read_attempt_lifecycle
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
@@ -292,29 +292,46 @@ def reruns_over_finished_results(
 
 
 def directory_history(
-    launches: Sequence[DirectoryLaunch],
+    launches: Mapping[str, Sequence[DirectoryLaunch]],
+    directory: Path,
+    trials: Mapping[int, FrozenTrial],
+    trial: FrozenTrial,
+    attempts: Mapping[str, ProducingAttempt],
     *,
     attempt_id: str | None = None,
-    launched_at: float | None = None,
-    ancestors: Sequence[tuple[str, str]] = (),
+    baseline: EvidenceBaseline | None = None,
 ) -> DirectoryHistory:
     """Resolve earlier attempts and the next reuse of a shared trainer directory.
 
     An explicit ancestor is known to be earlier, even if it stopped before launch. An
     unrelated attempt can affect shared evidence only if it may have started.
 
-    :param Sequence[DirectoryLaunch] launches: One directory's physical launch records.
+    :param Mapping[str, Sequence[DirectoryLaunch]] launches: Physical launches by directory name.
+    :param Path directory: Trainer directory whose history is being read.
+    :param Mapping[int, FrozenTrial] trials: The supplied trial's study rows by number.
+    :param FrozenTrial trial: Trial whose rerun lineage identifies its directory ancestors.
+    :param Mapping[str, ProducingAttempt] attempts: Producing trials to follow for copied rows.
     :param str | None attempt_id: Existing attempt to attribute, or None before a new launch.
-    :param float | None launched_at: Existing reused attempt's launch epoch.
-    :param Sequence[tuple[str, str]] ancestors: Earlier generations and attempt IDs from
-        the recorded rerun chain.
+    :param EvidenceBaseline | None baseline: The existing attempt's baseline, if already read.
+    :raises ProcessCleanupUncertainError: A rerun source or its recorded directory is invalid.
     :return DirectoryHistory: Earlier launches in order and cutoff for other shared evidence.
     """
-    known_earlier = {identity for _, identity in ancestors}
+    candidates = launches.get(directory.name, ())
+    launched_at = (
+        baseline.launched_at
+        if baseline is not None
+        else next((launch.epoch for launch in candidates if launch.attempt_id == attempt_id), None)
+    )
+    known_earlier = {
+        identity
+        for source in _rerun_directory_sources(trials, trial, attempts=attempts)
+        if isinstance(source.user_attrs.get(GENERATION_ID_ATTR), str)
+        and isinstance(identity := source.user_attrs.get(ATTEMPT_ID_ATTR), str)
+    }
     earlier: list[DirectoryLaunch] = []
     later: list[float] = []
     undated: list[str] = []
-    for launch in launches:
+    for launch in candidates:
         identity, epoch = launch.attempt_id, launch.epoch
         if identity == attempt_id:
             continue
@@ -363,14 +380,9 @@ def earlier_directory_launches(
     :param FrozenTrial trial: Trial about to launch, with its recorded rerun source.
     :return tuple[tuple[str, str], ...]: Earlier generation and attempt IDs in launch order.
     """
-    from phasesweep.engine.evidence import _earlier_attempts
-
     attempts = producing_attempts(studies)
     launches = directory_launches(attempts, directory=directory)
-    return directory_history(
-        launches.get(directory.name, ()),
-        ancestors=_earlier_attempts(trials, trial, attempts=attempts),
-    ).earlier
+    return directory_history(launches, directory, trials, trial, attempts).earlier
 
 
 def standing_repeat_attempts(trials: Sequence[FrozenTrial]) -> list[FrozenTrial]:

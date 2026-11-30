@@ -22,7 +22,7 @@ from phasesweep import run_experiment
 from phasesweep.cli import cli
 from phasesweep.config.models import Experiment, Metric, Observation
 from phasesweep.engine.errors import TrialEvidenceMissingError
-from phasesweep.engine.evidence import _earlier_attempts, _verify_winner_evidence
+from phasesweep.engine.evidence import _verify_winner_evidence
 from phasesweep.engine.ledger import read_phase_trials, validate_ledger
 from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trial_dir_for
 from phasesweep.engine.selection import NoFeasibleTrialError, _ranked_revision_sources
@@ -41,6 +41,9 @@ from phasesweep.engine.trial_dirs import (
     TrialDirectory,
     _expected_trial_dir_name,
     _trial_dir_for_attempt,
+    directory_history,
+    directory_launches,
+    producing_attempts,
 )
 from phasesweep.errors import OperatorAction, ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import (
@@ -887,6 +890,9 @@ def test_tracking_and_code_revision_ancestry_stop_at_the_directory_opener(tmp_pa
     original = _trial_dir_for(experiment, "p", 0, attempt_id="a0")
     fresh = _trial_dir_for(experiment, "p", 1, attempt_id="a1")
     fresh.mkdir(parents=True)
+    waiting = _attempt_dir(fresh.parent, "a2")
+    waiting.mkdir(parents=True)
+    write_attempt_lifecycle(waiting, attempt_id="a2", state="allocated")
     trials = _trials(
         _interrupted(0, original, "a0", **{GENERATION_ID_ATTR: "g0"}),
         _interrupted(1, fresh, "a1", **{RERUN_OF_ATTR: 0, GENERATION_ID_ATTR: "g1"}),
@@ -895,11 +901,20 @@ def test_tracking_and_code_revision_ancestry_stop_at_the_directory_opener(tmp_pa
         _waiting_rerun(3),
     )
 
-    assert _earlier_attempts(trials, trials[1]) == ()
-    assert _earlier_attempts(trials, trials[2]) == (("g1", "a1"),)
-    assert _earlier_attempts(trials, trials[4]) == (("g1", "a1"), ("g2", "a2"))
     study = optuna.create_study()
     study.add_trials(trials.values())
+    attempts = producing_attempts((study,))
+    launches = directory_launches(attempts)
+    assert not directory_history(
+        launches, fresh, trials, trials[1], attempts, attempt_id="a1"
+    ).earlier
+    assert directory_history(
+        launches, fresh, trials, trials[2], attempts, attempt_id="a2"
+    ).earlier == (("g1", "a1"),)
+    assert directory_history(launches, fresh, trials, trials[4], attempts).earlier == (
+        ("g1", "a1"),
+        ("g2", "a2"),
+    )
     assert _ranked_revision_sources(study, list(trials.values()), [trials[1], trials[2]]) == {
         2: ["g1"]
     }

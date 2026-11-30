@@ -34,7 +34,6 @@ from phasesweep.engine.confound import (
 )
 from phasesweep.engine.errors import TrialEvidenceMissingError, WinnerIntegrityError
 from phasesweep.engine.evidence import (
-    _earlier_attempts,
     _selection_candidate_identity,
     _trial_objective_provenance,
 )
@@ -965,13 +964,13 @@ def _ranked_revision_sources(
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if directory is None or not isinstance(attempt_id, str):
                 continue
-            candidates = launches.get(directory.name, ())
-            epoch = next((item.epoch for item in candidates if item.attempt_id == attempt_id), None)
             earlier = directory_history(
-                candidates,
+                launches,
+                directory,
+                by_number,
+                trial,
+                attempts,
                 attempt_id=attempt_id,
-                launched_at=epoch,
-                ancestors=_earlier_attempts(by_number, trial, attempts=attempts),
             ).earlier
             if earlier:
                 sources[trial.number] = [generation for generation, _ in earlier]
