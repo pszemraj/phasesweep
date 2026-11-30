@@ -30,7 +30,7 @@ from phasesweep.config.search import (
     Repeats,
     Sampler,
     SearchParam,
-    grid_search_space,
+    _grid_value_counts,
     sampler_search_space,
 )
 from phasesweep.engine.bounds import trial_bound_violations
@@ -528,13 +528,14 @@ class _PositionRandomSampler(optuna.samplers.RandomSampler):
         return sampler.sample_independent(study, trial, param_name, distribution)
 
 
-class _PositionGridSampler(optuna.samplers.GridSampler):
+class _PositionGridSampler(optuna.samplers.BaseSampler):
     """Grid sampler that gives each trial the cell at its draw position and never stops a study.
 
     The cell order comes from the study's search-space history
     (:func:`~phasesweep.engine.grid_order.grid_cell_order`), so a grown grid keeps every drawn
     position's cell and runs only cells it has not drawn. A study with no recorded identity,
     such as a dry run's in-memory sample, orders the sampler's own search space alone.
+    The trial target bounds execution so a grid can retry its interrupted positions.
     """
 
     def __init__(
@@ -550,8 +551,9 @@ class _PositionGridSampler(optuna.samplers.GridSampler):
             repeat axis included.
         :param int | None seed: Seed for the configuration shuffle; None uses zero.
         :param Repeats | None repeats: Repeat axis to group in its configured value order.
+        :raises ValueError: A parameter cannot be represented as a grid or the grid is too large.
         """
-        super().__init__(grid_search_space(dict(search_space)), seed=seed)
+        _grid_value_counts(search_space, phase_name="<direct>")
         self._seed = seed
         self._repeats = repeats
         own = {
@@ -611,6 +613,32 @@ class _PositionGridSampler(optuna.samplers.GridSampler):
             )
         study._storage.set_trial_system_attr(trial._trial_id, "grid_id", position)
 
+    def infer_relative_search_space(
+        self, study: optuna.Study, trial: optuna.trial.FrozenTrial
+    ) -> dict[str, optuna.distributions.BaseDistribution]:
+        """Use the assigned cell for every axis through :meth:`sample_independent`.
+
+        :param optuna.Study study: The active study.
+        :param optuna.trial.FrozenTrial trial: The trial assigned a cell.
+        :return dict[str, optuna.distributions.BaseDistribution]: Empty relative search space.
+        """
+        return {}
+
+    def sample_relative(
+        self,
+        study: optuna.Study,
+        trial: optuna.trial.FrozenTrial,
+        search_space: dict[str, optuna.distributions.BaseDistribution],
+    ) -> dict[str, object]:
+        """Sample no relative parameters because the trial already has a cell.
+
+        :param optuna.Study study: The active study.
+        :param optuna.trial.FrozenTrial trial: The trial assigned a cell.
+        :param dict[str, optuna.distributions.BaseDistribution] search_space: Empty relative space.
+        :return dict[str, object]: No relative samples.
+        """
+        return {}
+
     def sample_independent(
         self,
         study: optuna.Study,
@@ -633,25 +661,6 @@ class _PositionGridSampler(optuna.samplers.GridSampler):
         if type(grid_id) is not int:
             raise RuntimeError(f"Trial {trial.number} has no grid_id to sample from.")
         return self._order(study)[grid_id][self._names.index(param_name)]
-
-    def after_trial(
-        self,
-        study: optuna.Study,
-        trial: optuna.trial.FrozenTrial,
-        state: optuna.trial.TrialState,
-        values: Sequence[float] | None,
-    ) -> None:
-        """Leave the study running: the trial target, not the grid, bounds the loop.
-
-        Optuna's own early stop counts an interrupted point as visited and
-        would strand its pending rerun.
-
-        :param optuna.Study study: The active study.
-        :param optuna.trial.FrozenTrial trial: The trial that finished.
-        :param optuna.trial.TrialState state: Its terminal state.
-        :param Sequence[float] | None values: Its objective values.
-        """
-        return
 
 
 class _ThreadRandomState(threading.local):
@@ -903,9 +912,8 @@ def _build_sampler(
     """Construct the Optuna sampler for a phase from its YAML ``sampler`` block.
 
     :param Sampler cfg: Parsed sampler config (type, seed, startup-trials, etc.).
-    :param dict[str, SearchParam] search_space: The phase's validated sampler search space
-        (:func:`phasesweep.config.search.sampler_search_space`), used to build the
-        ``GridSampler`` grid; it includes the repeat axis.
+    :param dict[str, SearchParam] search_space: The sampler axes, including repeats
+        (:func:`phasesweep.config.search.sampler_search_space`).
     :param int n_jobs: Phase parallelism; enables TPE's ``constant_liar`` heuristic when
         ``n_jobs > 1``.
     :param Repeats | None repeats: The phase's repeats block; grid and seeded random run
