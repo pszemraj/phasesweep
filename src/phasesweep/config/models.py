@@ -460,7 +460,7 @@ class _NamedExtractor(_Frozen):
         """Reject a non-default ``evaluation_axis`` on a named extractor.
 
         The objective declares the axis for its evaluation position. For W&B, that
-        axis also applies to native min/max constraints on a rerun.
+        axis also applies to min/max constraints configured to merge attempts.
 
         :raises ValueError: The extractor sets ``evaluation_axis``.
         :return Self: Self, unchanged.
@@ -1854,7 +1854,7 @@ def _wandb_query(
     :param list[Gate] gates: Current phase's gates.
     :param str gate_location: Configuration path for actionable conflict diagnostics.
     :return WandbQuery | None: Agreed query, or no remote consumer.
-    :raises ValueError: Remote consumers disagree on target or polling policy.
+    :raises ValueError: Remote consumers disagree on target, polling policy or a key's reduction.
     """
     consumers: list[tuple[str, _WandbSummarySource]] = []
     if isinstance(experiment.metric.extractor, WandbExtractor):
@@ -1878,7 +1878,15 @@ def _wandb_query(
                 raise ValueError(
                     f"{location}.{field} conflicts with {first_location}.{field}; W&B consumers must share one target and polling policy."
                 )
-    numeric = {source.metric_key for _, source in consumers if isinstance(source, WandbExtractor)}
+    numeric: dict[str, bool] = {}
+    for location, source in consumers:
+        if not isinstance(source, WandbExtractor):
+            continue
+        if numeric.setdefault(source.metric_key, source.merge_attempts) != source.merge_attempts:
+            raise ValueError(
+                f"{location}.merge_attempts conflicts with another W&B extractor for "
+                f"{source.metric_key!r}; extractors sharing a key must agree on merge_attempts."
+            )
     presence = {
         key
         for _, source in consumers
@@ -1904,4 +1912,5 @@ def _wandb_query(
             if isinstance(experiment.metric.extractor, WandbExtractor)
             else None
         ),
+        merged_keys=tuple(sorted(key for key, merge in numeric.items() if merge)),
     )

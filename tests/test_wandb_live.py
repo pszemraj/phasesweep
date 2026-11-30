@@ -202,6 +202,7 @@ def test_a_rerun_from_a_checkpoint_logs_its_own_run_and_is_scored_over_both(
         project=project,
         metric_key="eval/loss.min",
         evaluation_axis="eval/step",
+        merge_attempts=True,
         # W&B can serve a finished run's summary minutes after the run ends.
         timeout_seconds=600,
         poll_seconds=2,

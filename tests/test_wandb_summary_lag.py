@@ -7,7 +7,6 @@ with its whole history at once and its summary a minute later.
 from __future__ import annotations
 
 import json
-import math
 import re
 from collections.abc import Callable
 from dataclasses import replace
@@ -17,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Metric
+from phasesweep.config.models import Constraint, Experiment, Metric
 from phasesweep.engine.errors import TrackingTargetUnavailableError
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import ATTEMPT_ID_ATTR
@@ -53,7 +52,7 @@ _KEY = "eval/loss.min"
 def test_sibling_retry_replaces_tracker_history_before_recovery_and_reread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delayed_run: str
 ) -> None:
-    """A rerun's read names every earlier checkpoint writer's run across reading studies, and its native min merges their histories, in the live read, in recovery and in a re-read."""
+    """A rerun merges its opted-in objective across reading studies and applies its exact constraint in the live read, in recovery and in a re-read."""
     from phasesweep.evidence import evaluation, wandb
 
     launches, history = tmp_path / "launches", tmp_path / "history"
@@ -68,7 +67,7 @@ def test_sibling_retry_replaces_tracker_history_before_recovery_and_reread(
         with launches.open("a") as log:
             log.write(os.environ["WANDB_RUN_ID"] + "\\n")
         points = [[(100, 0.20), (300, 0.01)], [(200, 0.40)], [(400, 0.90)]][attempt]
-        rows = [{{"_step": step, "eval/step": progress, "eval/loss": loss}}
+        rows = [{{"_step": step, "eval/step": progress, "eval/loss": loss, "memory": 1 - loss}}
                 for step, (progress, loss) in enumerate(points)]
         (history / (os.environ["WANDB_RUN_ID"] + ".json")).write_text(json.dumps(rows))
         raise SystemExit(1 if attempt < 2 else 0)
@@ -88,9 +87,23 @@ def test_sibling_retry_replaces_tracker_history_before_recovery_and_reread(
             trainer=trainer,
             metric=Metric(
                 extractor=WandbExtractor(
-                    type="wandb", metric_key=key, evaluation_axis="eval/step", **source, **timing
+                    type="wandb",
+                    metric_key=key,
+                    evaluation_axis="eval/step",
+                    merge_attempts=True,
+                    **source,
+                    **timing,
                 ),
             ),
+            constraints=[
+                Constraint(
+                    name="memory",
+                    max=0.5,
+                    extractor=WandbExtractor(
+                        type="wandb", metric_key="memory.max", **source, **timing
+                    ),
+                )
+            ],
             n_trials=target,
             search_space={},
             gpu_policy="none",
@@ -113,7 +126,12 @@ def test_sibling_retry_replaces_tracker_history_before_recovery_and_reread(
         for path in history.glob("*.json"):
             rows = tuple(json.loads(path.read_text()))
             losses = [row["eval/loss"] for row in rows]
-            summary = {"_step": len(rows) - 1, _KEY: min(losses), "eval/loss.max": max(losses)}
+            summary = {
+                "_step": len(rows) - 1,
+                _KEY: min(losses),
+                "eval/loss.max": max(losses),
+                "memory.max": max(row["memory"] for row in rows),
+            }
             runs[path.stem] = wandb_run("finished", summary, rows)
         if len(earlier_counts) == 1:
             # The run's summary and index are visible before its history rows.
@@ -129,10 +147,11 @@ def test_sibling_retry_replaces_tracker_history_before_recovery_and_reread(
                 poll_seconds=5,
                 timeout_seconds=240,
                 required_keys=options["required_keys"],
+                merged_keys=options["merged_keys"],
                 presence_keys=options.get("presence_keys", ()),
-                objective_key=_KEY,
+                objective_key=options["objective_key"],
                 earlier=earlier,
-                evaluation_axis="eval/step",
+                evaluation_axis=options["evaluation_axis"],
             )
 
     monkeypatch.setattr(evaluation, "poll_wandb_summary", capture)
@@ -435,7 +454,13 @@ def test_a_partial_deadline_poll_can_invalidate_a_borrowed_constraint(
     monkeypatch.setattr(public.Api, "run", reply_at_deadline)
 
     def poll() -> dict[str, object]:
-        return _poll_rerun("opener", "second", required=(_KEY, "cost"), evaluation_axis="epoch")
+        return _poll_rerun(
+            "opener",
+            "second",
+            required=(_KEY, "cost"),
+            merged_keys=(_KEY,),
+            evaluation_axis="epoch",
+        )
 
     if changed == "unchanged":
         assert poll()["values"] == {_KEY: 0.1, "cost": 2}
@@ -479,7 +504,7 @@ def test_a_waiting_verdict_reads_the_earlier_histories_once(
         ),
     }
     clock, paths = serve_wandb_runs(monkeypatch, runs)
-    capture = _poll_rerun("opener", "second", evaluation_axis="eval/step")
+    capture = _poll_rerun("opener", "second", merged_keys=(_KEY,), evaluation_axis="eval/step")
     assert capture["values"] == {_KEY: 0.2} and capture["earlier_attempt"] == "second"
     assert len(paths) == 48 * 3
     assert scanned_at and set(scanned_at) == {0.0}
@@ -505,7 +530,7 @@ def _extrema_runs(mode: str, on_read: Callable[[list[str]], None]) -> dict[str, 
     trial keeps the opener's 0.4 and 0.2, the second's 0.3, 0.9 and 0.02, and the rerun's 0.4
     and 0.35, while the runs' summaries also cover the opener's abandoned 0.01 and 0.99.
 
-    :param str mode: How the run logs its extrema, axis, and row count.
+    :param str mode: Whether the opener logs the axis on every row.
     :param Callable[[list[str]], None] on_read: Called with the keys of each history read.
     :return dict[str, object]: The runs by ID.
     """
@@ -522,22 +547,11 @@ def _extrema_runs(mode: str, on_read: Callable[[list[str]], None]) -> dict[str, 
         ]
         losses = [loss for _, loss in points]
         native = (min(losses), max(losses))
-        if run_id == "rerun":
-            if mode == "literal":
-                rows.append({"_step": len(rows), _KEY: 0.01, "eval/loss.max": 0.99})
-                native = (0.01, 0.99)
-            elif mode in {"summary-only", "summary-only-no-count"}:
-                rows.append({"_step": len(rows), "train/iterations": 100})
-                native = (0.11, 0.88)
-            elif mode == "rounded-summary":
-                native = (math.nextafter(native[0], 0), math.nextafter(native[1], 1))
         if run_id == "opener" and mode == "missing-axis":
             rows[0].pop("eval/step")
         summary = {"_step": len(rows) - 1, _KEY: native[0], "eval/loss.max": native[1]}
         state = "crashed" if run_id != "rerun" else "finished"
         runs[run_id] = wandb_run(state, summary, tuple(rows), on_read)
-        if mode == "summary-only-no-count" and run_id == "rerun":
-            del runs[run_id].historyLineCount
     return runs
 
 
@@ -545,11 +559,7 @@ def _extrema_runs(mode: str, on_read: Callable[[list[str]], None]) -> dict[str, 
     ("axis", "mode", "expected"),
     [
         ("eval/step", "native", (0.02, 0.9)),
-        ("eval/step", "rounded-summary", (0.02, 0.9)),
         ("_step", "native", (0.01, 0.99)),
-        ("eval/step", "literal", (0.01, 0.99)),
-        ("eval/step", "summary-only", (0.11, 0.88)),
-        ("eval/step", "summary-only-no-count", (0.11, 0.88)),
         ("eval/step", "missing-axis", (0.02, 0.9)),
         ("eval/step", "history-outage", (0.02, 0.9)),
     ],
@@ -557,7 +567,7 @@ def _extrema_runs(mode: str, on_read: Callable[[list[str]], None]) -> dict[str, 
 def test_native_extrema_exclude_the_history_a_rerun_replaced(
     monkeypatch: pytest.MonkeyPatch, axis: str, mode: str, expected: tuple[float, float]
 ) -> None:
-    """With the axis, native min and max reduce over the trial's runs merged by it, keeping earlier valid history and excluding what a later attempt replaced; without it they reduce over the runs' summaries. A literal dotted series and a summary value the rerun's rows do not reproduce keep the summary, a row without the axis sits at its run's progress, and a history outage is read again.
+    """Opted-in min and max reduce over retained history on a trainer axis and over attempt summaries on _step. A row without the axis sits at its run's progress, and a history outage is read again.
 
     :param pytest.MonkeyPatch monkeypatch: Fixture replacing the SDK client and clock.
     :param str axis: The evaluation axis.
@@ -574,9 +584,8 @@ def test_native_extrema_exclude_the_history_a_rerun_replaced(
     runs = _extrema_runs("native" if mode == "history-outage" else mode, on_scan)
     clock, _ = serve_wandb_runs(monkeypatch, runs)
     keys = (_KEY, "eval/loss.max")
-    assert _poll_rerun("opener", "second", required=keys, evaluation_axis=axis)["values"] == dict(
-        zip(keys, expected, strict=True)
-    )
+    capture = _poll_rerun("opener", "second", required=keys, merged_keys=keys, evaluation_axis=axis)
+    assert capture["values"] == dict(zip(keys, expected, strict=True))
     if axis == "_step":
         # Unkeyed reads alone count the rerun's rows and check them against its summary.
         assert {tuple(keys) for keys in readings} == {()}
@@ -607,9 +616,9 @@ def test_a_rerun_replaces_only_the_history_of_the_metric_it_logs(
         ),
     )
     serve_wandb_runs(monkeypatch, {"opener": opener, "rerun": rerun})
-    assert _poll_rerun(
-        "opener", required=(_KEY, "eval/acc.min", "eval/acc.max"), evaluation_axis="eval/step"
-    )["values"] == {_KEY: 0.1, "eval/acc.min": 0.6, "eval/acc.max": 0.7}
+    keys = (_KEY, "eval/acc.min", "eval/acc.max")
+    capture = _poll_rerun("opener", required=keys, merged_keys=keys, evaluation_axis="eval/step")
+    assert capture["values"] == {_KEY: 0.1, "eval/acc.min": 0.6, "eval/acc.max": 0.7}
 
 
 def test_a_measurement_without_the_axis_sits_at_its_runs_last_progress(
@@ -631,7 +640,8 @@ def test_a_measurement_without_the_axis_sits_at_its_runs_last_progress(
         ({"_step": 0, "eval/step": 200, "eval/loss": 0.4}, {"_step": 1, "eval/loss": 0.45}),
     )
     serve_wandb_runs(monkeypatch, {"opener": opener, "rerun": rerun})
-    assert _poll_rerun("opener", evaluation_axis="eval/step")["values"] == {_KEY: 0.4}
+    capture = _poll_rerun("opener", merged_keys=(_KEY,), evaluation_axis="eval/step")
+    assert capture["values"] == {_KEY: 0.4}
 
 
 def test_a_run_that_never_logs_the_axis_fails_the_read(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -642,7 +652,7 @@ def test_a_run_that_never_logs_the_axis_fails_the_read(monkeypatch: pytest.Monke
     )
     serve_wandb_runs(monkeypatch, {"opener": opener, "rerun": rerun})
     with pytest.raises(ValueError, match="never logged 'eval/step'"):
-        _poll_rerun("opener", evaluation_axis="eval/step")
+        _poll_rerun("opener", merged_keys=(_KEY,), evaluation_axis="eval/step")
 
 
 def test_wandb_and_mlflow_retain_the_same_history(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -669,7 +679,8 @@ def test_wandb_and_mlflow_retain_the_same_history(monkeypatch: pytest.MonkeyPatc
         for run_id, points in zip(("opener", "rerun"), attempts, strict=True)
     }
     serve_wandb_runs(monkeypatch, runs)
-    assert _poll_rerun("opener", evaluation_axis="eval/step")["values"] == {_KEY: expected}
+    capture = _poll_rerun("opener", merged_keys=(_KEY,), evaluation_axis="eval/step")
+    assert capture["values"] == {_KEY: expected}
     assert expected == 0.3
 
 

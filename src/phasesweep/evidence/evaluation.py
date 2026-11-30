@@ -1074,6 +1074,9 @@ def _capture_wandb(
         (cfg.metric_key,) if isinstance(cfg, WandbExtractor) else (),
         tuple(cfg.keys) if isinstance(cfg, WandbSummaryRequiredGate) else (),
         objective_key=cfg.metric_key if isinstance(cfg, WandbExtractor) else None,
+        merged_keys=(cfg.metric_key,)
+        if isinstance(cfg, WandbExtractor) and cfg.merge_attempts
+        else (),
     )
     source = query.source
     run_id = ctx.attempt_id
@@ -1100,6 +1103,7 @@ def _capture_wandb(
                 poll_seconds=source.poll_seconds,
                 timeout_seconds=source.timeout_seconds,
                 required_keys=query.numeric_keys,
+                merged_keys=query.merged_keys,
                 presence_keys=query.presence_keys,
                 objective_key=query.objective_key,
                 earlier=_earlier_wandb_runs(ctx),
@@ -1189,6 +1193,7 @@ def _capture_wandb(
             **destination._asdict(),
             "run_id": run_id,
             "constraint_keys": dict(query.constraint_keys),
+            "merged_keys": list(query.merged_keys),
             "gate_keys": {identity: list(keys) for identity, keys in query.gate_keys},
             **capture,
         }

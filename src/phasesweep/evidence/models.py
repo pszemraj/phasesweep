@@ -243,10 +243,14 @@ class _WandbSummarySource(_Frozen):
 
 
 class WandbExtractor(_WandbSummarySource):
-    """Select one exact scalar key from the attempt's finished W&B summary."""
+    """Read a W&B summary key, optionally reducing its extrema across checkpoint attempts."""
 
     type: Literal["wandb"]
     metric_key: str = Field(min_length=1)
+    merge_attempts: bool = Field(
+        default=False,
+        description="Reduce a .min or .max across checkpoint attempts instead of taking its summary value.",
+    )
     evaluation_axis: str = Field(
         default="_step",
         min_length=1,
@@ -260,14 +264,18 @@ class WandbExtractor(_WandbSummarySource):
     )
 
     @model_validator(mode="after")
-    def _validate_axis_is_not_the_metric(self) -> WandbExtractor:
-        """Reject an evaluation axis naming the metric's own history series.
+    def _validate_series(self) -> WandbExtractor:
+        """Check the metric, its reduction and the progress axis they use.
 
-        :raises ValueError: ``evaluation_axis`` is ``metric_key`` or, for an
-            aggregate key such as ``eval/loss.min``, its ``eval/loss`` series.
+        :raises ValueError: An opted-in key has no min/max reducer or the axis names the metric.
         :return WandbExtractor: Self, unchanged.
         """
-        if self.evaluation_axis in {self.metric_key, self.metric_key.rpartition(".")[0]}:
+        series, _, operation = self.metric_key.rpartition(".")
+        if self.merge_attempts and (not series or operation not in {"min", "max"}):
+            raise ValueError(
+                "merge_attempts requires a metric_key of the form <series>.min or <series>.max."
+            )
+        if self.evaluation_axis in {self.metric_key, series}:
             raise ValueError(
                 f"evaluation_axis {self.evaluation_axis!r} names the metric's own series; "
                 "set it to the key that marks where the metric was measured, such as eval/step."
@@ -524,6 +532,7 @@ class WandbQuery:
     # The objective's summary key when W&B supplies the objective; a rerun's result is
     # assembled around it from its trial's runs.
     objective_key: str | None = None
+    merged_keys: tuple[str, ...] = ()
 
 
 def compose_wandb_environment(

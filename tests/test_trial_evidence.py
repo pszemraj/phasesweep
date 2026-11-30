@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 import optuna
@@ -134,8 +135,8 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
                 with Path({str(calls_path)!r}).open("a") as stream:
                     stream.write(path + "\\n")
                 return type("Run", (), {{"state": "finished", "summary_metrics":
-                    {{"eval/loss": 0.25, "memory": 3.0, "complete": True, "secret": "never persisted",
-                      "_step": 9}},
+                    {{"eval/loss": 0.25, "memory": 3.0, "memory.max": 4.0, "complete": True,
+                      "secret": "never persisted", "_step": 9}},
                     "history_keys": {{"lastStep": 9,
                         "keys": {{"eval/loss": {{"typeCounts": [{{"count": 2}}]}},
                                   "_step": {{"typeCounts": [{{"count": 2}}]}}}}}},
@@ -173,7 +174,13 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
     constraints = (
         [
             Constraint(
-                name="memory", extractor=remote.model_copy(update={"metric_key": "memory"}), max=5
+                name="memory",
+                extractor=remote.model_copy(
+                    update={"metric_key": "memory.max", "merge_attempts": True}
+                    if consumers == "constraint"
+                    else {"metric_key": "memory"}
+                ),
+                max=5,
             )
         ]
         if consumers in {"constraint", "combined"}
@@ -233,8 +240,11 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
         winner = winners[phase.name]
         capture = winner.objective_provenance["remote_capture"]
         assert capture["run_id"] == winner.attempt_id
+        assert capture["merged_keys"] == (["memory.max"] if consumers == "constraint" else [])
         assert "run_state" not in capture
         assert "secret" not in json.dumps(capture)
+        if consumers == "constraint":
+            assert winner.constraints == {"memory": 4.0}
         if consumers in {"primary", "combined"}:
             assert winner.objective_provenance["source"]["evaluation"] == {
                 "progress": {"axis": "_step", "value": 9}
@@ -250,8 +260,6 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
             "WANDB_BASE_URL": "https://example.test",
         }
         if consumers == "primary" and phase.name == "first":
-            from dataclasses import replace
-
             for fields, replacement in [
                 (("source", "metric_key"), "wrong"),
                 (("source", "evaluation", "progress", "axis"), "tokens"),
@@ -269,6 +277,13 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
                     evidence_ops._verify_winner_evidence(
                         experiment, phase, replace(winner, objective_provenance=altered)
                     )
+        if consumers == "constraint" and phase.name == "first":
+            altered = deepcopy(winner.objective_provenance)
+            altered["remote_capture"]["merged_keys"] = []
+            with pytest.raises(TrialEvidenceMissingError, match="W&B capture disagrees"):
+                evidence_ops._verify_winner_evidence(
+                    experiment, phase, replace(winner, objective_provenance=altered)
+                )
     # Remote deletion and unavailable credentials/SDK cannot affect frozen reads/replay.
     wandb_worker_sdk("raise AssertionError('remote access after publication')")
     monkeypatch.delenv("WANDB_API_KEY", raising=False)

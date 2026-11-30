@@ -146,7 +146,13 @@ def test_native_extrema_reduce_over_the_trial_runs(
     clock, paths = _serve(monkeypatch, runs)
     # The hosted API reports the latest observation beside both native reducers.
     runs["rerun"].summary_metrics["eval/loss"] = 0.15
-    capture = _poll("opener", required=keys, objective_key="eval/loss.min", evaluation_axis=axis)
+    capture = _poll(
+        "opener",
+        required=keys,
+        merged_keys=keys,
+        objective_key="eval/loss.min",
+        evaluation_axis=axis,
+    )
     assert capture["values"] == {"eval/loss.max": expected[1], "eval/loss.min": expected[0]}
     # Settled on the first poll: one lookup of each run, and no wait.
     assert "deadline_verdict" not in capture and clock.now == 0
@@ -169,7 +175,9 @@ def test_borrowed_extrema_reduce_across_attempts(
         "rerun": _run("finished", {"_step": 0, "x": 0.7}, _rows(0.8, axis=(35,))),
     }
     _serve(monkeypatch, runs)
-    capture = _poll("opener", "second", required=("x", low, high), evaluation_axis=axis)
+    capture = _poll(
+        "opener", "second", required=("x", low, high), merged_keys=(low, high), evaluation_axis=axis
+    )
     assert capture["values"] == {"x": 0.7, low: expected[0], high: expected[1]}
     assert capture["deadline_verdict"] is True
 
@@ -209,7 +217,7 @@ def test_direct_extrema_in_closed_attempts_keep_the_newest_summary(
         keys[0]: 0.0 if borrowed else 2.25,
         keys[1]: 5.0 if borrowed else 3.0,
     }
-    assert scans.count([]) == 1
+    assert scans == []
 
 
 def test_summary_extrema_with_only_one_measured_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -222,76 +230,64 @@ def test_summary_extrema_with_only_one_measured_attempt(monkeypatch: pytest.Monk
             "rerun": _run("finished", {"_step": 1, low: 0.2, high: 0.8}, _rows(0.2, 0.8)),
         },
     )
-    result = _poll("opener", required=(low, high), objective_key=low)
+    result = _poll("opener", required=(low, high), merged_keys=(low, high), objective_key=low)
     assert result["values"] == {low: 0.2, high: 0.8}
     assert "deadline_verdict" not in result
 
 
-@pytest.mark.parametrize(
-    "config",
-    [
-        None,
-        {},
-        {"_wandb": {"m": [{"1": "train/loss", "7": [5]}]}},
-        {"_wandb": {"m": [{"1": "eval/loss", "7": [1]}]}},
-    ],
-    ids=["no-config", "unserved", "served-before-the-reducer-was-declared", "current"],
-)
-def test_a_minimum_its_run_reproduces_is_merged_whatever_config_w_and_b_serves(
-    monkeypatch: pytest.MonkeyPatch, config: dict[str, object] | None
-) -> None:
-    """W&B serves a run's metric definitions late and stale, and the latest plain value beside any minimum, so the retry's history decides: a minimum it reproduces is native and merged with the opener's retained history, at once."""
-    key = "eval/loss.min"
-    opener = _run(
-        "killed", {"_step": 2, key: 0.4, "eval/loss": 0.75}, _rows(0.4, 0.7, 0.75, axis=(1, 2, 3))
-    )
-    retry = _run("finished", {"_step": 1, key: 0.8, "eval/loss": 0.8}, _rows(0.9, 0.8, axis=(2, 3)))
-    if config is not None:
-        retry.rawconfig = config
-    clock, _ = _serve(monkeypatch, {"opener": opener, "rerun": retry})
-    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
-    assert capture["values"] == {key: 0.4} and clock.now == 0
-
-
-def test_a_minimum_its_run_does_not_reproduce_keeps_the_value_the_trainer_wrote(
+def test_a_written_minimum_competes_as_logged_unless_merging_is_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A trainer's best of its final two validations differs from its run's full minimum, so it competes as written."""
-    key = "eval/loss.min"
-    opener = _run("killed", {"_step": 1, key: 0.1}, _rows(0.1, 0.5, axis=(1, 2)))
-    retry = _run(
-        "finished", {"_step": 2, key: 0.8, "eval/loss": 0.8}, _rows(0.6, 0.9, 0.8, axis=(2, 3, 4))
+    """The trainer's window minimum happens to equal each attempt's full minimum. Using it as written makes the rival win while opting into the reduction changes the winner. The accuracy maximum can merge independently."""
+    key, accuracy = "window.min", "eval/acc.max"
+    opener = _run(
+        "killed",
+        {"_step": 1, key: 0.2, accuracy: 0.95},
+        (
+            {"_step": 0, "eval/step": 1, "window": 0.2, "eval/acc": 0.7},
+            {"_step": 1, "eval/step": 2, "window": 0.7, "eval/acc": 0.95},
+        ),
     )
-    _serve(monkeypatch, {"opener": opener, "rerun": retry})
-    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
-    assert capture["values"] == {key: 0.8}
+    retry = _run(
+        "finished",
+        {"_step": 1, key: 0.8, accuracy: 0.6},
+        (
+            {"_step": 0, "eval/step": 2, "window": 0.9, "eval/acc": 0.5},
+            {"_step": 1, "eval/step": 3, "window": 0.8, "eval/acc": 0.6},
+        ),
+    )
+    clock, _ = _serve(monkeypatch, {"opener": opener, "rerun": retry})
+    exact = _poll(
+        "opener",
+        required=(key, accuracy),
+        merged_keys=(accuracy,),
+        objective_key=key,
+        evaluation_axis="eval/step",
+    )
+    merged = _poll(
+        "opener",
+        required=(key, accuracy),
+        merged_keys=(key, accuracy),
+        objective_key=key,
+        evaluation_axis="eval/step",
+    )
+    exact_values, merged_values = exact["values"], merged["values"]
+    assert exact_values == {key: 0.8, accuracy: 0.7}
+    assert merged_values == {key: 0.2, accuracy: 0.7}
+    assert merged_values[key] < 0.5 < exact_values[key]
+    assert clock.now == 0
 
 
-@pytest.mark.parametrize(
-    ("state", "axis", "expected"),
-    [
-        ("killed", "eval/step", 0.8),
-        ("killed", "_step", 0.8),
-        ("crashed", "eval/step", 0.4),
-        ("crashed", "_step", 0.7),
-    ],
-)
-def test_a_minimum_a_closed_earlier_run_does_not_reproduce_is_the_trainers_in_every_attempt(
-    monkeypatch: pytest.MonkeyPatch, state: str, axis: str, expected: float
+def test_an_exact_minimum_does_not_look_up_a_missing_opener(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A trainer's best of its last two validations equals its run's minimum in a retry that validated twice, but not in the opener, whose history holds 0.4 against a written 0.7. A closed opener therefore shows the trainer writes the key, and the retry's value competes as written; one that never closed is no witness, and the key reduces like a native one.
-
-    :param pytest.MonkeyPatch monkeypatch: Fixture replacing the SDK client and clock.
-    :param str state: The opener's run state.
-    :param str axis: The evaluation axis.
-    :param float expected: The scored minimum.
-    """
+    """An exact objective settles immediately on the retry's complete summary."""
     key = "eval/loss.min"
-    opener = _run(state, {"_step": 2, key: 0.7}, _rows(0.4, 0.7, 0.75, axis=(1, 2, 3)))
-    retry = _run("finished", {"_step": 1, key: 0.8}, _rows(0.9, 0.8, axis=(2, 3)))
-    _serve(monkeypatch, {"opener": opener, "rerun": retry})
-    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis=axis)
-    assert capture["values"] == {key: expected}
+    retry = _run("finished", {"_step": 1, key: 0.8}, _rows(0.9, 0.8, axis=(8, 9)))
+    clock, paths = _serve(monkeypatch, {"rerun": retry})
+    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+    assert capture["values"] == {key: 0.8} and "deadline_verdict" not in capture
+    assert paths == ["e/p/rerun"] and clock.now == 0
 
 
 def test_borrowed_extremum_with_no_retained_finite_row(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -305,7 +301,7 @@ def test_borrowed_extremum_with_no_retained_finite_row(monkeypatch: pytest.Monke
         },
     )
     with pytest.raises(ValueError, match="no finite observation in the retained history"):
-        _poll("opener", required=("x", key), evaluation_axis="eval/step")
+        _poll("opener", required=("x", key), merged_keys=(key,), evaluation_axis="eval/step")
 
 
 def test_a_literal_dot_in_a_series_name_reduces_like_any_other(
@@ -316,9 +312,10 @@ def test_a_literal_dot_in_a_series_name_reduces_like_any_other(
     opener = _run("killed", {"_step": 0, key: 0.4}, ({"_step": 0, "p": 1, "eval.loss": 0.4},))
     retry = _run("finished", {"_step": 0, key: 0.8}, ({"_step": 0, "p": 2, "eval.loss": 0.8},))
     _serve(monkeypatch, {"opener": opener, "rerun": retry})
-    assert _poll("opener", required=(key,), objective_key=key, evaluation_axis="p")["values"] == {
-        key: 0.4
-    }
+    capture = _poll(
+        "opener", required=(key,), merged_keys=(key,), objective_key=key, evaluation_axis="p"
+    )
+    assert capture["values"] == {key: 0.4}
 
 
 def _late_runs(
@@ -356,15 +353,17 @@ def test_an_earlier_history_served_late_is_waited_for_and_merged(
         if clock.now >= 10 and not served:
             served.extend(_rows(0.4, 0.05, 0.01, axis=(10, 20, 30)))
 
-    runs, served = _late_runs({"_step": 2, "eval/loss.min": 0.01}, serve_late)
+    key = "eval/loss.min"
+    runs, served = _late_runs({"_step": 2, key: 0.01}, serve_late)
     clock, _ = _serve(monkeypatch, runs)
     capture = _poll(
         "opener",
-        required=("eval/loss.min",),
-        objective_key="eval/loss.min",
+        required=(key,),
+        merged_keys=(key,),
+        objective_key=key,
         evaluation_axis="eval/step",
     )
-    assert capture["values"] == {"eval/loss.min": 0.05} and "deadline_verdict" not in capture
+    assert capture["values"] == {key: 0.05} and "deadline_verdict" not in capture
     assert clock.now == 10
 
 
@@ -375,13 +374,14 @@ def test_an_unsettled_closed_earlier_run_stays_pending_at_the_deadline(
     """A closed run's stale summary cannot score either a measured or an empty rerun."""
     from phasesweep.evidence.wandb import WandbPollTimeout
 
-    runs, served = _late_runs({"_step": 0, "eval/loss.min": 0.4})
+    key = "eval/loss.min"
+    runs, served = _late_runs({"_step": 0, key: 0.4})
     served.extend(_rows(0.4, 0.05, 0.01, axis=(10, 20, 30)))
     if empty_rerun:
         runs["rerun"] = _run("finished", {})
     clock, _ = _serve(monkeypatch, runs)
     with pytest.raises(WandbPollTimeout) as caught:
-        _poll("opener", required=("eval/loss.min",), objective_key="eval/loss.min")
+        _poll("opener", required=(key,), merged_keys=(key,), objective_key=key)
     assert "history index" in str(caught.value.last_error)
     assert not caught.value.reached and clock.now == 240
 
@@ -403,10 +403,22 @@ def test_a_positive_row_count_before_the_first_indexed_step(
     _serve(monkeypatch, runs)
     if state == "killed":
         with pytest.raises(WandbPollTimeout) as caught:
-            _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+            _poll(
+                "opener",
+                required=(key,),
+                merged_keys=(key,),
+                objective_key=key,
+                evaluation_axis="eval/step",
+            )
         assert not caught.value.reached
         runs["opener"] = _run(state, {"_step": 0, key: 0.1}, _rows(0.1, axis=(1,)))
-    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+    capture = _poll(
+        "opener",
+        required=(key,),
+        merged_keys=(key,),
+        objective_key=key,
+        evaluation_axis="eval/step",
+    )
     assert capture["values"] == {key: 0.1 if state == "killed" else 0.9}
 
 
@@ -420,11 +432,23 @@ def test_a_closed_earlier_runs_unserved_aggregate_remains_pending_until_recovery
     _serve(monkeypatch, runs)
     key = "eval/loss.min"
     with pytest.raises(WandbPollTimeout) as caught:
-        _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+        _poll(
+            "opener",
+            required=(key,),
+            merged_keys=(key,),
+            objective_key=key,
+            evaluation_axis="eval/step",
+        )
     assert "requires 3 rows through step 2" in str(caught.value.last_error)
     assert not caught.value.reached
     served.extend(_rows(0.4, 0.05, 0.01, axis=(10, 20, 30)))
-    recovered = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+    recovered = _poll(
+        "opener",
+        required=(key,),
+        merged_keys=(key,),
+        objective_key=key,
+        evaluation_axis="eval/step",
+    )
     assert recovered["values"] == {key: 0.05}
 
 
@@ -449,18 +473,36 @@ def test_matching_summary_and_index_must_account_for_the_counted_rows(
     }
     _serve(monkeypatch, runs)
     with pytest.raises(WandbPollTimeout) as caught:
-        _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+        _poll(
+            "opener",
+            required=(key,),
+            merged_keys=(key,),
+            objective_key=key,
+            evaluation_axis="eval/step",
+        )
     assert not caught.value.reached
 
     # The scan can advance before the summary and index in the run lookup.
     complete = _run("killed", {"_step": second["_step"], key: 0.1}, (first, second))
     opener.scan_history = complete.scan_history
     with pytest.raises(WandbPollTimeout) as caught:
-        _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+        _poll(
+            "opener",
+            required=(key,),
+            merged_keys=(key,),
+            objective_key=key,
+            evaluation_axis="eval/step",
+        )
     assert not caught.value.reached
 
     runs["opener"] = complete
-    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+    capture = _poll(
+        "opener",
+        required=(key,),
+        merged_keys=(key,),
+        objective_key=key,
+        evaluation_axis="eval/step",
+    )
     assert capture["values"] == {key: 0.1}
 
 
@@ -482,16 +524,19 @@ def test_index_type_sample_can_be_smaller_than_the_served_history(
     runs.update(
         opener=opener, rerun=_run("finished", {"_step": 0, key: 0.3}, _rows(0.3, axis=(3,)))
     )
-    assert _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")[
-        "values"
-    ] == {key: 0.1}
+    capture = _poll(
+        "opener",
+        required=(key,),
+        merged_keys=(key,),
+        objective_key=key,
+        evaluation_axis="eval/step",
+    )
+    assert capture["values"] == {key: 0.1}
     assert clock.now == 0
 
 
-def test_a_complete_history_that_reproduces_the_retry_extremum_is_native(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """If history catches up during a poll, the retry still has to merge its native minimum."""
+def test_a_retry_merges_once_its_history_is_complete(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An incomplete retry scan leaves the merged minimum pending."""
     key = "eval/loss.min"
     opener = _run("killed", {"_step": 0, key: 0.1}, _rows(0.1, axis=(1,)))
     retry = _run("finished", {"_step": 1, key: 0.8}, _rows(0.9, 0.8, axis=(8, 9)))
@@ -503,9 +548,15 @@ def test_a_complete_history_that_reproduces_the_retry_extremum_is_native(
         return rows[:1] if clock.now == 0 else rows
 
     retry.scan_history = scan
-    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+    capture = _poll(
+        "opener",
+        required=(key,),
+        merged_keys=(key,),
+        objective_key=key,
+        evaluation_axis="eval/step",
+    )
     assert capture["values"] == {key: 0.1}
-    assert "deadline_verdict" not in capture
+    assert "deadline_verdict" not in capture and clock.now == 5
 
 
 @pytest.mark.parametrize("missing", ["axis", "finite-prefix"])
@@ -532,13 +583,11 @@ def test_incomplete_closed_history_cannot_fail_finished_training(
     prefix = rows[:1] if missing == "axis" else ()
     runs["opener"].scan_history = _run("killed", {}, prefix).scan_history
     with pytest.raises(WandbPollTimeout) as pending:
-        _poll(*earlier, required=("x", key), evaluation_axis="eval/step")
+        _poll(*earlier, required=("x", key), merged_keys=(key,), evaluation_axis="eval/step")
     assert not pending.value.reached
     runs["opener"].scan_history = complete
-    assert _poll(*earlier, required=("x", key), evaluation_axis="eval/step")["values"] == {
-        "x": 0.8,
-        key: 0.2,
-    }
+    capture = _poll(*earlier, required=("x", key), merged_keys=(key,), evaluation_axis="eval/step")
+    assert capture["values"] == {"x": 0.8, key: 0.2}
 
 
 def test_a_metric_served_between_scans_keeps_its_own_trainer_step(
@@ -561,7 +610,13 @@ def test_a_metric_served_between_scans_keeps_its_own_trainer_step(
         return rows
 
     opener.scan_history = scan
-    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+    capture = _poll(
+        "opener",
+        required=(key,),
+        merged_keys=(key,),
+        objective_key=key,
+        evaluation_axis="eval/step",
+    )
     assert capture["values"] == {key: 0.25}
 
 
@@ -662,6 +717,7 @@ def test_an_earlier_run_that_never_closed_is_read_as_wandb_holds_it(
     capture = _poll(
         "opener",
         required=("eval/loss.min",),
+        merged_keys=("eval/loss.min",),
         objective_key="eval/loss.min",
         evaluation_axis="eval/step",
     )

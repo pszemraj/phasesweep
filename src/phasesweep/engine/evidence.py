@@ -744,6 +744,7 @@ def _verify_trial_evidence_dir(
             or any(capture.get(field) != value for field, value in destination._asdict().items())
             or set(capture["values"]) != set(verification.wandb_query.numeric_keys)
             or capture.get("constraint_keys") != dict(verification.wandb_query.constraint_keys)
+            or capture.get("merged_keys") != list(verification.wandb_query.merged_keys)
             or capture.get("gate_keys")
             != {identity: list(keys) for identity, keys in verification.wandb_query.gate_keys}
             or any(

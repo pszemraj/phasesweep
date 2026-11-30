@@ -242,6 +242,7 @@ def poll_wandb_summary(
     poll_seconds: float,
     timeout_seconds: float,
     required_keys: Iterable[str] = (),
+    merged_keys: Iterable[str] = (),
     presence_keys: Iterable[str] = (),
     objective_key: str | None = None,
     earlier: Sequence[WandbRunAddress] = (),
@@ -264,12 +265,13 @@ def poll_wandb_summary(
     :param float poll_seconds: Delay between summary polls.
     :param float timeout_seconds: Visibility budget for the whole capture.
     :param Iterable[str] required_keys: Numeric keys required before accepting a capture.
+    :param Iterable[str] merged_keys: Numeric min/max keys to reduce across attempts.
     :param Iterable[str] presence_keys: Keys whose presence is recorded without their values.
     :param str | None objective_key: The objective's summary key when W&B supplies the
         objective, defaults to None.
     :param Sequence[WandbRunAddress] earlier: The runs of the earlier attempts that trained
         in the attempt's directory, oldest first; empty for a first attempt.
-    :param str evaluation_axis: Trainer progress key shared by native min/max aggregates.
+    :param str evaluation_axis: Trainer progress key shared by the configured cross-attempt reductions.
     :param Mapping[str, str] | None environment: Actual composed trainer environment.
     :param float | None deadline: Absolute deadline including worker startup.
     :return JsonObject: Numeric values, present keys, and retrieval time.
@@ -282,7 +284,7 @@ def poll_wandb_summary(
     :raises WandbRunTerminalError: The expected run terminated unsuccessfully.
     :raises WandbMissingKeysError: At the deadline the finished run's summary still lacked
         required keys.
-    :raises ValueError: A requested scalar is invalid or a native aggregate has no retained row.
+    :raises ValueError: A requested scalar is invalid or a configured reduction has no retained row.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
     """
     deadline = min(
@@ -300,6 +302,7 @@ def poll_wandb_summary(
             "poll_seconds": poll_seconds,
             "timeout_seconds": timeout_seconds,
             "required_keys": list(required_keys),
+            "merged_keys": list(merged_keys),
             "presence_keys": list(presence_keys),
             "objective_key": objective_key,
             "earlier": [dict(address) for address in earlier],
@@ -683,7 +686,7 @@ def _attempt_series(
     """Place measurements on the trainer axis in W&B logging order.
 
     :param Sequence[Mapping[str, object]] rows: The run's history rows.
-    :param str series: History key underlying a native min or max.
+    :param str series: History key underlying the configured min or max.
     :param str axis: Trainer's progress key.
     :return list[tuple[int | float, float]]: Trainer progress and measured value per row.
     :raises _RetainedHistoryError: The run measured the series but never logged the axis.
@@ -714,119 +717,41 @@ def _attempt_series(
     return points
 
 
-def _matches_extremum(observed: float, summary: float) -> bool:
-    """Allow for W&B serializing a history extremum and its summary one binary64 step apart.
-
-    :param float observed: Finite extremum from history.
-    :param float summary: Finite summary value.
-    :return bool: Whether they agree to tracker precision.
-    """
-    return math.nextafter(observed, summary) == summary
-
-
 def _merged_extrema(
-    runs: Sequence[_Run],
-    sources: Mapping[str, int],
-    values: Mapping[str, float],
-    *,
-    axis: str,
-    deadline: float,
+    runs: Sequence[_Run], keys: tuple[str, ...], *, axis: str, deadline: float
 ) -> dict[str, float]:
-    """Reduce required native aggregates over a trial's runs, sharing reads of each series.
-
-    A ``.min`` or ``.max`` summary key is native when the history of the run supplying it, and
-    of every closed earlier run whose summary holds it, reproduces that run's value from the
-    series the key names: W&B's reducer covers exactly its own run's rows. The history decides
-    because nothing else W&B serves does: its summary reports the latest plain value beside a
-    native reducer as beside a scalar the trainer wrote, and it serves a run's
-    ``define_metric`` records late, and older ones again after newer ones. A literal dotted
-    series, and a key some such run's history does not reproduce, keep their summary value. An
-    earlier run that never closed is no witness, as W&B does not hold its summary and rows
-    at one point of the session.
-
-    With an evaluation axis, each run's rows are its attempt's history, and the reduction runs
-    over the series :func:`merge_attempt_histories` retains from them, the rule MLflow
-    histories use. W&B's own ``_step`` restarts in every run, so without an axis the reduction
-    runs over the runs' summary values.
-
-    W&B can serve history after its summary. One scan per run supplies progress and all
-    required metrics. A closed run with outstanding rows leaves the read pending. An earlier
-    run that never closed is read as W&B holds it.
+    """Reduce explicitly selected extrema over checkpoint attempts.
 
     :param Sequence[_Run] runs: The trial's runs through the scoring run, oldest first.
-    :param Mapping[str, int] sources: Index of the newest run holding each required value.
-    :param Mapping[str, float] values: Finite summary values from those runs.
-    :param str axis: Trainer's progress key, or ``_step`` for none.
+    :param tuple[str, ...] keys: Configured min/max keys, each present in at least one summary.
+    :param str axis: Trainer progress key, or ``_step`` to reduce the per-run summaries.
     :param float deadline: Monotonic deadline for history queries.
     :return dict[str, float]: Reduced extrema keyed by their exact summary names.
     :raises TimeoutError: History could not be read before the deadline.
-    :raises _RetainedHistoryError: A run's series rows cannot be placed on the axis or the
-        retained series has no finite observation.
+    :raises _RetainedHistoryError: A series cannot be placed on the axis or has no finite observation.
     :raises _NoAnswer: A closed run's history is still being served.
     """
-    operations = {}
-    for key in values:
-        series, _, operation = key.rpartition(".")
-        if series and operation in {"min", "max"}:
-            operations[key] = series, operation
-    if not operations:
-        return {}
-
-    # The runs whose history must reproduce each key: its source and the closed runs before it.
-    witnesses = {
-        key: [
-            *(
-                i
-                for i in range(sources[key])
-                if runs[i].state in _CLOSED_STATES
-                and _finite_metric(runs[i].summary_metrics, key) is not None
-            ),
-            sources[key],
-        ]
-        for key in operations
-    }
-    fields = {*operations, *(series for series, _ in operations.values())}
-    if axis == "_step":
-        # No other run is read: the reduction uses their summaries.
-        needed = {index for indexes in witnesses.values() for index in indexes}
-    else:
-        fields.add(axis)
-        needed = set(range(len(runs)))
-    attempts = {
-        index: _read_history(runs[index], fields=fields, deadline=deadline)
-        for index in sorted(needed)
-    }
-
-    def reproduced(index: int, key: str) -> bool:
-        series, operation = operations[key]
-        rows = attempts[index]
-        if any(key in row for row in rows):
-            return False  # The run logged the dotted name as a series of its own.
-        measurements = (n for row in rows if (n := _finite_metric(row, series)) is not None)
-        extremum = (min if operation == "min" else max)(measurements, default=None)
-        reported = _finite_metric(runs[index].summary_metrics, key)
-        return (
-            extremum is not None and reported is not None and _matches_extremum(extremum, reported)
-        )
-
     reduced: dict[str, float] = {}
+    if axis == "_step":
+        for key in keys:
+            reduce = min if key.endswith(".min") else max
+            numbers = (_finite_metric(run.summary_metrics, key) for run in runs)
+            reduced[key] = reduce(n for n in numbers if n is not None)
+        return reduced
+
+    series_by_key = {key: key.rsplit(".", 1)[0] for key in keys}
+    fields = {axis, *series_by_key.values()}
+    attempts = [_read_history(run, fields=fields, deadline=deadline) for run in runs]
     retained: dict[str, list[float]] = {}
-    for key, (series, operation) in operations.items():
-        if not all(reproduced(index, key) for index in witnesses[key]):
-            continue  # The trainer wrote the summary scalar directly.
-        index = sources[key]
-        reduce = min if operation == "min" else max
-        if axis == "_step":
-            numbers = (_finite_metric(run.summary_metrics, key) for run in runs[:index])
-            reduced[key] = reduce([values[key], *(n for n in numbers if n is not None)])
-            continue
+    for key, series in series_by_key.items():
         if series not in retained:
-            histories = [_attempt_series(attempts[i], series, axis) for i in range(len(runs))]
+            histories = [_attempt_series(rows, series, axis) for rows in attempts]
             retained[series] = [n for n in merge_attempt_histories(histories) if math.isfinite(n)]
         if not retained[series]:
             raise _RetainedHistoryError(
                 f"W&B metric {key!r} has no finite observation in the retained history."
             )
+        reduce = min if key.endswith(".min") else max
         reduced[key] = reduce(retained[series])
     return reduced
 
@@ -884,6 +809,7 @@ def _score(
     older: Sequence[_Run],
     *,
     required: tuple[str, ...],
+    merged: tuple[str, ...],
     presence: tuple[str, ...],
     axis: str,
     deadline: float,
@@ -901,6 +827,7 @@ def _score(
     :param _Run scoring: The run whose summary holds the objective.
     :param Sequence[_Run] older: The trial's runs before it, oldest first.
     :param tuple[str, ...] required: Numeric keys the capture requires.
+    :param tuple[str, ...] merged: Required keys to reduce across attempts.
     :param tuple[str, ...] presence: Keys whose presence is recorded.
     :param str axis: Trainer's progress key, or ``_step`` for none.
     :param float deadline: Monotonic deadline for history queries.
@@ -914,7 +841,6 @@ def _score(
 
     runs = (*older, scoring)
     values: dict[str, float] = {}
-    sources: dict[str, int] = {}
     missing: list[str] = []
     borrowed: list[str] = []
     for key in required:
@@ -928,11 +854,10 @@ def _score(
         if not math.isfinite(value):
             raise ValueError(f"W&B metric {key!r} is non-finite.")
         values[key] = value
-        sources[key] = source_index
         if source_index < len(older):
             borrowed.append(key)
-    if older and not missing:
-        values.update(_merged_extrema(runs, sources, values, axis=axis, deadline=deadline))
+    if older and merged and not missing:
+        values.update(_merged_extrema(runs, merged, axis=axis, deadline=deadline))
     present = sorted(key for key in presence if any(key in run.summary_metrics for run in runs))
     return _Scored(values, present, missing, borrowed)
 
@@ -1013,6 +938,7 @@ def _poll_wandb_summary(
     poll_seconds: float,
     timeout_seconds: float,
     required_keys: Iterable[str] = (),
+    merged_keys: Iterable[str] = (),
     presence_keys: Iterable[str] = (),
     objective_key: str | None = None,
     earlier: Sequence[WandbRunAddress] = (),
@@ -1035,7 +961,7 @@ def _poll_wandb_summary(
     1. The rerun's finished run, its summary matching its history and holding the objective,
        scores the trial. A required key that summary still lacks at the deadline comes from
        the newest earlier summary that holds it (:func:`_score`).
-    2. A native ``.min`` or ``.max`` key is reduced over the trial's runs
+    2. Only explicitly selected min/max keys are reduced over the trial's runs
        (:func:`_merged_extrema`).
     3. A rerun's run that is missing at the deadline, or finished with zero rows and
        no user summary key, logged nothing: its trainer found the training finished. The newest earlier
@@ -1054,7 +980,7 @@ def _poll_wandb_summary(
     summary or history is unsettled leaves the read pending. An earlier run that is not
     closed is read as W&B holds it, since a session killed outright stays ``crashed`` and
     never uploads its remaining rows. A rerun whose own summary holds every required key
-    and no native aggregate reads no earlier run and returns at once. A first attempt has no
+    and needs no cross-attempt reduction reads no earlier run and returns at once. A first attempt has no
     earlier runs and only rule 1 applies.
 
     :param str base_url: Normalized W&B API endpoint.
@@ -1064,11 +990,12 @@ def _poll_wandb_summary(
     :param float poll_seconds: Delay between summary polls.
     :param float timeout_seconds: Budget used when no ``deadline`` is given.
     :param Iterable[str] required_keys: Numeric keys required before accepting a capture.
+    :param Iterable[str] merged_keys: Numeric min/max keys to reduce across attempts.
     :param Iterable[str] presence_keys: Keys whose presence is recorded without their values.
     :param str | None objective_key: The objective's summary key when W&B supplies the
         objective, defaults to None.
     :param Sequence[WandbRunAddress] earlier: The trial's earlier runs, oldest first.
-    :param str evaluation_axis: Trainer progress key shared by native min/max aggregates.
+    :param str evaluation_axis: Trainer progress key shared by the configured cross-attempt reductions.
     :param float | None deadline: Absolute ``time.monotonic()`` deadline from the parent.
     :return dict[str, object]: Numeric values, present keys, and retrieval time.
     :raises WandbPollTimeout: The run did not finish with the required keys in time,
@@ -1094,6 +1021,7 @@ def _poll_wandb_summary(
     available: list[str] = []
     verdict: dict[str, object] | str | None = None
     required = tuple(required_keys)
+    merged = tuple(merged_keys)
     presence = tuple(presence_keys)
     own: WandbRunAddress = {
         "base_url": base_url,
@@ -1149,6 +1077,7 @@ def _poll_wandb_summary(
             scoring,
             [run for _, run in older],
             required=required,
+            merged=merged,
             presence=presence,
             axis=evaluation_axis,
             deadline=deadline,
@@ -1245,9 +1174,9 @@ def _poll_wandb_summary(
                         "trial's earlier runs do not score it"
                     )
                 elif finished:
-                    needs_earlier = any(
-                        key not in summary or key.endswith((".min", ".max")) for key in required
-                    ) or any(key not in summary for key in presence)
+                    needs_earlier = bool(merged) or any(
+                        key not in summary for key in (*required, *presence)
+                    )
                     older = earlier_runs() if needs_earlier else []
                     scored = score(run, older)
                     if scored.missing:
