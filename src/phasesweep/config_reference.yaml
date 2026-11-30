@@ -333,8 +333,8 @@ phases: list[object] (required)
         # Upper bound, in the units of the JSON number.
         max: float | null = null
 
-      # Variant mlflow_required: require metrics, params and tags on the attempt's own MLflow run, from the capture the objective reads.
-      # A name missing from a finished run fails the trial at once, as an objective read error that names it and lists the run's keys of that kind.
+      # Variant mlflow_required: require metrics, params and tags in the objective's shared capture. On checkpoint retries, gate metrics use the merged history. Missing params or tags can come from earlier bound runs.
+      # A name missing from the shared capture fails the trial during evidence extraction. The error names the missing key and lists the available keys of that kind.
       # Requires: the mlflow block, and at least one name across metrics, params and tags. Every name is nonempty.
       - type: "mlflow_required" (required)
 
@@ -604,12 +604,12 @@ LogRegexExtractor:
 # See: https://github.com/pszemraj/phasesweep/blob/main/docs/mlflow.md#select-metrics-and-require-evidence
 MlflowExtractor:
   # Variant mlflow: read the native unscoped metric history of the attempt's MLflow run once it has finished. A model- or dataset-scoped point fails the read.
-  # A FAILED or KILLED run fails the read at once. Under run_mode managed, PhaseSweep finishes a run still running after the trainer exits and reads it.
+  # A run the trainer ended as FAILED or KILLED fails the read. A corrected reader can reuse a managed run that PhaseSweep marked failed after successful training. Under run_mode managed, PhaseSweep finishes a run still running after the trainer exits and reads it.
   # Under run_mode trainer, a run that has not finished is polled until mlflow.timeout_seconds runs out.
   type: "mlflow" (required)
 
   # Exact nonempty metric name as the trainer logs it, for example eval_loss or eval/loss, with no alias, summary fallback or fuzzy match.
-  # A metric missing from a finished run fails the trial at once, naming it and listing the run's metric keys.
+  # A metric missing from a finished first attempt fails the read. On a checkpoint retry, an earlier bound run can supply a missing objective only when the retry logged no trainer metrics.
   metric_key: string (required)
 
   # Which point of the metric history is used: last, min, max, or the point at step. It must be finite. For last and step its step is the evaluation_point position; min and max leave evaluation_point n/a, since their step is where the best value fell.

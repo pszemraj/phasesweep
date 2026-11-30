@@ -702,8 +702,8 @@ def _attributed_capture(client: _SdkClient, request: CaptureRequest) -> tuple[Ml
     :param _SdkClient client: Public MLflow client in the supervised worker.
     :param CaptureRequest request: Trusted target, bound run, the trial's earlier runs
         oldest first, and shared query.
-    :raises ObjectiveMissingError: A finished run lacks the objective metric, and its
-        trial's merged history holds no point the objective selects.
+    :raises ObjectiveMissingError: The finished run omitted the objective and either logged
+        other trainer metrics or has no earlier observation the objective can select.
     :raises ValueError: The run or an earlier run no longer matches its binding, the run ended
         FAILED or KILLED independently of delivery, restarted during capture, or finished without a required metric,
         param or tag (the message names it and the keys the run has) or without a metric's

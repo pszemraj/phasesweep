@@ -1334,9 +1334,9 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
     :raises DeadlineExceededError: The execution deadline stopped the capture.
     :raises EvidenceUnreadableError: MLflow gave no answer: it was unreachable, refused
         access, lacked its SDK, timed out, or the reader's outcome is unknown.
-    :raises MlflowObjectiveMissingError: A finished managed run and its trial's merged history
-        lack the objective's point; a :class:`NothingToScoreError` instead for an attempt in a
-        reused directory, as for one that never bound a run.
+    :raises MlflowObjectiveMissingError: A finished managed first attempt lacks the objective metric.
+    :raises NothingToScoreError: A retry in a reused directory never bound a run, or it omitted
+        the objective and either logged other trainer metrics or has no earlier selected point.
     :raises ExtractorError: Binding or remote evidence cannot be accepted.
     """
     from phasesweep.evidence.mlflow import validate_capture
@@ -1400,8 +1400,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
             raise ValueError("MLflow capture names no run for its objective.")
         capture = validate_capture(retrieved)
     except ObjectiveMissingError as exc:
-        # The run lacks the objective and so does the trial's merged history: in a reused
-        # directory the trainer skipped work no earlier run recorded, so it reruns afresh.
+        # A retry with no usable objective gets a fresh directory on its next launch.
         if _in_reused_directory(ctx):
             raise NothingToScoreError(str(exc)) from exc
         if binding["run_mode"] != "managed":
