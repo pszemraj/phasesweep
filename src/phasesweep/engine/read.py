@@ -422,7 +422,7 @@ def _represented_winners(
         represented, or ``None`` when there is none.
     :param Sequence[str] phase_names: Safe phase names to enumerate.
     :param ValidatedLedger ledger: Handle the command validated for ``experiment``, which
-        the read-time advice reads the phases' trials through (:func:`winner_advisories`).
+        the read-time advice reads the phases' trials through :func:`with_winner_advisories`.
     :param Mapping[str, Sequence[optuna.Study]] | None captured: Studies already captured for this read's trial counts or rows.
     :param bool fallback_published: Fill missing latest phase winners from the publication.
     :param Experiment | None comparison_experiment: Current config for drift comparisons.
@@ -490,14 +490,14 @@ def _represented_winners(
                     _experiment_semantic_fingerprint(producing),
                     phase_count=len(producing.phases),
                 )
-            advisories = winner_advisories(
+            view = with_winner_advisories(
                 experiment,
                 view,
                 config_matches=config_matches is True,
                 ledger=ledger,
                 captured=captured,
             )
-            cost_status = advisories.cost_advisory_status
+            cost_status = view.cost_advisory_status
             if config_matches is not True and cost_status == "not_configured":
                 producing = _load_generation_experiment(
                     _experiment_dir(experiment), view_generation
@@ -509,13 +509,7 @@ def _represented_winners(
                     generation_id=view_generation,
                     is_published=is_published,
                     config_matches_current=config_matches,
-                    cost_advisory=advisories.cost_advisory,
                     cost_advisory_status=cost_status,
-                    tie_groups=advisories.tie_groups,
-                    edge_advisory=advisories.edge_advisory,
-                    edge_advisory_status=advisories.edge_advisory_status,
-                    checkpoint_warnings=advisories.checkpoint_warnings,
-                    reruns=advisories.reruns,
                 )
             )
     return chosen
@@ -569,27 +563,15 @@ def cost_advisory_status(
     return "no_cheaper_configuration" if advisory is None else "available"
 
 
-class WinnerAdvisories(typing.NamedTuple):
-    """The advice recomputed at read from a winner's retained trials, never stored."""
-
-    cost_advisory: str | None
-    cost_advisory_status: CostAdvisoryStatus
-    tie_groups: list[TieGroupComparison] | None
-    edge_advisory: str | None
-    edge_advisory_status: EdgeAdvisoryStatus
-    checkpoint_warnings: tuple[str, ...] = ()
-    reruns: InterruptedReruns = InterruptedReruns()
-
-
-def winner_advisories(
+def with_winner_advisories(
     experiment: Experiment,
     winner: PhaseWinnerView,
     *,
     config_matches: bool,
     ledger: ValidatedLedger,
     captured: Mapping[str, Sequence[optuna.Study]] | None = None,
-) -> WinnerAdvisories:
-    """Recompute a winner's tie groups, cost advisory and edge advisory from its phase's trials.
+) -> PhaseWinnerView:
+    """Attach advice and rerun counts from the winner's retained phase trials.
 
     The phase's trials are read once for all three, and each is judged over the population
     that selected the winner, never over trials a later run added: the recorded repeat groups,
@@ -605,7 +587,8 @@ def winner_advisories(
     :param ValidatedLedger ledger: Handle the command validated for ``experiment``, so a read
         of every winner's advice validates the ledger once.
     :param Mapping[str, Sequence[optuna.Study]] | None captured: Studies from this read's trial snapshot. A standalone winner or a phase outside that snapshot reads its own history.
-    :return WinnerAdvisories: The advice and whether each could be checked.
+    :return PhaseWinnerView: The winner with tie groups, cost and edge advice, checkpoint
+        warnings, and interrupted-rerun counts populated from the same read.
     """
     phase = next((phase for phase in experiment.phases if phase.name == winner.phase), None)
     studies: Sequence[optuna.Study] = ()
@@ -657,7 +640,8 @@ def winner_advisories(
             persistent=experiment.persistent,
         )
         edge_status = "not_at_edge" if edge is None else "available"
-    return WinnerAdvisories(
+    return replace(
+        winner,
         cost_advisory=cost,
         cost_advisory_status=cost_advisory_status(
             experiment, winner.phase, cost, available=config_matches and tie_groups is not None

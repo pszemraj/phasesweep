@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -25,7 +25,7 @@ from phasesweep.engine.read import (
     _recorded_count,
     read_result,
     read_status,
-    winner_advisories,
+    with_winner_advisories,
 )
 from phasesweep.engine.repeats import _repeats_summary
 from phasesweep.engine.state import (
@@ -416,7 +416,7 @@ def _engine_winner_view(
     :param str phase: Phase under which the winner is exposed.
     :param Winner winner: Winner from the engine's terminal report.
     :param Experiment experiment: The config the runner executed: it locates the trials the
-        advice is recomputed from (:func:`phasesweep.engine.read.winner_advisories`) and
+        advice is recomputed from (:func:`phasesweep.engine.read.with_winner_advisories`) and
         decides the survivorship remedy.
     :param ValidatedLedger ledger: Handle the snapshot validated once for ``experiment``.
     :raises RuntimeError: The winner carries no confound verdicts.
@@ -452,16 +452,7 @@ def _engine_winner_view(
         confound_detail=winner.confound,
         finished_trials=_recorded_count(winner.completion.get("finished_trials")),
     )
-    advisories = winner_advisories(experiment, view, config_matches=True, ledger=ledger)
-    return replace(
-        view,
-        cost_advisory=advisories.cost_advisory,
-        cost_advisory_status=advisories.cost_advisory_status,
-        tie_groups=advisories.tie_groups,
-        edge_advisory=advisories.edge_advisory,
-        edge_advisory_status=advisories.edge_advisory_status,
-        reruns=advisories.reruns,
-    )
+    return with_winner_advisories(experiment, view, config_matches=True, ledger=ledger)
 
 
 def winner_snapshot(view: PhaseWinnerView) -> WinnerSnapshot:
