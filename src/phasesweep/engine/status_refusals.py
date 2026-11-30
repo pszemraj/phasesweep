@@ -18,11 +18,11 @@ from phasesweep.engine.errors import (
     TrialTargetRefusedError,
 )
 from phasesweep.engine.evidence import _selection_evidence
-from phasesweep.engine.fingerprints import _recorded_inheritance, _verify_recorded_identity
+from phasesweep.engine.fingerprints import _verify_recorded_identity
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import _finished_trial_count, study_named
 from phasesweep.engine.repeats import repeat_axis
-from phasesweep.engine.reread import PendingRereadNotice, pending_reread, plan_adoption
+from phasesweep.engine.reread import PendingRereadNotice, pending_reread
 from phasesweep.engine.selection import (
     PhaseAbortRefusedError,
     _eligible,
@@ -30,12 +30,11 @@ from phasesweep.engine.selection import (
     _phase_refusal,
     _rank_groups,
 )
-from phasesweep.engine.state import _recorded_identity
 from phasesweep.engine.study_policy import (
     _at_accepted_partial_target,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
-    _validate_trial_target,
+    _validate_recorded_adoption_target,
 )
 from phasesweep.errors import (
     PERSISTENT_STUDY_KEEPS_TRIALS,
@@ -95,7 +94,8 @@ def _study_diagnostics(
     """Report the identity, target, failure policy or evidence refusal for a known study.
 
     The checks run in the order of a run's preflight and phase start, and the target is judged
-    by the run's own check (:func:`~phasesweep.engine.study_policy._validate_trial_target`).
+    by the run's own preflight check
+    (:func:`~phasesweep.engine.study_policy._validate_recorded_adoption_target`).
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase the study belongs to.
@@ -112,18 +112,7 @@ def _study_diagnostics(
         projected = study_named(recovery.studies, study.study_name)
         assert projected is not None
         study = projected
-        # The run judges the target after adoption, so status judges the projection whose
-        # re-reads all fail, the one a launch preflight checks (study_policy._reached_study_refusals).
-        record = _recorded_identity(study)
-        plan = plan_adoption(
-            experiment,
-            phase,
-            {} if record is None else _recorded_inheritance(record),
-            study,
-            recovery.studies,
-            study_name=study.study_name,
-        )
-        _validate_trial_target(study if plan is None else plan.failed, phase)
+        _validate_recorded_adoption_target(experiment, phase, study, recovery.studies)
         refusal = _status_phase_refusal(experiment, phase, study)
         if refusal is not None:
             return refusal, ()

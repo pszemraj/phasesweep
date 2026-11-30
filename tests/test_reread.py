@@ -21,6 +21,7 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Metric, Observation, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
+from phasesweep.engine import preview as preview_ops
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine import trial as trial_ops
 from phasesweep.engine.errors import (
@@ -1647,7 +1648,7 @@ def test_preview_reserves_undrawn_cells_after_a_reread(
 def test_preview_replays_the_partial_boundary_of_a_fully_read_fill(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A run stopped once it adopted every counted attempt carries the source's partial boundary."""
+    """Preview reuses the checked plan to carry the partial boundary of a fully read fill."""
     trainer, launches = _counting_trainer(tmp_path)
     four = {"x": CategoricalParam(type="categorical", choices=[1, 2, 4, 5])}
     short = _phases()[0].model_copy(update={"search_space": four, "allow_partial_grid": True})
@@ -1668,7 +1669,9 @@ def test_preview_replays_the_partial_boundary_of_a_fully_read_fill(
     assert addressed_phase_study(changed).user_attrs.get(PHASE_DECISION_ATTR) is None
 
     caplog.set_level(logging.INFO)
-    run_experiment(changed, dry_run=True)
+    with patch.object(preview_ops, "plan_adoption", wraps=reread_ops.plan_adoption) as plan:
+        run_experiment(changed, dry_run=True)
+    plan.assert_not_called()
     assert (
         "accepted a partial result at 3 of 4 trials: would select from the recorded evidence "
         "and launch no trials"

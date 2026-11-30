@@ -37,6 +37,7 @@ from phasesweep.engine.fingerprints import (
     _ABSENT,
     _MAX_REPORTED_CHANGES,
     _changed_payload_keys,
+    _recorded_inheritance,
     _render_value,
     _verify_recorded_identity,
 )
@@ -91,6 +92,9 @@ from phasesweep.errors import (
 )
 from phasesweep.runtime.json import JsonObject, json_text_map
 from phasesweep.runtime.terminal import plural
+
+if typing.TYPE_CHECKING:
+    from phasesweep.engine.reread import AdoptionPlan
 
 _ALLOCATION_CONTEXT_ATTR = "phasesweep_allocation_context"
 _ALLOCATION_CONTEXT_SCHEMA_VERSION = 1
@@ -738,6 +742,39 @@ def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
         accepted=accepted_target,
     )
     _validate_grown_grid_target(study, phase, trials)
+
+
+def _validate_recorded_adoption_target(
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study,
+    siblings: Sequence[optuna.Study],
+) -> AdoptionPlan | None:
+    """Check the target of an addressed study after projecting its kept attempts.
+
+    Use its recorded inheritance to plan adoption. Judge the target assuming every re-read
+    fails, which preserves the most room for retries before the actual evidence can be read.
+
+    :param Experiment experiment: Current experiment config.
+    :param Phase phase: Phase whose requested target is checked.
+    :param optuna.Study study: The addressed study, after recovery or its projection.
+    :param Sequence[optuna.Study] siblings: The phase's studies from the same ledger.
+    :raises TrialTargetRefusedError: The target does not fit the projected study.
+    :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
+    """
+    from phasesweep.engine.reread import plan_adoption
+
+    record = _recorded_identity(study)
+    plan = plan_adoption(
+        experiment,
+        phase,
+        {} if record is None else _recorded_inheritance(record),
+        study,
+        siblings,
+        study_name=study.study_name,
+    )
+    _validate_trial_target(study if plan is None else plan.failed, phase)
+    return plan
 
 
 def _validate_accepted_trial_target(phase: Phase, accepted_target: int) -> None:
@@ -1826,7 +1863,10 @@ class ReachedStudy(NamedTuple):
 
 
 def _reached_study_refusals(
-    experiment: Experiment, reached: Sequence[ReachedStudy]
+    experiment: Experiment,
+    reached: Sequence[ReachedStudy],
+    *,
+    preview_plans: dict[str, AdoptionPlan] | None = None,
 ) -> list[Exception]:
     """Check each reached study before any phase runs: identity, target, launch, then evidence.
 
@@ -1842,11 +1882,10 @@ def _reached_study_refusals(
     :param Experiment experiment: Current experiment config.
     :param Sequence[ReachedStudy] reached: The reached phases' studies, in phase order, each
         already past its direction and schema checks.
+    :param dict[str, AdoptionPlan] | None preview_plans: When provided, retain the checked
+        adoption projections by study name for the dry run.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
-    from phasesweep.engine.fingerprints import _recorded_inheritance
-    from phasesweep.engine.reread import plan_adoption
-
     for item in reached:
         try:
             _verify_recorded_identity(item.study, experiment, item.phase)
@@ -1856,19 +1895,8 @@ def _reached_study_refusals(
     for item in reached:
         phase, study = item.phase, item.study
         try:
-            record = _recorded_identity(study)
-            # The run judges the study once it adopts kept attempts: a re-read assumed to
-            # fail checks the target, and one assumed to measure decides the launch.
-            plan = plan_adoption(
-                experiment,
-                phase,
-                {} if record is None else _recorded_inheritance(record),
-                study,
-                item.siblings,
-                study_name=study.study_name,
-            )
+            plan = _validate_recorded_adoption_target(experiment, phase, study, item.siblings)
             judged = study if plan is None else plan.failed
-            _validate_trial_target(judged, phase)
             partial = _load_accepted_partial_decision(judged)
             finished = _finished_trial_count(judged.get_trials(deepcopy=False))
             needs_new_trials = (
@@ -1881,6 +1909,8 @@ def _reached_study_refusals(
             if needs_new_trials:
                 _launch_preflight(experiment, phase.name, study if plan is None else plan.complete)
             _validate_selection_evidence(experiment, {phase.name: study})
+            if preview_plans is not None and plan is not None:
+                preview_plans[study.study_name] = plan
         except Exception as exc:
             errors.append(exc)
     return errors

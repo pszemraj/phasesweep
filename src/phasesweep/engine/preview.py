@@ -110,7 +110,7 @@ class RecordedPhase:
     running: int
     #: The phase's study as a read-only snapshot, or ``None`` when the ledger holds none.
     study: optuna.Study | None
-    #: What the study would take from the phase's other studies, when it would take anything.
+    #: The adoption projection, when available from preflight or after study selection.
     plan: AdoptionPlan | None = None
 
 
@@ -243,14 +243,18 @@ def _addressed_record(
     if addressed is not None and addressed.study is not None:
         _validate_study_direction(addressed.study, experiment.metric.goal)
     record = fresh if addressed is None else addressed
-    plan = plan_adoption(
-        experiment,
-        phase,
-        inherited,
-        record.study,
-        [r.study for r in recorded if r.study is not None],
-        study_name=name,
-    )
+    # Preflight already planned adoption for an existing root study. A new address or one
+    # selected by parent winners gets its first projection here.
+    plan = record.plan
+    if record.study is None or phase.inherits:
+        plan = plan_adoption(
+            experiment,
+            phase,
+            inherited,
+            record.study,
+            [r.study for r in recorded if r.study is not None],
+            study_name=name,
+        )
     remaining = max(0, phase.n_trials - record.finished)
     if plan is not None and (
         plan.adoption.total or plan.partial or plan.launches != (remaining, remaining)
@@ -265,7 +269,7 @@ def _addressed_record(
         )
         if note is not None:
             log.info("DRY RUN phase=%s %s", phase.name, note)
-    return name, record
+    return name, replace(record, plan=None) if record.plan is not None else record
 
 
 def validate_trial_targets(experiment: Experiment) -> None:
@@ -323,7 +327,7 @@ def _refuse_as_a_launch_would(
     recorded: RecordedStudies,
     *,
     from_phase: str | None,
-) -> None:
+) -> dict[str, AdoptionPlan]:
     """Apply claim and preflight refusals to snapshots in launch order.
 
     The reached studies get the checks a launch gives them after its recovery, from the same
@@ -351,6 +355,7 @@ def _refuse_as_a_launch_would(
         attempts than it may retry.
     :raises TrialEvidenceMissingError: A candidate's evidence changed, or the trial a reached
         phase would select has no directory.
+    :return dict[str, AdoptionPlan]: Checked adoption projections by study name.
     """
     studies = {
         name: tuple(record.study for record in records if record.study is not None)
@@ -381,11 +386,13 @@ def _refuse_as_a_launch_would(
         if known_study is None:
             continue
         reached.append(ReachedStudy(phase, known_study, siblings=studies[phase.name]))
-    errors.extend(_reached_study_refusals(experiment, reached))
+    plans: dict[str, AdoptionPlan] = {}
+    errors.extend(_reached_study_refusals(experiment, reached, preview_plans=plans))
     _raise_collected_errors(errors)
     resume_ops._reject_fixed_targets_without_study(
         experiment, from_phase=from_phase, existing_studies=studies
     )
+    return plans
 
 
 def _preview_ledger(experiment: Experiment, *, from_phase: str | None) -> RecordedStudies | None:
@@ -402,9 +409,20 @@ def _preview_ledger(experiment: Experiment, *, from_phase: str | None) -> Record
         could not be read.
     """
     recorded = _read_recorded_phases(experiment)
-    if recorded is not None:
-        _refuse_as_a_launch_would(experiment, recorded, from_phase=from_phase)
-    return recorded
+    if recorded is None:
+        return None
+    plans = _refuse_as_a_launch_would(experiment, recorded, from_phase=from_phase)
+    if not plans:
+        return recorded
+    return {
+        phase_name: [
+            replace(record, plan=plans[study.study_name])
+            if (study := record.study) is not None and study.study_name in plans
+            else record
+            for record in records
+        ]
+        for phase_name, records in recorded.items()
+    }
 
 
 def _preview_phase(
