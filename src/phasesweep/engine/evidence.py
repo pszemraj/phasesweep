@@ -43,6 +43,7 @@ from phasesweep.errors import (
     NEW_STUDY_STEP,
     OTHER_FORMAT_STEP,
     OperatorAction,
+    as_sentence,
     format_mismatch,
     short_digest,
 )
@@ -784,7 +785,7 @@ def _verify_trial_evidence_dir(
                 raise ValueError("objective selection differs")
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise TrialEvidenceMissingError(
-                f"{subject} MLflow evidence disagrees with its bound attempt: {exc}."
+                f"{subject} MLflow evidence disagrees with its bound attempt: {as_sentence(exc)}"
             ) from exc
     elif capture is not None:
         raise TrialEvidenceMissingError(f"{subject} has undeclared remote evidence.")
