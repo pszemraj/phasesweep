@@ -301,11 +301,52 @@ def test_borrowed_extremum_with_no_retained_finite_row(monkeypatch: pytest.Monke
         monkeypatch,
         {
             "opener": _run("killed", {"_step": 0, key: 0.1}, _rows(0.1, axis=(10,))),
-            "rerun": _run("finished", {"_step": 0, "x": 0.2}, _rows(float("nan"), axis=(10,))),
+            "rerun": _run(
+                "finished",
+                {"_step": 0, "x": 0.2},
+                ({"_step": 0, "eval/step": 10, "eval/loss": "NaN"},),
+            ),
         },
     )
     with pytest.raises(ValueError, match="no finite observation in the retained history"):
         _poll("opener", required=("x", key), merged_keys=(key,), evaluation_axis="eval/step")
+
+
+def test_nonfinite_first_measurement_replaces_the_earlier_suffix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """W&B can serve a NaN first loss and native minimum as strings even when later losses are finite."""
+    key = "eval/loss.min"
+    opener = _run("finished", {"_step": 2, key: 0.0}, _rows(3.0, 0.0, 12.0, axis=(2, 3, 4)))
+    retry = _run(
+        "finished",
+        {"_step": 2, key: "NaN"},
+        (
+            {"_step": 0, "eval/step": 3, "eval/loss": "NaN"},
+            {"_step": 1, "eval/step": 4, "eval/loss": 1.0},
+            {"_step": 2, "eval/step": 5, "eval/loss": 1.5},
+        ),
+    )
+    _serve(monkeypatch, {"opener": opener, "rerun": retry})
+    capture = _poll(
+        "opener",
+        required=(key,),
+        objective_key=key,
+        merged_keys=(key,),
+        evaluation_axis="eval/step",
+    )
+    assert capture["values"] == {key: 1.0}
+    with pytest.raises(ValueError, match="non-finite"):
+        _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
+    retry.summary_metrics[key] = "invalid"
+    with pytest.raises(ValueError, match="not a JSON number"):
+        _poll(
+            "opener",
+            required=(key,),
+            objective_key=key,
+            merged_keys=(key,),
+            evaluation_axis="eval/step",
+        )
 
 
 def test_a_literal_dot_in_a_series_name_reduces_like_any_other(

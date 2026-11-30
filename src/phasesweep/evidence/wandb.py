@@ -662,6 +662,21 @@ class _Scored(NamedTuple):
     borrowed: list[str]
 
 
+def _metric_number(value: object, key: str) -> float:
+    """Decode a W&B number, including the SDK's string encoding of non-finite values.
+
+    :param object value: Summary or history value.
+    :param str key: Metric name for an invalid-value error.
+    :raises ValueError: The value is not numeric.
+    :return float: The recorded number.
+    """
+    from phasesweep.evidence.evaluation import json_float
+
+    if isinstance(value, str) and value in {"NaN", "Infinity", "-Infinity"}:
+        return float(value)
+    return json_float(value, label=key)
+
+
 def _finite_metric(metrics: Mapping[str, object], key: str) -> float | None:
     """Return a finite numeric metric from a summary or a history row.
 
@@ -669,12 +684,10 @@ def _finite_metric(metrics: Mapping[str, object], key: str) -> float | None:
     :param str key: Metric key.
     :return float | None: The value when it exists and is a finite number.
     """
-    from phasesweep.evidence.evaluation import json_float
-
     if key not in metrics:
         return None
     try:
-        value = json_float(metrics[key], label=key)
+        value = _metric_number(metrics[key], key)
     except ValueError:
         return None
     return value if math.isfinite(value) else None
@@ -691,8 +704,6 @@ def _attempt_series(
     :return list[tuple[int | float, float]]: Trainer progress and measured value per row.
     :raises _RetainedHistoryError: The run measured the series but never logged the axis.
     """
-    from phasesweep.evidence.evaluation import json_float
-
     # Before a trainer first logs its axis, its measurements belong to that first position.
     progress = next(
         (value for row in rows if (value := finite_nonnegative(row.get(axis))) is not None), None
@@ -704,7 +715,7 @@ def _attempt_series(
         if series not in row:
             continue
         try:
-            metric = json_float(row[series], label=series)
+            metric = _metric_number(row[series], series)
         except ValueError:
             continue
         if progress is None:
@@ -809,6 +820,7 @@ def _score_summaries(
     *,
     required: tuple[str, ...],
     presence: tuple[str, ...],
+    history_keys: tuple[str, ...],
 ) -> _Scored:
     """Read the required values from a scoring run's summary and the trial's runs before it.
 
@@ -818,11 +830,10 @@ def _score_summaries(
     :param Sequence[_Run] runs: The trial's runs through the scoring run, oldest first.
     :param tuple[str, ...] required: Numeric keys the capture requires.
     :param tuple[str, ...] presence: Keys whose presence is recorded.
+    :param tuple[str, ...] history_keys: Keys whose values come from retained history.
     :return _Scored: The values, present keys, and keys missing or borrowed.
-    :raises ValueError: A required value is not a finite number.
+    :raises ValueError: A required value is not numeric or a directly scored value is non-finite.
     """
-    from phasesweep.evidence.evaluation import json_float
-
     values: dict[str, float] = {}
     missing: list[str] = []
     borrowed: list[str] = []
@@ -833,12 +844,13 @@ def _score_summaries(
         if source_index is None:
             missing.append(key)
             continue
-        value = json_float(runs[source_index].summary_metrics[key], label=key)
-        if not math.isfinite(value):
-            raise ValueError(f"W&B metric {key!r} is non-finite.")
-        values[key] = value
         if source_index < len(runs) - 1:
             borrowed.append(key)
+        value = _metric_number(runs[source_index].summary_metrics[key], key)
+        if key not in history_keys:
+            if not math.isfinite(value):
+                raise ValueError(f"W&B metric {key!r} is non-finite.")
+            values[key] = value
     present = sorted(key for key in presence if any(key in run.summary_metrics for run in runs))
     return _Scored(values, present, missing, borrowed)
 
@@ -1098,7 +1110,12 @@ def _poll_wandb_summary(
                 )
         addressed_runs = [*older, (scoring_address, scoring)]
         runs = [run for _, run in addressed_runs]
-        scored = _score_summaries(runs, required=required, presence=presence)
+        scored = _score_summaries(
+            runs,
+            required=required,
+            presence=presence,
+            history_keys=merged if older and fields else (),
+        )
         if older and merged and not scored.missing:
             histories = (
                 [read_rows(address["run_id"], run) for address, run in addressed_runs]
