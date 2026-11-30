@@ -718,18 +718,20 @@ def _attempt_series(
 
 
 def _merged_extrema(
-    runs: Sequence[_Run], keys: tuple[str, ...], *, axis: str, deadline: float
+    runs: Sequence[_Run],
+    keys: tuple[str, ...],
+    *,
+    axis: str,
+    histories: Sequence[list[dict[str, object]]],
 ) -> dict[str, float]:
     """Reduce explicitly selected extrema over checkpoint attempts.
 
     :param Sequence[_Run] runs: The trial's runs through the scoring run, oldest first.
     :param tuple[str, ...] keys: Configured min/max keys, each present in at least one summary.
     :param str axis: Trainer progress key, or ``_step`` to reduce the per-run summaries.
-    :param float deadline: Monotonic deadline for history queries.
+    :param Sequence[list[dict[str, object]]] histories: Rows for each run in order on a trainer axis.
     :return dict[str, float]: Reduced extrema keyed by their exact summary names.
-    :raises TimeoutError: History could not be read before the deadline.
     :raises _RetainedHistoryError: A series cannot be placed on the axis or has no finite observation.
-    :raises _NoAnswer: A closed run's history is still being served.
     """
     reduced: dict[str, float] = {}
     if axis == "_step":
@@ -739,14 +741,12 @@ def _merged_extrema(
             reduced[key] = reduce(n for n in numbers if n is not None)
         return reduced
 
-    series_by_key = {key: key.rsplit(".", 1)[0] for key in keys}
-    fields = {axis, *series_by_key.values()}
-    attempts = [_read_history(run, fields=fields, deadline=deadline) for run in runs]
     retained: dict[str, list[float]] = {}
-    for key, series in series_by_key.items():
+    for key in keys:
+        series = key.rsplit(".", 1)[0]
         if series not in retained:
-            histories = [_attempt_series(rows, series, axis) for rows in attempts]
-            retained[series] = [n for n in merge_attempt_histories(histories) if math.isfinite(n)]
+            points = [_attempt_series(rows, series, axis) for rows in histories]
+            retained[series] = [n for n in merge_attempt_histories(points) if math.isfinite(n)]
         if not retained[series]:
             raise _RetainedHistoryError(
                 f"W&B metric {key!r} has no finite observation in the retained history."
@@ -804,42 +804,25 @@ def _read_history(run: _Run, *, fields: set[str], deadline: float) -> list[dict[
     return rows
 
 
-def _score(
-    scoring: _Run,
-    older: Sequence[_Run],
+def _score_summaries(
+    runs: Sequence[_Run],
     *,
     required: tuple[str, ...],
-    merged: tuple[str, ...],
     presence: tuple[str, ...],
-    axis: str,
-    deadline: float,
 ) -> _Scored:
     """Read the required values from a scoring run's summary and the trial's runs before it.
 
     A required key the scoring run's summary lacks comes from the newest earlier summary that
-    holds it, whatever that run's state: a trainer may log a value only on a fresh start. The
-    read stays pending when a closed earlier run's summary does not match its
-    history index, as W&B serves a signalled session's first row as its summary for a minute,
-    or when :func:`_merged_extrema` finds history not yet served. An earlier run that is not
-    closed may never settle, as a session killed outright stays ``crashed`` with its first-row
-    summary and none of the rows it had not uploaded, so it is read as W&B holds it.
+    holds it, whatever that run's state. A trainer may log a value only on a fresh start.
 
-    :param _Run scoring: The run whose summary holds the objective.
-    :param Sequence[_Run] older: The trial's runs before it, oldest first.
+    :param Sequence[_Run] runs: The trial's runs through the scoring run, oldest first.
     :param tuple[str, ...] required: Numeric keys the capture requires.
-    :param tuple[str, ...] merged: Required keys to reduce across attempts.
     :param tuple[str, ...] presence: Keys whose presence is recorded.
-    :param str axis: Trainer's progress key, or ``_step`` for none.
-    :param float deadline: Monotonic deadline for history queries.
     :return _Scored: The values, present keys, and keys missing or borrowed.
-    :raises ValueError: A required value is not a finite number, or a run's series rows
-        cannot be placed on the axis.
-    :raises TimeoutError: History could not be read before the deadline.
-    :raises _NoAnswer: A closed earlier run's summary or history is still being served.
+    :raises ValueError: A required value is not a finite number.
     """
     from phasesweep.evidence.evaluation import json_float
 
-    runs = (*older, scoring)
     values: dict[str, float] = {}
     missing: list[str] = []
     borrowed: list[str] = []
@@ -854,10 +837,8 @@ def _score(
         if not math.isfinite(value):
             raise ValueError(f"W&B metric {key!r} is non-finite.")
         values[key] = value
-        if source_index < len(older):
+        if source_index < len(runs) - 1:
             borrowed.append(key)
-    if older and merged and not missing:
-        values.update(_merged_extrema(runs, merged, axis=axis, deadline=deadline))
     present = sorted(key for key in presence if any(key in run.summary_metrics for run in runs))
     return _Scored(values, present, missing, borrowed)
 
@@ -960,7 +941,7 @@ def _poll_wandb_summary(
 
     1. The rerun's finished run, its summary matching its history and holding the objective,
        scores the trial. A required key that summary still lacks at the deadline comes from
-       the newest earlier summary that holds it (:func:`_score`).
+       the newest earlier summary that holds it (:func:`_score_summaries`).
     2. Only explicitly selected min/max keys are reduced over the trial's runs
        (:func:`_merged_extrema`).
     3. A rerun's run that is missing at the deadline, or finished with zero rows and
@@ -1038,6 +1019,18 @@ def _poll_wandb_summary(
     # Once every counted row of a closed run is served, its coverage stays valid while its
     # count and indexed step are unchanged. Summary values are still read afresh.
     verified: dict[str, tuple[int, int | float]] = {}
+    # A coverage scan can also supply the series needed for this poll's reduction.
+    fields = (
+        {evaluation_axis, *(key.rsplit(".", 1)[0] for key in merged)}
+        if earlier and merged and evaluation_axis != "_step"
+        else set()
+    )
+    rows_by_run: dict[str, list[dict[str, object]]] = {}
+
+    def read_rows(run_id: str, run: _Run) -> list[dict[str, object]]:
+        if run_id not in rows_by_run:
+            rows_by_run[run_id] = _read_history(run, fields=fields, deadline=deadline)
+        return rows_by_run[run_id]
 
     def summary_matches_history(run_id: str, run: _Run) -> bool:
         summary = run.summary_metrics
@@ -1056,11 +1049,15 @@ def _poll_wandb_summary(
         # so the served rows are counted. The index's own per-key counts cannot stand in:
         # they are a type sample, two for a history of any length.
         if count > 1 and verified.get(run_id) != (count, indexed):
-            _read_history(run, fields=set(), deadline=deadline)
+            read_rows(run_id, run)
             verified[run_id] = (count, indexed)
         return True
 
-    def score(scoring: _Run, older: Sequence[tuple[WandbRunAddress, _Run]]) -> _Scored:
+    def score(
+        scoring_address: WandbRunAddress,
+        scoring: _Run,
+        older: Sequence[tuple[WandbRunAddress, _Run]],
+    ) -> _Scored:
         nonlocal cache
         if cache is not None and answers == cache[0]:
             return cache[1]
@@ -1073,15 +1070,18 @@ def _poll_wandb_summary(
                 raise _NoAnswer(
                     "A closed earlier run's summary does not yet match its history index."
                 )
-        scored = _score(
-            scoring,
-            [run for _, run in older],
-            required=required,
-            merged=merged,
-            presence=presence,
-            axis=evaluation_axis,
-            deadline=deadline,
-        )
+        addressed_runs = [*older, (scoring_address, scoring)]
+        runs = [run for _, run in addressed_runs]
+        scored = _score_summaries(runs, required=required, presence=presence)
+        if older and merged and not scored.missing:
+            histories = (
+                [read_rows(address["run_id"], run) for address, run in addressed_runs]
+                if fields
+                else []
+            )
+            scored.values.update(
+                _merged_extrema(runs, merged, axis=evaluation_axis, histories=histories)
+            )
         cache = answers, scored
         return scored
 
@@ -1130,7 +1130,7 @@ def _poll_wandb_summary(
                 [],
                 [],
             )
-        scored = score(newest, runs[:-1])
+        scored = score(address, newest, runs[:-1])
         if scored.missing:
             return None, scored.missing, sorted(summary)
         found = {**capture(scored), "deadline_verdict": True, "earlier_attempt": address["run_id"]}
@@ -1178,7 +1178,7 @@ def _poll_wandb_summary(
                         key not in summary for key in (*required, *presence)
                     )
                     older = earlier_runs() if needs_earlier else []
-                    scored = score(run, older)
+                    scored = score(own, run, older)
                     if scored.missing:
                         poll_missing, poll_available = scored.missing, sorted(summary)
                     elif not scored.borrowed:
@@ -1208,6 +1208,7 @@ def _poll_wandb_summary(
             reached, last_error, verdict = True, poll_error, poll_verdict
             missing, available = poll_missing, poll_available
             previous_answers = answers
+        rows_by_run.clear()
         time.sleep(min(poll_seconds, max(0.0, deadline - time.monotonic())))
     waited = time.monotonic() - started
     if isinstance(verdict, dict):

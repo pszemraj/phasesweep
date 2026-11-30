@@ -131,16 +131,19 @@ def test_native_extrema_reduce_over_the_trial_runs(
     :param tuple[float, float] expected: The min and max.
     """
     keys = ("eval/loss.max", "eval/loss.min")
+    scanned: list[str] = []
     runs = {
         "opener": _run(
             "killed",
             {"_step": 2, "eval/loss.min": 0.01, "eval/loss.max": 0.4},
             _rows(0.4, 0.05, 0.01, axis=(10, 20, 30)),
+            lambda _: scanned.append("opener"),
         ),
         "rerun": _run(
             "finished",
             {"_step": 2, "eval/loss.min": 0.1, "eval/loss.max": 0.2},
             _rows(0.2, 0.1, 0.15, axis=(25, 30, 40)),
+            lambda _: scanned.append("rerun"),
         ),
     }
     clock, paths = _serve(monkeypatch, runs)
@@ -157,6 +160,7 @@ def test_native_extrema_reduce_over_the_trial_runs(
     # Settled on the first poll: one lookup of each run, and no wait.
     assert "deadline_verdict" not in capture and clock.now == 0
     assert paths == ["e/p/rerun", "e/p/opener"]
+    assert sorted(scanned) == ["opener", "rerun"]
 
 
 @pytest.mark.parametrize(("axis", "expected"), [("eval/step", (0.05, 0.8)), ("_step", (0.01, 1.0))])
