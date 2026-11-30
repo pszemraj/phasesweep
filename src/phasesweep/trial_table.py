@@ -396,7 +396,7 @@ def _generation_line(tables: TrialTables) -> str:
 
     :param TrialTables tables: The tables one publication resolution produced.
     :return str: The common generation and its publication state, a pointer to the per-phase
-        lines when the winners differ, or that no winner is marked without a publication.
+        lines when the winners differ, or a no-winner message when there is no generation.
     """
     sources = set(tables.winner_generations.values())
     if len(sources) == 1:
