@@ -522,31 +522,50 @@ def test_adoption_stopped_before_launch_accepts_only_the_rows_it_holds(tmp_path:
     assert _launches(launches) == 4
 
 
-def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(tmp_path: Path) -> None:
-    """A stopped sibling read between batches keeps the just-finished new grid cell."""
+@pytest.mark.parametrize(
+    ("scope", "allow_partial"), [("phase", False), ("phase", True), ("run", True)]
+)
+def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(
+    tmp_path: Path, scope: str, allow_partial: bool
+) -> None:
+    """A timed-out evidence read cannot freeze the target at a partial winner."""
     trainer, launches = _trainer(tmp_path)
     phase = _phase("grid", 1)
-    run_experiment(_config(tmp_path, trainer, phase))
-    run_experiment(_config(tmp_path, trainer, phase.model_copy(update={"n_trials": 2}), "acc"))
+    run_experiment(_config(tmp_path, trainer, phase, goal="maximize"))
+    sibling = _config(tmp_path, trainer, phase.model_copy(update={"n_trials": 2}), "acc")
+    run_experiment(sibling)
+    donor = addressed_phase_study(sibling).trials[-1]
     grown = phase.model_copy(
         update={
             "n_trials": 4,
-            "timeout_seconds_per_phase": 30,
+            "allow_incomplete_on_timeout": allow_partial,
             "search_space": {"x": CategoricalParam(type="categorical", choices=[1, 2, 3, 4])},
+            "timeout_seconds_per_phase": 60 if scope == "phase" else None,
         }
     )
-    target = _config(tmp_path, trainer, grown)
+    target = _config(tmp_path, trainer, grown, goal="maximize")
+    if scope == "run":
+        target = target.model_copy(update={"timeout_seconds_per_run": 60})
     with (
         patch.object(
-            reread_ops, "_reread_trial", side_effect=reread_ops._reread_timeout(target, grown)
-        ),
-        pytest.raises(PhaseTimeoutError, match="phase guard after 2/4"),
+            reread_ops,
+            "read_finished_attempt",
+            side_effect=reread_ops._reread_timeout(target, grown),
+        ) as read,
+        pytest.raises(PhaseTimeoutError, match=scope + " deadline") as exc,
     ):
         run_experiment(target)
+
+    assert read.call_count == 1
+    assert f"timeout_seconds_per_{scope}" in str(exc.value.remediation)
     assert len(addressed_phase_study(target).trials) == 2
-    run_experiment(target)
-    assert sorted(row.params["x"] for row in addressed_phase_study(target).trials) == [1, 2, 3, 4]
+    assert _launches(launches) == 3
+    winner = run_experiment(target)["p"]
+    rows = addressed_phase_study(target).trials
+    assert sorted(row.params["x"] for row in rows) == [1, 2, 3, 4]
     assert _launches(launches) == 4
+    assert donor.user_attrs[ATTEMPT_ID_ATTR] in [row.user_attrs[ATTEMPT_ID_ATTR] for row in rows]
+    assert winner.params["x"] == 1 and winner.metric == 4
 
 
 def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(

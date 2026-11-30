@@ -1800,8 +1800,14 @@ def _run_phase(
                                 before_launch=False,
                             )
                         except PhaseTimeoutError:
-                            run.stop_for_deadline()
-                            break
+                            # A partial winner would freeze the target before this finished trial is read.
+                            raise phase_timeout(
+                                f"Phase {phase.name!r} hit its {budget.source} deadline while "
+                                "re-reading kept evidence between launches. "
+                                "The study keeps the rows already recorded.",
+                                scope=budget.source,
+                                experiment=experiment,
+                            ) from None
                         if between.total:
                             _validate_selection_evidence(experiment, {phase.name: study})
                             state = _load_phase_policy_state(study, experiment)
