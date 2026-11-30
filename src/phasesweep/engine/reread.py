@@ -494,6 +494,11 @@ def _allocation_order(pool: Sequence[_Candidate]) -> list[_Candidate]:
     ]
 
     def started(candidate: _Candidate) -> float:
+        """Return the producing trial's start time for interleaving studies.
+
+        :param _Candidate candidate: A kept attempt in one study's allocation order.
+        :return float: The stored start as a timestamp, or zero when absent.
+        """
         start = candidate.owner.trial.datetime_start
         return 0.0 if start is None else start.timestamp()
 
@@ -1103,6 +1108,11 @@ def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> 
     """
 
     def read(candidate: _Candidate) -> optuna.trial.FrozenTrial:
+        """Project a kept attempt without opening its evidence.
+
+        :param _Candidate candidate: The kept attempt filling a projected slot.
+        :return optuna.trial.FrozenTrial: A copy of the kept row, with the assumed verdict applied when a re-read is required.
+        """
         trial = copy.deepcopy(candidate.content)
         if candidate.rereads:
             value, attrs = _assumed_verdict(experiment, candidate.owner.study, assumed)
@@ -1138,6 +1148,13 @@ def _evidence_reader(
     producing: dict[str, Experiment | WinnerIntegrityError] = {}
 
     def read(candidate: _Candidate) -> optuna.trial.FrozenTrial:
+        """Read a kept attempt under the current settings when it needs a new verdict.
+
+        :param _Candidate candidate: The kept attempt filling the next slot.
+        :raises PhaseTimeoutError: The invocation deadline expires before or during the re-read.
+        :raises TrackingTargetUnavailableError: The tracker cannot supply a verdict yet.
+        :return optuna.trial.FrozenTrial: The carried content, the re-read result, or a copy of the producing trial if the re-read yields no row.
+        """
         trial = candidate.owner.trial
         if not candidate.rereads:
             return copy.deepcopy(candidate.content)
@@ -1544,6 +1561,11 @@ def adopt_kept_attempts(
         held: list[Adopt] = []
 
         def flush(launch_follows: bool) -> None:
+            """Write and count any held adoption once the following slot is known.
+
+            :param bool launch_follows: Whether a new trial follows this row when evaluating the phase's abort policy.
+            :raises PhaseTimeoutError: The deadline passed before the held row was written.
+            """
             if held:
                 row = held.pop()
                 _write_adopted(
@@ -1552,6 +1574,13 @@ def adopt_kept_attempts(
                 adoption.count(row)
 
         def read_after_flush(candidate: _Candidate) -> optuna.trial.FrozenTrial:
+            """Read the next kept attempt after committing any held adoption.
+
+            :param _Candidate candidate: The attempt filling the next slot.
+            :raises PhaseTimeoutError: The invocation deadline stops the write or re-read.
+            :raises TrackingTargetUnavailableError: The tracker cannot supply a verdict yet.
+            :return optuna.trial.FrozenTrial: The kept attempt's row under the current reading settings.
+            """
             # The walk reads only for a slot a kept attempt fills, so the held row is followed by
             # no launch, and writing it first keeps it across a stop during this read.
             flush(False)
