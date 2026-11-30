@@ -53,6 +53,7 @@ from phasesweep.evidence.evaluation import (
     attempt_file,
     extractor_config_fingerprint,
     json_float,
+    resolve_evidence_file,
     retained_evidence_dir,
     retained_evidence_file,
     trial_file,
@@ -417,7 +418,7 @@ def _verify_objective_source_evidence(
     """Verify the retained local source or the frozen remote capture.
 
     Local records name a file found where extraction read it, through
-    :func:`phasesweep.evidence.evaluation.trial_file`. Remote records are validated
+    :func:`phasesweep.evidence.evaluation.resolve_evidence_file`. Remote records are validated
     without contacting the service again.
 
     :param Path trial_dir: Structurally translated directory for the trial.
@@ -441,9 +442,8 @@ def _verify_objective_source_evidence(
     # _validate_objective_provenance refused any path but a trial-relative one.
     raw_path = str(source["path"])
     try:
-        retained = retained_evidence_file(attempt_dir, raw_path, digest=str(source["sha256"]))
-        source_path = (
-            retained if retained is not None else trial_file(trial_dir, attempt_dir, raw_path)
+        source_path, _ = resolve_evidence_file(
+            trial_dir, attempt_dir, raw_path, digest=str(source["sha256"])
         )
     except TrialPathError as exc:
         raise TrialEvidenceMissingError(

@@ -238,6 +238,24 @@ def retained_evidence_file(
     return retained
 
 
+def resolve_evidence_file(
+    trial_dir: Path, attempt_dir: Path, relative: str, *, digest: str | None = None
+) -> tuple[Path, bool]:
+    """Locate the file supplying a measurement, preferring the attempt's retained copy.
+
+    :param Path trial_dir: Directory containing trainer outputs.
+    :param Path attempt_dir: Directory containing retained files and captured streams.
+    :param str relative: Configured path of the measured file.
+    :param str | None digest: Expected digest when verifying a frozen measurement.
+    :raises TrialPathError: The retained copy or configured path cannot be used.
+    :return tuple[Path, bool]: The path to read and whether it is a retained copy.
+    """
+    retained = retained_evidence_file(attempt_dir, relative, digest=digest)
+    if retained is not None:
+        return retained, True
+    return trial_file(trial_dir, attempt_dir, relative), False
+
+
 def unusable_link(
     trial_dir: Path, attempt_dir: Path, relative: str | Path, *, directory: bool = False
 ) -> str | None:
@@ -354,15 +372,10 @@ def load_json_value(
         duplicate object keys, or a rejected JSON constant).
     :return JsonValue: The value at the requested key.
     """
-    retained = retained_evidence_file(ctx.attempt_dir, relative_path)
-    target = (
-        retained
-        if retained is not None
-        else trial_file(ctx.trial_dir, ctx.attempt_dir, relative_path)
-    )
+    target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, relative_path)
     if not target.is_file():
         raise FileNotFoundError(target)
-    if retained is None and _written_before_launch(
+    if not retained and _written_before_launch(
         ctx, relative_path, target, evidence_before=ctx.evidence_before
     ):
         ctx.earlier_files.append(relative_path)
@@ -727,12 +740,9 @@ def _extract_json_envelope(
             f"0 only; it writes `{path}` under PHASESWEEP_TRIAL_DIR"
         ),
     ):
-        retained = retained_evidence_file(ctx.attempt_dir, path)
-        source = (
-            retained if retained is not None else trial_file(ctx.trial_dir, ctx.attempt_dir, path)
-        )
+        source, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, path)
         # Bytes that do not parse name no attempt, so the file's stamps say whose they are.
-        if retained is None and _written_before_launch(ctx, path, source):
+        if not retained and _written_before_launch(ctx, path, source):
             ctx.earlier_files.append(path)
         raw = source.read_bytes()
         data = strict_json_loads(raw.decode("utf-8"))
@@ -864,12 +874,7 @@ def _extract_log_regex(
     :return float: Selected match value.
     """
     try:
-        retained = retained_evidence_file(ctx.attempt_dir, cfg.file)
-        target = (
-            retained
-            if retained is not None
-            else trial_file(ctx.trial_dir, ctx.attempt_dir, cfg.file)
-        )
+        target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, cfg.file)
         if not target.is_file():
             raise _read_failure(ctx, cfg.file, FileNotFoundError(target))(
                 f"Log file not found: {target} (the trainer must write `{cfg.file}` under "
@@ -891,7 +896,7 @@ def _extract_log_regex(
     count = 0
     first_unparseable: str | None = None
     try:
-        if retained is None and _written_before_launch(
+        if not retained and _written_before_launch(
             ctx, cfg.file, target, evidence_before=ctx.evidence_before
         ):
             ctx.earlier_files.append(cfg.file)
