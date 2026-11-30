@@ -914,16 +914,17 @@ def _fake_wandb(install_sdk: Callable[[str], None], root: Path) -> SimpleNamespa
     return files
 
 
-def _log_run(runs: Path) -> str:
+def _log_run(runs: Path, key: str = "x") -> str:
     """Return a trainer line defining ``log_run(state, x)``, which logs the attempt's run to ``runs``.
 
     :param Path runs: The fake W&B server's run file.
+    :param str key: Summary key the run holds its value under.
     :return str: One line of Python that needs ``json``, ``os`` and ``Path``.
     """
     served = (
         f"(json.loads(Path({str(runs)!r}).read_text()) if Path({str(runs)!r}).exists() else {{}})"
     )
-    entry = '{"state": state, "summary": {"x": x}}'
+    entry = f'{{"state": state, "summary": {{{key!r}: x}}}}'
     return (
         f"log_run = lambda state, x: Path({str(runs)!r}).write_text(json.dumps("
         f'{{**{served}, os.environ["WANDB_RUN_ID"]: {entry}}}))'
@@ -931,18 +932,25 @@ def _log_run(runs: Path) -> str:
 
 
 def _interrupted_wandb_trial(
-    tmp_path: Path, tracker: SimpleNamespace, *, rerun_logs: bool
+    tmp_path: Path,
+    tracker: SimpleNamespace,
+    *,
+    rerun_logs: bool,
+    metric_key: str = "x",
+    merge_attempts: bool = False,
 ) -> Experiment:
     """Leave a persistent W&B trial RUNNING after a runner SIGKILL, its trainer still running.
 
     Every launch appends its ``WANDB_RUN_ID``, ``WANDB_RESUME`` and attempt ID to ``envs``. The
-    first logs ``x=0.5`` to a run its session closed as ``killed``, touches ``first`` and sleeps
+    first logs ``0.5`` under ``metric_key`` to a run its session closed as ``killed``, touches ``first`` and sleeps
     until the next run's recovery stops it; a later attempt finds the training finished and
-    exits 0, logging ``x=1.0`` to a finished run of its own only when ``rerun_logs``.
+    exits 0, logging ``1.0`` to a finished run of its own only when ``rerun_logs``.
 
     :param Path tmp_path: Scratch directory.
     :param SimpleNamespace tracker: The fake W&B server's files.
     :param bool rerun_logs: Whether a rerun logs a run of its own.
+    :param str metric_key: The objective's W&B summary key.
+    :param bool merge_attempts: Whether the objective reduces that key across attempts.
     :return Experiment: The one-trial experiment.
     """
     trainer = write_trainer(
@@ -950,7 +958,7 @@ def _interrupted_wandb_trial(
         f"""
         import json, os, time
         from pathlib import Path
-        {_log_run(tracker.runs)}
+        {_log_run(tracker.runs, metric_key)}
         names =["WANDB_RUN_ID", "WANDB_RESUME", "PHASESWEEP_ATTEMPT_ID"]
         with Path({str(tmp_path / "envs")!r}).open("a") as envs:
             envs.write(json.dumps([os.environ.get(name) for name in names]) + "\\n")
@@ -968,7 +976,8 @@ def _interrupted_wandb_trial(
         base_url=_BASE_URL,
         entity="e",
         project="p",
-        metric_key="x",
+        metric_key=metric_key,
+        merge_attempts=merge_attempts,
         poll_seconds=0.05,
         timeout_seconds=2 if not rerun_logs else 30,
     )
@@ -993,9 +1002,9 @@ def _launch_envs(tmp_path: Path) -> list[list[str | None]]:
 
 @pytest.mark.integration
 def test_every_attempt_logs_its_own_run_and_a_rerun_that_logs_is_scored_from_its_own(
-    tmp_path: Path, wandb_worker_sdk: Callable[[str], None]
+    tmp_path: Path, wandb_worker_sdk: Callable[[str], None], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """The opener and its rerun in the same directory each launch with their own attempt ID as WANDB_RUN_ID and WANDB_RESUME=never; the rerun is scored from its own run, which the capture names, and verifies as a winner."""
+    """The opener and its rerun in the same directory each launch with their own attempt ID as WANDB_RUN_ID and WANDB_RESUME=never; the rerun is scored from its own run, which the capture names, and verifies as a winner. A plain key draws no merge_attempts warning."""
     tracker = _fake_wandb(wandb_worker_sdk, tmp_path)
     experiment = _interrupted_wandb_trial(tmp_path, tracker, rerun_logs=True)
 
@@ -1005,10 +1014,40 @@ def test_every_attempt_logs_its_own_run_and_a_rerun_that_logs_is_scored_from_its
     assert rerun.user_attrs[RERUN_OF_ATTR] == first.number
     assert winner.trial_number == rerun.number and winner.metric == 1.0
     assert _launch_envs(tmp_path) == [[opener, "never", opener], [rerun_id, "never", rerun_id]]
+    assert "merge_attempts" not in caplog.text
     assert EARLIER_ATTEMPT_RESULT_ATTR not in rerun.user_attrs
     provenance = json.loads(rerun.user_attrs[OBJECTIVE_PROVENANCE_ATTR])
     assert provenance["remote_capture"]["run_id"] == provenance["source"]["run_id"] == rerun_id
     _verify_winner_evidence(experiment, experiment.phases[0], winner)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("merge_attempts", [False, True])
+def test_a_rerun_in_an_earlier_attempts_directory_warns_about_an_unmerged_extremum(
+    tmp_path: Path,
+    wandb_worker_sdk: Callable[[str], None],
+    caplog: pytest.LogCaptureFixture,
+    merge_attempts: bool,
+) -> None:
+    """A rerun continuing its interrupted trial's directory names a ``.min`` objective read from its run alone, and says nothing once the key sets merge_attempts."""
+    tracker = _fake_wandb(wandb_worker_sdk, tmp_path)
+    experiment = _interrupted_wandb_trial(
+        tmp_path, tracker, rerun_logs=True, metric_key="x.min", merge_attempts=merge_attempts
+    )
+
+    winner = run_experiment(experiment)["p"]
+    _, rerun = phase_trials(experiment)
+    warnings = [message for message in caplog.messages if "merge_attempts" in message]
+    assert winner.metric == (0.5 if merge_attempts else 1.0)
+    if merge_attempts:
+        assert not warnings
+        return
+    (line,) = warnings
+    assert line.startswith(
+        f"[p] Trial {rerun.number} reruns in an earlier attempt's directory. "
+        "W&B 'x.min' is read from the rerun's run alone; set merge_attempts: true"
+    )
+    assert 'docs/config.md ("W&B evidence")' in line
 
 
 @pytest.mark.integration

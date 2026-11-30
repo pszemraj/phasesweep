@@ -12,11 +12,12 @@ from collections.abc import Hashable, Mapping, Sequence
 
 import optuna
 
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import Experiment, Phase, _wandb_query
 from phasesweep.engine.bounds import trial_outcome_reason
 from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, RERUN_OF_ATTR
+from phasesweep.evidence.models import is_extremum_key
 from phasesweep.run_report import report, rerun_line, trial_line, trial_start_line
 
 # Warnings keep the phase channel that run.log readers match on.
@@ -237,7 +238,9 @@ def _log_reruns(
     """Report each interrupted rerun or failed grid-cell retry and its source's cause.
 
     One further line warns when reruns launch in a directory that holds a finished attempt's
-    model, which an interrupted attempt's resume never does.
+    model, which an interrupted attempt's resume never does, and one when they continue an
+    earlier attempt's directory while a W&B ``.min`` or ``.max`` key is read without
+    ``merge_attempts``.
 
     :param Experiment experiment: The experiment the phase belongs to.
     :param Phase phase: The phase whose study scheduled the reruns.
@@ -261,7 +264,10 @@ def _log_reruns(
     # The trial-directory rules import this module, so they load on first use.
     from phasesweep.engine.ledger import phase_studies_for
     from phasesweep.engine.paths import _phase_dir
-    from phasesweep.engine.trial_dirs import reruns_over_finished_results
+    from phasesweep.engine.trial_dirs import (
+        reruns_continuing_a_directory,
+        reruns_over_finished_results,
+    )
 
     overwriting = reruns_over_finished_results(
         phase_studies_for(study), trials, [rerun for _, rerun in reruns]
@@ -281,4 +287,26 @@ def _log_reruns(
             'See docs/runtime.md ("Interrupted trials rerun").',
             phase.name,
             len(overwriting),
+        )
+    query = _wandb_query(experiment, phase.gates)
+    if query is None:
+        return
+    unmerged = [
+        key for key in query.numeric_keys if key not in query.merged_keys and is_extremum_key(key)
+    ]
+    continuing = unmerged and reruns_continuing_a_directory(
+        phase_studies_for(study), trials, [rerun for _, rerun in reruns]
+    )
+    if continuing:
+        # W&B computes a define_metric aggregate per run, so a resumed trainer's covers only
+        # the rows it logged; a key the trainer writes itself is right as read.
+        log.warning(
+            "[%s] %s in an earlier attempt's directory. W&B %s is read from the rerun's run "
+            "alone; set merge_attempts: true if W&B computes it and the trainer resumes from "
+            'a checkpoint. See docs/config.md ("W&B evidence").',
+            phase.name,
+            f"Trial {continuing[0]} reruns"
+            if len(continuing) == 1
+            else f"{len(continuing)} trials rerun",
+            ", ".join(repr(key) for key in unmerged),
         )

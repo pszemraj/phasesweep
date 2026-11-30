@@ -242,6 +242,16 @@ class _WandbSummarySource(_Frozen):
         return endpoint
 
 
+def is_extremum_key(metric_key: str) -> bool:
+    """Tell whether a W&B summary key has the form ``merge_attempts`` reduces.
+
+    :param str metric_key: A configured W&B summary key.
+    :return bool: Whether it reads ``<series>.min`` or ``<series>.max``.
+    """
+    series, _, operation = metric_key.rpartition(".")
+    return bool(series) and operation in {"min", "max"}
+
+
 class WandbExtractor(_WandbSummarySource):
     """Read a W&B summary key, optionally reducing its extrema across checkpoint attempts."""
 
@@ -270,8 +280,8 @@ class WandbExtractor(_WandbSummarySource):
         :raises ValueError: An opted-in key has no min/max reducer or the axis names the metric.
         :return WandbExtractor: Self, unchanged.
         """
-        series, _, operation = self.metric_key.rpartition(".")
-        if self.merge_attempts and (not series or operation not in {"min", "max"}):
+        series = self.metric_key.rpartition(".")[0]
+        if self.merge_attempts and not is_extremum_key(self.metric_key):
             raise ValueError(
                 "merge_attempts requires a metric_key of the form <series>.min or <series>.max."
             )

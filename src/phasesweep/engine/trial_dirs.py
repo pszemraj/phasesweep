@@ -291,6 +291,29 @@ def reruns_over_finished_results(
     return affected
 
 
+def reruns_continuing_a_directory(
+    studies: Sequence[Study], trials: Mapping[int, FrozenTrial], reruns: Sequence[int]
+) -> list[int]:
+    """Find the reruns about to launch in a directory an earlier attempt trained in.
+
+    :param Sequence[Study] studies: Every study of the phase that can share a directory.
+    :param Mapping[int, FrozenTrial] trials: The rerunning study's trials by number.
+    :param Sequence[int] reruns: Trial numbers of reruns about to launch.
+    :return list[int]: The reruns with an earlier attempt in their directory. A rerun whose
+        directory cannot be resolved is left to its launch, which refuses it.
+    """
+    attempts = producing_attempts(studies)
+    continuing: list[int] = []
+    for number in reruns:
+        try:
+            source = next(_rerun_directory_sources(trials, trials[number], attempts=attempts), None)
+        except PhaseSweepError:
+            continue
+        if source is not None:
+            continuing.append(number)
+    return continuing
+
+
 def directory_history(
     launches: Mapping[str, Sequence[DirectoryLaunch]],
     directory: Path,
