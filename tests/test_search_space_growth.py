@@ -47,6 +47,7 @@ from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import dump_json
 from tests.conftest import (
     addressed_phase_study,
+    fingerprint_refusal,
     make_experiment,
     phase_study,
     phase_trials,
@@ -162,18 +163,6 @@ def _stamped(phase: Phase, *, trials: int = 1) -> optuna.Study:
     _verify_fingerprint(study, make_experiment(phases=[phase]), phase, {})
     study.optimize(lambda trial: float(len(_suggest_all(trial, phase))), n_trials=trials)
     return study
-
-
-def _refusal(study: optuna.Study, phase: Phase) -> StudyFingerprintMismatchError:
-    """Verify ``phase`` against ``study`` and return the refusal it raises.
-
-    :param optuna.Study study: The bound study.
-    :param Phase phase: The changed phase.
-    :return StudyFingerprintMismatchError: The refusal.
-    """
-    with pytest.raises(StudyFingerprintMismatchError) as caught:
-        _verify_fingerprint(study, make_experiment(phases=[phase]), phase, {})
-    return caught.value
 
 
 @pytest.mark.integration
@@ -338,7 +327,8 @@ def test_grown_numeric_choices_survive_replay_by_another_worker(tmp_path: Path) 
 def test_int_to_float_choice_is_a_removal() -> None:
     """Rewriting int choices as floats drops the ints, whose JSON text differs, and refuses naming them."""
     study = _stamped(_phase([4, 8]))
-    error = _refusal(study, _phase([4.0, 8.0, 12.0]))
+    changed = _phase([4.0, 8.0, 12.0])
+    error = fingerprint_refusal(study, make_experiment(phases=[changed]))
 
     assert "search_space 'lr' dropped 4, 8;" in str(error)
     assert error.remediation == f"Put back lr 4, 8, or {_RENAME}."
@@ -347,7 +337,8 @@ def test_int_to_float_choice_is_a_removal() -> None:
 def test_respelling_one_value_refuses_naming_both_spellings() -> None:
     """Respelling `8` as `8.0` changes the digest although Python equates them, so the refusal names the two spellings and offers restoring one."""
     study = _stamped(_phase([4, 8, 12]))
-    error = _refusal(study, _phase([4, 8.0, 12]))
+    changed = _phase([4, 8.0, 12])
+    error = fingerprint_refusal(study, make_experiment(phases=[changed]))
 
     assert "[4,8,12] -> [4,8.0,12]" in str(error)
     assert "fingerprint" not in str(error)
@@ -364,7 +355,8 @@ def test_reverting_unused_growth_preserves_override_types() -> None:
     before = _recorded_identity(study)
 
     changed = original.model_copy(update={"fixed_overrides": {"flag": 1}})
-    assert "phase.fixed_overrides.flag: true -> 1" in str(_refusal(study, changed))
+    error = fingerprint_refusal(study, make_experiment(phases=[changed]))
+    assert "phase.fixed_overrides.flag: true -> 1" in str(error)
     assert _recorded_identity(study) == before
 
 
@@ -546,7 +538,8 @@ def test_cmaes_range_change_refused() -> None:
     study = _stamped(_phase([], sampler=sampler, param=narrow, n_trials=2))
     wide = narrow.model_copy(update={"high": 2.0})
 
-    error = _refusal(study, _phase([], sampler=sampler, param=wide, n_trials=2))
+    changed = _phase([], sampler=sampler, param=wide, n_trials=2)
+    error = fingerprint_refusal(study, make_experiment(phases=[changed]))
 
     assert "search_space 'lr' changed under CMA-ES" in str(error)
     assert error.remediation == f"{CMAES_ROUTE.format(phase='p')}, or {_RENAME}."
@@ -578,7 +571,8 @@ def test_repeat_values_change_refused() -> None:
     """A grown repeats.values regroups every recorded trial, so it refuses as any other change."""
     study = _stamped(_phase([1e-4, 1e-3], repeats=Repeats(key="seed", values=[0, 1])))
 
-    error = _refusal(study, _phase([1e-4, 1e-3], repeats=Repeats(key="seed", values=[0, 1, 2])))
+    changed = _phase([1e-4, 1e-3], repeats=Repeats(key="seed", values=[0, 1, 2]))
+    error = fingerprint_refusal(study, make_experiment(phases=[changed]))
 
     assert "Changed: phase.repeats.values: [0,1] -> [0,1,2]." in str(error)
     assert error.remediation == f"Restore the recorded value(s), or {_RENAME}."

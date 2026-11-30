@@ -38,7 +38,7 @@ from phasesweep.errors import (
     NEW_STUDY_STEP,
     OperatorAction,
 )
-from tests.conftest import make_experiment
+from tests.conftest import fingerprint_refusal, make_experiment
 from tests.experiments import (
     anchored_phase,
     phase_payload,
@@ -57,13 +57,6 @@ def _stamped_study(experiment: Experiment, *, populated: bool = True) -> optuna.
     if populated:
         study.optimize(lambda trial: 0.0, n_trials=1)
     return study
-
-
-def _refusal(study: optuna.Study, experiment: Experiment) -> StudyFingerprintMismatchError:
-    """Verify ``experiment`` against ``study`` and return the refusal it raises."""
-    with pytest.raises(StudyFingerprintMismatchError) as caught:
-        _verify_fingerprint(study, experiment, experiment.phases[0], {})
-    return caught.value
 
 
 @pytest.mark.integration
@@ -218,7 +211,7 @@ def test_refusal_lists_ten_changed_keys_then_counts_the_rest() -> None:
     stored = make_experiment(env={f"K{index:02d}": "1" for index in range(12)})
     study = _stamped_study(stored)
 
-    message = str(_refusal(study, make_experiment()))
+    message = str(fingerprint_refusal(study, make_experiment()))
 
     assert message.count(" -> <absent>") == 10
     assert 'Changed: env.K00: "1" -> <absent>; env.K01: "1" -> <absent>;' in message
@@ -230,7 +223,7 @@ def test_refusal_leads_with_restoring_the_recorded_value_it_shows() -> None:
     """The message shows the old value, so restoring it comes before starting a fresh study."""
     study = _stamped_study(make_experiment(provenance={"revision": "toy-v1"}))
 
-    error = _refusal(study, make_experiment(provenance={"revision": "toy-v2"}))
+    error = fingerprint_refusal(study, make_experiment(provenance={"revision": "toy-v2"}))
 
     assert 'Changed: provenance.revision: "toy-v1" -> "toy-v2".' in str(error)
     assert str(error) == str(error).rstrip()
@@ -243,7 +236,7 @@ def test_refusal_for_a_configured_cwd_omits_the_unset_cwd_advice() -> None:
     """A configured ``execution.cwd`` that changed is named, without the unset-cwd advice."""
     study = _stamped_study(make_experiment(execution=ExecutionContext(cwd="/srv/a")))
 
-    error = _refusal(study, make_experiment(execution=ExecutionContext(cwd="/srv/b")))
+    error = fingerprint_refusal(study, make_experiment(execution=ExecutionContext(cwd="/srv/b")))
 
     assert 'Changed: execution.cwd: "/srv/a" -> "/srv/b".' in str(error)
     assert str(error) == str(error).rstrip()
@@ -260,7 +253,7 @@ def test_refusal_of_a_digest_its_payload_does_not_explain_names_only_the_hashes(
     )
     study.optimize(lambda trial: 0.0, n_trials=1)
 
-    error = _refusal(study, experiment)
+    error = fingerprint_refusal(study, experiment)
     message = str(error)
 
     fingerprint = _phase_fingerprint(experiment, experiment.phases[0], {})
