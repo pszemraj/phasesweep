@@ -1343,11 +1343,9 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
     from phasesweep.tracking.mlflow import ObjectiveMissingError, request_operation
     from phasesweep.tracking.session import (
         BINDING_FILE,
-        EXPECTED_BINDING_FILE,
         attempt_tracking_dir,
         gave_no_answer,
-        read_binding,
-        read_record,
+        read_attempt_binding,
     )
 
     if ctx.mlflow_capture:
@@ -1369,15 +1367,12 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
     try:
         if unbound:
             raise ValueError(never_bound)
-        binding = read_binding(tracking_dir)
-        expected = read_record(tracking_dir / EXPECTED_BINDING_FILE)
-        if (
-            any(binding.get(k) != v for k, v in expected.items())
-            or binding["attempt_id"] != ctx.attempt_id
-            or binding["generation_id"] != ctx.generation_id
-            or binding["overrides_sha256"] != ctx.overrides_sha256
-        ):
-            raise ValueError("MLflow binding belongs to a different attempt or target.")
+        binding = read_attempt_binding(
+            tracking_dir,
+            generation_id=ctx.generation_id,
+            attempt_id=ctx.attempt_id,
+            overrides_sha256=ctx.overrides_sha256,
+        )
         earlier = _earlier_mlflow_bindings(ctx, binding)
         stop = time.monotonic() + ctx.mlflow_settings["timeout_seconds"]
         worker_id, worker_dir = ctx.process_slot

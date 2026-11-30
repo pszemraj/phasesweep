@@ -760,25 +760,24 @@ def _verify_trial_evidence_dir(
         from phasesweep.evidence.mlflow import observation_id
         from phasesweep.evidence.models import MlflowExtractor
         from phasesweep.tracking.session import (
-            EXPECTED_BINDING_FILE,
             attempt_tracking_dir,
+            read_attempt_binding,
             read_binding,
-            read_record,
         )
 
         tracking_dir = attempt_tracking_dir(trial_dir.parent.parent, generation_id, attempt_id)
         try:
-            binding = read_binding(tracking_dir)
-            expected = read_record(tracking_dir / EXPECTED_BINDING_FILE)
+            binding = read_attempt_binding(
+                tracking_dir,
+                generation_id=generation_id,
+                attempt_id=attempt_id,
+                overrides_sha256=trainer_input["sha256"],
+            )
             if (
                 capture is None
                 or capture.get("kind") != "mlflow"
                 or capture["binding"] != binding
                 or capture["query"] != verification.mlflow_query
-                or binding["generation_id"] != generation_id
-                or binding["attempt_id"] != attempt_id
-                or binding["overrides_sha256"] != trainer_input["sha256"]
-                or any(binding.get(k) != v for k, v in expected.items())
                 or verification.mlflow_target is None
                 or binding["tracking_uri"] != verification.mlflow_target["tracking_uri"]
                 or binding["run_mode"] != verification.mlflow_target["run_mode"]

@@ -388,6 +388,30 @@ def read_binding(directory: Path, name: str = BINDING_FILE) -> RunBinding:
     return validate_binding(read_record(directory / name))
 
 
+def read_attempt_binding(
+    directory: Path, *, generation_id: str, attempt_id: str, overrides_sha256: str
+) -> RunBinding:
+    """Read the native run bound to an attempt and its resolved overrides.
+
+    :param Path directory: Directory holding the binding and expected launch identity.
+    :param str generation_id: Generation that launched the attempt.
+    :param str attempt_id: Attempt whose evidence is being read.
+    :param str overrides_sha256: Digest of its resolved trainer input.
+    :raises ValueError: The binding disagrees with the launch identity or the attempt.
+    :return RunBinding: The verified binding.
+    """
+    binding = read_binding(directory)
+    expected = read_record(directory / EXPECTED_BINDING_FILE)
+    if (
+        binding["generation_id"] != generation_id
+        or binding["attempt_id"] != attempt_id
+        or binding["overrides_sha256"] != overrides_sha256
+        or any(binding.get(key) != value for key, value in expected.items())
+    ):
+        raise ValueError("MLflow binding belongs to a different attempt or target.")
+    return binding
+
+
 def bind_mlflow_run(run_id: str) -> None:
     """Bind a trainer-created MLflow run to the current PhaseSweep attempt.
 
