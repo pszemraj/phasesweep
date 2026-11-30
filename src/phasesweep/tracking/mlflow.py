@@ -674,19 +674,7 @@ def _metric_records(client: _SdkClient, run_id: str, key: str) -> list[Mapping[s
     ]
 
 
-def _capture(client: _SdkClient, request: CaptureRequest) -> MlflowCapture:
-    """Fetch finished evidence, sharing complete histories across selectors.
-
-    :param _SdkClient client: Public MLflow client in the supervised worker.
-    :param CaptureRequest request: Trusted target, bound run, the trial's earlier runs
-        oldest first, and shared query.
-    :return MlflowCapture: Frozen shared native evidence, as :func:`_attributed_capture`
-        reads it.
-    """
-    return _attributed_capture(client, request)[0]
-
-
-def _attributed_capture(client: _SdkClient, request: CaptureRequest) -> tuple[MlflowCapture, str]:
+def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
     """Fetch finished evidence, sharing complete histories across selectors.
 
     A managed run may carry the failed outcome PhaseSweep delivered after successful training.
@@ -709,8 +697,8 @@ def _attributed_capture(client: _SdkClient, request: CaptureRequest) -> tuple[Ml
         param or tag (the message names it and the keys the run has) or without a metric's
         history.
     :raises TimeoutError: The run is still not finished when ``timeout_seconds`` runs out.
-    :return tuple[MlflowCapture, str]: Frozen shared native evidence, and the run whose
-        history holds the objective's selected point.
+    :return JsonObject: The capture with the ID of the run whose history supplied the objective.
+        The reader stores that ID in the objective's source.
     """
     from phasesweep.evidence.mlflow import merge_histories, observation_id, select_observation
     from phasesweep.evidence.models import MlflowExtractor, MlflowRequiredGate
@@ -832,7 +820,7 @@ def _attributed_capture(client: _SdkClient, request: CaptureRequest) -> tuple[Ml
                 "params": {key: params[key] for gate in gates for key in gate.params},
                 "tags": {key: tags[key] for key in sorted(tag_keys)},
             }
-            return capture, objective_run
+            return {**json_object(capture), "objective_run_id": objective_run}
         if status in {"FAILED", "KILLED"}:
             raise ValueError("MLflow run ended unsuccessfully; remote metrics cannot rescue it.")
         if time.monotonic() >= stop:
@@ -1002,7 +990,7 @@ def _dispatch(request: JsonObject) -> JsonObject:
         )
         return json_object(found)
     if action == "capture":
-        captured, objective_run = _attributed_capture(
+        return _capture(
             client,
             {
                 "action": "capture",
@@ -1013,8 +1001,6 @@ def _dispatch(request: JsonObject) -> JsonObject:
                 "timeout_at": json_number(request, "timeout_at"),
             },
         )
-        # Not part of the stored capture: the reader records it as the objective's source.
-        return {**json_object(captured), "objective_run_id": objective_run}
     if action == "publish":
         current_winner = request.get("current_winner")
         return _publish(

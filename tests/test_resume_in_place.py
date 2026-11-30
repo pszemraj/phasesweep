@@ -786,6 +786,7 @@ def test_a_rerun_can_use_a_constraint_logged_once_on_the_first_attempt(
         "timestamp": 1,
     }
     assert capture["observations"][observation_id(objective)]["value"] == 0.2
+    assert capture["objective_run_id"] == prior["run_id"]
     assert capture["earlier_bindings"] == [prior]
 
 
