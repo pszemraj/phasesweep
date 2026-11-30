@@ -64,7 +64,7 @@ from phasesweep.runtime.json import (
 from phasesweep.runtime.time import utc_now_iso
 
 if TYPE_CHECKING:
-    from phasesweep.runtime.json import JsonObject
+    from phasesweep.runtime.json import JsonObject, JsonValue
     from phasesweep.tracking.records import MlflowCapture, MlflowQuery, MlflowTarget, RunBinding
 
 log = logging.getLogger(__name__)
@@ -283,9 +283,7 @@ def _require_before_next_launch(
 
 
 def _written_before_launch(
-    baseline: EvidenceBaseline | None,
-    trial_dir: Path,
-    attempt_dir: Path,
+    ctx: TrialContext,
     relative: str,
     target: Path,
     *,
@@ -305,9 +303,7 @@ def _written_before_launch(
     change time is at or after that write. A write can share the baseline's clock tick. This
     comparison assumes the trial and attempt directories share a clock.
 
-    :param EvidenceBaseline | None baseline: Value paths and file stamps recorded at launch.
-    :param Path trial_dir: Directory containing trainer files.
-    :param Path attempt_dir: The attempt's directory, holding the baseline record.
+    :param TrialContext ctx: Attempt whose launch baseline identifies earlier writes.
     :param str relative: Configured trial-relative path.
     :param Path target: Current location of evidence after containment checks.
     :param float | str | None evidence_before: Unix time the shared value file must predate,
@@ -318,46 +314,35 @@ def _written_before_launch(
     """
     if is_captured_stream(relative):
         return False
-    _require_before_next_launch(trial_dir, relative, target, evidence_before)
+    _require_before_next_launch(ctx.trial_dir, relative, target, evidence_before)
+    baseline = ctx.baseline
     if baseline is None or not baseline.reused:
         return False
     info = target.stat()
-    current = target.resolve().relative_to(trial_dir.resolve()).as_posix()
+    current = target.resolve().relative_to(ctx.trial_dir.resolve()).as_posix()
     recorded = baseline.files.values()
     prior = next((s for s in recorded if isinstance(s, FileStamp) and s.path == current), None)
     if prior is not None:
         return prior.unchanged(info)
     if current == baseline.files.get(relative) or current in recorded:
         return False
-    launch_stamp = (attempt_dir / EVIDENCE_BASELINE_FILE).stat().st_mtime_ns
+    launch_stamp = (ctx.attempt_dir / EVIDENCE_BASELINE_FILE).stat().st_mtime_ns
     return not (info.st_mtime_ns > launch_stamp or info.st_ctime_ns >= launch_stamp)
 
 
 def load_json_value(
-    trial_dir: Path,
-    attempt_dir: Path,
+    ctx: TrialContext,
     relative_path: str,
     key: str,
     *,
-    digest: dict[str, Any] | None = None,
-    baseline: EvidenceBaseline | None = None,
-    evidence_before: float | str | None = None,
-    earlier: list[str] | None = None,
-) -> tuple[Path, Any]:
-    """Load a dotted JSON value from a configured trial path, as :func:`trial_file` locates it.
+    digest: JsonObject | None = None,
+) -> JsonValue:
+    """Load a dotted JSON value and record whether an earlier attempt wrote the file.
 
-    :param Path trial_dir: Directory containing the trial outputs.
-    :param Path attempt_dir: The attempt's directory, holding its captured streams.
+    :param TrialContext ctx: Attempt being read, including its baseline and next launch cutoff.
     :param str relative_path: Configured trial-relative JSON file path.
     :param str key: Dot-separated key path to read from the JSON object.
-    :param dict[str, Any] | None digest: Optional sink that receives the
-        ``sha256``/``size_bytes`` of the exact bytes parsed, for evidence
-        provenance.
-    :param EvidenceBaseline | None baseline: Value paths and file stamps recorded at launch.
-    :param float | str | None evidence_before: Unix time the shared JSON file must predate,
-        or the reason it cannot be attributed to the attempt, defaults to None.
-    :param list[str] | None earlier: Sink that receives ``relative_path`` before the file is
-        parsed when an earlier attempt of the trial wrote it (:func:`_written_before_launch`).
+    :param JsonObject | None digest: Optional sink for the digest and size of the bytes parsed.
     :raises TrialPathError: If the path contains a broken link or resolves outside its directory.
     :raises StaleEvidenceError: If the file changed after a later launch in its directory.
     :raises FileNotFoundError: If ``relative_path`` does not resolve to a regular file.
@@ -367,20 +352,20 @@ def load_json_value(
     :raises UnicodeDecodeError: If the file bytes are not valid UTF-8.
     :raises ValueError: If the contents are not strict JSON (malformed document,
         duplicate object keys, or a rejected JSON constant).
-    :return tuple[Path, Any]: Resolved JSON file path and loaded value.
+    :return JsonValue: The value at the requested key.
     """
-    retained = retained_evidence_file(attempt_dir, relative_path)
-    target = retained if retained is not None else trial_file(trial_dir, attempt_dir, relative_path)
+    retained = retained_evidence_file(ctx.attempt_dir, relative_path)
+    target = (
+        retained
+        if retained is not None
+        else trial_file(ctx.trial_dir, ctx.attempt_dir, relative_path)
+    )
     if not target.is_file():
         raise FileNotFoundError(target)
-    if (
-        retained is None
-        and _written_before_launch(
-            baseline, trial_dir, attempt_dir, relative_path, target, evidence_before=evidence_before
-        )
-        and earlier is not None
+    if retained is None and _written_before_launch(
+        ctx, relative_path, target, evidence_before=ctx.evidence_before
     ):
-        earlier.append(relative_path)
+        ctx.earlier_files.append(relative_path)
     raw = target.read_bytes()
     if digest is not None:
         digest.update(_file_digest(raw))
@@ -392,7 +377,7 @@ def load_json_value(
             walked.append(part)
             continue
         raise JsonKeyMissingError(part, _level_text(".".join(walked), cur))
-    return target, cur
+    return cur
 
 
 #: How many of an object's keys a missing-key diagnostic lists before it counts the rest.
@@ -668,7 +653,7 @@ def _extract_json(
         JSON is invalid, or the value is nonnumeric.
     :return float: Configured numeric value.
     """
-    digest: dict[str, Any] = {}
+    digest: JsonObject = {}
     target = trial_file(ctx.trial_dir, ctx.attempt_dir, cfg.path, checked=False)
     try:
         with _trial_json_read_errors(
@@ -681,16 +666,7 @@ def _extract_json(
                 f"with the numeric key `{cfg.key}`"
             ),
         ):
-            _, cur = load_json_value(
-                ctx.trial_dir,
-                ctx.attempt_dir,
-                cfg.path,
-                cfg.key,
-                digest=digest,
-                baseline=ctx.baseline,
-                evidence_before=ctx.evidence_before,
-                earlier=ctx.earlier_files,
-            )
+            cur = load_json_value(ctx, cfg.path, cfg.key, digest=digest)
     except JsonKeyMissingError as exc:
         raise ExtractorError(
             f"Key {cfg.key!r} not found in {target} (failed at {exc.segment!r}; {exc.found})."
@@ -756,9 +732,7 @@ def _extract_json_envelope(
             retained if retained is not None else trial_file(ctx.trial_dir, ctx.attempt_dir, path)
         )
         # Bytes that do not parse name no attempt, so the file's stamps say whose they are.
-        if retained is None and _written_before_launch(
-            ctx.baseline, ctx.trial_dir, ctx.attempt_dir, path, source
-        ):
+        if retained is None and _written_before_launch(ctx, path, source):
             ctx.earlier_files.append(path)
         raw = source.read_bytes()
         data = strict_json_loads(raw.decode("utf-8"))
@@ -918,12 +892,7 @@ def _extract_log_regex(
     first_unparseable: str | None = None
     try:
         if retained is None and _written_before_launch(
-            ctx.baseline,
-            ctx.trial_dir,
-            ctx.attempt_dir,
-            cfg.file,
-            target,
-            evidence_before=ctx.evidence_before,
+            ctx, cfg.file, target, evidence_before=ctx.evidence_before
         ):
             ctx.earlier_files.append(cfg.file)
         with target.open("r", encoding="utf-8", errors="surrogateescape", newline="") as fh:
@@ -1564,15 +1533,7 @@ def _json_equals(ctx: TrialContext, gate: JsonEqualsGate) -> GateResult:
     :return GateResult: Pass/fail result and human-readable detail.
     """
     try:
-        _, actual = load_json_value(
-            ctx.trial_dir,
-            ctx.attempt_dir,
-            gate.path,
-            gate.key,
-            baseline=ctx.baseline,
-            evidence_before=ctx.evidence_before,
-            earlier=ctx.earlier_files,
-        )
+        actual = load_json_value(ctx, gate.path, gate.key)
     except Exception as exc:
         return _gate_unavailable(ctx, gate.type, gate.path, gate.key, exc)
     if type(actual) is type(gate.value) and actual == gate.value:
@@ -1593,15 +1554,7 @@ def _json_scalar_bound(ctx: TrialContext, gate: JsonScalarBoundGate) -> GateResu
     :return GateResult: Pass/fail result and human-readable detail.
     """
     try:
-        _, raw_value = load_json_value(
-            ctx.trial_dir,
-            ctx.attempt_dir,
-            gate.path,
-            gate.key,
-            baseline=ctx.baseline,
-            evidence_before=ctx.evidence_before,
-            earlier=ctx.earlier_files,
-        )
+        raw_value = load_json_value(ctx, gate.path, gate.key)
     except Exception as exc:
         return _gate_unavailable(ctx, gate.type, gate.path, gate.key, exc)
     try:
@@ -1691,15 +1644,7 @@ def _artifact_size(ctx: TrialContext, gate: ArtifactSizeGate) -> GateResult:
     else:
         assert gate.key is not None
         try:
-            _, raw_size = load_json_value(
-                ctx.trial_dir,
-                ctx.attempt_dir,
-                gate.path,
-                gate.key,
-                baseline=ctx.baseline,
-                evidence_before=ctx.evidence_before,
-                earlier=ctx.earlier_files,
-            )
+            raw_size = load_json_value(ctx, gate.path, gate.key)
         except Exception as exc:
             return _gate_unavailable(ctx, gate.type, gate.path, gate.key, exc)
         if not isinstance(raw_size, int) or isinstance(raw_size, bool):
