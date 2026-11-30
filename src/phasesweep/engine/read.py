@@ -1343,6 +1343,7 @@ def inspect_status(experiment: Experiment, ledger: ValidatedLedger) -> StatusIns
 
     The refusals judge the studies the latest winners the payload shows address, from the same
     pointer resolution, so a generation claimed during the command cannot split the two.
+    Plain status reports refusals only for persistent experiments.
 
     :param Experiment experiment: Parsed experiment config to inspect.
     :param ValidatedLedger ledger: Handle the caller validated for ``experiment``.
@@ -1356,7 +1357,9 @@ def inspect_status(experiment: Experiment, ledger: ValidatedLedger) -> StatusIns
     payload, studies, pending, unsettled = _experiment_status(
         experiment, generation_id=None, ledger=ledger
     )
-    refusals, pruned = _phase_refusals(experiment, studies, pending)
+    refusals, pruned = (
+        _phase_refusals(experiment, studies, pending) if experiment.persistent else ({}, {})
+    )
     return StatusInspection(payload, refusals, studies, pruned, unsettled)
 
 

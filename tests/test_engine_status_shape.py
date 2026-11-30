@@ -757,6 +757,29 @@ def test_in_memory_trial_table_points_at_the_last_runs_csv(
     )
 
 
+def test_in_memory_trial_table_keeps_parent_forecast(tmp_path: Path) -> None:
+    """A published parent's values support a forecast in the table without a trial ledger."""
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        trial_command="echo x=0.5 {overrides}",
+        phases=[
+            _grid_parent("parent", "x", [2, 3]),
+            Phase(name="child", n_trials=1, gpu_policy="none", inherits=["parent"]),
+        ],
+    )
+    run_experiment(experiment)
+    config = write_experiment_config(tmp_path / "config.yaml", experiment)
+    notice = "Phase 'child' shows counts using the last recorded values from 'parent'."
+
+    status = CliRunner().invoke(cli, ["status", str(config)])
+    table = CliRunner().invoke(cli, ["status", str(config), "--trials"])
+
+    assert status.exit_code == table.exit_code == 0, (status.output, table.output)
+    assert notice not in status.output
+    assert "child: no trial ledger (storage: null)" in table.output
+    assert notice in " ".join(table.output.split())
+
+
 def test_trial_table_prints_float_params_of_10000_or_more_in_full(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

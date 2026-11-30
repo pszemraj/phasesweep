@@ -198,12 +198,9 @@ def _phase_refusals(
         retired.
     :param Mapping[str, optuna.Study] studies: Addressed studies from the status read's capture.
     :param Mapping[str, PhaseRefusal] pending: :func:`_pending_study_notices` from the same read.
-    :return tuple[dict[str, PhaseRefusal], dict[str, tuple[int, ...]]]: Refusals or invalid
-        policy diagnostics by phase name, and the finished trials whose directory is gone in
-        each phase that has any; both empty without a readable ledger.
+    :return tuple[dict[str, PhaseRefusal], dict[str, tuple[int, ...]]]: Notices and refusals by
+        phase name, and the finished trials whose directory is gone in each phase that has any.
     """
-    if not experiment.persistent:
-        return {}, {}
     refusals: dict[str, PhaseRefusal] = dict(pending)
     pruned: dict[str, tuple[int, ...]] = {}
     for phase in experiment.phases:
