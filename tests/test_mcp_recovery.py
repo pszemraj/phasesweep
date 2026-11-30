@@ -103,7 +103,6 @@ from tests.recovery_helpers import (
     stamp_artifact_root,
     write_launched_stale_trial,
     write_trial_identity,
-    write_uncertain_failed_trial,
 )
 
 
@@ -287,7 +286,7 @@ def _stage_terminal_uncertain_run(
     detached-runner contract). Returns ``(store, handle, trial_number,
     config, state_dir, recover)``."""
     config = write_srv_config(tmp_path)
-    trial_number = write_uncertain_failed_trial(config, generation_id=run_id)
+    trial_number = write_launched_stale_trial(config, generation_id=run_id, terminal=True)
     _app, registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
@@ -1316,8 +1315,7 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
     """Registry reconciliation contributes the same trial count preflight promised."""
     config = write_srv_config(tmp_path)
     run_id = "srv-registered-trial-count"
-    setup = write_uncertain_failed_trial if terminal else write_launched_stale_trial
-    trial_number = setup(config, generation_id=run_id)
+    trial_number = write_launched_stale_trial(config, generation_id=run_id, terminal=terminal)
     experiment = load_experiment(config)
     assert isinstance(experiment, Experiment)
     phase = experiment.phases[0]
@@ -1388,7 +1386,7 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
     ),
     [
         pytest.param(
-            write_uncertain_failed_trial,
+            partial(write_launched_stale_trial, terminal=True),
             111,
             "recover 1 cleanup-uncertain trial",
             "Cleared cleanup uncertainty",

@@ -51,10 +51,7 @@ from tests.mcp_helpers import (
     write_srv_config,
     write_unsafe_cleanup_status,
 )
-from tests.recovery_helpers import (
-    recover_run_cli,
-    write_uncertain_failed_trial,
-)
+from tests.recovery_helpers import recover_run_cli, write_launched_stale_trial
 
 # Raises the reaper's guardian-exit margin before the MCP run store loads, then prints how far
 # the runner stop grace exceeds the allowance.
@@ -772,7 +769,7 @@ def test_cancel_does_not_resurrect_marker_after_operator_recovery(
 ) -> None:
     config = write_srv_config(tmp_path)
     run_id = "srv-cancel-after-recovery"
-    write_uncertain_failed_trial(config, generation_id=run_id)
+    write_launched_stale_trial(config, generation_id=run_id, terminal=True)
     app, registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
