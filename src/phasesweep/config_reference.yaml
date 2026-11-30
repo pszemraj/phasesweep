@@ -633,6 +633,7 @@ WandbExtractor:
   metric_key: string (required)
 
   # Reduce the minimum or maximum across attempts in a reused checkpoint directory. false uses the exact summary value.
+  # Warning: with false, a define_metric min or max read after a rerun from a checkpoint covers only the rows that rerun logged.
   # Requires: when true, metric_key has the form <series>.min or <series>.max.
   # Extractors reading the same metric_key must agree on merge_attempts.
   # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#wb-evidence
