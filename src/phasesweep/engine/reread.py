@@ -169,32 +169,24 @@ def _reread_record(record: PhaseIdentityRecord, reading: JsonObject) -> PhaseIde
     )
 
 
-def _trainer_seconds(
-    trial: optuna.trial.FrozenTrial, *, attempts: Mapping[str, ProducingAttempt] | None = None
-) -> float | None:
+def _trainer_seconds(trial: optuna.trial.FrozenTrial) -> float | None:
     """Return a finished trial's trainer time when its trainer exited successfully.
 
     The committed trainer exit comes from the ledger. An evidence worker may have replaced
     the attempt's process slot after the trainer exited. Only a trial whose recorded outcome
     is a success or failure is read again.
 
-    :param optuna.trial.FrozenTrial trial: A trial holding a physical attempt.
-    :param Mapping[str, ProducingAttempt] | None attempts: Resolved launch rows, when available.
+    :param optuna.trial.FrozenTrial trial: The producing row when available, otherwise the row holding the attempt.
     :return float | None: The trainer's seconds, or ``None`` when the trial is copied unread.
     """
-    attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-    producer = (
-        attempts.get(attempt_id) if attempts is not None and isinstance(attempt_id, str) else None
-    )
-    producing = trial if producer is None else producer.trial
-    outcome = _parsed_trial_outcome(producing.user_attrs.get(TRIAL_OUTCOME_ATTR))
+    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
     if (
-        producing.state not in {optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL}
+        trial.state not in {optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.FAIL}
         or outcome is None
         or outcome.outcome not in _REREAD_OUTCOMES
     ):
         return None
-    return _completed_trainer_duration(producing, None, rechecking_evidence=True)
+    return _completed_trainer_duration(trial, None, rechecking_evidence=True)
 
 
 def _reread_trial(
@@ -230,11 +222,11 @@ def _reread_trial(
     :return optuna.trial.FrozenTrial | None: The re-read row, or ``None`` when the attempt has
         no finished trainer to read.
     """
-    seconds = _trainer_seconds(trial, attempts=attempts)
-    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
     attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
     owner = attempts.get(attempt_id) if isinstance(attempt_id, str) else None
     physical = trial if owner is None else owner.trial
+    seconds = _trainer_seconds(physical)
+    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
     overrides_json = physical.user_attrs.get(OVERRIDES_ATTR)
     if seconds is None or outcome is None or not isinstance(overrides_json, str):
         return None
