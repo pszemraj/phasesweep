@@ -27,6 +27,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import _recorded_goal, phase_study_name
 from phasesweep.engine.ledger import ClaimedLedger, claim_ledger, validate_ledger
+from phasesweep.engine.optuna import study_named
 from phasesweep.engine.study_policy import (
     ReachedStudy,
     _initialize_study_schema,
@@ -240,26 +241,10 @@ def known_studies(
     for phase in experiment.phases:
         if phase.inherits:
             continue
-        study = addressed_study(studies, phase.name, phase_study_name(experiment, phase, {}))
+        study = study_named(studies.get(phase.name, ()), phase_study_name(experiment, phase, {}))
         if study is not None:
             known[phase.name] = study
     return known
-
-
-def addressed_study(
-    studies: Mapping[str, Sequence[optuna.Study]], phase_name: str, study_name: str
-) -> optuna.Study | None:
-    """Pick the study a phase addresses out of every study it has.
-
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase.
-    :param str phase_name: The phase.
-    :param str study_name: The study it addresses
-        (:func:`phasesweep.engine.fingerprints.phase_study_name`).
-    :return optuna.Study | None: That study, or ``None`` when the phase has none by that name.
-    """
-    return next(
-        (study for study in studies.get(phase_name, ()) if study.study_name == study_name), None
-    )
 
 
 def _collected_remediation(errors: Sequence[Exception]) -> str | None:

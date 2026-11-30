@@ -304,7 +304,7 @@ def published_history_issue(
     """
     if expected is None:
         return "is missing"
-    study = next((item for item in studies if item.study_name == expected.study_name), None)
+    study = study_named(studies, expected.study_name)
     if study is None:
         return "is missing"
     trials = study.get_trials(deepcopy=False)
@@ -1012,6 +1012,16 @@ def _suggest_all(trial: optuna.Trial, phase: Phase) -> dict[str, object]:
                 continue
         sampled[name] = _suggest(trial, name, param)
     return sampled
+
+
+def study_named(studies: Sequence[optuna.Study], study_name: str | None) -> optuna.Study | None:
+    """Find a named study in an already loaded collection.
+
+    :param Sequence[optuna.Study] studies: Studies available to the caller.
+    :param str | None study_name: Exact study name, or None when no study is addressed.
+    :return optuna.Study | None: The matching study if present.
+    """
+    return next((study for study in studies if study.study_name == study_name), None)
 
 
 def _phase_namespace(experiment_name: str, phase_name: str) -> str:

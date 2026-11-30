@@ -22,7 +22,7 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     WinnerIntegrityError,
 )
-from phasesweep.engine.optuna import _trial_count_state
+from phasesweep.engine.optuna import _trial_count_state, study_named
 from phasesweep.engine.paths import _valid_trial_dir_name
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.publication_validation import ValidatedPublication
@@ -218,9 +218,7 @@ def _refresh_recovered_trials_csv(
 
     for phase in experiment.phases:
         name = addressed.get(phase.name)
-        study = next(
-            (item for item in studies.get(phase.name, ()) if item.study_name == name), None
-        )
+        study = study_named(studies.get(phase.name, ()), name)
         if study is None:
             continue
         # Recovery can settle work even when a launch would refuse the supplied phase.

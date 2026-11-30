@@ -37,7 +37,7 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     TrackingTargetUnavailableError,
 )
-from phasesweep.engine.optuna import _finished_trial_count, _trial_count_state
+from phasesweep.engine.optuna import _finished_trial_count, _trial_count_state, study_named
 from phasesweep.engine.phase import _run_phase
 from phasesweep.engine.preview import (
     PhasePreview,
@@ -655,7 +655,7 @@ def _phase_counts(
     """
     try:
         studies = ledger_ops.read_every_phase_study(ledger, [phase.name])[phase.name]
-        study = next((item for item in studies if item.study_name == study_name), None)
+        study = study_named(studies, study_name)
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
         producers = producing_attempts(studies)
         for warning in reused_checkpoint_warnings(studies, standing):

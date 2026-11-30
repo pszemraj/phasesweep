@@ -76,6 +76,7 @@ from phasesweep.engine.optuna import (
     _sampling_trial_for_reread,
     _suggest_all,
     _trial_run_state,
+    study_named,
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
@@ -1955,7 +1956,7 @@ def pending_reread(
         when every score is recorded and the winner's evidence is gone or changed, or ``None``
         when the addressed study holds rows or no study holds trials to re-read.
     """
-    addressed = next((study for study in studies if study.study_name == study_name), None)
+    addressed = study_named(studies, study_name)
     if addressed is not None and addressed.get_trials(deepcopy=False):
         return None
     for study in reversed(studies):

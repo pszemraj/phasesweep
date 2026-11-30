@@ -45,7 +45,6 @@ from phasesweep.engine.growth import describe_gains
 from phasesweep.engine.guards import (
     _raise_collected_errors,
     _validate_known_study_direction,
-    addressed_study,
     known_studies,
 )
 from phasesweep.engine.ledger import open_preview_study, read_every_phase_study, validate_ledger
@@ -54,6 +53,7 @@ from phasesweep.engine.optuna import (
     _measured_draw_count,
     _phase_namespace,
     _suggest_all,
+    study_named,
 )
 from phasesweep.engine.paths import _phase_dir
 from phasesweep.engine.phase import (
@@ -306,9 +306,7 @@ def validate_trial_targets(experiment: Experiment) -> None:
             experiment, phase.name, every[phase.name], assume_pending_failures=True
         )
         name = phase_study_name(experiment, phase, {})
-        study = next(
-            (candidate for candidate in projected.studies if candidate.study_name == name), None
-        )
+        study = study_named(projected.studies, name)
         plan = plan_adoption(experiment, phase, {}, study, projected.studies, study_name=name)
         judged = study if plan is None else plan.failed
         trials = [] if judged is None else judged.get_trials(deepcopy=False)
@@ -790,7 +788,7 @@ def replay_study_names(
         names[phase.name] = name
         if stand_ins or phase.name not in needed:
             continue
-        study = addressed_study(every, phase.name, name)
+        study = study_named(every.get(phase.name, ()), name)
         if study is None:
             continue
         trials = study.get_trials(deepcopy=False)

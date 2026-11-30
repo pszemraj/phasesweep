@@ -902,6 +902,7 @@ def _reading_attempts(
     """
     from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
     from phasesweep.engine.ledger import read_every_phase_study
+    from phasesweep.engine.optuna import study_named
     from phasesweep.engine.state import ATTEMPT_ID_ATTR, TRIAL_OUTCOME_ATTR, _parsed_trial_outcome
 
     generation_id = publication.generation_id
@@ -917,7 +918,7 @@ def _reading_attempts(
         except (StudyStorageUnavailableError, StudySchemaMismatchError) as exc:
             _warn_unreadable_phase(phase, exc)
             continue
-        study = next((s for s in studies if s.study_name == winner.study_name), None)
+        study = study_named(studies, winner.study_name)
         if study is None:
             continue
         recovered = _cleanup_recovered_trial_numbers(study)

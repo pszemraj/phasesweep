@@ -41,7 +41,6 @@ from phasesweep.engine.fingerprints import (
     addressed_study_names,
 )
 from phasesweep.engine.growth import recorded_growth
-from phasesweep.engine.guards import addressed_study
 from phasesweep.engine.ledger import (
     ValidatedLedger,
     log_storage_read_failure,
@@ -59,6 +58,7 @@ from phasesweep.engine.optuna import (
     _trial_count_state,
     _trial_run_state,
     _TrialRef,
+    study_named,
 )
 from phasesweep.engine.paths import (
     _artifact_root_binding_path,
@@ -616,7 +616,7 @@ def winner_advisories(
     elif winner.study_name:
         with suppress(StudyStorageUnavailableError):
             studies = read_every_phase_study(ledger, [winner.phase])[winner.phase]
-    study = next((item for item in studies if item.study_name == winner.study_name), None)
+    study = study_named(studies, winner.study_name)
     trials = None if study is None else study.get_trials(deepcopy=False)
     standing = _winning_trials(
         winner.trial_number,
@@ -995,7 +995,7 @@ def _read_status(
     addressed = {
         phase: study
         for phase, name in study_names.items()
-        if (study := addressed_study(every, phase, name)) is not None
+        if (study := study_named(every.get(phase, ()), name)) is not None
     }
     for phase, stats in phase_stats.items():
         if study_names.get(phase) != latest_names.get(phase) and stats.available:
@@ -1714,7 +1714,7 @@ def read_trial_tables(
         if unreadable is not None:
             break
         name = study_names.get(phase.name)
-        study = next((study for study in every[phase.name] if study.study_name == name), None)
+        study = study_named(every[phase.name], name)
         studies[phase.name] = study
         if study is not None and phase.name not in refusals:
             refusal, prunings[phase.name] = _study_diagnostics(experiment, phase, study)

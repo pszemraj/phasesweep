@@ -10,12 +10,12 @@ import optuna
 import phasesweep.engine.artifacts as artifact_io
 import phasesweep.engine.evidence as evidence_ops
 import phasesweep.engine.fingerprints as fingerprint_ops
-import phasesweep.engine.guards as guard_ops
 import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.study_policy as study_policy_ops
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import PhaseTimeoutError, ResumeBoundsChangedError, phase_timeout
+from phasesweep.engine.optuna import study_named
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.publication_validation import ValidatedPublication
 from phasesweep.engine.state import Winner, _recorded_identity
@@ -254,9 +254,8 @@ def _preflight_reached_fingerprint(
     if from_phase is not None:
         phase = experiment.phase(from_phase)
     inherited = {name: preloaded_winners[name] for name in phase.inherits}
-    study = guard_ops.addressed_study(
-        existing_studies,
-        phase.name,
+    study = study_named(
+        existing_studies.get(phase.name, ()),
         fingerprint_ops.phase_study_name(
             experiment, phase, fingerprint_ops._inherited_override_payload(phase, inherited)
         ),

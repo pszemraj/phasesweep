@@ -20,7 +20,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import _recorded_inheritance, _verify_recorded_identity
 from phasesweep.engine.ledger import phase_studies_for
-from phasesweep.engine.optuna import _finished_trial_count
+from phasesweep.engine.optuna import _finished_trial_count, study_named
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.reread import PendingRereadNotice, pending_reread, plan_adoption
 from phasesweep.engine.selection import (
@@ -109,9 +109,9 @@ def _study_diagnostics(
         recovery = project_stale_trials(experiment, phase.name, phase_studies_for(study))
         if recovery.evidence_pending:
             return None, ()
-        study = next(
-            candidate for candidate in recovery.studies if candidate.study_name == study.study_name
-        )
+        projected = study_named(recovery.studies, study.study_name)
+        assert projected is not None
+        study = projected
         # The run judges the target after adoption, so status judges the projection whose
         # re-reads all fail, the one a launch preflight checks (study_policy._reached_study_refusals).
         record = _recorded_identity(study)
@@ -173,9 +173,8 @@ def _pending_study_notices(
             pending[phase.name] = waiting
         try:
             studies = every.get(phase.name, [])
-            if any(
-                study.study_name == name and study.get_trials(deepcopy=False) for study in studies
-            ):
+            study = study_named(studies, name)
+            if study is not None and study.get_trials(deepcopy=False):
                 continue
             recovery = project_stale_trials(experiment, phase.name, studies)
             if recovery.evidence_pending:
