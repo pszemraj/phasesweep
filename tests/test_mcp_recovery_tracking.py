@@ -13,8 +13,7 @@ import pytest
 from click.testing import Result
 
 from phasesweep.config.models import Experiment
-from phasesweep.engine.attempts import _retire_active_attempt
-from phasesweep.engine.ledger import read_phase_trials, validate_ledger
+from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers, _retire_active_attempt
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.engine.state import CLEANUP_CONFIRMED_ATTR
 from phasesweep.errors import UnsafeProcessCleanupError
@@ -28,7 +27,7 @@ from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationRejectedError, OperationUnavailableError
 from phasesweep.tracking.session import read_record, tracking_root
-from tests.conftest import invoke_cli_boundary, study_name, write_experiment_config
+from tests.conftest import addressed_phase_study, invoke_cli_boundary, write_experiment_config
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     make_mcp_app,
@@ -271,9 +270,9 @@ def test_recover_run_finishes_the_mlflow_run_of_each_trial_it_settles(
 
     assert requests == ["resolve"] + ["publish"] * sends
     assert (run.sent(), run.summaries()) == ([finish], [finish])
-    read = read_phase_trials(validate_ledger(run.experiment), study_name(run.experiment, "depth"))
-    [trial] = read.trials
-    assert read.cleanup_recovered == {trial.number}
+    study = addressed_phase_study(run.experiment, "depth")
+    [trial] = study.get_trials(deepcopy=False)
+    assert _cleanup_recovered_trial_numbers(study) == {trial.number}
     if source != "running":
         assert trial.user_attrs[CLEANUP_CONFIRMED_ATTR] is False
     journal = tmp_path / "study.journal"

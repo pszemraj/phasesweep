@@ -26,6 +26,7 @@ from phasesweep.engine.paths import (
     _generation_winner_path,
     _last_successful_generation_path,
 )
+from phasesweep.engine.preview import _read_recorded_phases
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.read import experiment_status, read_result, read_status, read_trial_tables
 from phasesweep.engine.selection import NoFeasibleTrialError
@@ -346,7 +347,7 @@ def test_journal_status_uses_one_bounded_snapshot_during_file_changes(
 
 
 @pytest.mark.parametrize("phase_count", [1, 3])
-@pytest.mark.parametrize("reader", ["status", "phase-studies"])
+@pytest.mark.parametrize("reader", ["status", "preview"])
 def test_phase_reads_capture_trial_data_once_whatever_the_phase_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase_count: int, reader: str
 ) -> None:
@@ -387,14 +388,13 @@ def test_phase_reads_capture_trial_data_once_whatever_the_phase_count(
     if reader == "status":
         counts = [phase["trials"] for phase in read_status(experiment)["phases"]]
     else:
-        snapshots = engine_ledger.read_phase_studies(
-            engine_ledger.validate_ledger(experiment),
-            {phase.name: study_name(experiment, phase.name) for phase in phases},
-        )
+        snapshots = _read_recorded_phases(experiment)
+        assert snapshots is not None
         counts = []
-        for snapshot in snapshots.values():
-            assert snapshot is not None
-            (trial,) = snapshot.get_trials(deepcopy=False)
+        for records in snapshots.values():
+            (record,) = records
+            assert record.study is not None
+            (trial,) = record.study.get_trials(deepcopy=False)
             counts.append({trial.state.name: 1})
 
     assert len(captures) == 2

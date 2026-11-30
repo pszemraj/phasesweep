@@ -19,14 +19,10 @@ from optuna.trial import TrialState, create_trial
 from phasesweep.config.models import Experiment
 from phasesweep.engine import guards
 from phasesweep.engine import phase as phase_module
+from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
 from phasesweep.engine.errors import TrackingSyncRefusedError
 from phasesweep.engine.generation import _recorded_generation
-from phasesweep.engine.ledger import (
-    claim_ledger,
-    open_phase_study,
-    read_phase_trials,
-    validate_ledger,
-)
+from phasesweep.engine.ledger import claim_ledger, open_phase_study, validate_ledger
 from phasesweep.engine.paths import (
     _attempts_dir,
     _experiment_dir,
@@ -72,6 +68,7 @@ from phasesweep.tracking.session import (
     write_record,
 )
 from tests.conftest import (
+    addressed_phase_study,
     lose_record_writes,
     patch_path_method_failure,
     study_name,
@@ -180,9 +177,7 @@ def test_managed_creation_before_launch_recovers_the_unlaunched_draw(
             stopped.setattr(phase_module, "_record_outcome", lambda *args, **kwargs: None)
         with pytest.raises(RunnerKilled if outcome == "completed" else UnsafeProcessCleanupError):
             run_experiment(experiment)
-    (original,) = read_phase_trials(
-        validate_ledger(experiment), study_name(experiment, "depth")
-    ).trials
+    (original,) = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     assert original.state == TrialState.RUNNING
     attempt_dir = _trial_attempt_dir(original)
     assert attempt_dir is not None
@@ -194,9 +189,7 @@ def test_managed_creation_before_launch_recovers_the_unlaunched_draw(
 
     reports = []
     run_experiment(experiment, terminal_callback=reports.append)
-    original, retried = read_phase_trials(
-        validate_ledger(experiment), study_name(experiment, "depth")
-    ).trials
+    original, retried = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     assert _trial_interrupted(original)
     assert retried.state == TrialState.COMPLETE
     assert retried.params == original.params
@@ -688,11 +681,15 @@ def test_the_run_that_confirms_an_attempts_cleanup_finishes_its_managed_run(tmp_
     assert journal.read_bytes() == before
 
     run_experiment(experiment)
-    read = read_phase_trials(validate_ledger(experiment), study_name(experiment, "depth"))
-    failed = next(trial for trial in read.trials if trial.user_attrs[ATTEMPT_ID_ATTR] == attempt)
+    study = addressed_phase_study(experiment, "depth")
+    failed = next(
+        trial
+        for trial in study.get_trials(deepcopy=False)
+        if trial.user_attrs[ATTEMPT_ID_ATTR] == attempt
+    )
     assert failed.state == TrialState.FAIL
     assert failed.user_attrs[CLEANUP_CONFIRMED_ATTR] is False
-    assert failed.number in read.cleanup_recovered
+    assert failed.number in _cleanup_recovered_trial_numbers(study)
     [upload] = [r for r in uploads if r["binding"]["attempt_id"] == attempt]
     assert upload["finish"] == "FAILED"
     assert read_record(record)["state"] == "delivered"
@@ -1406,9 +1403,7 @@ def test_recovery_delivers_the_outcome_it_records_for_a_pending_trial(
     monkeypatch.setattr(worker, "request_operation", capture_after_outage)
     with pytest.raises(TrackingTargetUnavailableError):
         run_experiment(experiment)
-    (pending,) = read_phase_trials(
-        validate_ledger(experiment), study_name(experiment, "depth")
-    ).trials
+    (pending,) = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     assert pending.state == TrialState.RUNNING
     attempt = pending.user_attrs[ATTEMPT_ID_ATTR]
     generation = pending.user_attrs[GENERATION_ID_ATTR]
@@ -1426,9 +1421,7 @@ def test_recovery_delivers_the_outcome_it_records_for_a_pending_trial(
     else:
         with pytest.raises(NoFeasibleTrialError):
             run_experiment(experiment)
-    (recovered,) = read_phase_trials(
-        validate_ledger(experiment), study_name(experiment, "depth")
-    ).trials
+    (recovered,) = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     assert recovered.state == (TrialState.COMPLETE if answer == "accepted" else TrialState.FAIL)
     record_path = delivery / f"attempt-{attempt}.json"
     if answer == "objective-missing":
@@ -1748,7 +1741,7 @@ def test_recovery_sends_nothing_to_a_tracker_that_is_down(tmp_path, monkeypatch)
     with pytest.raises(TrackingTargetUnavailableError):
         run_experiment(experiment)
     assert requests == ["resolve"]
-    trials = read_phase_trials(validate_ledger(experiment), study_name(experiment, "depth")).trials
+    trials = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     assert all(_trial_interrupted(trial) for trial in trials)
     [generation] = {trial.user_attrs[GENERATION_ID_ATTR] for trial in trials}
     delivery = tracking_root(experiment) / generation / "delivery"
@@ -1820,9 +1813,7 @@ def test_an_upload_workers_unconfirmed_cleanup_is_not_charged_to_the_recovered_a
     assert report.failure_stage == "preflight"
     [recovered] = [
         trial
-        for trial in read_phase_trials(
-            validate_ledger(experiment), study_name(experiment, "depth")
-        ).trials
+        for trial in addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
         if trial.user_attrs[ATTEMPT_ID_ATTR] == attempt
     ]
     assert recovered.state == TrialState.FAIL
@@ -1854,9 +1845,7 @@ def test_a_run_killed_before_delivering_a_recovered_outcome_leaves_it_for_sync(
             run_experiment(experiment)
     [recovered] = [
         trial
-        for trial in read_phase_trials(
-            validate_ledger(experiment), study_name(experiment, "depth")
-        ).trials
+        for trial in addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
         if trial.user_attrs[ATTEMPT_ID_ATTR] == attempt
     ]
     assert _trial_interrupted(recovered)

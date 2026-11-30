@@ -25,7 +25,7 @@ import phasesweep.engine.generation as generation_module
 import phasesweep.engine.guards as guards_module
 import phasesweep.engine.phase as phase_module
 from phasesweep.config.models import Experiment
-from phasesweep.engine.ledger import read_phase_trials, validate_ledger
+from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, CLEANUP_CONFIRMED_ATTR
@@ -38,7 +38,7 @@ from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationOutcomeUnknownError, _capture
 from phasesweep.tracking.records import RunBinding, RunIdentity
-from tests.conftest import study_name
+from tests.conftest import addressed_phase_study
 
 
 class ManualClock:
@@ -283,11 +283,11 @@ def leave_cleanup_uncertain_attempt(experiment, monkeypatch, **run_kwargs):
         patch.setattr(cleanup_module, "_resolve_attempt", unproven)
         with pytest.raises(UnsafeProcessCleanupError):
             run_experiment(experiment, **run_kwargs)
-    read = read_phase_trials(validate_ledger(experiment), study_name(experiment, "depth"))
-    [trial] = read.trials
+    study = addressed_phase_study(experiment, "depth")
+    [trial] = study.get_trials(deepcopy=False)
     assert trial.state == TrialState.FAIL
     assert trial.user_attrs[CLEANUP_CONFIRMED_ATTR] is False
-    assert trial.number not in read.cleanup_recovered
+    assert trial.number not in _cleanup_recovered_trial_numbers(study)
     return trial.user_attrs[ATTEMPT_ID_ATTR]
 
 
@@ -506,7 +506,7 @@ def killed_sweep(
         bindings = session.attempt_tracking_records(experiment, session.BINDING_FILE, generation_id)
         assert len(bindings) == n_jobs
         return experiment, uploads, [session.read_binding(b.parent)["attempt_id"] for b in bindings]
-    trials = read_phase_trials(validate_ledger(experiment), study_name(experiment, "depth")).trials
+    trials = addressed_phase_study(experiment, "depth").get_trials(deepcopy=False)
     state = TrialState.RUNNING if in_flight else TrialState.COMPLETE
     assert [trial.state for trial in trials] == [state] * n_jobs
     return experiment, uploads, [trial.user_attrs[ATTEMPT_ID_ATTR] for trial in trials]

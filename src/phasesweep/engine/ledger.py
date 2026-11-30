@@ -81,7 +81,6 @@ from phasesweep.runtime.shutdown import defer_shutdown_signals
 
 __all__ = [
     "ClaimedLedger",
-    "PhaseTrials",
     "ValidatedLedger",
     "claim_ledger",
     "log_storage_read_failure",
@@ -90,10 +89,7 @@ __all__ = [
     "open_preview_study",
     "open_registry_study",
     "phase_trial_stats",
-    "phase_trials",
     "read_every_phase_study",
-    "read_phase_studies",
-    "read_phase_trials",
     "read_trial_stats",
     "repair_incomplete_journal_record",
     "resolved_ledger_path",
@@ -909,7 +905,7 @@ def open_existing_studies(ledger: ValidatedLedger, phase_name: str) -> list[optu
     existence in a read-only snapshot before constructing live storage; absence creates neither
     a study nor a ledger file. The live replay must retain the snapshot's trial identities. The
     returned studies are writable, so observational callers use :func:`read_trial_stats` or
-    :func:`read_phase_trials` instead.
+    :func:`read_every_phase_study` instead.
 
     This opener does not check the studies' artifact root. The claiming or recovery
     caller must do that before writing or reaping.
@@ -1043,21 +1039,6 @@ def read_trial_stats(
     return stats
 
 
-@dataclass(frozen=True, slots=True)
-class PhaseTrials:
-    """One phase study's trials and its confirmed cleanup recoveries, from one snapshot.
-
-    Trial numbers are study-local, so :attr:`cleanup_recovered` answers only
-    for the trials beside it, never for another phase's study.
-    """
-
-    #: The study's trials, with their historical attributes exactly as recorded.
-    trials: list[optuna.trial.FrozenTrial]
-    #: Trial numbers whose cleanup was confirmed by the study-level recovery ledger.
-    #: Recovery leaves the trial attributes unchanged.
-    cleanup_recovered: frozenset[int]
-
-
 def _snapshot_storage(
     ledger: ValidatedLedger,
 ) -> JournalStorage | optuna.storages.InMemoryStorage | None:
@@ -1080,70 +1061,6 @@ def _snapshot_storage(
     return _journal_snapshot_storage(
         ledger.storage_url, f"experiment {ledger.experiment_name!r} trial data"
     )
-
-
-def read_phase_studies(
-    ledger: ValidatedLedger, study_names: Mapping[str, str]
-) -> dict[str, optuna.Study | None]:
-    """Read the study each phase addresses from one journal capture, without writes.
-
-    All studies describe the same replay, including empty studies whose accepted
-    trial targets still bind a launch.
-
-    :param ValidatedLedger ledger: Handle from :func:`validate_ledger` or :func:`claim_ledger`.
-    :param Mapping[str, str] study_names: The study each phase addresses, by phase name
-        (:func:`phasesweep.engine.fingerprints.addressed_study_names`).
-    :return dict[str, optuna.Study | None]: One entry per configured phase, by
-        phase name; ``None`` for a phase with no such study, one with no addressed study, or
-        one this handle cannot reach.
-    :raises StudyStorageUnavailableError: The handle's format scan did not
-        complete, or the journal could not be completely read or replayed.
-    :raises StudySchemaMismatchError: A study is populated under an unsupported schema.
-    """
-    snapshot = _snapshot_storage(ledger)
-    studies: dict[str, optuna.Study | None] = {}
-    for phase in ledger.experiment.phases:
-        study_name = study_names.get(phase.name)
-        studies[phase.name] = (
-            None
-            if snapshot is None or study_name is None
-            else _load_snapshot_study(snapshot, study_name)
-        )
-    return studies
-
-
-def phase_trials(study: optuna.Study) -> PhaseTrials:
-    """Read a snapshot study's trials beside its confirmed cleanup recoveries.
-
-    :param optuna.Study study: A read-only snapshot study.
-    :return PhaseTrials: Its trials and cleanup recoveries, from that one snapshot.
-    """
-    from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
-
-    return PhaseTrials(
-        trials=study.get_trials(deepcopy=False),
-        cleanup_recovered=frozenset(_cleanup_recovered_trial_numbers(study)),
-    )
-
-
-def read_phase_trials(ledger: ValidatedLedger, study_name: str) -> PhaseTrials | None:
-    """Read one phase study's trials from a validated ledger, writing nothing.
-
-    The trials and the study's cleanup recovery ledger come from the same snapshot and
-    describe the same moment.
-
-    :param ValidatedLedger ledger: Handle from :func:`validate_ledger` or :func:`claim_ledger`.
-    :param str study_name: The study, as :func:`phasesweep.engine.fingerprints.phase_study_name`
-        names it.
-    :return PhaseTrials | None: The study's trials and confirmed cleanup
-        recoveries, or ``None`` when no such study exists or this handle cannot reach it.
-    :raises StudyStorageUnavailableError: The handle's format scan did not
-        complete, or the journal could not be completely read.
-    :raises StudySchemaMismatchError: The study is populated under an unsupported schema.
-    """
-    snapshot = _snapshot_storage(ledger)
-    study = None if snapshot is None else _load_snapshot_study(snapshot, study_name)
-    return None if study is None else phase_trials(study)
 
 
 def read_every_phase_study(

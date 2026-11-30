@@ -23,7 +23,6 @@ from phasesweep.cli import cli
 from phasesweep.config.models import Experiment, Metric, Observation
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import _verify_winner_evidence
-from phasesweep.engine.ledger import read_phase_trials, validate_ledger
 from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trial_dir_for
 from phasesweep.engine.selection import NoFeasibleTrialError, _ranked_revision_sources
 from phasesweep.engine.state import (
@@ -74,7 +73,6 @@ from tests.conftest import (
     phase_trials,
     reaped_pid,
     run_log_text,
-    study_name,
     trial_outcome,
     write_experiment_config,
     write_flaky_trainer,
@@ -663,9 +661,7 @@ def test_each_attempt_delivers_its_own_mlflow_run(
 
     run_experiment(experiment)
 
-    first, rerun = read_phase_trials(
-        validate_ledger(experiment), study_name(experiment, "depth")
-    ).trials
+    first, rerun = phase_trials(experiment, "depth")
     assert rerun.user_attrs[RERUN_OF_ATTR] == first.number
     assert (
         rerun.user_attrs[TRIAL_DIR_ATTR] != first.user_attrs[TRIAL_DIR_ATTR]
