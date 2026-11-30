@@ -1028,11 +1028,27 @@ def _poll_wandb_summary(
     rows_by_run: dict[str, list[dict[str, object]]] = {}
 
     def read_rows(run_id: str, run: _Run) -> list[dict[str, object]]:
+        """Reuse one history scan per run in this poll for coverage and reduction.
+
+        :param str run_id: ID used to cache the scan for this poll.
+        :param _Run run: Run as fetched with its summary and history index.
+        :return list[dict[str, object]]: Requested fields from history rows, in order.
+        :raises _NoAnswer: A closed run's scan does not cover its reported history.
+        :raises TimeoutError: The scan exceeded the deadline.
+        """
         if run_id not in rows_by_run:
             rows_by_run[run_id] = _read_history(run, fields=fields, deadline=deadline)
         return rows_by_run[run_id]
 
     def summary_matches_history(run_id: str, run: _Run) -> bool:
+        """Check the summary against the indexed step and any reported row count.
+
+        :param str run_id: ID used to track verified history coverage.
+        :param _Run run: Run as fetched with its summary and history index.
+        :return bool: Whether the summary agrees with the available history evidence.
+        :raises _NoAnswer: The required scan does not cover the reported history.
+        :raises TimeoutError: The required scan exceeded the deadline.
+        """
         summary = run.summary_metrics
         indexed = _last_history_step(run)
         if not summary or finite_nonnegative(summary.get("_step")) != indexed:
@@ -1058,6 +1074,16 @@ def _poll_wandb_summary(
         scoring: _Run,
         older: Sequence[tuple[WandbRunAddress, _Run]],
     ) -> _Scored:
+        """Score the trial's available evidence, reusing the result while all lookup answers match.
+
+        :param WandbRunAddress scoring_address: Address of the run that supplies the score.
+        :param _Run scoring: Run whose summary takes precedence.
+        :param Sequence[tuple[WandbRunAddress, _Run]] older: Earlier runs and their addresses, oldest first.
+        :return _Scored: Numeric values, present keys, and required keys missing or borrowed.
+        :raises _NoAnswer: Earlier evidence or a required history scan is still unsettled.
+        :raises TimeoutError: A history scan exceeded the deadline.
+        :raises ValueError: A required value is invalid or a series cannot be reduced.
+        """
         nonlocal cache
         if cache is not None and answers == cache[0]:
             return cache[1]
@@ -1086,6 +1112,11 @@ def _poll_wandb_summary(
         return scored
 
     def capture(scored: _Scored) -> dict[str, object]:
+        """Snapshot the scored metrics with their retrieval timestamp.
+
+        :param _Scored scored: Scored values and keys present in the summaries.
+        :return dict[str, object]: Copied values and present keys with the UTC retrieval time.
+        """
         return {
             "values": dict(scored.values),
             "present_keys": list(scored.present),
@@ -1093,15 +1124,33 @@ def _poll_wandb_summary(
         }
 
     def lookup(address: WandbRunAddress) -> _Run | None:
+        """Look up a run and record its answer for comparison across polls.
+
+        :param WandbRunAddress address: Endpoint, entity, project and ID of the run.
+        :return _Run | None: The fetched run, or ``None`` when W&B reports it missing.
+        """
         run = _lookup(clients, address, deadline)
         answers.append(_answer_key(run))
         return run
 
     def earlier_runs() -> list[tuple[WandbRunAddress, _Run]]:
+        """Look up earlier attempts in order, skipping runs W&B reports as missing.
+
+        :return list[tuple[WandbRunAddress, _Run]]: Addresses paired with found runs, oldest first.
+        """
         found = ((address, lookup(address)) for address in earlier)
         return [(address, prior) for address, prior in found if prior is not None]
 
     def judge_earlier(subject: str) -> tuple[dict[str, object] | str | None, list[str], list[str]]:
+        """Form a deadline verdict when the current run is missing or empty.
+
+        Skip empty closed runs. The newest remaining run determines whether the trial has
+        anything to score. Its summary must settle before a closed run can decide the verdict.
+
+        :param str subject: Description of the current run's absence or empty result.
+        :return tuple[dict[str, object] | str | None, list[str], list[str]]: A capture or reason nothing can be scored, or ``None`` with the missing and available keys.
+        :raises _NoAnswer: A lookup failed transiently or closed-run evidence is unsettled.
+        """
         runs = [
             (address, run)
             for address, run in earlier_runs()
