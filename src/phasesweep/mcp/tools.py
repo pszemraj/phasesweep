@@ -226,25 +226,6 @@ def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int 
     return max(0, round((ended - started).total_seconds()))
 
 
-def _await_facts(result: JsonObject) -> tuple[JsonObject, JsonValue, frozenset[str]]:
-    """Reduce a status payload to the facts await_run compares between reads.
-
-    :param JsonObject result: Payload from :meth:`PhaseSweepMCP.status`.
-    :raises ValueError: The payload has no run object or phase list.
-    :return tuple[JsonObject, JsonValue, frozenset[str]]: The run state, the phases, and
-        the names of the phases that have a winner.
-    """
-    phases = result["phases"]
-    if not isinstance(phases, list):
-        raise ValueError("status payload has no phase list")
-    won = frozenset(
-        json_text(phase, "phase")
-        for phase in map(json_object, phases)
-        if phase["winner_present"] is True
-    )
-    return json_object(result["run"]), phases, won
-
-
 class _RunRead(NamedTuple):
     """One run's resolved handle and the status and winners read for it."""
 
@@ -674,20 +655,27 @@ class PhaseSweepMCP:
             AWAIT_MAX_TIMEOUT_SECONDS, max(AWAIT_MIN_TIMEOUT_SECONDS, int(timeout_seconds))
         )
         deadline = time.monotonic() + timeout
-        baseline: tuple[JsonObject, JsonValue, frozenset[str]] | None = None
+        baseline: tuple[JsonValue, JsonValue] | None = None
+        won_before: set[str] = set()
         while True:
             read_started = time.monotonic()
             result = await asyncio.to_thread(self.status, run_id)
             read_seconds = time.monotonic() - read_started
-            facts = _await_facts(result)
+            run = json_object(result["run"])
+            phases = result["phases"]
+            won = {
+                json_text(phase, "phase")
+                for phase in map(json_object, phases if isinstance(phases, list) else [])
+                if phase["winner_present"] is True
+            }
+            facts = (result["run"], phases)
             if baseline is None:
-                baseline = facts
-            run = facts[0]
+                baseline, won_before = facts, won
             if run["recovery_required"]:
                 reason = "recovery_required"
             elif run["state"] in ("succeeded", "failed", "cancelled"):
                 reason = "terminal"
-            elif facts[2] - baseline[2]:
+            elif won - won_before:
                 reason = "phase_completed"
             elif time.monotonic() >= deadline:
                 reason = "timeout"
