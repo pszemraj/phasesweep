@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypedDict, get_args
 
 from phasesweep.engine.paths import _valid_trial_dir_name
-from phasesweep.engine.state import _validate_observed_block
+from phasesweep.engine.state import PhaseIdentityRecord, _validate_observed_block
 from phasesweep.runtime.json import JsonObject, json_object, nonempty_text
 
 if TYPE_CHECKING:
@@ -290,14 +290,42 @@ def repeat_axis(phase: Phase) -> RepeatAxis | None:
 
     :return RepeatAxis | None: The axis, slotted by repeat count under seeded random.
     """
-    repeats = phase.repeats
+    return _axis(phase.repeats, phase.sampler.type)
+
+
+def recorded_repeat_axis(record: PhaseIdentityRecord) -> RepeatAxis | None:
+    """Return the repeat axis a study recorded, whatever the config's phase says now.
+
+    A renamed or changed phase no longer supplies the grouping its study's trials ran under,
+    so a projection of those trials reads it from the study's identity record.
+
+    :param PhaseIdentityRecord record: The study's identity record.
+    :raises pydantic.ValidationError: The record holds an invalid sampler or repeats block.
+    :return RepeatAxis | None: The recorded axis, or ``None`` for a phase without repeats.
+    """
+    from phasesweep.config.search import Repeats, Sampler
+
+    phase = record["payload"].get("phase")
+    if not isinstance(phase, dict) or phase.get("repeats") is None:
+        return None
+    sampler = Sampler.model_validate(phase.get("sampler"))
+    return _axis(Repeats.model_validate(phase["repeats"]), sampler.type)
+
+
+def _axis(repeats: Repeats | None, sampler_type: str) -> RepeatAxis | None:
+    """Build a repeat axis from a repeats block and the sampler that draws it.
+
+    :param Repeats | None repeats: The repeats block, or ``None`` without repeats.
+    :param str sampler_type: The phase's sampler type.
+    :return RepeatAxis | None: The axis, slotted by repeat count under seeded random.
+    """
     if repeats is None:
         return None
     return RepeatAxis(
         key=repeats.key,
         values=tuple(repeats.values),
         reduce=repeats.reduce,
-        slot_size=len(repeats.values) if phase.sampler.type == "random" else None,
+        slot_size=len(repeats.values) if sampler_type == "random" else None,
     )
 
 

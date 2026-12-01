@@ -438,6 +438,7 @@ def _run_experiment_outcome(
                         experiment,
                         cleanup_report=reconciliation,
                         from_phase=from_phase,
+                        run_ledger=claimed,
                     )
                 except (KeyboardInterrupt, SystemExit, GeneratorExit) as cleanup_exc:
                     control_error = cleanup_exc

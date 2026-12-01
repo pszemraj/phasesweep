@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import csv
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -22,7 +22,7 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     WinnerIntegrityError,
 )
-from phasesweep.engine.optuna import _trial_count_state, study_named
+from phasesweep.engine.optuna import _study_namespace, _trial_count_state, study_named
 from phasesweep.engine.paths import _valid_trial_dir_name
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.publication_validation import ValidatedPublication
@@ -30,7 +30,7 @@ from phasesweep.engine.repeats import (
     RepeatAxis,
     _check_repeats_axis,
     group_labels_for,
-    repeat_axis,
+    recorded_repeat_axis,
 )
 from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
@@ -195,44 +195,54 @@ def _write_trials_csv(
 
 
 def _refresh_recovered_trials_csv(
-    studies: Mapping[str, Sequence[optuna.Study]], experiment: Experiment
+    studies: Mapping[str, Sequence[optuna.Study]],
+    experiment: Experiment,
+    *,
+    settled: Iterable[optuna.Study] = (),
 ) -> None:
-    """Refresh the same addressed studies as status, from the studies recovery opened.
+    """Refresh each phase's ``trials.csv`` from the studies recovery opened and settled.
 
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every recovered study by phase.
-    :param Experiment experiment: Config that locates the CSV and checks the study semantics.
+    A configured phase shows the study status addresses. A phase the config no longer names,
+    renamed or removed, shows the study the attempt registry settled a trial in. Each study is
+    grouped by the repeat axis it recorded, so a changed phase never relabels its recorded trials
+    and recovery never leaves a settled trial out of date in the file scripts read.
+
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every recovered study by configured
+        phase.
+    :param Experiment experiment: Config that locates the CSV and judges each trial's bounds.
+    :param Iterable[optuna.Study] settled: Studies the attempt registry settled a trial in,
+        whichever phase they belong to, defaults to none.
     """
     from phasesweep.engine.preview import replay_study_names
     from phasesweep.engine.read import _latest_parent_overrides, _read_generation_selection
 
-    if not studies:
-        return
-    try:
-        current, _, publication = _read_generation_selection(experiment)
-        latest = _latest_parent_overrides(experiment, publication, current)
-        addressed, _ = replay_study_names(experiment, studies, latest)
-    except Exception as exc:
-        log.warning("Could not address recovered studies for trials.csv: %s", exc)
-        return
-
-    for phase in experiment.phases:
-        name = addressed.get(phase.name)
-        study = study_named(studies.get(phase.name, ()), name)
-        if study is None:
-            continue
-        # Recovery can settle work even when a launch would refuse the supplied phase.
-        # Keep the prior projection when that phase cannot supply the study's repeat grouping.
+    projected: dict[str, optuna.Study] = {}
+    if studies:
+        try:
+            current, _, publication = _read_generation_selection(experiment)
+            latest = _latest_parent_overrides(experiment, publication, current)
+            addressed, _ = replay_study_names(experiment, studies, latest)
+        except Exception as exc:
+            log.warning("Could not address recovered studies for trials.csv: %s", exc)
+        else:
+            for phase in experiment.phases:
+                study = study_named(studies.get(phase.name, ()), addressed.get(phase.name))
+                if study is not None:
+                    projected[phase.name] = study
+    configured = {phase.name for phase in experiment.phases}
+    for study in settled:
+        owner, _, phase_name = _study_namespace(study.study_name).partition("::")
+        if owner == experiment.experiment and phase_name not in configured:
+            projected[phase_name] = study
+    for phase_name, study in projected.items():
         try:
             recorded = _recorded_identity(study)
-            if recorded is not None and recorded["payload"].get(
-                "phase"
-            ) == fingerprint_ops._identity_phase_dump(phase):
-                _write_trials_csv(
-                    study,
-                    path_ops._trials_csv_path(experiment, phase.name),
-                    experiment,
-                    repeats=repeat_axis(phase),
-                )
+            _write_trials_csv(
+                study,
+                path_ops._trials_csv_path(experiment, phase_name),
+                experiment,
+                repeats=None if recorded is None else recorded_repeat_axis(recorded),
+            )
         except Exception as exc:
             log.warning("Could not refresh trials.csv for study %r: %s", study.study_name, exc)
 

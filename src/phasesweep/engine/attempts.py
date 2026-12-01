@@ -114,6 +114,9 @@ class _PreflightCleanupReport:
     """Inspected attempts mapped to whether their live group needs termination."""
     inspection_messages: dict[_AttemptRecord, str] | None = None
     """Deferred preview messages, replaced when a study requires stricter inspection."""
+    settled_studies: dict[str, optuna.Study] = field(default_factory=dict)
+    """Studies the registry scan settled a trial in, by name, which may belong to a phase the
+    config no longer names, so recovery can refresh that phase's ``trials.csv``."""
 
     def mark_uncertain(self, error: BaseException) -> None:
         """Record the first cleanup uncertainty and fail the aggregate closed."""
@@ -824,8 +827,10 @@ def _registry_attempt_fail_stale_trial(
         return "recovered"
     storage_url = entry["storage_locator"]
     if storage_url is None:
-        # In-memory storage died with its orchestrator, so no trial is left to update. The
-        # attempt's cleanup is confirmed here, which is what lets its managed run be ended.
+        # The registry cannot reach in-memory storage: it dies with its orchestrator, and the
+        # orchestrator's own reconciliation settles its trials through the ledger it holds
+        # (guards._reconcile_existing_studies). The attempt's cleanup is confirmed here, which
+        # is what lets its managed run be ended.
         resolve()
         return "terminal"
     try:
@@ -875,6 +880,7 @@ def _registry_attempt_fail_stale_trial(
             if not recovered:
                 _record_cleanup_recovery(study, trial)
                 report.cleanup_recovered_trials += 1
+            report.settled_studies[study.study_name] = study
             return "recovered"
         return "terminal"
     if stored_attempt_id is None or stored_generation_id is None:
@@ -901,6 +907,7 @@ def _registry_attempt_fail_stale_trial(
     if not settled:
         return "pending"
     report.reaped_running_trials += 1
+    report.settled_studies[study.study_name] = study
     log.info(
         "Confirmed process cleanup for RUNNING trial %d in study %s via the attempt registry",
         trial.number,

@@ -556,3 +556,49 @@ def test_seed_audit_runs_one_configuration_once_per_repeat_value(
         "verdict": "n/a",
         "reason": "only one repeat group was ranked",
     }
+
+
+@pytest.mark.integration
+def test_recovery_rebuilds_trials_csv_by_the_repeat_grouping_its_study_recorded(
+    tmp_path: Path,
+) -> None:
+    """A changed or renamed repeats phase still gets its recovered trials.csv, grouped as recorded.
+
+    The recorded slots of three label the six trials 2, 2, 2, 5, 5, 5. A config that changed
+    repeats.values to four seeds would slot them as 2, 2, 2, 3, 5, 5; a config that renamed the
+    phase supplies no grouping at all, and only the study the attempt registry settled names it.
+    """
+    trainer = _seed_trainer(tmp_path)
+    experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[_repeats_phase()])
+    run_experiment(experiment)
+    csv_path = _phase_dir(experiment, "p") / "trials.csv"
+    study = optuna.load_study(
+        study_name=next(
+            name
+            for name in optuna.get_all_study_names(_resolve_storage(experiment.resolved_storage))
+            if name.startswith("t::p::")
+        ),
+        storage=_resolve_storage(experiment.resolved_storage),
+    )
+    changed = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        phases=[_repeats_phase(n_trials=8, repeats=Repeats(key="seed", values=[0, 1, 2, 3]))],
+    )
+    renamed = make_experiment(
+        persistent=tmp_path, trainer=trainer, phases=[_repeats_phase(name="q")]
+    )
+
+    for config, studies, settled in ((changed, {"p": (study,)}, ()), (renamed, {}, (study,))):
+        csv_path.unlink()
+        artifact_io._refresh_recovered_trials_csv(studies, config, settled=settled)
+        with csv_path.open() as handle:
+            assert [row["repeat_group"] for row in csv.DictReader(handle)] == [
+                "2",
+                "2",
+                "2",
+                "5",
+                "5",
+                "5",
+            ]
+    assert not (_phase_dir(renamed, "q") / "trials.csv").exists()

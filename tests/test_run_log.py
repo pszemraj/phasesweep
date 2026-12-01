@@ -165,7 +165,21 @@ def test_trial_write_error_reports_cause_and_storage_specific_recovery(
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
     command = ["run", str(config)]
     with monkeypatch.context() as writes:
-        patch_rejected_trial_user_attr(writes, key, "injected trial write fault")
+        real_set_user_attr = patch_rejected_trial_user_attr(
+            writes, key, "injected trial write fault"
+        )
+        if not persistent:
+            # A write to in-memory storage cannot keep failing, so the fault happens once and
+            # the reconciliation after the run settles the trial in the study the run holds,
+            # which trials.csv then shows.
+            rejecting = optuna.Trial.set_user_attr
+
+            def reject_once(trial: optuna.Trial, name: str, value: object) -> None:
+                if name == key:
+                    writes.setattr(optuna.Trial, "set_user_attr", real_set_user_attr)
+                rejecting(trial, name, value)
+
+            writes.setattr(optuna.Trial, "set_user_attr", reject_once)
         assert invoke_cli_boundary(command, writes) == 1
 
     for diagnostic in (
@@ -177,12 +191,17 @@ def test_trial_write_error_reports_cause_and_storage_specific_recovery(
             assert "the next run recovers it" in diagnostic
         else:
             assert "The trial result was lost" in diagnostic
-            # The trial's start line names RUNNING; nothing else may claim it is still running.
+            # The trial's start line names RUNNING, and the reconciliation that settles it names
+            # the state it left; nothing else may claim it is still running.
             assert all(
                 "RUNNING" not in line
                 for line in diagnostic.splitlines()
                 if "trial 0  RUNNING" not in line
+                and "Confirmed process cleanup for RUNNING trial 0" not in line
             )
+    if not persistent:
+        with (_phase_dir(experiment, "p") / "trials.csv").open(newline="") as handle:
+            assert [row["state"] for row in csv.DictReader(handle)] == ["FAIL"]
 
     if persistent:
         (original,) = phase_trials(experiment)

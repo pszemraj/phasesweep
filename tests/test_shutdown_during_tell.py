@@ -1,10 +1,14 @@
-"""A shutdown that lands while Optuna records a trial stops the run as that shutdown, and the next run completes."""
+"""A shutdown during a trial, even while Optuna records it, stops the run as that shutdown with its trials settled, and the next run completes."""
 
 from __future__ import annotations
 
+import csv
+import os
 import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import optuna.study._optimize as optuna_optimize
@@ -12,6 +16,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
+from phasesweep.engine.paths import _phase_dir
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
     ShutdownCleanupReport,
@@ -160,6 +165,40 @@ def test_run_experiment_raises_the_shutdown_optuna_raised_over(
     monkeypatch.setattr(optuna_optimize, "_tell_with_warning", real_tell)
     run_experiment(experiment)
     _assert_completed_with_one_start_each(experiment, starts)
+
+
+@pytest.mark.integration
+@pytest.mark.signals_own_pid
+def test_sigint_during_an_in_memory_trial_leaves_trials_csv_with_its_settled_trial(
+    tmp_path: Path,
+) -> None:
+    """SIGINT while an in-memory trial trains leaves no RUNNING row: reconciliation settles the study the run still holds and writes its CSV."""
+    started = tmp_path / "started"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import time
+        from pathlib import Path
+        Path({str(started)!r}).touch()
+        time.sleep(60)
+        """,
+    )
+    experiment = make_experiment(workdir=tmp_path / "runs", trainer=trainer, n_trials=1)
+
+    def interrupt_once_the_trainer_runs() -> None:
+        deadline = time.monotonic() + 30.0
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    sender = threading.Thread(target=interrupt_once_the_trainer_runs, daemon=True)
+    sender.start()
+    with pytest.raises(PhaseSweepShutdown):
+        run_experiment(experiment)
+    sender.join(timeout=5.0)
+
+    with (_phase_dir(experiment, "p") / "trials.csv").open(newline="") as handle:
+        assert [row["state"] for row in csv.DictReader(handle)] == ["INTERRUPTED"]
 
 
 @pytest.mark.integration

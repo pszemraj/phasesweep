@@ -884,7 +884,9 @@ def _recover_trial_evidence(
                 or inspected_attempts
                 or evidence.reaped_attempt_locations
             ):
-                _refresh_recovered_trials_csv(loaded_studies, config)
+                _refresh_recovered_trials_csv(
+                    loaded_studies, config, settled=active_report.settled_studies.values()
+                )
         evidence.terminated = sum(active_report.process_actions.values())
         evidence.retained_results = active_report.retained_results
         evidence.pending_evidence = active_report.unreadable_evidence

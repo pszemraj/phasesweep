@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 import optuna
 
@@ -26,7 +27,12 @@ from phasesweep.engine.errors import (
     TrialTargetRefusedError,
 )
 from phasesweep.engine.fingerprints import _recorded_goal, phase_study_name
-from phasesweep.engine.ledger import ClaimedLedger, claim_ledger, validate_ledger
+from phasesweep.engine.ledger import (
+    ClaimedLedger,
+    claim_ledger,
+    read_every_phase_study,
+    validate_ledger,
+)
 from phasesweep.engine.optuna import study_named
 from phasesweep.engine.study_policy import (
     ReachedStudy,
@@ -68,17 +74,22 @@ def _reconcile_existing_studies(
     *,
     cleanup_report: _PreflightCleanupReport,
     from_phase: str | None = None,
+    run_ledger: ClaimedLedger | None = None,
 ) -> dict[str, tuple[optuna.Study, ...]]:
     """Rediscover and reconcile every existing study after a run has ended.
 
     Validate and claim a fresh ledger so post-run preflight includes studies
-    created during execution.
+    created during execution. In-memory studies live only in the run's own storage, which a
+    fresh claim cannot reach, so the run's ledger supplies them: their interrupted trials are
+    settled and their ``trials.csv`` written while the study still exists.
 
     :param Experiment experiment: Parsed experiment whose declared phases are inspected.
     :param _PreflightCleanupReport cleanup_report: Report the reconciliation's
         cleanup evidence accumulates into.
     :param str | None from_phase: Optional resume point, as for
         :func:`_preflight_existing_studies`.
+    :param ClaimedLedger | None run_ledger: The ending run's ledger, whose in-memory studies
+        are reconciled in place, defaults to None.
     :return dict[str, tuple[optuna.Study, ...]]: Every existing study of each phase, by phase
         name.
     :raises ArtifactRootConflictError: The tree or a phase's persistent study
@@ -98,6 +109,13 @@ def _reconcile_existing_studies(
         # cannot be reported as confirmed. Post-reap validation is separate.
         cleanup_report.mark_uncertain(exc)
         raise
+    if run_ledger is not None and run_ledger.memory_storage is not None:
+        found = read_every_phase_study(run_ledger, [phase.name for phase in experiment.phases])
+        claimed = replace(
+            claimed,
+            studies={name: tuple(studies) for name, studies in found.items() if studies},
+            memory_storage=run_ledger.memory_storage,
+        )
     return _preflight_existing_studies(
         claimed, cleanup_report=cleanup_report, from_phase=from_phase
     )
@@ -203,7 +221,7 @@ def _preflight_existing_studies(
             errors.append(exc)
         else:
             studies[phase.name] = (*studies.get(phase.name, ()), study)
-    _refresh_recovered_trials_csv(loaded, experiment)
+    _refresh_recovered_trials_csv(loaded, experiment, settled=report.settled_studies.values())
     # An unreadable tracker leaves finished training pending. Until it answers, neither the
     # retry ceiling nor the need for a trainer is known, and the run reports pending evidence.
     if not report.unreadable_evidence:
