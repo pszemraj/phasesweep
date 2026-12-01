@@ -47,6 +47,7 @@ from phasesweep.engine.optuna import (
     _draw_positions,
     _finished_trial_count,
     _measured_draw_count,
+    _measured_draw_positions,
     _trial_count_state,
     _trial_run_state,
 )
@@ -981,11 +982,7 @@ def _rerun_sources(
     if not sources:
         return []
     positions = _draw_positions(trials)
-    measured = {
-        positions[trial.number]
-        for trial in trials
-        if trial.state == optuna.trial.TrialState.COMPLETE or trial.number in assumed_complete
-    }
+    measured = _measured_draw_positions(trials, assumed_complete=assumed_complete)
     return sorted(
         (trial for trial in sources if positions[trial.number] not in measured),
         key=lambda trial: trial.number,

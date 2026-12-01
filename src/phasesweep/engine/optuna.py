@@ -175,31 +175,31 @@ def _measured_trial_count(trials: Iterable[optuna.trial.FrozenTrial]) -> int:
     return sum(1 for trial in trials if trial.state == optuna.trial.TrialState.COMPLETE)
 
 
-def _measured_draw_count(
-    trials: Sequence[optuna.trial.FrozenTrial],
-    *,
-    excluded: Collection[int] = (),
-    assumed_complete: Collection[int] = (),
-) -> int:
+def _measured_draw_positions(
+    trials: Sequence[optuna.trial.FrozenTrial], *, assumed_complete: Collection[int] = ()
+) -> set[int]:
+    """Return the draw positions already measured, even if a reread recovered several attempts.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
+    :param Collection[int] assumed_complete: Unread trial numbers counted as COMPLETE, because
+        re-reading their evidence may measure their draws.
+    :return set[int]: Draw positions that have a COMPLETE trial, feasible or not.
+    """
+    positions = _draw_positions(trials)
+    return {
+        positions[trial.number]
+        for trial in trials
+        if trial.state == optuna.trial.TrialState.COMPLETE or trial.number in assumed_complete
+    }
+
+
+def _measured_draw_count(trials: Sequence[optuna.trial.FrozenTrial]) -> int:
     """Count draws already measured, even if a reread recovered several attempts per draw.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :param Collection[int] excluded: Trial numbers still awaiting a measurement verdict.
-    :param Collection[int] assumed_complete: Trial numbers counted as COMPLETE to bound the
-        capacity left after re-reading their evidence.
     :return int: Distinct draw positions that have a COMPLETE trial, feasible or not.
     """
-    positions = _draw_positions(trials)
-    return len(
-        {
-            positions[trial.number]
-            for trial in trials
-            if trial.number not in excluded
-            and (
-                trial.state == optuna.trial.TrialState.COMPLETE or trial.number in assumed_complete
-            )
-        }
-    )
+    return len(_measured_draw_positions(trials))
 
 
 def _any_trial_timed_out(trials: Iterable[optuna.trial.FrozenTrial]) -> bool:
