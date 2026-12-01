@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Protocol
 from phasesweep.runtime.files import private_atomic_write_text
 from phasesweep.runtime.json import (
     JsonObject,
-    JsonValue,
     json_integer,
     json_number,
     json_number_map,
@@ -984,19 +983,6 @@ def _projection(value: object) -> Projection:
     }
 
 
-def _earlier_bindings(request: JsonObject) -> list[JsonValue]:
-    """Return a capture request's list of earlier run bindings, before each is validated.
-
-    :param JsonObject request: Trusted capture request.
-    :raises ValueError: The request carries no list of earlier bindings.
-    :return list[JsonValue]: The undecoded bindings, oldest first.
-    """
-    earlier = request["earlier"]
-    if not isinstance(earlier, list):
-        raise ValueError("MLflow capture request lacks its earlier run bindings.")
-    return earlier
-
-
 def _dispatch(request: JsonObject) -> JsonObject:
     """Dispatch trusted controller requests using public MLflow APIs.
 
@@ -1039,6 +1025,9 @@ def _dispatch(request: JsonObject) -> JsonObject:
         )
         return json_object(found)
     if action == "capture":
+        earlier = request["earlier"]
+        if not isinstance(earlier, list):
+            raise ValueError("MLflow capture request lacks its earlier run bindings.")
         return _capture(
             client,
             {
@@ -1047,7 +1036,7 @@ def _dispatch(request: JsonObject) -> JsonObject:
                 "binding": (
                     None if request["binding"] is None else validate_binding(request["binding"])
                 ),
-                "earlier": [validate_binding(item) for item in _earlier_bindings(request)],
+                "earlier": [validate_binding(item) for item in earlier],
                 "query": parse_query(request["query"]),
                 "timeout_at": json_number(request, "timeout_at"),
             },
