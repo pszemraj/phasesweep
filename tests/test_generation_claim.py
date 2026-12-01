@@ -18,6 +18,7 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
+    PublicationAccessError,
     PublicationCommitError,
     PublicationIntegrityError,
     StudyFingerprintMismatchError,
@@ -270,6 +271,24 @@ def test_a_replay_publishes_a_generation_when_nothing_is_published(
     assert published_generation_id(experiment) == replayed
     assert read_status(experiment)["current_generation_id"] == replayed
     assert generation_ops._publication_holds(experiment, winners) == replayed
+
+
+def test_an_unreadable_generation_keeps_its_restore_step_at_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read-back the user may not perform asks for the permission, not for a rerun."""
+    experiment = _two_phases(tmp_path)
+
+    def unreadable(*_args: object, **_kwargs: object) -> None:
+        raise PublicationAccessError("The summary is not readable as this user.")
+
+    monkeypatch.setattr(validation_ops, "_validate_generation", unreadable)
+    with pytest.raises(PublicationAccessError) as denied:
+        run_experiment(experiment)
+
+    assert str(denied.value) == "The summary is not readable as this user."
+    assert denied.value.action is OperatorAction.RESTORE_TREE
+    assert not _last_successful_generation_path(experiment).exists()
 
 
 @pytest.mark.parametrize(

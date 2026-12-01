@@ -21,7 +21,6 @@ import phasesweep.engine.publication_validation as validation_ops
 from phasesweep._metadata import __version__
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import (
-    PublicationAccessError,
     PublicationCommitError,
     PublicationIntegrityError,
     RunRequestError,
@@ -345,7 +344,9 @@ def _publish_generation(
         try:
             try:
                 publication = validation_ops._validate_generation(experiment, generation_id)
-            except (PublicationIntegrityError, PublicationAccessError) as exc:
+            except PublicationIntegrityError as exc:
+                # An access failure keeps its own restore step: no rerun publishes until the
+                # permission is back.
                 raise PublicationCommitError(
                     f"{as_sentence(exc)} The last-success pointer was not advanced, so any previous "
                     "publication still stands; rerunning the same command publishes again.",
