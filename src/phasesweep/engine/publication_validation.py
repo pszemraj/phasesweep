@@ -26,7 +26,6 @@ from phasesweep.engine.provenance import (
 from phasesweep.engine.repeats import RepeatsRecord, _check_repeats_axis, _validate_repeats_block
 from phasesweep.engine.state import (
     _GENERATION_FILE_FILENAMES,
-    _MANIFEST_GENERATION_FILE_KINDS,
     GENERATION_CONFIG_SNAPSHOT_FILENAME,
     WinnerSource,
     _parse_winner_source,
@@ -234,7 +233,7 @@ def _validate_generation_manifest(
         if not isinstance(entry, Mapping) or not isinstance(entry.get("sha256"), str):
             raise _fail("summary artifact entry is malformed")
         kind = entry.get("kind")
-        if kind in _MANIFEST_GENERATION_FILE_KINDS:
+        if kind in _GENERATION_FILE_FILENAMES:
             if entry.get("path") != _GENERATION_FILE_FILENAMES[str(kind)]:
                 raise _fail(f"{kind} manifest entry names an unexpected path")
             if str(kind) in listed_files:
@@ -447,7 +446,7 @@ def _validate_generation_provenance_files(
     for kind, filename in _GENERATION_FILE_FILENAMES.items():
         if (generation_dir / filename).is_file() and kind not in listed_files:
             raise fail(f"namespace contains an unlisted {kind} artifact")
-    if set(listed_files) != _MANIFEST_GENERATION_FILE_KINDS:
+    if set(listed_files) != set(_GENERATION_FILE_FILENAMES):
         raise fail("summary does not list the complete generation provenance record")
 
     contents: dict[str, bytes] = {}

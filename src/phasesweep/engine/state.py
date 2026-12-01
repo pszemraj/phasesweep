@@ -30,8 +30,6 @@ if TYPE_CHECKING:
 
 WinnerSourceKind = Literal["phase_trial"]
 
-WINNER_SOURCE_KINDS: tuple[WinnerSourceKind, ...] = ("phase_trial",)
-
 PublicationState = Literal["ok", "absent", "failed", "permission_denied"]
 """Verdict on a last-success pointer, including inaccessible validation evidence."""
 
@@ -90,9 +88,7 @@ def _parse_winner_source(data: object, *, expected_phase: str) -> WinnerSource:
     """
     if not isinstance(data, Mapping):
         raise ValueError("no valid winner_source; refusing ambiguous provenance")
-    raw_kind = data.get("kind")
-    kind = next((known for known in WINNER_SOURCE_KINDS if known == raw_kind), None)
-    if kind is None:
+    if data.get("kind") != "phase_trial":
         raise ValueError("invalid winner_source kind")
     fields = {"kind", "phase", "trial_number", "generation_id", "attempt_id"}
     if set(data) != fields:
@@ -118,7 +114,7 @@ def _parse_winner_source(data: object, *, expected_phase: str) -> WinnerSource:
     if not isinstance(attempt_id, str) or not attempt_id:
         raise ValueError("invalid winner_source attempt_id")
     return WinnerSource(
-        kind=kind,
+        kind="phase_trial",
         phase=phase,
         trial_number=trial_number,
         generation_id=generation_id,
@@ -227,13 +223,7 @@ class PhaseCounts:
 
         :return int: Trials in a state of :data:`FINISHED_TRIAL_STATES`.
         """
-        by_state: dict[TrialStateName, int] = {
-            "COMPLETE": self.complete,
-            "INFEASIBLE": self.infeasible,
-            "FAIL": self.failed,
-            "INTERRUPTED": self.interrupted,
-        }
-        return sum(by_state[state] for state in FINISHED_TRIAL_STATES)
+        return self.complete + self.infeasible + self.failed
 
 
 TRIAL_DIR_ATTR = "phasesweep_trial_dir"
@@ -349,22 +339,6 @@ class PhaseIdentityRecord(TypedDict):
     search_spaces: list[SearchSpaceEntry]
 
 
-def _parsed_search_space_entry(value: object, *, previous: int | None) -> SearchSpaceEntry:
-    """Parse one recorded search-space entry.
-
-    :param object value: Decoded entry.
-    :param int | None previous: The previous entry's ``first_position``, or None for the first.
-    :raises ValueError: The entry is malformed, or its position does not follow the previous one.
-    :return SearchSpaceEntry: The entry.
-    """
-    if not isinstance(value, dict) or set(value) != {"search_space", "first_position"}:
-        raise ValueError("a search-space entry needs exactly search_space and first_position")
-    position = value["first_position"]
-    if type(position) is not int or (position != 0 if previous is None else position < previous):
-        raise ValueError(f"first_position {position!r} does not follow {previous!r}")
-    return {"search_space": json_object(value["search_space"]), "first_position": position}
-
-
 def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
     """Read the identity a phase's study was bound to.
 
@@ -372,17 +346,7 @@ def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
     :raises StudySchemaMismatchError: The recorded identity is malformed.
     :return PhaseIdentityRecord | None: The record, or None when the study has none yet.
     """
-    return _parsed_phase_identity(study.user_attrs.get(PHASE_IDENTITY_ATTR), study.study_name)
-
-
-def _parsed_phase_identity(value: object, study_name: str) -> PhaseIdentityRecord | None:
-    """Parse a study's recorded identity.
-
-    :param object value: Stored identity record, or None.
-    :param str study_name: Study named in a schema refusal.
-    :raises StudySchemaMismatchError: The identity is malformed.
-    :return PhaseIdentityRecord | None: The identity, or None when absent.
-    """
+    value = study.user_attrs.get(PHASE_IDENTITY_ATTR)
     if value is None:
         return None
     try:
@@ -400,7 +364,18 @@ def _parsed_phase_identity(value: object, study_name: str) -> PhaseIdentityRecor
         parsed: list[SearchSpaceEntry] = []
         for entry in entries:
             previous = parsed[-1]["first_position"] if parsed else None
-            parsed.append(_parsed_search_space_entry(entry, previous=previous))
+            if not isinstance(entry, dict) or set(entry) != {"search_space", "first_position"}:
+                raise ValueError(
+                    "a search-space entry needs exactly search_space and first_position"
+                )
+            position = entry["first_position"]
+            if type(position) is not int or (
+                position != 0 if previous is None else position < previous
+            ):
+                raise ValueError(f"first_position {position!r} does not follow {previous!r}")
+            parsed.append(
+                {"search_space": json_object(entry["search_space"]), "first_position": position}
+            )
         return {
             "schema_version": PHASE_IDENTITY_SCHEMA_VERSION,
             "fingerprint": fingerprint,
@@ -409,7 +384,7 @@ def _parsed_phase_identity(value: object, study_name: str) -> PhaseIdentityRecor
         }
     except (KeyError, ValueError) as exc:
         raise StudySchemaMismatchError(
-            f"Study {study_name!r} has a malformed {PHASE_IDENTITY_ATTR!r} record: {exc}."
+            f"Study {study.study_name!r} has a malformed {PHASE_IDENTITY_ATTR!r} record: {exc}."
         ) from exc
 
 
@@ -466,33 +441,6 @@ class _ParsedTrialOutcome:
     policy: str | None
     abort: JsonObject | None
     """The phase abort this outcome tripped, recorded with the outcome itself."""
-
-
-def _valid_abort_record(value: object, *, sequence: int) -> bool:
-    """Return whether the abort record stored with an outcome is well formed.
-
-    :param object value: Raw abort record carried by a terminal outcome.
-    :param int sequence: Completion sequence of the outcome that carries it.
-    :return bool: Whether the record names that sequence, a positive trial
-        target, and a non-empty policy and cause.
-    """
-    if not isinstance(value, dict):
-        return False
-    completion_sequence = value.get("completion_sequence")
-    trial_target = value.get("trial_target")
-    policy = value.get("policy")
-    cause = value.get("cause")
-    return (
-        value.get("schema_version") == ABORT_RECORD_SCHEMA_VERSION
-        and type(completion_sequence) is int
-        and completion_sequence == sequence
-        and type(trial_target) is int
-        and trial_target >= 1
-        and isinstance(policy, str)
-        and bool(policy)
-        and isinstance(cause, str)
-        and bool(cause)
-    )
 
 
 def _trial_outcome_payload(
@@ -561,7 +509,19 @@ def _parsed_trial_outcome(value: object) -> _ParsedTrialOutcome | None:
         )
         or (
             abort is not None
-            and (outcome == "interrupted" or not _valid_abort_record(abort, sequence=sequence))
+            and (
+                outcome == "interrupted"
+                or not isinstance(abort, dict)
+                or abort.get("schema_version") != ABORT_RECORD_SCHEMA_VERSION
+                or type(abort.get("completion_sequence")) is not int
+                or abort["completion_sequence"] != sequence
+                or type(trial_target := abort.get("trial_target")) is not int
+                or trial_target < 1
+                or not isinstance(abort_policy := abort.get("policy"), str)
+                or not abort_policy
+                or not isinstance(abort_cause := abort.get("cause"), str)
+                or not abort_cause
+            )
         )
     ):
         return None
@@ -893,4 +853,3 @@ _GENERATION_FILE_FILENAMES = {
     "config_snapshot": GENERATION_CONFIG_SNAPSHOT_FILENAME,
     "reproducibility": GENERATION_REPRODUCIBILITY_FILENAME,
 }
-_MANIFEST_GENERATION_FILE_KINDS = frozenset(_GENERATION_FILE_FILENAMES)
