@@ -493,12 +493,9 @@ class RunStore:
 
     @contextlib.contextmanager
     def transition_lock(self, handle: RunHandle | str) -> Iterator[None]:
-        """Serialize cancellation markers with confirmed recovery for one run.
+        """Serialize cancellation markers with confirmed recovery for one run, across processes.
 
-        The lock is shared across MCP servers and the operator CLI. Cancellation
-        holds it only while rereading state and writing its marker; recovery
-        holds it until cleanup evidence, terminal results, and marker removal
-        have all been persisted. Only writers take it: deriving state never does.
+        Only writers take it; deriving state never does.
 
         :param RunHandle | str handle: Run or run id whose cleanup transition is protected.
         :return Iterator[None]: Context manager holding the lock until exit.
@@ -961,18 +958,8 @@ class RunStore:
     def observe(self, handle: RunHandle, *, view: RunnerView | None = None) -> RunObservation:
         """Read and classify one run without mutating its persisted evidence.
 
-        Finalized return codes determine terminal state independently of snapshot capture.
-        A dead or unverifiable runner without terminal evidence stays running until
-        recovery reconciles its trial cleanup.
-
-        A valid uncertainty marker reserves capacity unless terminal cleanup
-        or an ended boot supersedes it. An ended boot settles processes but
-        leaves explicit uncertain trial cleanup subject to reconciliation.
-        Pending snapshots reserve capacity until finalization; only a dead
-        runner makes that pending state require operator recovery.
-
-        Only an ``unobservable`` runner's heartbeat is read, and its staleness
-        changes neither the state nor any recovery requirement.
+        A dead or unverifiable runner without terminal evidence stays running until recovery
+        reconciles its cleanup, so its capacity stays reserved.
 
         :param RunHandle handle: Run whose state and recovery facts are needed.
         :param RunnerView | None view: Runner visibility already derived for this decision.

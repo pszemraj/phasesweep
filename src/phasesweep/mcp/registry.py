@@ -1,12 +1,7 @@
 """Load an operator-authored experiment catalog.
 
-Experiment IDs map to validated configs and absolute paths resolved at load. A server
-starts through :meth:`Registry.load` with ``collect_errors=True``, so an invalid entry
-fails alone: the entries that load are served, the failed ones are kept in
-:attr:`Registry.failures`, and launches stay refused until every entry validates. A
-running server rereads the catalog the same way when the catalog file or a listed config
-changes on disk, or while any entry has failed, and serves the reread only when every
-entry loads. Every entry error carries the fix ``phasesweep mcp check`` prints for it.
+An invalid entry fails alone and is kept in :attr:`Registry.failures`; launches stay
+refused until every entry validates.
 """
 
 from __future__ import annotations
@@ -450,10 +445,7 @@ def _claim_catalog_entry_identity(
 class CatalogCheckEntry:
     """Operator-facing validation verdict for one catalog entry.
 
-    ``trainer_cwd`` is the resolved directory the entry's trainer starts in: its
-    ``execution.cwd``, or the entry's runner ``cwd`` when that is unset. It is set for
-    entries that loaded. ``actions`` lists what the entry's ``allow`` block grants,
-    declared the same way for an entry that failed to load, whose catalog file still parsed.
+    ``trainer_cwd`` is set only for an entry that loaded; ``actions`` is set for every entry.
     """
 
     experiment_id: str
@@ -689,10 +681,8 @@ class Registry:
     def unchanged_on_disk(self) -> bool:
         """Whether the catalog file and every config it lists still hold the loaded bytes.
 
-        A file that can no longer be read counts as changed, so a reload reports why. A
-        registry with failed entries is never unchanged: a failed entry's config is not
-        hashed, and a fix that changes no file, such as creating a missing ``cwd``
-        directory, must still be noticed.
+        A registry with failed entries is never unchanged, so a fix that changes no file,
+        such as creating a missing ``cwd``, is still noticed.
 
         :return bool: True when every entry loaded and no current digest differs from the
             one recorded at load.

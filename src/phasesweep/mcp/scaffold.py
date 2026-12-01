@@ -1,9 +1,7 @@
 """Catalog scaffolding for ``phasesweep mcp init-catalog``.
 
-Builds an annotated MCP catalog from existing experiment
-configs: absolute ``state_dir`` outside the project, one read-only entry per
-config, ``visible_params: none``, and no ``allow`` block - side effects stay a
-deliberate operator edit. Operator-facing: rendered output contains real paths.
+Each config gets a read-only entry with ``visible_params: none`` and no ``allow`` block, so
+side effects stay a deliberate operator edit.
 """
 
 from __future__ import annotations

@@ -108,14 +108,7 @@ def runner_stop_step(run_id: str, pid: int | None) -> str:
 
 
 class CatalogError(Exception):
-    """Catalog could not be loaded or validated. Operator-facing.
-
-    A catalog-level error (unreadable or malformed catalog, unusable ``state_dir``,
-    unsupported host) is fatal at startup. An entry error fails only that entry: the
-    server starts on the entries that load and refuses launches, and a running server
-    that cannot reload an edited catalog keeps serving reads from the last valid one and
-    refuses launches.
-    """
+    """Catalog could not be loaded or validated; an entry error fails only that entry."""
 
     def __init__(self, message: str, *, suggestion: str | None = None) -> None:
         """Create an operator-facing catalog error.

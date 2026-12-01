@@ -616,16 +616,10 @@ def _publication_recovery_action(
 def _load_recovery_studies(
     config: Experiment, needs: _RecoveryNeeds, *, confirm: bool = False
 ) -> tuple[ValidatedLedger, dict[str, tuple[optuna.Study, ...]]]:
-    """Validate study ownership and load phases needed for trial cleanup recovery.
+    """Validate study ownership, then load every study of each phase for trial cleanup.
 
-    Validate before opening or writing. Confirmed recovery holds the experiment lock and
-    repairs an incomplete final journal record; inspection leaves it unchanged. Reject
-    studies bound to another artifact root and leave unclaimed studies unclaimed. Every study
-    of each phase is loaded, whatever values its parents' winners addressed it by, since the
-    run may have left a trial RUNNING in any of them.
-
-    When ownership storage was unavailable, verify published phase history before treating
-    the run as owning no trials. Preserve engine refusal messages and remediation.
+    Every study is loaded, whatever its parents' winners addressed it by, since the run may
+    have left a trial RUNNING in any of them.
 
     :param Experiment config: Experiment defining phase names and storage locations.
     :param _RecoveryNeeds needs: Recovery decisions that may require published-history checks.
@@ -702,13 +696,10 @@ def _recover_trial_evidence(
     *,
     confirm: bool,
 ) -> _CleanupEvidence:
-    """Collect attributable cleanup evidence, optionally reconciling attempts and trials.
+    """Collect attributable cleanup evidence, reconciling attempts and trials when confirmed.
 
-    When cleanup is needed, both modes read run, registry, tracking-receipt, and study evidence
-    through the same cleanup helpers. Confirmed recovery lets them signal and write; preflight
-    only validates and does not persist the collected run evidence.
-    A pending publication snapshot can precede MLflow uploads, so recover its run's tracking
-    operations before finalizing the snapshot that holds its slot.
+    A pending publication snapshot can precede MLflow uploads, so its run's tracking
+    operations are recovered before the snapshot that holds its slot is finalized.
 
     :param RunStore store: Existing run store containing prior cleanup evidence and attempt IDs.
     :param RunHandle handle: Durable handle for the run being recovered.
