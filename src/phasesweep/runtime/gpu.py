@@ -377,11 +377,11 @@ def _require_distinct_whole_node_devices(requested: list[str], bound: list[GpuDe
     Exact repeats, empty tokens and shared bound identities count as collapses.
 
     :param list[str] requested: Stripped device tokens exactly as configured.
-    :param list[GpuDevice] bound: Normalized devices with lock identities bound, not deduplicated.
+    :param list[GpuDevice] bound: One bound device per nonempty requested token, in order.
     :raises GpuConfigurationError: The tokens name fewer distinct GPUs than the world size.
     """
-    mig_devices = [device for device in bound if device.lock_identity[:4].upper() == "MIG-"]
-    if mig_devices and len(bound) > 1:
+    identities = {device.lock_identity for device in bound}
+    if len(identities) > 1 and any(identity[:4].upper() == "MIG-" for identity in identities):
         raise GpuConfigurationError(
             "gpu_policy='whole_node' cannot declare a multi-device world containing MIG tokens.",
             remediation="Configure exactly one MIG token, or use full-GPU tokens.",
@@ -389,15 +389,13 @@ def _require_distinct_whole_node_devices(requested: list[str], bound: list[GpuDe
 
     aliases: list[str] = []
     first_by_identity: dict[str, str] = {}
-    for device in bound:
-        first = first_by_identity.get(device.lock_identity)
-        if first is None:
-            first_by_identity[device.lock_identity] = device.visible_token
-            continue
-        aliases.append(
-            f"{device.visible_token!r} names the same physical GPU as {first!r} "
-            f"(identity {device.lock_identity!r})"
-        )
+    for token, device in zip((token for token in requested if token), bound, strict=True):
+        first = first_by_identity.setdefault(device.lock_identity, token)
+        if first != token:
+            aliases.append(
+                f"{token!r} names the same physical GPU as {first!r} "
+                f"(identity {device.lock_identity!r})"
+            )
     repeats = sorted({token for token in requested if requested.count(token) > 1})
     effective = len(first_by_identity)
     if effective == len(requested):
@@ -502,13 +500,10 @@ class GpuPool:
         # Explicit configuration always wins, even at n_jobs==1.
         explicit = explicit_ids if explicit_ids is not None else explicit_devices
         if explicit is not None:
-            bound = _bind_lock_identities(_normalize_devices(explicit))
+            requested = [str(token).strip() for token in explicit]
+            bound = _bind_lock_identities([GpuDevice(token) for token in requested if token])
             if policy == "whole_node":
-                # Only the probed inventory exposes physical aliases. Reject a smaller world
-                # than the declared whole-node device count.
-                _require_distinct_whole_node_devices(
-                    [str(token).strip() for token in explicit], bound
-                )
+                _require_distinct_whole_node_devices(requested, bound)
             devices = _dedupe_by_lock_identity(bound)
             _log_pool_size(n_jobs, [device.visible_token for device in devices], "configured")
             return cls(devices=devices, whole_node=policy == "whole_node")
@@ -534,7 +529,7 @@ class GpuPool:
                 user_cvd = ""
         else:
             detected_ids, detected_uuid_map = _detect_gpu_inventory()
-            devices = _normalize_devices(detected_ids)
+            devices = [GpuDevice(str(index)) for index in detected_ids]
         if user_cvd is not None and not devices and not _is_cuda_disable_value(user_cvd):
             if not ambient_cvd:
                 raise GpuConfigurationError(
@@ -769,29 +764,12 @@ def _wake_live_pools() -> None:
 register_shutdown_waker(_wake_live_pools)
 
 
-def _normalize_devices(tokens: Iterable[int | str]) -> list[GpuDevice]:
-    """Deduplicate non-empty CUDA device tokens while preserving order.
-
-    :param Iterable[int | str] tokens: CUDA device tokens to normalize and deduplicate.
-    :return list[GpuDevice]: Unique non-empty devices in their original order.
-    """
-    devices: list[GpuDevice] = []
-    seen: set[str] = set()
-    for raw in tokens:
-        token = str(raw).strip()
-        if not token or token in seen:
-            continue
-        seen.add(token)
-        devices.append(GpuDevice(token))
-    return devices
-
-
 def _devices_from_cuda_visible_devices(value: str) -> list[GpuDevice]:
     """Parse CUDA_VISIBLE_DEVICES as opaque tokens.
 
     :param str value: Comma-separated CUDA visibility value to parse.
     :raises GpuConfigurationError: If ``-1`` is mixed with visible device tokens.
-    :return list[GpuDevice]: Parsed, deduplicated devices, or an empty list for ``-1``.
+    :return list[GpuDevice]: One device per token, in order, or an empty list for ``-1``.
     """
     raw = _cvd_tokens(value)
     if raw == ["-1"]:
@@ -800,7 +778,7 @@ def _devices_from_cuda_visible_devices(value: str) -> list[GpuDevice]:
         raise GpuConfigurationError(
             "CUDA_VISIBLE_DEVICES=-1 cannot be mixed with visible device tokens."
         )
-    return _normalize_devices(raw)
+    return [GpuDevice(token) for token in raw]
 
 
 def _cvd_tokens(value: str) -> list[str]:

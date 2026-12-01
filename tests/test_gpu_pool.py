@@ -1227,3 +1227,17 @@ def test_single_per_trial_still_dedupes_aliased_tokens_with_a_warning(monkeypatc
 
     assert [device.visible_token for device in pool._devices] == ["0"]
     assert any("same physical GPU" in record.message for record in caplog.records)
+
+
+def test_single_per_trial_leases_a_repeated_gpu_id_once_with_a_warning(monkeypatch, caplog) -> None:
+    """A repeated index is the same physical GPU, deduped by lock identity and said so."""
+    uuid_map = {"0": "GPU-aaa11111", "1": "GPU-bbb22222"}
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], uuid_map))
+
+    with caplog.at_level(logging.WARNING, logger="phasesweep.runtime.gpu"):
+        pool = GpuPool.create(n_jobs=2, explicit_ids=[0, 0, 1])
+
+    assert [device.visible_token for device in pool._devices] == ["0", "1"]
+    assert [record.message for record in caplog.records] == [
+        "CUDA device token '0' names the same physical GPU as '0'; leasing it once."
+    ]
