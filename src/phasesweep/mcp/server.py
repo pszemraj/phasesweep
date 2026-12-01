@@ -17,9 +17,9 @@ import json
 import logging
 import sys
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Annotated, Any, Literal, NoReturn, TypeVar
+from typing import Annotated, Literal, NoReturn, ParamSpec, TypeVar, overload
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -659,7 +659,7 @@ class WinnerPhasePayload(_ToolPayload):
             "over every member of the winning group, not any single trial's value."
         )
     )
-    params: dict[str, Any] = Field(
+    params: dict[str, object] = Field(
         description=(
             "Sampled winning hyperparameters only; fixed/inherited overrides are omitted. "
             "Values may be redacted by catalog visible_params policy."
@@ -798,7 +798,8 @@ class CancelRunResult(_ToolPayload):
     )
 
 
-F = TypeVar("F", bound=Callable[..., Any])
+P = ParamSpec("P")
+R = TypeVar("R")
 
 
 def _raise_safe_tool_error(tool_name: str, exc: Exception) -> NoReturn:
@@ -820,38 +821,50 @@ def _raise_safe_tool_error(tool_name: str, exc: Exception) -> NoReturn:
     ) from None
 
 
-def _safe_tool(fn: F) -> F:
+@overload
+def _safe_tool(
+    fn: Callable[P, Coroutine[object, object, R]],
+) -> Callable[P, Coroutine[object, object, R]]: ...
+
+
+@overload
+def _safe_tool(fn: Callable[P, R]) -> Callable[P, R]: ...
+
+
+def _safe_tool(fn: Callable[P, object]) -> Callable[P, object]:
     """Wrap tools with redacted ``ValueError`` failures while preserving their signatures.
 
     Known tool failures retain their safe messages. Unexpected exceptions are logged and
     replaced with a generic error; FastMCP returns either as ``isError`` text.
 
-    :param F fn: Tool implementation to wrap.
-    :return F: Wrapped function that raises only safe tool errors.
+    :param Callable[P, object] fn: Tool implementation to wrap, synchronous or async.
+    :return Callable[P, object]: Wrapped function of the same kind and signature that
+        raises only safe tool errors.
     """
     if inspect.iscoroutinefunction(fn):
 
         @functools.wraps(fn)
-        async def async_wrapper(*args: object, **kwargs: object) -> object:
+        async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> object:
             """Invoke an async tool and redact any exception.
 
-            :param object args: Positional arguments passed through to the wrapped tool.
-            :param object kwargs: Keyword arguments passed through to the wrapped tool.
+            :param P.args args: Positional arguments passed through to the wrapped tool.
+            :param P.kwargs kwargs: Keyword arguments passed through to the wrapped tool.
             :return object: Awaited tool result.
             """
             try:
-                return await fn(*args, **kwargs)
+                result: object = await fn(*args, **kwargs)
             except Exception as exc:
                 _raise_safe_tool_error(fn.__name__, exc)
+            return result
 
-        return async_wrapper  # type: ignore[return-value]
+        return async_wrapper
 
     @functools.wraps(fn)
-    def sync_wrapper(*args: object, **kwargs: object) -> object:
+    def sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> object:
         """Invoke a synchronous tool and redact any exception.
 
-        :param object args: Positional arguments passed through to the wrapped tool.
-        :param object kwargs: Keyword arguments passed through to the wrapped tool.
+        :param P.args args: Positional arguments passed through to the wrapped tool.
+        :param P.kwargs kwargs: Keyword arguments passed through to the wrapped tool.
         :return object: Wrapped tool result.
         """
         try:
@@ -859,7 +872,7 @@ def _safe_tool(fn: F) -> F:
         except Exception as exc:
             _raise_safe_tool_error(fn.__name__, exc)
 
-    return sync_wrapper  # type: ignore[return-value]
+    return sync_wrapper
 
 
 def _tool_annotations(
@@ -890,10 +903,12 @@ def _tool_annotations(
     )
 
 
-def _strict_tool_inputs(mcp: Any) -> None:
+def _strict_tool_inputs(mcp: FastMCP) -> None:
     """Make FastMCP's generated argument models reject undeclared keys.
 
     Uses pinned SDK metadata; startup verification rejects incompatible schemas.
+
+    :param FastMCP mcp: Configured FastMCP server whose registered tools are tightened.
     """
     for tool in mcp._tool_manager.list_tools():
         arg_model = tool.fn_metadata.arg_model
@@ -904,10 +919,10 @@ def _strict_tool_inputs(mcp: Any) -> None:
     _verify_strict_tool_inputs(mcp)
 
 
-def _verify_strict_tool_inputs(mcp: Any) -> None:
+def _verify_strict_tool_inputs(mcp: FastMCP) -> None:
     """Fail startup if FastMCP internals did not keep the strict schemas.
 
-    :param Any mcp: Configured FastMCP server whose registered tools are inspected.
+    :param FastMCP mcp: Configured FastMCP server whose registered tools are inspected.
     :raises RuntimeError: If any tool still accepts undeclared input keys or a
         required run-scoped read tool is unregistered.
     """
@@ -915,10 +930,10 @@ def _verify_strict_tool_inputs(mcp: Any) -> None:
         if tool.parameters.get("additionalProperties") is not False:
             raise RuntimeError(f"MCP tool {tool.name!r} accepts undeclared input keys")
     for tool_name in (TOOL_GET_RUN_STATUS, TOOL_GET_RUN_RESULTS):
-        tool = mcp._tool_manager.get_tool(tool_name)
-        if tool is None:
+        registered = mcp._tool_manager.get_tool(tool_name)
+        if registered is None:
             raise RuntimeError(f"MCP tool {tool_name!r} was not registered")
-        if tool.parameters.get("required") != ["run_id"]:
+        if registered.parameters.get("required") != ["run_id"]:
             raise RuntimeError(f"MCP tool {tool_name!r} must require run_id")
 
 
