@@ -32,7 +32,7 @@ from phasesweep.engine.state import (
     _parse_winner_source,
     _validate_observed_block,
 )
-from phasesweep.errors import OTHER_FORMAT_STEP, format_mismatch
+from phasesweep.errors import OTHER_FORMAT_STEP, as_sentence, format_mismatch
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION, PUBLICATION_POINTER_SCHEMA_VERSION
 from phasesweep.runtime.files import file_sha256, read_bytes_below
 from phasesweep.runtime.json import JsonObject, json_object, json_text
@@ -158,7 +158,7 @@ def _invalid(
     :return PublicationIntegrityError: The error.
     """
     return PublicationIntegrityError(
-        f"Generation {generation_id!r} manifest validation failed: {reason}",
+        f"Generation {generation_id!r} manifest validation failed: {as_sentence(reason)}",
         remediation=remediation,
     )
 

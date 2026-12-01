@@ -20,9 +20,15 @@ import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.publication_validation as validation_ops
 from phasesweep._metadata import __version__
 from phasesweep.config.models import Experiment
-from phasesweep.engine.errors import RunRequestError
+from phasesweep.engine.errors import (
+    PublicationAccessError,
+    PublicationCommitError,
+    PublicationIntegrityError,
+    RunRequestError,
+)
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.state import PhaseCounts, Winner
+from phasesweep.errors import OperatorAction, as_sentence
 from phasesweep.formats import PUBLICATION_POINTER_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_create_text
 from phasesweep.runtime.shutdown import absorb_shutdown_signals, signal_name
@@ -337,7 +343,14 @@ def _publish_generation(
     """
     with absorb_shutdown_signals() as absorbed:
         try:
-            publication = validation_ops._validate_generation(experiment, generation_id)
+            try:
+                publication = validation_ops._validate_generation(experiment, generation_id)
+            except (PublicationIntegrityError, PublicationAccessError) as exc:
+                raise PublicationCommitError(
+                    f"{as_sentence(exc)} The last-success pointer was not advanced, so any previous "
+                    "publication still stands; rerunning the same command publishes again.",
+                    action=OperatorAction.RETRY,
+                ) from exc
             _record_superseded_publication(experiment, superseding_id=generation_id)
             if publication_hook is not None:
                 publication_hook.prepare(

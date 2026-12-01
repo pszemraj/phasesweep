@@ -18,6 +18,7 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
+    PublicationCommitError,
     PublicationIntegrityError,
     StudyFingerprintMismatchError,
     TrialTargetRefusedError,
@@ -32,6 +33,7 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.read import experiment_status, read_status
 from phasesweep.engine.run import TerminalReport
+from phasesweep.errors import OperatorAction
 from phasesweep.mcp.redaction import status_payload
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.snapshots import StatusSnapshot
@@ -239,7 +241,7 @@ def test_an_interrupted_launch_free_publication_is_finished_by_the_next_run(
 def test_a_replay_publishes_a_generation_when_nothing_is_published(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Publishing is work: a replay over a failed publication commits a new generation."""
+    """A failed commit asks for a rerun, and the replay that follows commits a new generation."""
     experiment = _two_phases(tmp_path)
     reports: list[TerminalReport] = []
 
@@ -248,11 +250,17 @@ def test_a_replay_publishes_a_generation_when_nothing_is_published(
 
     with monkeypatch.context() as patch:
         patch.setattr(validation_ops, "_validate_generation", refuse)
-        with pytest.raises(PublicationIntegrityError):
+        with pytest.raises(PublicationCommitError) as refused:
             run_experiment(experiment, terminal_callback=reports.append)
+    assert str(refused.value) == (
+        "summary could not be read back. The last-success pointer was not advanced, so any "
+        "previous publication still stands; rerunning the same command publishes again."
+    )
+    assert refused.value.action is OperatorAction.RETRY
     failed = reports[0].generation_id
     record = yaml.safe_load(_generation_record_path(experiment, failed).read_text())
     assert record["state"] == "publication_failed"
+    assert record["error_class"] == "PublicationCommitError"
     assert not _last_successful_generation_path(experiment).exists()
 
     winners = run_experiment(experiment, terminal_callback=reports.append)
