@@ -1,11 +1,4 @@
-"""Query the packaged configuration reference without importing tracker SDKs.
-
-Parse config_reference.yaml into entries for CLI help, typo suggestions,
-validation-error hints, and header notes. Shared blocks, unions of blocks and
-``<<:`` merges are expanded at parse time, so every concrete key path is one
-entry, and the section rules and shared-block descriptions that govern an entry
-are kept for ``explain``.
-"""
+"""Query the packaged config_reference.yaml (help, typo suggestions, error hints) without importing tracker SDKs."""
 
 from __future__ import annotations
 
@@ -40,14 +33,11 @@ _DOC_URL = re.compile(r"https://github\.com/pszemraj/phasesweep/blob/[^/]+/")
 class ReferenceEntry:
     """One documented config key.
 
-    :param str path: Documented path, with ``[]`` after list keys, ``[type=...]`` after
-        a discriminated key whose variant it belongs to, and ``<key>`` for user-chosen map keys.
+    :param str path: Documented path, with ``[]`` after list keys, ``[type=...]`` after a discriminated key whose variant it belongs to, and ``<key>`` for user-chosen map keys.
     :param str signature: The ``type = default`` or ``type (required)`` text after the key.
     :param tuple[str, ...] comments: The comment lines above the entry, without ``#``.
-    :param str section: Title of the reference section the entry sits in; an entry expanded
-        from a shared block takes the section of the key that uses the block.
-    :param tuple[str, ...] blocks: Shared blocks the entry was expanded from, outermost first;
-        empty for a key written out at its own path.
+    :param str section: Title of the reference section the entry sits in; an entry expanded from a shared block takes the section of the key that uses the block.
+    :param tuple[str, ...] blocks: Shared blocks the entry was expanded from, outermost first; empty for a key written out at its own path.
     """
 
     path: str
@@ -61,8 +51,7 @@ class ReferenceEntry:
 class ReferenceRules:
     """Comment lines that govern a group of entries rather than one key.
 
-    :param Literal["section", "block"] kind: ``section`` for the rule block at the head of a
-        reference section, ``block`` for the opening comment of a shared block.
+    :param Literal["section", "block"] kind: ``section`` for the rule block at the head of a reference section, ``block`` for the opening comment of a shared block.
     :param str name: Section title or shared-block name.
     :param tuple[str, ...] lines: The comment lines, without ``#``.
     """
@@ -123,8 +112,7 @@ class Reference:
         """Collect the section rules and shared-block descriptions that govern some entries.
 
         :param Iterable[ReferenceEntry] entries: Entries of this reference, in output order.
-        :return tuple[ReferenceRules, ...]: Each group with lines once, in order of first use:
-            an entry's section first, then its shared blocks from the outermost.
+        :return tuple[ReferenceRules, ...]: Each group with lines once, in order of first use: an entry's section first, then its shared blocks from the outermost.
         """
         groups: list[ReferenceRules] = []
         seen: set[tuple[str, str]] = set()
@@ -144,11 +132,7 @@ class Reference:
 
 
 def plain_path(path: str) -> str:
-    """Normalize a key as a user types it to the dotted form lookups compare.
-
-    Bracket groups (``[]``, ``[0]``, ``[type=json]``) and all-digit segments are
-    dropped, so ``phases[].sampler``, ``phases.sampler`` and ``phases.0.sampler``
-    are one key.
+    """Normalize a key as a user types it to the dotted form lookups compare (``phases[].sampler`` and ``phases.0.sampler`` become ``phases.sampler``).
 
     :param str path: A documented path or a user-typed key.
     :return str: Dotted path without list markers, variant tags or indexes.
@@ -177,11 +161,7 @@ def _indent(line: str) -> int:
 
 
 def _split_blocks(lines: list[str]) -> tuple[list[str], dict[str, _Block]]:
-    """Take the shared-block definitions out of the reference lines.
-
-    A definition is a column-0 line ``Name:`` with a TitleCase name and nothing after
-    the colon. The comment lines directly above it are its opening comment, and the
-    indented lines below it, up to the next non-blank column-0 line, are its body.
+    """Take the shared-block definitions (a column-0 ``Name:`` line, its comment lines above and indented body below) out of the reference lines.
 
     :param list[str] lines: Reference lines.
     :raises ValueError: If a block name repeats or a block has no fields.
@@ -224,8 +204,7 @@ def _used_blocks(signature: str, blocks: dict[str, _Block]) -> list[str]:
 
     :param str signature: Signature text after the key.
     :param dict[str, _Block] blocks: Shared blocks by name.
-    :raises ValueError: If a TitleCase type names no block, a block name appears other than as
-        a whole alternative, or a union names a block that is not a discriminator variant.
+    :raises ValueError: If a TitleCase type names no block, a block name appears other than as a whole alternative, or a union names a block that is not a discriminator variant.
     :return list[str]: Block names in signature order, empty when the type names none.
     """
     head = _TYPE_PART.fullmatch(signature)
@@ -248,17 +227,13 @@ def _expand(
     chain: tuple[str, ...],
     used: set[str],
 ) -> list[tuple[str, tuple[str, ...]]]:
-    """Inline shared blocks at their use sites.
-
-    A key whose signature names blocks gets each block's fields as its children, and a
-    ``<<: Name`` line becomes the block's fields at its own indent.
+    """Inline shared blocks at their use sites: a key naming blocks gets their fields as children, a ``<<: Name`` line becomes them at its own indent.
 
     :param Sequence[str] lines: Reference lines without block definitions.
     :param dict[str, _Block] blocks: Shared blocks by name.
     :param tuple[str, ...] chain: Blocks being expanded around these lines, outermost first.
     :param set[str] used: Collects every block name that is expanded.
-    :raises ValueError: On an unknown or recursive block, a comment directly above a merge,
-        or keys written below a key whose signature names a block.
+    :raises ValueError: On an unknown or recursive block, a comment directly above a merge, or keys written below a key whose signature names a block.
     :return list[tuple[str, tuple[str, ...]]]: Each expanded line with the blocks it came from.
     """
     out: list[tuple[str, tuple[str, ...]]] = []
@@ -295,16 +270,10 @@ def _expand(
 
 
 def _parse(text: str) -> Reference:
-    """Parse reference text into expanded entries and the rule lines that govern them.
-
-    A comment block that directly follows a section banner and ends at a blank line is
-    that section's rules. Comment blocks before the first banner are the header and are
-    read by :func:`_parse_notes` instead.
+    """Parse reference text into expanded entries and the section and block rules that govern them (header comments before the first banner go to :func:`_parse_notes`).
 
     :param str text: Contents of ``config_reference.yaml``.
-    :raises ValueError: If a line is neither blank, a comment nor an entry, a path repeats,
-        a comment block belongs to neither a key nor a section head, or a shared block is
-        unknown, unused or malformed.
+    :raises ValueError: If a line is neither blank, a comment nor an entry, a path repeats, a comment block belongs to neither a key nor a section head, or a shared block is unknown, unused or malformed.
     :return Reference: Entries in file order, with each block's fields at its use sites.
     """
     rest, blocks = _split_blocks(text.splitlines())
@@ -463,8 +432,7 @@ def first_sentence(entry: ReferenceEntry, limit: int | None) -> str:
     """Return the first sentence of an entry's description, shortened to fit a listing.
 
     :param ReferenceEntry entry: A documented key.
-    :param int | None limit: Longest result in characters; a longer sentence is cut at a word
-        boundary and ends in ``...``. None keeps the whole sentence.
+    :param int | None limit: Longest result in characters; a longer sentence is cut at a word boundary and ends in ``...``. None keeps the whole sentence.
     :return str: The first sentence, or an empty string when the entry has no comments.
     """
     if not entry.comments:
@@ -492,8 +460,7 @@ def _display_by_segments() -> dict[tuple[str, ...], str]:
 def _variant_tags() -> dict[tuple[str, ...], frozenset[str]]:
     """Collect the discriminator values the reference documents below each key.
 
-    :return dict[tuple[str, ...], frozenset[str]]: Tag names such as ``json_envelope`` or
-        ``sha256``, keyed by the plain segments of the key they select a variant of.
+    :return dict[tuple[str, ...], frozenset[str]]: Tag names such as ``json_envelope`` or ``sha256``, keyed by the plain segments of the key they select a variant of.
     """
     tags: dict[tuple[str, ...], set[str]] = {}
     for entry in packaged_reference().entries:
@@ -517,12 +484,7 @@ def _matches(entry_segments: tuple[str, ...], query: tuple[str, ...]) -> bool:
 
 
 def lookup(key: str) -> tuple[ReferenceEntry, ...]:
-    """Return the entries for a key and everything documented below it.
-
-    A key that several discriminator variants share, such as ``metric.extractor.path``,
-    returns one entry per variant, each labelled by its ``[type=...]`` path. A
-    ``<key>`` segment in the reference matches a dotted trainer key in the query. An
-    empty key matches every entry.
+    """Return the entries for a key and everything below it: one per ``[type=...]`` variant sharing it, a ``<key>`` segment matching a dotted trainer key, an empty key matching all.
 
     :param str key: A key as the reference or a user spells it.
     :return tuple[ReferenceEntry, ...]: Matching entries in file order, empty when none match.
@@ -549,10 +511,7 @@ def lookup(key: str) -> tuple[ReferenceEntry, ...]:
 
 
 def closest(key: str) -> tuple[str, ...]:
-    """Suggest up to three documented keys for a key that matched nothing.
-
-    Keys that end with the query's segments come first, so a bare ``inherit_env``
-    finds ``execution.inherit_env``; only when none does are misspellings tried.
+    """Suggest up to three documented keys for a key that matched nothing, trying keys ending in its segments (``inherit_env``) before misspellings.
 
     :param str key: The unmatched key as the user typed it.
     :return tuple[str, ...]: Distinct documented keys without variant tags, best first.
@@ -598,11 +557,7 @@ def lookup_or_suggest(key: str) -> tuple[tuple[ReferenceEntry, ...], tuple[str, 
 
 
 def loc_to_path(loc: Sequence[int | str]) -> str | None:
-    """Map a validation error location to the deepest documented key it points into.
-
-    List indexes and discriminator tags are dropped, and a segment below a map of
-    user-chosen keys becomes ``<key>``. The walk stops at the first segment the
-    reference does not document, so an error inside a free-form map points at the map.
+    """Map a validation error location to the deepest documented key it points into, dropping list indexes and tags and stopping at the first undocumented segment.
 
     :param Sequence[int | str] loc: Pydantic ``loc`` of one validation error.
     :return str | None: The documented key as a user types it, or None when no prefix is documented.
