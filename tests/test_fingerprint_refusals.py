@@ -23,8 +23,8 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import (
     _fresh_identity,
+    _identity_payload,
     _phase_fingerprint,
-    _phase_fingerprint_payload,
     _render_changed_values,
     _semantic_payload_digest,
     _stamp_identity,
@@ -182,7 +182,7 @@ def test_stored_payload_hashes_to_the_stored_fingerprint(tmp_path: Path) -> None
     assert stored is not None
     assert stored["fingerprint"] == fingerprint
     assert _semantic_payload_digest(stored["payload"]) == fingerprint
-    assert stored["payload"] == _phase_fingerprint_payload(experiment, phase, {})
+    assert stored["payload"] == _identity_payload(experiment, phase, {})
     assert fingerprint == _phase_fingerprint(experiment, phase, {})
 
 

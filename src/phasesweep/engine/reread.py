@@ -40,7 +40,6 @@ from phasesweep.engine.fingerprints import (
     _identity_payload,
     _identity_record,
     _inherited_values,
-    _judge_identity,
     _judge_record,
     _payload_search_space,
     _recorded_inheritance,
@@ -1601,7 +1600,15 @@ def plan_adoption(
         # cells and draws growth adds; a refused config keeps the recorded identity and the
         # ordinary fingerprint check reports it.
         with contextlib.suppress(StudyFingerprintMismatchError):
-            record = _judge_identity(study, experiment, phase, inherited).record or record
+            judged = _judge_record(
+                record,
+                study.get_trials(deepcopy=False),
+                study.study_name,
+                experiment,
+                phase,
+                inherited,
+            )
+            record = judged.record or record
     if record is None:
         return None
     projections = []

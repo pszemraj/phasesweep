@@ -30,7 +30,7 @@ from phasesweep.engine.fingerprints import (
     CarriesOverrides,
     _inherited_override_payload,
     _inherited_override_suppliers,
-    _judge_identity,
+    _judge_record,
     _local_keys,
     _phase_fingerprint,
     new_study_note,
@@ -62,7 +62,7 @@ from phasesweep.engine.phase import (
 from phasesweep.engine.progress import _log_phase_header
 from phasesweep.engine.reread import AdoptionPlan, plan_adoption
 from phasesweep.engine.selection import PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError
-from phasesweep.engine.state import ATTEMPT_ID_ATTR, Winner
+from phasesweep.engine.state import ATTEMPT_ID_ATTR, Winner, _recorded_identity
 from phasesweep.engine.study_policy import (
     ReachedStudy,
     _accepted_trial_target,
@@ -403,8 +403,11 @@ def _preview_phase(
         and recorded.study is not None
         and recorded.study.get_trials(deepcopy=False)
     ):
-        verdict = _judge_identity(
-            recorded.study,
+        # Judged only: the preview reads a snapshot and records nothing.
+        verdict = _judge_record(
+            _recorded_identity(recorded.study),
+            recorded.study.get_trials(deepcopy=False),
+            recorded.study.study_name,
             experiment,
             phase,
             _inherited_override_payload(phase, inherited_winners),
@@ -728,7 +731,14 @@ def replay_study_names(
                 inherited_winners,
                 study,
                 policy_state=_load_phase_policy_state(study, experiment),
-                phase_fingerprint=_judge_identity(study, experiment, phase, inherited).fingerprint,
+                phase_fingerprint=_judge_record(
+                    _recorded_identity(study),
+                    study.get_trials(deepcopy=False),
+                    study.study_name,
+                    experiment,
+                    phase,
+                    inherited,
+                ).fingerprint,
                 verify_evidence=False,
                 emit_advisories=False,
             )

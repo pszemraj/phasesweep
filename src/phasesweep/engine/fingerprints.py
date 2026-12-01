@@ -162,15 +162,6 @@ def _experiment_reading(experiment: Experiment) -> JsonObject:
     return json_object(json.loads(json.dumps(reading, default=str)))
 
 
-def _semantic_core(experiment: Experiment) -> JsonObject:
-    """Return the experiment-level fields a published result's fingerprint hashes.
-
-    :param Experiment experiment: Experiment whose trainer and reading settings are read.
-    :return JsonObject: :func:`_trainer_core` and :func:`_experiment_reading` together.
-    """
-    return {**_trainer_core(experiment), **_experiment_reading(experiment)}
-
-
 def reading_settings(experiment: Experiment, phase: Phase) -> JsonObject:
     """Return every setting that says how a phase's finished trainer output becomes results.
 
@@ -242,7 +233,8 @@ def _experiment_semantic_fingerprint(
     payload = {
         "fingerprint_schema_version": EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
         "experiment": experiment.experiment,
-        **_semantic_core(experiment),
+        **_trainer_core(experiment),
+        **_experiment_reading(experiment),
         "bounds": selection_bounds(experiment.metric, experiment.constraints),
         "phases": _semantic_phase_plan(experiment.phases[:phase_count]),
     }
@@ -311,18 +303,6 @@ def _semantic_phase_dump(phase: Phase) -> JsonObject:
             else int(platform.machine().lower() in {"arm64", "aarch64"})
         )
     return dump
-
-
-def _identity_phase_dump(phase: Phase) -> JsonObject:
-    """Return what a phase's study identity compares of the phase: its dump without its gates.
-
-    The gates are reading settings (:func:`reading_settings`), which address the study.
-
-    :param Phase phase: Phase whose payload is being built.
-    :return JsonObject: :func:`_semantic_phase_dump` without ``gates``.
-    """
-    dump = {key: value for key, value in _semantic_phase_dump(phase).items() if key != "gates"}
-    return json_object(json.loads(json.dumps(dump, default=str)))
 
 
 class CarriesOverrides(Protocol):
@@ -463,38 +443,10 @@ def addressed_study_names(
     }
 
 
-def _phase_fingerprint_payload(
-    experiment: Experiment,
-    phase: Phase,
-    inherited_winners: dict[str, Winner],
-) -> JsonObject:
-    """Return canonical JSON fields that change the meaning of a trial.
-
-    Run-control fields such as ``n_trials`` are excluded, allowing study top-ups.
-
-    :param Experiment experiment: Experiment supplying command, input format,
-        environment, metric, constraints, and provenance.
-    :param Phase phase: Phase whose run-control keys are excluded.
-    :param dict[str, Winner] inherited_winners: Parent winners whose effective
-        overrides contribute to identity.
-    :return JsonObject: Configured trial semantics normalized to the JSON representation being
-        hashed.
-    """
-    return _identity_payload(
-        experiment,
-        phase,
-        _inherited_override_payload(phase, inherited_winners),
-    )
-
-
 def _identity_payload(
     experiment: Experiment, phase: Phase, inherited: Mapping[str, object]
 ) -> JsonObject:
-    """Return the fingerprint payload of a phase with the given inherited overrides.
-
-    The inherited values and the reading settings address the study (:func:`phase_study_name`),
-    so a study's record always agrees with the config on both; the record keeps them so the
-    study a reading change re-reads from can say what changed.
+    """Return the payload a phase's study fingerprint hashes, given its inherited overrides.
 
     :param Experiment experiment: Experiment supplying the experiment-level semantics.
     :param Phase phase: Phase whose semantic dump the payload holds.
@@ -504,7 +456,10 @@ def _identity_payload(
     payload = {
         "fingerprint_schema_version": FINGERPRINT_SCHEMA_VERSION,
         **_trainer_core(experiment),
-        "phase": _identity_phase_dump(phase),
+        # The gates are reading settings, which the payload keeps under READING_KEY.
+        "phase": {
+            key: value for key, value in _semantic_phase_dump(phase).items() if key != "gates"
+        },
         "inherited_effective_overrides": _inherited_values(phase, inherited),
         READING_KEY: reading_settings(experiment, phase),
     }
@@ -523,17 +478,15 @@ def _phase_fingerprint(
     phase: Phase,
     inherited_winners: dict[str, Winner],
 ) -> str:
-    """Hash the semantic execution context for resume-compatibility checks.
+    """Hash a phase's identity payload under its parents' winners.
 
-    :param Experiment experiment: Experiment forwarded to
-        :func:`_phase_fingerprint_payload`.
+    :param Experiment experiment: Experiment supplying the experiment-level semantics.
     :param Phase phase: Phase being fingerprinted.
-    :param dict[str, Winner] inherited_winners: Parent winners contributing
-        effective overrides to identity.
-    :return str: SHA-256 of the canonical semantic payload.
+    :param dict[str, Winner] inherited_winners: Parent winners supplying inherited overrides.
+    :return str: SHA-256 of the canonical payload.
     """
     return _semantic_payload_digest(
-        _phase_fingerprint_payload(experiment, phase, inherited_winners)
+        _identity_payload(experiment, phase, _inherited_override_payload(phase, inherited_winners))
     )
 
 
@@ -674,25 +627,6 @@ def restore_or_rename_step(phase: Phase, *, recorded: str) -> str:
     return f"Restore {recorded}, or {rename_step(phase.name)}."
 
 
-def _published_inheritance(experiment: Experiment, phase: Phase, keys: Sequence[str]) -> JsonObject:
-    """Read the values the phase's published winner ran under for the given inherited keys.
-
-    :param Experiment experiment: The experiment whose last-success pointer is resolved.
-    :param Phase phase: The phase whose published winner is read.
-    :param Sequence[str] keys: The inherited keys to read.
-    :return JsonObject: The published values by key; empty when no validated publication holds
-        a winner of the phase.
-    """
-    from phasesweep.engine.publication import _resolve_publication_pointer
-
-    published = _resolve_publication_pointer(experiment).validated
-    winner = None if published is None else published.winners.get(phase.name)
-    effective = None if winner is None else winner.payload.get("effective_overrides")
-    if not isinstance(effective, dict):
-        return {}
-    return json_object({key: effective[key] for key in keys if key in effective})
-
-
 def new_study_note(
     experiment: Experiment,
     phase: Phase,
@@ -714,8 +648,24 @@ def new_study_note(
     populated = [trials for trials in populated if trials]
     if not populated:
         return None
+    from phasesweep.engine.publication import _resolve_publication_pointer
+    from phasesweep.engine.read import _latest_parent_overrides
+
     current = _inherited_values(phase, inherited)
-    published = _published_inheritance(experiment, phase, list(current))
+    recorded = _latest_parent_overrides(
+        experiment, _resolve_publication_pointer(experiment), None
+    ).get(phase.name)
+    published = (
+        {}
+        if recorded is None
+        else json_object(
+            {
+                key: recorded.effective_overrides[key]
+                for key in current
+                if key in recorded.effective_overrides
+            }
+        )
+    )
     changes = _changed_payload_keys(published, current)
     if published or not changes:
         change = format_changed_keys(changes) or "different values"
@@ -749,7 +699,7 @@ def _identity_record(
 
 
 def _recorded_inheritance(record: PhaseIdentityRecord) -> JsonObject:
-    """Read the parent values that reached the trainer.
+    """Read the parent values a study's identity records as reaching the trainer.
 
     :param PhaseIdentityRecord record: The study's identity.
     :return JsonObject: The effective inherited override values by key.
@@ -804,7 +754,7 @@ def _verify_fingerprint(
     phase: Phase,
     inherited_winners: dict[str, Winner],
 ) -> str:
-    """Bind the study to the phase's current identity, or refuse the change; see :func:`_judge_identity`.
+    """Bind the study to the phase's current identity, or refuse the change.
 
     :param optuna.Study study: Study being verified or stamped.
     :param Experiment experiment: Current experiment config.
@@ -815,8 +765,14 @@ def _verify_fingerprint(
         changed.
     :return str: Verified current fingerprint.
     """
-    inherited = _inherited_override_payload(phase, inherited_winners)
-    verdict = _judge_identity(study, experiment, phase, inherited)
+    verdict = _judge_record(
+        _recorded_identity(study),
+        study.get_trials(deepcopy=False),
+        study.study_name,
+        experiment,
+        phase,
+        _inherited_override_payload(phase, inherited_winners),
+    )
     if verdict.record is not None:
         if verdict.rebound_from is not None:
             log.warning(
@@ -840,7 +796,7 @@ def _verify_fingerprint(
 
 @dataclass(frozen=True)
 class _IdentityVerdict:
-    """What :func:`_judge_identity` found, and the record a run writes for it."""
+    """What :func:`_judge_record` found, and the record a run writes for it."""
 
     #: The current config's fingerprint.
     fingerprint: str
@@ -852,52 +808,6 @@ class _IdentityVerdict:
     rebound_from: str | None = None
 
 
-def _next_draw_position(trials: Sequence[optuna.trial.FrozenTrial], phase: Phase) -> int:
-    """Return the draw position a search space taking effect now starts at.
-
-    Under repeats it is rounded up to a whole configuration, so every member of a configuration
-    is drawn under one space.
-
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the study.
-    :param Phase phase: Phase whose repeat axis groups positions.
-    :return int: The first position no trial holds, rounded up under repeats.
-    """
-    drawn = len(set(_draw_positions(trials).values()))
-    count = 1 if phase.repeats is None else len(phase.repeats.values)
-    return -(-drawn // count) * count
-
-
-def _judge_identity(
-    study: optuna.Study, experiment: Experiment, phase: Phase, inherited: Mapping[str, object]
-) -> _IdentityVerdict:
-    """Judge the current config against a study's recorded identity, writing nothing.
-
-    A study with no trials takes the current identity outright. A populated one continues when
-    only its ``search_space`` changed and every changed key only gains values
-    (:func:`~phasesweep.engine.growth._search_space_growth`): the record gains an entry that
-    takes effect at the next whole configuration, so every finished trial stands and only new
-    configurations run. A newest entry no trial was drawn under is replaced, or dropped when the
-    config is back to the space before it, so an unused growth never binds the study.
-
-    :param optuna.Study study: The phase's study, live or a read-only snapshot.
-    :param Experiment experiment: Current experiment config.
-    :param Phase phase: Phase the study belongs to.
-    :param Mapping[str, object] inherited: The parent layer.
-    :raises StudyFingerprintMismatchError: The populated study has no recorded identity, or its
-        config changed in a way it cannot continue under; the message names what changed.
-    :raises StudySchemaMismatchError: The recorded identity is malformed.
-    :return _IdentityVerdict: The current fingerprint and the record to write, if any.
-    """
-    return _judge_record(
-        _recorded_identity(study),
-        study.get_trials(deepcopy=False),
-        study.study_name,
-        experiment,
-        phase,
-        inherited,
-    )
-
-
 def _judge_record(
     record: PhaseIdentityRecord | None,
     trials: Sequence[optuna.trial.FrozenTrial],
@@ -906,11 +816,11 @@ def _judge_record(
     phase: Phase,
     inherited: Mapping[str, object],
 ) -> _IdentityVerdict:
-    """Judge the current config against an identity record and the trials it holds.
+    """Judge the current config against an identity record and the trials it covers, writing nothing.
 
-    :func:`_judge_identity` judges a study's own record; a study filled under changed reading
-    settings is judged on its source's record and trials before it is written
-    (:mod:`phasesweep.engine.reread`).
+    A record with no trials takes the current identity. With trials it continues only when
+    ``search_space`` alone changed and every changed key only gains values; the record then
+    gains an entry starting at the next whole configuration.
 
     :param PhaseIdentityRecord | None record: The recorded identity, or ``None``.
     :param Sequence[optuna.trial.FrozenTrial] trials: The trials the record covers.
@@ -939,7 +849,10 @@ def _judge_record(
         # died after recording its trial target but before Optuna created the first trial.
         return _IdentityVerdict(fingerprint, fresh, rebound_from=record["fingerprint"])
     entries = record["search_spaces"]
-    first = _next_draw_position(trials, phase)
+    # A new space starts at the next whole configuration, so a repeat group is drawn under one space.
+    drawn = len(set(_draw_positions(trials).values()))
+    count = 1 if phase.repeats is None else len(phase.repeats.values)
+    first = -(-drawn // count) * count
     base = entries[:-1] if len(entries) > 1 and first <= entries[-1]["first_position"] else entries
     base_payload = _with_search_space(record["payload"], base[-1]["search_space"])
     if base is not entries and _same_value(base_payload, payload):
@@ -1021,7 +934,7 @@ def _verify_recorded_identity(study: optuna.Study, experiment: Experiment, phase
     :param Experiment experiment: Current experiment config.
     :param Phase phase: Phase the study belongs to.
     :raises StudyFingerprintMismatchError: The study's own config differs from the one it
-        recorded in a way it cannot continue under; the refusal :func:`_judge_identity` gives.
+        recorded in a way it cannot continue under.
     """
     record = _recorded_identity(study)
     if (
@@ -1030,7 +943,14 @@ def _verify_recorded_identity(study: optuna.Study, experiment: Experiment, phase
         or not study.get_trials(deepcopy=False)
     ):
         return
-    _judge_identity(study, experiment, phase, _recorded_inheritance(record))
+    _judge_record(
+        record,
+        study.get_trials(deepcopy=False),
+        study.study_name,
+        experiment,
+        phase,
+        _recorded_inheritance(record),
+    )
 
 
 def _growth_refusal(phase: Phase, growth: Mapping[str, _GrowthVerdict]) -> tuple[str, str] | None:
