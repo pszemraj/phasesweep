@@ -270,7 +270,7 @@ def _expand(
 
 
 def _parse(text: str) -> Reference:
-    """Parse reference text into expanded entries and the section and block rules that govern them (header comments before the first banner go to :func:`_parse_notes`).
+    """Parse reference text into expanded entries and the section and block rules that govern them (header comments before the first banner go to :func:`reference_notes`).
 
     :param str text: Contents of ``config_reference.yaml``.
     :raises ValueError: If a line is neither blank, a comment nor an entry, a path repeats, a comment block belongs to neither a key nor a section head, or a shared block is unknown, unused or malformed.
@@ -337,15 +337,15 @@ def _parse(text: str) -> Reference:
     return Reference(tuple(entries), section_rules, block_rules)
 
 
-def _parse_notes(text: str) -> tuple[str, ...]:
-    """Read the second comment block of the reference header as general config notes.
+@functools.cache
+def reference_notes() -> tuple[str, ...]:
+    """Return the packaged reference's general notes: the second comment block of its header.
 
-    :param str text: Contents of ``config_reference.yaml``.
-    :raises ValueError: If the header holds fewer than two comment blocks.
-    :return tuple[str, ...]: The notes, one comment line each, without ``#``.
+    :raises ValueError: If the packaged reference header has no notes block.
+    :return tuple[str, ...]: The notes, one line each without ``#``, in file order.
     """
     blocks: list[list[str]] = [[]]
-    for line in text.splitlines():
+    for line in _reference_text().splitlines():
         stripped = line.strip()
         if not stripped:
             blocks.append([])
@@ -357,16 +357,6 @@ def _parse_notes(text: str) -> tuple[str, ...]:
     if len(header) < 2:
         raise ValueError("The reference header has no general notes block.")
     return tuple(header[1])
-
-
-@functools.cache
-def reference_notes() -> tuple[str, ...]:
-    """Return the packaged reference's general notes on the config file, paths and YAML typing.
-
-    :raises ValueError: If the packaged reference header has no notes block.
-    :return tuple[str, ...]: The notes, one line each, in file order.
-    """
-    return _parse_notes(_reference_text())
 
 
 def _editable_install() -> bool:

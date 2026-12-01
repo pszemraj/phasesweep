@@ -16,6 +16,7 @@ import yaml
 from pydantic import ValidationError
 
 import phasesweep.config.models as config_models
+import phasesweep.config.reference as reference
 import phasesweep.config.search as search_models
 import phasesweep.evidence.models as evidence_models
 import phasesweep.tracking.models as tracking_models
@@ -24,7 +25,6 @@ from phasesweep.config.models import Experiment
 from phasesweep.config.reference import (
     ReferenceEntry,
     _parse,
-    _parse_notes,
     _reference_text,
     closest,
     first_sentence,
@@ -289,16 +289,28 @@ def test_reference_parser_rejects_unrecognized_lines_and_duplicate_paths() -> No
     assert parsed.entries == (ReferenceEntry("name", "string (required)", ("one",), "First"),)
 
 
-def test_reference_notes_are_the_second_header_block_and_never_reach_an_entry() -> None:
+def test_reference_notes_are_the_second_header_block_and_never_reach_an_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The first header block is the title, the block after its blank line is the notes."""
     text = (
         "# about this file\n# parsed by x\n\n# note one\n# note two\n\n"
         "# ---------- First ----------\n\n# one\nname: string (required)\n"
     )
-    assert _parse_notes(text) == ("note one", "note two")
-    assert _parse(text).entries == (ReferenceEntry("name", "string (required)", ("one",), "First"),)
-    with pytest.raises(ValueError, match="no general notes"):
-        _parse_notes("# about this file\n\n# ---------- First ----------\n\n# one\nname: string\n")
+    served = [text, "# about this file\n\n# ---------- First ----------\n\n# one\nname: string\n"]
+    monkeypatch.setattr(reference, "_reference_text", lambda: served[0])
+    reference_notes.cache_clear()
+    try:
+        assert reference_notes() == ("note one", "note two")
+        assert _parse(text).entries == (
+            ReferenceEntry("name", "string (required)", ("one",), "First"),
+        )
+        served.pop(0)
+        reference_notes.cache_clear()
+        with pytest.raises(ValueError, match="no general notes"):
+            reference_notes()
+    finally:
+        reference_notes.cache_clear()
 
 
 _SAMPLE = """\
