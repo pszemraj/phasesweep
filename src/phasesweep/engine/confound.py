@@ -13,7 +13,7 @@ block selection, publication, or top-ups.
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Literal, NotRequired, TypeAlias, TypedDict, get_args
 
 import optuna
@@ -208,7 +208,7 @@ def _assess_population(
     winner: optuna.trial.FrozenTrial,
     *,
     provenance: Mapping[int, Mapping[str, object]],
-    revisions: Mapping[str, RevisionRead],
+    read_revision: Callable[[str], RevisionRead],
     revision_sources: Mapping[int, Sequence[str]],
     axis: RepeatAxis | None = None,
     groups: Sequence[RankedGroup] | None = None,
@@ -227,9 +227,8 @@ def _assess_population(
     :param Mapping[int, Mapping[str, object]] provenance: Validated objective
         provenance keyed by trial number, for every ranked trial whose record
         could be read.
-    :param Mapping[str, RevisionRead] revisions: What selection read of the trainer revision each
-        ranked generation recorded, keyed by generation id; a generation without an entry
-        counts as unreadable.
+    :param Callable[[str], RevisionRead] read_revision: Reads the trainer revision a ranked
+        generation recorded, by generation id.
     :param Mapping[int, Sequence[str]] revision_sources: Possible contributing generations per
         ranked trial, before the generation that finished it.
     :param RepeatAxis | None axis: The phase's repeat axis, which keys configurations by
@@ -261,7 +260,7 @@ def _assess_population(
                 axis=axis,
             ),
             "tie": _tie(ordered, winner, ordered_groups),
-            "code_revision": _code_revision_check(ordered, revisions, sources=revision_sources),
+            "code_revision": _code_revision_check(ordered, read_revision, sources=revision_sources),
         },
     }
 
@@ -460,7 +459,7 @@ def _tie(
 
 def _code_revision_check(
     ranked: Sequence[optuna.trial.FrozenTrial],
-    revisions: Mapping[str, RevisionRead],
+    read_revision: Callable[[str], RevisionRead],
     *,
     sources: Mapping[int, Sequence[str]],
 ) -> CodeRevisionCheck:
@@ -478,7 +477,7 @@ def _code_revision_check(
 
     :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials by number; each carries
         its generation id, which selection requires.
-    :param Mapping[str, RevisionRead] revisions: The revision read for each generation.
+    :param Callable[[str], RevisionRead] read_revision: Reads a generation's recorded revision.
     :param Mapping[int, Sequence[str]] sources: Possible contributing generations per
         ranked trial, before the generation that finished it.
     :return CodeRevisionCheck: The check record.
@@ -491,10 +490,24 @@ def _code_revision_check(
         trial_generations = dict.fromkeys((*earlier, str(trial.user_attrs[GENERATION_ID_ATTR])))
         for generation in trial_generations:
             members.setdefault(generation, []).append(trial.number)
-    generations = [
-        _generation_revision(generation_id, revisions.get(generation_id, "unreadable"), numbers)
-        for generation_id, numbers in members.items()
-    ]
+    generations: list[GenerationRevision] = []
+    for generation_id, numbers in members.items():
+        read = read_revision(generation_id)
+        commit, tree, dirty = (
+            (None, None, None)
+            if isinstance(read, str)
+            else (read["commit"], read["tree"], read["dirty"])
+        )
+        generations.append(
+            {
+                "generation_id": generation_id,
+                "record": read if isinstance(read, str) else "recorded",
+                "commit": commit,
+                "tree": tree,
+                "dirty": dirty,
+                "trials": numbers,
+            }
+        )
     if len(generations) > 1 and all(entry["record"] == "unknown" for entry in generations):
         return {
             "verdict": "n/a",
@@ -509,35 +522,6 @@ def _code_revision_check(
     return {
         "verdict": "heterogeneous" if flagged else "ok",
         "detail": {"generations": generations},
-    }
-
-
-def _generation_revision(
-    generation_id: str, read: RevisionRead, trials: list[int]
-) -> GenerationRevision:
-    """Record one generation's revision beside the ranked trials it may have trained.
-
-    :param str generation_id: The generation.
-    :param RevisionRead read: What selection read of its recorded revision.
-    :param list[int] trials: Ranked trials of the generation, ascending.
-    :return GenerationRevision: The generation's entry.
-    """
-    if isinstance(read, str):
-        return {
-            "generation_id": generation_id,
-            "record": read,
-            "commit": None,
-            "tree": None,
-            "dirty": None,
-            "trials": trials,
-        }
-    return {
-        "generation_id": generation_id,
-        "record": "recorded",
-        "commit": read["commit"],
-        "tree": read["tree"],
-        "dirty": read["dirty"],
-        "trials": trials,
     }
 
 

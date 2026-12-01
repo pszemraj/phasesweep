@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import logging
 import math
@@ -459,14 +460,13 @@ def select_winner(
                 provenance[t.number] = _trial_objective_provenance(t)
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
     extractor = experiment.metric.extractor
-    revision_sources = _ranked_revision_sources(study, trials, survivors)
     confound = _assess_population(
         trials,
         survivors,
         best,
         provenance=provenance,
-        revisions=_ranked_code_revisions(experiment, survivors, sources=revision_sources),
-        revision_sources=revision_sources,
+        read_revision=functools.partial(_read_code_revision, _experiment_dir(experiment)),
+        revision_sources=_ranked_revision_sources(study, trials, survivors),
         axis=repeats,
         groups=None if ranking is None else ranking.groups,
         incomplete_group=() if ranking is None else ranking.incomplete_group,
@@ -875,39 +875,19 @@ def _ranked_revision_sources(
     return sources
 
 
-def _ranked_code_revisions(
-    experiment: Experiment,
-    ranked: Sequence[optuna.trial.FrozenTrial],
-    *,
-    sources: Mapping[int, Sequence[str]],
-) -> dict[str, RevisionRead]:
-    """Read each recorded trainer revision that a ranked trial may share, once per generation.
+def _read_code_revision(artifact_root: Path, generation_id: str) -> RevisionRead:
+    """Read the trainer revision one generation recorded, never raising.
 
-    A missing or invalid record is ``unreadable`` rather than an error: the check that uses
-    these is advisory, and a trial that lost must not fail selection.
-
-    :param Experiment experiment: Parsed experiment; locates the generation records.
-    :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials; selection requires each
-        to carry a generation id (:func:`_eligible`).
-    :param Mapping[int, Sequence[str]] sources: Possible contributing generations per
-        ranked trial, before the generation that finished it.
-    :return dict[str, RevisionRead]: Each ranked generation's revision, ``unknown`` when it
-        recorded none; empty for fewer than two ranked trials, which the check does not run on.
+    :param Path artifact_root: The experiment's artifact root.
+    :param str generation_id: The generation.
+    :return RevisionRead: The revision, ``unknown`` when it recorded none, or ``unreadable`` when
+        its record is missing or invalid.
     """
-    revisions: dict[str, RevisionRead] = {}
-    if len(ranked) < 2:
-        return revisions
-    artifact_root = _experiment_dir(experiment)
-    generation_ids = dict.fromkeys(str(trial.user_attrs[GENERATION_ID_ATTR]) for trial in ranked)
-    generation_ids.update(dict.fromkeys(g for earlier in sources.values() for g in earlier))
-    for generation_id in generation_ids:
-        try:
-            revision = _load_generation_code_revision(artifact_root, generation_id)
-        except WinnerIntegrityError:
-            revisions[generation_id] = "unreadable"
-        else:
-            revisions[generation_id] = "unknown" if revision is None else revision
-    return revisions
+    try:
+        revision = _load_generation_code_revision(artifact_root, generation_id)
+    except WinnerIntegrityError:
+        return "unreadable"
+    return "unknown" if revision is None else revision
 
 
 def _eligible(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> bool:

@@ -37,7 +37,7 @@ from phasesweep.engine.provenance import (
     _load_generation_experiment,
 )
 from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.selection import _ranked_code_revisions, _ranked_revision_sources
+from phasesweep.engine.selection import _ranked_revision_sources, _read_code_revision
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -408,23 +408,8 @@ def test_a_ranked_generation_without_a_readable_record_reads_as_unreadable(
 ) -> None:
     """Selection never raises over a missing or damaged generation record; it reports ``unreadable``."""
     experiment = make_experiment(persistent=tmp_path, trainer=tmp_path / "trainer.py")
-    study = optuna.create_study()
-    for number in range(2):
-        study.add_trial(
-            optuna.trial.create_trial(
-                value=0.5,
-                params={"x": number},
-                distributions={"x": optuna.distributions.IntDistribution(0, 9)},
-                user_attrs={GENERATION_ID_ATTR: f"missing-{number}"},
-            )
-        )
-    trials = study.get_trials(deepcopy=False)
 
-    assert _ranked_code_revisions(experiment, trials, sources={}) == {
-        "missing-0": "unreadable",
-        "missing-1": "unreadable",
-    }
-    assert _ranked_code_revisions(experiment, trials[:1], sources={}) == {}
+    assert _read_code_revision(_experiment_dir(experiment), "missing") == "unreadable"
 
 
 @pytest.mark.parametrize(

@@ -198,8 +198,14 @@ def _assess(
     """Assess ``ranked`` with the lowest value winning, as minimize selection does."""
     winner = min(ranked, key=lambda trial: (trial.value, trial.number))
     records = provenance or {trial.number: log_regex_provenance() for trial in ranked}
+    recorded = revisions or {}
     return _assess_population(
-        trials, ranked, winner, provenance=records, revisions=revisions or {}, revision_sources={}
+        trials,
+        ranked,
+        winner,
+        provenance=records,
+        read_revision=lambda generation: recorded.get(generation, "unreadable"),
+        revision_sources={},
     )
 
 
@@ -647,7 +653,7 @@ def test_survivorship_warning_names_each_failed_configuration() -> None:
         trials[:1],
         trials[0],
         provenance={0: log_regex_provenance()},
-        revisions={},
+        read_revision=lambda _: "unreadable",
         revision_sources={},
     )
 
@@ -742,7 +748,7 @@ def _assess_groups(
         ranked,
         by_number[best.representative],
         provenance={trial.number: log_regex_provenance() for trial in ranked},
-        revisions={},
+        read_revision=lambda _: "unreadable",
         revision_sources={},
         axis=RepeatAxis(key="seed", values=(0, 1, 2), reduce=reduce, slot_size=None),
         groups=ranked_groups,
