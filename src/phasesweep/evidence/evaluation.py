@@ -61,6 +61,7 @@ from phasesweep.runtime.files import broken_symlink_detail, file_sha256
 from phasesweep.runtime.json import (
     NonFiniteJsonConstantError,
     finite_nonnegative,
+    json_float,
     json_number,
     json_object,
     json_path,
@@ -489,22 +490,6 @@ def _json_noun(value: object) -> str:
     if isinstance(value, str):
         return "a string"
     return "a list"
-
-
-def json_float(value: object, *, label: str) -> float:
-    """Require a JSON number and convert it to float with a keyed error message.
-
-    :param object value: JSON scalar value to coerce.
-    :param str label: Human-readable key or metric label for errors.
-    :raises ValueError: If ``value`` is not an integer or float, excluding booleans.
-    :return float: Coerced numeric value.
-    """
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"Value at {label!r} is not a JSON number: {value!r}")
-    try:
-        return float(value)
-    except OverflowError as exc:
-        raise ValueError(f"Value at {label!r} is outside the finite scalar range.") from exc
 
 
 class ExtractorError(RuntimeError):

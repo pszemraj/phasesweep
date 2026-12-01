@@ -51,7 +51,6 @@ from phasesweep.evidence.evaluation import (
     TrialPathError,
     attempt_file,
     extractor_config_fingerprint,
-    json_float,
     resolve_evidence_file,
     retained_evidence_dir,
     retained_evidence_file,
@@ -72,7 +71,7 @@ from phasesweep.runtime.files import (
     file_sha256,
     fsync_directory,
 )
-from phasesweep.runtime.json import JsonObject, finite_nonnegative
+from phasesweep.runtime.json import JsonObject, finite_nonnegative, json_float
 from phasesweep.runtime.process import (
     read_attempt_lifecycle,
 )

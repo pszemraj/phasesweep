@@ -97,7 +97,7 @@ def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_pat
 
 
 def test_json_float_overflow_is_invalid_evidence(tmp_path):
-    from phasesweep.evidence.evaluation import json_float
+    from phasesweep.runtime.json import json_float
 
     with pytest.raises(ValueError, match="finite scalar range"):
         json_float(10**400, label="objective")

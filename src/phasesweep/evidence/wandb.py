@@ -17,7 +17,13 @@ from pathlib import Path
 from typing import Literal, NamedTuple, Protocol, TypedDict
 
 from phasesweep.evidence.history import merge_attempt_histories
-from phasesweep.runtime.json import JsonObject, finite_nonnegative, json_text, json_text_list
+from phasesweep.runtime.json import (
+    JsonObject,
+    finite_nonnegative,
+    json_float,
+    json_text,
+    json_text_list,
+)
 from phasesweep.runtime.remote_worker import report_reserve, run_worker
 
 _HistoryRead = Literal["settled", "lagging", "retry"]
@@ -481,8 +487,6 @@ def _history_position(
         the position once ``settled`` (``None`` when a plain key has neither
         an exact match nor an unambiguous neighboring final observation).
     """
-    from phasesweep.evidence.evaluation import json_float
-
     head, dot, aggregation = metric_key.rpartition(".")
     position: int | float | None = None
     try:
@@ -670,8 +674,6 @@ def _metric_number(value: object, key: str) -> float:
     :raises ValueError: The value is not numeric.
     :return float: The recorded number.
     """
-    from phasesweep.evidence.evaluation import json_float
-
     if isinstance(value, str) and value in {"NaN", "Infinity", "-Infinity"}:
         return float(value)
     return json_float(value, label=key)
