@@ -225,48 +225,37 @@ def _failure_policy_abort_record(
 
 def _standing_abort(
     phase: Phase, study: optuna.Study, policy_state: _PhasePolicyState
-) -> JsonObject | None:
-    """Return the recorded abort, else one replayed from the streak, else ``None``.
+) -> tuple[JsonObject | None, bool]:
+    """Return the recorded abort, else one replayed from the streak, and whether work may follow.
 
-    :param Phase phase: The phase being judged.
+    :param Phase phase: The phase whose current ``n_trials`` and limit are judged.
     :param optuna.Study study: The phase's study.
     :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
-    :return JsonObject | None: The abort, or ``None`` when none stands.
+    :return tuple[JsonObject | None, bool]: The abort, or ``None`` when none stands, and whether
+        new work may follow it.
     """
-    if policy_state.abort is not None:
-        return policy_state.abort
-    if (
-        _finished_trial_count(study.get_trials(deepcopy=False)) >= phase.n_trials
-        or policy_state.consecutive_failures < phase.max_consecutive_failures
-    ):
-        return None
-    return _failure_policy_abort_record(
-        phase,
-        consecutive_failures=policy_state.consecutive_failures,
-        completion_sequence=policy_state.max_sequence,
-        trial_target=_accepted_trial_target(study),
-    )
-
-
-def _abort_retired(phase: Phase, study: optuna.Study, abort: JsonObject) -> bool:
-    """Say whether new work may follow a standing abort.
-
-    :param Phase phase: Phase whose current ``n_trials`` and limit are judged.
-    :param optuna.Study study: The phase's study.
-    :param JsonObject abort: The standing abort.
-    :return bool: Whether a run may recover from the abort.
-    """
+    finished = _finished_trial_count(study.get_trials(deepcopy=False))
+    abort = policy_state.abort
+    if abort is None:
+        if finished >= phase.n_trials or (
+            policy_state.consecutive_failures < phase.max_consecutive_failures
+        ):
+            return None, True
+        abort = _failure_policy_abort_record(
+            phase,
+            consecutive_failures=policy_state.consecutive_failures,
+            completion_sequence=policy_state.max_sequence,
+            trial_target=_accepted_trial_target(study),
+        )
     if _awaits_cleanup_recovery(study, abort):
-        return False
+        return abort, False
     trial_target = abort["trial_target"]
-    if isinstance(trial_target, int) and phase.n_trials > trial_target:
-        return True
     streak = _tripped_streak(abort)
-    return (
-        streak is not None
-        and phase.max_consecutive_failures > streak
-        and _finished_trial_count(study.get_trials(deepcopy=False)) < phase.n_trials
+    raised_limit = (
+        streak is not None and phase.max_consecutive_failures > streak and finished < phase.n_trials
     )
+    raised_target = isinstance(trial_target, int) and phase.n_trials > trial_target
+    return abort, raised_target or raised_limit
 
 
 @dataclass(frozen=True)
@@ -587,10 +576,11 @@ def _record_recovery_boundary(
     )
 
 
-def _validate_study_schema(study: optuna.Study) -> None:
-    """Validate the study's schema stamp and failure-policy state without writing.
+def _validate_study_schema(study: optuna.Study, *, stamp: bool) -> None:
+    """Validate the study's schema stamp and failure-policy state.
 
     :param optuna.Study study: Study whose durable schema attr and policy state are checked.
+    :param bool stamp: Write the current schema onto an unstamped, empty study.
     :raises StudySchemaMismatchError: The schema is unsupported or the policy state malformed.
     """
     version = study.user_attrs.get(STUDY_SCHEMA_ATTR)
@@ -599,16 +589,7 @@ def _validate_study_schema(study: optuna.Study) -> None:
     )
     if version is not None:
         _recorded_outcome_events(study)
-
-
-def _initialize_study_schema(study: optuna.Study) -> None:
-    """Validate a live study and stamp the schema if it has none.
-
-    :param optuna.Study study: Live study being prepared for execution.
-    :raises StudySchemaMismatchError: The schema or current policy state is unsupported.
-    """
-    _validate_study_schema(study)
-    if study.user_attrs.get(STUDY_SCHEMA_ATTR) is None:
+    elif stamp:
         study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
 
 

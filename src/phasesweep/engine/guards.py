@@ -33,9 +33,9 @@ from phasesweep.engine.ledger import (
 from phasesweep.engine.optuna import study_named
 from phasesweep.engine.study_policy import (
     ReachedStudy,
-    _initialize_study_schema,
     _reached_study_refusals,
     _validate_study_direction,
+    _validate_study_schema,
 )
 from phasesweep.errors import (
     OperatorAction,
@@ -188,7 +188,7 @@ def _preflight_existing_studies(
                 _retire_active_attempt(experiment, attempt_id)
         try:
             _validate_known_study_direction(experiment, phase, study)
-            _initialize_study_schema(study)
+            _validate_study_schema(study, stamp=True)
         except Exception as exc:
             errors.append(exc)
         else:

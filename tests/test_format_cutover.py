@@ -52,7 +52,7 @@ from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     STUDY_SCHEMA_ATTR,
 )
-from phasesweep.engine.study_policy import _initialize_study_schema, _validate_study_schema
+from phasesweep.engine.study_policy import _validate_study_schema
 from phasesweep.errors import (
     OTHER_FORMAT_STEP,
     OperatorAction,
@@ -321,7 +321,7 @@ def test_float_schema_is_refused_by_live_and_snapshot_checks(tmp_path: Path) -> 
     with pytest.raises(
         StudySchemaMismatchError, match=r"unsupported PhaseSweep study state: 't::p'"
     ):
-        _initialize_study_schema(study)
+        _validate_study_schema(study, stamp=True)
     uses = rf"t::p. uses format {float(STUDY_SCHEMA_VERSION)}"
     with pytest.raises(StudySchemaMismatchError, match=uses):
         engine_ledger._load_snapshot_study(study._storage, "t::p")
@@ -334,10 +334,10 @@ def test_float_schema_is_refused_by_live_and_snapshot_checks(tmp_path: Path) -> 
 def test_empty_unmarked_schema_check_is_read_only_and_live_initializer_stamps() -> None:
     """Only the live initializer stamps a valid empty allocation, using an integer."""
     study = optuna.create_study()
-    _validate_study_schema(study)
+    _validate_study_schema(study, stamp=False)
     assert STUDY_SCHEMA_ATTR not in study.user_attrs
 
-    _initialize_study_schema(study)
+    _validate_study_schema(study, stamp=True)
     assert type(study.user_attrs[STUDY_SCHEMA_ATTR]) is int
     assert study.user_attrs[STUDY_SCHEMA_ATTR] == STUDY_SCHEMA_VERSION
 

@@ -415,7 +415,7 @@ def test_recovery_preflight_preserves_shutdown_control_flow(
                 lambda *_args, **_kwargs: (0, 0),
             )
             monkeypatch.setattr(
-                "phasesweep.engine.guards._initialize_study_schema",
+                "phasesweep.engine.guards._validate_study_schema",
                 lambda *_args, **_kwargs: (_ for _ in ()).throw(shutdown),
             )
 
@@ -453,8 +453,8 @@ def test_mixed_preflight_errors_keep_cleanup_uncertainty_actionable(
 
     monkeypatch.setattr("phasesweep.engine.guards._recover_study_trials", reap)
     monkeypatch.setattr(
-        "phasesweep.engine.guards._initialize_study_schema",
-        lambda _study: (_ for _ in ()).throw(RuntimeError("schema read failed")),
+        "phasesweep.engine.guards._validate_study_schema",
+        lambda _study, **_kwargs: (_ for _ in ()).throw(RuntimeError("schema read failed")),
     )
 
     with pytest.raises(ProcessCleanupUncertainError, match="multiple unsafe studies") as exc_info:
@@ -565,12 +565,12 @@ def test_mixed_preflight_error_boundary(
         for phase in experiment.phases
     }
 
-    def reject_differently(study: optuna.Study) -> None:
+    def reject_differently(study: optuna.Study, *, stamp: bool) -> None:
         if study.study_name == "a":
             raise StudySchemaMismatchError("schema mismatch")
         raise secondary_error
 
-    monkeypatch.setattr("phasesweep.engine.guards._initialize_study_schema", reject_differently)
+    monkeypatch.setattr("phasesweep.engine.guards._validate_study_schema", reject_differently)
     with pytest.raises(expected_type, match="multiple unsafe studies") as exc_info:
         _preflight_existing_studies(_claimed_over(experiment, studies))
     assert isinstance(exc_info.value, PhaseSweepError) is operational

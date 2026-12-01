@@ -238,7 +238,10 @@ _UNMARKED_STUDY_DIAGNOSTIC_MARKERS = {
 @pytest.mark.parametrize(
     ("label", "call"),
     [
-        ("study schema", lambda: study_policy._validate_study_schema(_populated_study())),
+        (
+            "study schema",
+            lambda: study_policy._validate_study_schema(_populated_study(), stamp=False),
+        ),
         (
             "environment cohort",
             lambda: study_policy._validate_environment_cohort(
@@ -269,7 +272,7 @@ def test_unmarked_study_refusals_route_to_fresh_namespace(label, call):
 def test_live_study_schema_refusal_gives_the_ledger_step():
     """A study in another format sits in a ledger, so its fix line is the one the ledger scan gives."""
     with pytest.raises(StudySchemaMismatchError) as excinfo:
-        study_policy._validate_study_schema(_populated_study())
+        study_policy._validate_study_schema(_populated_study(), stamp=True)
 
     assert excinfo.value.remediation == OTHER_FORMAT_STEP
 
@@ -496,7 +499,7 @@ def _scan_registry(
     return trigger
 
 
-def _refuse_mixed_types_same_remedy(study: optuna.Study) -> None:
+def _refuse_mixed_types_same_remedy(study: optuna.Study, *, stamp: bool) -> None:
     """Refuse each phase with a different type that names the same remedy."""
     error_type = (
         StudySchemaMismatchError if study.study_name == "t::a" else StudyFingerprintMismatchError
@@ -507,7 +510,7 @@ def _refuse_mixed_types_same_remedy(study: optuna.Study) -> None:
 def _preflight(
     studies: Callable[[], Mapping[str, optuna.Study]],
     *,
-    schema_check: Callable[[optuna.Study], None] | None = None,
+    schema_check: Callable[..., None] | None = None,
     after_claim: Callable[[Experiment], None] | None = None,
 ) -> Trigger:
     """Run preflight over two phases whose claimed studies are ``studies()``."""
@@ -524,7 +527,7 @@ def _preflight(
         if after_claim is not None:
             after_claim(experiment)
         if schema_check is not None:
-            monkeypatch.setattr(guards, "_initialize_study_schema", schema_check)
+            monkeypatch.setattr(guards, "_validate_study_schema", schema_check)
         return guards._preflight_existing_studies(
             replace(
                 claimed,
@@ -540,7 +543,7 @@ def _two_unmarked_studies() -> dict[str, optuna.Study]:
     return {"a": _populated_study("t::a"), "b": _populated_study("t::b")}
 
 
-def _refuse_schema_differently(study: optuna.Study) -> None:
+def _refuse_schema_differently(study: optuna.Study, *, stamp: bool) -> None:
     """Refuse each phase with the same type but a different remedy."""
     action = (
         OperatorAction.RESTORE_LEDGER

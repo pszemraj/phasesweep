@@ -105,7 +105,6 @@ from phasesweep.engine.study_policy import (
     _abort_sequence,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
-    _initialize_study_schema,
     _launch_preflight,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
@@ -122,6 +121,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _streak_trials_all_infeasible,
     _validate_study_direction,
+    _validate_study_schema,
     _validate_trial_target,
 )
 from phasesweep.engine.trial import (
@@ -361,7 +361,7 @@ def _judge_recorded_phase(
         policy_state=policy_state,
         phase_fingerprint=phase_fingerprint,
         partial_decision=partial_decision,
-        recovery_abort=_standing_abort(phase, study, policy_state),
+        recovery_abort=_standing_abort(phase, study, policy_state)[0],
     )
 
 
@@ -1256,7 +1256,7 @@ def _run_phase(
     study = open_phase_study(ledger, phase, study_name)
     _validate_study_direction(study, experiment.metric.goal)
     stamp_adoption_identity(experiment, phase, inherited, study, others)
-    _initialize_study_schema(study)
+    _validate_study_schema(study, stamp=True)
     _recover_study_trials(study, experiment, phase.name, confirm=True)
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)

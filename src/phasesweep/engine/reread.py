@@ -98,12 +98,10 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
-    _abort_retired,
     _abort_sequence,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
     _counted_outcome,
-    _initialize_study_schema,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
     _record_accepted_partial_decision,
@@ -113,6 +111,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _trial_environment,
     _undrawn_grid_cells,
+    _validate_study_schema,
 )
 from phasesweep.engine.trial import TrialResult, _failed_trial, record_trial_result
 from phasesweep.engine.trial_dirs import (
@@ -404,7 +403,7 @@ def stamp_adoption_identity(
         return
     chosen = adoption_identity(experiment, phase, inherited, others)
     if chosen is not None and chosen[0] != _recorded_identity(study):
-        _initialize_study_schema(study)
+        _validate_study_schema(study, stamp=True)
         _stamp_identity(study, chosen[0])
 
 
@@ -1508,8 +1507,7 @@ def adopt_kept_attempts(
     pool, draws = kept_attempts(experiment, phase, study, others)
     # Rows past a standing abort are new work, so adoption adds them, through the ordinary walk
     # or a sibling's partial cohort alike, only once the abort is retired, as before a launch.
-    abort = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
-    retired = abort is None or _abort_retired(phase, study, abort)
+    abort, retired = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
     replay = (
         _partial_replay(experiment, phase, study, others, pool, draws)
         if before_launch and others and retired
@@ -1750,8 +1748,7 @@ def plan_adoption(
         if not _compatible_studies(experiment, phase, mirror, others):
             return None
         pool, draws = kept_attempts(experiment, phase, mirror, others)
-        standing = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
-        retired = standing is None or _abort_retired(phase, mirror, standing)
+        _, retired = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
         if not retired:
             # The run adopts nothing past an abort the config does not retire.
             pool = []
