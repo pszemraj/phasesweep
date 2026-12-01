@@ -1020,48 +1020,18 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     return mcp
 
 
-def _open_app(registry: Registry, transport: AuditTransport) -> PhaseSweepMCP:
-    """Build the tool implementation with an audit log that records its transport.
+def _open_app(catalog: Path, *, log_level: int, transport: AuditTransport) -> PhaseSweepMCP | None:
+    """Configure stderr logging, load the catalog and build the tools over its run store.
 
-    :param Registry registry: Validated catalog registry.
-    :param AuditTransport transport: How calls reach the tools: ``stdio`` when served,
-        ``cli`` for ``phasesweep mcp call``.
-    :return PhaseSweepMCP: Tool implementation over the catalog's run store and audit log.
+    Entries that fail to load are reported on stderr and leave launches refused; a
+    catalog-level failure or a missing ``mcp`` package stops startup.
+
+    :param Path catalog: Catalog file.
+    :param int log_level: Logging level; served entries are logged at info.
+    :param AuditTransport transport: ``stdio`` when served, ``cli`` for ``phasesweep mcp call``.
+    :return PhaseSweepMCP | None: The tools, or ``None`` after reporting a startup failure.
     """
-    audit = AuditLogger(registry.state_dir / AUDIT_LOG_NAME, transport=transport)
-    return PhaseSweepMCP(registry, RunStore(registry.state_dir), audit=audit)
-
-
-def _report_startup_failure(error: str, suggestion: str | None) -> None:
-    """Print one catalog failure for the operator, with its fix when there is one.
-
-    :param str error: Failure description; may reference paths.
-    :param str | None suggestion: Concrete fix, printed on its own ``fix:`` line.
-    """
-    print(f"phasesweep mcp: {error}", file=sys.stderr)
-    if suggestion:
-        print(f"fix: {suggestion}", file=sys.stderr)
-
-
-def _load_server_registry(catalog: Path, *, log_level: int) -> Registry | None:
-    """Configure stderr logging and load a catalog when MCP support is installed.
-
-    An entry that fails to load does not stop startup: it is reported on stderr and the
-    server serves the entries that load, with launches refused until the catalog fully
-    validates. Each served entry's trainer directory is logged at info level, so ``serve``
-    shows it and ``call`` stays quiet. A catalog-level failure stops startup.
-
-    :param Path catalog: Operator-authored catalog file.
-    :param int log_level: Logging level for the selected server transport.
-    :return Registry | None: Loaded registry, or None after reporting a startup failure.
-    """
-    logging.basicConfig(
-        level=log_level,
-        stream=sys.stderr,
-        format=LOG_FORMAT,
-        datefmt="%H:%M:%S",
-    )
-
+    logging.basicConfig(level=log_level, stream=sys.stderr, format=LOG_FORMAT, datefmt="%H:%M:%S")
     if importlib.util.find_spec("mcp") is None:
         print(
             f"phasesweep mcp: MCP support is not installed; install with "
@@ -1069,53 +1039,52 @@ def _load_server_registry(catalog: Path, *, log_level: int) -> Registry | None:
             file=sys.stderr,
         )
         return None
-
+    registry: Registry | None
     try:
         registry = Registry.load(catalog, collect_errors=True)
+        failures = [(failure.error or "", failure.suggestion) for failure in registry.failures]
     except CatalogError as exc:
-        _report_startup_failure(str(exc), exc.suggestion)
+        registry, failures = None, [(str(exc), exc.suggestion)]
+    for error, suggestion in failures:
+        print(f"phasesweep mcp: {error}", file=sys.stderr)
+        if suggestion:
+            print(f"fix: {suggestion}", file=sys.stderr)
+    if registry is None:
         return None
-    for failure in registry.failures:
-        _report_startup_failure(failure.error or "", failure.suggestion)
     for experiment in registry:
         log.info(
             "serving experiment %s: trainer cwd %s",
             experiment.id,
             experiment.experiment.execution.resolved_cwd(),
         )
-    return registry
+    audit = AuditLogger(registry.state_dir / AUDIT_LOG_NAME, transport=transport)
+    return PhaseSweepMCP(registry, RunStore(registry.state_dir), audit=audit)
 
 
 def serve(catalog: Path) -> int:
-    """Load the catalog, build the run store, and serve the tools over stdio.
+    """Load the catalog and serve the tools over stdio.
 
-    The tools reread the catalog when it or a listed config changes; the run store
-    stays on the ``state_dir`` loaded here.
-
-    :param Path catalog: Operator-authored catalog file.
-    :return int: Process exit code, where 2 means a startup prerequisite or
-        catalog-level validation failed before the server could run.
+    :param Path catalog: Catalog file.
+    :return int: Exit code; 2 when startup failed before the server could run.
     """
-    registry = _load_server_registry(catalog, log_level=logging.INFO)
-    if registry is None:
+    app = _open_app(catalog, log_level=logging.INFO, transport="stdio")
+    if app is None:
         return 2
-
-    build_server(_open_app(registry, "stdio")).run(transport="stdio")
+    build_server(app).run(transport="stdio")
     return 0
 
 
 def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
-    """Dispatch and print one tool through FastMCP with CLI transport audit records.
+    """Run one tool through the FastMCP server and print its result.
 
-    :param Path catalog: Operator-authored catalog file.
-    :param str tool: Registered tool name, such as ``list_experiments``.
-    :param JsonObject arguments: Tool arguments, validated by the tool's own schema.
-    :return int: Process exit code: 0 after the result is printed on stdout (JSON, or
-        the text of ``get_guide``), 1 after a tool error is printed on stderr, and 2 when
-        a startup prerequisite or the catalog as a whole failed before the tool could run.
+    :param Path catalog: Catalog file.
+    :param str tool: Registered tool name.
+    :param JsonObject arguments: Tool arguments, validated by the tool's schema.
+    :return int: Exit code: 0 with the result on stdout, 1 with a tool error on stderr, 2
+        when startup failed.
     """
-    registry = _load_server_registry(catalog, log_level=logging.WARNING)
-    if registry is None:
+    app = _open_app(catalog, log_level=logging.WARNING, transport="cli")
+    if app is None:
         return 2
 
     if tool == TOOL_LAUNCH_RUN and not in_initial_pid_namespace():
@@ -1129,7 +1098,7 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
     from mcp.server.fastmcp.exceptions import ToolError
     from mcp.types import TextContent
 
-    server = build_server(_open_app(registry, "cli"))
+    server = build_server(app)
     try:
         result = asyncio.run(server.call_tool(tool, arguments))
     except ToolError as exc:
@@ -1147,10 +1116,10 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Serve through the installed ``phasesweep-mcp`` entry point.
+    """Serve the catalog given on the ``phasesweep-mcp`` command line.
 
-    :param list[str] | None argv: Optional argument vector; defaults to ``sys.argv`` when omitted.
-    :return int: Process exit code.
+    :param list[str] | None argv: Arguments, defaults to ``sys.argv``.
+    :return int: Exit code.
     """
     parser = argparse.ArgumentParser(prog="phasesweep mcp")
     parser.add_argument("--catalog", required=True, type=Path)
