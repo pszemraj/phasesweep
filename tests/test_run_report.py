@@ -17,7 +17,7 @@ import optuna
 import pytest
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import _console_logging, _rerun_command, _resume_hint
+from phasesweep.cli import _console_logging
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sampler
 from phasesweep.engine.ledger import validate_ledger
@@ -34,6 +34,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.errors import UnsafeProcessCleanupError, operator_step
 from phasesweep.evidence.models import RequiredFileGate, WandbExtractor, WandbSummaryRequiredGate
+from phasesweep.next_steps import _rerun_command, _resume_hint
 from phasesweep.run_report import (
     LogLine,
     banner,
