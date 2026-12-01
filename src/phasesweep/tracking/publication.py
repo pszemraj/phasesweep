@@ -343,8 +343,8 @@ def _pending_records(
     :param Experiment experiment: Configured experiment.
     :param str | None scope: One generation, or ``None`` for every generation.
     :param str | None skip: Generation left out, a live invocation's own.
-    :param bool shared: Include an earlier pending upload that supplies a coalesced reading
-        in a scoped delivery or count.
+    :param bool shared: For a scoped delivery or count, take a delivered attempt record's
+        earlier pending upload of the same content, which carries its reading.
     :raises OSError: A record cannot be read.
     :raises ValueError: A record is malformed.
     :return list[Path]: Undelivered records, each generation's as :func:`_records` orders them.
@@ -356,10 +356,27 @@ def _pending_records(
         if delivery.delivered:
             if not shared or scope is None or not path.stem.startswith("attempt-"):
                 continue
-            earlier = _shared_pending_attempt(experiment, path, delivery)
-            if earlier is None:
+            earlier = sorted(
+                (
+                    (reading, candidate)
+                    for candidate in tracking_root(experiment).glob(f"*/{DELIVERY_DIR}/{path.name}")
+                    if candidate != path
+                    and (reading := _read_delivery(candidate)).timestamp < delivery.timestamp
+                    and (reading.binding, reading.source) == (delivery.binding, delivery.source)
+                ),
+                key=lambda item: item[0].timestamp,
+                reverse=True,
+            )
+            content = _content(delivery.projection, delivery.finish)
+            # Take the newest earlier pending upload before the first reading of other content.
+            for reading, candidate in earlier:
+                if _content(reading.projection, reading.finish) != content:
+                    break
+                if not reading.delivered:
+                    delivery, path = reading, candidate
+                    break
+            if delivery.delivered:
                 continue
-            path, delivery = earlier
         generation_id = record_generation(path)
         oldest[generation_id] = min(
             oldest.get(generation_id, delivery.timestamp), delivery.timestamp
@@ -367,42 +384,6 @@ def _pending_records(
         pending.append(path)
     # A stable sort keeps each generation's records in the order _records gives them.
     return sorted(pending, key=lambda path: oldest[record_generation(path)])
-
-
-def _shared_pending_attempt(
-    experiment: Experiment, path: Path, delivery: _Delivery
-) -> tuple[Path, _Delivery] | None:
-    """Find the pending upload a scoped attempt may share through equivalent readings.
-
-    The first different reading ends the chain. The active scope can send its equivalent
-    predecessor while leaving that generation's independent uploads pending.
-
-    :param Experiment experiment: Configured experiment.
-    :param Path path: Attempt record in the scope.
-    :param _Delivery delivery: Its saved reading.
-    :raises OSError: An earlier record cannot be read.
-    :raises ValueError: An earlier record is malformed.
-    :return tuple[Path, _Delivery] | None: The shared upload and its reading, if pending.
-    """
-    previous: list[tuple[Path, _Delivery]] = []
-    for candidate in tracking_root(experiment).glob(f"*/{DELIVERY_DIR}/{path.name}"):
-        if candidate == path:
-            continue
-        reading = _read_delivery(candidate)
-        if (
-            reading.timestamp < delivery.timestamp
-            and reading.binding == delivery.binding
-            and reading.source == delivery.source
-            and reading.generation_id == record_generation(candidate)
-        ):
-            previous.append((candidate, reading))
-    content = _content(delivery.projection, delivery.finish)
-    for candidate, reading in sorted(previous, key=lambda item: item[1].timestamp, reverse=True):
-        if _content(reading.projection, reading.finish) != content:
-            break
-        if not reading.delivered:
-            return candidate, reading
-    return None
 
 
 def _save_intent(
@@ -413,23 +394,30 @@ def _save_intent(
     projection: Projection,
     *,
     finish: str | None = None,
-    state: Literal["pending", "delivered"] = "pending",
+    newest: _Shown | None = None,
 ) -> Path:
-    """Save delivery intent before attempting any result upload.
+    """Save a delivery record unless it exists; one its run already shows is saved delivered.
+
+    A reading older than its run's newest sends only its metrics, so it is sent unless it has
+    none or repeats that reading; a reading that drops a winner tag the run shows is sent.
 
     :param Experiment experiment: Configured target.
     :param str generation_id: Generation whose reading the record carries.
     :param str name: Stable projection identity.
     :param RunBinding binding: Verified target run.
     :param Projection projection: Frozen upload payload.
-    :param str | None finish: Authoritative terminal status for a managed run.
-    :param Literal["pending", "delivered"] state: ``delivered`` for a record whose run already
-        shows what a later record of the same run sends, defaults to ``pending``.
-    :return Path: The delivery record, unchanged when it already exists.
+    :param str | None finish: Terminal status for a managed run, defaults to None.
+    :param _Shown | None newest: The attempt's newest record across generations, defaults to None.
+    :return Path: The delivery record.
     """
     assert experiment.mlflow is not None
     path = delivery_record_path(experiment, generation_id, name)
     if not path.exists():
+        older = newest is not None and newest.timestamp > projection["timestamp"]
+        same = newest is not None and newest.content == _content(projection, finish)
+        tagged = newest is None or not newest.winner or WINNER_TAG in projection["tags"]
+        quiet = (older and (same or not projection["metrics"])) or (same and tagged)
+        state: Literal["pending", "delivered"] = "delivered" if quiet else "pending"
         record: DeliveryRecord = {
             "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
             "generation_id": generation_id,
@@ -727,82 +715,57 @@ def _save_attempt_intents(
     from phasesweep.engine.paths import _attempts_dir
     from phasesweep.engine.state import _trial_interrupted
 
-    def save(name: str, binding: RunBinding, projection: Projection, finish: str | None) -> Path:
-        """Save one record, delivered when its run shows it or a newer reading already.
-
-        A run an earlier reading selected shows the winner tag, so a reading that does not
-        select it is sent to remove the tag even when it changes nothing else. A reading older
-        than its run's newest sends only its metrics, as history, so it is sent unless it has
-        none or repeats that reading. An equivalent pending upload applies the newest verdict.
-
-        :param str name: Name of the delivery record.
-        :param RunBinding binding: Attempt's tracker run binding.
-        :param Projection projection: Metrics and tags to deliver.
-        :param str | None finish: Terminal status to send, or ``None`` to preserve the run's status.
-        :return Path: Path to the saved delivery record.
-        """
-        if timestamp is not None:
-            projection["timestamp"] = timestamp
-        newest = None if shown is None else shown.get(binding["attempt_id"])
-        older = newest is not None and newest.timestamp > projection["timestamp"]
-        same = newest is not None and newest.content == _content(projection, finish)
-        tagged = newest is None or not newest.winner or WINNER_TAG in projection["tags"]
-        state: Literal["pending", "delivered"] = (
-            "delivered"
-            if (older and (same or not projection["metrics"])) or (same and tagged)
-            else "pending"
-        )
-        return _save_intent(
-            experiment, generation_id, name, binding, projection, finish=finish, state=state
-        )
-
     bounds = reading or experiment
     paths: list[Path] = []
     for directory, binding in attempts:
-        found = trials.get(binding["attempt_id"])
-        name = f"attempt-{binding['attempt_id']}"
-        if found is None:
-            entry = _attempts_dir(experiment) / f"{binding['attempt_id']}.json"
-            if (
-                ended is not None
-                and not experiment.persistent
-                and binding["run_mode"] == "managed"
-                and not entry.exists()
-            ):
-                # An in-memory ledger ended with the invocation that held the trial, so no
-                # outcome but that invocation's status can ever reach the run. A registry
-                # entry means the attempt's cleanup is unconfirmed and its trainer may still
-                # log to the run, so it waits for the run that retires the entry.
-                paths.append(save(name, binding, _unaccepted_projection(binding, ended), ended))
-            continue
-        trial = found.trial
+        attempt_id = binding["attempt_id"]
+        found = trials.get(attempt_id)
         managed = binding["run_mode"] == "managed"
-        if trial.state == TrialState.COMPLETE:
-            projection = _accepted_projection(trial, read_inherits(directory), bounds)
-            if binding["attempt_id"] in winners:
+        finish: str | None
+        if found is None:
+            # An in-memory ledger ended with the invocation that held the trial, so only that
+            # invocation's status can reach the run; a registry entry means its trainer may
+            # still log to the run.
+            entry = _attempts_dir(experiment) / f"{attempt_id}.json"
+            if ended is None or experiment.persistent or not managed or entry.exists():
+                continue
+            projection, finish = _unaccepted_projection(binding, ended), ended
+        elif found.trial.state == TrialState.COMPLETE:
+            projection = _accepted_projection(found.trial, read_inherits(directory), bounds)
+            if attempt_id in winners:
                 projection["tags"][WINNER_TAG] = "true"
             finish = "FINISHED" if managed else None
-            paths.append(save(name, binding, projection, finish))
-            continue
-        if not managed and not winners:
-            continue
-        settled = trial.state.is_finished() and (
-            found.cleanup_confirmed or not _trial_requires_cleanup_recovery(trial)
-        )
-        if settled and _trial_interrupted(trial):
-            status = "KILLED"
-        elif ended is not None and (trial.state.is_finished() or not experiment.persistent):
-            # A persistent study's RUNNING trial has no retained outcome yet: recovery may still
-            # accept its completed training, so its run stays open rather than reading as a
-            # verdict. An in-memory study is gone with the invocation, so nothing can settle it.
-            status = ended
-        elif settled:
-            status = "FAILED"
+        elif managed or winners:
+            trial = found.trial
+            settled = trial.state.is_finished() and (
+                found.cleanup_confirmed or not _trial_requires_cleanup_recovery(trial)
+            )
+            if settled and _trial_interrupted(trial):
+                status = "KILLED"
+            elif ended is not None and (trial.state.is_finished() or not experiment.persistent):
+                # A persistent study's RUNNING trial may still be accepted by recovery.
+                status = ended
+            elif settled:
+                status = "FAILED"
+            else:
+                continue
+            projection, finish = (
+                _unaccepted_projection(binding, status),
+                status if managed else None,
+            )
         else:
             continue
+        if timestamp is not None:
+            projection["timestamp"] = timestamp
         paths.append(
-            save(
-                name, binding, _unaccepted_projection(binding, status), status if managed else None
+            _save_intent(
+                experiment,
+                generation_id,
+                f"attempt-{attempt_id}",
+                binding,
+                projection,
+                finish=finish,
+                newest=None if shown is None else shown.get(attempt_id),
             )
         )
     return paths
@@ -991,23 +954,6 @@ def _save_generation_intents(
         ),
         finish="FINISHED",
     )
-
-
-def _save_published(
-    experiment: Experiment, ledger: ValidatedLedger, generation_id: str
-) -> list[Path]:
-    """Save what a committed generation's reading sends its MLflow runs, sending nothing.
-
-    :param Experiment experiment: Configured experiment.
-    :param ValidatedLedger ledger: The run's ledger, holding the rows it published.
-    :param str generation_id: Committed generation.
-    :raises PublicationIntegrityError: The committed artifacts no longer validate.
-    :raises OSError: A delivery record cannot be read or written.
-    :return list[Path]: Every record of the generation still pending, attempt outcomes an
-        earlier upload left behind included.
-    """
-    _save_reading(experiment, ledger, generation_id, ended=False)
-    return _pending_records(experiment, generation_id)
 
 
 def _generation_publication_record(
@@ -1398,7 +1344,8 @@ def _deliver_outstanding(
         generations = _delivery_generations(experiment, scope, skip)
         _stage_outstanding(experiment, ledger, generations, unresolved=unresolved)
         if published and skip is not None:
-            own = _save_published(experiment, ledger, skip)
+            _save_reading(experiment, ledger, skip, ended=False)
+            own = _pending_records(experiment, skip)
         creations = pending_creation_records(experiment, scope, skip=skip)
         # A closing run that published without launching has its summary run created here too.
         unbound = _unbound_summaries(
@@ -1454,7 +1401,8 @@ def _deliver_outstanding(
                 unresolved=unresolved,
             )
             if skip is not None and skip in unbound:
-                own_pending = _save_published(experiment, ledger, skip)
+                _save_reading(experiment, ledger, skip, ended=False)
+                own_pending = _pending_records(experiment, skip)
             pending = _pending_records(experiment, scope, skip=skip, shared=True)
         if tally.sending and (pending or own_pending):
             total = len(pending) + len(own_pending)
@@ -1478,25 +1426,15 @@ def _deliver_outstanding(
         errors.extend(unresolved.values())
 
 
-def owed_summaries(
-    experiment: Experiment, scope: str | None = None, skip: str | None = None
-) -> tuple[list[str], list[str]]:
-    """Name the generations in scope whose summary run still owes MLflow its record, without the lock.
-
-    Every check of what a generation owes MLflow beyond its saved records and pending creations
-    goes through here. A run binds its summary run before its first trial and saves that run's
-    record at closeout, so a bound summary run without its record is a live run's own, one a run
-    killed outright left, or one a damaged record keeps from being saved; only a delivery pass,
-    ``recover-run`` or sync-tracking saves it. A published generation that launched nothing
-    has no summary run until a delivery pass creates it.
+def owed_summaries(experiment: Experiment, scope: str | None = None) -> tuple[list[str], list[str]]:
+    """Name the generations in scope whose summary run still owes MLflow its record.
 
     :param Experiment experiment: MLflow-backed experiment.
     :param str | None scope: One generation, or ``None`` for every generation.
-    :param str | None skip: Generation left out, a live invocation's own.
     :return tuple[list[str], list[str]]: The generations whose bound summary run has no record,
         and the published ones whose summary run is neither bound nor being created, each sorted.
     """
-    generations = _delivery_generations(experiment, scope, skip)
+    generations = _delivery_generations(experiment, scope, None)
     unsaved = [
         generation_id
         for generation_id in generations
