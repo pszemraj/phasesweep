@@ -30,7 +30,38 @@ from phasesweep.runtime.reaper import (
     StaleProcessIdentity,
 )
 from tests.conftest import make_experiment, reaped_pid
-from tests.recovery_helpers import fabricate_registered_attempt
+from tests.recovery_helpers import fabricate_registered_attempt, fabricate_stale_trial
+
+
+def test_a_crashed_stale_trial_settles_when_the_config_no_longer_has_its_phase(
+    tmp_path: Path,
+) -> None:
+    """A stale trial whose trainer crashed, with no generation recorded and a phase the config dropped, has its failure recorded; only its trial line is left out."""
+    experiment = make_experiment(
+        workdir=tmp_path / "runs", storage=f"journal:///{tmp_path / 'e.journal'}"
+    )
+    study, trial_dir, number, attempt_dir = fabricate_stale_trial(
+        experiment, "p", attempt_id="crashed"
+    )
+    write_attempt_lifecycle(
+        attempt_dir,
+        attempt_id="crashed",
+        state="exited",
+        ended_by="trainer",
+        return_code=3,
+        cleanup_confirmed=True,
+    )
+    trial = study.get_trials(deepcopy=False)[number]
+    record = _AttemptRecord("crashed", attempt_dir, trial_dir, None, "renamed-away", number)
+
+    assert (
+        attempts._record_unfinished_trial_outcome(
+            study, trial, record=record, experiment=experiment
+        )
+        is None
+    )
+    settled = study.get_trials(deepcopy=False)[number]
+    assert str(settled.user_attrs[attempts.FAILURE_REASON_ATTR]).startswith("non-zero exit code 3")
 
 
 @pytest.mark.parametrize(

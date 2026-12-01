@@ -1698,7 +1698,12 @@ def _record_unfinished_trial_outcome(
                 f"The failure of stale RUNNING trial {trial.number} in study "
                 f"{study.study_name!r} was recorded, but its reason could not be saved."
             ) from exc
-    return crashed if known else _producing_phase(record, experiment)
+    if not known:
+        # Without a generation the line is printed under the current config, which may no
+        # longer have the phase. The line never blocks the settlement.
+        with contextlib.suppress(PhaseSweepError, StopIteration):
+            crashed = _producing_phase(record, experiment)
+    return crashed
 
 
 def _attempt_lifecycle(record: _AttemptRecord) -> AttemptLifecycle | None:
