@@ -27,7 +27,7 @@ if typing.TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
     from mcp.types import ToolAnnotations
 
-from phasesweep import __version__
+from phasesweep._metadata import __version__
 from phasesweep.config.common import SAFE_NAME_PATTERN
 from phasesweep.engine.artifacts import LOG_FORMAT
 from phasesweep.engine.read import CostAdvisoryStatus, EdgeAdvisoryStatus
