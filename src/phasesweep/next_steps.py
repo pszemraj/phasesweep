@@ -173,9 +173,9 @@ def _unsaved_tracking_comment(
     """
     if config.mlflow is None:
         return None
-    from phasesweep.tracking.publication import unsaved_generations
+    from phasesweep.tracking.publication import owed_summaries
 
-    count = len(unsaved_generations(config))
+    count = len(owed_summaries(config)[0])
     if not count:
         return None
     its = "its" if count == 1 else "their"

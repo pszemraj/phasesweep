@@ -1579,29 +1579,36 @@ def _owed(experiment: Experiment, skip: str | None) -> bool:
     return bool(
         _pending_records(experiment, None, skip=skip)
         or pending_creation_records(experiment, skip=skip)
-        or any(
-            not delivery_record_path(experiment, generation_id, SUMMARY_RECORD).exists()
-            for generation_id in _delivery_generations(experiment, None, skip)
-        )
+        or any(owed_summaries(experiment, None, skip))
     )
 
 
-def unsaved_generations(experiment: Experiment) -> list[str]:
-    """Name the generations whose summary run is bound but has no record, without the lock.
+def owed_summaries(
+    experiment: Experiment, scope: str | None = None, skip: str | None = None
+) -> tuple[list[str], list[str]]:
+    """Name the generations in scope whose summary run still owes MLflow its record, without the lock.
 
-    A run binds its summary run before its first trial and saves that run's record at closeout,
-    so while no run holds the experiment's locks, a bound summary run without its record is one
-    a run killed outright left, or one a damaged record keeps from being saved. Its outcomes are
-    in no delivery count until a run, ``recover-run`` or sync-tracking saves them.
+    Every check of what a generation owes MLflow beyond its saved records and pending creations
+    goes through here. A run binds its summary run before its first trial and saves that run's
+    record at closeout, so a bound summary run without its record is a live run's own, one a run
+    killed outright left, or one a damaged record keeps from being saved; only a delivery pass,
+    ``recover-run`` or sync-tracking saves it. A published generation that launched nothing
+    has no summary run until a delivery pass creates it.
 
     :param Experiment experiment: MLflow-backed experiment.
-    :return list[str]: Generation IDs, sorted.
+    :param str | None scope: One generation, or ``None`` for every generation.
+    :param str | None skip: Generation left out, a live invocation's own.
+    :return tuple[list[str], list[str]]: The generations whose bound summary run has no record,
+        and the published ones whose summary run is neither bound nor being created, each sorted.
     """
-    return sorted(
-        path.parent.name
-        for path in tracking_root(experiment).glob(f"*/{GENERATION_BINDING_FILE}")
-        if not delivery_record_path(experiment, path.parent.name, SUMMARY_RECORD).exists()
-    )
+    generations = _delivery_generations(experiment, scope, skip)
+    unsaved = [
+        generation_id
+        for generation_id in generations
+        if summary_binding_path(experiment, generation_id).is_file()
+        and not delivery_record_path(experiment, generation_id, SUMMARY_RECORD).exists()
+    ]
+    return unsaved, _unbound_summaries(experiment, generations)
 
 
 def deliver_ended_generations(
@@ -1815,7 +1822,7 @@ def delivery_counts(
         else sum(not _read_delivery(path).delivered for path in paths)
     )
     # A published generation's summary run still to be created counts as an unconfirmed creation.
-    unbound = _unbound_summaries(experiment, _delivery_generations(experiment, generation_id, None))
+    _unsaved, unbound = owed_summaries(experiment, generation_id)
     creations = len(pending_creation_records(experiment, generation_id)) + len(unbound)
     return DeliveryCounts(records, creations, len(paths) - records)
 
