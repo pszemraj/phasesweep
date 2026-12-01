@@ -583,6 +583,16 @@ cat <workdir>/contract_check/contract_check/trial_00000__*/result.json
 
 A trial that does not report what the extractor expects fails with the cause on its trial line as `reason:`, for example `reason: metric extractor: JSON envelope at ... does not report objective 'eval_loss_typo'; it reports 'eval_loss'.` A mismatched `split`, `policy`, `checkpoint` or `expected_step` ends the same way, with the value the envelope holds. Inspect `stdout.log` and `stderr.log` in that attempt's directory, `<phase>/attempts/<attempt-id>/`, and the configured local evidence file or bound native tracking run. On success `show-winners` prints the metric and every recorded `observed` value. See [inspection commands](runtime.md#inspection-commands) for locating the trial rows with in-memory storage.
 
+To check that the trainer continues an interrupted trial, make another copy with `experiment: resume_check` and `storage: auto` (which needs a nonempty `provenance`) and a budget that saves a checkpoint within a minute or two. Run it, press Ctrl-C once a checkpoint is saved, and run the same command again. The second run prints:
+
+```text
+04:23:00  contract_check  trial 1  RERUN of trial 0
+                          reason: orchestrator interrupted by SIGINT
+04:23:00  contract_check  trial 1  RUNNING  resumes trial 0
+```
+
+`phasesweep status resume_check.yaml --trials` then lists trial 0 as `INTERRUPTED` and names trial 1's directory as the `trial_00000__...` one trial 0 opened. The trainer's own log in that directory must show it loading the checkpoint and continuing from the step it saved, not from step 0; [interrupted trials](runtime.md#interrupted-trials-rerun) gives the rules.
+
 ### Source-checkout preflight
 
 Before launching a source-checkout trainer, verify the package actually imported by the configured Python executable. Running a checkout's example script does not make Python import that checkout's library. Match the example to its installed library, or install the checkout into the trainer's environment, with that environment active:
