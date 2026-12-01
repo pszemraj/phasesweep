@@ -55,6 +55,7 @@ from phasesweep.engine.trial_dirs import (
     _expected_trial_dir_name,
     directory_launches,
     producing_attempts,
+    started_launches,
 )
 from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING, OperatorAction, PhaseSweepError
 from phasesweep.evidence.baseline import read_paths
@@ -304,14 +305,7 @@ def _last_measured_attempt(
     :param Mapping[str, ProducingAttempt] attempts: Producing rows of the phase.
     :return str | None: That attempt's ID, or ``None``.
     """
-    launches = sorted(
-        (
-            item
-            for item in directory_launches(attempts, directory=Path(name)).get(name, ())
-            if item.may_have_started
-        ),
-        key=lambda item: item.order,
-    )
+    launches = started_launches(directory_launches(attempts, directory=Path(name)).get(name, ()))
     measured = {
         row.user_attrs.get(ATTEMPT_ID_ATTR)
         for row in rows

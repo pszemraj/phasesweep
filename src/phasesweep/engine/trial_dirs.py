@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Container, Iterator, Mapping, Sequence
+from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from stat import S_ISLNK
 from typing import NamedTuple
@@ -226,6 +226,15 @@ def directory_launches(
     return launches
 
 
+def started_launches(launches: Iterable[DirectoryLaunch]) -> list[DirectoryLaunch]:
+    """Keep the launches in a directory that may have started a trainer, in launch order.
+
+    :param Iterable[DirectoryLaunch] launches: One directory's physical launch records.
+    :return list[DirectoryLaunch]: Those that may have started, ordered by launch.
+    """
+    return sorted((item for item in launches if item.may_have_started), key=lambda i: i.order)
+
+
 def overwritable_results(
     launches: Sequence[DirectoryLaunch], standing: Container[str], *, launching: bool
 ) -> list[DirectoryLaunch]:
@@ -240,7 +249,7 @@ def overwritable_results(
         False the ledger is read back and the last recorded launch overwrites nothing.
     :return list[DirectoryLaunch]: Standing launches a later launch followed, in launch order.
     """
-    started = sorted((item for item in launches if item.may_have_started), key=lambda i: i.order)
+    started = started_launches(launches)
     return [
         item for item in (started if launching else started[:-1]) if item.attempt_id in standing
     ]
