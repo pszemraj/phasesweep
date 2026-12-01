@@ -1479,17 +1479,17 @@ def _environment_entries(old: dict[str, str], new: dict[str, str]) -> list[_Envi
 
 
 def _path_list_difference(before: str, after: str) -> str:
-    """Name the entries two search-path lists do not share, or show the recorded order.
+    """Name the entries two search-path lists do not share, and show the recorded order if it moved.
 
     Both values come from :func:`phasesweep.engine.trial._environment_identity`, which keeps
-    each entry once, so lists with the same entries differ only in order. Order decides which
-    entry a lookup finds first, and the entries alone do not say how to restore it, so that
-    case shows the recorded value whole.
+    each entry once. Order decides which entry a lookup finds first, and the entries alone do
+    not say how to restore it, so when the entries both lists hold appear in another order,
+    the recorded value is shown whole, whether or not an entry was also added or removed.
 
     :param str before: Recorded value.
     :param str after: Current value.
     :return str: ``only recorded: a, b; only current: c``, with a side left out when it has
-        none, or the recorded value for the same entries in another order.
+        none, then the recorded value when the shared entries are in another order.
     """
     recorded, current = before.split(os.pathsep), after.split(os.pathsep)
     parts = [
@@ -1500,9 +1500,12 @@ def _path_list_difference(before: str, after: str) -> str:
         )
         if entries
     ]
-    if parts:
-        return "; ".join(parts)
-    return f"the same entries in another order (recorded {_render_value(before)})"
+    if [entry for entry in recorded if entry in current] != [
+        entry for entry in current if entry in recorded
+    ]:
+        shared = "shared entries" if parts else "the same entries"
+        parts.append(f"{shared} in another order (recorded {_render_value(before)})")
+    return "; ".join(parts)
 
 
 def _describe_environment_changes(old: dict[str, str], new: dict[str, str]) -> str:

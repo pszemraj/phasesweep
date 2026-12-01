@@ -122,6 +122,14 @@ def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
         ),
         pytest.param(
             {},
+            {"PATH": "/opt/new/bin:/usr/bin:/opt/first/bin"},
+            [],
+            "Compared with trial 0: PATH: only current: /opt/new/bin; shared entries in another "
+            'order (recorded "/opt/first/bin:/usr/bin").',
+            id="reordered-and-added-path",
+        ),
+        pytest.param(
+            {},
             {"TZ": "Asia/Tokyo", "PATH": "/opt/second/bin:/usr/bin"},
             [],
             "Compared with trial 0: PATH: only recorded: /opt/first/bin; only current: "
