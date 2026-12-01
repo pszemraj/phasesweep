@@ -526,15 +526,16 @@ def _render_changed_values(old: object, new: object) -> tuple[str, str]:
     return window(old_text), window(new_text)
 
 
-def capped_listing(entries: Sequence[str]) -> str:
-    """Join the first :data:`_MAX_REPORTED_CHANGES` entries of a diagnostic and count the rest.
+def capped_listing(entries: Sequence[str], *, limit: int = _MAX_REPORTED_CHANGES) -> str:
+    """Join the first ``limit`` entries of a diagnostic and count the rest.
 
     :param Sequence[str] entries: The rendered entries, in the order to show them.
+    :param int limit: Entries spelled out before the rest are counted.
     :return str: The joined entries, ending ``and N more`` past the cap.
     """
-    shown = list(entries[:_MAX_REPORTED_CHANGES])
-    if len(entries) > _MAX_REPORTED_CHANGES:
-        shown.append(f"and {len(entries) - _MAX_REPORTED_CHANGES} more")
+    shown = list(entries[:limit])
+    if len(entries) > limit:
+        shown.append(f"and {len(entries) - limit} more")
     return "; ".join(shown)
 
 

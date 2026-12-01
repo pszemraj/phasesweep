@@ -10,6 +10,7 @@ from typing import Literal, NotRequired, TypeAlias, TypedDict, get_args
 
 import optuna
 
+from phasesweep.engine.fingerprints import capped_listing
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.provenance import CodeRevision, _checked_code_revision
 from phasesweep.engine.repeats import (
@@ -848,20 +849,8 @@ def _describe_evaluation_point(detail: EvaluationDetail, *, winner_trial: int) -
         f"evaluation_point: the winner, trial {winner_trial}, was measured at {axis} "
         f"{param_text(position[winner_trial])}; {plural(len(short), 'ranked trial')} fell more "
         f"than {_POSITION_TOLERANCE:.0%} short of the furthest, {param_text(furthest)}: "
-        f"{_listed(short)}"
+        f"{capped_listing(short, limit=_LOGGED_VALUES)}"
     )
-
-
-def _listed(entries: Sequence[str]) -> str:
-    """Join log entries, counting the ones past the first few instead of spelling them out.
-
-    :param Sequence[str] entries: The entries, in order.
-    :return str: The joined entries, with the overflow counted.
-    """
-    listed = ", ".join(entries[:_LOGGED_VALUES])
-    if len(entries) > _LOGGED_VALUES:
-        listed += f" and {len(entries) - _LOGGED_VALUES} more"
-    return listed
 
 
 def _describe_code_revision(detail: CodeRevisionDetail) -> str:
@@ -924,7 +913,7 @@ def _describe_survivorship(
     ]
     return (
         f"survivorship: {missing} of {plural(total, 'configuration')} "
-        f"{'has' if missing == 1 else 'have'} no result ({_listed(entries)})"
+        f"{'has' if missing == 1 else 'have'} no result ({capped_listing(entries, limit=_LOGGED_VALUES)})"
     )
 
 
@@ -1031,8 +1020,9 @@ def _describe_group_tie(
     gaps = {each["trial_number"]: each for each in tie_group_comparisons(best, groups)}
     # Complete groups all hold one member per repeat value, so every pair shares a threshold.
     threshold = gaps[noisy[0]]["threshold"] or 0.0
-    listed = _listed(
-        [f"group {number} at gap {objective_text(gaps[number]['gap'])}" for number in noisy]
+    listed = capped_listing(
+        [f"group {number} at gap {objective_text(gaps[number]['gap'])}" for number in noisy],
+        limit=_LOGGED_VALUES,
     )
     # Slot groups of one configuration add n - 1 to df once, so df / (n - 1) counts configurations.
     configurations = df // (best.spread["n"] - 1)

@@ -554,8 +554,8 @@ def test_evaluation_point_line_names_the_winner_and_the_short_trials() -> None:
 
     assert line == (
         "evaluation_point: the winner, trial 7, was measured at step 995; 6 ranked trials fell "
-        "more than 1% short of the furthest, 1000: trial 1 at 400, trial 2 at 500, trial 3 at "
-        "600, trial 4 at 700, trial 5 at 800 and 1 more"
+        "more than 1% short of the furthest, 1000: trial 1 at 400; trial 2 at 500; trial 3 at "
+        "600; trial 4 at 700; trial 5 at 800; and 1 more"
     )
 
 
@@ -664,8 +664,8 @@ def test_survivorship_warning_names_each_failed_configuration() -> None:
     (line,) = _describe_flagged(block, winner_trial=0, trials=trials)
 
     assert line == (
-        "survivorship: 6 of 7 configurations have no result (trial 1 x=10 failed, trial 2 x=11 "
-        "failed, trial 3 x=12 failed, trial 4 x=13 failed, trial 5 x=14 failed and 1 more)"
+        "survivorship: 6 of 7 configurations have no result (trial 1 x=10 failed; trial 2 x=11 "
+        "failed; trial 3 x=12 failed; trial 4 x=13 failed; trial 5 x=14 failed; and 1 more)"
     )
 
 
@@ -1496,7 +1496,7 @@ def test_selection_records_the_block_and_logs_each_flagged_check(
     assert warnings[0] == (
         "[p] evaluation_point: the winner, trial 0, was measured at step 1000; 1 ranked trial "
         "fell more than 1% short of the furthest, 1000: trial 1 at 400; survivorship: 2 of 4 "
-        "configurations have no result (trial 2 x=5 failed, trial 3 x=6 failed)"
+        "configurations have no result (trial 2 x=5 failed; trial 3 x=6 failed)"
     )
 
 
