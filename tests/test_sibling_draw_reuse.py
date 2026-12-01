@@ -42,6 +42,9 @@ from phasesweep.engine.trial_dirs import producing_attempts
 from phasesweep.evidence.models import JsonExtractor
 from tests.conftest import (
     addressed_phase_study,
+    announce_start,
+    cut_trial_at_phase_deadline,
+    killed_while_training,
     make_experiment,
     record_accepted_partial_timeout,
     write_trainer,
@@ -1173,10 +1176,14 @@ def test_kept_attempts_that_reach_the_target_outrank_a_siblings_partial_result(
 
 @pytest.mark.parametrize("partial", [True, False], ids=["partial-sibling", "ordinary"])
 def test_a_tripped_failure_streak_stops_adoption_in_the_run_and_its_preview(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, partial: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, partial: bool
 ) -> None:
-    """A streak at the limit refuses before any kept attempt, partial cohort or not, adds a row."""
+    """A streak at the limit refuses before any kept attempt, partial cohort or not, adds a row.
+
+    The phase deadline cuts the third launch once it trains, whatever the first two cost.
+    """
     launches = tmp_path / "launches"
+    started = tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
@@ -1190,16 +1197,19 @@ def test_a_tripped_failure_streak_stops_adoption_in_the_run_and_its_preview(
             print(args.x, file=log)
         launch = len(Path({str(launches)!r}).read_text().splitlines())
         if launch == 3:
+            {announce_start(started)}
             time.sleep(30)
         data = {{"acc": args.x}} if launch < 3 else {{"loss": args.x, "acc": args.x}}
         args.out.write_text(json.dumps(data))
         """,
     )
     phase = _phase("random", 4).model_copy(update={"max_consecutive_failures": 10})
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=2, started=started)
     with pytest.raises(PhaseTimeoutError):
         run_experiment(
-            _config(tmp_path, trainer, phase.model_copy(update={"timeout_seconds_per_phase": 3}))
+            _config(tmp_path, trainer, phase.model_copy(update={"timeout_seconds_per_phase": 600}))
         )
+    assert killed_while_training(cut)
     sibling = _config(tmp_path, trainer, phase.model_copy(update={"n_trials": 3}), "acc")
     run_experiment(sibling)
     if partial:
