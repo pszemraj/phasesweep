@@ -201,6 +201,22 @@ def _has_exited(pid: int, state: bytes) -> bool:
         return False
 
 
+def _stat_fields(pid: int) -> list[bytes]:
+    """Read ``/proc/<pid>/stat`` and return the fields after the command name.
+
+    The command name sits in parentheses and may itself contain spaces or ``)``, so the
+    fields start after the last ``)``: state first, then the parent PID and process group.
+
+    :param int pid: Process whose ``stat`` is read.
+    :return list[bytes]: The whitespace-separated fields after the command name.
+    :raises FileNotFoundError: The process has vanished.
+    :raises OSError: The ``stat`` file cannot be read.
+    """
+    with open(f"/proc/{pid}/stat", "rb") as stat_file:
+        data = stat_file.read()
+    return data[data.rfind(b")") + 2 :].split()
+
+
 def _unreadable_member(pid: int, pgid: int) -> bool | None:
     """Decide whether a process whose ``stat`` could not be read is in the trainer group.
 
@@ -254,10 +270,7 @@ def _trainer_group_alive(pgid: int, members: list[int] | None = None) -> bool:
                 continue
             pid = int(entry.name)
             try:
-                with open(f"/proc/{entry.name}/stat", "rb") as stat_file:
-                    data = stat_file.read()
-                right_paren = data.rfind(b")")
-                fields = data[right_paren + 2 :].split()
+                fields = _stat_fields(pid)
                 state = fields[0]
                 member_pgid = int(fields[2])
             except FileNotFoundError:
@@ -323,9 +336,7 @@ def _adopted_children(root: int) -> list[int]:
             if not entry.name.isdigit() or entry.name == str(root):
                 continue
             try:
-                with open(f"/proc/{entry.name}/stat", "rb") as stat_file:
-                    data = stat_file.read()
-                parent = int(data[data.rfind(b")") + 2 :].split()[1])
+                parent = int(_stat_fields(int(entry.name))[1])
             except (IndexError, OSError, ValueError):
                 continue
             if parent == guardian:
