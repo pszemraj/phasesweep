@@ -227,26 +227,6 @@ def _trial_attempt(
     )
 
 
-_ATTEMPT_ENTRY_REQUIRED_FIELDS = frozenset(
-    {
-        "schema_version",
-        "kind",
-        "attempt_id",
-        "experiment",
-        "phase",
-        "study_name",
-        "storage_locator",
-        "trial_number",
-        "trial_dir",
-        "attempt_dir",
-        "generation_id",
-    }
-)
-_TRACKING_RECEIPT_FIELDS = frozenset(
-    {"schema_version", "operation_id", "generation_id", "cleanup_confirmed"}
-)
-
-
 def _register_tracking_operation(
     experiment: Experiment, *, operation_id: str, generation_id: str, directory: Path
 ) -> None:
@@ -298,7 +278,8 @@ def _tracking_cleanup_receipts(experiment: Experiment) -> dict[str, str]:
         generation_id = path.parent.parent.name
         if not (
             isinstance(payload, dict)
-            and set(payload) == _TRACKING_RECEIPT_FIELDS
+            and set(payload)
+            == {"schema_version", "operation_id", "generation_id", "cleanup_confirmed"}
             and type(payload["schema_version"]) is int
             and payload["schema_version"] == TRACKING_RECEIPT_SCHEMA_VERSION
             and payload["operation_id"] == path.stem
@@ -490,20 +471,16 @@ def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
             raise _unusable_entry_error(entry_path, _PARTIAL_SCHEMA) from exc
     if (
         not isinstance(payload, dict)
-        or not _ATTEMPT_ENTRY_REQUIRED_FIELDS.issubset(payload)
+        or not {"schema_version", "experiment", "storage_locator", "trial_number"} <= set(payload)
         or payload.get("kind") != "trial"
-        or not isinstance(payload.get("attempt_id"), str)
-        or not isinstance(payload.get("phase"), str)
-        or not isinstance(payload.get("trial_dir"), str)
-        or not isinstance(payload.get("attempt_dir"), str)
-        or not isinstance(payload.get("study_name"), str)
-        or (
-            payload.get("storage_locator") is not None
-            and not isinstance(payload.get("storage_locator"), str)
+        or not all(
+            isinstance(payload.get(name), str)
+            for name in ("attempt_id", "phase", "trial_dir", "attempt_dir", "study_name")
         )
+        or not isinstance(payload["storage_locator"], str | None)
         or not isinstance(payload.get("generation_id"), str)
-        or not payload.get("generation_id")
-        or type(payload.get("trial_number")) is not int
+        or not payload["generation_id"]
+        or type(payload["trial_number"]) is not int
     ):
         raise _unusable_entry_error(entry_path, _PARTIAL_SCHEMA)
     return payload
