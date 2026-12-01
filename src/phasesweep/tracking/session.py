@@ -889,6 +889,23 @@ def _resolve_source(
         return experiment_id
 
 
+def resolved_source(experiment: Experiment) -> str:
+    """Return the experiment ID every resolution in this cohort is held to.
+
+    :func:`_resolve_source` records it and refuses a resolution that differs, so right after a
+    resolve it names the experiment that resolve found.
+
+    :param Experiment experiment: MLflow-backed experiment whose target has resolved.
+    :raises OSError: The source record cannot be read.
+    :raises ValueError: The source record is malformed.
+    :return str: The resolved experiment ID.
+    """
+    record = read_record(
+        tracking_root(experiment) / SOURCE_FILE, schema_version=SOURCE_SCHEMA_VERSION
+    )
+    return json_text(record, "experiment_id")
+
+
 def prepare_generation(
     experiment: Experiment,
     *,
@@ -897,6 +914,7 @@ def prepare_generation(
     deadline: float | None,
     config_fingerprint: str | None = None,
     worker_generation: str | None = None,
+    experiment_id: str | None = None,
 ) -> RunBinding:
     """Resolve the source experiment and bind a generation's summary run once.
 
@@ -912,6 +930,8 @@ def prepare_generation(
         configured experiment's.
     :param str | None worker_generation: Invocation registering the workers, defaulting to
         ``generation_id``.
+    :param str | None experiment_id: The source experiment the calling delivery pass already
+        resolved, which is not resolved again; ``None`` resolves it.
     :return RunBinding: The generation summary run's binding.
     """
     assert experiment.mlflow is not None
@@ -919,12 +939,13 @@ def prepare_generation(
         parent_path = summary_binding_path(experiment, generation_id)
         if parent_path.is_file():
             return read_binding(parent_path.parent, parent_path.name)
-        experiment_id = _resolve_source(
-            experiment,
-            generation_id=worker_generation or generation_id,
-            environment=environment,
-            deadline=deadline,
-        )
+        if experiment_id is None:
+            experiment_id = _resolve_source(
+                experiment,
+                generation_id=worker_generation or generation_id,
+                environment=environment,
+                deadline=deadline,
+            )
         from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
 
         parent_identity: RunIdentity = {

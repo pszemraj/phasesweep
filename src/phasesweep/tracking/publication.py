@@ -62,6 +62,7 @@ from phasesweep.tracking.session import (
     refused_text,
     require_tracking_target,
     resolve_pending_creations,
+    resolved_source,
     summary_binding_path,
     tracking_root,
     write_record,
@@ -267,6 +268,7 @@ def _bind_summaries(
     generation_ids: list[str],
     environment: Mapping[str, str],
     *,
+    experiment_id: str | None,
     worker_generation: str | None,
     tally: DeliveryTally,
     deadline: float | None,
@@ -274,11 +276,14 @@ def _bind_summaries(
     """Create the summary run of each published generation that launched nothing.
 
     Creation keeps its intent until the run is confirmed, so a lost answer is searched for by a
-    later pass rather than sent again. A failure costs a warning, as for an upload.
+    later pass rather than sent again. A failure costs a warning, as for an upload. The target
+    is resolved at most once for all of them, so each costs only its creation request.
 
-    :param Experiment experiment: Configured target, already resolved.
+    :param Experiment experiment: Configured target.
     :param list[str] generation_ids: From :func:`_unbound_summaries`.
     :param Mapping[str, str] environment: Composed credentials and transport.
+    :param str | None experiment_id: The source experiment this pass resolved, or ``None`` to
+        have the first creation resolve it.
     :param str | None worker_generation: Invocation registering the workers, or ``None`` for
         each generation's own.
     :param DeliveryTally tally: The delivery this pass belongs to.
@@ -294,13 +299,14 @@ def _bind_summaries(
         publication, _ = _validate_generation_publishable(experiment, generation_id)
         fingerprint = publication.summary.get("config_fingerprint")
         try:
-            prepare_generation(
+            binding = prepare_generation(
                 experiment,
                 generation_id=generation_id,
                 environment=environment,
                 deadline=deadline,
                 config_fingerprint=fingerprint if isinstance(fingerprint, str) else None,
                 worker_generation=worker_generation,
+                experiment_id=experiment_id,
             )
         except ProcessCleanupUncertainError:
             raise
@@ -308,6 +314,8 @@ def _bind_summaries(
             intent = tracking_root(experiment) / generation_id / PENDING_GENERATION_BINDING_FILE
             if tally.warn_failure(experiment, intent, exc, waiting="the records must wait"):
                 return
+        else:
+            experiment_id = binding["experiment_id"]
 
 
 def _records(experiment: Experiment, scope: str | None, *, skip: str | None = None) -> list[Path]:
@@ -1420,7 +1428,7 @@ def _deliver_outstanding(
     staged first, locally, a closing run's published reading after the ended generations'
     records, so its records are the newest its runs receive, and nothing is requested when
     nothing is pending or ``tally`` has stopped sending. Then the target is resolved if asked,
-    pending creations are searched, so a run a timed-out creation made late is bound and its
+    once for the whole pass, the summary-run creations included, pending creations are searched, so a run a timed-out creation made late is bound and its
     records rebuilt, the summary run of each published generation that launched nothing is
     created, and every pending record is sent, a closing run's own after the ended generations'
     ones, so the outcomes an earlier run left go first and one MLflow refuses holds back none of
@@ -1481,6 +1489,7 @@ def _deliver_outstanding(
         if not tally.sending or not (creations or unbound or pending or own_pending):
             return
         environment = _environment_identity(experiment, experiment.phases[0].name).values
+        resolved = None
         if resolve:
             assert worker_generation is not None
             require_tracking_target(
@@ -1490,6 +1499,7 @@ def _deliver_outstanding(
                 deadline=deadline,
                 resolve_only=True,
             )
+            resolved = resolved_source(experiment)
         # Report lines, so the console shows what the seconds before the next lines are for,
         # printed once the target answered, as only then is something sent. A search can bind a
         # run whose record is then rebuilt, so the records are counted for their line only once
@@ -1518,6 +1528,7 @@ def _deliver_outstanding(
                 experiment,
                 _unbound_summaries(experiment, unbound),
                 environment,
+                experiment_id=resolved,
                 worker_generation=worker_generation,
                 tally=tally,
                 deadline=deadline,

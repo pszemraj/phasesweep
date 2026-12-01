@@ -364,6 +364,24 @@ def test_a_generation_that_launched_nothing_delivers_its_reading(tmp_path, monke
     assert publication.delivery_counts(experiment).pending == 0
 
 
+@pytest.mark.integration
+def test_a_pass_that_creates_a_rereads_summary_run_resolves_the_target_once(tmp_path, monkeypatch):
+    """The closeout of a run that launched nothing resolves the target once, for its summary-run creation too."""
+    config, _uploads, _attempt = _reread_setup(tmp_path, monkeypatch)
+    respond = session.request_operation
+    actions: list[object] = []
+
+    def counted(request: JsonObject, **kwargs: object) -> JsonObject:
+        actions.append(request["action"])
+        return respond(request, **kwargs)
+
+    monkeypatch.setattr(session, "request_operation", counted)
+    monkeypatch.setattr(worker, "request_operation", counted)
+    run_experiment(Experiment.model_validate(config))
+    assert actions.count("resolve") == 1
+    assert actions.count("create") == 1
+
+
 def test_an_outage_leaves_a_rereads_summary_run_for_sync_tracking(tmp_path, monkeypatch):
     """A silent tracker at the closeout keeps the reread published; sync-tracking creates its summary run."""
     config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
