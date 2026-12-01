@@ -38,6 +38,8 @@ from phasesweep.engine.study_policy import _load_phase_policy_state
 from tests.conftest import (
     FAKE_TRAIN_METRIC,
     addressed_phase_study,
+    cut_trial_at_phase_deadline,
+    killed_while_training,
     make_experiment,
     phase_trials,
 )
@@ -285,32 +287,41 @@ def test_fixed_configuration_killed_mid_trial_reruns_its_one_attempt(
 
 
 def test_phase_deadline_interrupts_a_trial_that_reruns_once_the_phase_continues(
-    harness: RerunHarness, controls: _Controls
+    harness: RerunHarness, controls: _Controls, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A deadline's interrupted trial leaves the phase short, then reruns first when it continues."""
+    """A deadline's interrupted trial leaves the phase short, then reruns first when it continues.
+
+    The deadline cuts held trial 1 once its trainer reaches the gate, whatever trial 0 costs.
+    """
     phase = Phase(
         name="p",
         n_trials=3,
         gpu_policy="none",
-        timeout_seconds_per_phase=6.0,
+        timeout_seconds_per_phase=600.0,
         sampler=Sampler(type="random", seed=5),
         search_space={"optimizer.lr": _LR},
     )
     control = controls(phase)
+    reached = harness.gate / "reached-1"
 
     refused = harness.experiment("refused", phase)
     (harness.gate / "hold-1").touch()
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=reached)
     with pytest.raises(TimeoutError, match=r"after 1/3 finished trials \(1 completed\)"):
         run_experiment(refused)
+    assert killed_while_training(cut)
     harness.release()
-    longer = phase.model_copy(update={"timeout_seconds_per_phase": 600.0})
-    run_experiment(harness.experiment("refused", longer))
-    assert _assert_matches_control(harness.experiment("refused", longer), control) == [1]
+    # The continuing run's budget is whole, so its trials end by themselves.
+    run_experiment(refused)
+    assert _assert_matches_control(refused, control) == [1]
 
     partial = phase.model_copy(update={"allow_incomplete_on_timeout": True})
     accepted = harness.experiment("accepted", partial)
     (harness.gate / "hold-1").touch()
+    reached.unlink()
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=reached)
     assert run_experiment(accepted)["p"].completion["incomplete"] is True
+    assert killed_while_training(cut)
     harness.release()
     # The same target replays the accepted partial and schedules nothing.
     run_experiment(accepted)
@@ -318,9 +329,7 @@ def test_phase_deadline_interrupts_a_trial_that_reruns_once_the_phase_continues(
         "COMPLETE",
         "INTERRUPTED",
     ]
-    raised = harness.experiment(
-        "accepted", partial.model_copy(update={"n_trials": 4, "timeout_seconds_per_phase": 600.0})
-    )
+    raised = harness.experiment("accepted", partial.model_copy(update={"n_trials": 4}))
     run_experiment(raised)
     assert _sources(raised) == {2: 1}
     assert _finished_trial_count(phase_trials(raised)) == 4
