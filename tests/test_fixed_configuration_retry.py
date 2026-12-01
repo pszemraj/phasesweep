@@ -48,7 +48,7 @@ from tests.experiments import write_experiment
 from tests.ledger_fixtures import published_survivorship
 from tests.recovery_helpers import fabricate_stale_trial
 
-_FRESH_THREE = "Phase 'p': n_trials=3 with an empty search_space would run 3 identical trials."
+_FRESH_THREE = "phases[p].n_trials=3 with an empty search_space would run 3 identical trials."
 _FRESH_THREE_REMEDY = "Use n_trials: 1."
 _WARNING = (
     "phase 'p' is a fixed configuration: n_trials above 1 only retries failed attempts, and a "
@@ -122,7 +122,7 @@ def test_failed_fixed_configuration_is_retried_by_raising_n_trials(
     with pytest.raises(TrialTargetRefusedError) as refused:
         run_experiment(attempt(3))
     assert str(refused.value) == (
-        "Phase 'p' is a fixed configuration with 1 failed attempt and no completed one; "
+        "phases[p] is a fixed configuration with 1 failed attempt and no completed one; "
         "raising n_trials retries it one attempt at a time."
     )
     assert refused.value.remediation == "Use n_trials at most 2, not 3."
@@ -139,7 +139,7 @@ def test_failed_fixed_configuration_is_retried_by_raising_n_trials(
     with pytest.raises(TrialTargetRefusedError) as repeated:
         run_experiment(attempt(3))
     assert str(repeated.value) == (
-        "Phase 'p' is a fixed configuration that already has a COMPLETE or INFEASIBLE trial; "
+        "phases[p] is a fixed configuration that already has a COMPLETE or INFEASIBLE trial; "
         "n_trials=3 would run the same configuration again."
     )
     assert repeated.value.remediation == "Keep n_trials at 2."

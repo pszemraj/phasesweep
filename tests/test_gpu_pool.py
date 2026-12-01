@@ -1077,33 +1077,33 @@ def test_real_nvidia_smi_resolves_index_zero_to_a_uuid(monkeypatch) -> None:
     [
         pytest.param(
             {"gpu_ids": [0, -1, 2]},
-            "non-negative CUDA device indices",
+            r"gpu_ids\.1\n.*greater than or equal to 0",
             id="gpu-ids-negative",
         ),
         pytest.param(
             {"gpu_ids": []},
-            "at least one CUDA device index",
+            r"gpu_ids\n.*at least 1 item",
             id="gpu-ids-empty",
         ),
         pytest.param(
             {"gpu_devices": ["GPU-ok", "bad,token"]},
-            "gpu_devices entries",
+            r"entries \['bad,token'\] are not CUDA_VISIBLE_DEVICES tokens",
             id="gpu-devices-ambiguous-token",
         ),
         pytest.param(
             {"gpu_ids": [0], "gpu_devices": ["GPU-deadbeef"]},
-            "mutually exclusive",
+            "gpu_ids and gpu_devices cannot be combined",
             id="gpu-ids-and-gpu-devices-exclusive",
         ),
         pytest.param(
             {"n_jobs": 2, "gpu_policy": "whole_node"},
-            "whole_node.*requires n_jobs=1",
+            "whole_node needs n_jobs 1; got n_jobs=2",
             id="whole-node-requires-single-job",
         ),
         # whole_node's device set is the trainer's world size, a semantic input, so leaving it to ambient detection is rejected.
         pytest.param(
             {"gpu_policy": "whole_node"},
-            "whole_node.*explicit gpu_ids or gpu_devices",
+            "whole_node needs gpu_ids or gpu_devices",
             id="whole-node-requires-explicit-device-set",
         ),
         pytest.param(
@@ -1114,13 +1114,13 @@ def test_real_nvidia_smi_resolves_index_zero_to_a_uuid(monkeypatch) -> None:
         # The fingerprint records the declared count, so a repeat is a semantic lie: gpu_ids=[0, 0] would fingerprint a 2-GPU world and lease one card.
         pytest.param(
             {"gpu_policy": "whole_node", "gpu_ids": [0, 0]},
-            "whole_node.*requires unique device tokens",
+            r"whole_node needs each device once; gpu_ids repeats \['0'\]",
             id="whole-node-duplicate-gpu-ids",
         ),
         # Whitespace is not a distinguishing feature: the runtime strips tokens before deduping, so the declared count must be counted post-strip too.
         pytest.param(
             {"gpu_policy": "whole_node", "gpu_devices": [" GPU-a ", "GPU-a"]},
-            "whole_node.*requires unique device tokens",
+            r"whole_node needs each device once; gpu_devices repeats \['GPU-a'\]",
             id="whole-node-duplicate-gpu-devices-after-stripping",
         ),
     ],
@@ -1137,7 +1137,9 @@ def test_phase_rejects_invalid_gpu_config(gpu_kwargs: dict[str, object], match: 
 
 
 def test_gpu_policy_none_parallel_requires_explicit_no_isolation_opt_in() -> None:
-    with pytest.raises(ValueError, match="gpu_policy='none'.*allow_no_gpu_isolation"):
+    with pytest.raises(
+        ValueError, match="gpu_policy none with n_jobs=2 needs allow_no_gpu_isolation"
+    ):
         Phase(
             name="p",
             n_trials=1,

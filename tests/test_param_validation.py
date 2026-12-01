@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import warnings
 
@@ -33,7 +34,7 @@ from tests.conftest import make_experiment
 )
 def test_seed_aliases_cannot_be_optimized_as_configuration(key: str) -> None:
     """Common trainer seed names belong in fixed inputs or the repeat axis."""
-    with pytest.raises(ValidationError, match="seed keys cannot be searched"):
+    with pytest.raises(ValidationError, match="is a seed, and a searched seed lets noise win"):
         Phase(
             name="p",
             n_trials=2,
@@ -56,7 +57,12 @@ def test_tpe_sampler_constant_liar_policy(n_jobs: int, constant_liar: bool) -> N
 
 def test_param_constructors_reject_invalid_scalar_settings() -> None:
     cases = [
-        ("float_low_gt_high", FloatParam, {"type": "float", "low": 1.0, "high": 0.0}, "low.*high"),
+        (
+            "float_low_gt_high",
+            FloatParam,
+            {"type": "float", "low": 1.0, "high": 0.0},
+            "low.*exceeds high",
+        ),
         (
             "float_log_non_positive",
             FloatParam,
@@ -67,25 +73,25 @@ def test_param_constructors_reject_invalid_scalar_settings() -> None:
             "int_step_zero",
             IntParam,
             {"type": "int", "low": 0, "high": 10, "step": 0},
-            "step must be > 0",
+            "greater than or equal to 1",
         ),
         (
             "int_log_step_not_one",
             IntParam,
             {"type": "int", "low": 1, "high": 100, "log": True, "step": 2},
-            "log=true with step != 1",
+            "log: true cannot be combined with step 2",
         ),
         (
             "categorical_non_scalar",
             CategoricalParam,
             {"type": "categorical", "choices": [[1, 2], [3, 4]]},
-            "Optuna-compatible scalars",
+            "element 0 is a list; use null, a boolean",
         ),
         (
             "categorical_nan_float",
             CategoricalParam,
             {"type": "categorical", "choices": [1.0, float("nan")]},
-            "must be finite",
+            "element 1 is nan; use a finite float",
         ),
     ]
 
@@ -106,7 +112,7 @@ def test_numeric_config_fields_reject_yaml_booleans(
     model: type, payload: dict[str, object]
 ) -> None:
     """Boolean YAML scalars must not become numeric sweep controls."""
-    with pytest.raises(ValidationError, match="numbers, not booleans"):
+    with pytest.raises(ValidationError, match="must be a number, not the boolean"):
         model.model_validate(payload)
 
 
@@ -116,7 +122,7 @@ def test_numeric_config_fields_reject_yaml_booleans(
 )
 def test_int_param_rejects_bounds_optuna_cannot_round_trip(low: int, high: int) -> None:
     """Numeric integer domains must survive Optuna's float representation."""
-    with pytest.raises(ValidationError, match=r"must stay within \[-9007199254740992, "):
+    with pytest.raises(ValidationError, match="9007199254740992"):
         IntParam(type="int", low=low, high=high)
 
 
@@ -188,7 +194,9 @@ def test_sampler_accepts_n_startup_trials_it_can_honor(
 
 def test_validate_rejects_incompatible_phase_settings() -> None:
     """Validation rejects incompatible sampler and parameter declarations."""
-    with pytest.raises(ValidationError, match="cmaes.*does not support categorical"):
+    with pytest.raises(
+        ValidationError, match="cmaes cannot sample the categorical search_space keys"
+    ):
         make_experiment(
             n_trials=1,
             sampler=Sampler(type="cmaes"),
@@ -222,43 +230,43 @@ def test_validate_rejects_invalid_grid_configs() -> None:
             "log_float",
             {"lr": {"type": "float", "low": 1e-5, "high": 1e-2, "log": True}},
             1,
-            "grid.*log-scale float",
+            "search_space.lr: the grid sampler cannot enumerate log: true",
         ),
         (
             "log_int",
             {"n": {"type": "int", "low": 1, "high": 1024, "log": True}},
             1,
-            "grid.*log-scale int",
+            "search_space.n: the grid sampler cannot enumerate log: true",
         ),
         (
             "float_no_step",
             {"x": {"type": "float", "low": 0.0, "high": 1.0}},
             1,
-            "grid sampler requires 'step'",
+            "the grid sampler needs a step on a float",
         ),
         (
             "rounded_below_low",
             {"eps": {"type": "float", "low": 1.0e-13, "high": 1.1e-12, "step": 1.0e-12}},
             2,
-            "cannot preserve its configured bounds and step",
+            "rounding the grid points to 12 decimal places breaks",
         ),
         (
             "rounded_above_high",
             {"eps": {"type": "float", "low": 6.0e-13, "high": 1.6e-12, "step": 1.0e-12}},
             2,
-            "cannot preserve its configured bounds and step",
+            "rounding the grid points to 12 decimal places breaks",
         ),
         (
             "partial_matrix",
             {"x": {"type": "categorical", "choices": [1, 2, 3]}},
             2,
-            "grid sampler has 3 combinations",
+            "n_trials=2 is below the grid size 3",
         ),
         (
             "over_budget",
             {"x": {"type": "categorical", "choices": [1, 2]}},
             3,
-            r"n_trials=3 exceeds the grid cardinality 2\. Set phases\[p\]\.n_trials to at most 2\.",
+            r"n_trials=3 exceeds the grid size 2\. Set phases\[p\]\.n_trials to at most 2\.",
         ),
     ]
 
@@ -294,7 +302,7 @@ def test_schema_rejects_non_finite_bounds() -> None:
     ]
 
     for _case, build in cases:
-        with pytest.raises(ValidationError, match="must be finite"):
+        with pytest.raises(ValidationError, match="Input should be a finite number"):
             build()
 
 
@@ -341,7 +349,7 @@ def test_grid_rejects_oversized_cardinality_before_materializing_values(
     search_space: dict[str, IntParam | FloatParam | CategoricalParam],
 ) -> None:
     """Grid validation bounds ranges and products before expanding values."""
-    with pytest.raises(ValidationError, match="combinations.*maximum of 4,096"):
+    with pytest.raises(ValidationError, match="combinations, above the limit of 4,096"):
         make_experiment(
             phases=[
                 Phase(
@@ -391,7 +399,7 @@ def test_off_lattice_endpoints_are_rejected_for_every_sampler(sampler, param) ->
     The IntParam/FloatParam validators reject it before any sampler or grid code runs,
     so a close float ratio can never silently omit the configured upper bound.
     """
-    with pytest.raises(ValidationError, match="evenly divid"):
+    with pytest.raises(ValidationError, match="does not divide high - low"):
         make_experiment(
             phases=[
                 {
@@ -459,7 +467,7 @@ def test_validate_rejects_partial_grid_switch_on_a_non_grid_sampler(sampler_type
     """``allow_partial_grid`` is read only for grid, so another sampler would silently ignore it."""
     with pytest.raises(
         ValidationError,
-        match=rf"allow_partial_grid: true applies only to sampler\.type='grid'.*{sampler_type!r}",
+        match=rf"allow_partial_grid: true applies only to sampler\.type grid, not {sampler_type}",
     ):
         make_experiment(
             n_trials=2,
@@ -470,7 +478,7 @@ def test_validate_rejects_partial_grid_switch_on_a_non_grid_sampler(sampler_type
 
 def test_validate_rejects_partial_grid_above_cardinality() -> None:
     """Partial-grid mode permits a subset, not an impossible oversized budget."""
-    with pytest.raises(ValidationError, match="n_trials=4 exceeds the grid cardinality 3"):
+    with pytest.raises(ValidationError, match="n_trials=4 exceeds the grid size 3"):
         make_experiment(
             n_trials=4,
             sampler=Sampler(type="grid"),
@@ -482,17 +490,17 @@ def test_validate_rejects_partial_grid_above_cardinality() -> None:
 @pytest.mark.parametrize(
     ("choices", "message"),
     [
-        pytest.param([1, 1, 2], "must remain distinguishable", id="duplicate_ints"),
+        pytest.param([1, 1, 2], "are equal under Python equality", id="duplicate_ints"),
         pytest.param(
             ["a", "b", "a"],
-            "at index 2 compares equal to 'a' at index 0",
+            "elements 0 \\('a'\\) and 2 \\('a'\\) are equal",
             id="duplicate_strings",
         ),
-        pytest.param([1, 1.0], "1.0 at index 1 compares equal to 1 at index 0", id="int_float"),
-        pytest.param([1, True], "True at index 1 compares equal to 1 at index 0", id="int_bool"),
-        pytest.param([0, False], "False at index 1 compares equal to 0 at index 0", id="zero_bool"),
+        pytest.param([1, 1.0], r"elements 0 \(1\) and 1 \(1\.0\) are equal", id="int_float"),
+        pytest.param([1, True], r"elements 0 \(1\) and 1 \(True\) are equal", id="int_bool"),
+        pytest.param([0, False], r"elements 0 \(0\) and 1 \(False\) are equal", id="zero_bool"),
         pytest.param(
-            [0.0, -0.0], r"-0\.0 at index 1 compares equal to 0\.0 at index 0", id="signed_zero"
+            [0.0, -0.0], r"elements 0 \(0\.0\) and 1 \(-0\.0\) are equal", id="signed_zero"
         ),
     ],
 )
@@ -522,12 +530,14 @@ def test_categorical_config_error_uses_only_the_selected_union_branch() -> None:
     errors = exc_info.value.errors()
     assert len(errors) == 1
     assert errors[0]["loc"][-2:] == ("categorical", "choices")
-    assert "must remain distinguishable" in errors[0]["msg"]
+    assert "are equal under Python equality" in errors[0]["msg"]
 
 
 def test_grid_float_rejects_post_canonicalization_collapse() -> None:
     """Sub-1e-12 steps collapse onto the same rounded value, so cardinality would lie."""
-    with pytest.raises(ValidationError, match="collapses to 2 unique value"):
+    with pytest.raises(
+        ValidationError, match="rounding the grid points to 12 decimal places breaks"
+    ):
         make_experiment(
             n_trials=11,
             sampler=Sampler(type="grid"),
@@ -623,7 +633,7 @@ def test_rejects_dotted_prefix_collisions() -> None:
     ]
 
     for case, phases in cases:
-        with pytest.raises(ValueError, match="namespace collision"):
+        with pytest.raises(ValueError, match="keys that are dotted prefixes of each other"):
             make_experiment(experiment=f"t_{case}", phases=phases)
 
 
@@ -635,14 +645,14 @@ def test_rejects_dotted_prefix_collisions() -> None:
             "argparse",
             {"lr": FloatParam(type="float", low=1e-5, high=1e-3, log=True)},
             None,
-            r"does not reference \{overrides\}",
+            r"trial_command lacks \{overrides\}",
         ),
         (
             "python train.py --out {trial_dir}/result.json",
             "argparse",
             None,
             {"lr": 1e-3},
-            r"does not reference \{overrides\}",
+            r"trial_command lacks \{overrides\}",
         ),
     ],
 )
@@ -673,12 +683,12 @@ def test_trial_command_requires_live_override_placeholder(
         pytest.param("echo {trial_dir", "unbalanced braces", id="unbalanced_brace"),
         pytest.param(
             "echo {trial_dir.foo} {overrides}",
-            r"attribute or index access; found \{trial_dir\.foo\}",
+            r"unknown placeholder\(s\) \{trial_dir\.foo\}",
             id="attribute_access",
         ),
         pytest.param(
             "echo {trial_dir[0]} {overrides}",
-            r"attribute or index access; found \{trial_dir\[0\]\}",
+            r"unknown placeholder\(s\) \{trial_dir\[0\]\}",
             id="index_access",
         ),
         pytest.param(
@@ -726,7 +736,7 @@ def test_trial_command_of_a_repeats_only_phase_needs_the_overrides_placeholder()
                 )
             ],
         )
-    assert "does not reference {overrides}" in str(caught.value)
+    assert "trial_command lacks {overrides}" in str(caught.value)
 
 
 def test_invalid_trainer_config_is_not_misreported_as_a_command_template_error() -> None:
@@ -739,7 +749,7 @@ def test_invalid_trainer_config_is_not_misreported_as_a_command_template_error()
         )
 
     message = str(exc_info.value)
-    assert "trainer_config and composed overrides are invalid" in message
+    assert "trainer_config.optimizer.learning_rate must be finite" in message
     assert "unbalanced braces" not in message
 
 
@@ -793,11 +803,9 @@ def test_override_keys_reject_malformed_and_shell_unsafe_values() -> None:
         "lr/x",  # path separator could escape namespacing
         "lr\\x",
     ]
-    cases = [(key, r"override key|empty|whitespace|invalid") for key in malformed_keys]
-    cases.extend((key, r"invalid characters") for key in shell_unsafe_keys)
-
     for target in ("search_space", "fixed_overrides"):
-        for bad_key, match in cases:
+        for bad_key in malformed_keys + shell_unsafe_keys:
+            match = f"{target} key {re.escape(repr(bad_key))} must be dotted segments"
             kwargs = {
                 "name": "p",
                 "n_trials": 1,
@@ -948,8 +956,8 @@ def test_repeat_values_need_distinct_cli_wire_forms() -> None:
     )
     with pytest.raises(
         ValidationError,
-        match=r"repeats.key 'seed' has choices 1 at index 0 and '1' at index 1, which both "
-        r"render as '1' under override_format='argparse'",
+        match=r"phases\[p\]\.repeats\.values\[0\] and phases\[p\]\.repeats\.values\[1\] both "
+        r"render as '1' under override_format argparse",
     ):
         make_experiment(phases=[phase])
     assert (
@@ -967,7 +975,7 @@ def test_repeat_axis_counts_toward_grid_cardinality_limit() -> None:
     """A grid that fits the ceiling alone is refused once the repeat axis multiplies it."""
     search_space = {"left": CategoricalParam(type="categorical", choices=list(range(64)))}
     search_space["right"] = CategoricalParam(type="categorical", choices=list(range(64)))
-    with pytest.raises(ValidationError, match="combinations.*maximum of 4,096"):
+    with pytest.raises(ValidationError, match="combinations, above the limit of 4,096"):
         make_experiment(
             phases=[
                 Phase(

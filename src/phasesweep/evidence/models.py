@@ -26,7 +26,7 @@ from phasesweep.config.common import (
     _Frozen,
     _normalize_http_endpoint,
     _require_finite,
-    _validate_optional_bounds,
+    check_bounds,
 )
 
 
@@ -396,11 +396,7 @@ class JsonScalarBoundGate(_Frozen):
 
         :return JsonScalarBoundGate: Validated gate config.
         """
-        _validate_optional_bounds(
-            label="json_scalar_bound gate",
-            min_value=self.min,
-            max_value=self.max,
-        )
+        check_bounds(self.min, self.max)
         return self
 
 
@@ -434,11 +430,7 @@ class ArtifactSizeGate(_Frozen):
             raise ValueError("artifact_size gate with source=json must define key.")
         if self.source != "json" and self.key is not None:
             raise ValueError("artifact_size gate key is only valid with source=json.")
-        _validate_optional_bounds(
-            label="artifact_size gate",
-            min_value=self.min_bytes,
-            max_value=self.max_bytes,
-        )
+        check_bounds(self.min_bytes, self.max_bytes, names=("min_bytes", "max_bytes"))
         return self
 
 

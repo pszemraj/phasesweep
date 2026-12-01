@@ -102,12 +102,12 @@ def test_check_catalog_collects_failures_past_the_first(tmp_path: Path) -> None:
     verdicts = {entry.experiment_id: entry for entry in report.entries}
     assert not report.ok
     assert verdicts["good"].ok
-    assert "workdir must be a nonempty path" in (verdicts["bad-workdir"].error or "")
+    assert "workdir: must be a nonempty path" in (verdicts["bad-workdir"].error or "")
     assert "storage must be persistent" in (verdicts["bad-storage"].error or "")
     assert "storage: auto" in (verdicts["bad-storage"].suggestion or "")
     assert not (tmp_path / "state").exists()
     # Registry.load stays fail-fast on the same catalog.
-    with pytest.raises(CatalogError, match="workdir must be a nonempty path"):
+    with pytest.raises(CatalogError, match="workdir: must be a nonempty path"):
         Registry.load(catalog)
 
 

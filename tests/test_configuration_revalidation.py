@@ -182,7 +182,7 @@ def test_revalidation_preserves_attached_environment(
             id="phase_unknown_field",
         ),
         pytest.param(
-            "phase", {"n_trials": True}, "numbers, not booleans", id="phase_boolean_n_trials"
+            "phase", {"n_trials": True}, "not the boolean true", id="phase_boolean_n_trials"
         ),
     ],
 )

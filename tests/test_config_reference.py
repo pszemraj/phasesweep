@@ -618,7 +618,8 @@ def test_describe_validation_error_adds_no_hint_without_a_location() -> None:
         Experiment.model_validate(data)
     assert [error["loc"] for error in caught.value.errors()] == [()]
     assert describe_validation_error(caught.value) == (
-        "Phase 'baseline' inherits from 'baseline', which is not a prior phase."
+        "phases[baseline].inherits names 'baseline', which is not an earlier phase; list only "
+        "phases declared before this one."
     )
 
 

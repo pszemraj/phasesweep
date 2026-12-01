@@ -1131,7 +1131,7 @@ def test_partial_boundary_replays_past_an_unrelated_grid_retry(
     with pytest.raises(TrialTargetRefusedError) as refused:
         run_experiment(_config(tmp_path, trainer, target.model_copy(update={"n_trials": 6})))
     assert str(refused.value) == (
-        "Phase 'p': n_trials=6 exceeds the grid's available attempts: 4 finished attempts and "
+        "phases[p].n_trials=6 exceeds what the grid allows: 4 finished attempts and "
         "2 COMPLETE or INFEASIBLE cells in a 3-cell grid allow at most 5."
     )
     assert refused.value.remediation == "Set phases[p].n_trials to at most 5."

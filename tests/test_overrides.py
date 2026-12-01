@@ -194,7 +194,7 @@ def test_yaml_file_is_the_default_and_requires_config_path(tmp_path: Path) -> No
 
     invalid = valid.with_name("missing-placeholder.yaml")
     invalid.write_text(valid.read_text().replace("{config_path}", "--fixed"))
-    with pytest.raises(ValidationError, match=r"does not reference \{config_path\}"):
+    with pytest.raises(ValidationError, match=r"trial_command lacks \{config_path\}"):
         load_experiment(invalid)
 
 
@@ -382,7 +382,7 @@ def test_cli_format_rejects_unrenderable_trainer_config_leaf(
 ) -> None:
     with pytest.raises(
         ValidationError,
-        match=rf"trainer_config key 'opt\.leaf': override_format='{override_format}' supports",
+        match=rf"trainer_config\.opt\.leaf: override_format='{override_format}' supports",
     ) as caught:
         make_experiment(
             override_format=override_format,
@@ -402,7 +402,7 @@ def test_cli_format_requires_overrides_placeholder_when_trainer_config_is_set(
     constant = {"override_format": override_format, "n_trials": 1, "search_space": {}}
 
     make_experiment(trial_command="echo constant", **constant)
-    with pytest.raises(ValidationError, match=rf"does not reference \{{{placeholder}\}}"):
+    with pytest.raises(ValidationError, match=rf"trial_command lacks \{{{placeholder}\}}"):
         make_experiment(
             trial_command="echo constant", trainer_config={"model": {"depth": 4}}, **constant
         )
@@ -412,7 +412,7 @@ def test_cli_format_requires_overrides_placeholder_when_trainer_config_is_set(
 
 
 def test_cli_format_reports_a_base_the_overrides_cannot_descend_through() -> None:
-    with pytest.raises(ValidationError, match=r"trainer_config and composed overrides are invalid"):
+    with pytest.raises(ValidationError, match=r"phases\[p\]: the trainer input cannot be built"):
         make_experiment(
             override_format="argparse",
             trial_command="echo {overrides}",
@@ -510,7 +510,7 @@ def test_hydra_values_round_trip_real_parser_and_omegaconf(value):
                 n_trials=1,
                 search_space={"value": CategoricalParam(type="categorical", choices=["ok", value])},
             ),
-            r"categorical search_space key 'value'.*Hydra cannot pass literal strings.*interpolation",
+            r"phases\[p\]\.search_space\.value\.choices\[1\]:.*Hydra cannot pass literal strings.*interpolation",
             id=f"categorical-{label}",
         )
         for label, value in [("environment", "${oc.env:HOME}"), ("newline", "line\nbreak")]
@@ -752,13 +752,15 @@ def _override_yaml(tmp_path, override_format: str, body: str):
 # keys, and a YAML-native date/non-finite float has no canonical rendering at
 # all.
 _UNRENDERABLE_ARGPARSE_VALUES = [
-    pytest.param("{1: x}", r"Phase 't'.*'knob'.*dict:", id="int-keyed-mapping"),
-    pytest.param('{1: x, "1": y}', r"Phase 't'.*'knob'.*dict:", id="mixed-key-mapping"),
-    pytest.param("2024-01-01", r"Phase 't'.*'knob'.*date:", id="yaml-date"),
-    pytest.param(".nan", r"Phase 't'.*'knob'.*float:", id="non-finite-float"),
+    pytest.param("{1: x}", r"phases\[t\]\.fixed_overrides\.knob:.*dict:", id="int-keyed-mapping"),
+    pytest.param(
+        '{1: x, "1": y}', r"phases\[t\]\.fixed_overrides\.knob:.*dict:", id="mixed-key-mapping"
+    ),
+    pytest.param("2024-01-01", r"phases\[t\]\.fixed_overrides\.knob:.*date:", id="yaml-date"),
+    pytest.param(".nan", r"phases\[t\]\.fixed_overrides\.knob:.*float:", id="non-finite-float"),
     pytest.param(
         "[2024-01-01]",
-        r"Phase 't'.*'knob'.*at position \[0\].*date:",
+        r"phases\[t\]\.fixed_overrides\.knob:.*at position \[0\].*date:",
         id="nested-date-in-list",
     ),
 ]
@@ -791,7 +793,7 @@ def test_validate_rejects_unrenderable_cli_fixed_override(
 
 def test_validate_rejects_argparse_categorical_wire_collision() -> None:
     """Distinct categorical points must not launch byte-identical argparse values."""
-    with pytest.raises(ValidationError, match="both render as '1'.*override_format='argparse'"):
+    with pytest.raises(ValidationError, match="both render as '1' under override_format argparse"):
         make_experiment(
             n_trials=2,
             sampler=Sampler(type="grid"),
@@ -868,9 +870,8 @@ def test_transitive_inherited_search_key_cannot_be_resampled() -> None:
     with pytest.raises(
         ValidationError,
         match=(
-            r"Phase 'reg' re-samples key\(s\) \['n_layers'\] that an inherited phase already "
-            r"sampled \(n_layers from 'arch'\); "
-            r"remove the key from search_space or drop the inherit\."
+            r"phases\[reg\]\.search_space re-samples n_layers from 'arch', which an inherited "
+            r"phase already sampled; remove the key from search_space or drop the inherit\."
         ),
     ):
         make_experiment(
@@ -963,7 +964,7 @@ def test_diamond_after_resample_requires_explicit_fix() -> None:
     )
     join = Phase(name="join", n_trials=1, inherits=["base", "resampled"])
 
-    with pytest.raises(ValidationError, match=r"inherits conflicting key.*'epochs'"):
+    with pytest.raises(ValidationError, match=r"inherits 'epochs' from .* with different origins"):
         make_experiment(phases=[base, resampled, join])
 
     fixed_join = join.model_copy(update={"fixed_overrides": {"epochs": 3}})

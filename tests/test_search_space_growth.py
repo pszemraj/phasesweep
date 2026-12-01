@@ -563,7 +563,7 @@ def test_the_printed_route_loads_where_an_inheriting_phase_is_refused() -> None:
 
     make_experiment(phases=[parent, more])
 
-    with pytest.raises(ValueError, match="re-samples key"):
+    with pytest.raises(ValueError, match="re-samples lr"):
         make_experiment(phases=[parent, more.model_copy(update={"inherits": ["p"]})])
 
 

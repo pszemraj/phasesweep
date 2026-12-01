@@ -1708,7 +1708,7 @@ def test_config_error_hints_stay_few_and_distinct(
     config_path.write_text(_example_config_text(model_level_only))
     assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
     err = capsys.readouterr().err
-    assert "is not a prior phase" in err
+    assert "is not an earlier phase" in err
     assert "see:" not in err
 
 
