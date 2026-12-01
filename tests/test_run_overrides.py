@@ -650,10 +650,9 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
     if attribute == PHASE_DECISION_ATTR:
         record_accepted_partial_timeout(study, experiment.phases[0].n_trials)
         study.set_user_attr(attribute, {**study.user_attrs[attribute], "timeout_scope": []})
-        diagnostic = f"Study '{study.study_name}' has malformed '{attribute}' fields"
     else:
         study.set_user_attr(attribute, {"malformed": True})
-        diagnostic = f"'{attribute}' has malformed fields"
+    diagnostic = f"Study '{study.study_name}' has a malformed '{attribute}' record"
     expected = experiment_status(changed)
     ledger = Path(str(expected["ledger_path"]))
     original = ledger.read_bytes()

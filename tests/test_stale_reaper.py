@@ -359,7 +359,7 @@ def test_current_schema_rejects_terminal_trial_without_policy_outcome(
 
     with pytest.raises(
         RuntimeError,
-        match=rf"terminal trial 0 has missing or malformed '{TRIAL_OUTCOME_ATTR}'",
+        match=rf"malformed '{TRIAL_OUTCOME_ATTR}' record: terminal trial 0 holds None",
     ):
         run_experiment(experiment)
 

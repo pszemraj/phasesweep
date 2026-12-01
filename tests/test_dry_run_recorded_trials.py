@@ -880,7 +880,7 @@ def test_malformed_failure_policy_state_in_a_skipped_phase_is_refused_as_a_run_r
     _record(experiment, "a", _STATE.FAIL, _STATE.FAIL, target=2, outcomes=False)
 
     _refusals_match(
-        experiment, tmp_path, StudySchemaMismatchError, "missing or malformed", from_phase="b"
+        experiment, tmp_path, StudySchemaMismatchError, "record: terminal trial", from_phase="b"
     )
 
 

@@ -131,20 +131,6 @@ def _next_consecutive_failures(consecutive_failures: int, outcome: str) -> int:
     return consecutive_failures
 
 
-def _consecutive_failure_threshold_tripped(consecutive_failures: int, phase: Phase) -> bool:
-    """Check the live or resumed failure count against the configured threshold.
-
-    A resumed phase applies today's threshold only when no abort stands. A standing abort is
-    judged by :func:`_config_retires_abort`, never by recounting against today's threshold.
-
-    :param int consecutive_failures: Current consecutive-failure count.
-    :param Phase phase: Phase config supplying ``max_consecutive_failures``.
-    :return bool: True when ``consecutive_failures`` meets or exceeds the
-        phase's threshold.
-    """
-    return consecutive_failures >= phase.max_consecutive_failures
-
-
 def _abort_decision(
     phase: Phase,
     trial_number: int,
@@ -182,7 +168,7 @@ def _abort_decision(
             cause=cause or f"trial {trial_number} hit a fatal objective error",
         )
     streak = _next_consecutive_failures(consecutive_failures, outcome)
-    if not _consecutive_failure_threshold_tripped(streak, phase):
+    if streak < phase.max_consecutive_failures:
         return None
     return _failure_policy_abort_record(
         phase,
@@ -254,31 +240,6 @@ def _failure_policy_abort_record(
     }
 
 
-def _replayed_streak_abort(
-    phase: Phase, study: optuna.Study, policy_state: _PhasePolicyState
-) -> JsonObject | None:
-    """Return the abort a replayed failure streak at the current limit would record.
-
-    :param Phase phase: The phase being judged.
-    :param optuna.Study study: The phase's study.
-    :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
-    :return JsonObject | None: The abort, or ``None`` when one is already recorded, the phase
-        has no work remaining, or the streak is under the limit.
-    """
-    if (
-        policy_state.abort is not None
-        or _finished_trial_count(study.get_trials(deepcopy=False)) >= phase.n_trials
-        or not _consecutive_failure_threshold_tripped(policy_state.consecutive_failures, phase)
-    ):
-        return None
-    return _failure_policy_abort_record(
-        phase,
-        consecutive_failures=policy_state.consecutive_failures,
-        completion_sequence=policy_state.max_sequence,
-        trial_target=_accepted_trial_target(study),
-    )
-
-
 def _standing_abort(
     phase: Phase, study: optuna.Study, policy_state: _PhasePolicyState
 ) -> JsonObject | None:
@@ -289,21 +250,44 @@ def _standing_abort(
     :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
     :return JsonObject | None: The abort, or ``None`` when none stands.
     """
-    return policy_state.abort or _replayed_streak_abort(phase, study, policy_state)
+    if policy_state.abort is not None:
+        return policy_state.abort
+    if (
+        _finished_trial_count(study.get_trials(deepcopy=False)) >= phase.n_trials
+        or policy_state.consecutive_failures < phase.max_consecutive_failures
+    ):
+        return None
+    return _failure_policy_abort_record(
+        phase,
+        consecutive_failures=policy_state.consecutive_failures,
+        completion_sequence=policy_state.max_sequence,
+        trial_target=_accepted_trial_target(study),
+    )
 
 
 def _abort_retired(phase: Phase, study: optuna.Study, abort: JsonObject) -> bool:
     """Say whether new work may follow a standing abort.
 
-    An unsafe-cleanup abort first needs its cleanup recovery; then the current config must
-    retire the abort (:func:`_config_retires_abort`).
+    A raised ``n_trials`` retires any abort; a ``max_consecutive_failures`` above a streak
+    abort's recorded count retires it while trials are left. An unsafe-cleanup abort also
+    waits for its cleanup recovery.
 
     :param Phase phase: Phase whose current ``n_trials`` and limit are judged.
     :param optuna.Study study: The phase's study.
     :param JsonObject abort: The standing abort (:func:`_standing_abort`).
     :return bool: Whether a run may recover from the abort.
     """
-    return not _awaits_cleanup_recovery(study, abort) and _config_retires_abort(phase, study, abort)
+    if _awaits_cleanup_recovery(study, abort):
+        return False
+    trial_target = abort["trial_target"]
+    if isinstance(trial_target, int) and phase.n_trials > trial_target:
+        return True
+    streak = _tripped_streak(abort)
+    return (
+        streak is not None
+        and phase.max_consecutive_failures > streak
+        and _finished_trial_count(study.get_trials(deepcopy=False)) < phase.n_trials
+    )
 
 
 @dataclass(frozen=True)
@@ -347,19 +331,69 @@ class _AllocationRecord(TypedDict):
     trainer_environment: str
 
 
+def _malformed_record(study: optuna.Study, attr: str, detail: object) -> StudySchemaMismatchError:
+    """Build the refusal of a study's malformed durable record.
+
+    :param optuna.Study study: Study holding the record.
+    :param str attr: Name of the attr holding the record.
+    :param object detail: The stored value, or a sentence saying what is wrong with it.
+    :return StudySchemaMismatchError: The refusal.
+    """
+    shown = detail if isinstance(detail, str) else repr(detail)
+    return StudySchemaMismatchError(
+        f"Study {study.study_name!r} has a malformed {attr!r} record: {shown}."
+    )
+
+
 def _load_accepted_partial_decision(
     study: optuna.Study,
 ) -> _AcceptedPartialDecision | None:
-    """Load and validate a persisted accepted-partial timeout decision.
+    """Load a study's accepted timeout boundary.
 
-    :param optuna.Study study: Study whose terminal phase decision is inspected.
-    :raises StudySchemaMismatchError: The stored decision has an unsupported or
-        internally inconsistent shape.
-    :return _AcceptedPartialDecision | None: Validated decision, or ``None``
-        when the study has no accepted-partial decision.
+    :param optuna.Study study: Study whose terminal phase decision is read.
+    :raises StudySchemaMismatchError: The decision is malformed.
+    :return _AcceptedPartialDecision | None: The decision, or ``None`` when absent.
     """
-    return _parse_accepted_partial_decision(
-        study.user_attrs.get(PHASE_DECISION_ATTR), study.study_name
+    raw = study.user_attrs.get(PHASE_DECISION_ATTR)
+    if raw is None:
+        return None
+    fields = raw if isinstance(raw, dict) else {}
+    trial_target = fields.get("trial_target")
+    outcome_sequence = fields.get("outcome_sequence")
+    finished_trials = fields.get("finished_trials")
+    measured_trials = fields.get("measured_trials")
+    timeout_scope = fields.get("timeout_scope")
+    recovered_abort_sequence = fields.get("recovered_abort_sequence")
+    if (
+        fields.get("schema_version") != PHASE_DECISION_SCHEMA_VERSION
+        or fields.get("decision") != "accepted_partial_timeout"
+        or type(trial_target) is not int
+        or trial_target < 1
+        or type(outcome_sequence) is not int
+        or outcome_sequence < 0
+        or type(finished_trials) is not int
+        or finished_trials < 0
+        or finished_trials >= trial_target
+        or type(measured_trials) is not int
+        or measured_trials < 0
+        or measured_trials > finished_trials
+        or timeout_scope not in ("phase", "run")
+        or (
+            recovered_abort_sequence is not None
+            and (
+                type(recovered_abort_sequence) is not int
+                or recovered_abort_sequence < 1
+                or recovered_abort_sequence > outcome_sequence
+            )
+        )
+    ):
+        raise _malformed_record(study, PHASE_DECISION_ATTR, raw)
+    return _AcceptedPartialDecision(
+        trial_target=trial_target,
+        outcome_sequence=outcome_sequence,
+        finished_trials=finished_trials,
+        measured_trials=measured_trials,
+        timeout_scope=timeout_scope,
     )
 
 
@@ -398,76 +432,6 @@ def _record_accepted_partial_decision(
     )
 
 
-def _parse_accepted_partial_decision(
-    raw: object, study_name: str
-) -> _AcceptedPartialDecision | None:
-    """Decode a study's accepted timeout boundary.
-
-    :param object raw: Stored decision, or None.
-    :param str study_name: Study named in a schema refusal.
-    :raises StudySchemaMismatchError: The decision is malformed.
-    :return _AcceptedPartialDecision | None: The decision, or None when absent.
-    """
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise StudySchemaMismatchError(
-            f"Study {study_name!r} has malformed {PHASE_DECISION_ATTR!r}={raw!r}."
-        )
-    trial_target = raw.get("trial_target")
-    outcome_sequence = raw.get("outcome_sequence")
-    finished_trials = raw.get("finished_trials")
-    measured_trials = raw.get("measured_trials")
-    timeout_scope = raw.get("timeout_scope")
-    recovered_abort_sequence = raw.get("recovered_abort_sequence")
-    if (
-        raw.get("schema_version") != PHASE_DECISION_SCHEMA_VERSION
-        or raw.get("decision") != "accepted_partial_timeout"
-        or type(trial_target) is not int
-        or trial_target < 1
-        or type(outcome_sequence) is not int
-        or outcome_sequence < 0
-        or type(finished_trials) is not int
-        or finished_trials < 0
-        or finished_trials >= trial_target
-        or type(measured_trials) is not int
-        or measured_trials < 0
-        or measured_trials > finished_trials
-        or timeout_scope not in ("phase", "run")
-        or (
-            recovered_abort_sequence is not None
-            and (
-                type(recovered_abort_sequence) is not int
-                or recovered_abort_sequence < 1
-                or recovered_abort_sequence > outcome_sequence
-            )
-        )
-    ):
-        raise StudySchemaMismatchError(
-            f"Study {study_name!r} has malformed {PHASE_DECISION_ATTR!r} fields: {raw!r}."
-        )
-    return _AcceptedPartialDecision(
-        trial_target=trial_target,
-        outcome_sequence=outcome_sequence,
-        finished_trials=finished_trials,
-        measured_trials=measured_trials,
-        timeout_scope=timeout_scope,
-    )
-
-
-def _phase_policy_schema_error(study: optuna.Study, detail: str) -> StudySchemaMismatchError:
-    """Build the actionable error used for malformed durable policy state.
-
-    :param optuna.Study study: Study whose durable state is inconsistent,
-        used to name the study in the message.
-    :param str detail: Specific description of the malformed state.
-    :return StudySchemaMismatchError: Diagnostic carrying the study's remediation action.
-    """
-    return StudySchemaMismatchError(
-        f"Study {study.study_name!r} has invalid durable failure-policy state: {detail}."
-    )
-
-
 class _RecoveryRecord(NamedTuple):
     """A validated ``PHASE_RECOVERY_ATTR`` record."""
 
@@ -486,16 +450,12 @@ def _load_recovery_record(study: optuna.Study) -> _RecoveryRecord | None:
     recovery = study.user_attrs.get(PHASE_RECOVERY_ATTR)
     if recovery is None:
         return None
-    if not isinstance(recovery, dict):
-        raise _phase_policy_schema_error(
-            study, f"{PHASE_RECOVERY_ATTR!r} must be an object, got {recovery!r}"
-        )
-    schema_version = recovery.get("schema_version")
-    start_after_sequence = recovery.get("start_after_sequence")
-    recovered_abort_sequence = recovery.get("recovered_abort_sequence")
-    trial_target = recovery.get("trial_target")
+    fields = recovery if isinstance(recovery, dict) else {}
+    start_after_sequence = fields.get("start_after_sequence")
+    recovered_abort_sequence = fields.get("recovered_abort_sequence")
+    trial_target = fields.get("trial_target")
     if (
-        schema_version != PHASE_RECOVERY_SCHEMA_VERSION
+        fields.get("schema_version") != PHASE_RECOVERY_SCHEMA_VERSION
         or type(start_after_sequence) is not int
         or start_after_sequence < 1
         or type(recovered_abort_sequence) is not int
@@ -504,9 +464,7 @@ def _load_recovery_record(study: optuna.Study) -> _RecoveryRecord | None:
         or type(trial_target) is not int
         or trial_target < 1
     ):
-        raise _phase_policy_schema_error(
-            study, f"{PHASE_RECOVERY_ATTR!r} has malformed fields: {recovery!r}"
-        )
+        raise _malformed_record(study, PHASE_RECOVERY_ATTR, recovery)
     return _RecoveryRecord(start_after_sequence, trial_target)
 
 
@@ -552,10 +510,8 @@ def _recorded_outcome_events(
     for trial in trials:
         if trial.state.is_finished() and trial.number not in outcomes:
             raw = trial.user_attrs.get(TRIAL_OUTCOME_ATTR)
-            raise _phase_policy_schema_error(
-                study,
-                f"terminal trial {trial.number} has missing or malformed "
-                f"{TRIAL_OUTCOME_ATTR!r}: {raw!r}",
+            raise _malformed_record(
+                study, TRIAL_OUTCOME_ATTR, f"terminal trial {trial.number} holds {raw!r}"
             )
     by_number = {trial.number: trial for trial in trials}
     events = sorted(
@@ -564,10 +520,11 @@ def _recorded_outcome_events(
     )
     max_sequence = events[-1][0].sequence if events else 0
     if recovery_boundary > max_sequence:
-        raise _phase_policy_schema_error(
+        raise _malformed_record(
             study,
-            f"{PHASE_RECOVERY_ATTR!r} starts after sequence {recovery_boundary}, "
-            f"but the largest recorded sequence is {max_sequence}",
+            PHASE_RECOVERY_ATTR,
+            f"it starts after sequence {recovery_boundary}, past the last recorded "
+            f"sequence {max_sequence}",
         )
     return events, recovery_boundary
 
@@ -764,9 +721,7 @@ def _accepted_trial_target(study: optuna.Study) -> int:
     finished = _finished_trial_count(study.get_trials(deepcopy=False))
     stored = study.user_attrs.get(TRIAL_TARGET_ATTR)
     if stored is not None and (type(stored) is not int or stored < 1):
-        raise StudySchemaMismatchError(
-            f"Study {study.study_name!r} has invalid {TRIAL_TARGET_ATTR!r}={stored!r}."
-        )
+        raise _malformed_record(study, TRIAL_TARGET_ATTR, stored)
     recovery = _load_recovery_record(study)
     return max(stored or 0, finished, 0 if recovery is None else recovery.trial_target)
 
@@ -1189,28 +1144,6 @@ def _streak_trials_all_infeasible(study: optuna.Study, policy_state: _PhasePolic
     return all(
         trials[number].state == optuna.trial.TrialState.COMPLETE
         for number in policy_state.abort_streak
-    )
-
-
-def _config_retires_abort(phase: Phase, study: optuna.Study, abort: JsonObject) -> bool:
-    """Say whether the current config lets a run recover from a recorded abort.
-
-    A raised ``n_trials`` retires any abort. A ``max_consecutive_failures`` above the
-    count a streak abort recorded retires it while the target still leaves trials to run.
-
-    :param Phase phase: Phase whose current ``n_trials`` and limit are judged.
-    :param optuna.Study study: The phase's study whose finished trials are counted.
-    :param JsonObject abort: The abort recorded after the recovery boundary.
-    :return bool: Whether the run writes the recovery boundary before any new work.
-    """
-    trial_target = abort["trial_target"]
-    if isinstance(trial_target, int) and phase.n_trials > trial_target:
-        return True
-    streak = _tripped_streak(abort)
-    return (
-        streak is not None
-        and phase.max_consecutive_failures > streak
-        and _finished_trial_count(study.get_trials(deepcopy=False)) < phase.n_trials
     )
 
 
