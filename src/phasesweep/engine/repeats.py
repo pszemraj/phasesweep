@@ -674,21 +674,6 @@ def _check_repeats_axis(record: RepeatsRecord | None, configured: Repeats | None
         raise ValueError("repeats member values are not the configured repeats.values")
 
 
-def _repeats_summary(record: RepeatsRecord) -> RepeatsSummary:
-    """Project a validated block onto the enums and numbers agents may see.
-
-    The repeat key and its values are config-authored, so they stay out of the projection.
-
-    :param RepeatsRecord record: A validated ``repeats`` block.
-    :return RepeatsSummary: The string-free summary.
-    """
-    return {
-        "reduce": record["reduce"],
-        **record["spread"],
-        "member_trials": [member["trial_number"] for member in record["members"]],
-    }
-
-
 def evidence_members(source: EvidenceSource) -> list[EvidenceMember]:
     """List the trials whose evidence backs a winner's published result.
 

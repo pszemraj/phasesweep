@@ -15,7 +15,6 @@ from phasesweep.engine.paths import _trial_dir_name
 from phasesweep.engine.repeats import (
     RepeatAxis,
     _check_repeats_axis,
-    _repeats_summary,
     _validate_repeats_block,
     group_key,
     group_labels_for,
@@ -245,15 +244,6 @@ def test_repeats_block_survives_yaml_and_validation(reduce: str) -> None:
 
     assert record is not None
     assert record == payload["repeats"]
-    assert _repeats_summary(record) == {
-        "reduce": reduce,
-        "n": 3,
-        "mean": statistics.fmean([0.5, 0.7, 0.9]),
-        "sd": statistics.stdev([0.5, 0.7, 0.9]),
-        "min": 0.5,
-        "max": 0.9,
-        "member_trials": [1, 3, 5],
-    }
 
 
 def test_repeats_block_is_null_without_repeats_and_required_as_a_key() -> None:

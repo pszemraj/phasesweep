@@ -75,7 +75,6 @@ from phasesweep.engine.repeats import (
     RepeatsRecord,
     RepeatsSummary,
     TieGroupComparison,
-    _repeats_summary,
     _validate_repeats_block,
     group_labels_for,
     ranked_group,
@@ -570,7 +569,15 @@ def phase_winner_view(
             dependents=experiment.phases_inheriting(phase_name),
         ),
         observed=dict(winner.observed),
-        repeats=None if winner.repeats is None else _repeats_summary(winner.repeats),
+        repeats=(
+            None
+            if winner.repeats is None
+            else {
+                "reduce": winner.repeats["reduce"],
+                **winner.repeats["spread"],
+                "member_trials": [member["trial_number"] for member in winner.repeats["members"]],
+            }
+        ),
         repeats_detail=winner.repeats,
         cost_advisory=cost,
         cost_advisory_status=cost_advisory_status(
