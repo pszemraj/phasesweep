@@ -274,7 +274,13 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
         ) from exc
     except ValueError as exc:
         raise CatalogError(f"state_dir is not usable: {resolved}: {exc}") from exc
-    except (OSError, UnsafeLockPathError, UnsafePrivatePathError) as exc:
+    except (UnsafeLockPathError, UnsafePrivatePathError) as exc:
+        # These name their own path, and a damaged layout carries its restore step.
+        raise CatalogError(
+            f"state_dir is not usable: {exc}",
+            suggestion=exc.remediation or _state_dir_remediation(resolved),
+        ) from exc
+    except OSError as exc:
         raise CatalogError(
             f"state_dir is not usable: {resolved}: {exc}",
             suggestion=_state_dir_remediation(resolved),

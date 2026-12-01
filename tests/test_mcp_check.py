@@ -13,8 +13,8 @@ from click.testing import CliRunner
 from phasesweep.cli import cli as cli_main
 from phasesweep.mcp.errors import CatalogError
 from phasesweep.mcp.registry import Registry, check_catalog
-from phasesweep.mcp.runs import FRESH_STATE_DIR_STEP
-from phasesweep.runtime.files import PlatformCapabilityError
+from phasesweep.mcp.runs import FRESH_STATE_DIR_STEP, RunStore
+from phasesweep.runtime.files import PlatformCapabilityError, private_atomic_write_text
 from tests.conftest import patch_path_method_failure
 from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_config_catalog
 
@@ -299,6 +299,28 @@ def test_check_catalog_rejects_unusable_state_layout(tmp_path: Path, blocked_pat
     assert "writable directory path" in (exc_info.value.suggestion or "")
     with pytest.raises(CatalogError, match="state_dir is not usable"):
         Registry.load(catalog)
+
+
+def test_check_catalog_tells_the_operator_to_restore_a_malformed_format_marker(
+    tmp_path: Path,
+) -> None:
+    """A malformed marker refuses with the restore step, names the state directory once, and never suggests another state_dir."""
+    catalog = write_mcp_config_catalog(
+        tmp_path,
+        {"tiny": mcp_experiment_config_text(tmp_path, name="tiny")},
+    )
+    state_dir = tmp_path / "state"
+    RunStore(state_dir)
+    private_atomic_write_text(state_dir / ".phasesweep-format.json", '{"schema_version": "x"}\n')
+
+    result = CliRunner().invoke(cli_main, ["mcp", "check", "--catalog", str(catalog)])
+
+    assert result.exit_code == 2
+    assert "format marker" in result.output
+    assert "is malformed." in result.output
+    assert "\nfix: restore the marker from a backup of the state directory" in result.output
+    assert "writable directory path" not in result.output
+    assert result.output.count(str(state_dir)) == 1
 
 
 def test_check_catalog_refuses_pre_cutover_state_cleanly(tmp_path: Path) -> None:

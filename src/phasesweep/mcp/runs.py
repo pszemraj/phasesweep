@@ -422,7 +422,8 @@ class RunStore:
         if missing:
             raise UnsafePrivatePathError(
                 f"MCP state directory {state_dir} has its format marker but is missing "
-                f"{', '.join(missing)}. Restore the state directory."
+                f"{', '.join(missing)}.",
+                remediation="restore the state directory from a backup",
             )
         self._require_current_marker()
 
@@ -437,8 +438,8 @@ class RunStore:
             raw = read_private_text(marker)
         except (OSError, UnicodeError) as exc:
             raise UnsafePrivatePathError(
-                f"MCP state directory {marker.parent}: format marker {marker} cannot be "
-                f"read: {exc}. Restore it and access to it."
+                f"MCP state format marker {marker} cannot be read: {exc}.",
+                remediation="restore the marker and this account's access to it",
             ) from exc
         try:
             payload = json.loads(raw)
@@ -453,8 +454,8 @@ class RunStore:
             )
         if type(version) is not int or payload != {"schema_version": version}:
             raise UnsafePrivatePathError(
-                f"MCP state directory {marker.parent}: format marker {marker} is malformed. "
-                "Restore it."
+                f"MCP state format marker {marker} is malformed.",
+                remediation="restore the marker from a backup of the state directory",
             )
 
     def _has_durable_state_evidence(self) -> bool:
