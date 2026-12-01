@@ -219,33 +219,17 @@ def _generation_winner_path(experiment: Experiment, generation_id: str, phase_na
     )
 
 
-def _generation_winner_files(generation_dir: Path) -> Iterator[tuple[str, Path]]:
-    """List the winner files one generation's namespace holds.
+def _winner_paths(generation_dir: Path) -> Iterator[tuple[str, str, Path]]:
+    """List every entry of any type at a winner record's path.
 
-    :param Path generation_dir: The generation's namespace, as :func:`_generation_dir` names it.
-    :return Iterator[tuple[str, Path]]: Phase name and path of each winner record that is a
-        file, in phase-name order.
+    :param Path generation_dir: A generation's namespace, as :func:`_generation_dir` names it,
+        or ``_generations_dir(root) / "*"`` for every generation.
+    :return Iterator[tuple[str, str, Path]]: Generation ID, phase name and path of each entry,
+        in generation and then phase-name order.
     """
-    phases_dir = _generation_phases_dir(generation_dir)
-    if not phases_dir.is_dir():
-        return
-    for phase_dir in sorted(phases_dir.iterdir()):
-        path = _phase_winner_path(generation_dir, phase_dir.name)
-        if path.is_file():
-            yield phase_dir.name, path
-
-
-def _recorded_winner_paths(artifact_root: Path) -> Iterator[tuple[str, Path]]:
-    """List every entry of any type at a winner record's path, in any generation.
-
-    :param Path artifact_root: Experiment artifact directory.
-    :return Iterator[tuple[str, Path]]: Generation ID and path of each entry, in generation and
-        then phase-name order.
-    """
-    generations = _generations_dir(artifact_root)
-    # The winner layout with the generation and phase names left wild.
-    for path in sorted(generations.glob(str(_phase_winner_path(Path("*"), "*")))):
-        yield path.relative_to(generations).parts[0], path
+    pattern = str(_phase_winner_path(Path(generation_dir.name), "*"))
+    for path in sorted(generation_dir.parent.glob(pattern)):
+        yield path.parents[2].name, path.parent.name, path
 
 
 def _last_successful_generation_path(experiment: Experiment) -> Path:

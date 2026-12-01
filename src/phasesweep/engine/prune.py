@@ -41,9 +41,10 @@ from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
 from phasesweep.engine.paths import (
     _attempt_dir,
     _experiment_dir,
+    _generations_dir,
     _parse_trial_dir_name,
     _phase_dir,
-    _recorded_winner_paths,
+    _winner_paths,
 )
 from phasesweep.engine.repeats import evidence_members, repeat_axis
 from phasesweep.engine.selection import NoFeasibleTrialError, _rank_groups, select_winner
@@ -163,7 +164,7 @@ def _recorded_winner_directories(experiment: Experiment) -> dict[str, str]:
     :return dict[str, str]: The generation of the first record naming each directory, by name.
     """
     named: dict[str, str] = {}
-    for generation, path in _recorded_winner_paths(_experiment_dir(experiment)):
+    for generation, _, path in _winner_paths(_generations_dir(_experiment_dir(experiment)) / "*"):
         record = read_yaml_or_none(path)
         repeats = record.get("repeats") if isinstance(record, dict) else None
         members = repeats.get("members") if isinstance(repeats, dict) else []

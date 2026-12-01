@@ -948,6 +948,17 @@ def test_manifest_rejects_a_malformed_phase_plan(tmp_path: Path, phase_plan: obj
     assert read_status(experiment)["publication_integrity"] == "failed"
 
 
+def test_manifest_rejects_an_unlisted_winner_entry_that_is_not_a_file(tmp_path: Path) -> None:
+    """A directory at an unlisted phase's winner path fails the publication as an unlisted winner."""
+    experiment, generation_id = golden_publication(tmp_path)
+    _generation_winner_path(experiment, generation_id, "stray").mkdir(parents=True)
+
+    pointer = _resolve_publication_pointer(experiment)
+    assert pointer.state == "failed"
+    assert pointer.error is not None
+    assert "unlisted winner artifact for phase 'stray'" in pointer.error
+
+
 def test_manifest_rejects_a_duplicate_winner_entry_naming_its_phase(tmp_path: Path) -> None:
     """A phase listed twice in the artifact manifest fails the publication and names the phase."""
     experiment, generation_id = golden_publication(tmp_path)

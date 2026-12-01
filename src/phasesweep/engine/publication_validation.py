@@ -141,8 +141,9 @@ def _generation_artifact_manifest(
         artifact = generation_dir / filename
         if artifact.is_file():
             items.append({"kind": kind, "path": filename, "sha256": file_sha256(artifact)})
-    for phase, artifact in path_ops._generation_winner_files(generation_dir):
-        items.append({"kind": "winner", "phase": phase, "sha256": file_sha256(artifact)})
+    for _, phase, artifact in path_ops._winner_paths(generation_dir):
+        if artifact.is_file():
+            items.append({"kind": "winner", "phase": phase, "sha256": file_sha256(artifact)})
     return items
 
 
@@ -448,7 +449,7 @@ def _validate_generation(
             observed=observed,
             repeats=repeats,
         )
-    for phase, _ in path_ops._generation_winner_files(generation_dir):
+    for _, phase, _ in path_ops._winner_paths(generation_dir):
         if phase not in listed:
             raise fail(f"namespace contains an unlisted winner artifact for phase {phase!r}")
     return ValidatedPublication(
