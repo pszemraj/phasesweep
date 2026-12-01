@@ -26,6 +26,7 @@ from phasesweep.runtime.files import (
 from phasesweep.runtime.json import (
     JsonObject,
     json_object,
+    json_path,
     json_text,
     json_text_map,
     strict_json_loads,
@@ -41,7 +42,7 @@ from phasesweep.tracking.mlflow import (
     request_operation,
     verify_remote,
 )
-from phasesweep.tracking.records import provenance_binding, validate_binding, validate_identity
+from phasesweep.tracking.records import validate_binding, validate_identity
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
@@ -1173,7 +1174,9 @@ def prepare_attempt(
         {
             "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
             "inherits": {
-                name: provenance_binding(winner.objective_provenance)["run_id"]
+                name: validate_binding(
+                    json_path(winner.objective_provenance, "remote_capture", "binding")
+                )["run_id"]
                 for name, winner in inherited.items()
                 if winner.objective_provenance is not None
             },

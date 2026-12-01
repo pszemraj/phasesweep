@@ -10,7 +10,7 @@ from typing_extensions import TypedDict
 
 from phasesweep.config.common import is_sha256_hex
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, MlflowRecordSchemaVersion
-from phasesweep.runtime.json import JsonObject, json_path
+from phasesweep.runtime.json import JsonObject
 
 RunMode: TypeAlias = Literal["managed", "trainer"]
 """Whether PhaseSweep creates the attempt's MLflow run or the trainer does."""
@@ -242,63 +242,40 @@ class PublishRequest(TypedDict):
 _IDENTITY_ADAPTER: TypeAdapter[RunIdentity] = TypeAdapter(RunIdentity)
 
 
-def _parse_identity(value: object) -> tuple[RunIdentity, Mapping[str, object]]:
-    """Require the current format's source and immutable attempt identities.
-
-    :param object value: Decoded local identity or binding.
-    :raises ValueError: A required identity is absent or invalid.
-    :return tuple[RunIdentity, Mapping[str, object]]: The narrowed identity and the record it
-        was read from.
-    """
-    if not isinstance(value, dict) or value.get("schema_version") != MLFLOW_RECORD_SCHEMA_VERSION:
-        raise ValueError("Invalid MLflow run binding format.")
-    if not is_sha256_hex(value.get("overrides_sha256")):
-        raise ValueError("MLflow binding lacks a valid source/attempt identity.")
-    try:
-        identity = _IDENTITY_ADAPTER.validate_python(
-            {
-                key: item
-                for key, item in value.items()
-                if key != "parent_run_id" or item is not None
-            },
-            strict=True,
-        )
-    except ValidationError:
-        raise ValueError("MLflow binding lacks a valid source/attempt identity.") from None
-    return identity, value
+_INVALID_BINDING = "MLflow run binding is malformed or not in the current format."
 
 
 def validate_identity(identity: object) -> RunIdentity:
-    """Narrow a decoded attempt identity; extra keys such as ``run_id`` are dropped, not refused.
+    """Narrow a decoded attempt identity; extra keys such as ``run_id`` are dropped.
 
-    :param object identity: Decoded identity a run will be bound to.
-    :raises ValueError: A required identity is absent or invalid.
+    :param object identity: Decoded identity or binding.
+    :raises ValueError: The identity is malformed or not in the current format.
     :return RunIdentity: The narrowed identity.
     """
-    return _parse_identity(identity)[0]
+    if (
+        not isinstance(identity, dict)
+        or identity.get("schema_version") != MLFLOW_RECORD_SCHEMA_VERSION
+        or not is_sha256_hex(identity.get("overrides_sha256"))
+    ):
+        raise ValueError(_INVALID_BINDING)
+    try:
+        return _IDENTITY_ADAPTER.validate_python(
+            {k: v for k, v in identity.items() if k != "parent_run_id" or v is not None},
+            strict=True,
+        )
+    except ValidationError:
+        raise ValueError(_INVALID_BINDING) from None
 
 
 def validate_binding(binding: object) -> RunBinding:
-    """Require the current binding's source, native run, and immutable attempt identities.
+    """Narrow a decoded run binding: an identity plus its native run ID.
 
     :param object binding: Decoded local run binding.
-    :raises ValueError: A required identity is absent or invalid.
+    :raises ValueError: The binding is malformed or not in the current format.
     :return RunBinding: The narrowed binding.
     """
-    identity, record = _parse_identity(binding)
-    run_id = record.get("run_id")
+    identity = validate_identity(binding)
+    run_id = binding.get("run_id") if isinstance(binding, dict) else None
     if not isinstance(run_id, str) or not run_id:
-        raise ValueError("MLflow binding lacks a valid source/attempt identity.")
+        raise ValueError(_INVALID_BINDING)
     return {**identity, "run_id": run_id}
-
-
-def provenance_binding(provenance: object) -> RunBinding:
-    """Read the run binding an objective provenance record froze under ``remote_capture``.
-
-    :param object provenance: Objective provenance of a trial whose capture went through MLflow.
-    :raises KeyError: The record lacks ``remote_capture`` or the capture lacks ``binding``.
-    :raises TypeError: The record or its capture is not a mapping.
-    :raises ValueError: The binding lacks a valid identity.
-    :return RunBinding: The narrowed binding.
-    """
-    return validate_binding(json_path(provenance, "remote_capture", "binding"))

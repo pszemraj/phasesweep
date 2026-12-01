@@ -21,10 +21,7 @@ from phasesweep.errors import (
     operator_step,
 )
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
-from phasesweep.runtime.json import (
-    JsonObject,
-    json_object,
-)
+from phasesweep.runtime.json import JsonObject, json_object, json_path
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_handler_scope
 from phasesweep.runtime.terminal import REPORT_LOGGER, ReportText, plural
 from phasesweep.tracking.projections import (
@@ -36,7 +33,7 @@ from phasesweep.tracking.records import (
     OUTCOME_TAG,
     WINNER_GENERATION_TAG_PREFIX,
     WINNER_TAG,
-    provenance_binding,
+    validate_binding,
 )
 from phasesweep.tracking.session import (
     BINDING_FILE,
@@ -896,7 +893,9 @@ def _save_reading(
 
     publication, _ = _validate_generation_publishable(experiment, generation_id)
     bindings = {
-        name: provenance_binding(winner.payload["objective_provenance"])
+        name: validate_binding(
+            json_path(winner.payload, "objective_provenance", "remote_capture", "binding")
+        )
         for name, winner in publication.winners.items()
     }
     timestamp = _generation_timestamp(experiment, generation_id) if ended else None
