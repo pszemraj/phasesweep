@@ -38,6 +38,7 @@ from phasesweep.mcp.errors import (
     UnknownExperimentError,
 )
 from phasesweep.mcp.runs import (
+    _MAX_RUN_ID_LENGTH,
     FRESH_STATE_DIR_STEP,
     RunStore,
     UnsupportedStateFormatError,
@@ -121,9 +122,16 @@ class _Entry(_CatalogModel):
 
         :param str value: Operator-authored catalog id.
         :return str: The validated id.
-        :raises ValueError: If the id is not ``[A-Za-z0-9_-]+``.
+        :raises ValueError: If the id is not ``[A-Za-z0-9_-]+`` or the run ids minted from it
+            would be longer than a run id may be.
         """
-        return _validate_safe_name("catalog id", value)
+        limit = _MAX_RUN_ID_LENGTH - len(RunStore.new_run_id(""))
+        if len(_validate_safe_name("catalog id", value)) > limit:
+            raise ValueError(
+                f"catalog id {value!r} has {len(value)} characters, but at most {limit} fit in "
+                "the run ids minted from it; shorten the id"
+            )
+        return value
 
     @field_validator("visible_params")
     @classmethod

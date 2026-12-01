@@ -10,6 +10,7 @@ import pytest
 
 from phasesweep.mcp.errors import CatalogEntryInvalidError, CatalogError, UnknownExperimentError
 from phasesweep.mcp.registry import RegisteredExperiment, Registry
+from phasesweep.mcp.runs import _MAX_RUN_ID_LENGTH, RunStore
 from tests.conftest import REPO
 from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_catalog
 
@@ -578,6 +579,17 @@ def test_unsafe_catalog_id_rejected(tmp_path: Path) -> None:
     config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
     with pytest.raises(CatalogError):
         Registry.load(_catalog(tmp_path, config, entry_id="bad-id.evil"))
+
+
+def test_catalog_id_too_long_for_its_run_ids_is_refused_at_load(tmp_path: Path) -> None:
+    """A catalog id whose minted run ids would exceed the run-id length limit is refused when the catalog loads."""
+    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
+    limit = _MAX_RUN_ID_LENGTH - len(RunStore.new_run_id(""))
+    longest = "a" * limit
+    Registry.load(_catalog(tmp_path, config, entry_id=longest)).get(longest)
+    assert len(RunStore.new_run_id(longest)) == _MAX_RUN_ID_LENGTH
+    with pytest.raises(CatalogError, match=f"has {limit + 1} characters, but at most {limit}"):
+        Registry.load(_catalog(tmp_path, config, entry_id=longest + "a"))
 
 
 @pytest.mark.parametrize(

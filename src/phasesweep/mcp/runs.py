@@ -502,7 +502,8 @@ class RunStore:
         finally:
             unlock_file(lock_handle)
 
-    def new_run_id(self, experiment_id: str) -> str:
+    @staticmethod
+    def new_run_id(experiment_id: str) -> str:
         """Mint a fresh, collision-resistant run id prefixed with the experiment id.
 
         :param str experiment_id: Catalog id to include in the run id prefix.
