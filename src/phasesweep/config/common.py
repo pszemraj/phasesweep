@@ -100,7 +100,7 @@ def _reject_boolean_number(value: object) -> object:
 
 ConfigInt: TypeAlias = Annotated[int, BeforeValidator(_reject_boolean_number)]
 ConfigFloat: TypeAlias = Annotated[
-    float, BeforeValidator(_reject_boolean_number), Field(allow_inf_nan=False)
+    float, Field(allow_inf_nan=False), BeforeValidator(_reject_boolean_number)
 ]
 
 #: Non-coercing JSON leaf scalars, which refuse booleans as integers and YAML dates.

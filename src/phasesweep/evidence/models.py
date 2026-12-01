@@ -182,10 +182,10 @@ class _WandbSummarySource(_Frozen):
     base_url: str = "https://api.wandb.ai"
     entity: str = Field(min_length=1, pattern=r"^[^/\s]+$")
     project: str = Field(min_length=1, pattern=r"^[^/\s]+$")
-    poll_seconds: ConfigFloat = Field(default=2.0, gt=0, allow_inf_nan=False)
+    poll_seconds: ConfigFloat = Field(default=2.0, gt=0)
     # W&B can serve a finished run's summary minutes after the run finished, so the default
     # rides out that lag.
-    timeout_seconds: ConfigFloat = Field(default=600.0, ge=1, allow_inf_nan=False)
+    timeout_seconds: ConfigFloat = Field(default=600.0, ge=1)
 
     @property
     def destination(self) -> WandbDestination:
