@@ -1427,7 +1427,7 @@ def test_a_preview_over_a_re_read_failure_and_its_kept_retry_leaves_the_target_o
 
 @pytest.mark.integration
 def test_a_returning_study_carries_a_siblings_partial_result_over_adopted_rows(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A stopped study adopts a sibling's later trials and its accepted partial result, unlaunched.
 
@@ -1448,17 +1448,22 @@ def test_a_returning_study_carries_a_siblings_partial_result_over_adopted_rows(
             handle.write("launch\\n")
         count = len(launches.read_text().splitlines())
         if count in (2, 4):
+            Path({str(tmp_path)!r}, f"started-{{count}}").touch()
             time.sleep(60)
         values = {{"acc": args.x}} if count == 3 else {{"acc": args.x, "loss": args.x}}
         Path(args.out).write_text(json.dumps(values))
         """,
     )
-    phase = _phases()[0].model_copy(update={"timeout_seconds_per_phase": 3.0})
+    phase = _phases()[0].model_copy(update={"timeout_seconds_per_phase": 600.0})
     accepting = phase.model_copy(update={"allow_incomplete_on_timeout": True})
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=tmp_path / "started-2")
     with pytest.raises(PhaseTimeoutError, match="timed out via phase guard"):
         run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
+    assert killed_while_training(cut)
     sibling = _experiment(tmp_path, trainer, _metric("acc"), phases=[accepting])
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=3, started=tmp_path / "started-4")
     assert run_experiment(sibling)["p"].completion["incomplete"]
+    assert killed_while_training(cut)
     assert addressed_phase_study(sibling).user_attrs[PHASE_DECISION_ATTR]["measured_trials"] == 2
     assert _launches(launches) == 4
 
@@ -1474,11 +1479,11 @@ def test_a_returning_study_carries_a_siblings_partial_result_over_adopted_rows(
 
 @pytest.mark.integration
 def test_a_finished_sibling_retry_replays_without_the_trainer(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A settled sibling retry fills the pending target even when no trainer can start."""
     launches = tmp_path / "launches.txt"
-    pause = tmp_path / "pause"
+    pause, started = tmp_path / "pause", tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
@@ -1493,6 +1498,7 @@ def test_a_finished_sibling_retry_replays_without_the_trainer(
         pause = Path({str(pause)!r})
         if pause.exists():
             pause.unlink()
+            {announce_start(started)}
             time.sleep(60)
         out.write_text(json.dumps({{"loss": 0.1 if continued else 0.9, "acc": 2 if continued else 3}}))
         """,
@@ -1514,10 +1520,12 @@ def test_a_finished_sibling_retry_replays_without_the_trainer(
     original = config("loss", phase)
     assert run_experiment(original)["p"].metric == 0.9
     raised = phase.model_copy(update={"n_trials": 2})
-    interrupted = config("loss", raised.model_copy(update={"timeout_seconds_per_phase": 2.0}))
+    interrupted = config("loss", raised.model_copy(update={"timeout_seconds_per_phase": 600.0}))
     pause.touch()
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
     with pytest.raises(PhaseTimeoutError, match="timed out via phase guard"):
         run_experiment(interrupted)
+    assert killed_while_training(cut)
     sibling = config("acc", raised)
     result = run_experiment(sibling)["p"]
     assert result.metric == 2
@@ -1620,10 +1628,10 @@ def test_a_budgeted_sibling_retry_fills_the_retry_slot_without_a_launch(
 
 @pytest.mark.integration
 def test_returning_to_an_initialized_study_adopts_a_finished_sibling_rerun(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A completed draw in a sibling's reopened directory fills a local queued rerun."""
-    launches, pause = tmp_path / "launches", tmp_path / "pause"
+    launches, pause, started = tmp_path / "launches", tmp_path / "pause", tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
@@ -1638,6 +1646,7 @@ def test_returning_to_an_initialized_study_adopts_a_finished_sibling_rerun(
             handle.write("launch\\n")
         if marker.exists():
             marker.unlink()
+            {announce_start(started)}
             time.sleep(30)
         Path(args.out).write_text(json.dumps({{"loss": args.x, "acc": 100 + args.x}}))
         """,
@@ -1650,19 +1659,24 @@ def test_returning_to_an_initialized_study_adopts_a_finished_sibling_rerun(
         search_space={"x": FloatParam(type="float", low=0.1, high=3.0)},
     )
     raised = phase.model_copy(update={"n_trials": 2})
-    timed = raised.model_copy(update={"timeout_seconds_per_phase": 2})
+    timed = raised.model_copy(update={"timeout_seconds_per_phase": 600})
     original = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
     run_experiment(original)
     pause.touch()
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
     with pytest.raises(PhaseTimeoutError, match="timed out via phase guard"):
         run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[timed]))
+    assert killed_while_training(cut)
     recorded = addressed_phase_study(original)
     interrupted_dir = Path(recorded.trials[-1].user_attrs[TRIAL_DIR_ATTR])
     interrupted_dir.rename(tmp_path / "pruned-original")
-    for _ in range(2):
+    for trial_id in (2, 3):
         pause.touch()
+        started.unlink()
+        cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=trial_id, started=started)
         with pytest.raises(PhaseTimeoutError, match="timed out via phase guard"):
             run_experiment(_experiment(tmp_path, trainer, _metric("acc"), phases=[timed]))
+        assert killed_while_training(cut)
     sibling = _experiment(tmp_path, trainer, _metric("acc"), phases=[raised])
     run_experiment(sibling)
     donor_study = addressed_phase_study(sibling)
