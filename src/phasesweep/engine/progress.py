@@ -17,11 +17,15 @@ from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, RERUN_OF_ATTR
 from phasesweep.evidence.models import is_extremum_key
-from phasesweep.run_report import progress_line, report, trial_line, trial_start_line
+from phasesweep.run_report import duration_text, progress_line, report
+from phasesweep.runtime.terminal import Style, objective_text, param_facts, param_text
 
 # Warnings keep the phase channel that run.log readers match on.
 log = logging.getLogger("phasesweep.engine.phase")
 _WARNED: set[Hashable] = set()
+
+#: How the console styles a trial state that needs attention; other states print plain.
+_STATE_STYLES: dict[str, Style] = {"FAIL": "error", "INFEASIBLE": "error", "INTERRUPTED": "warning"}
 
 
 def _warn_once(logger: logging.Logger, key: Hashable, message: str, *args: object) -> None:
@@ -59,21 +63,20 @@ def _warn_deferred_extraction(
     _warn_once(log, ("deferred-extraction", attempt_id), message, trial_number, phase_name)
 
 
-def _repeat_split(
-    phase: Phase, params: Mapping[str, object]
-) -> tuple[dict[str, object], tuple[str, object] | None]:
-    """Split a trial's parameters into its configuration and the repeat value it runs.
+def _configuration_tail(phase: Phase, params: Mapping[str, object]) -> list[str]:
+    """Name what a trial runs, for the start of its line's tail: params, then its repeat.
 
-    :param Phase phase: The trial's phase.
+    :param Phase phase: The trial's phase, whose repeat key is named apart.
     :param Mapping[str, object] params: The trial's parameters.
-    :return tuple[dict[str, object], tuple[str, object] | None]: The parameters without the
-        repeat key, and that key and value when the phase repeats.
+    :return list[str]: One ``key=value`` fact per param, then ``repeat key=value``.
     """
     axis = repeat_axis(phase.repeats, phase.sampler.type)
-    repeat = None
+    tail = param_facts(
+        {key: value for key, value in params.items() if axis is None or key != axis.key}
+    )
     if axis is not None and axis.key in params:
-        repeat = (axis.key, params[axis.key])
-    return {key: value for key, value in params.items() if axis is None or key != axis.key}, repeat
+        tail.append(f"repeat {axis.key}={param_text(params[axis.key])}")
+    return tail
 
 
 def log_trial_line(
@@ -99,21 +102,28 @@ def log_trial_line(
         seconds = float(duration) if isinstance(duration, int | float) else None
     else:
         seconds = None if trial.duration is None else trial.duration.total_seconds()
-    params, repeat = _repeat_split(phase, trial.params)
+    state = _trial_count_state(trial, experiment)
+    facts = [
+        f"trial {trial.number}",
+        state,
+        None if trial.value is None else f"{experiment.metric.name} {objective_text(trial.value)}",
+        None if seconds is None else duration_text(seconds),
+        f"{finished}/{phase.n_trials}",
+    ]
+    tail = _configuration_tail(phase, trial.params)
+    if (rerun_of := trial.user_attrs.get(RERUN_OF_ATTR)) is not None:
+        tail.append(f"rerun of {rerun_of}")
+    if recovered:
+        tail.append("recovered")
+    style = _STATE_STYLES.get(state)
     report.info(
-        trial_line(
+        progress_line(
             experiment,
             phase,
-            number=trial.number,
-            state=_trial_count_state(trial, experiment),
-            value=trial.value,
-            seconds=seconds,
-            finished=finished,
-            params=params,
-            repeat=repeat,
-            rerun_of=trial.user_attrs.get(RERUN_OF_ATTR),
-            reason=_first_cause_line(trial, experiment),
-            recovered=recovered,
+            [fact for fact in facts if fact is not None],
+            tail,
+            note=_first_cause_line(trial, experiment),
+            marked=None if style is None else (state, style),
         )
     )
 
@@ -134,18 +144,11 @@ def _log_trial_start(
     :param str | None gpu: The devices its trainer sees, ``None`` or empty when it leases none.
     :param bool in_place: Whether it continues its source's trial directory.
     """
-    params, repeat = _repeat_split(phase, trial.params)
-    report.info(
-        trial_start_line(
-            experiment,
-            phase,
-            number=trial.number,
-            gpu=gpu,
-            params=params,
-            repeat=repeat,
-            resumes=trial.user_attrs.get(RERUN_OF_ATTR) if in_place else None,
-        )
-    )
+    tail = _configuration_tail(phase, trial.params)
+    if in_place and (resumes := trial.user_attrs.get(RERUN_OF_ATTR)) is not None:
+        tail.append(f"resumes trial {resumes}")
+    head = [f"trial {trial.number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])]
+    report.info(progress_line(experiment, phase, head, tail))
 
 
 def _first_cause_line(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str | None:

@@ -32,7 +32,6 @@ from phasesweep.runtime.terminal import (
     paint,
     paint_word,
     param_facts,
-    param_text,
     plural,
     significant,
     wrap,
@@ -42,9 +41,6 @@ report = logging.getLogger(REPORT_LOGGER)
 
 #: The word that marks a winner's line, and so the width of the column its facts hang under.
 _WINNER_WORD = "winner"
-
-#: How the console styles a trial state that needs attention; other states print plain.
-_STATE_STYLES: dict[str, Style] = {"FAIL": "error", "INFEASIBLE": "error", "INTERRUPTED": "warning"}
 
 
 def _lay_out(
@@ -221,102 +217,6 @@ def phase_start(
             clauses.append(f"{finished} already finished")
     tail = [] if study is None else [f"study {study}"]
     return progress_line(experiment, phase, clauses, tail, separator=", ")
-
-
-def _configuration_tail(params: dict[str, object], repeat: tuple[str, object] | None) -> list[str]:
-    """Name what a trial runs, for the start of its line's tail: params, then its repeat.
-
-    :param dict[str, object] params: Sampled configuration, repeat key excluded.
-    :param tuple[str, object] | None repeat: Repeat key and value the trial runs, if any.
-    :return list[str]: One ``key=value`` fact per param, then ``repeat key=value``.
-    """
-    tail = param_facts(params)
-    if repeat is not None:
-        tail.append(f"repeat {repeat[0]}={param_text(repeat[1])}")
-    return tail
-
-
-def trial_line(
-    experiment: Experiment,
-    phase: Phase,
-    *,
-    number: int,
-    state: str,
-    value: float | None,
-    seconds: float | None,
-    finished: int,
-    params: dict[str, object],
-    repeat: tuple[str, object] | None,
-    rerun_of: object,
-    reason: str | None,
-    recovered: bool = False,
-) -> ProgressLine:
-    """Build the line for one finished trial from its recorded values.
-
-    :param Experiment experiment: The experiment, for the objective's name and the label width.
-    :param Phase phase: The trial's phase.
-    :param int number: Trial number within the phase.
-    :param str state: The state the trial is counted under.
-    :param float | None value: The objective, ``None`` when the trial produced none.
-    :param float | None seconds: Trainer wall-clock seconds, ``None`` when none were recorded.
-    :param int finished: The trial's place in the phase's completion order.
-    :param dict[str, object] params: Sampled configuration, repeat key excluded.
-    :param tuple[str, object] | None repeat: Repeat key and value this trial ran, if any.
-    :param object rerun_of: Trial number this one reruns, ``None`` for a first attempt.
-    :param str | None reason: First line of the recorded cause, if any.
-    :param bool recovered: Whether a later run's recovery settled the trial, not its own run.
-    :return ProgressLine: The block to log.
-    """
-    facts = [
-        f"trial {number}",
-        state,
-        None if value is None else f"{experiment.metric.name} {objective_text(value)}",
-        None if seconds is None else duration_text(seconds),
-        f"{finished}/{phase.n_trials}",
-    ]
-    tail = _configuration_tail(params, repeat)
-    if rerun_of is not None:
-        tail.append(f"rerun of {rerun_of}")
-    if recovered:
-        tail.append("recovered")
-    style = _STATE_STYLES.get(state)
-    return progress_line(
-        experiment,
-        phase,
-        [fact for fact in facts if fact is not None],
-        tail,
-        note=reason,
-        marked=None if style is None else (state, style),
-    )
-
-
-def trial_start_line(
-    experiment: Experiment,
-    phase: Phase,
-    *,
-    number: int,
-    gpu: str | None,
-    params: dict[str, object],
-    repeat: tuple[str, object] | None,
-    resumes: object,
-) -> ProgressLine:
-    """Build the line for a trial whose trainer is about to start.
-
-    :param Experiment experiment: The experiment, for the label width.
-    :param Phase phase: The trial's phase.
-    :param int number: Trial number within the phase.
-    :param str | None gpu: The devices the trainer sees, ``None`` or empty when it leases none.
-    :param dict[str, object] params: Sampled configuration, repeat key excluded.
-    :param tuple[str, object] | None repeat: Repeat key and value this trial runs, if any.
-    :param object resumes: The interrupted trial this rerun continues in its directory, ``None``
-        for a trial that starts in a directory of its own.
-    :return ProgressLine: The block to log.
-    """
-    tail = _configuration_tail(params, repeat)
-    if resumes is not None:
-        tail.append(f"resumes trial {resumes}")
-    head = [f"trial {number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])]
-    return progress_line(experiment, phase, head, tail)
 
 
 def winner_line(experiment: Experiment, phase: Phase, winner: Winner) -> ProgressLine:
