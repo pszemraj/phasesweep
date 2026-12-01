@@ -1217,7 +1217,7 @@ def _deliver_outstanding(
     ):
         if delivery_counts(experiment, scope, live=skip).pending:
             raise TrackingSyncRefusedError(
-                "MLflow records of earlier runs were neither saved nor sent: this config's "
+                "MLflow: records of earlier runs were neither saved nor sent: this config's "
                 "MLflow target is not the one those runs used.",
                 remediation=ORIGINAL_TARGET_STEP,
             )
