@@ -1,23 +1,9 @@
 """Re-read a phase's kept attempts into the study its current reading settings address.
 
-Optuna keeps a finished trial's value fixed, so results read under other reading settings
-(:func:`phasesweep.engine.fingerprints.reading_settings`) live in another study of the same
-phase, which the same address finds (:func:`phasesweep.engine.fingerprints.phase_study_name`).
-The trainer's work does not change with the reading, so a study never retrains an attempt
-another study of its phase already holds under the same training identity and inherited values.
-
-One procedure serves an empty study, a returning one, the run between launch batches and every
-read that writes nothing (dry run, preflight, ``validate`` and ``status``): :func:`walk` follows
-the study's next slots in the order a run fills them (:func:`next_slot`) and gives each slot the
-oldest compatible attempt that trained it. A terminal attempt is read again under the current
-settings through the one path recovery reads a finished attempt by
-(:func:`phasesweep.engine.attempts.read_finished_attempt`), unless a compatible study already
-recorded it under the current extraction, differing at most in the metric's goal
-(:func:`phasesweep.engine.fingerprints.extracted_reading`): then that recorded result stands, as
-in a replay, and selection verifies the winner's evidence. An interrupted one is copied as
-interrupted, so the ordinary rerun continues it from its checkpoint. The walk stops at the first
-slot no kept attempt fills, where the run launches. A run writes each adopted row in one storage
-write, so an interruption keeps every row written and the next run continues from them.
+:func:`walk` gives each of the study's next slots, in the order a run fills them, the oldest
+compatible attempt that trained it; an interrupted attempt is copied as interrupted so the
+ordinary rerun continues it. Each adopted row is one storage write, so an interruption keeps
+every row written.
 """
 
 from __future__ import annotations
@@ -156,11 +142,7 @@ class _AttrSheet:
 def _trainer_seconds(trial: optuna.trial.FrozenTrial) -> float | None:
     """Return a finished trial's trainer time when its trainer exited successfully.
 
-    The committed trainer exit comes from the ledger. An evidence worker may have replaced
-    the attempt's process slot after the trainer exited. Only a trial whose recorded outcome
-    is a success or failure is read again.
-
-    :param optuna.trial.FrozenTrial trial: The producing row when available, otherwise the row holding the attempt.
+    :param optuna.trial.FrozenTrial trial: The producing row, else the row holding the attempt.
     :return float | None: The trainer's seconds, or ``None`` when the trial is copied unread.
     """
     outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
@@ -187,9 +169,6 @@ def _reread_trial(
 ) -> optuna.trial.FrozenTrial | None:
     """Read one finished attempt again under the current settings.
 
-    Evidence that is gone or unreadable now fails the trial with the reason its reader gives,
-    as a live extraction would, and the phase's retry rules decide whether it runs again.
-
     :param Experiment experiment: Current config, whose reading settings apply.
     :param Phase phase: The trial's phase.
     :param optuna.trial.FrozenTrial trial: The row holding the attempt.
@@ -201,10 +180,8 @@ def _reread_trial(
     :param float | None deadline: Absolute invocation deadline.
     :param str reader_generation_id: Generation running the reader.
     :raises PhaseTimeoutError: The invocation deadline stopped a read.
-    :raises TrackingTargetUnavailableError: The tracker gave no answer, so the verdict waits for
-        a later run; the rows already adopted stay and the next run continues.
-    :return optuna.trial.FrozenTrial | None: The re-read row, or ``None`` when the attempt has
-        no finished trainer to read.
+    :raises TrackingTargetUnavailableError: The tracker gave no answer; the verdict waits.
+    :return optuna.trial.FrozenTrial | None: The re-read row, or ``None`` without a finished trainer.
     """
     attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
     owner = attempts.get(attempt_id) if isinstance(attempt_id, str) else None
@@ -318,16 +295,15 @@ def adoption_identity(
 ) -> PhaseIdentityRecord | None:
     """Choose the identity an empty study takes so its draws line up with kept attempts.
 
-    A seeded draw depends on the search-space history in effect at its position, so an empty
-    study takes the identity of the newest study of the phase holding trials under the same
-    inherited values and a training identity the current config continues.
+    A seeded draw depends on the search-space history at its position, so the empty study takes
+    the identity of the newest study holding trials under the same inherited values.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase whose addressed study holds no trials.
     :param Mapping[str, object] inherited: The parent layer the phase inherits now.
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
-    :raises StudyFingerprintMismatchError: Studies with these inherited values exist but each one's
-        training identity differs from the current config; the refusal names what changed.
+    :raises StudyFingerprintMismatchError: Every study with these inherited values has another
+        training identity.
     :return PhaseIdentityRecord | None: The record under the current reading settings, or ``None``
         when no study holds these values.
     """
@@ -369,8 +345,7 @@ def stamp_adoption_identity(
 ) -> None:
     """Bind an empty study to the identity :func:`adoption_identity` chooses, before any row.
 
-    A stopped first read can leave a stamped identity without rows. The next run chooses again
-    so a growth edit cannot replace the donor's recorded draw history.
+    A stopped first read can leave a stamped identity without rows, so the next run chooses again.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -397,9 +372,7 @@ class _Candidate(NamedTuple):
     terminal: bool
     #: Physical opener of an adaptive draw, shared by its reruns.
     draw: str | None
-    #: The study and row that recorded its result under the current extraction, differing at
-    #: most in what ranks the values (:func:`extracted_reading`), so that result stands; the
-    #: producing row still gives lineage and the draw position. ``None`` when none did.
+    #: The study and row recording its result under the current extraction, or ``None``.
     recorded: tuple[optuna.Study, optuna.trial.FrozenTrial] | None
 
     @property
@@ -414,11 +387,7 @@ class _Candidate(NamedTuple):
 
     @property
     def rereads(self) -> bool:
-        """Say whether taking the attempt reads its evidence again under the current settings.
-
-        A recorded attempt's values, provenance and gate verdicts were read and verified when it
-        was measured; selection verifies the winner's evidence as for any replay.
-        """
+        """Say whether taking the attempt reads its evidence again under the current settings."""
         return self.measured and self.recorded is None
 
 
@@ -427,9 +396,8 @@ def _compatible_studies(
 ) -> list[optuna.Study]:
     """Return the other studies whose attempts trained what this study's would.
 
-    Their recorded payload, given this study's reading settings and search space, must equal the
-    current one: the same trainer identity and inherited parent values. A draw trained under
-    another parent value is never adopted, since its score would describe other training.
+    A draw trained under another parent value is never adopted, since its score would describe
+    other training.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -457,8 +425,7 @@ def _compatible_studies(
 def _allocation_order(pool: Sequence[_Candidate]) -> list[_Candidate]:
     """Order kept attempts oldest first: each study's by row number, the studies by start time.
 
-    Optuna records a naive local start time, which a changed time zone can move past a later
-    row's, so it only interleaves studies and never reorders rows within one.
+    A start time only interleaves studies and never reorders one study's rows.
 
     :param Sequence[_Candidate] pool: Kept attempts in any order.
     :return list[_Candidate]: The attempts in allocation order.
@@ -521,8 +488,8 @@ def kept_attempts(
 ) -> tuple[list[_Candidate], dict[str, str]]:
     """Collect the attempts compatible studies hold and this study does not, oldest first.
 
-    An attempt comes from the study that launched it. When that study is gone, the oldest
-    compatible study holding a copy supplies it, so deleting a study never retrains its work.
+    An attempt comes from the study that launched it, else from the oldest compatible study
+    holding a copy, so deleting a study never retrains its work.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -651,18 +618,16 @@ def _replay_slot(
 def next_slot(study: optuna.Study, phase: Phase, launching: Collection[int] = ()) -> Slot | None:
     """Return the trial a run of the study allocates next: the one budget rule.
 
-    A queued rerun runs first, then the reruns :func:`_scheduled_reruns` owes (interrupted trials,
-    then failed cells or a failed fixed configuration a raised target retries), then a new draw.
-    Every slot spends one trial of the remaining target. A study that accepted a partial result
-    at the requested target replays that result and allocates nothing while it governs
-    (:func:`~phasesweep.engine.study_policy._at_accepted_partial_target`).
+    A queued rerun runs first, then the reruns :func:`_scheduled_reruns` owes, then a new draw,
+    and every slot spends one trial of the target. A study holding an accepted partial result at
+    the target allocates nothing.
 
     :param optuna.Study study: A live study or an in-memory copy of one.
     :param Phase phase: The phase whose target applies.
-    :param Collection[int] launching: Rows whose rerun the run launches alongside the slots
-        still being filled; each holds one trial of the target, defaults to none.
-    :return Slot | None: The slot, or ``None`` when the finished trials and ``launching`` meet
-        the target or an accepted partial result holds it.
+    :param Collection[int] launching: Rows whose rerun the run launches, each holding one trial
+        of the target, defaults to none.
+    :return Slot | None: The slot, or ``None`` when the target is met or an accepted partial
+        result holds it.
     """
     trials = study.get_trials(deepcopy=False)
     if _finished_trial_count(trials) + len(
@@ -783,10 +748,9 @@ def _adopted_row(
 ) -> optuna.trial.FrozenTrial:
     """Build the row a slot takes from a kept attempt's content as read under this study.
 
-    The slot's place comes from this study: a rerun names the row it reruns and keeps its
-    sampling state; a new draw takes the proposal's state, or, for an adaptive sampler, the
-    attempt's own without any CMA-ES optimizer fitted to another reading. The outcome takes this
-    study's next completion sequence, and the trainer environment stays the attempt's own.
+    A rerun keeps the sampling state of the row it reruns; a new draw takes the proposal's, or
+    the attempt's own for an adaptive sampler. The outcome takes this study's next completion
+    sequence.
 
     :param Phase phase: The phase, whose search space an adaptive new draw takes.
     :param optuna.Study study: The study, or its in-memory copy.
@@ -853,8 +817,7 @@ def _assumed_verdict(
 ) -> tuple[float | None, dict[str, object]]:
     """Return the value and attributes a projection records for a verdict it cannot know.
 
-    An assumed measurement satisfies every current bound, so a projection never counts it
-    toward a failure streak.
+    An assumed measurement satisfies every bound, so it never counts toward a failure streak.
 
     :param Experiment experiment: Config whose bounds the measurement satisfies.
     :param optuna.Study study: The study whose next completion sequence the outcome takes.
@@ -889,17 +852,9 @@ def walk(
 ) -> Iterator[Adopt | Launch]:
     """Walk a study's next slots, filling each with the oldest kept attempt that trained it.
 
-    A grid slot is its cell. A seeded random slot is its draw position and the configuration the
-    study draws there. An adaptive new draw takes a kept attempt from a physical draw the study
-    does not already hold. A rerun takes a terminal attempt of its own configuration and prefers
-    an adaptive draw's own continuation. An interrupted attempt fills only a new draw, so the
-    ordinary rerun continues its checkpoint. Each filled slot is applied to ``mirror`` before it is
-    yielded.
-
-    The rerun of an interrupted trial that no kept attempt fills does not end the walk: it
-    continues a checkpoint whatever the later slots hold, so the run launches it with the first
-    batch, beside the reruns the later slots' interrupted attempts add, and the walk holds its
-    trial of the target and goes on. Every other unfilled slot ends the walk.
+    An interrupted attempt fills only a new draw, so the ordinary rerun continues its checkpoint.
+    The unfilled rerun of an interrupted trial holds its trial of the target and the walk goes
+    on; every other unfilled slot ends it.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase whose target and failure policy apply.
@@ -1048,8 +1003,6 @@ def walk(
 def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> Reader:
     """Read every attempt as a projection must: re-reads end in ``assumed``, the rest as recorded.
 
-    A projected measurement satisfies the current reading's bounds.
-
     :param Experiment experiment: Config whose bounds a stand-in measurement satisfies.
     :param optuna.trial.TrialState assumed: COMPLETE or FAIL.
     :return Reader: The reader.
@@ -1059,7 +1012,8 @@ def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> 
         """Project a kept attempt without opening its evidence.
 
         :param _Candidate candidate: The kept attempt filling a projected slot.
-        :return optuna.trial.FrozenTrial: A copy of the kept row, with the assumed verdict applied when a re-read is required.
+        :return optuna.trial.FrozenTrial: A copy of the kept row, with the assumed verdict applied
+            when a re-read is required.
         """
         trial = copy.deepcopy(candidate.content)
         if candidate.rereads:
@@ -1101,7 +1055,8 @@ def _evidence_reader(
         :param _Candidate candidate: The kept attempt filling the next slot.
         :raises PhaseTimeoutError: The invocation deadline expires before or during the re-read.
         :raises TrackingTargetUnavailableError: The tracker cannot supply a verdict yet.
-        :return optuna.trial.FrozenTrial: The carried content, the re-read result, or a copy of the producing trial if the re-read yields no row.
+        :return optuna.trial.FrozenTrial: The carried content, the re-read result, or a copy of
+            the producing trial when the re-read yields no row.
         """
         trial = candidate.owner.trial
         if not candidate.rereads:
@@ -1185,10 +1140,7 @@ class Adoption:
     def describe(self, *, planned: bool) -> str:
         """Name the adopted rows by kind, which a dry run and a run both report.
 
-        The launch report counts reruns separately because a kept attempt can fill a rerun slot.
-
-        :param bool planned: Whether the rows are a dry run's plan, which cannot say how many
-            re-reads change their outcome, rather than rows a run wrote.
+        :param bool planned: Whether the rows are a dry run's plan rather than rows a run wrote.
         :return str: The rows, joined into one clause.
         """
         parts = []
@@ -1218,8 +1170,8 @@ def _write_adopted(
 ) -> None:
     """Append one adopted row to the live study, after settling the queued rerun it fills.
 
-    The failure policy exists to stop launches, and taking a kept attempt launches nothing, so a
-    row records the abort its streak trips only when the next slot needs a launch.
+    Taking a kept attempt launches nothing, so a row records the abort its streak trips only
+    when the next slot needs a launch.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -1388,10 +1340,8 @@ def _replay_walk(
 ) -> Iterator[Adopt | Launch]:
     """Place a sibling's accepted cohort, then fill the slots after it with other kept attempts.
 
-    A carried boundary is accepted only while the study is short of its target, so kept attempts
-    the cohort does not hold fill the following slots first, through the ordinary walk. Nothing
-    launches before a carried boundary, so the first slot none fills ends the walk; it is yielded
-    last, for a projection to leave its asked trial out.
+    Kept attempts the cohort does not hold fill the slots after it through the ordinary walk.
+    Nothing launches before a carried boundary, so the first slot none fills ends the walk.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -1427,11 +1377,9 @@ def adopt_kept_attempts(
 ) -> Adoption:
     """Append the kept attempts that fill the study's next slots, re-reading finished ones.
 
-    Rows are written one at a time, each once the slot after it is known, so a stop at any
-    point keeps every row written. Before the first launch, a compatible study's accepted
-    partial-timeout cohort is placed first and other kept attempts fill the slots after it
-    (:func:`_replay_walk`); the boundary carries over only if the study is still short of its
-    target (:func:`carry_partial_decision`).
+    Rows are written one at a time, each once the slot after it is known, so a stop keeps every
+    row written. Before the first launch, a compatible study's accepted partial cohort is placed
+    first (:func:`_replay_walk`).
 
     :param Experiment experiment: Current reading and budget settings.
     :param Phase phase: Phase whose target and failure policy apply.
@@ -1483,7 +1431,7 @@ def adopt_kept_attempts(
         def flush(launch_follows: bool) -> None:
             """Write and count any held adoption once the following slot is known.
 
-            :param bool launch_follows: Whether a new trial follows this row when evaluating the phase's abort policy.
+            :param bool launch_follows: Whether a new trial follows this row.
             :raises PhaseTimeoutError: The deadline passed before the held row was written.
             """
             if held:
@@ -1499,7 +1447,7 @@ def adopt_kept_attempts(
             :param _Candidate candidate: The attempt filling the next slot.
             :raises PhaseTimeoutError: The invocation deadline stops the write or re-read.
             :raises TrackingTargetUnavailableError: The tracker cannot supply a verdict yet.
-            :return optuna.trial.FrozenTrial: The kept attempt's row under the current reading settings.
+            :return optuna.trial.FrozenTrial: The row under the current reading settings.
             """
             # The walk reads only for a slot a kept attempt fills, so the held row is followed by
             # no launch, and writing it first keeps it across a stop during this read.
@@ -1538,10 +1486,9 @@ def launch_batch(
 ) -> int:
     """Bound launches before the next slot a kept attempt could fill.
 
-    Slots fill in allocation order, so launches stop at that slot and adoption runs again; with
-    no such slot the whole remaining target launches. A grid with undrawn cells also stops once
-    its queued reruns and those cells have launched, since its failed-cell retries are queued
-    only after the last cell is drawn (:func:`~phasesweep.engine.study_policy._scheduled_reruns`).
+    Launches stop at that slot so adoption runs again; with none, the whole remaining target
+    launches. A grid with undrawn cells also stops after its queued reruns and those cells, since
+    failed-cell retries are queued only after the last cell is drawn.
 
     :param Experiment experiment: Current config.
     :param Phase phase: Phase whose target applies.
@@ -1602,8 +1549,7 @@ def _left_for_launch(
 ) -> optuna.Study:
     """Copy a walked mirror as a run leaves the study before its first launch.
 
-    The run's last adopted row carries the abort its streak trips (:func:`_write_adopted`), so
-    the projection judges the same refusal.
+    The last adopted row carries the abort its streak trips, as :func:`_write_adopted` writes it.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -1631,10 +1577,9 @@ def plan_adoption(
 ) -> AdoptionPlan | None:
     """Project adoption for a read that writes nothing: dry run, preflight, ``validate``, status.
 
-    The walk is the one a run takes; only the verdicts of re-reads are unknown, so it runs once
-    assuming each measures and once assuming each fails. A launch is assumed to end the same
-    way, and the failure policy is applied to adopted rows only, so the most launches is an
-    upper bound.
+    Only re-read verdicts are unknown, so the walk runs once assuming each measures and once
+    assuming each fails. The failure policy applies to adopted rows only, so the most launches
+    is an upper bound.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -1751,13 +1696,7 @@ def plan_adoption(
 
 
 class PendingRereadNotice(PhaseSweepError):
-    """A phase not started under the current reading settings, which a run re-reads, not retrains.
-
-    ``status`` and ``status --trials`` print it where they report a phase's refusal, with the
-    changed values and the command that runs the phase. The status payload, which MCP serves,
-    carries :attr:`statement` instead: the same sentence naming only the changed settings,
-    since their values are config-authored text such as file names and patterns.
-    """
+    """A phase not started under the current reading settings, which a run re-reads, not retrains."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.RETRY
     #: The value-free sentence the status payload carries (:func:`_pending_notice`).
@@ -1776,16 +1715,12 @@ def _pending_notice(
 ) -> PendingRereadNotice:
     """Build both texts of a :class:`PendingRereadNotice` from one description of the re-read.
 
-    A parent that is itself re-read first may select another winner, and then this phase
-    inherits other values and runs in another study, so the re-read here is conditional.
-
     :param int rereads: Finished trials the next run re-reads or keeps as recorded.
     :param Sequence[tuple[str, object, object]] changes: Each changed reading setting, with its
         recorded and current value.
     :param str phase: The phase's name.
     :param Sequence[str] unsettled: Parents whose winner the next run selects again first.
-    :return PendingRereadNotice: The notice, with its message and step for the CLI and its
-        :attr:`PendingRereadNotice.statement` for the status payload.
+    :return PendingRereadNotice: The notice, with its :attr:`PendingRereadNotice.statement`.
     """
     opening = f"Phase {phase!r} has not started under the current reading settings"
     trials = plural(rereads, "finished trial")
@@ -1828,21 +1763,16 @@ def pending_reread(
 ) -> PendingRereadNotice | TrialEvidenceMissingError | None:
     """Say that a phase's addressed study holds no rows yet and would re-read kept attempts.
 
-    The inherited values the address stands for are the ones a study of the phase recorded
-    whose values, read under the current settings, give that address. A study that already holds
-    rows reports them instead.
-
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param str study_name: The study it addresses (:func:`phase_study_name`).
     :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
-    :param Sequence[str] unsettled: Parents whose winner the next run selects again before this
-        phase, so the address holds only if they keep it; defaults to none.
+    :param Sequence[str] unsettled: Parents whose winner the next run selects again first,
+        defaults to none.
     :raises StudyFingerprintMismatchError: A study with these inherited values has another
         training identity (:func:`adoption_identity`).
     :return PendingRereadNotice | TrialEvidenceMissingError | None: The notice, the run's refusal
-        when every score is recorded and the winner's evidence is gone or changed, or ``None``
-        when the addressed study holds rows or no study holds trials to re-read.
+        when the recorded winner's evidence is gone or changed, or ``None`` when nothing re-reads.
     """
     addressed = study_named(studies, study_name)
     if addressed is not None and addressed.get_trials(deepcopy=False):
