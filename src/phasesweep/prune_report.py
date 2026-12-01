@@ -176,12 +176,11 @@ def _widths(phases: Sequence[PhasePrune]) -> tuple[int, int]:
     return max(map(len, trials), default=0), max(map(len, sizes), default=0)
 
 
-#: What every deleted trial keeps, and the one thing a deletion cannot undo.
+#: What every deleted trial keeps, after the one thing a deletion cannot undo.
 _KEEPS = (
-    "Each deleted trial keeps its recorded value, rank and attempt records, and a copy of the "
-    "files its metric, constraints, observations and JSON gates read, so a changed reading "
-    "setting can re-read it. A run that would select one refuses and names it: deleted trainer "
-    "files cannot be restored."
+    "Each deleted trial keeps its recorded value, rank and attempt records, and a copy of the files its "
+    "metric, constraints, observations and JSON gates read, so a changed reading setting can "
+    "re-read it."
 )
 
 
@@ -225,7 +224,13 @@ def render_prune_plan(
         return "\n".join(lines)
     if confirm:
         return "\n".join(lines)
-    lines.extend(wrap(f"Would free {size_text(plan.freed)}. {_KEEPS}", width))
+    lines.extend(
+        wrap(
+            "Deleted trainer files cannot be restored: a run that would select a deleted trial "
+            f"refuses and names it. Deleting these frees {size_text(plan.freed)}. {_KEEPS}",
+            width,
+        )
+    )
     if busy:
         lines.extend(
             wrap(
