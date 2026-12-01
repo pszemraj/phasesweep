@@ -398,6 +398,7 @@ def test_fill_preview_counts_donors_outside_its_source(
     assert read_status(target)["publication_integrity"] == "ok"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["random", "tpe"])
 def test_stopped_adoption_takes_the_siblings_continuation_of_an_interrupted_draw(
     tmp_path: Path,
@@ -578,6 +579,7 @@ def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(
     assert winner.params["x"] == 1 and winner.metric == 4
 
 
+@pytest.mark.integration
 def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -947,6 +949,7 @@ def test_adopted_interrupted_trials_rerun_together(
     assert len(addressed_phase_study(changed).trials) == 4
 
 
+@pytest.mark.integration
 def test_an_accepted_partial_result_keeps_an_adopted_interrupted_trial_as_recorded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1203,6 +1206,7 @@ def test_kept_attempts_that_reach_the_target_outrank_a_siblings_partial_result(
     assert _launches(launches) == 5
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("partial", [True, False], ids=["partial-sibling", "ordinary"])
 def test_a_tripped_failure_streak_stops_adoption_in_the_run_and_its_preview(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, partial: bool
