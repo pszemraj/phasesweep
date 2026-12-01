@@ -7,7 +7,7 @@ from collections.abc import Container, Iterable, Mapping
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast, get_args
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from phasesweep.config.common import _validate_safe_name
 from phasesweep.engine.errors import StudySchemaMismatchError
@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from phasesweep.runtime.process import AttemptLifecycle
 
 WinnerSourceKind = Literal["phase_trial"]
+
+WINNER_SOURCE_KINDS: tuple[WinnerSourceKind, ...] = ("phase_trial",)
 
 PublicationState = Literal["ok", "absent", "failed", "permission_denied"]
 """Verdict on a last-success pointer, including inaccessible validation evidence."""
@@ -87,8 +89,9 @@ def _parse_winner_source(data: object, *, expected_phase: str) -> WinnerSource:
     """
     if not isinstance(data, Mapping):
         raise ValueError("no valid winner_source; refusing ambiguous provenance")
-    kind = data.get("kind")
-    if kind not in get_args(WinnerSourceKind):
+    raw_kind = data.get("kind")
+    kind = next((known for known in WINNER_SOURCE_KINDS if known == raw_kind), None)
+    if kind is None:
         raise ValueError("invalid winner_source kind")
     fields = {"kind", "phase", "trial_number", "generation_id", "attempt_id"}
     if set(data) != fields:
@@ -114,7 +117,7 @@ def _parse_winner_source(data: object, *, expected_phase: str) -> WinnerSource:
     if not isinstance(attempt_id, str) or not attempt_id:
         raise ValueError("invalid winner_source attempt_id")
     return WinnerSource(
-        kind=cast(WinnerSourceKind, kind),
+        kind=kind,
         phase=phase,
         trial_number=trial_number,
         generation_id=generation_id,
@@ -131,12 +134,12 @@ class Winner:
     """
 
     trial_number: int
-    params: dict[str, Any]  # sampled params only
-    effective_overrides: dict[str, Any]  # full composed overrides (fixed + inherited + sampled)
+    params: dict[str, object]  # sampled params only
+    effective_overrides: dict[str, object]  # full composed overrides (fixed + inherited + sampled)
     metric: float
     constraints: dict[str, float] = field(default_factory=dict)
-    gates: list[dict[str, Any]] = field(default_factory=list)
-    completion: dict[str, Any] = field(default_factory=dict)
+    gates: list[JsonObject] = field(default_factory=list)
+    completion: JsonObject = field(default_factory=dict)
     phase_fingerprint: str | None = None
     # Address of the study that selected this winner, including its reading settings.
     study_name: str | None = None
@@ -150,11 +153,11 @@ class Winner:
     # Frozen evidence provenance captured when the winning objective was
     # extracted: extractor config fingerprint plus source digest / frozen
     # remote summary subset.
-    objective_provenance: dict[str, Any] | None = None
+    objective_provenance: JsonObject | None = None
     # Versioned identity of the generated input consumed by the source trial.
     # Persisted with the winner so --from-phase can verify carried evidence
     # even if the source study is no longer available.
-    trainer_input: dict[str, Any] | None = None
+    trainer_input: JsonObject | None = None
     # SHA-256 of the tracked name/value mapping stored on the source trial.
     trainer_env_digest: str | None = None
     # Advisory verdicts on the population the source selection ranked, frozen

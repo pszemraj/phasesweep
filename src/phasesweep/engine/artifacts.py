@@ -8,7 +8,6 @@ import logging
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
 
 import optuna
 import yaml
@@ -47,6 +46,7 @@ from phasesweep.errors import (
     short_digest,
 )
 from phasesweep.runtime.files import atomic_text_writer
+from phasesweep.runtime.json import json_number_map, json_object, json_text
 
 log = logging.getLogger(__name__)
 
@@ -72,11 +72,11 @@ def read_yaml_or_none(path: Path) -> object:
         return None
 
 
-def _write_yaml_atomic(path: Path, payload: Any) -> None:
+def _write_yaml_atomic(path: Path, payload: object) -> None:
     """Atomically write a YAML document to ``path``.
 
     :param Path path: Destination YAML path to replace.
-    :param Any payload: YAML-serializable value to write.
+    :param object payload: YAML-serializable value to write.
     """
     text = yaml.safe_dump(payload, sort_keys=False)
     with atomic_text_writer(path, newline="") as handle:
@@ -176,7 +176,7 @@ def _write_trials_csv(
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for t in trials:
-            row: dict[str, Any] = {
+            row: dict[str, object] = {
                 "number": t.number,
                 "state": _trial_count_state(t, experiment),
                 "value": t.value,
@@ -291,15 +291,15 @@ def _winner_payload(experiment: Experiment, phase_name: str, winner: Winner) -> 
     }
 
 
-def _winner_common_payload(winner: Winner) -> dict[str, Any]:
+def _winner_common_payload(winner: Winner) -> dict[str, object]:
     """Serialize winner fields shared by persisted and summary representations.
 
     :param Winner winner: Winner whose common fields should be serialized.
-    :return dict[str, Any]: Shared trial, parameter, evidence, identity, and source fields.
+    :return dict[str, object]: Shared trial, parameter, evidence, identity, and source fields.
     """
     source = winner.source
     assert source is not None, "only the never-persisted dry-run placeholder has no source"
-    payload = {
+    payload: dict[str, object] = {
         "trial_number": winner.trial_number,
         "params": winner.params,
         "effective_overrides": winner.effective_overrides,
@@ -460,6 +460,7 @@ def _load_winner(
 
     current_fp = fingerprint_ops._phase_fingerprint(experiment, phase, inherited_winners)
     stored_fp = data["phase_fingerprint"]
+    assert isinstance(stored_fp, str)  # manifest validation admitted only a SHA-256 hex digest
     if stored_fp != current_fp:
         if experiment.persistent and _matches_with_previous_reading(
             experiment, phase, inherited_winners, publication, stored_fp
@@ -486,6 +487,7 @@ def _load_winner(
         )
 
     completion = data["completion"]
+    assert isinstance(completion, Mapping)  # manifest validation refuses any other shape
     if completion.get("incomplete") is True and not phase.allow_incomplete_on_timeout:
         # Without the opt-in, running the phase continues the work its deadline left
         # (study_policy._at_accepted_partial_target), so that step leads.
@@ -502,25 +504,33 @@ def _load_winner(
         )
 
     try:
-        stored_env_digest = data["trainer_env_digest"]
+        stored_env_digest = json_text(data, "trainer_env_digest")
         _check_repeats_axis(validated.repeats, phase.repeats)
+        constraints = json_number_map(data.get("constraints") or {})
+        if constraints is None:
+            raise TypeError("constraints must map names to numbers")
+        gates = data.get("gates") or []
+        if not isinstance(gates, list):
+            raise TypeError("gates must be a list")
+        # Manifest validation proved trial_number, generation_id and attempt_id equal to the
+        # parsed winner_source's.
         winner = Winner(
-            trial_number=int(data["trial_number"]),
-            params=dict(data["params"]),
-            effective_overrides=dict(data["effective_overrides"]),
+            trial_number=validated.source.trial_number,
+            params=dict(json_object(data["params"])),
+            effective_overrides=dict(json_object(data["effective_overrides"])),
             metric=validated.metric,
-            constraints={k: float(v) for k, v in (data.get("constraints") or {}).items()},
-            gates=[item for item in (data.get("gates") or []) if isinstance(item, dict)],
-            completion=dict(completion),
+            constraints={k: float(v) for k, v in constraints.items()},
+            gates=[json_object(item) for item in gates if isinstance(item, dict)],
+            completion=json_object(completion),
             phase_fingerprint=stored_fp,
             study_name=validated.study_name,
             study_outcome_sequence=validated.study_outcome_sequence,
-            generation_id=data["generation_id"],
-            attempt_id=data["attempt_id"],
+            generation_id=validated.source.generation_id,
+            attempt_id=validated.source.attempt_id,
             trial_dir=_valid_trial_dir_name(data["trial_dir"], label="winner trial_dir"),
             source=validated.source,
-            objective_provenance=dict(data["objective_provenance"]),
-            trainer_input=dict(data["trainer_input"]),
+            objective_provenance=json_object(data["objective_provenance"]),
+            trainer_input=json_object(data["trainer_input"]),
             trainer_env_digest=stored_env_digest,
             confound=validated.confound.copy(),
             observed=dict(validated.observed),

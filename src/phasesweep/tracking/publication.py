@@ -36,7 +36,7 @@ from phasesweep.tracking.records import (
     OUTCOME_TAG,
     WINNER_GENERATION_TAG_PREFIX,
     WINNER_TAG,
-    validate_binding,
+    provenance_binding,
 )
 from phasesweep.tracking.session import (
     BINDING_FILE,
@@ -887,7 +887,7 @@ def _save_reading(
 
     publication, _ = _validate_generation_publishable(experiment, generation_id)
     bindings = {
-        name: validate_binding(winner.payload["objective_provenance"]["remote_capture"]["binding"])
+        name: provenance_binding(winner.payload["objective_provenance"])
         for name, winner in publication.winners.items()
     }
     timestamp = _generation_timestamp(experiment, generation_id) if ended else None
@@ -938,6 +938,8 @@ def _save_generation_intents(
     :raises OSError: A delivery record cannot be written.
     """
     generation_id = publication.generation_id
+    phases = publication.summary["phases"]
+    assert isinstance(phases, list)  # manifest validation admitted only a list of mappings
     references = {
         item["name"]: json_object(
             {
@@ -946,7 +948,7 @@ def _save_generation_intents(
                 "effective_overrides": item["effective_overrides"],
             }
         )
-        for item in publication.summary["phases"]
+        for item in phases
     }
     winners = {
         phase.name: _projection(
@@ -1329,7 +1331,8 @@ def _delivery_generations(experiment: Experiment, scope: str | None, skip: str |
                 # Status also counts through here. Only a validated publication identifies
                 # the evidence source of a generation without any tracking records.
                 continue
-            if publication.metric.get("objective_evidence", {}).get("kind") == "mlflow":
+            evidence = publication.metric.get("objective_evidence")
+            if isinstance(evidence, Mapping) and evidence.get("kind") == "mlflow":
                 published.add(name)
     return sorted((bound | published) - {skip})
 

@@ -19,7 +19,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from typing import Any, Literal, TypeAlias
+from typing import Literal, TypeAlias
 
 import optuna
 
@@ -125,7 +125,7 @@ from phasesweep.errors import (
 )
 from phasesweep.evidence.models import EXTRACTOR_KINDS
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
-from phasesweep.runtime.json import JsonObject, JsonValue, float_or_none, json_object
+from phasesweep.runtime.json import JsonObject, JsonValue, float_or_none, json_object, json_text
 
 log = logging.getLogger(__name__)
 
@@ -177,15 +177,15 @@ class PhaseWinnerView:
     phase: str
     trial_number: int
     metric: float
-    params: dict[str, Any]
-    effective_overrides: dict[str, Any]
+    params: dict[str, object]
+    effective_overrides: dict[str, object]
     gates_passed: bool | None  # None when the phase declared no gates
     incomplete: bool  # True when a wallclock timeout produced a partial winner
     source: WinnerSource | None = None
     study_name: str | None = None
     # Path-free projection of the winner's confound block: verdicts, check
     # names, counts and evaluation guidance (:func:`phasesweep.engine.confound._confound_summary`).
-    confound: dict[str, Any] | None = None
+    confound: dict[str, object] | None = None
     # Report-only values the winning trial recorded, by observation name.
     observed: dict[str, float] = field(default_factory=dict)
     # String-free projection of the winner's repeats block: reducer, spread
@@ -219,7 +219,7 @@ def _phase_status_payloads(
     published_trials: Mapping[str, _TrialRef | None],
     winners_present: set[str],
     pending: Mapping[str, PhaseRefusal],
-) -> list[dict[str, Any]]:
+) -> list[JsonObject]:
     """Build path-free per-phase status from one trial and publication capture.
 
     ``winners_present`` must refer to the caller's single represented-generation
@@ -237,21 +237,22 @@ def _phase_status_payloads(
     :param set[str] winners_present: Phases whose winner the represented
         generation holds.
     :param Mapping[str, PhaseRefusal] pending: :func:`_pending_study_notices` of the same studies.
-    :return list[dict[str, Any]]: One status payload per phase in declaration order.
+    :return list[JsonObject]: One status payload per phase in declaration order.
     """
-    phases: list[dict[str, Any]] = []
+    phases: list[JsonObject] = []
     for phase in experiment.phases:
         stats = phase_stats[phase.name]
-        counts = stats.counts
+        counts: JsonObject = dict(stats.counts)
+        generation_counts: JsonObject = (
+            dict(stats.generation_counts.get(trial_scope_generation_id, {}))
+            if trial_scope_generation_id
+            else {}
+        )
         notice = pending.get(phase.name)
-        payload: dict[str, Any] = {
+        payload: JsonObject = {
             "trials": counts,
             "n_trials": phase.n_trials,
-            "generation_trials": (
-                stats.generation_counts.get(trial_scope_generation_id, {})
-                if trial_scope_generation_id
-                else {}
-            ),
+            "generation_trials": generation_counts,
             "trial_data_available": stats.available,
             "published_study_unavailable": (
                 phase.name in published_trials
@@ -317,7 +318,10 @@ def _winner_view(
         if len(stored_metric_names) != 1:
             return None
         stored_metric_name = str(stored_metric_names[0])
-        gates = [g for g in (data.get("gates") or []) if isinstance(g, dict)]
+        raw_gates = data.get("gates") or []
+        if not isinstance(raw_gates, Iterable):
+            raise TypeError("gates are not iterable")
+        gates = [g for g in raw_gates if isinstance(g, dict)]
         completion = data.get("completion") or {}
         if not isinstance(completion, Mapping):
             return None
@@ -327,7 +331,10 @@ def _winner_view(
         effective_overrides = data.get("effective_overrides") or {}
         if not isinstance(effective_overrides, Mapping):
             return None
-        trial_number = int(data["trial_number"])
+        raw_trial_number = data["trial_number"]
+        if not isinstance(raw_trial_number, str | int | float):
+            raise TypeError("trial_number is not a number")
+        trial_number = int(raw_trial_number)
         if validated is None:
             source = _parse_winner_source(data.get("winner_source"), expected_phase=phase_name)
             confound_block = _validate_confound_block(
@@ -718,11 +725,11 @@ def _published_generation_id(publication: PublicationPointer) -> str | None:
     return publication.generation_id if publication.state == "ok" else None
 
 
-def _read_summary_payload(summary_path: Path | None) -> Mapping[str, Any] | None:
+def _read_summary_payload(summary_path: Path | None) -> Mapping[str, object] | None:
     """Read a represented generation's summary for historical interpretation.
 
     :param Path | None summary_path: Already-resolved summary path, or ``None``.
-    :return Mapping[str, Any] | None: Parsed summary mapping, or ``None`` when
+    :return Mapping[str, object] | None: Parsed summary mapping, or ``None`` when
         absent, unreadable, or not a mapping.
     """
     if summary_path is None:
@@ -735,13 +742,13 @@ def _read_summary_payload(summary_path: Path | None) -> Mapping[str, Any] | None
     return payload
 
 
-def _summary_phase_plan(summary_payload: Mapping[str, Any] | None) -> list[str] | None:
+def _summary_phase_plan(summary_payload: Mapping[str, object] | None) -> list[str] | None:
     """Return the phase names recorded by an unvalidated represented generation.
 
     Use the recorded design-time plan, excluding the summary's composed overrides.
     Malformed plans return no plan; publication validation refuses them.
 
-    :param Mapping[str, Any] | None summary_payload: Parsed generation summary, or ``None``.
+    :param Mapping[str, object] | None summary_payload: Parsed generation summary, or ``None``.
     :return list[str] | None: Recorded phase names in execution order, or
         ``None`` when the summary is absent or records no usable plan.
     """
@@ -1002,16 +1009,17 @@ def _read_status(
     metric_payload: JsonObject = _metric_semantics_payload(experiment.metric)
     result_phase_plan = [phase.name for phase in experiment.phases]
     result_context: ResultContext = "current_config"
-    summary_payload: Mapping[str, Any] | None
+    summary_payload: Mapping[str, object] | None
     if validated is not None:
         summary_payload = validated.summary
         summary_present = True
         winners_present = set(validated.winners)
         result_phase_plan = [phase.name for phase in validated.phase_plan]
+        # Validation proved the block equal to the snapshot metric's semantics payload.
         metric_payload = {
-            "name": validated.metric["name"],
-            "goal": validated.metric["goal"],
-            "objective_evidence": dict(validated.metric["objective_evidence"]),
+            "name": json_text(validated.metric, "name"),
+            "goal": json_text(validated.metric, "goal"),
+            "objective_evidence": json_object(validated.metric["objective_evidence"]),
         }
         result_context = "represented_generation"
     else:

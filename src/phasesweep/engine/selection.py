@@ -10,7 +10,7 @@ import typing
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import optuna
 
@@ -223,7 +223,7 @@ class SelectedTrial:
     """
 
     trial_number: int
-    params: dict[str, Any]
+    params: dict[str, object]
     metric: float
     generation_id: str
     attempt_id: str
@@ -231,18 +231,18 @@ class SelectedTrial:
     trial_dir: str
     # Frozen evidence provenance recorded when the trial's objective was
     # extracted.
-    objective_provenance: dict[str, Any]
+    objective_provenance: JsonObject
     # Digest of the trainer environment this trial ran under.
     trainer_env_digest: str
     # Versioned identity of the exact generated input consumed by the trainer.
-    trainer_input: dict[str, Any]
+    trainer_input: JsonObject
     # Advisory verdicts on the population this selection ranked.
     confound: ConfoundBlock
     # The tracked environment mapping behind ``trainer_env_digest``, or ``None`` when the
     # trial recorded none. Only the ledger trial holds it; winner.yaml keeps the digest.
     trainer_env: dict[str, str] | None = None
     constraints: dict[str, float] = field(default_factory=dict)
-    gates: list[dict[str, Any]] = field(default_factory=list)
+    gates: list[JsonObject] = field(default_factory=list)
     # Report-only values the selected trial recorded, by observation name; for
     # a repeats phase, the mean over the members that recorded each name.
     observed: dict[str, float] = field(default_factory=dict)
@@ -482,7 +482,7 @@ def select_winner(
     selected_value = best.value
     assert selected_value is not None
     raw_gates = best.user_attrs.get(GATES_ATTR)
-    gates: list[dict[str, Any]] = []
+    gates: list[JsonObject] = []
     if raw_gates is not None:
         if not isinstance(raw_gates, str) or not raw_gates:
             raise TrialEvidenceMissingError(
@@ -1032,12 +1032,12 @@ def _trial_value(trial: optuna.trial.FrozenTrial) -> float:
     return value
 
 
-def _winner_summary_item(name: str, winner: Winner) -> dict[str, Any]:
+def _winner_summary_item(name: str, winner: Winner) -> dict[str, object]:
     """Return the compact winner payload used in run summaries.
 
     :param str name: Phase label for the winner.
     :param Winner winner: Winner to serialize into a summary item.
-    :return dict[str, Any]: Compact summary payload for the winner.
+    :return dict[str, object]: Compact summary payload for the winner.
     """
     payload = {
         "name": name,

@@ -289,3 +289,20 @@ def validate_binding(binding: object) -> RunBinding:
     if not isinstance(run_id, str) or not run_id:
         raise ValueError("MLflow binding lacks a valid source/attempt identity.")
     return {**identity, "run_id": run_id}
+
+
+def provenance_binding(provenance: object) -> RunBinding:
+    """Read the run binding an objective provenance record froze under ``remote_capture``.
+
+    :param object provenance: Objective provenance of a trial whose capture went through MLflow.
+    :raises KeyError: The record lacks ``remote_capture`` or the capture lacks ``binding``.
+    :raises TypeError: The record or its capture is not a mapping.
+    :raises ValueError: The binding lacks a valid identity.
+    :return RunBinding: The narrowed binding.
+    """
+    node = provenance
+    for key in ("remote_capture", "binding"):
+        if not isinstance(node, Mapping):
+            raise TypeError(f"{type(node).__name__!r} object is not subscriptable")
+        node = node[key]
+    return validate_binding(node)

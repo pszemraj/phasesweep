@@ -99,6 +99,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
+    _abort_sequence,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
     _config_retires_abort,
@@ -953,7 +954,7 @@ def walk(
     The rerun of an interrupted trial that no kept attempt fills does not end the walk: it
     continues a checkpoint whatever the later slots hold, so the run launches it with the first
     batch, beside the reruns the later slots' interrupted attempts add, and the walk holds its
-    trial of the target and goes on. Any other unfilled slot ends the walk.
+    trial of the target and goes on. Every other unfilled slot ends the walk.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase whose target and failure policy apply.
@@ -1546,9 +1547,7 @@ def adopt_kept_attempts(
         if not retired or not isinstance(first, Adopt):
             pool = []
         else:
-            sequence = abort["completion_sequence"]
-            assert type(sequence) is int
-            _record_recovery_boundary(study, phase, sequence)
+            _record_recovery_boundary(study, phase, _abort_sequence(abort))
     if pool:
         mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
         read = _evidence_reader(experiment, phase, study, others, deadline, reader_generation_id)

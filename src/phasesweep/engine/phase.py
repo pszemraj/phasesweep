@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
 import optuna
@@ -102,6 +102,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
+    _abort_sequence,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
     _initialize_study_schema,
@@ -174,7 +175,7 @@ def _winner_completion(
     incomplete: bool,
     reason: str | None,
     timeout_scope: str | None,
-) -> dict[str, Any]:
+) -> JsonObject:
     """Build the completion metadata a phase's :class:`Winner` persists.
 
     :param int requested_trials: Trial target the phase was configured to reach.
@@ -185,7 +186,7 @@ def _winner_completion(
     :param str | None reason: Why the phase is incomplete, or ``None`` when complete.
     :param str | None timeout_scope: Timeout guard that stopped the phase, or ``None``
         when the phase did not stop on a timeout.
-    :return dict[str, Any]: Completion metadata in the shape ``Winner.completion`` expects.
+    :return JsonObject: Completion metadata in the shape ``Winner.completion`` expects.
     """
     return {
         "requested_trials": requested_trials,
@@ -202,7 +203,7 @@ def _partial_completion_for_replay(
     decision: _AcceptedPartialDecision,
     *,
     outcome_sequence: int,
-) -> dict[str, Any]:
+) -> JsonObject:
     """Re-prove and return the frozen completion metadata for a decision replay.
 
     :param optuna.Study study: Study whose current finished and measured counts are verified.
@@ -210,7 +211,7 @@ def _partial_completion_for_replay(
     :param int outcome_sequence: Current durable outcome sequence for the study.
     :raises StudySchemaMismatchError: Trial counts or the outcome sequence changed
         after the accepted-partial decision was committed.
-    :return dict[str, Any]: Frozen incomplete-completion metadata for publication.
+    :return JsonObject: Frozen incomplete-completion metadata for publication.
     """
     trials = study.get_trials(deepcopy=False)
     if (
@@ -376,7 +377,7 @@ class _PhaseResume:
     partial_decision: _AcceptedPartialDecision | None
     # A durable abort that the raised n_trials or max_consecutive_failures authorizes this run
     # to recover from.
-    recovery_abort: dict[str, Any] | None
+    recovery_abort: JsonObject | None
 
 
 def _resume_phase(
@@ -1495,7 +1496,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     recorded_abort = current_policy_state.abort
     if accepted_partial_timeout:
         recovered_abort_sequence = (
-            recorded_abort["completion_sequence"] if recorded_abort is not None else None
+            _abort_sequence(recorded_abort) if recorded_abort is not None else None
         )
         # Persist the frozen timeout boundary before selection; retries replay it without launch.
         assert run.timeout_source is not None  # Only a deadline accepts a partial result.
@@ -1510,7 +1511,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         )
     if recorded_abort is not None and timed_out_incomplete:
         # Consume the abort before timeout handling so a larger timeout can resume refused work.
-        _record_recovery_boundary(study, phase, recorded_abort["completion_sequence"])
+        _record_recovery_boundary(study, phase, _abort_sequence(recorded_abort))
     if timed_out_incomplete and not phase.allow_incomplete_on_timeout:
         completed_after = sum(
             _trial_count_state(trial, experiment) == "COMPLETE" for trial in trials_after
@@ -1718,7 +1719,7 @@ def _run_phase(
     # Accept the target only after environment, tracking, GPU, and budget checks pass.
     if resume.recovery_abort is not None:
         # Atomically accept the recovery target and retire the abort before updating the target attr.
-        _record_recovery_boundary(study, phase, resume.recovery_abort["completion_sequence"])
+        _record_recovery_boundary(study, phase, _abort_sequence(resume.recovery_abort))
         run.resume_from(_load_phase_policy_state(study, experiment))
     _record_trial_target(study, phase)
     if resume.partial_decision is not None:
@@ -1908,7 +1909,7 @@ def _select_phase_winner(
     study: optuna.Study,
     *,
     phase_fingerprint: str,
-    completion: dict[str, Any],
+    completion: JsonObject,
     study_outcome_sequence: int,
     verify_evidence: bool = True,
     emit_advisories: bool = True,
@@ -1920,7 +1921,7 @@ def _select_phase_winner(
     :param dict[str, Winner] inherited_winners: Winners from earlier phases in the chain.
     :param optuna.Study study: Study whose completed trials supply the winner.
     :param str phase_fingerprint: Verified semantic fingerprint for the phase.
-    :param dict[str, Any] completion: Completion metadata persisted with the winner.
+    :param JsonObject completion: Completion metadata persisted with the winner.
     :param int study_outcome_sequence: Last durable outcome sequence that stood at selection.
     :param bool verify_evidence: Whether to verify the selected trial against its
         frozen evidence and warn if its environment differs from the current run.

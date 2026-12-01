@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
-from typing import Any, Literal, NamedTuple, TypedDict
+from typing import Literal, NamedTuple, TypedDict
 
 import optuna
 
@@ -108,7 +108,7 @@ class _PhasePolicyState:
 
     max_sequence: int
     consecutive_failures: int
-    abort: dict[str, Any] | None
+    abort: JsonObject | None
     """The first standing abort recorded after the recovery boundary, if any. A later
     outcome resets the streak but never this recorded decision; a streak abort stands while
     its streak, judged under the current bounds, still reaches the count it recorded."""
@@ -584,7 +584,7 @@ def _load_phase_policy_state(study: optuna.Study, experiment: Experiment) -> _Ph
 
     consecutive_failures = 0
     streak: list[int] = []
-    abort: dict[str, Any] | None = None
+    abort: JsonObject | None = None
     abort_streak: tuple[int, ...] = ()
     for parsed, trial in events:
         if parsed.sequence <= recovery_boundary:
@@ -613,6 +613,20 @@ def _load_phase_policy_state(study: optuna.Study, experiment: Experiment) -> _Ph
         abort=abort,
         abort_streak=abort_streak,
     )
+
+
+def _abort_sequence(abort: Mapping[str, object]) -> int:
+    """Return the completion sequence of the outcome that tripped a recorded abort.
+
+    :param Mapping[str, object] abort: An abort :func:`_load_phase_policy_state` replayed, so
+        ``phasesweep.engine.state._valid_abort_record`` admitted its integer sequence.
+    :raises ValueError: The record carries no integer sequence.
+    :return int: The tripping outcome's completion sequence.
+    """
+    sequence = abort["completion_sequence"]
+    if type(sequence) is not int:
+        raise ValueError(f"abort record has a non-integer completion_sequence {sequence!r}")
+    return sequence
 
 
 def _record_recovery_boundary(
@@ -1221,7 +1235,7 @@ def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
 
     A grid or fixed configuration retries each failed cell once up to the ceiling
     :func:`~phasesweep.config.search.retry_target_ceiling` allows, and a grid runs its
-    unvisited cells too, so its step names the exact target. Any other sampler only adds
+    unvisited cells too, so its step names the exact target. Every other sampler only adds
     draws, so any larger target will do. The no-winner remedy and the recovery remedies give
     this one step; docs/runtime.md ("Retry fixed configurations and grids") says what a retry
     repeats.

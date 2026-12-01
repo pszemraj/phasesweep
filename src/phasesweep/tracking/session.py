@@ -40,7 +40,7 @@ from phasesweep.tracking.mlflow import (
     request_operation,
     verify_remote,
 )
-from phasesweep.tracking.records import validate_binding, validate_identity
+from phasesweep.tracking.records import provenance_binding, validate_binding, validate_identity
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
@@ -1086,9 +1086,7 @@ def prepare_attempt(
         {
             "schema_version": 1,
             "inherits": {
-                name: validate_binding(winner.objective_provenance["remote_capture"]["binding"])[
-                    "run_id"
-                ]
+                name: provenance_binding(winner.objective_provenance)["run_id"]
                 for name, winner in inherited.items()
                 if winner.objective_provenance is not None
             },

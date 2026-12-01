@@ -9,7 +9,7 @@ import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 import yaml
 
@@ -68,7 +68,7 @@ class ValidatedWinner:
 
     content: bytes
     """The exact bytes whose digest matched the manifest."""
-    payload: Mapping[str, Any]
+    payload: Mapping[str, object]
     """The mapping decoded from ``content``."""
     study_name: str
     study_outcome_sequence: int
@@ -87,13 +87,13 @@ class ValidatedPublication:
     """
 
     generation_id: str
-    summary: Mapping[str, Any]
+    summary: Mapping[str, object]
     """The validated generation summary."""
     phase_plan: tuple[PlannedPhase, ...]
     """The recorded phase plan, whose names are safe path components."""
     inherits: Mapping[str, tuple[str, ...]]
     """Each planned phase's parents, from the validated config snapshot."""
-    metric: Mapping[str, Any]
+    metric: Mapping[str, object]
     """The summary's metric semantics, checked against the config snapshot."""
     bounds: JsonObject
     """The bounds under which this generation's winners were selected."""
@@ -110,7 +110,7 @@ class ValidatedPublication:
 def _parse_phase_plan(raw: object) -> tuple[PlannedPhase, ...] | None:
     """Parse a complete recorded phase plan with safe names and optional string comments.
 
-    Any malformed entry invalidates the whole plan. Publication validation refuses
+    One malformed entry invalidates the whole plan. Publication validation refuses
     it; permissive unpublished reads fall back to the current config.
 
     :param object raw: The summary's ``phase_plan`` value.
@@ -218,7 +218,7 @@ def _unreadable_artifact_permission_detail(subject: str) -> str:
 def _validate_generation_manifest(
     generation_dir: Path,
     generation_id: str,
-    summary: Mapping[str, Any],
+    summary: Mapping[str, object],
 ) -> ValidatedPublication:
     """Validate a generation's embedded results against its summary manifest.
 
@@ -229,7 +229,7 @@ def _validate_generation_manifest(
     :param Path generation_dir: The generation's immutable namespace directory.
     :param str generation_id: Generation id the summary must belong to;
         ownership is checked by the caller.
-    :param Mapping[str, Any] summary: Parsed generation summary payload.
+    :param Mapping[str, object] summary: Parsed generation summary payload.
     :raises PublicationAccessError: An artifact cannot be read by the current user.
     :raises PublicationIntegrityError: The manifest is missing, malformed, any artifact is
         absent, altered, unparsable, or inconsistent with the summary, or a
@@ -276,7 +276,7 @@ def _validate_generation_manifest(
     if not isinstance(raw_artifacts, list):
         raise _fail("summary has no artifact manifest")
     listed: dict[str, Mapping[str, object]] = {}
-    listed_files: dict[str, Mapping[str, Any]] = {}
+    listed_files: dict[str, Mapping[str, object]] = {}
     for entry in raw_artifacts:
         if not isinstance(entry, Mapping) or not isinstance(entry.get("sha256"), str):
             raise _fail("summary artifact entry is malformed")
@@ -308,7 +308,7 @@ def _validate_generation_manifest(
     raw_phases = summary.get("phases")
     if not isinstance(raw_phases, list):
         raise _fail("summary has no phase winner list")
-    phase_items: dict[str, Mapping[str, Any]] = {}
+    phase_items: dict[str, Mapping[str, object]] = {}
     for item in raw_phases:
         if not isinstance(item, Mapping) or not isinstance(item.get("name"), str):
             raise _fail("summary phase winner entry is malformed")
@@ -388,8 +388,12 @@ def _validate_generation_manifest(
         if not is_sha256_hex(fingerprint):
             raise _fail(f"winner for phase {name!r} has no valid phase_fingerprint")
         study_name = payload.get("study_name")
-        if not isinstance(study_name, str) or not _belongs_to_phase(
-            study_name, summary["experiment"], name
+        # Both callers read a summary that names the experiment, so it is a string.
+        experiment_name = summary["experiment"]
+        if (
+            not isinstance(study_name, str)
+            or not isinstance(experiment_name, str)
+            or not _belongs_to_phase(study_name, experiment_name, name)
         ):
             raise _fail(f"winner for phase {name!r} has no valid study_name")
         study_outcome_sequence = payload.get("study_outcome_sequence")
@@ -466,8 +470,8 @@ def _validate_generation_manifest(
 
 def _validate_generation_provenance_files(
     generation_dir: Path,
-    summary: Mapping[str, Any],
-    listed_files: Mapping[str, Mapping[str, Any]],
+    summary: Mapping[str, object],
+    listed_files: Mapping[str, Mapping[str, object]],
     fail: Callable[[str], PublicationIntegrityError],
     permission_fail: Callable[[str], PublicationAccessError],
 ) -> GenerationProvenance:
@@ -478,9 +482,9 @@ def _validate_generation_provenance_files(
     is reported separately from corruption.
 
     :param Path generation_dir: The generation's immutable namespace directory.
-    :param Mapping[str, Any] summary: Parsed generation summary payload, whose
+    :param Mapping[str, object] summary: Parsed generation summary payload, whose
         identity the reproducibility record must agree with.
-    :param Mapping[str, Mapping[str, Any]] listed_files: Manifest entries for
+    :param Mapping[str, Mapping[str, object]] listed_files: Manifest entries for
         the namespace-root provenance files, keyed by kind.
     :param Callable[[str], PublicationIntegrityError] fail: Builder for the caller's
         uniformly labeled manifest-validation error.
@@ -672,7 +676,7 @@ def _read_pointer_target_summary(
     *,
     experiment_name: str,
     target: _PointerTarget,
-) -> dict[str, Any] | None:
+) -> dict[str, object] | None:
     """Read and identify a last-success pointer's immutable summary bytes.
 
     Require the pointer's byte anchors and exact experiment/generation identity.
@@ -683,7 +687,7 @@ def _read_pointer_target_summary(
     :param str experiment_name: Experiment the summary must name.
     :param _PointerTarget target: Pointer-recorded generation id and exact
         summary byte length and SHA-256.
-    :return dict[str, Any] | None: The parsed summary when readable and
+    :return dict[str, object] | None: The parsed summary when readable and
         correctly named; ``None`` otherwise.
     :raises PublicationAccessError: The summary cannot be read by the current user.
     :raises PublicationIntegrityError: The summary bytes disagree with either pointer anchor.
