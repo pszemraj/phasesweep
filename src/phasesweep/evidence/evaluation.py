@@ -212,6 +212,21 @@ def retained_evidence_dir(attempt_dir: Path, relative: str) -> Path:
     return attempt_dir / f"retained-evidence-v{RETAINED_EVIDENCE_SCHEMA_VERSION}" / path_key
 
 
+def retained_evidence_digests(attempt_dir: Path, relative: str) -> set[str]:
+    """List the digests of the copies this attempt retains of a configured file path.
+
+    :param Path attempt_dir: Producing attempt's audit directory.
+    :param str relative: Configured path, relative to the trial directory.
+    :return set[str]: Each retained copy's name, the digest of its original bytes; empty when
+        none is retained.
+    """
+    try:
+        entries = retained_evidence_dir(attempt_dir, relative).iterdir()
+        return {entry.name for entry in entries if is_sha256_hex(entry.name)}
+    except FileNotFoundError:
+        return set()
+
+
 def retained_evidence_file(
     attempt_dir: Path, relative: str, *, digest: str | None = None
 ) -> Path | None:
@@ -231,15 +246,12 @@ def retained_evidence_file(
         except FileNotFoundError:
             return None
     else:
-        try:
-            paths = [entry for entry in directory.iterdir() if is_sha256_hex(entry.name)]
-        except FileNotFoundError:
+        held = retained_evidence_digests(attempt_dir, relative)
+        if not held:
             return None
-        if not paths:
-            return None
-        if len(paths) != 1:
+        if len(held) != 1:
             raise TrialPathError(f"Several retained files claim {relative!r} in {attempt_dir}.")
-        path = paths[0]
+        path = directory / held.pop()
     retained = attempt_file(attempt_dir, path.relative_to(attempt_dir))
     if digest is None and file_sha256(retained) != retained.name:
         raise TrialPathError(f"Retained evidence at {retained} no longer has its original bytes.")

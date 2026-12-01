@@ -28,7 +28,6 @@ from stat import S_ISDIR, S_ISLNK
 
 import optuna
 
-from phasesweep.config.common import is_sha256_hex
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.evidence import (
@@ -61,7 +60,7 @@ from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING, OperatorAction, PhaseS
 from phasesweep.evidence.baseline import read_paths
 from phasesweep.evidence.evaluation import (
     TrialPathError,
-    retained_evidence_dir,
+    retained_evidence_digests,
     retained_evidence_file,
     trial_file,
 )
@@ -485,12 +484,7 @@ def _retain_results(experiment: Experiment, phase: Phase, entry: PruneEntry) -> 
         if not source.is_file():
             continue
         digest = file_sha256(source)
-        try:
-            entries = retained_evidence_dir(attempt_dir, relative).iterdir()
-            held = {item.name for item in entries if is_sha256_hex(item.name)}
-        except FileNotFoundError:
-            held = set()
-        if held - {digest}:
+        if retained_evidence_digests(attempt_dir, relative) - {digest}:
             continue
         measurement = _SharedMeasurement(
             entry.last_measured, relative, digest, source.stat().st_size
