@@ -38,7 +38,7 @@ from phasesweep.engine.state import (
     WinnerSourceKind,
 )
 from phasesweep.evidence.models import ExtractorKind
-from phasesweep.formats import RESULT_SNAPSHOT_SCHEMA_VERSION
+from phasesweep.formats import RESULT_SNAPSHOT_SCHEMA_VERSION, ResultSnapshotSchemaVersion
 from phasesweep.runtime.json import JsonObject, dump_json
 
 log = logging.getLogger("phasesweep.mcp.snapshots")
@@ -509,7 +509,7 @@ def winner_snapshot(view: PhaseWinnerView) -> WinnerSnapshot:
 class RunResultSnapshot(_SnapshotModel):
     """Terminal status and winners frozen for one MCP run id."""
 
-    schema_version: Literal[9]
+    schema_version: ResultSnapshotSchemaVersion
     status: StatusSnapshot
     winners: list[WinnerSnapshot]
     represented_config_fingerprint: str | None = None

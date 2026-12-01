@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 from phasesweep.config.common import _validate_safe_name
 from phasesweep.engine.errors import StudySchemaMismatchError
 from phasesweep.formats import (
+    ABORT_RECORD_SCHEMA_VERSION,
     PHASE_IDENTITY_SCHEMA_VERSION,
     STUDY_SCHEMA_VERSION,
     TRIAL_OUTCOME_SCHEMA_VERSION,
@@ -482,7 +483,7 @@ def _valid_abort_record(value: object, *, sequence: int) -> bool:
     policy = value.get("policy")
     cause = value.get("cause")
     return (
-        value.get("schema_version") == 1
+        value.get("schema_version") == ABORT_RECORD_SCHEMA_VERSION
         and type(completion_sequence) is int
         and completion_sequence == sequence
         and type(trial_target) is int

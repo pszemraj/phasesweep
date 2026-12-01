@@ -9,6 +9,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
+from phasesweep.formats import OBJECTIVE_ENVELOPE_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_write_text
 from phasesweep.runtime.json import finite_nonnegative, nonempty_text
 
@@ -159,7 +160,7 @@ def report_objective(
 
     payload: dict[str, object] = {
         **additional,
-        "schema_version": 1,
+        "schema_version": OBJECTIVE_ENVELOPE_SCHEMA_VERSION,
         "status": "complete",
         "generation_id": identity["PHASESWEEP_GENERATION_ID"],
         "attempt_id": identity["PHASESWEEP_ATTEMPT_ID"],

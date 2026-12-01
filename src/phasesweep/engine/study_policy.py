@@ -85,6 +85,7 @@ from phasesweep.errors import (
     unreadable_objective_step,
 )
 from phasesweep.formats import (
+    ABORT_RECORD_SCHEMA_VERSION,
     ALLOCATION_CONTEXT_SCHEMA_VERSION,
     PHASE_DECISION_SCHEMA_VERSION,
     PHASE_RECOVERY_SCHEMA_VERSION,
@@ -206,11 +207,11 @@ def _abort_record(
     :param int trial_target: Durable accepted ``n_trials`` target to attach
         to the record.
     :param str cause: Explanation the operator reads.
-    :return JsonObject: A ``schema_version=1`` abort record ready to
+    :return JsonObject: A current-version abort record ready to
         record with the tripping outcome.
     """
     return {
-        "schema_version": 1,
+        "schema_version": ABORT_RECORD_SCHEMA_VERSION,
         "policy": policy,
         "completion_sequence": completion_sequence,
         "trial_target": trial_target,
@@ -235,7 +236,7 @@ def _failure_policy_abort_record(
         the trip was observed.
     :param int trial_target: Durable accepted ``n_trials`` target to attach
         to the record.
-    :return JsonObject: A ``schema_version=1`` abort record ready to
+    :return JsonObject: A current-version abort record ready to
         record with the tripping outcome.
     """
     return {

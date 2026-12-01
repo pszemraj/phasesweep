@@ -9,6 +9,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from phasesweep.config.common import is_sha256_hex
+from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, MlflowRecordSchemaVersion
 from phasesweep.runtime.json import JsonObject, json_path
 
 RunMode: TypeAlias = Literal["managed", "trainer"]
@@ -67,7 +68,7 @@ class MlflowTarget(SourceIdentity):
 class RunIdentity(TypedDict):
     """The exact attempt a native run must carry, known before the run exists."""
 
-    schema_version: Literal[1]
+    schema_version: MlflowRecordSchemaVersion
     tracking_uri: IdentityText
     experiment_id: IdentityText
     experiment: IdentityText
@@ -136,7 +137,7 @@ class Projection(TypedDict):
 class DeliveryRecord(TypedDict):
     """A projection retained until its upload is acknowledged."""
 
-    schema_version: Literal[1]
+    schema_version: MlflowRecordSchemaVersion
     generation_id: str
     source: SourceIdentity
     binding: RunBinding
@@ -205,7 +206,7 @@ class FindResult(TypedDict):
 class PendingCreation(TypedDict):
     """A creation request kept until its run is bound or recovery retires it."""
 
-    schema_version: Literal[1]
+    schema_version: MlflowRecordSchemaVersion
     identity: RunIdentity
     run_name: str
 
@@ -249,7 +250,7 @@ def _parse_identity(value: object) -> tuple[RunIdentity, Mapping[str, object]]:
     :return tuple[RunIdentity, Mapping[str, object]]: The narrowed identity and the record it
         was read from.
     """
-    if not isinstance(value, dict) or value.get("schema_version") != 1:
+    if not isinstance(value, dict) or value.get("schema_version") != MLFLOW_RECORD_SCHEMA_VERSION:
         raise ValueError("Invalid MLflow run binding format.")
     if not is_sha256_hex(value.get("overrides_sha256")):
         raise ValueError("MLflow binding lacks a valid source/attempt identity.")

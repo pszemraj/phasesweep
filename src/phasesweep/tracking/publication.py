@@ -20,6 +20,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     operator_step,
 )
+from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
 from phasesweep.runtime.json import (
     JsonObject,
     json_object,
@@ -437,7 +438,7 @@ def _save_intent(
     path = delivery_record_path(experiment, generation_id, name)
     if not path.exists():
         record: DeliveryRecord = {
-            "schema_version": 1,
+            "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
             "generation_id": generation_id,
             "source": experiment.mlflow.evidence_identity(),
             "binding": binding,

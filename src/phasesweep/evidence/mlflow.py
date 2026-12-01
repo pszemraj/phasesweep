@@ -15,6 +15,7 @@ from phasesweep.evidence.models import (
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
+from phasesweep.formats import MLFLOW_QUERY_REVISION
 from phasesweep.runtime.json import dump_json, json_object, json_text_map
 
 if TYPE_CHECKING:
@@ -81,7 +82,7 @@ def compile_query(experiment: Experiment, gates: list[Gate]) -> MlflowQuery | No
         for k in g.metrics
     )
     return {
-        "revision": 1,
+        "revision": MLFLOW_QUERY_REVISION,
         "objective": dump_json(objective),
         "constraints": constraints,
         "gates": [dump_json(g) for g in required],
@@ -177,14 +178,14 @@ def parse_query(value: object) -> MlflowQuery:
         wrong type.
     :return MlflowQuery: The narrowed query.
     """
-    if not isinstance(value, dict) or value.get("revision") != 1:
+    if not isinstance(value, dict) or value.get("revision") != MLFLOW_QUERY_REVISION:
         raise ValueError("Invalid MLflow query or selected observations.")
     query = json_object(value)
     gates = query["gates"]
     if not isinstance(gates, list):
         raise ValueError("Invalid MLflow query gates.")
     return {
-        "revision": 1,
+        "revision": MLFLOW_QUERY_REVISION,
         "objective": json_object(query["objective"]),
         "constraints": {k: json_object(v) for k, v in json_object(query["constraints"]).items()},
         "gates": [json_object(gate) for gate in gates],

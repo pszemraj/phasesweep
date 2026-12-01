@@ -56,7 +56,12 @@ from phasesweep.evidence.wandb import (
     locate_wandb_position,
     poll_wandb_summary,
 )
-from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION, RETAINED_EVIDENCE_SCHEMA_VERSION
+from phasesweep.formats import (
+    EVIDENCE_PROVENANCE_SCHEMA_VERSION,
+    LOG_REGEX_EVALUATION_REVISION,
+    OBJECTIVE_ENVELOPE_SCHEMA_VERSION,
+    RETAINED_EVIDENCE_SCHEMA_VERSION,
+)
 from phasesweep.runtime.files import broken_symlink_detail, file_sha256
 from phasesweep.runtime.json import (
     NonFiniteJsonConstantError,
@@ -81,9 +86,6 @@ if TYPE_CHECKING:
     )
 
 log = logging.getLogger(__name__)
-
-# Log-regex evaluation revision included in the extractor contract.
-LOG_REGEX_EVALUATION_REVISION = 3
 
 
 def extractor_config_fingerprint(cfg: ObjectiveExtractor) -> str:
@@ -775,8 +777,12 @@ def _extract_json_envelope(
 
     if not isinstance(data, dict):
         raise ExtractorError(f"JSON envelope at {target} must be an object.")
-    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
-        raise ExtractorError(f"JSON envelope at {target} must use schema_version 1.")
+    version = data.get("schema_version")
+    if type(version) is not int or version != OBJECTIVE_ENVELOPE_SCHEMA_VERSION:
+        raise ExtractorError(
+            f"JSON envelope at {target} must use schema_version "
+            f"{OBJECTIVE_ENVELOPE_SCHEMA_VERSION}."
+        )
     if data.get("status") != "complete":
         raise ExtractorError(f"JSON envelope at {target} must report status='complete'.")
     # An earlier attempt of the trial that trained in its directory wrote the trial's result.

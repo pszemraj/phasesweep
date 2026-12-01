@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from phasesweep.engine.errors import TrackingSyncRefusedError, TrackingTargetUnavailableError
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
-from phasesweep.formats import SOURCE_SCHEMA_VERSION
+from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, SOURCE_SCHEMA_VERSION
 from phasesweep.runtime.files import (
     UnsafePrivatePathError,
     open_directory_fd,
@@ -392,11 +392,12 @@ def write_record(path: Path, record: Mapping[str, object]) -> None:
     )
 
 
-def read_record(path: Path, *, schema_version: int = 1) -> JsonObject:
+def read_record(path: Path, *, schema_version: int = MLFLOW_RECORD_SCHEMA_VERSION) -> JsonObject:
     """Read a current-format tracking record.
 
     :param Path path: Record to read.
-    :param int schema_version: Required local record version, defaults to 1.
+    :param int schema_version: Required local record version, defaults to
+        :data:`~phasesweep.formats.MLFLOW_RECORD_SCHEMA_VERSION`.
     :raises ValueError: The record does not use the current format.
     :return JsonObject: Decoded current-format record.
     """
@@ -655,7 +656,11 @@ def _create_bound(
     if pending.exists():
         binding = reconcile()
     else:
-        record: PendingCreation = {"schema_version": 1, "identity": identity, "run_name": run_name}
+        record: PendingCreation = {
+            "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
+            "identity": identity,
+            "run_name": run_name,
+        }
         write_record(pending, record)
         request: CreateAction = {"action": "create", "binding": identity, "run_name": run_name}
         try:
@@ -1010,7 +1015,7 @@ def prepare_generation(
         from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
 
         parent_identity: RunIdentity = {
-            "schema_version": 1,
+            "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
             "tracking_uri": experiment.mlflow.tracking_uri,
             "experiment": experiment.experiment,
             "generation_id": generation_id,
@@ -1152,7 +1157,7 @@ def prepare_attempt(
         experiment, generation_id=generation_id, environment=environment, deadline=deadline
     )
     identity: RunIdentity = {
-        "schema_version": 1,
+        "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
         "tracking_uri": experiment.mlflow.tracking_uri,
         "experiment": experiment.experiment,
         "generation_id": generation_id,
@@ -1166,7 +1171,7 @@ def prepare_attempt(
     write_record(
         directory / INHERITS_FILE,
         {
-            "schema_version": 1,
+            "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
             "inherits": {
                 name: provenance_binding(winner.objective_provenance)["run_id"]
                 for name, winner in inherited.items()
