@@ -514,6 +514,61 @@ def noise_band(groups: Sequence[RankedGroup]) -> NoiseBand | None:
     return NoiseBand(pooled_sd=math.sqrt(pooled / df), df=df)
 
 
+class TieGroupComparison(TypedDict):
+    """One configuration compared with the selected repeat group.
+
+    ``combined_se`` and ``threshold`` are ``None`` for groups ranked by median, which have no
+    noise band and tie only exactly, at ``gap`` 0.
+    """
+
+    trial_number: int
+    params: JsonObject
+    gap: float
+    combined_se: float | None
+    threshold: float | None
+
+
+def tie_group_comparisons(
+    winner: RankedGroup, groups: Sequence[RankedGroup]
+) -> list[TieGroupComparison]:
+    """Describe the other configurations that tie the winner: within its noise band, or exactly.
+
+    The selection advisory, the persisted confound tie check and the reads all take the tie set
+    from here, so a recorded ``within_noise`` always names groups this returns.
+
+    :param RankedGroup winner: Selected repeat group.
+    :param Sequence[RankedGroup] groups: Every group of the same ranked population, which the
+        band pools (:func:`noise_band`).
+    :return list[TieGroupComparison]: Parameters, objective gap, standard error of the difference
+        and threshold for each overlap; for groups ranked by median, which have no band, each
+        group whose median equals the winner's, without the two band fields.
+    """
+    band = noise_band(groups)
+    if band is None:
+        return [
+            {
+                "trial_number": group.representative,
+                "params": json_object(group.params),
+                "gap": 0.0,
+                "combined_se": None,
+                "threshold": None,
+            }
+            for group in groups
+            if dict(group.params) != dict(winner.params) and group.aggregate == winner.aggregate
+        ]
+    return [
+        {
+            "trial_number": group.representative,
+            "params": json_object(group.params),
+            "gap": abs(group.aggregate - winner.aggregate),
+            "combined_se": band.standard_error(winner, group),
+            "threshold": band.threshold(winner, group),
+        }
+        for group in groups
+        if dict(group.params) != dict(winner.params) and band.within(winner, group)
+    ]
+
+
 def observed_means(members: Sequence[Mapping[str, float]]) -> dict[str, float]:
     """Average each report-only value over the members that recorded it.
 

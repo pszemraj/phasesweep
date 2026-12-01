@@ -77,19 +77,19 @@ from phasesweep.engine.repeats import (
     ReduceName,
     RepeatsRecord,
     RepeatsSummary,
+    TieGroupComparison,
     _repeats_summary,
     _validate_repeats_block,
     group_labels_for,
     ranked_group,
     repeat_axis,
+    tie_group_comparisons,
 )
 from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.selection import (
-    TieGroupComparison,
     _cost_advisory,
     _edge_advisory,
     _rank_groups,
-    tie_group_comparisons,
 )
 from phasesweep.engine.state import (
     DURATION_ATTR,

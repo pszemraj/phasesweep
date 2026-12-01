@@ -38,11 +38,13 @@ from phasesweep.engine.fingerprints import _phase_fingerprint
 from phasesweep.engine.paths import _generation_winner_path
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.read import read_status
-from phasesweep.engine.repeats import ReduceName, RepeatAxis, ranked_group
-from phasesweep.engine.selection import (
-    select_winner,
+from phasesweep.engine.repeats import (
+    ReduceName,
+    RepeatAxis,
+    ranked_group,
     tie_group_comparisons,
 )
+from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,

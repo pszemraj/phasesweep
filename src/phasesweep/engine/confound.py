@@ -26,6 +26,7 @@ from phasesweep.engine.repeats import (
     RepeatAxis,
     configuration_slots,
     noise_band,
+    tie_group_comparisons,
 )
 from phasesweep.engine.state import GENERATION_ID_ATTR, _unreplaced_attempts
 from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING
@@ -492,6 +493,7 @@ def _group_tie(
 ) -> TieCheck:
     """Check whether the winning repeat group stands clear of the other groups.
 
+    Both lists come from :func:`phasesweep.engine.repeats.tie_group_comparisons`.
     ``tied_trials`` names the groups whose aggregate equals the winner's
     exactly; the lowest member draw position broke that tie. ``within_noise``
     names the groups whose mean lies within the noise band pooled over every
@@ -510,13 +512,11 @@ def _group_tie(
     if len(groups) < 2:
         return _not_checked("only one repeat group was ranked")
     best = next(group for group in groups if group.representative == winner.number)
-    others = [
-        group for group in groups if group is not best and dict(group.params) != dict(best.params)
-    ]
-    if not others:
+    if all(dict(group.params) == dict(best.params) for group in groups):
         # Every other group is another slot of the winner's configuration: nothing to compare.
         return _not_checked("only one configuration was ranked")
-    tied = sorted(group.representative for group in others if group.aggregate == best.aggregate)
+    comparisons = tie_group_comparisons(best, groups)
+    tied = sorted(each["trial_number"] for each in comparisons if each["gap"] == 0.0)
     band = noise_band(groups)
     if band is None:
         if not tied:
@@ -527,7 +527,7 @@ def _group_tie(
             "verdict": "heterogeneous",
             "detail": {"tied_trials": tied, "within_noise": None, "pooled_sd": None, "df": None},
         }
-    noisy = sorted(group.representative for group in others if band.within(best, group))
+    noisy = sorted(each["trial_number"] for each in comparisons)
     return {
         "verdict": "heterogeneous" if tied or noisy else "ok",
         "detail": {
@@ -983,7 +983,7 @@ def _describe_flagged(
         params name the failed configurations, defaults to none.
     :param Mapping[int, tuple[float, float]] | None noise_gaps: The gap and threshold of each
         group within noise of the winning group, by the group's last member
-        (:func:`phasesweep.engine.selection.tie_group_comparisons`), which a repeats phase's
+        (:func:`phasesweep.engine.repeats.tie_group_comparisons`), which a repeats phase's
         flagged tie needs; defaults to None.
     :raises ValueError: A repeats phase's tie flags groups within noise without ``noise_gaps``
         for them.
