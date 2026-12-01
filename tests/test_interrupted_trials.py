@@ -1937,10 +1937,10 @@ def test_recovery_preview_names_trial_group_liveness(
     monkeypatch.setattr(reaper, "_process_group_alive", lambda _: case != "group_exited")
     monkeypatch.setattr(
         reaper,
-        "_read_proc_stat",
-        lambda entry: (
+        "_process_stat",
+        lambda pid: (
             SimpleNamespace(pgrp=12345, starttime=2)
-            if entry.name == "12345" and case == "reused_group"
+            if pid == 12345 and case == "reused_group"
             else None
         ),
     )
