@@ -184,12 +184,7 @@ def _recorded_winner_directories(experiment: Experiment) -> dict[str, str]:
 
 
 def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bool) -> str | None:
-    """Say what work a row still owes in its directory, whatever config a later run uses.
-
-    Both facts come from the ledger alone, never from the current schedule: what a run schedules
-    turns on settings (``n_trials``, timeouts, ``allow_incomplete_on_timeout``, reading settings)
-    the user can change after a prune, and a later run continues in place whatever any of them
-    allows.
+    """Say what work a row still owes in its directory, from the ledger alone, whatever config a later run uses.
 
     :param optuna.trial.FrozenTrial trial: A row of a study of the phase.
     :param bool unmeasured: Whether it is interrupted and no finished row measured its draw
@@ -397,9 +392,7 @@ def _phase_plan(
 
 
 def plan_prune(experiment: Experiment) -> PrunePlan:
-    """Judge every trial directory of every configured phase from one ledger capture.
-
-    Reads without the experiment lock, as ``status`` does, and writes nothing.
+    """Judge every trial directory of every configured phase from one lock-free ledger capture, writing nothing.
 
     :param Experiment experiment: Current config.
     :raises PruneRefusedError: The experiment keeps no ledger, a winner record is unreadable, or a
@@ -442,11 +435,6 @@ def _remove_tree(path: Path) -> None:
 def _retain_results(experiment: Experiment, phase: Phase, entry: PruneEntry) -> None:
     """Copy into the attempts' retained evidence what a later reading reads from a directory.
 
-    Each measured attempt's recorded objective and constraint files are kept when their bytes
-    still match the record. The last attempt, when measured, also keeps every file the current
-    metric, constraints, observations and JSON gates read, unless it already keeps another copy
-    of that path, since a reader takes the one copy a path has.
-
     :param Experiment experiment: Current config, whose readers name the files.
     :param Phase phase: The phase, whose gates name files too.
     :param PruneEntry entry: A directory to delete.
@@ -467,6 +455,7 @@ def _retain_results(experiment: Experiment, phase: Phase, entry: PruneEntry) -> 
         if not source.is_file():
             continue
         digest = file_sha256(source)
+        # A reader takes the one copy a path has, so another retained copy wins.
         if retained_evidence_digests(attempt_dir, relative) - {digest}:
             continue
         measurement = _SharedMeasurement(
@@ -487,10 +476,7 @@ def prune_trial_directories(
     planned: Callable[[PrunePlan], None],
     deleted: Callable[[Path, int], None],
 ) -> PrunePlan:
-    """Delete the directories :func:`plan_prune` finds, under the experiment lock.
-
-    The plan is computed again under the lock. Leftovers of a stopped prune go first. Each
-    directory's files are copied before it is renamed into ``.pruning/``, and only then removed.
+    """Delete the directories :func:`plan_prune` finds again under the experiment lock.
 
     :param Experiment experiment: Current config.
     :param Callable[[PrunePlan], None] planned: Told the plan before anything is deleted.
