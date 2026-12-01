@@ -21,7 +21,7 @@ from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.read import _trial_table, _winner_view, read_result
+from phasesweep.engine.read import _recorded_winner, _trial_table, read_result
 from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -286,20 +286,20 @@ def test_winner_view_projects_observed_values(tmp_path: Path) -> None:
     """The permissive reader carries observed values through and drops a malformed winner."""
     experiment, generation_id = golden_publication(tmp_path)
     winner = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
-    bare = _winner_view(winner, "p", persistent=True)
+    bare = _recorded_winner(winner, "p")
     assert bare is not None
     assert bare.observed == {}
 
     winner["observed"] = {"peak": 7.5}
-    reported = _winner_view(winner, "p", persistent=True)
+    reported = _recorded_winner(winner, "p")
     assert reported is not None
     assert reported.observed == {"peak": 7.5}
 
     for invalid in (float("inf"), 10**400):
         winner["observed"] = {"peak": invalid}
-        assert _winner_view(winner, "p", persistent=True) is None
+        assert _recorded_winner(winner, "p") is None
     del winner["observed"]
-    assert _winner_view(winner, "p", persistent=True) is None
+    assert _recorded_winner(winner, "p") is None
 
 
 def test_manifest_accepts_a_well_formed_observed_block(tmp_path: Path) -> None:

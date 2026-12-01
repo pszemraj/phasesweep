@@ -13,7 +13,7 @@ from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.confound import ConfoundCheck, ConfoundVerdict
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
-from phasesweep.engine.ledger import ValidatedLedger, validate_ledger
+from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _published_phase_trial_refs
 from phasesweep.engine.paths import _generation_record_path
 from phasesweep.engine.read import (
@@ -25,7 +25,6 @@ from phasesweep.engine.read import (
     phase_winner_view,
     read_result,
     read_status,
-    with_winner_advisories,
 )
 from phasesweep.engine.state import (
     TRIAL_STATE_NAMES,
@@ -371,36 +370,6 @@ class WinnerSnapshot(_SnapshotModel):
     winner_interrupted_rerun: bool
 
 
-def _engine_winner_view(
-    phase: str,
-    winner: Winner,
-    *,
-    experiment: Experiment,
-    ledger: ValidatedLedger,
-) -> PhaseWinnerView:
-    """Give an engine winner the facts and read-time advice a read view carries.
-
-    :param str phase: Phase under which the winner is exposed.
-    :param Winner winner: Winner from the engine's terminal report.
-    :param Experiment experiment: The config the runner executed: it locates the trials the
-        advice is recomputed from (:func:`phasesweep.engine.read.with_winner_advisories`) and
-        decides the survivorship remedy.
-    :param ValidatedLedger ledger: Handle the snapshot validated once for ``experiment``.
-    :raises RuntimeError: The winner carries no confound verdicts.
-    :return PhaseWinnerView: View of the winner with its advice.
-    """
-    if winner.confound is None:
-        raise RuntimeError("Current-format winner is missing confound verdicts.")
-    view = phase_winner_view(
-        replace(winner, effective_overrides={}),
-        phase,
-        confound=winner.confound,
-        persistent=experiment.persistent,
-        dependents=experiment.phases_inheriting(phase),
-    )
-    return with_winner_advisories(experiment, view, config_matches=True, ledger=ledger)
-
-
 class RunResultSnapshot(_SnapshotModel):
     """Terminal status and winners frozen for one MCP run id."""
 
@@ -553,7 +522,13 @@ def capture_result_snapshot(
         for phase in status["phases"]:
             phase["winner_present"] = phase["phase"] in engine_winners
         winner_views = [
-            _engine_winner_view(phase_name, winner, experiment=experiment, ledger=ledger)
+            phase_winner_view(
+                experiment,
+                replace(winner, effective_overrides={}),
+                phase_name,
+                config_matches=True,
+                ledger=ledger,
+            )
             for phase_name, winner in engine_winners.items()
         ]
     else:

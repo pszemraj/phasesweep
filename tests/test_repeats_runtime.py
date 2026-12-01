@@ -34,7 +34,7 @@ from phasesweep.engine.paths import (
     _phase_dir,
 )
 from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.read import _winner_view, read_result, read_status, read_trial_tables
+from phasesweep.engine.read import _recorded_winner, read_result, read_status, read_trial_tables
 from phasesweep.engine.repeats import ReduceName, _validate_repeats_block, reduce_values, spread
 from phasesweep.engine.resume import _load_winner, _published_for_resume
 from phasesweep.runtime.json import JsonObject
@@ -465,7 +465,7 @@ def test_winner_view_projects_the_repeats_summary(
     assert view.params.keys() == {"x"}
 
     _members(winner)[1]["metric"] = 99.0
-    assert _winner_view(winner, "p", persistent=True) is None
+    assert _recorded_winner(winner, "p") is None
 
 
 def test_trial_tables_label_repeat_groups_and_star_every_winning_member(

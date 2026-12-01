@@ -29,7 +29,6 @@ from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import trial_reason
 from phasesweep.engine.confound import (
-    ConfoundBlock,
     _confound_summary,
     _validate_confound_block,
 )
@@ -202,11 +201,6 @@ class PhaseWinnerView:
     tie_groups: list[TieGroupComparison] | None = None
     edge_advisory: str | None = None
     edge_advisory_status: EdgeAdvisoryStatus = "unavailable"
-    # Frozen population identity used to reconstruct display details from retained trials.
-    confound_detail: Mapping[str, object] | None = None
-    # Finished trials the phase held at selection (``completion.finished_trials``); later
-    # trials have higher numbers, so the first this many finished ones are the ones it saw.
-    finished_trials: int | None = None
     # The phase's results that reran an interrupted trial, read from the ledger.
     reruns: InterruptedReruns = InterruptedReruns()
 
@@ -284,30 +278,21 @@ def _phase_status_payloads(
     return phases
 
 
-def _winner_view(
-    winner: Mapping[str, object] | ValidatedWinner,
-    phase_name: str,
-    *,
-    persistent: bool,
-    dependents: Sequence[str] = (),
-) -> PhaseWinnerView | None:
-    """Reduce one decoded winner payload using the permissive read contract.
+def _recorded_winner(winner: object, phase_name: str) -> Winner | None:
+    """Read a winner file's payload, or the publication's validated winner, as a winner.
 
-    :param Mapping[str, object] | ValidatedWinner winner: Decoded winner payload or
-        captured publication facts.
-    :param str phase_name: Phase name exposed by the winner.
-    :param bool persistent: Whether the display config keeps its trials between runs, which
-        decides the survivorship remedy (:func:`phasesweep.engine.confound._confound_summary`).
-    :param Sequence[str] dependents: Phases that inherit this one in the display config.
-    :return PhaseWinnerView | None: The winner view, or ``None`` when the
-        payload is malformed.
+    :param object winner: A decoded winner file, or a :class:`ValidatedWinner`.
+    :param str phase_name: Phase the winner is exposed under.
+    :return Winner | None: The winner, or ``None`` when the payload is malformed.
     """
     if isinstance(winner, ValidatedWinner):
-        validated = winner
+        validated: ValidatedWinner | None = winner
         data = winner.payload
-    else:
+    elif isinstance(winner, Mapping):
         validated = None
         data = winner
+    else:
+        return None
     try:
         # Read the metric under its recorded name, even if the current config renamed it.
         metric_block = data.get("metric") or {}
@@ -352,7 +337,7 @@ def _winner_view(
             observed = dict(validated.observed)
         provenance = data.get("objective_provenance")
         study_name = data.get("study_name")
-        recorded = Winner(
+        return Winner(
             trial_number=trial_number,
             params=dict(params),
             effective_overrides=dict(effective_overrides),
@@ -362,89 +347,12 @@ def _winner_view(
             study_name=study_name if isinstance(study_name, str) else None,
             source=source,
             objective_provenance=dict(provenance) if isinstance(provenance, Mapping) else None,
+            confound=confound_block,
             observed=observed,
             repeats=repeats,
         )
-        return phase_winner_view(
-            recorded,
-            phase_name,
-            confound=confound_block,
-            persistent=persistent,
-            dependents=dependents,
-        )
     except (KeyError, ValueError, TypeError, OverflowError):
         return None
-
-
-def phase_winner_view(
-    winner: Winner,
-    phase_name: str,
-    *,
-    confound: ConfoundBlock,
-    persistent: bool,
-    dependents: Sequence[str],
-) -> PhaseWinnerView:
-    """Derive the facts a winner view shows from a winner, before read-time advice.
-
-    :param Winner winner: The winner, read from its file or from the engine's report.
-    :param str phase_name: Phase name exposed by the winner.
-    :param ConfoundBlock confound: The winner's validated confound block.
-    :param bool persistent: Whether the display config keeps its trials between runs, which
-        decides the survivorship remedy (:func:`phasesweep.engine.confound._confound_summary`).
-    :param Sequence[str] dependents: Phases that inherit this one in the display config.
-    :return PhaseWinnerView: The view, without advisories or generation identity.
-    """
-    provenance = winner.objective_provenance
-    extractor = provenance.get("extractor") if provenance is not None else None
-    kind = extractor.get("kind") if isinstance(extractor, Mapping) else None
-    return PhaseWinnerView(
-        phase=phase_name,
-        trial_number=winner.trial_number,
-        metric=winner.metric,
-        params=dict(winner.params),
-        effective_overrides=dict(winner.effective_overrides),
-        gates_passed=(
-            all(bool(gate.get("passed")) for gate in winner.gates) if winner.gates else None
-        ),
-        incomplete=bool(winner.completion.get("incomplete", False)),
-        source=winner.source,
-        study_name=winner.study_name,
-        confound=_confound_summary(
-            confound,
-            winner_trial=winner.trial_number,
-            extractor_kind=kind if isinstance(kind, str) else "unknown",
-            persistent=persistent,
-            dependents=dependents,
-        ),
-        confound_detail=confound,
-        finished_trials=_recorded_count(winner.completion.get("finished_trials")),
-        observed=dict(winner.observed),
-        repeats=None if winner.repeats is None else _repeats_summary(winner.repeats),
-        repeats_detail=winner.repeats,
-    )
-
-
-def _read_winner_path(
-    path: Path, phase_name: str, *, persistent: bool, dependents: Sequence[str]
-) -> PhaseWinnerView | None:
-    """Read one unvalidated winner file using the permissive read contract.
-
-    Only a generation that is not the validated publication is read this way:
-    a pinned, unfinished, or failed one. A published winner is never reread;
-    it comes from the bytes publication validation read.
-
-    :param Path path: Winner path in the represented generation.
-    :param str phase_name: Phase name exposed by the winner.
-    :param bool persistent: Whether the display config keeps its trials between runs.
-    :param Sequence[str] dependents: Phases that inherit this one in the display config.
-    :return PhaseWinnerView | None: Parsed winner, or ``None`` when absent or malformed.
-    """
-    if not path.is_file():
-        return None
-    loaded = read_yaml_or_none(path)
-    if not isinstance(loaded, Mapping):
-        return None
-    return _winner_view(loaded, phase_name, persistent=persistent, dependents=dependents)
 
 
 def _represented_winners(
@@ -467,8 +375,7 @@ def _represented_winners(
     :param str | None represented_generation_id: Generation whose winners are
         represented, or ``None`` when there is none.
     :param Sequence[str] phase_names: Safe phase names to enumerate.
-    :param ValidatedLedger ledger: Handle the command validated for ``experiment``, which
-        the read-time advice reads the phases' trials through :func:`with_winner_advisories`.
+    :param ValidatedLedger ledger: Ledger the phases' trials are read from.
     :param Mapping[str, Sequence[optuna.Study]] | None captured: Studies already captured for this read's trial counts or rows.
     :param bool fallback_published: Fill missing latest phase winners from the publication.
     :param Experiment | None comparison_experiment: Current config, used only for the drift
@@ -482,30 +389,9 @@ def _represented_winners(
     # Winners are described (remedies, advice) under ``experiment`` and judged for drift
     # against ``comparison``: an MCP live read then describes a run as its frozen snapshot does.
     comparison = comparison_experiment or experiment
-    persistent = experiment.persistent
-    views: list[PhaseWinnerView | None]
-    if validated is not None and validated.generation_id == represented_generation_id:
-        views = [
-            _winner_view(
-                validated.winners[name],
-                name,
-                persistent=persistent,
-                dependents=experiment.phases_inheriting(name),
-            )
-            if name in validated.winners
-            else None
-            for name in phase_names
-        ]
-    else:
-        views = [
-            _read_winner_path(
-                _generation_winner_path(experiment, represented_generation_id, name),
-                name,
-                persistent=persistent,
-                dependents=experiment.phases_inheriting(name),
-            )
-            for name in phase_names
-        ]
+    represents_publication = (
+        validated is not None and validated.generation_id == represented_generation_id
+    )
     # Each generation's config snapshot is loaded once for the whole read, and its first load
     # raises a WinnerIntegrityError where it always did.
     loaded_configs: dict[str, Experiment] = {}
@@ -518,65 +404,65 @@ def _represented_winners(
         return loaded_configs[generation_id]
 
     chosen: list[PhaseWinnerView] = []
-    for name, view in zip(phase_names, views, strict=True):
+    for name in phase_names:
         view_generation = represented_generation_id
-        if (
-            view is None
-            and fallback_published
-            and validated is not None
-            and name in validated.winners
-        ):
-            view = _winner_view(
-                validated.winners[name],
+        if validated is not None and represents_publication:
+            winner = _recorded_winner(validated.winners.get(name), name)
+        else:
+            winner = _recorded_winner(
+                read_yaml_or_none(
+                    _generation_winner_path(experiment, represented_generation_id, name)
+                ),
                 name,
-                persistent=persistent,
-                dependents=experiment.phases_inheriting(name),
             )
+        if winner is None and fallback_published and validated is not None:
+            winner = _recorded_winner(validated.winners.get(name), name)
             view_generation = validated.generation_id
-        if view is not None:
-            is_published = validated is not None and view_generation == validated.generation_id
-            if is_published and validated is not None:
-                config_matches = _recorded_config_matches(
-                    comparison,
-                    validated.summary.get("config_fingerprint"),
-                    phase_count=len(validated.phase_plan),
-                )
-            else:
-                producing = producing_config(view_generation)
-                config_matches = _recorded_config_matches(
-                    comparison,
-                    _experiment_semantic_fingerprint(producing),
-                    phase_count=len(producing.phases),
-                )
-            # Advice needs ``experiment`` to be the winner's producing config: given by contract
-            # for the represented generation when a comparison config is passed, else checked.
-            advice_matches = (
-                True
-                if comparison_experiment is not None
-                and view_generation == represented_generation_id
-                else config_matches
+        if winner is None:
+            continue
+        is_published = validated is not None and view_generation == validated.generation_id
+        if is_published and validated is not None:
+            config_matches = _recorded_config_matches(
+                comparison,
+                validated.summary.get("config_fingerprint"),
+                phase_count=len(validated.phase_plan),
             )
-            view = with_winner_advisories(
-                experiment,
+        else:
+            producing = producing_config(view_generation)
+            config_matches = _recorded_config_matches(
+                comparison,
+                _experiment_semantic_fingerprint(producing),
+                phase_count=len(producing.phases),
+            )
+        # Advice needs ``experiment`` to be the winner's producing config: given by contract
+        # for the represented generation when a comparison config is passed, else checked.
+        advice_matches = (
+            True
+            if comparison_experiment is not None and view_generation == represented_generation_id
+            else config_matches
+        )
+        view = phase_winner_view(
+            experiment,
+            winner,
+            name,
+            config_matches=advice_matches is True,
+            ledger=ledger,
+            captured=captured,
+        )
+        cost_status = view.cost_advisory_status
+        if advice_matches is not True and cost_status == "not_configured":
+            cost_status = cost_advisory_status(
+                producing_config(view_generation), name, None, available=False
+            )
+        chosen.append(
+            replace(
                 view,
-                config_matches=advice_matches is True,
-                ledger=ledger,
-                captured=captured,
+                generation_id=view_generation,
+                is_published=is_published,
+                config_matches_current=config_matches,
+                cost_advisory_status=cost_status,
             )
-            cost_status = view.cost_advisory_status
-            if advice_matches is not True and cost_status == "not_configured":
-                cost_status = cost_advisory_status(
-                    producing_config(view_generation), name, None, available=False
-                )
-            chosen.append(
-                replace(
-                    view,
-                    generation_id=view_generation,
-                    is_published=is_published,
-                    config_matches_current=config_matches,
-                    cost_advisory_status=cost_status,
-                )
-            )
+        )
     return chosen
 
 
@@ -628,46 +514,46 @@ def cost_advisory_status(
     return "no_cheaper_configuration" if advisory is None else "available"
 
 
-def with_winner_advisories(
+def phase_winner_view(
     experiment: Experiment,
-    winner: PhaseWinnerView,
+    winner: Winner,
+    phase_name: str,
     *,
     config_matches: bool,
     ledger: ValidatedLedger,
     captured: Mapping[str, Sequence[optuna.Study]] | None = None,
 ) -> PhaseWinnerView:
-    """Attach advice and rerun counts from the winner's retained phase trials.
+    """Describe a winner with the advice and rerun counts its phase's retained trials give.
 
-    The phase's trials are read once for all three, and each is judged over the population
-    that selected the winner, never over trials a later run added: the recorded repeat groups,
-    and the first ``finished_trials`` finished trials. Tie groups need only that population.
-    Cost and edge advice also read the phase's config (its ``cost_key``, its search space), so
-    they are computed only when ``experiment`` is the config that produced the winner, and are
-    otherwise ``None`` with status ``unavailable``, as they are when the trials cannot be read.
-    The same read counts every result of the study that reran an interrupted trial.
+    Advice is judged over the population that selected the winner: its recorded repeat groups
+    and its first ``completion.finished_trials`` finished trials. Cost and edge advice need
+    ``experiment`` to be the producing config and are ``unavailable`` otherwise.
 
-    :param Experiment experiment: Display config locating the retained phase ledger.
-    :param PhaseWinnerView winner: Winner whose recorded population anchors the comparisons.
+    :param Experiment experiment: Display config locating the phase's trials.
+    :param Winner winner: The winner, from its file or the engine's report.
+    :param str phase_name: Phase the winner is exposed under.
     :param bool config_matches: Whether ``experiment`` agrees with the producing config.
-    :param ValidatedLedger ledger: Handle the command validated for ``experiment``, so a read
-        of every winner's advice validates the ledger once.
-    :param Mapping[str, Sequence[optuna.Study]] | None captured: Studies from this read's trial snapshot. A standalone winner or a phase outside that snapshot reads its own history.
-    :return PhaseWinnerView: The winner with tie groups, cost and edge advice, checkpoint
-        warnings, and interrupted-rerun counts populated from the same read.
+    :param ValidatedLedger ledger: Ledger the phase's trials are read from.
+    :param Mapping[str, Sequence[optuna.Study]] | None captured: Studies this read already
+        captured, by phase.
+    :raises RuntimeError: The winner carries no confound verdicts.
+    :return PhaseWinnerView: The view, without generation identity.
     """
-    phase = next((phase for phase in experiment.phases if phase.name == winner.phase), None)
+    if winner.confound is None:
+        raise RuntimeError("Current-format winner is missing confound verdicts.")
+    phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
     studies: Sequence[optuna.Study] = ()
-    if captured is not None and winner.phase in captured:
-        studies = captured[winner.phase]
+    if captured is not None and phase_name in captured:
+        studies = captured[phase_name]
     elif winner.study_name:
         with suppress(StudyStorageUnavailableError):
-            studies = read_every_phase_study(ledger, [winner.phase])[winner.phase]
+            studies = read_every_phase_study(ledger, [phase_name])[phase_name]
     study = study_named(studies, winner.study_name)
     trials = None if study is None else study.get_trials(deepcopy=False)
     standing = _winning_trials(
         winner.trial_number,
         None if winner.source is None else winner.source.attempt_id,
-        winner.repeats_detail,
+        winner.repeats,
     )
     ranking = _winner_ranked_groups(winner, trials)
     tie_groups = (
@@ -689,27 +575,48 @@ def with_winner_advisories(
         (trial for trial in trials or () if _trial_run_state(trial) in FINISHED_TRIAL_STATES),
         key=lambda trial: trial.number,
     )
+    selected = winner.completion.get("finished_trials")
     edge_status: EdgeAdvisoryStatus = "unavailable"
     edge = None
     if (
         config_matches
         and phase is not None
         and trials is not None
-        and winner.finished_trials is not None
-        and winner.finished_trials <= len(finished)
+        and type(selected) is int
+        and 0 <= selected <= len(finished)
     ):
         edge = _edge_advisory(
-            phase,
-            finished[: winner.finished_trials],
-            winner.params,
-            persistent=experiment.persistent,
+            phase, finished[:selected], winner.params, persistent=experiment.persistent
         )
         edge_status = "not_at_edge" if edge is None else "available"
-    return replace(
-        winner,
+    provenance = winner.objective_provenance
+    extractor = provenance.get("extractor") if provenance is not None else None
+    kind = extractor.get("kind") if isinstance(extractor, Mapping) else None
+    return PhaseWinnerView(
+        phase=phase_name,
+        trial_number=winner.trial_number,
+        metric=winner.metric,
+        params=dict(winner.params),
+        effective_overrides=dict(winner.effective_overrides),
+        gates_passed=(
+            all(bool(gate.get("passed")) for gate in winner.gates) if winner.gates else None
+        ),
+        incomplete=bool(winner.completion.get("incomplete", False)),
+        source=winner.source,
+        study_name=winner.study_name,
+        confound=_confound_summary(
+            winner.confound,
+            winner_trial=winner.trial_number,
+            extractor_kind=kind if isinstance(kind, str) else "unknown",
+            persistent=experiment.persistent,
+            dependents=experiment.phases_inheriting(phase_name),
+        ),
+        observed=dict(winner.observed),
+        repeats=None if winner.repeats is None else _repeats_summary(winner.repeats),
+        repeats_detail=winner.repeats,
         cost_advisory=cost,
         cost_advisory_status=cost_advisory_status(
-            experiment, winner.phase, cost, available=config_matches and tie_groups is not None
+            experiment, phase_name, cost, available=config_matches and tie_groups is not None
         ),
         tie_groups=tie_groups,
         edge_advisory=edge,
@@ -720,43 +627,36 @@ def with_winner_advisories(
 
 
 def _winner_ranked_groups(
-    winner: PhaseWinnerView, retained: Sequence[optuna.trial.FrozenTrial] | None
+    winner: Winner, retained: Sequence[optuna.trial.FrozenTrial] | None
 ) -> tuple[RankedGroup, list[RankedGroup]] | None:
-    """Reconstruct the exact repeat-group population that selected one winner.
+    """Rebuild the repeat groups that selected a winner from the phase's retained trials.
 
-    :param PhaseWinnerView winner: Winner carrying its frozen confound population and reducer.
-    :param Sequence[optuna.trial.FrozenTrial] | None retained: The phase's trials in the
-        ledger, or ``None`` when they could not be read.
-    :return tuple[RankedGroup, list[RankedGroup]] | None: Winner and recorded groups, or null when unavailable.
+    :param Winner winner: Winner carrying its confound block and repeats record.
+    :param Sequence[optuna.trial.FrozenTrial] | None retained: The phase's trials, or ``None``
+        when they could not be read.
+    :return tuple[RankedGroup, list[RankedGroup]] | None: The winner's group and every
+        recorded group, or ``None`` when unavailable.
     """
-    if winner.repeats is None or winner.confound_detail is None or retained is None:
+    if winner.repeats is None or winner.confound is None or retained is None:
         return None
-    raw_groups = winner.confound_detail["ranked_groups"]
+    raw_groups = winner.confound["ranked_groups"]
     if not isinstance(raw_groups, list):
-        return None
-    if winner.repeats_detail is None:
         return None
     trials = {trial.number: trial for trial in retained}
     groups = []
     for numbers in raw_groups:
         if not isinstance(numbers, list) or not all(isinstance(n, int) for n in numbers):
             raise TypeError("validated repeat-group trial numbers are not integer lists")
-        if any(n not in trials or trials[n].value is None for n in numbers):
-            return None
         members: list[tuple[int, float]] = []
         for number in numbers:
-            value = trials[number].value
+            value = trials[number].value if number in trials else None
             if value is None:
                 return None
             members.append((number, value))
         groups.append(
             ranked_group(
                 members,
-                {
-                    k: v
-                    for k, v in trials[numbers[-1]].params.items()
-                    if k != winner.repeats_detail["key"]
-                },
+                {k: v for k, v in trials[numbers[-1]].params.items() if k != winner.repeats["key"]},
                 winner.repeats["reduce"],
             )
         )
@@ -1495,15 +1395,6 @@ def _experiment_status(
         live = status["current_generation_id"] if run_active else None
         payload["tracking_delivery"] = delivery_status(experiment, live=live)
     return json_object(payload), studies, pending, _unsettled_trial_count(every.values())
-
-
-def _recorded_count(value: object) -> int | None:
-    """Read a count a winner file recorded, or ``None`` when it is not a non-negative integer.
-
-    :param object value: The recorded value.
-    :return int | None: The count, or ``None``.
-    """
-    return value if type(value) is int and value >= 0 else None
 
 
 def _trial_dir_text(trial: optuna.trial.FrozenTrial) -> str | None:
