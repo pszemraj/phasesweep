@@ -511,40 +511,6 @@ def _attempt_process_resolution(attempt_dir: Path, lifecycle: AttemptLifecycle |
     return "identity"
 
 
-def _registry_attempt_record(entry: Mapping[str, object], entry_path: Path) -> _AttemptRecord:
-    """Normalize one validated registry entry into the attempt it registered.
-
-    The entry alone identifies the attempt, so it resolves without the
-    producing phase still existing in the config or the producing storage
-    being reachable.
-
-    :param Mapping[str, object] entry: Validated registry entry payload.
-    :param Path entry_path: Entry file, used only for diagnostics.
-    :return _AttemptRecord: The registered attempt.
-    :raises ProcessCleanupUncertainError: The entry's attempt directory is
-        missing, so its process state cannot be verified.
-    """
-    attempt_dir = Path(json_text(entry, "attempt_dir"))
-    if not attempt_dir.is_dir():
-        raise ProcessCleanupUncertainError(
-            f"Attempt registry entry {entry_path} points at a missing attempt "
-            f"directory {attempt_dir}; its process state cannot be verified.",
-            action=OperatorAction.RESTORE_TREE,
-        )
-    trial_dir = entry.get("trial_dir")
-    # A trial entry's number is an int; a tracking entry has none.
-    trial_number = entry.get("trial_number")
-    assert trial_number is None or type(trial_number) is int
-    return _AttemptRecord(
-        attempt_id=json_text(entry, "attempt_id"),
-        attempt_dir=attempt_dir,
-        trial_dir=Path(trial_dir) if isinstance(trial_dir, str) else None,
-        generation_id=json_text(entry, "generation_id"),
-        phase_name=json_text(entry, "phase"),
-        trial_number=trial_number,
-    )
-
-
 def _trial_requires_cleanup_recovery(trial: optuna.trial.FrozenTrial) -> bool:
     """Return whether a terminal trial still lacks positive cleanup evidence.
 
@@ -667,7 +633,27 @@ def _registry_attempt_fail_stale_trial(
         trial lacks the identity needed to attribute confirmed cleanup to the attempt.
     :raises StudyStorageUnavailableError: A settlement could not be recorded.
     """
-    record = _registry_attempt_record(entry, entry_path)
+    # The entry alone identifies the attempt, so it resolves even when the producing phase has
+    # left the config or its storage is unreachable.
+    attempt_dir = Path(json_text(entry, "attempt_dir"))
+    if not attempt_dir.is_dir():
+        raise ProcessCleanupUncertainError(
+            f"Attempt registry entry {entry_path} points at a missing attempt "
+            f"directory {attempt_dir}; its process state cannot be verified.",
+            action=OperatorAction.RESTORE_TREE,
+        )
+    trial_dir = entry.get("trial_dir")
+    # A trial entry's number is an int; a tracking entry has none.
+    trial_number = entry.get("trial_number")
+    assert trial_number is None or type(trial_number) is int
+    record = _AttemptRecord(
+        attempt_id=json_text(entry, "attempt_id"),
+        attempt_dir=attempt_dir,
+        trial_dir=Path(trial_dir) if isinstance(trial_dir, str) else None,
+        generation_id=json_text(entry, "generation_id"),
+        phase_name=json_text(entry, "phase"),
+        trial_number=trial_number,
+    )
     study: optuna.Study | None = None
     trial: optuna.trial.FrozenTrial | None = None
     unreachable = False

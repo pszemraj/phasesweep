@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections.abc import Callable, Mapping, Sequence
 
@@ -213,9 +214,23 @@ def _load_winner(
     stored_fp = data["phase_fingerprint"]
     assert isinstance(stored_fp, str)  # manifest validation admitted only a SHA-256 hex digest
     if stored_fp != current_fp:
-        if experiment.persistent and _matches_with_previous_reading(
-            experiment, phase, inherited_winners, publication, stored_fp
-        ):
+        reading_changed = False
+        if experiment.persistent:
+            # Restoring the published reading accounts for the whole mismatch when its
+            # fingerprint matches; a snapshot that no longer loads as a config says nothing.
+            snapshot_path = path_ops._generation_config_snapshot_path(
+                path_ops._experiment_dir(experiment), publication.generation_id
+            )
+            with contextlib.suppress(ValueError):
+                previous = load_experiment_bytes(
+                    publication.config_snapshot, snapshot_path, config_dir=snapshot_path.parent
+                )
+                reader, read_phase = fingerprint_ops.with_reading_of(experiment, phase, previous)
+                reading_changed = (
+                    fingerprint_ops._phase_fingerprint(reader, read_phase, inherited_winners)
+                    == stored_fp
+                )
+        if reading_changed:
             raise StudyFingerprintMismatchError(
                 f"Skipped phase {phase.name!r} was selected under different reading settings.",
                 action=OperatorAction.FIX_CONFIG,
@@ -305,37 +320,6 @@ def _load_winner(
         )
     evidence_ops._verify_winner_evidence(experiment, phase, winner)
     return winner
-
-
-def _matches_with_previous_reading(
-    experiment: Experiment,
-    phase: Phase,
-    inherited_winners: dict[str, Winner],
-    publication: ValidatedPublication,
-    stored_fingerprint: str,
-) -> bool:
-    """Test whether restoring the published reading accounts for the whole mismatch.
-
-    :param Experiment experiment: Current experiment supplying training inputs.
-    :param Phase phase: Skipped phase whose fingerprint differs.
-    :param dict[str, Winner] inherited_winners: Current parent winners.
-    :param ValidatedPublication publication: The captured publication supplying the old reading.
-    :param str stored_fingerprint: Fingerprint on the published winner.
-    :return bool: Whether the previous reading restores the fingerprint.
-    """
-    path = path_ops._generation_config_snapshot_path(
-        path_ops._experiment_dir(experiment), publication.generation_id
-    )
-    try:
-        previous = load_experiment_bytes(publication.config_snapshot, path, config_dir=path.parent)
-    except ValueError:
-        # The snapshot may support publication inspection without loading as a full config.
-        return False
-    previous_reader, previous_phase = fingerprint_ops.with_reading_of(experiment, phase, previous)
-    return (
-        fingerprint_ops._phase_fingerprint(previous_reader, previous_phase, inherited_winners)
-        == stored_fingerprint
-    )
 
 
 def _preflight_missing_reached_phase_environments(

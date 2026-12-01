@@ -246,21 +246,6 @@ def known_studies(
     return known
 
 
-def _collected_remediation(errors: Sequence[Exception]) -> str | None:
-    """Join the steps the collected refusals call for, each distinct step once.
-
-    :param Sequence[Exception] errors: Refusals collected across the studies, in phase order.
-    :return str | None: The steps in order of first appearance, a refusal with no remediation
-        of its own contributing its action's step; ``None`` when no refusal carries a
-        remediation, so the aggregate's action speaks for it.
-    """
-    routed = [error for error in errors if isinstance(error, PhaseSweepError)]
-    if not any(error.remediation for error in routed):
-        return None
-    steps = [operator_step(error) for error in routed]
-    return " ".join(dict.fromkeys(step[:1].upper() + step[1:] for step in steps))
-
-
 def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     """Raise one refusal, or an aggregate preserving the collected studies and remedies.
 
@@ -298,7 +283,13 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
         for error in errors
     }
     shared = remediations.pop() if len(remediations) == 1 else OperatorAction.INSPECT_LOGS
-    remediation = _collected_remediation(errors)
+    # Each distinct step once, in order of first appearance; a refusal with no remediation of its
+    # own contributes its action's step. With no remediation anywhere, the action speaks alone.
+    routed = [error for error in errors if isinstance(error, PhaseSweepError)]
+    remediation = None
+    if any(error.remediation for error in routed):
+        steps = (operator_step(error) for error in routed)
+        remediation = " ".join(dict.fromkeys(step[:1].upper() + step[1:] for step in steps))
     for error_type in (
         StudySchemaMismatchError,
         StudyFingerprintMismatchError,

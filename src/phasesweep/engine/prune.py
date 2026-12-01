@@ -292,30 +292,6 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
     return found
 
 
-def _last_measured_attempt(
-    name: str, rows: Sequence[optuna.trial.FrozenTrial], attempts: Mapping[str, ProducingAttempt]
-) -> str | None:
-    """Return the attempt that trained last in a directory, when a row measured it.
-
-    Only the last attempt's files are still its own; an earlier measured attempt's files were
-    saved in its records before the later one launched, if their bytes still matched.
-
-    :param str name: The directory's name.
-    :param Sequence[optuna.trial.FrozenTrial] rows: The rows naming it.
-    :param Mapping[str, ProducingAttempt] attempts: Producing rows of the phase.
-    :return str | None: That attempt's ID, or ``None``.
-    """
-    launches = started_launches(directory_launches(attempts, directory=Path(name)).get(name, ()))
-    measured = {
-        row.user_attrs.get(ATTEMPT_ID_ATTR)
-        for row in rows
-        if row.state == optuna.trial.TrialState.COMPLETE
-    }
-    if launches and launches[-1].attempt_id in measured:
-        return launches[-1].attempt_id
-    return None
-
-
 def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
     """List the entries of a phase directory that a trial's attempt could have opened.
 
@@ -381,6 +357,13 @@ def _phase_plan(
             continue
         complete = [row for row in rows if row.state == optuna.trial.TrialState.COMPLETE]
         shown = complete[-1] if complete else rows[-1]
+        # Only the last attempt that trained here still owns its files; an earlier measured
+        # attempt's files were saved in its records before the later one launched.
+        launches = started_launches(
+            directory_launches(found.attempts, directory=Path(name)).get(name, ())
+        )
+        last = launches[-1].attempt_id if launches else None
+        measured = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in complete}
         entries.append(
             PruneEntry(
                 path,
@@ -394,7 +377,7 @@ def _phase_plan(
                         measurements.get(name, ()), key=lambda item: (item.attempt_id, item.path)
                     )
                 ),
-                last_measured=_last_measured_attempt(name, rows, found.attempts),
+                last_measured=last if last in measured else None,
             )
         )
     pruning = phase_dir / PRUNING_DIR
