@@ -167,14 +167,20 @@ def test_expired_creation_with_no_run_is_retired_and_created_once(
     os.utime(pending, (expired, expired))
     binding = mlflow_binding()
     sent: list[str] = []
+    polls_until: list[float] = []
 
     def request_operation(request: TrackingAction, **_: object) -> JsonObject:
         sent.append(request["action"])
-        return {"found": False} if request["action"] == "find" else binding
+        if request["action"] == "find":
+            polls_until.append(request["timeout_at"])
+            return {"found": False}
+        return binding
 
     monkeypatch.setattr(session, "request_operation", request_operation)
     assert bind() == binding
     assert sent == ["find", "create"]
+    # The search for an expired request does not poll, so the create keeps the whole budget.
+    assert polls_until[0] <= time.monotonic()
     assert session.read_record(path) == binding
     assert not pending.exists()
     assert bind() == binding

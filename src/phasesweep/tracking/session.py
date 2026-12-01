@@ -609,7 +609,13 @@ def _settle_pending_creation(
     :return RunBinding | None: The bound run, or ``None`` when no run carries the identity.
     """
     expired = time.time() >= creation_window_end(experiment, pending)
-    request: FindAction = {"action": "find", "binding": identity, "timeout_at": timeout_at}
+    # An expired request can no longer create its run, so one search answers it; polling would
+    # spend the time the create that follows needs.
+    request: FindAction = {
+        "action": "find",
+        "binding": identity,
+        "timeout_at": time.monotonic() if expired else timeout_at,
+    }
     found = call_tracking(
         experiment, worker_generation or identity["generation_id"], request, environment, deadline
     )
