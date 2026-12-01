@@ -86,15 +86,11 @@ BUSY_PROBE_ERRORS: tuple[type[Exception], ...] = (
 
 
 def experiment_is_busy(experiment: Experiment) -> bool:
-    """Probe the existing orchestration locks without creating directories or files.
+    """Probe an experiment's existing locks by taking each for an instant, creating nothing.
 
-    The probe takes each lock for an instant, because ``flock`` has no test that
-    leaves it untaken; a run starting in that instant retries past it.
-
-    :param Experiment experiment: Experiment whose output and storage namespaces are probed.
-    :raises OSError: The lock directory or a lock file cannot be read; see
-        :data:`BUSY_PROBE_ERRORS` for every error of a probe that could not run.
-    :return bool: Whether another operation holds either lock at the instant of the probe.
+    :param Experiment experiment: Experiment whose locks are probed.
+    :raises OSError: The lock directory or a lock file cannot be read.
+    :return bool: Whether another process holds either lock.
     """
     for path in _run_lock_paths(experiment, read_only=True):
         try:
@@ -108,15 +104,12 @@ def experiment_is_busy(experiment: Experiment) -> bool:
 
 @contextlib.contextmanager
 def _experiment_lock(experiment: Experiment) -> Iterator[None]:
-    """Hold same-host advisory locks for the whole phase-chained experiment.
+    """Hold an experiment's output lock and, for persistent storage, its storage lock.
 
-    Always lock the output namespace; also lock persistent storage. Either namespace
-    may be shared by configs that differ on the other, so both constrain execution.
-
-    :param Experiment experiment: Experiment whose complete lock set is acquired.
-    :raises ExperimentLockBusyError: Another process still holds the output or storage
-        lock after the brief retry that outlasts a ``status`` probe.
-    :return Iterator[None]: Context manager iterator for the held lock set.
+    :param Experiment experiment: Experiment whose locks are taken.
+    :raises ExperimentLockBusyError: Another process still holds a lock after a retry that
+        outlasts a ``status`` probe.
+    :return Iterator[None]: Context holding the locks.
     """
     paths = _run_lock_paths(experiment)
     handles: list[IO[str]] = []

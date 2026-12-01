@@ -1,10 +1,6 @@
-"""Every persisted-format version, in one place.
+"""Every persisted-format version, in one place; a reader refuses any other number.
 
-Each record PhaseSweep writes carries one of these numbers, and a reader refuses any other.
-A branch that changes a record's layout moves that record's number and the front-door stamp
-of the place it lives in to one above ``main``'s, once per branch, so reviewing a branch's
-format changes is a diff of this file. The module imports nothing from PhaseSweep, so any
-module can import it without a cycle.
+It imports nothing from PhaseSweep, so any module can import it without a cycle.
 """
 
 from __future__ import annotations
