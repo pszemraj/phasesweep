@@ -167,12 +167,12 @@ def test_trial_params_share_the_line_only_when_it_fits(experiment: Experiment) -
         reason=None,
     )
     assert console(wide) == [
-        "12:00:00  learning_rate  trial 1  COMPLETE  eval_loss 123456789  61.0s  2/4",
+        "12:00:00  learning_rate  trial 1  COMPLETE  eval_loss 123456789  1m01s  2/4",
         "                         optimizer.lr=0.0003123  model.n_layers=8  repeat seed=1",
         "                         rerun of 0",
     ]
     assert str(wide) == (
-        "learning_rate  trial 1  COMPLETE  eval_loss 123456789  61.0s  2/4  optimizer.lr=0.0003123"
+        "learning_rate  trial 1  COMPLETE  eval_loss 123456789  1m01s  2/4  optimizer.lr=0.0003123"
         "  model.n_layers=8  repeat seed=1  rerun of 0"
     )
 

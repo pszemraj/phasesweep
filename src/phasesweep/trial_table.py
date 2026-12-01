@@ -26,7 +26,7 @@ from phasesweep.engine.read import (
 from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.state import OBSERVED_PREFIX
 from phasesweep.errors import operator_step
-from phasesweep.run_report import INTERRUPTED_LABEL, interrupted_clause
+from phasesweep.run_report import INTERRUPTED_LABEL, duration_text, interrupted_clause
 from phasesweep.runtime.json import JsonObject, JsonValue, json_integer
 from phasesweep.runtime.terminal import (
     GAP,
@@ -80,15 +80,6 @@ def _number_text(value: JsonValue) -> str:
     if not _is_number(value):
         return "-"
     return objective_text(float(value))
-
-
-def _duration_text(value: JsonValue) -> str:
-    """Format a trainer runtime in seconds to one decimal place, ``-`` when it never ran.
-
-    :param JsonValue value: Recorded wall-clock seconds, ``None`` for a trial without a trainer.
-    :return str: Terminal text for the cell.
-    """
-    return f"{value:.1f}s" if _is_number(value) else "-"
 
 
 def _reason(row: JsonObject) -> str | None:
@@ -279,9 +270,9 @@ def _trial_lines(
         if name.startswith(OBSERVED_PREFIX)
     )
     columns.append(_Column("state", tuple(str(row["state"]) for row in rows), numeric=False))
-    columns.append(
-        _Column("time", tuple(_duration_text(row["duration_s"]) for row in rows), numeric=True)
-    )
+    times = [row["duration_s"] for row in rows]
+    cells = tuple(duration_text(float(time)) if _is_number(time) else "-" for time in times)
+    columns.append(_Column("time", cells, numeric=True))
     if _RERUN_OF_COLUMN in table.columns:
         cells = tuple(_optional_text(row[_RERUN_OF_COLUMN]) for row in rows)
         columns.append(_Column("rerun of", cells, numeric=True))

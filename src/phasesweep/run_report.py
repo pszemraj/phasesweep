@@ -270,7 +270,7 @@ def trial_line(
         f"trial {number}",
         state,
         None if value is None else f"{experiment.metric.name} {objective_text(value)}",
-        None if seconds is None else f"{seconds:.1f}s",
+        None if seconds is None else duration_text(seconds),
         f"{finished}/{phase.n_trials}",
     ]
     tail = _configuration_tail(params, repeat)

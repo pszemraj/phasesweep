@@ -571,6 +571,30 @@ def test_a_large_measured_value_prints_in_full_instead_of_exponent_form() -> Non
     ]
 
 
+def test_a_trial_time_reads_as_the_run_report_shows_it() -> None:
+    """Times under a minute keep tenths; longer ones read in minutes and hours, as run.log does."""
+    phase = _phase("p", x=IntParam(type="int", low=0, high=9))
+    tables = _tables(
+        _table(
+            "p",
+            [
+                _row(0, 0.1, {"x": 1}, duration=12.34),
+                _row(1, 0.2, {"x": 2}, duration=75.0),
+                _row(2, 0.3, {"x": 3}, duration=3725.0),
+                _row(3, None, {"x": 4}, state="FAIL", duration=None),
+            ],
+        ),
+        winners={},
+    )
+
+    assert [line.split()[-1] for line in _render(tables, phase).splitlines()[5:]] == [
+        "12.3s",
+        "1m15s",
+        "1h02m05s",
+        "-",
+    ]
+
+
 _REASON = (
     "trainer exited with code 3 after the evaluation step failed to produce a metric "
     "named 'eval_loss' in /data/runs/depth/trial_1/result.json"
