@@ -1114,8 +1114,7 @@ class PhaseSweepMCP:
             current_policy = self._registry.get(experiment_id).visible_params
         except UnknownExperimentError:
             return "none"
-        launch_policy = handle.visible_params_at_launch or "none"
-        return intersect_visible_params(launch_policy, current_policy)
+        return intersect_visible_params(handle.visible_params_at_launch, current_policy)
 
     def _terminal_result_snapshot(
         self, handle: RunHandle, view: RunnerView
