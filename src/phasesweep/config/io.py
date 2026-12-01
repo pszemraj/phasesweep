@@ -11,7 +11,8 @@ from pydantic import ValidationError
 
 from phasesweep.config.common import CONFIG_DIR_CONTEXT
 from phasesweep.config.models import Experiment
-from phasesweep.config.reference import explain_command, loc_to_path
+from phasesweep.config.reference import loc_to_path
+from phasesweep.runtime.terminal import command_line
 
 
 class ConfigError(ValueError):
@@ -153,7 +154,7 @@ def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> st
         path = loc_to_path(error["loc"]) if hints else None
         if path is not None and path not in paths:
             paths.append(path)
-    return "\n".join([*lines, *(f"see: {explain_command(path)}" for path in paths[:3])])
+    return "\n".join([*lines, *(f"see: {command_line('explain', path)}" for path in paths[:3])])
 
 
 def load_experiment_bytes(

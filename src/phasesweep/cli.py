@@ -32,14 +32,13 @@ from phasesweep.config.io import (
 from phasesweep.config.models import Experiment, Phase, experiment_disclosures
 from phasesweep.config.reference import (
     ReferenceEntry,
-    explain_command,
     first_sentence,
+    lookup,
     lookup_or_suggest,
+    packaged_reference,
     pin_documentation_links,
     plain_path,
     reference_notes,
-    rules_for,
-    sub_key_count,
     top_level_entries,
 )
 from phasesweep.config.run_overrides import (
@@ -959,7 +958,8 @@ def explain(key: str | None, notes: bool) -> None:
         if near:
             # Each suggestion is a whole command on a line of its own, so it can be pasted.
             click.echo(
-                "\n".join([f"{miss} Closest:", *(explain_command(path) for path in near)]), err=True
+                "\n".join([f"{miss} Closest:", *(command_line("explain", path) for path in near)]),
+                err=True,
             )
         else:
             click.echo(f"{miss} Run `phasesweep explain` to list the top-level keys.", err=True)
@@ -987,7 +987,7 @@ def _render_rules(entries: Sequence[ReferenceEntry]) -> None:
 
     :param Sequence[ReferenceEntry] entries: Entries about to be printed, in file order.
     """
-    for rules in rules_for(entries):
+    for rules in packaged_reference().rules_for(entries):
         click.echo(f"{rules.title}:")
         for line in rules.lines:
             click.echo(f"  {line}")
@@ -1007,7 +1007,7 @@ def _render_reference_index() -> None:
                 click.echo()
             click.echo(entry.section)
             section = entry.section
-        count = sub_key_count(entry)
+        count = len(lookup(entry.path)) - 1
         suffix = f" ({plural(count, 'sub-key')})" if count else ""
         summary = first_sentence(entry, _SUMMARY_WIDTH)
         click.echo(f"  {entry.path:<{width}}  {entry.signature:<{sig_width}}  {summary}{suffix}")

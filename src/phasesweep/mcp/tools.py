@@ -29,8 +29,8 @@ from phasesweep.config.reference import (
     ReferenceEntry,
     first_sentence,
     lookup_or_suggest,
+    packaged_reference,
     reference_notes,
-    rules_for,
     top_level_entries,
 )
 from phasesweep.engine.artifacts import resume_start
@@ -598,7 +598,7 @@ class PhaseSweepMCP:
         matches, near = lookup_or_suggest(key)
         rules: list[JsonValue] = [
             {"kind": group.kind, "name": group.name, "description": "\n".join(group.lines)}
-            for group in rules_for(matches)
+            for group in packaged_reference().rules_for(matches)
         ]
         entries = [_config_entry_payload(entry, "\n".join(entry.comments)) for entry in matches]
         suggestions: list[JsonValue] = list(near)
