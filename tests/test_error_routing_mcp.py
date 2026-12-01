@@ -470,7 +470,7 @@ CASES = (
         trigger=_recover_during_launch,
         raised=RunRecoveryError,
         action=OperatorAction.RETRY,
-        message="another MCP launch is in progress",
+        message="another MCP launch or recovery holds the launch lock",
     ),
     RoutingCase(
         id="recover_unsettled_launch",

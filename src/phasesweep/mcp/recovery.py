@@ -53,7 +53,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.trial_dirs import producing_attempts
 from phasesweep.errors import OperatorAction, PhaseSweepError
-from phasesweep.mcp.errors import NEW_RUN_RESUMES, live_runner_step
+from phasesweep.mcp.errors import LAUNCH_LOCK_BUSY, NEW_RUN_RESUMES, live_runner_step
 from phasesweep.mcp.failures import failure_payload
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
@@ -393,10 +393,7 @@ def _recover_pre_spawn_orphan(
     """
     with store.launch_lock() as acquired:
         if not acquired:
-            raise RunRecoveryError(
-                "another MCP launch is in progress",
-                action=OperatorAction.RETRY,
-            )
+            raise RunRecoveryError(LAUNCH_LOCK_BUSY, action=OperatorAction.RETRY)
         if store.is_pre_spawn_orphan(run_id):
             if not confirm:
                 log_path, archive_path = store.orphan_log(run_id)

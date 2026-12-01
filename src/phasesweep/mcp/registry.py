@@ -35,6 +35,7 @@ from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.engine.study_policy import _require_launch_target
 from phasesweep.errors import operator_step
 from phasesweep.mcp.errors import (
+    LAUNCH_LOCK_BUSY,
     CatalogEntryInvalidError,
     CatalogError,
     RunCapacityUnknownError,
@@ -262,7 +263,7 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
             with store.launch_lock() as acquired:
                 if not acquired:
                     raise CatalogError(
-                        "another MCP launch or recovery holds the launch lock",
+                        LAUNCH_LOCK_BUSY,
                         suggestion="Run this check again after the launch or recovery finishes.",
                     )
                 blocking = {

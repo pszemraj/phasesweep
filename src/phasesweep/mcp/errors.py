@@ -21,6 +21,8 @@ CatalogReloadRefusal: TypeAlias = Literal["invalid", "state_dir_changed"]
 
 #: What the next launch does with an experiment whose run ended early, for a run that stopped.
 NEW_RUN_RESUMES = "a new run of this experiment keeps its finished trials"
+#: The operator-side refusal when the launch lock is held: ``mcp check`` and recover-run.
+LAUNCH_LOCK_BUSY = "another MCP launch or recovery holds the launch lock"
 
 #: The operator's step for a published result an agent cannot use, by ``publication_integrity``
 #: verdict, after "ask the operator to".
