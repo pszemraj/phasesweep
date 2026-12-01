@@ -216,6 +216,31 @@ def test_a_gate_file_that_is_a_directory_fails_and_only_a_missing_one_leaves_not
     assert present.detail == "model.bin is not a file"
 
 
+@pytest.mark.parametrize(
+    "gate",
+    [
+        RequiredFileGate(type="required_file", path="sub/model.bin"),
+        Sha256Gate(type="sha256", path="sub/model.bin", sha256="0" * 64),
+        ArtifactSizeGate(type="artifact_size", path="sub/model.bin", source="file", min_bytes=1),
+    ],
+    ids=lambda gate: gate.type,
+)
+def test_a_gate_file_that_cannot_be_inspected_fails_the_gate(
+    tmp_path: Path, gate: RequiredFileGate | Sha256Gate | ArtifactSizeGate
+) -> None:
+    """A file gate whose path cannot be inspected fails with the error, rather than ending gate evaluation."""
+    blocked = tmp_path / "trial" / "sub"
+    blocked.mkdir(parents=True)
+    (blocked / "model.bin").write_bytes(b"x")
+    blocked.chmod(0o000)
+    try:
+        (result,) = evaluate_gates(make_trial_context(tmp_path / "trial"), [gate])
+    finally:
+        blocked.chmod(0o700)
+    assert (result.passed, result.nothing_to_score) == (False, False)
+    assert "Permission denied" in result.detail
+
+
 def test_an_earlier_attempts_unreadable_envelope_leaves_nothing_to_score(tmp_path: Path) -> None:
     """A truncated result envelope an earlier attempt left in a reused directory leaves nothing to score, as a truncated JSON file does; the readable envelope naming that attempt scores as its, and the same truncated bytes written after launch fail as the attempt's own malformed envelope.
 

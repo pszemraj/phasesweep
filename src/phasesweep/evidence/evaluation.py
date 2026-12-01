@@ -1566,6 +1566,43 @@ def _missing_file(ctx: TrialContext, gate: Gate, detail: str) -> GateResult:
     return GateResult(gate.type, False, detail, nothing_to_score=_in_reused_directory(ctx))
 
 
+def _gate_file(
+    ctx: TrialContext,
+    gate: RequiredFileGate | ArtifactSizeGate | Sha256Gate,
+    *,
+    follow_links: bool,
+    missing: str,
+) -> Path | GateResult:
+    """Locate the regular file a file gate measures, attributed to this attempt.
+
+    Presence and size gates test an artifact wherever its links lead; a digest gate reads
+    only a file that resolves inside its owning directory, as value readers do.
+
+    :param TrialContext ctx: The attempt being read.
+    :param RequiredFileGate | ArtifactSizeGate | Sha256Gate gate: The gate naming the file.
+    :param bool follow_links: Follow links out of the owning directory, refusing only an
+        unusable one, rather than requiring the path to resolve inside it.
+    :param str missing: What the detail says after the path when nothing is there.
+    :raises OSError: The file could not be inspected.
+    :return Path | GateResult: The file's path, or the gate's failed result.
+    """
+    try:
+        if follow_links:
+            path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path, checked=False)
+            if refusal := unusable_link(ctx.trial_dir, ctx.attempt_dir, gate.path):
+                return GateResult(gate.type, False, refusal)
+        else:
+            path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path)
+        if not path.is_file():
+            if path.exists():
+                return GateResult(gate.type, False, f"{gate.path} is not a file")
+            return _missing_file(ctx, gate, f"{gate.path} {missing}")
+        _require_before_next_launch(ctx, gate.path, path)
+    except (TrialPathError, StaleEvidenceError) as exc:
+        return GateResult(gate.type, False, str(exc))
+    return path
+
+
 def _required_file(ctx: TrialContext, gate: RequiredFileGate) -> GateResult:
     """Check that a required trial-relative file exists.
 
@@ -1573,19 +1610,13 @@ def _required_file(ctx: TrialContext, gate: RequiredFileGate) -> GateResult:
     :param RequiredFileGate gate: Gate config naming the required file path.
     :return GateResult: Pass/fail result and human-readable detail.
     """
-    path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path, checked=False)
-    if path.is_file():
-        try:
-            _require_before_next_launch(ctx, gate.path, path)
-        except (OSError, StaleEvidenceError) as exc:
-            return GateResult(gate.type, False, str(exc))
-        return GateResult(gate.type, True, f"{gate.path} exists")
-    refusal = unusable_link(ctx.trial_dir, ctx.attempt_dir, gate.path)
-    if refusal is not None:
-        return GateResult(gate.type, False, refusal)
-    if path.exists():
-        return GateResult(gate.type, False, f"{gate.path} is not a file")
-    return _missing_file(ctx, gate, f"{gate.path} is missing")
+    try:
+        found = _gate_file(ctx, gate, follow_links=True, missing="is missing")
+    except OSError as exc:
+        return GateResult(gate.type, False, str(exc))
+    if isinstance(found, GateResult):
+        return found
+    return GateResult(gate.type, True, f"{gate.path} exists")
 
 
 def _json_equals(ctx: TrialContext, gate: JsonEqualsGate) -> GateResult:
@@ -1640,27 +1671,19 @@ def _artifact_size(ctx: TrialContext, gate: ArtifactSizeGate) -> GateResult:
     :param ArtifactSizeGate gate: Gate config for file, directory, or JSON byte size.
     :return GateResult: Pass/fail result and human-readable detail.
     """
-    path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path, checked=False)
-    if gate.source != "json" and (
-        refusal := unusable_link(
-            ctx.trial_dir, ctx.attempt_dir, gate.path, directory=gate.source == "directory"
-        )
-    ):
-        return GateResult(gate.type, False, refusal)
     if gate.source == "file":
         try:
-            if not path.is_file():
-                if not path.exists():
-                    return _missing_file(ctx, gate, f"{gate.path} is not a file")
-                return GateResult(gate.type, False, f"{gate.path} is not a file")
-            _require_before_next_launch(ctx, gate.path, path)
-            size = path.stat().st_size
-        except StaleEvidenceError as exc:
-            return GateResult(gate.type, False, str(exc))
+            found = _gate_file(ctx, gate, follow_links=True, missing="is not a file")
+            if isinstance(found, GateResult):
+                return found
+            size = found.stat().st_size
         except OSError as exc:
             return GateResult(gate.type, False, f"could not inspect {gate.path}: {exc}")
         label = f"{gate.path} file size"
     elif gate.source == "directory":
+        path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path, checked=False)
+        if refusal := unusable_link(ctx.trial_dir, ctx.attempt_dir, gate.path, directory=True):
+            return GateResult(gate.type, False, refusal)
         try:
             root = path.stat(follow_symlinks=False)
         except FileNotFoundError as exc:
@@ -1705,15 +1728,10 @@ def _sha256(ctx: TrialContext, gate: Sha256Gate) -> GateResult:
     :return GateResult: Pass/fail result and human-readable detail.
     """
     try:
-        path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path)
-        if not path.is_file():
-            if path.exists():
-                return GateResult(gate.type, False, f"{gate.path} is not a file")
-            return _missing_file(ctx, gate, f"{gate.path} is missing")
-        _require_before_next_launch(ctx, gate.path, path)
-        digest = file_sha256(path)
-    except (TrialPathError, StaleEvidenceError) as exc:
-        return GateResult(gate.type, False, str(exc))
+        found = _gate_file(ctx, gate, follow_links=False, missing="is missing")
+        if isinstance(found, GateResult):
+            return found
+        digest = file_sha256(found)
     except OSError as exc:
         return GateResult(gate.type, False, f"could not read {gate.path}: {exc}")
     if digest == gate.sha256:
