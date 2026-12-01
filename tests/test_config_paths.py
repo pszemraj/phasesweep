@@ -221,17 +221,7 @@ def test_runner_snapshot_resolves_against_recorded_config_dir(tmp_path: Path) ->
     snapshot = store.config_snapshot_path(run_id)
     snapshot.write_bytes(config.read_bytes())
 
-    exit_code = runner_main(
-        runner_argv(
-            store,
-            run_id=run_id,
-            config=snapshot,
-            config_sha256=config_sha256,
-            experiment_id="srv",
-            started_at=started_at,
-        ),
-        cwd=elsewhere,
-    )
+    exit_code = runner_main(runner_argv(store, run_id), cwd=elsewhere)
 
     assert exit_code == 0
     assert json.loads(store.status_path(run_id).read_text())["returncode"] == 0

@@ -309,7 +309,6 @@ class PreparedRun:
     """Owned pre-spawn launch preparation and its inherited kernel lease."""
 
     handle: RunHandle
-    config_snapshot_path: Path
     lease: IO[str]
 
     @property
@@ -604,7 +603,7 @@ class RunStore:
             created.append(snapshot_path)
             self.create(handle)
             created.append(self._runs_dir / f"{handle.run_id}.json")
-            return PreparedRun(handle=handle, config_snapshot_path=snapshot_path, lease=lease)
+            return PreparedRun(handle=handle, lease=lease)
         except BaseException as exc:
             if lease is not None:
                 lease.close()

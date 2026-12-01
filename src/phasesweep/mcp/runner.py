@@ -14,7 +14,6 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
-from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
 from phasesweep.engine.artifacts import LOG_FORMAT
 from phasesweep.engine.run import PublicationHook, TerminalReport, run_experiment
@@ -318,28 +317,15 @@ class _RunnerHeartbeat:
         self._handle.close()
 
 
-def _persist_spawned_handle(
-    *,
-    state_dir: Path,
-    run_id: str,
-    experiment_id: str,
-    config_sha256: str,
-    started_at: str,
-    allow_cancel: bool,
-) -> RunHandle:
+def _persist_spawned_handle(*, store: RunStore, run_id: str) -> RunHandle:
     """Persist this runner's process identity before it launches any training work.
 
-    :param Path state_dir: Server state dir whose ``runs/`` receives the handle.
+    :param RunStore store: The server's run store, holding the pending handle.
     :param str run_id: Run id minted by the launching server.
-    :param str experiment_id: Catalog id this run belongs to.
-    :param str config_sha256: Hash of the config snapshot this runner executes.
-    :param str started_at: ISO-8601 UTC launch timestamp recorded by the server.
-    :param bool allow_cancel: Cancel permission frozen at launch time.
     :raises RuntimeError: The process start time, boot id or PID namespace is unreadable, or
         the server created no pending handle for ``run_id``.
     :return RunHandle: The spawned handle now on disk.
     """
-    store = RunStore(state_dir)
     pid = os.getpid()
     pid_starttime = read_proc_starttime(pid)
     boot_id = read_boot_id()
@@ -363,14 +349,10 @@ def _persist_spawned_handle(
         raise RuntimeError(f"cannot persist runner identity for unknown run {run_id!r}")
     handle = replace(
         pending,
-        experiment_id=experiment_id,
-        config_sha256=config_sha256,
         pid=pid,
         pgid=os.getpgrp(),
         pid_starttime=pid_starttime,
-        started_at=started_at,
         launch_state="spawned",
-        allow_cancel=allow_cancel,
         boot_id=boot_id,
         pid_namespace=pid_namespace,
     )
@@ -422,17 +404,11 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(prog="phasesweep mcp runner")
     parser.add_argument("--run-id", required=True)
-    parser.add_argument("--config", required=True, type=Path)  # snapshot, server-supplied
-    parser.add_argument("--config-sha256", required=True)
-    parser.add_argument("--status-path", required=True, type=Path)
     parser.add_argument("--state-dir", required=True, type=Path)
-    parser.add_argument("--experiment-id", required=True)
-    parser.add_argument("--started-at", required=True)
     parser.add_argument("--launch-ready-fd", type=int)
     parser.add_argument("--launch-ack-fd", type=int)
     parser.add_argument("--launch-lease-fd", type=int)
     parser.add_argument("--cwd", required=True, type=Path)
-    parser.add_argument("--allow-cancel", action="store_true")
     parser.add_argument("--from-phase", default=None)
     args = parser.parse_args(argv)
     launch_fds = (args.launch_ready_fd, args.launch_ack_fd, args.launch_lease_fd)
@@ -442,9 +418,8 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     project_cwd = args.cwd.expanduser()
-    config_path = args.config
-    status_path = args.status_path
-    state_dir = args.state_dir
+    store = RunStore(args.state_dir)
+    status_path = store.status_path(args.run_id)
 
     # stderr is the server-captured run log; stdout stays free of runner diagnostics.
     logging.basicConfig(
@@ -476,17 +451,10 @@ def main(argv: list[str] | None = None) -> int:
         # The heartbeat starts before the identity is durable, so no reader finds a
         # spawned runner without one, and stops only once terminal status is durable.
         heartbeat = _RunnerHeartbeat(
-            RunStore(state_dir).heartbeat_path(args.run_id), RUNNER_HEARTBEAT_INTERVAL_SECONDS
+            store.heartbeat_path(args.run_id), RUNNER_HEARTBEAT_INTERVAL_SECONDS
         )
         # Persist identity even if the spawning server has exited.
-        handle = _persist_spawned_handle(
-            state_dir=state_dir,
-            run_id=args.run_id,
-            experiment_id=args.experiment_id,
-            config_sha256=args.config_sha256,
-            started_at=args.started_at,
-            allow_cancel=args.allow_cancel,
-        )
+        handle = _persist_spawned_handle(store=store, run_id=args.run_id)
         if (
             args.launch_ready_fd is not None
             and args.launch_ack_fd is not None
@@ -499,16 +467,10 @@ def main(argv: list[str] | None = None) -> int:
                     args.launch_lease_fd,
                 )
             finally:
-                RunStore(state_dir).remove_launch_lease(args.run_id)
+                store.remove_launch_lease(args.run_id)
         os.chdir(project_cwd)
         try:
-            # Resolve relative config paths against the recorded launch directory.
-            config = load_experiment_snapshot(
-                config_path,
-                args.config_sha256,
-                source=f"run snapshot {args.run_id}",
-                config_dir=Path(handle.config_path).parent,
-            )
+            config = store.load_config_snapshot(handle)
         except (OSError, ValueError) as exc:
             raise RuntimeError(str(exc)) from exc
 

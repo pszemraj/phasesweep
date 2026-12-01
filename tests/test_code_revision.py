@@ -659,15 +659,7 @@ def test_an_mcp_run_leaves_its_cataloged_config_out_of_the_code_revision(
     snapshot = store.config_snapshot_path("code-revision-run")
     snapshot.write_bytes(config.read_bytes())
 
-    argv = runner_argv(
-        store,
-        run_id="code-revision-run",
-        config=snapshot,
-        config_sha256=config_sha256,
-        experiment_id="srv",
-        started_at=started_at,
-    )
-    assert runner_main(argv, cwd=tmp_path) == 0
+    assert runner_main(runner_argv(store, "code-revision-run"), cwd=tmp_path) == 0
 
     (record,) = (project / "runs" / "anchored" / "generations").glob("*/reproducibility.json")
     recorded = json.loads(record.read_text())["code_revision"]

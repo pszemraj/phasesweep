@@ -29,7 +29,7 @@ from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.registry import Registry, VisibleParamsPolicy
 from phasesweep.mcp.runs import RunHandle, RunLaunchState, RunStore, write_status_file
-from phasesweep.mcp.tools import PhaseSweepMCP, _runner_protocol_argv
+from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.files import open_private_text, private_atomic_write_text
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.time import utc_now_iso
@@ -474,34 +474,14 @@ def runner_main(argv: list[str], *, cwd: Path | None = None) -> int:
             os.chdir(original)
 
 
-def runner_argv(
-    store: RunStore,
-    *,
-    run_id: str,
-    config: Path,
-    config_sha256: str,
-    experiment_id: str,
-    started_at: str,
-) -> list[str]:
-    """Build the detached-runner arguments shared by MCP tests.
+def runner_argv(store: RunStore, run_id: str) -> list[str]:
+    """Build the detached-runner arguments that name a claimed run, as the server passes them.
 
-    :param RunStore store: Run store supplying status and state paths.
+    :param RunStore store: Run store holding the claimed handle and its config snapshot.
     :param str run_id: Claimed run identifier.
-    :param Path config: Snapshotted experiment configuration.
-    :param str config_sha256: Expected configuration digest.
-    :param str experiment_id: Catalog experiment identifier.
-    :param str started_at: Claimed launch timestamp.
-    :return list[str]: Runner arguments without the Python module prefix or cwd.
+    :return list[str]: Runner arguments without the interpreter, launch pipes or cwd.
     """
-    return _runner_protocol_argv(
-        run_id=run_id,
-        config_snapshot_path=config,
-        config_sha256=config_sha256,
-        status_path=store.status_path(run_id),
-        state_dir=store.log_path(run_id).parent.parent,
-        experiment_id=experiment_id,
-        started_at=started_at,
-    )
+    return ["--run-id", run_id, "--state-dir", str(store.log_path(run_id).parent.parent)]
 
 
 def run_claimed_runner(
@@ -516,10 +496,11 @@ def run_claimed_runner(
 ) -> int:
     """Claim a launch reservation for ``config`` and run the detached runner on it in-process.
 
-    :param RunStore store: Run store receiving the reservation and the terminal status.
+    :param RunStore store: Run store receiving the reservation, config snapshot and terminal
+        status.
     :param str run_id: Run identifier to claim.
-    :param Path config: Configuration the runner loads as its snapshot; its
-        directory is the recorded config directory.
+    :param Path config: Configuration copied to the run's snapshot; its directory is the
+        recorded config directory.
     :param str experiment_id: Catalog experiment identifier.
     :param str | None config_sha256: Digest the runner must see, or the digest of ``config`` when ``None``.
     :param str | None started_at: Claimed launch timestamp, or the current time when ``None``.
@@ -538,17 +519,8 @@ def run_claimed_runner(
         started_at=started_at,
         experiment_id=experiment_id,
     )
-    return runner_main(
-        runner_argv(
-            store,
-            run_id=run_id,
-            config=config,
-            config_sha256=config_sha256,
-            experiment_id=experiment_id,
-            started_at=started_at,
-        ),
-        cwd=cwd,
-    )
+    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+    return runner_main(runner_argv(store, run_id), cwd=cwd)
 
 
 def write_run_status(store: RunStore, run_id: str, **payload: object) -> None:

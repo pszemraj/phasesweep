@@ -14,7 +14,6 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Literal, NamedTuple
 
 from phasesweep.config.models import Experiment
@@ -145,58 +144,6 @@ class _SpawnBookkeepingError(Exception):
         super().__init__("runner bookkeeping failed after process creation")
         self.original_error = original_error
         self.cleanup_confirmed = cleanup_confirmed
-
-
-def _runner_protocol_argv(
-    *,
-    run_id: str,
-    config_snapshot_path: Path,
-    config_sha256: str,
-    status_path: Path,
-    state_dir: Path,
-    experiment_id: str,
-    started_at: str,
-    launch_ready_fd: int | None = None,
-    launch_ack_fd: int | None = None,
-    launch_lease_fd: int | None = None,
-) -> list[str]:
-    """Build the detached runner's identity, handshake and persistence arguments.
-
-    :param str run_id: Claimed run id.
-    :param Path config_snapshot_path: The run's config snapshot.
-    :param str config_sha256: Digest of the config snapshot.
-    :param Path status_path: Terminal-status destination.
-    :param Path state_dir: MCP state directory.
-    :param str experiment_id: Catalog experiment id.
-    :param str started_at: Claimed launch timestamp.
-    :param int | None launch_ready_fd: Pipe the runner reports its persisted identity on.
-    :param int | None launch_ack_fd: Pipe the runner waits on before starting work.
-    :param int | None launch_lease_fd: Inherited preparation lease.
-    :return list[str]: Runner arguments without interpreter, cwd or grants.
-    """
-    argv = [
-        "--run-id",
-        run_id,
-        "--config",
-        str(config_snapshot_path),
-        "--config-sha256",
-        config_sha256,
-        "--status-path",
-        str(status_path),
-        "--state-dir",
-        str(state_dir),
-        "--experiment-id",
-        experiment_id,
-        "--started-at",
-        started_at,
-    ]
-    if launch_ready_fd is not None:
-        argv += ["--launch-ready-fd", str(launch_ready_fd)]
-    if launch_ack_fd is not None:
-        argv += ["--launch-ack-fd", str(launch_ack_fd)]
-    if launch_lease_fd is not None:
-        argv += ["--launch-lease-fd", str(launch_lease_fd)]
-    return argv
 
 
 def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int | None:
@@ -1377,23 +1324,19 @@ class PhaseSweepMCP:
             # Keep the script's own directory off sys.path during interpreter startup.
             "-P",
             str(RUNNER_SCRIPT_PATH),
-            *_runner_protocol_argv(
-                run_id=run_id,
-                config_snapshot_path=preparation.config_snapshot_path,
-                config_sha256=reg.config_sha256,
-                status_path=self._runs.status_path(run_id),
-                state_dir=self._state_dir,
-                experiment_id=reg.id,
-                started_at=pending.started_at,
-                launch_ready_fd=ready_write,
-                launch_ack_fd=ack_read,
-                launch_lease_fd=preparation.lease_fd,
-            ),
+            "--run-id",
+            run_id,
+            "--state-dir",
+            str(self._state_dir),
+            "--launch-ready-fd",
+            str(ready_write),
+            "--launch-ack-fd",
+            str(ack_read),
+            "--launch-lease-fd",
+            str(preparation.lease_fd),
             "--cwd",
             str(reg.cwd),
         ]
-        if reg.allow_cancel:
-            cmd.append("--allow-cancel")
         if from_phase is not None:
             cmd += ["--from-phase", from_phase]
         ensure_private_dir(self._state_dir)

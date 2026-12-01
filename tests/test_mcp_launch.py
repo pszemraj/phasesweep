@@ -628,23 +628,20 @@ def test_launch_passes_config_snapshot_to_runner(
     result = app.launch("srv")
 
     cmd = captured["cmd"]
-    config_arg = Path(cmd[cmd.index("--config") + 1])
-    sha_arg = cmd[cmd.index("--config-sha256") + 1]
-    assert config_arg != config.resolve()
-    assert config_arg.read_bytes() == config.read_bytes()
+    snapshot = store.config_snapshot_path(result["run_id"])
+    assert snapshot.read_bytes() == config.read_bytes()
     assert snapshots_before_publish == [config.read_bytes()]
-    assert sha_arg == registry.get("srv").config_sha256
-    assert config_arg == registry.state_dir / "logs" / f"{result['run_id']}.config.yaml"
+    assert snapshot == registry.state_dir / "logs" / f"{result['run_id']}.config.yaml"
+    assert cmd[cmd.index("--run-id") + 1] == result["run_id"]
     assert Path(cmd[cmd.index("--state-dir") + 1]) == registry.state_dir
-    assert cmd[cmd.index("--experiment-id") + 1] == "srv"
-    assert list(config_arg.parent.glob("*.tmp")) == []
-    assert list(config_arg.parent.glob(".*.tmp")) == []
+    assert list(snapshot.parent.glob("*.tmp")) == []
+    assert list(snapshot.parent.glob(".*.tmp")) == []
     handle = store.get(result["run_id"])
     assert handle is not None
     assert handle.launch_state == "spawned"
+    assert handle.config_sha256 == registry.get("srv").config_sha256
     assert handle.allow_cancel is True
     assert handle.visible_params_at_launch == ["lr"]
-    assert cmd[cmd.index("--started-at") + 1] == handle.started_at
 
 
 def test_launch_retries_run_id_collision_without_touching_existing_run(

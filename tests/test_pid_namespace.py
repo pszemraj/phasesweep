@@ -1089,7 +1089,7 @@ def test_runner_heartbeat_starts_before_launch_ready_and_refreshes_until_exit(
 
     monkeypatch.setattr(mcp_runner, "_persist_spawned_handle", persist_identity)
     monkeypatch.setattr(mcp_runner, "_complete_launch_handshake", report_ready)
-    monkeypatch.setattr(mcp_runner, "load_experiment_snapshot", await_refresh)
+    monkeypatch.setattr(RunStore, "load_config_snapshot", await_refresh)
     ready_read, ready_write = os.pipe()
     ack_read, ack_write = os.pipe()
     assert os.write(ack_write, b"A") == 1
@@ -1099,14 +1099,7 @@ def test_runner_heartbeat_starts_before_launch_ready_and_refreshes_until_exit(
         with pytest.raises(RuntimeError, match="stop once the heartbeat has refreshed"):
             runner_main(
                 [
-                    *runner_argv(
-                        store,
-                        run_id=run_id,
-                        config=tmp_path / "unread.yaml",
-                        config_sha256="a" * 64,
-                        experiment_id="cancel_me",
-                        started_at=started_at,
-                    ),
+                    *runner_argv(store, run_id),
                     "--launch-ready-fd",
                     str(ready_write),
                     "--launch-ack-fd",
@@ -1284,14 +1277,7 @@ def test_runner_refuses_to_persist_a_receipt_without_a_pid_namespace(
     monkeypatch.setattr(mcp_runner, "read_pid_namespace", lambda: None)
 
     with pytest.raises(RuntimeError, match="PID namespace"):
-        mcp_runner._persist_spawned_handle(
-            state_dir=registry.state_dir,
-            run_id="srv-no-namespace",
-            experiment_id="srv",
-            config_sha256="0" * 64,
-            started_at=utc_now_iso(),
-            allow_cancel=False,
-        )
+        mcp_runner._persist_spawned_handle(store=store, run_id="srv-no-namespace")
 
     pending = store.get("srv-no-namespace")
     assert pending is not None

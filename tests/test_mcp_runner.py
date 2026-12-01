@@ -217,18 +217,12 @@ def _spawned_runner(
         started_at=started_at,
         experiment_id="cancel_me",
     )
+    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
     cmd = [
         sys.executable,
         "-P",
         str(mcp_runner.RUNNER_SCRIPT_PATH),
-        *runner_argv(
-            store,
-            run_id=run_id,
-            config=config,
-            config_sha256=config_sha256,
-            experiment_id="cancel_me",
-            started_at=started_at,
-        ),
+        *runner_argv(store, run_id),
         "--cwd",
         str(cwd),
     ]
@@ -464,14 +458,7 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
                 sys.executable,
                 "-P",
                 str(mcp_runner.RUNNER_SCRIPT_PATH),
-                *runner_argv(
-                    store,
-                    run_id=run_id,
-                    config=snapshot,
-                    config_sha256=digest,
-                    experiment_id="t",
-                    started_at=started_at,
-                ),
+                *runner_argv(store, run_id),
                 "--cwd",
                 str(tmp_path),
                 *resume_args,
@@ -1505,20 +1492,7 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
 
     child = os.fork()
     if child == 0:
-        mcp_runner.main(
-            [
-                *runner_argv(
-                    store,
-                    run_id=run_id,
-                    config=config_path,
-                    config_sha256=config_sha256,
-                    experiment_id=crash_boundary,
-                    started_at=started_at,
-                ),
-                "--cwd",
-                str(tmp_path),
-            ]
-        )
+        mcp_runner.main([*runner_argv(store, run_id), "--cwd", str(tmp_path)])
         os._exit(0)
     _pid, wait_status = os.waitpid(child, 0)
     assert os.waitstatus_to_exitcode(wait_status) == expected_exit
@@ -1613,51 +1587,13 @@ def test_runner_binds_its_persisted_identity_to_the_current_boot(tmp_path: Path)
         visible_params_at_launch=["lr"],
     )
 
-    mcp_runner._persist_spawned_handle(
-        state_dir=tmp_path / "state",
-        run_id="r-boot",
-        experiment_id="cancel_me",
-        config_sha256="a" * 64,
-        started_at=started_at,
-        allow_cancel=False,
-    )
+    mcp_runner._persist_spawned_handle(store=store, run_id="r-boot")
 
     handle = store.get("r-boot")
     assert handle is not None
     assert handle.boot_id is not None
     assert handle.boot_id == read_boot_id()
     assert handle.visible_params_at_launch == ["lr"]
-
-
-@pytest.mark.parametrize("field", ["experiment_id", "config_sha256", "started_at", "allow_cancel"])
-def test_runner_refuses_protocol_metadata_that_differs_from_launch_reservation(
-    tmp_path: Path, field: str
-) -> None:
-    """Process identity cannot replace the immutable metadata reserved by the server."""
-    store = RunStore(tmp_path / "state")
-    run_id = "srv-identity-metadata"
-    started_at = "2026-06-24T00:00:00Z"
-    claim_runner_handle(
-        store,
-        run_id=run_id,
-        config_sha256="a" * 64,
-        config_path=tmp_path / "exp.yaml",
-        started_at=started_at,
-    )
-    pending = store.get(run_id)
-    assert pending is not None
-
-    with pytest.raises(ValueError, match=field):
-        mcp_runner._persist_spawned_handle(
-            state_dir=tmp_path / "state",
-            run_id=run_id,
-            experiment_id="other" if field == "experiment_id" else "srv",
-            config_sha256="b" * 64 if field == "config_sha256" else "a" * 64,
-            started_at="2026-06-25T00:00:00Z" if field == "started_at" else started_at,
-            allow_cancel=field == "allow_cancel",
-        )
-
-    assert store.get(run_id) == pending
 
 
 @pytest.mark.integration
@@ -1773,14 +1709,7 @@ def test_runner_does_not_persist_a_receipt_without_process_identity(
     monkeypatch.setattr(mcp_runner, reader, lambda *_args: None)
 
     with pytest.raises(RuntimeError, match=match):
-        mcp_runner._persist_spawned_handle(
-            state_dir=tmp_path / "state",
-            run_id=run_id,
-            experiment_id="srv",
-            config_sha256="0" * 64,
-            started_at=started_at,
-            allow_cancel=False,
-        )
+        mcp_runner._persist_spawned_handle(store=store, run_id=run_id)
 
     pending = store.get(run_id)
     assert pending is not None
@@ -1829,20 +1758,13 @@ def test_runner_enters_the_project_directory_after_its_identity_is_durable(
         raise ValueError("stop once the project directory is in effect")
 
     monkeypatch.setattr(mcp_runner, "_persist_spawned_handle", persist_with_held_lease)
-    monkeypatch.setattr(mcp_runner, "load_experiment_snapshot", record_cwd)
+    monkeypatch.setattr(RunStore, "load_config_snapshot", record_cwd)
 
     try:
         with pytest.raises(RuntimeError, match="stop once the project directory"):
             runner_main(
                 [
-                    *runner_argv(
-                        store,
-                        run_id="r-cwd",
-                        config=preparation.config_snapshot_path,
-                        config_sha256="a" * 64,
-                        experiment_id="cancel_me",
-                        started_at=pending.started_at,
-                    ),
+                    *runner_argv(store, "r-cwd"),
                     "--launch-ready-fd",
                     str(ready_write),
                     "--launch-ack-fd",
