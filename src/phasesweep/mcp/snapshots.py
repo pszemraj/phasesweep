@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Collection, Mapping
 from dataclasses import asdict
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -389,7 +389,9 @@ class WinnerSnapshot(_SnapshotModel):
     phase: str
     trial_number: NonNegativeInt
     metric: float
-    params: dict[str, Any]
+    # Sampled values are only redacted or forwarded, never interpreted, so any recorded
+    # value is accepted as it is.
+    params: dict[str, object]
     gates_passed: bool | None
     incomplete: bool
     generation_id: str | None = None
@@ -557,7 +559,7 @@ def capture_result_snapshot(
     trial_generation_id: str | None = None,
     generation_claimed: bool = True,
     engine_winners: Mapping[str, Winner] | None = None,
-) -> dict[str, Any]:
+) -> JsonObject:
     """Capture path-free status and winners for the requested generation.
 
     A pinned generation retains its own partial winners even if unpublished. One tolerant
@@ -578,7 +580,7 @@ def capture_result_snapshot(
         snapshot represents no generation while still counting its trials.
     :param Mapping[str, Winner] | None engine_winners: The engine's own
         winner mapping from its terminal report, when the run succeeded.
-    :return dict[str, Any]: JSON-serializable terminal result snapshot.
+    :return JsonObject: JSON-serializable terminal result snapshot.
     """
     if generation_id is not None:
         lifecycle = read_yaml_or_none(_generation_record_path(experiment, generation_id))
@@ -621,24 +623,24 @@ def capture_result_snapshot(
             else None
         ),
     )
-    return snapshot.model_dump(mode="json")
+    return dump_json(snapshot)
 
 
 def mark_result_snapshot_published(
     snapshot: Mapping[str, object],
     *,
     generation_id: str,
-    published_summary: Mapping[str, Any],
-) -> dict[str, Any]:
+    published_summary: Mapping[str, object],
+) -> JsonObject:
     """Bind a prepared snapshot to its committed publication and summary availability flags.
 
     Preserve captured winner facts without rereading shared study state.
 
     :param Mapping[str, object] snapshot: Snapshot prepared under the experiment lock.
     :param str generation_id: Generation whose last-success pointer just committed.
-    :param Mapping[str, Any] published_summary: Already-validated summary committed by
+    :param Mapping[str, object] published_summary: Already-validated summary committed by
         that pointer.
-    :return dict[str, Any]: Validated snapshot recording the committed publication.
+    :return JsonObject: Validated snapshot recording the committed publication.
     :raises RuntimeError: If the snapshot represents another generation or was
         captured without that generation's summary.
     :raises ValidationError: If ``snapshot`` is not a valid :class:`RunResultSnapshot`.
@@ -659,7 +661,7 @@ def mark_result_snapshot_published(
     status.published_generation_id = generation_id
     status.is_published = True
     status.publication_integrity = "ok"
-    return parsed.model_dump(mode="json")
+    return dump_json(parsed)
 
 
 def finalize_result_snapshot(

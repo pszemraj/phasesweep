@@ -64,6 +64,7 @@ from phasesweep.mcp.snapshots import (
     mark_result_snapshot_published,
 )
 from phasesweep.runtime.files import UnsafeLockPathError, open_private_text
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
@@ -440,7 +441,7 @@ def _write_status_file_with_retry(
     :param int attempts: Total attempts, including the first; must be at least one.
     :raises OSError: The final attempt's persistence failure, once the retry
         budget is exhausted.
-    :raises Exception: Any non-:class:`OSError` failure, from the first attempt
+    :raises Exception: Every non-:class:`OSError` failure, from the first attempt
         and without retrying.
     """
     log = logging.getLogger("phasesweep.mcp.runner")
@@ -476,7 +477,7 @@ class _RunnerPublicationHook(PublicationHook):
         """
         self._status_path = status_path
         self._status = status
-        self.snapshot: dict[str, object] | None = None
+        self.snapshot: JsonObject | None = None
         self.state: Literal["prepared", "committed"] | None = None
         self.generation_id: str | None = None
         self.summary: Mapping[str, object] | None = None
@@ -567,7 +568,7 @@ def _write_status(
     status_path: Path,
     payload: dict[str, object],
     *,
-    result_snapshot: dict[str, object] | None,
+    result_snapshot: JsonObject | None,
     result_snapshot_error: str | None,
 ) -> bool:
     """Persist terminal evidence and its captured snapshot without masking the engine failure.
@@ -580,7 +581,7 @@ def _write_status(
 
     :param Path status_path: JSON file where terminal cause should be recorded.
     :param dict[str, object] payload: Status payload containing run id, return code, and error class.
-    :param dict[str, object] | None result_snapshot: Raw snapshot captured under the experiment lock.
+    :param JsonObject | None result_snapshot: Raw snapshot captured under the experiment lock.
     :param str | None result_snapshot_error: Capture error class when no snapshot exists.
     :return bool: Whether durable terminal evidence exists, i.e. some record
         (``pending``, ``complete``, or ``failed``) reached disk. ``False`` only
@@ -847,7 +848,7 @@ def main(argv: list[str] | None = None) -> int:
         "cleanup_confirmed": True,
         "failure": None,
     }
-    result_snapshot: dict[str, object] | None = None
+    result_snapshot: JsonObject | None = None
     result_snapshot_error: str | None = None
     terminal_report: TerminalReport | None = None
     config: Experiment | None = None

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, TypeAlias
+from typing import Literal, TypeAlias
 
 from phasesweep.engine.read import ResultContext
 from phasesweep.engine.state import FINISHED_TRIAL_STATES, TRIAL_STATE_NAMES
@@ -45,40 +45,45 @@ def intersect_visible_params(
 
 
 def _visible_winner_params(
-    params: dict[str, Any], policy: VisibleParamsPolicy
-) -> tuple[dict[str, Any], bool]:
+    params: Mapping[str, object], policy: VisibleParamsPolicy
+) -> tuple[JsonObject, bool]:
     """Filter sampled winner params and report whether any value was withheld.
 
-    :param dict[str, Any] params: Sampled winner parameters to filter.
+    :param Mapping[str, object] params: Sampled winner parameters to filter.
     :param VisibleParamsPolicy policy: Visibility policy or allowlist to apply.
-    :return tuple[dict[str, Any], bool]: Filtered parameters and whether any value was withheld.
+    :raises ValueError: A visible value is outside the JSON model, which a sampled
+        parameter read from Optuna's JSON-backed storage or a frozen snapshot never is.
+    :return tuple[JsonObject, bool]: Filtered parameters and whether any value was withheld.
     """
     if policy == "all":
-        return dict(params), False
+        return json_object(params), False
     if policy == "none":
         return {key: "<redacted>" for key in params}, bool(params)
     visible = set(policy)
     return (
-        {key: value if key in visible else "<redacted>" for key, value in params.items()},
+        json_object(
+            {key: value if key in visible else "<redacted>" for key, value in params.items()}
+        ),
         any(key not in visible for key in params),
     )
 
 
 def _tie_groups_payload(
     view: WinnerSnapshot, policy: VisibleParamsPolicy
-) -> list[JsonObject] | None:
+) -> list[JsonValue] | None:
     """Apply the winner parameter policy to every overlapping configuration.
 
     :param WinnerSnapshot view: Live or frozen phase winner.
     :param VisibleParamsPolicy policy: Catalog parameter visibility.
-    :return list[JsonObject] | None: Redacted comparisons, or null when trial details are unavailable.
+    :return list[JsonValue] | None: Redacted comparison objects, or null when trial details
+        are unavailable.
     """
     if view.tie_groups is None:
         return None
-    public: list[JsonObject] = []
+    public: list[JsonValue] = []
     for group in view.tie_groups:
         payload = json_object(group.model_dump(mode="json"))
-        payload["params"] = json_object(_visible_winner_params(group.params, policy)[0])
+        payload["params"] = _visible_winner_params(group.params, policy)[0]
         public.append(payload)
     return public
 
@@ -114,7 +119,7 @@ def winners_payload(
     visible_params: VisibleParamsPolicy = "none",
     result_context: ResultContext = "current_config",
     published_config_matches_current: bool | None = None,
-) -> dict[str, Any]:
+) -> JsonObject:
     """Build the ``get_run_results`` payload from live or frozen winners.
 
     Expose sampled params under the visibility policy; omit effective overrides, fixed
@@ -140,15 +145,17 @@ def winners_payload(
         represented generation, or current config when nothing is published.
     :param bool | None published_config_matches_current: Represented/current config
         fingerprint agreement, or ``None`` when undeterminable.
-    :return dict[str, Any]: MCP-safe winners payload.
+    :return JsonObject: MCP-safe winners payload.
     """
     winner_phases = {view.phase for view in views}
-    missing_phases = [phase for phase in declared_phases if phase not in winner_phases]
-    phases: list[dict[str, Any]] = []
+    missing_phases: list[JsonValue] = [
+        phase for phase in declared_phases if phase not in winner_phases
+    ]
+    phases: list[JsonValue] = []
     for view in views:
         params, redacted = _visible_winner_params(view.params, visible_params)
         source = view.source
-        winner_source = {
+        winner_source: JsonObject = {
             "kind": source.kind,
             "phase": source.phase,
             "trial_number": source.trial_number,
