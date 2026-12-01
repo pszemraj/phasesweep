@@ -1171,15 +1171,6 @@ class Adoption:
         else:
             self.interrupted += 1
 
-    def note(self, reading: JsonObject) -> str:
-        """Say what adoption did, for the run's line about the phase.
-
-        :param JsonObject reading: The phase's current reading settings.
-        :return str: The sentence.
-        """
-        described = self.describe(planned=False)
-        return f"{self.changed_reading(reading)}{described}; no kept trial was retrained."
-
     def changed_reading(self, reading: JsonObject) -> str:
         """Name the reading settings that changed, when every attempt comes from one reading.
 
@@ -1533,8 +1524,12 @@ def adopt_kept_attempts(
     if replay is not None:
         carry_partial_decision(study, replay)
     if adoption.total:
-        note = adoption.note(reading_settings(experiment, phase))
-        report.info("%s  %s", phase.name, note)
+        report.info(
+            "%s  %s%s; no kept trial was retrained.",
+            phase.name,
+            adoption.changed_reading(reading_settings(experiment, phase)),
+            adoption.describe(planned=False),
+        )
     return adoption
 
 
@@ -1777,7 +1772,7 @@ def _pending_notice(
     rereads: int,
     changes: Sequence[tuple[str, object, object]],
     phase: str,
-    unsettled: Sequence[str] = (),
+    unsettled: Sequence[str],
 ) -> PendingRereadNotice:
     """Build both texts of a :class:`PendingRereadNotice` from one description of the re-read.
 
@@ -1788,8 +1783,7 @@ def _pending_notice(
     :param Sequence[tuple[str, object, object]] changes: Each changed reading setting, with its
         recorded and current value.
     :param str phase: The phase's name.
-    :param Sequence[str] unsettled: Parents whose winner the next run selects again first,
-        defaults to none.
+    :param Sequence[str] unsettled: Parents whose winner the next run selects again first.
     :return PendingRereadNotice: The notice, with its message and step for the CLI and its
         :attr:`PendingRereadNotice.statement` for the status payload.
     """
