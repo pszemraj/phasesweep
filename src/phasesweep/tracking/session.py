@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from collections.abc import Collection, Iterator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,8 +19,8 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUnc
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, SOURCE_SCHEMA_VERSION
 from phasesweep.runtime.files import (
     UnsafePrivatePathError,
-    open_directory_fd,
     private_atomic_write_text,
+    unlink_durably,
 )
 from phasesweep.runtime.json import (
     JsonObject,
@@ -571,14 +571,14 @@ def _create_bound(
             )
         except OperationRejectedError:
             # A refused or unsent request created nothing, so a later call may send it afresh.
-            _retire_creation(pending)
+            unlink_durably(pending, require_private_dir=False)
             raise
         except (OperationOutcomeUnknownError, TimeoutError) as exc:
             cause = exc
             continue
         binding = validate_binding(created)
         write_record(path, binding)
-        _retire_creation(pending)
+        unlink_durably(pending, require_private_dir=False)
         return binding
 
 
@@ -622,21 +622,8 @@ def _settle_pending_creation(
     if binding is not None:
         write_record(pending.with_suffix("").with_suffix(".json"), binding)
     if binding is not None or expired:
-        _retire_creation(pending)
+        unlink_durably(pending, require_private_dir=False)
     return binding
-
-
-def _retire_creation(path: Path) -> None:
-    """Remove an intent without following a symlinked parent.
-
-    :param Path path: Creation intent to retire.
-    """
-    with suppress(FileNotFoundError):
-        directory_fd = open_directory_fd(path.parent, create=False, private_final=False)
-        try:
-            os.unlink(path.name, dir_fd=directory_fd)
-        finally:
-            os.close(directory_fd)
 
 
 def pending_creation_records(
@@ -700,7 +687,7 @@ def resolve_pending_creations(
             return
         try:
             if pending.with_suffix("").with_suffix(".json").exists():
-                _retire_creation(pending)
+                unlink_durably(pending, require_private_dir=False)
             else:
                 identity = validate_identity(read_record(pending).get("identity"))
                 if identity["generation_id"] != record_generation(pending):
