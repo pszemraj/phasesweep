@@ -1194,6 +1194,51 @@ def test_dead_runner_without_status_stays_live_until_recovery_evidence(tmp_path:
     assert store.observe(handle).state == "failed"
 
 
+@pytest.mark.parametrize(
+    ("confirmed", "accepted"), [(True, True), (1, False), (1.0, False), (False, False)]
+)
+def test_cleanup_recovery_record_counts_only_a_json_true_confirmation(
+    tmp_path: Path, confirmed: object, accepted: bool
+) -> None:
+    """A recovery record releases a dead run only when ``cleanup_confirmed`` is JSON ``true``."""
+    store = RunStore(tmp_path / "state")
+    handle = make_dead_run_handle(run_id="exp-1")
+    store.create(handle)
+    private_atomic_write_text(
+        store.cleanup_recovery_path("exp-1"),
+        json.dumps(
+            {
+                "run_id": "exp-1",
+                "config_sha256": handle.config_sha256,
+                "cleanup_confirmed": confirmed,
+                "reaped_attempt_ids": [],
+                "reaped_attempt_locations": {},
+            }
+        ),
+    )
+
+    assert (store.cleanup_recovery(handle) is not None) is accepted
+    assert store.observe(handle).state == ("failed" if accepted else "running")
+
+
+@pytest.mark.parametrize("version", [True, float(CLEANUP_UNCERTAINTY_SCHEMA_VERSION)])
+def test_cleanup_marker_refuses_a_schema_version_that_only_equals_the_integer(
+    tmp_path: Path, version: object
+) -> None:
+    """A marker whose ``schema_version`` is ``true`` or a float is not a current marker."""
+    store = RunStore(tmp_path / "state")
+    handle = make_dead_run_handle(run_id="exp-1")
+    store.create(handle)
+    store.mark_cleanup_uncertain(handle)
+    assert store.cleanup_uncertain(handle)
+    marker = store.cleanup_uncertain_path("exp-1")
+    payload = json.loads(marker.read_text())
+    payload["schema_version"] = version
+    private_atomic_write_text(marker, json.dumps(payload))
+
+    assert not store.cleanup_uncertain(handle)
+
+
 def test_clear_cleanup_uncertain_uses_durable_idempotent_unlink(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

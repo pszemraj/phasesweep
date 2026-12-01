@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import IO, Annotated, Literal, NotRequired, TypeAlias, TypeGuard
 from uuid import UUID, uuid4
 
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import AfterValidator, Field, StrictBool, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from phasesweep.config.common import SAFE_NAME_PATTERN, is_sha256_hex
@@ -226,12 +226,25 @@ class RecoveredAttemptLocation(TypedDict):
     generation_id: Annotated[str, Field(min_length=1)]
 
 
+def _require_true(value: bool) -> bool:
+    """Refuse ``False`` where a record may only say ``true``.
+
+    :param bool value: A strictly validated boolean.
+    :raises ValueError: ``value`` is false.
+    :return bool: ``True``.
+    """
+    if not value:
+        raise ValueError("must be true")
+    return value
+
+
 class CleanupRecovery(TypedDict):
     """Validated recovery evidence bound to one run and configuration digest."""
 
     run_id: str
     config_sha256: str
-    cleanup_confirmed: Literal[True]
+    # Literal[True] would also accept 1 and 1.0, which equal True.
+    cleanup_confirmed: Annotated[StrictBool, AfterValidator(_require_true)]
     reaped_attempt_ids: list[Annotated[str, Field(min_length=1)]]
     reaped_attempt_locations: dict[Annotated[str, Field(min_length=1)], RecoveredAttemptLocation]
 
@@ -1261,6 +1274,8 @@ class RunStore:
         if (
             payload is None
             or payload.get("cleanup_confirmed") is not False
+            # The version is compared by type too: true and 1.0 both equal 1.
+            or type(payload.get("schema_version")) is not int
             or (payload.get("schema_version"), payload.get("run_id"), payload.get("config_sha256"))
             != (CLEANUP_UNCERTAINTY_SCHEMA_VERSION, handle.run_id, handle.config_sha256)
         ):
