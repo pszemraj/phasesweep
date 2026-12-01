@@ -824,11 +824,10 @@ def _entry_garbled(entry: Path) -> None:
     entry.write_text("{not json\n")
 
 
-def _locator_cleared(entry: Path) -> None:
-    """Leave a journal identity without the locator recovery requires."""
+def _locator_not_a_journal(entry: Path) -> None:
+    """Point the storage locator recovery opens at something that is not a journal file."""
     payload = json.loads(entry.read_text())
-    payload["storage_identity"] = "journal:////missing.journal"
-    payload["storage_locator"] = None
+    payload["storage_locator"] = "sqlite:///study.db"
     entry.write_text(json.dumps(payload))
 
 
@@ -846,12 +845,18 @@ def _tracking_kind_malformed(entry: Path) -> None:
 
 @pytest.mark.parametrize(
     "damage",
-    [_entry_garbled, _previous_format, _field_dropped, _locator_cleared, _tracking_kind_malformed],
+    [
+        _entry_garbled,
+        _previous_format,
+        _field_dropped,
+        _locator_not_a_journal,
+        _tracking_kind_malformed,
+    ],
     ids=[
         "unreadable",
         "other-format",
         "partial-schema",
-        "identity-without-locator",
+        "locator-not-a-journal",
         "malformed-tracking",
     ],
 )
@@ -1301,8 +1306,8 @@ ORIGIN_CASES = (
         ),
     ),
     RoutingCase(
-        id="registry_identity_without_locator",
-        trigger=_scan_registry(damage=_locator_cleared),
+        id="registry_locator_not_a_journal",
+        trigger=_scan_registry(damage=_locator_not_a_journal),
         raised=ProcessCleanupUncertainError,
         action=OperatorAction.RESTORE_TREE,
         message="has an unsupported or partial schema.",

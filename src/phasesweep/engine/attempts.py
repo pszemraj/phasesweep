@@ -285,7 +285,6 @@ _ATTEMPT_ENTRY_REQUIRED_FIELDS = frozenset(
         "experiment",
         "phase",
         "study_name",
-        "storage_identity",
         "storage_locator",
         "trial_number",
         "trial_dir",
@@ -424,7 +423,6 @@ def _register_active_attempt(
             "experiment": experiment.experiment,
             "phase": phase_name,
             "study_name": study_name,
-            "storage_identity": canonical_storage_identity(experiment.resolved_storage),
             "storage_locator": storage_recovery_locator(experiment.resolved_storage),
             "trial_number": trial_number,
             "trial_dir": str(trial_dir),
@@ -570,10 +568,10 @@ def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
         ):
             return payload
         raise _unusable_entry_error(entry_path, "is malformed", kind="Tracking operation")
-    locator_identity: str | None = None
     if isinstance(payload, dict) and isinstance(payload.get("storage_locator"), str):
         try:
-            locator_identity = canonical_storage_identity(json_text(payload, "storage_locator"))
+            # Recovery opens the locator, so one that names no journal file is refused here.
+            canonical_storage_identity(json_text(payload, "storage_locator"))
         except ValueError as exc:
             raise _unusable_entry_error(entry_path, _PARTIAL_SCHEMA) from exc
     if (
@@ -586,14 +584,9 @@ def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
         or not isinstance(payload.get("attempt_dir"), str)
         or not isinstance(payload.get("study_name"), str)
         or (
-            payload.get("storage_identity") is not None
-            and not isinstance(payload.get("storage_identity"), str)
-        )
-        or (
             payload.get("storage_locator") is not None
             and not isinstance(payload.get("storage_locator"), str)
         )
-        or locator_identity != payload.get("storage_identity")
         or not isinstance(payload.get("generation_id"), str)
         or not payload.get("generation_id")
         or type(payload.get("trial_number")) is not int
