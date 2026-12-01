@@ -152,10 +152,7 @@ class TrialResult:
 
 
 def _fresh_rerun_reason(reason: str) -> str:
-    """Add what follows from an attempt that left nothing to score to its printed reason.
-
-    Only a launch or its recovery owes the rerun, so they add this where they record the
-    interruption. A re-read of a kept attempt launches nothing and keeps the plain reason.
+    """Add the fresh-directory rerun that a launch or its recovery owes an attempt that left nothing to score.
 
     :param str reason: Why no value could be read.
     :return str: The reason, then that the attempt is unscored and its rerun starts afresh.
@@ -188,11 +185,7 @@ class UserAttrSink(Protocol):
 
 
 def record_trial_result(trial: UserAttrSink, result: TrialResult, *, overrides_json: str) -> None:
-    """Persist extracted evidence before committing a trial's terminal outcome.
-
-    Replace optional attributes from an earlier extraction with this result's values. A live
-    trial records them one storage write each; a study filled from kept evidence
-    (:mod:`phasesweep.engine.reread`) records them on the trial it then writes whole.
+    """Persist extracted evidence, replacing an earlier extraction's optional attributes, before the terminal outcome.
 
     :param UserAttrSink trial: Active trial, or trial being rebuilt, receiving the evidence.
     :param TrialResult result: Canonical extraction result.
@@ -267,10 +260,9 @@ _MISSING_ENVIRONMENT_STDERR = re.compile(
 class EnvironmentIdentity:
     """Trainer environment and its persistent-study identity.
 
-    ``tracked`` contains semantic environment values; ``digest`` hashes that mapping.
-    ``values`` also includes pass-through and untracked ambient values used at launch.
-    The opt-in, owner-only ``environment.json`` records the final launch mapping,
-    including per-attempt and GPU bindings composed at launch.
+    :ivar str digest: Hash of ``tracked``.
+    :ivar dict[str, str] tracked: Semantic environment values, the study cohort.
+    :ivar dict[str, str] values: Launch environment, including pass-through and ambient values.
     """
 
     digest: str
@@ -293,17 +285,7 @@ def _environment_identity(
     *,
     require_wandb_online: bool = True,
 ) -> EnvironmentIdentity:
-    """Hash the trainer environment's semantic values for the persistent-study cohort.
-
-    Track base names, explicit inheritance, configured env, and MLflow bindings.
-    Managed W&B destinations belong to attempts and have their own record. Exclude
-    pass-through values and per-trial bindings; explicit env entries
-    remain semantic even when they reuse a pass-through name. Under ``inherit_env: all``,
-    other ambient values reach the trainer without entering the cohort. Hash compact
-    JSON name/value pairs sorted by name, with each search-path list (a name ending in
-    ``PATH``) cut to the first occurrence of each entry, so a shell that appends a directory
-    twice does not start another cohort. Each allocated trial records the mapping and
-    digest; populated studies must match before allocation.
+    """Hash the trainer environment's semantic values, without pass-through or per-trial bindings, for the study cohort.
 
     :param Experiment experiment: Experiment supplying the environment contract.
     :param str phase_name: Phase whose remote consumers normalize W&B defaults.
@@ -379,10 +361,7 @@ def _record_trainer_environment(
     env: Mapping[str, str],
     attempt_dir: Path,
 ) -> None:
-    """Write the trainer's exact environment to an owner-only file when record_env is enabled.
-
-    Include per-attempt, GPU and tracking bindings, with the cohort digest and
-    inheritance and pass-through contracts.
+    """Write the trainer's exact environment and its contracts to an owner-only file when record_env is enabled.
 
     :param Experiment experiment: Experiment supplying the environment contract.
     :param EnvironmentIdentity identity: Composed environment and tracked identity.
@@ -408,13 +387,7 @@ def _record_trainer_environment(
 
 
 def _stderr_last_line(attempt_dir: Path) -> str | None:
-    """Return the last non-empty line of an attempt's ``stderr.log``, ready to quote.
-
-    Reads at most :data:`_STDERR_TAIL_BYTES` from the end of the file in the
-    operator-trusted attempt directory. A line cut by that window is quoted from
-    where the window starts. A line longer than :data:`_STDERR_QUOTE_CHARS` is cut
-    and ends in ``...``. A line with nothing printable left, such as binary
-    output, does not count, so the line before it is quoted.
+    """Return the last printable line in the tail of an attempt's ``stderr.log``, cut to quote length.
 
     :param Path attempt_dir: Attempt directory holding ``stderr.log``.
     :return str | None: The line, or ``None`` when the file is missing, unreadable
@@ -449,18 +422,13 @@ _OOM_KILLER_CLAUSE = "the kernel's out-of-memory killer is a common sender"
 
 
 def _shell_reported_signal(return_code: int) -> signal.Signals | None:
-    """Read a return code as a shell's ``128 + N`` report of a command killed by signal ``N``.
-
-    The trial command runs under ``/bin/sh -c``, and a shell that does not exec its
-    command survives the command's death and exits with that code. A trainer may also
-    exit with such a code on purpose, so a caller words the reading as a report. Only the
-    standard signals 1 to 31 count: Python names just the first and last real-time signals,
-    so reading further would call 162 and 192 signal deaths and the codes between them not.
+    """Read a return code as the ``/bin/sh -c`` shell's ``128 + N`` report of a command killed by signal ``N``.
 
     :param int return_code: Trainer return code.
     :return signal.Signals | None: The signal ``return_code - 128`` names, or ``None`` when
         the code is outside 129 to 159 or that number is no signal on this host.
     """
+    # Only standard signals 1 to 31: Python names just the first and last real-time signals.
     if not 129 <= return_code <= 159:
         return None
     try:
@@ -499,17 +467,7 @@ def _nonzero_exit_reason(return_code: int) -> str:
 def _trainer_failure_reason(
     trial: FrozenTrial | optuna.Trial, lifecycle: AttemptLifecycle | None, attempt_dir: Path
 ) -> str | None:
-    """Return the failure a trainer's own ending earned, for a trial PhaseSweep did not finish.
-
-    A trainer that crashed keeps its crash whether a shutdown lands right after it or the
-    runner dies before recording it; one PhaseSweep stopped or never started is interrupted,
-    and so is one whose lease guardian died, since the trainer's own ending is then unknown
-    and PhaseSweep terminates what is left of it. A trainer that exited by itself before that
-    has the guardian's ``trainer`` verdict, so its return code still decides.
-    A kill PhaseSweep did not send is the trainer's own ending: the OOM killer cannot be told
-    from a person, and calling it an interruption would rerun a configuration that OOMs every
-    time. The ledger's trainer exit attributes outrank the lifecycle record, whose process slot
-    an evidence worker reuses after a successful exit.
+    """Return the failure a trainer's own ending earned, including a kill PhaseSweep did not send, for a trial it did not finish.
 
     :param FrozenTrial | optuna.Trial trial: The trial, with any exit attributes the ledger holds.
     :param AttemptLifecycle | None lifecycle: Its attempt's lifecycle record, if one was read.
@@ -520,6 +478,8 @@ def _trainer_failure_reason(
     ended_by = None if lifecycle is None else lifecycle.ended_by
     if ended_by in _STOPPED_OR_NEVER_STARTED:
         return None
+    # The ledger's exit attributes outrank the lifecycle, whose slot an evidence worker reuses.
+    # An OOM kill is not an interruption: rerunning it would OOM again.
     recorded_code = trial.user_attrs.get(RETURN_CODE_ATTR)
     if type(recorded_code) is not int and ended_by is None:
         return None
@@ -543,9 +503,6 @@ def _trainer_failure_reason(
 def _with_stderr(reason: str, stderr_line: str | None) -> str:
     """Append the trainer's last stderr line to the reason its exit code gives.
 
-    Only a reason built from the exit code takes the quote: one the process layer states
-    itself, such as a timeout or a lost guardian, already says what happened.
-
     :param str reason: The failure reason the trainer's exit code gives.
     :param str | None stderr_line: The attempt's last printable stderr line, if any.
     :return str: The reason, followed by ``; stderr: <line>`` when there is a line.
@@ -554,10 +511,7 @@ def _with_stderr(reason: str, stderr_line: str | None) -> str:
 
 
 class TrialExecutionError(RuntimeError):
-    """Raised when a trial subprocess crashes or extraction fails.
-
-    Caught by ``study.optimize`` to record the trial as FAIL.
-    """
+    """Raised when a trial subprocess crashes or extraction fails, for ``study.optimize`` to record FAIL."""
 
 
 def _missing_trainer_cwd(experiment: Experiment) -> str | None:
@@ -599,9 +553,6 @@ def _failed_trial(
     objective_provenance: JsonObject | None = None,
 ) -> TrialResult:
     """Build a ``TrialResult`` representing a failed trial.
-
-    ``constraints`` is empty for failures that occur before constraint extraction
-    starts; it carries the partial dict for failures that surface mid-loop.
 
     :param int rc: Subprocess return code.
     :param float duration: Wall-clock seconds the subprocess ran for.
@@ -653,13 +604,7 @@ def prepare_trainer_input(
     trial_dir: Path,
     overrides: JsonObject,
 ) -> PreparedTrainerInput:
-    """Atomically write and identify the exact input one trainer will consume.
-
-    One serialized byte string is used for the atomic write, trainer-input
-    digest, and durable trial record. Argparse and hydra consume the flat
-    ``overrides_resolved.json``, which holds the base trainer config merged
-    with the overrides; YAML and JSON modes consume their generated file and
-    leave ``overrides_resolved.json`` as the overrides-only audit record.
+    """Atomically write the exact input one trainer will consume, and digest the same bytes.
 
     :param Experiment experiment: Experiment supplying format and base config.
     :param str phase_name: Phase label used for runtime placeholders.
@@ -715,9 +660,7 @@ def launch_trial(
     prepared_input: PreparedTrainerInput,
     environment_identity: EnvironmentIdentity,
 ) -> ExecutedTrial:
-    """Launch a trial while the caller holds its GPU lease.
-
-    The caller persists the resolved trial_dir before launch for later recovery.
+    """Launch a trial while the caller holds its GPU lease and has persisted its trial directory.
 
     :param Experiment experiment: Experiment defining command, input format, and environment.
     :param str phase_name: Phase label for runtime placeholders and logs.
@@ -907,13 +850,7 @@ def extract_trial_result(
     gates: list[Gate] | None = None,
     deadline: float | None = None,
 ) -> TrialResult:
-    """Extract a trial's metric and constraints after releasing the GPU lease.
-
-    Process failures, extraction errors, nonfinite values, gate failures, and expired
-    deadlines return a failed TrialResult. Finite values are measurements whatever the
-    bounds say: :mod:`phasesweep.engine.bounds` judges them wherever they are read.
-    Observations run after acceptance; unreadable observations warn and are omitted without
-    changing the result.
+    """Extract a trial's metric, constraints and then observations after releasing the GPU lease.
 
     :param Experiment experiment: Experiment defining extractors.
     :param ExecutedTrial executed: Trial context and supervised process result.
@@ -1178,11 +1115,7 @@ def extract_trial_result(
 def _observe(
     ctx: TrialContext, observations: list[Observation], *, deadline: float | None
 ) -> dict[str, float]:
-    """Read the report-only observations of an accepted trial.
-
-    An observation is advisory, so a failed or non-finite read warns and records
-    nothing for that name. It never changes the trial's result and, running after
-    acceptance, can never spend the budget acceptance needed.
+    """Read the advisory observations of an accepted trial, warning on and omitting any unreadable one.
 
     :param TrialContext ctx: Trial context of the accepted attempt.
     :param list[Observation] observations: Configured report-only observations.
