@@ -188,15 +188,22 @@ def winner_facts(winner: Winner, metric_name: str) -> tuple[list[str], list[str]
 
 
 def phase_start(
-    experiment: Experiment, phase: Phase, *, finished: int, remaining: int, reruns: int
+    experiment: Experiment,
+    phase: Phase,
+    *,
+    finished: int,
+    remaining: int,
+    reruns: int,
+    study: str | None,
 ) -> ProgressLine:
-    """Build the line that opens a phase of a live run: what it will run, or that it replays.
+    """Build the line that opens a phase: what it will run, or that it replays.
 
     :param Experiment experiment: The experiment, for the width of the phase-name column.
     :param Phase phase: The phase about to run or replay.
     :param int finished: Trials that count toward its target already.
     :param int remaining: Trials still needed to reach ``phase.n_trials``.
     :param int reruns: Reruns among those, for interrupted trials and retried grid cells.
+    :param str | None study: The Optuna study a dry run names, or None for a live run.
     :return ProgressLine: The block to log.
     """
     if remaining == 0:
@@ -212,7 +219,8 @@ def phase_start(
         clauses.append(f"{phase.n_jobs} at a time")
         if finished:
             clauses.append(f"{finished} already finished")
-    return progress_line(experiment, phase, clauses, separator=", ")
+    tail = [] if study is None else [f"study {study}"]
+    return progress_line(experiment, phase, clauses, tail, separator=", ")
 
 
 def _configuration_tail(params: dict[str, object], repeat: tuple[str, object] | None) -> list[str]:

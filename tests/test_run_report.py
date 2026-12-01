@@ -93,11 +93,14 @@ def experiment() -> Experiment:
 def test_phase_start_says_what_will_run(experiment: Experiment) -> None:
     """A fresh phase names its trials and parallelism; finished and rerun counts appear when nonzero."""
     depth, lr = experiment.phases
-    fresh = phase_start(experiment, depth, finished=0, remaining=4, reruns=0)
+    fresh = phase_start(experiment, depth, finished=0, remaining=4, reruns=0, study=None)
     assert console(fresh) == ["12:00:00  depth          4 trials to run, 1 at a time"]
     assert str(fresh) == "depth  4 trials to run, 1 at a time"
 
-    resumed = phase_start(experiment, lr, finished=2, remaining=2, reruns=2)
+    previewed = phase_start(experiment, depth, finished=0, remaining=4, reruns=0, study="t::depth")
+    assert str(previewed) == "depth  4 trials to run, 1 at a time, study t::depth"
+
+    resumed = phase_start(experiment, lr, finished=2, remaining=2, reruns=2, study=None)
     assert console(resumed) == [
         "12:00:00  learning_rate  2 trials to run, 2 of them reruns, 1 at a time,",
         "                         2 already finished",
@@ -110,13 +113,13 @@ def test_phase_start_says_what_will_run(experiment: Experiment) -> None:
         "                         1 at a time, 2 already finished",
     ]
 
-    rerun = phase_start(experiment, depth, finished=3, remaining=1, reruns=1)
+    rerun = phase_start(experiment, depth, finished=3, remaining=1, reruns=1, study=None)
     assert str(rerun) == "depth  1 trial to run, 1 of them a rerun, 1 at a time, 3 already finished"
 
-    many = phase_start(experiment, depth, finished=0, remaining=1500, reruns=1200)
+    many = phase_start(experiment, depth, finished=0, remaining=1500, reruns=1200, study=None)
     assert str(many) == "depth  1,500 trials to run, 1,200 of them reruns, 1 at a time"
 
-    replay = phase_start(experiment, depth, finished=4, remaining=0, reruns=0)
+    replay = phase_start(experiment, depth, finished=4, remaining=0, reruns=0, study=None)
     assert console(replay) == [
         "12:00:00  depth          nothing to run, 4 trials already finished,",
         "                         replaying the recorded result",
@@ -544,7 +547,9 @@ def test_a_report_record_prints_bare_with_the_time(
     """A report block prints as the time and its text, with no level or logger name."""
     stderr = redirect_stderr()
     handler = ConsoleHandler()
-    start = phase_start(experiment, experiment.phases[1], finished=0, remaining=4, reruns=0)
+    start = phase_start(
+        experiment, experiment.phases[1], finished=0, remaining=4, reruns=0, study=None
+    )
     handler.handle(record(REPORT_LOGGER, logging.INFO, start))
     handler.handle(record(REPORT_LOGGER, logging.INFO, "DRY RUN example command:\n  run --x 1"))
     assert stderr.getvalue() == (
@@ -861,7 +866,7 @@ def test_a_dry_run_prints_its_lines_on_stderr_alone(
     assert captured.out == ""
     lines = [re.sub(r"^\d\d:\d\d:\d\d  ", "", line) for line in captured.err.splitlines()]
     study = study_name(load_experiment(config))
-    assert f"phase=p study={study} finished=0 remaining=2 reruns=0 n_jobs=1" in lines
+    assert f"p  2 trials to run, 1 at a time, study {study}" in lines
     assert "DRY RUN phase=p would launch 2 trials" in lines
     assert lines[-1] == "DRY RUN complete. No trials launched, no summary written."
     assert not any(line.startswith(("phasesweep run", "Finished in", "log:")) for line in lines)
@@ -920,15 +925,13 @@ def test_a_dry_run_prints_every_info_line_of_the_starter(
         "DRY RUN grid order: configurations are shuffled by sampler.seed, not listed choice order.",
         "DRY RUN phase 'learning_rate': sampler=grid (resumable, reproducible)",
         "DRY RUN grid order: configurations are shuffled by sampler.seed, not listed choice order.",
-        f"phase=depth study={study_name(starter, 'depth')} finished=0 remaining=2 reruns=0 "
-        "n_jobs=1",
+        f"depth          2 trials to run, 1 at a time, study {study_name(starter, 'depth')}",
         "GPU isolation disabled by gpu_policy='none'.",
         "DRY RUN phase=depth would launch 2 trials",
         "DRY RUN example command:",
         "  phasesweep-fake-train --config "
         "TMP/runs/phasesweep_starter/depth/trial_dryrun/trainer_config.yaml",
-        "phase=learning_rate study=phasesweep_starter::learning_rate finished=0 remaining=2 "
-        "reruns=0 n_jobs=1",
+        "learning_rate  2 trials to run, 1 at a time, study phasesweep_starter::learning_rate",
         "GPU isolation disabled by gpu_policy='none'.",
         "DRY RUN phase=learning_rate would launch 2 trials",
         "DRY RUN example command (placeholders until 'depth' publishes a winner: model.n_layers):",

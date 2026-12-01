@@ -59,7 +59,6 @@ from phasesweep.engine.phase import (
     _replay_met_target,
     _winner_completion,
 )
-from phasesweep.engine.progress import _log_phase_header
 from phasesweep.engine.reread import AdoptionPlan, plan_adoption
 from phasesweep.engine.selection import PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, Winner, _recorded_identity
@@ -74,7 +73,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_schema,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
-from phasesweep.run_report import rerun_clause
+from phasesweep.run_report import phase_start, rerun_clause
 from phasesweep.runtime.commands import render_command
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.json import JsonObject
@@ -444,13 +443,15 @@ def _preview_phase(
             )
             return _replayed_phase_preview(phase, inherited_winners, resumed)
         resume = resumed
-    _log_phase_header(
-        phase,
-        study_name,
-        finished=finished,
-        remaining=remaining,
-        reruns=reruns,
-        logger=log,
+    log.info(
+        phase_start(
+            experiment,
+            phase,
+            finished=finished,
+            remaining=remaining,
+            reruns=reruns,
+            study=study_name,
+        )
     )
     if recorded is None:
         warn_dry_run(
@@ -649,13 +650,15 @@ def _preview_adoption(
         GpuPool.for_phase(phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"))
     if low == high_or_unknown:
         reruns = min(low, _pending_rerun_count(study, phase))
-        _log_phase_header(
-            phase,
-            study_name,
-            finished=finished,
-            remaining=max(0, phase.n_trials - finished),
-            reruns=reruns,
-            logger=log,
+        log.info(
+            phase_start(
+                experiment,
+                phase,
+                finished=finished,
+                remaining=max(0, phase.n_trials - finished),
+                reruns=reruns,
+                study=study_name,
+            )
         )
         return _preview_launches(experiment, phase, inherited_winners, low, reruns)
     if low > 0:

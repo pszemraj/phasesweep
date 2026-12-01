@@ -1305,7 +1305,9 @@ def _run_phase(
     remaining = max(0, phase.n_trials - finished)
     reruns = _pending_rerun_count(study, phase)
     report.info(
-        phase_start(experiment, phase, finished=finished, remaining=remaining, reruns=reruns)
+        phase_start(
+            experiment, phase, finished=finished, remaining=remaining, reruns=reruns, study=None
+        )
     )
 
     if remaining == 0:

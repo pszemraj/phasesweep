@@ -1,8 +1,7 @@
 """Engine progress lines and process-scoped warnings.
 
 A live phase reports one rerun line per rerun, and per trial a line as its trainer starts and
-one as it finishes; recovery reports the trials it settles as trial lines marked recovered. A
-dry run previews its phases with the plain ``phase=… study=…`` header on the same report channel.
+one as it finishes; recovery reports the trials it settles as trial lines marked recovered.
 """
 
 from __future__ import annotations
@@ -58,36 +57,6 @@ def _warn_deferred_extraction(
             "Trial %d in phase %s finished training, but its result was not extracted and is lost."
         )
     _warn_once(log, ("deferred-extraction", attempt_id), message, trial_number, phase_name)
-
-
-def _log_phase_header(
-    phase: Phase,
-    study_name: str,
-    *,
-    finished: int,
-    remaining: int,
-    reruns: int,
-    logger: logging.Logger,
-) -> None:
-    """Log the line that opens a phase's preview in a dry run.
-
-    :param Phase phase: The phase about to run or replay.
-    :param str study_name: Its Optuna study name.
-    :param int finished: Trials that count toward its target.
-    :param int remaining: Trials still needed to reach ``phase.n_trials``.
-    :param int reruns: Reruns it schedules, for interrupted trials and for the failed grid
-        cells a raised ``n_trials`` retries.
-    :param logging.Logger logger: The dry run's report channel.
-    """
-    logger.info(
-        "phase=%s study=%s finished=%d remaining=%d reruns=%d n_jobs=%d",
-        phase.name,
-        study_name,
-        finished,
-        remaining,
-        reruns,
-        phase.n_jobs,
-    )
 
 
 def _repeat_split(

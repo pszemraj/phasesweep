@@ -56,8 +56,10 @@ from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.models import JsonExtractor
+from phasesweep.run_report import ProgressLine
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
+from phasesweep.runtime.terminal import plural
 from tests.conftest import (
     addressed_phase_study,
     bounded_metric,
@@ -194,9 +196,10 @@ def _terminal_trials(experiment: Experiment, phase: str) -> int:
 def _lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     """Return the dry run's per-phase count lines, launch sentences and read warnings."""
     return [
-        message
-        for message in (record.getMessage() for record in caplog.records)
-        if message.startswith(("phase=", "DRY RUN phase=", "DRY RUN warning: phase="))
+        record.getMessage()
+        for record in caplog.records
+        if isinstance(record.msg, ProgressLine)
+        or record.getMessage().startswith(("DRY RUN phase=", "DRY RUN warning: phase="))
     ]
 
 
@@ -262,10 +265,11 @@ def test_finished_phase_previews_a_replay_and_hands_its_child_the_real_winner(
     )
 
     assert _preview(appended, tmp_path, caplog) == [
-        f"phase=a study={study_name(appended, 'a')} finished=3 remaining=0 reruns=0 n_jobs=1",
+        "a  nothing to run, 3 trials already finished, replaying the recorded result, "
+        f"study {study_name(appended, 'a')}",
         "DRY RUN phase=a target met (3 of 3 trials recorded): would replay its existing "
         "result and launch no trials",
-        f"phase=b study={addressed} finished=0 remaining=2 reruns=0 n_jobs=1",
+        f"b  2 trials to run, 1 at a time, study {addressed}",
         "DRY RUN phase=b would launch 2 trials",
     ]
     (command,) = _commands(caplog)
@@ -286,7 +290,7 @@ def test_raised_target_previews_only_the_trials_it_adds(
     raised = _persistent(tmp_path, _phase("a", 4))
 
     assert _preview(raised, tmp_path, caplog) == [
-        f"phase=a study={study_name(raised, 'a')} finished=2 remaining=2 reruns=0 n_jobs=1",
+        f"a  2 trials to run, 1 at a time, 2 already finished, study {study_name(raised, 'a')}",
         "DRY RUN phase=a would launch 2 trials",
     ]
 
@@ -312,7 +316,7 @@ def test_aborted_phase_is_refused_at_its_target_and_previews_a_raised_one(
 
     raised = attempt(6)
     assert _preview(raised, tmp_path, caplog) == [
-        f"phase=a study={study_name(raised, 'a')} finished=2 remaining=4 reruns=0 n_jobs=1",
+        f"a  4 trials to run, 1 at a time, 2 already finished, study {study_name(raised, 'a')}",
         "DRY RUN phase=a would launch 4 trials",
     ]
     assert len(calls.read_text().splitlines()) == 2
@@ -434,8 +438,8 @@ def test_dry_run_counts_a_failed_attempt_as_spent(
     _record(experiment, "a", _STATE.COMPLETE, _STATE.FAIL, target=target)
 
     assert _preview(experiment, tmp_path, caplog) == [
-        f"phase=a study={study_name(experiment, 'a')} finished=2 remaining={remaining} reruns=0 "
-        "n_jobs=1",
+        f"a  {plural(remaining, 'trial')} to run, 1 at a time, 2 already finished, "
+        f"study {study_name(experiment, 'a')}",
         expected_launch,
     ]
 
@@ -448,11 +452,12 @@ def test_running_attempt_is_noted_and_its_phase_previews_after_recovery(
     _record(experiment, "a", _STATE.COMPLETE, _STATE.RUNNING, target=2, running_outcome="failure")
 
     assert _preview(experiment, tmp_path, caplog) == [
-        f"phase=a study={study_name(experiment, 'a')} finished=2 remaining=0 reruns=0 n_jobs=1",
+        "a  nothing to run, 2 trials already finished, replaying the recorded result, "
+        f"study {study_name(experiment, 'a')}",
         _RUNNING_WARNING.format(name="a"),
         "DRY RUN phase=a target met (2 of 2 trials recorded): would replay its existing "
         "result and launch no trials",
-        "phase=b study=t::b finished=0 remaining=2 reruns=0 n_jobs=1",
+        "b  2 trials to run, 1 at a time, study t::b",
         "DRY RUN phase=b would launch 2 trials",
     ]
     (command,) = _commands(caplog)
@@ -550,7 +555,7 @@ def test_dry_run_labels_the_warning_that_it_could_not_check_for_an_active_run(
             _STATE.RUNNING,
             2,
             [
-                "finished=1 remaining=1 reruns=1 n_jobs=1",
+                "1 trial to run, 1 of them a rerun, 1 at a time, 1 already finished",
                 _RUNNING_WARNING.format(name="a"),
                 "DRY RUN phase=a would launch 1 trial, 1 of them a rerun",
             ],
@@ -560,7 +565,7 @@ def test_dry_run_labels_the_warning_that_it_could_not_check_for_an_active_run(
             _STATE.FAIL,
             3,
             [
-                "finished=1 remaining=2 reruns=1 n_jobs=1",
+                "2 trials to run, 1 of them a rerun, 1 at a time, 1 already finished",
                 "DRY RUN phase=a would launch 2 trials, 1 of them a rerun",
             ],
             id="interrupted",
@@ -581,7 +586,7 @@ def test_interrupted_attempts_preview_as_reruns(
     )
 
     counts, *rest = expected_lines
-    expected = [f"phase=a study={study_name(experiment, 'a')} {counts}", *rest]
+    expected = [f"a  {counts}, study {study_name(experiment, 'a')}", *rest]
     assert _preview(experiment, tmp_path, caplog) == expected
 
 
@@ -694,9 +699,9 @@ def test_fresh_experiment_previews_every_phase_as_before(
     )
 
     assert _preview(experiment, tmp_path, caplog) == [
-        f"phase=a study={study_name(experiment, 'a')} finished=0 remaining=3 reruns=0 n_jobs=1",
+        f"a  3 trials to run, 1 at a time, study {study_name(experiment, 'a')}",
         "DRY RUN phase=a would launch 3 trials",
-        "phase=b study=t::b finished=0 remaining=2 reruns=0 n_jobs=1",
+        "b  2 trials to run, 1 at a time, study t::b",
         "DRY RUN phase=b would launch 2 trials",
     ]
     assert not (tmp_path / "studies.journal").exists()
@@ -726,10 +731,10 @@ def test_unreadable_trial_data_previews_a_fresh_phase_and_says_so(
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert warnings[0].startswith(_LEDGER_REFUSED)
     assert _lines(caplog) == [
-        "phase=a study=t::a finished=0 remaining=2 reruns=0 n_jobs=1",
+        "a  2 trials to run, 1 at a time, study t::a",
         _UNREADABLE.format(name="a"),
         "DRY RUN phase=a would launch 2 trials",
-        "phase=b study=t::b finished=0 remaining=2 reruns=0 n_jobs=1",
+        "b  2 trials to run, 1 at a time, study t::b",
         _UNREADABLE.format(name="b"),
         "DRY RUN phase=b would launch 2 trials",
     ]
@@ -950,7 +955,7 @@ def test_empty_unstamped_study_previews_as_a_fresh_phase(
     )
 
     assert _preview(experiment, tmp_path, caplog) == [
-        f"phase=a study={study_name(experiment, 'a')} finished=0 remaining=2 reruns=0 n_jobs=1",
+        f"a  2 trials to run, 1 at a time, study {study_name(experiment, 'a')}",
         "DRY RUN phase=a would launch 2 trials",
     ]
 
