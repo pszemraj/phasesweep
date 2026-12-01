@@ -107,12 +107,11 @@ def _frozen_result_payload(snapshot: RunResultSnapshot) -> dict[str, object]:
     """Render a validated frozen snapshot through the result boundary."""
     return winners_payload(
         "t",
+        snapshot.status,
         snapshot.winners,
-        metric=snapshot.status.metric,
-        declared_phases=snapshot.status.result_phase_plan,
         result_source="frozen_run_snapshot",
-        publication_integrity=snapshot.status.publication_integrity,
-        current_generation_id=snapshot.status.current_generation_id,
+        run_id=None,
+        visible_params="none",
     )
 
 

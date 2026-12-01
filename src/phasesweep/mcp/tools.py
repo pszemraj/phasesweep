@@ -776,14 +776,10 @@ class PhaseSweepMCP:
         status = read.status
         result = winners_payload(
             read.handle.experiment_id,
+            status,
             read.winners,
-            metric=status.metric,
-            declared_phases=list(status.result_phase_plan),
             result_source=read.source,
-            publication_integrity=status.publication_integrity,
-            current_generation_id=status.current_generation_id,
             run_id=run_id,
-            represented_generation_id=status.represented_generation_id,
             visible_params=(
                 "none"
                 if read.entry is None
@@ -791,8 +787,6 @@ class PhaseSweepMCP:
                     read.handle.visible_params_at_launch, read.entry.visible_params
                 )
             ),
-            result_context=status.result_context,
-            published_config_matches_current=status.published_config_matches_current,
         )
         result["failure"] = response_failure(
             self._runs,

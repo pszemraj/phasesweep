@@ -5,15 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Literal, TypeAlias
 
-from phasesweep.engine.read import ResultContext
 from phasesweep.engine.state import FINISHED_TRIAL_STATES, TRIAL_STATE_NAMES
 from phasesweep.mcp.registry import VisibleParamsPolicy
-from phasesweep.mcp.snapshots import (
-    McpPublicationState,
-    MetricSnapshot,
-    StatusSnapshot,
-    WinnerSnapshot,
-)
+from phasesweep.mcp.snapshots import StatusSnapshot, WinnerSnapshot
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object
 
 ResultSource: TypeAlias = Literal[
@@ -86,18 +80,12 @@ def _run_wrote_generation(
 
 def winners_payload(
     experiment_id: str,
+    status: StatusSnapshot,
     views: Sequence[WinnerSnapshot],
     *,
-    metric: MetricSnapshot,
-    declared_phases: list[str],
     result_source: ResultSource,
-    publication_integrity: McpPublicationState,
-    current_generation_id: str | None,
-    run_id: str | None = None,
-    represented_generation_id: str | None = None,
-    visible_params: VisibleParamsPolicy = "none",
-    result_context: ResultContext = "current_config",
-    published_config_matches_current: bool | None = None,
+    run_id: str | None,
+    visible_params: VisibleParamsPolicy,
 ) -> JsonObject:
     """Build the ``get_run_results`` payload from live or frozen winners.
 
@@ -105,27 +93,17 @@ def winners_payload(
     values and inherited values.
 
     :param str experiment_id: Catalog id whose winners are being returned.
+    :param StatusSnapshot status: Status of the represented generation, live or frozen.
     :param Sequence[WinnerSnapshot] views: Live winners projected by
         :func:`phasesweep.mcp.snapshots.run_result_snapshot`, or the frozen ones.
-    :param MetricSnapshot metric: Optimization metric and objective-evidence
-        kind the represented generation recorded.
-    :param list[str] declared_phases: Phase plan the represented generation
-        published under, in execution order.
     :param ResultSource result_source: Whether results came from current shared
         state or a frozen terminal run snapshot.
-    :param McpPublicationState publication_integrity: Last-success validation verdict,
-        or ``unknown`` when the terminal snapshot is unavailable.
-    :param str | None current_generation_id: Current generation the result facts record,
-        which names ``run_id`` only when that run wrote its own generation.
-    :param str | None run_id: Run id represented by a frozen snapshot, if any.
-    :param str | None represented_generation_id: Generation whose results are being represented.
+    :param str | None run_id: Queried run, or ``None`` when no run is queried.
     :param VisibleParamsPolicy visible_params: Catalog policy for sampled param values.
-    :param ResultContext result_context: Source of the metric and phase plan:
-        represented generation, or current config when nothing is published.
-    :param bool | None published_config_matches_current: Represented/current config
-        fingerprint agreement, or ``None`` when undeterminable.
     :return JsonObject: MCP-safe winners payload.
     """
+    represented_generation_id = status.represented_generation_id
+    declared_phases = status.result_phase_plan
     winner_phases = {view.phase for view in views}
     missing_phases: list[JsonValue] = [
         phase for phase in declared_phases if phase not in winner_phases
@@ -194,11 +172,13 @@ def winners_payload(
         "run_id": run_id,
         "result_source": result_source,
         "represented_generation_id": represented_generation_id,
-        "run_wrote_generation": _run_wrote_generation(result_source, current_generation_id, run_id),
-        "publication_integrity": publication_integrity,
-        "result_context": result_context,
-        "published_config_matches_current": published_config_matches_current,
-        "metric": metric.model_dump(mode="json"),
+        "run_wrote_generation": _run_wrote_generation(
+            result_source, status.current_generation_id, run_id
+        ),
+        "publication_integrity": status.publication_integrity,
+        "result_context": status.result_context,
+        "published_config_matches_current": status.published_config_matches_current,
+        "metric": status.metric.model_dump(mode="json"),
         "declared_phase_count": len(declared_phases),
         "winner_count": len(views),
         "missing_phases": missing_phases,

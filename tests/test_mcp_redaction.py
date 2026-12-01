@@ -14,7 +14,7 @@ from phasesweep.config.models import Metric
 from phasesweep.config.search import FloatParam
 from phasesweep.engine.confound import _confound_summary
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.read import PhaseWinnerView, read_status
+from phasesweep.engine.read import PhaseWinnerView, ResultContext, read_status
 from phasesweep.engine.repeats import RepeatsSummary
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.selection import NoFeasibleTrialError
@@ -29,6 +29,7 @@ from phasesweep.mcp.registry import VisibleParamsPolicy
 from phasesweep.mcp.snapshots import (
     MetricSnapshot,
     ObjectiveEvidenceSnapshot,
+    StatusSnapshot,
     WinnerSnapshot,
     capture_result_snapshot,
     run_result_snapshot,
@@ -54,6 +55,28 @@ from tests.mcp_helpers import (
 _METRIC = MetricSnapshot(
     name="loss", goal="minimize", objective_evidence=ObjectiveEvidenceSnapshot(kind="json")
 )
+
+
+def _status(
+    result_phase_plan: list[str],
+    *,
+    current_generation_id: str | None = None,
+    represented_generation_id: str | None = None,
+    result_context: ResultContext = "current_config",
+    published_config_matches_current: bool | None = None,
+) -> StatusSnapshot:
+    """Build a status with no phase counts, as the winners payload reads it."""
+    return StatusSnapshot(
+        current_generation_id=current_generation_id,
+        represented_generation_id=represented_generation_id,
+        publication_integrity="ok",
+        metric=_METRIC,
+        phases=[],
+        summary_present=False,
+        result_context=result_context,
+        published_config_matches_current=published_config_matches_current,
+        result_phase_plan=result_phase_plan,
+    )
 
 
 def _winner(view: PhaseWinnerView) -> WinnerSnapshot:
@@ -91,12 +114,10 @@ def _winners_payload(
 ) -> dict[str, object]:
     return winners_payload(
         experiment_id,
+        _status(["p"]),
         [_winner(view) for view in views],
-        metric=_METRIC,
-        declared_phases=["p"],
         result_source="current_shared_study",
-        publication_integrity="ok",
-        current_generation_id=None,
+        run_id=None,
         visible_params=visible_params,
     )
 
@@ -340,6 +361,13 @@ def test_visible_params_intersection_never_broadens_either_policy(
 def test_winners_payload_computes_phase_completeness_and_provenance() -> None:
     payload = winners_payload(
         "exp",
+        _status(
+            ["p1", "p2"],
+            current_generation_id="generation-new",
+            represented_generation_id="generation-new",
+            result_context="represented_generation",
+            published_config_matches_current=False,
+        ),
         [
             _winner(
                 PhaseWinnerView(
@@ -360,15 +388,9 @@ def test_winners_payload_computes_phase_completeness_and_provenance() -> None:
                 )
             )
         ],
-        metric=_METRIC,
-        declared_phases=["p1", "p2"],
         result_source="frozen_run_snapshot",
-        publication_integrity="ok",
-        current_generation_id="generation-new",
         run_id="exp-run",
-        represented_generation_id="generation-new",
-        result_context="represented_generation",
-        published_config_matches_current=False,
+        visible_params="none",
     )
 
     assert payload["run_id"] == "exp-run"
@@ -397,6 +419,11 @@ def test_winners_payload_exposes_observed_values() -> None:
     )
     payload = winners_payload(
         "exp",
+        _status(
+            ["p1", "p2"],
+            current_generation_id="generation-1",
+            represented_generation_id="generation-1",
+        ),
         [
             _winner(
                 PhaseWinnerView(
@@ -405,13 +432,9 @@ def test_winners_payload_exposes_observed_values() -> None:
             ),
             _winner(PhaseWinnerView("p2", 3, 0.2, {}, {}, None, False, source=source)),
         ],
-        metric=_METRIC,
-        declared_phases=["p1", "p2"],
         result_source="frozen_run_snapshot",
-        publication_integrity="ok",
-        current_generation_id="generation-1",
         run_id="exp-run",
-        represented_generation_id="generation-1",
+        visible_params="none",
     )
 
     assert [phase["observed"] for phase in payload["phases"]] == [{"peak": 7.5}, {}]
@@ -438,6 +461,11 @@ def test_winner_payload_exposes_repeats_spread_but_not_repeat_key() -> None:
     }
     payload = winners_payload(
         "exp",
+        _status(
+            ["p1"],
+            current_generation_id="generation-1",
+            represented_generation_id="generation-1",
+        ),
         [
             _winner(
                 PhaseWinnerView(
@@ -453,13 +481,9 @@ def test_winner_payload_exposes_repeats_spread_but_not_repeat_key() -> None:
                 )
             )
         ],
-        metric=_METRIC,
-        declared_phases=["p1"],
         result_source="frozen_run_snapshot",
-        publication_integrity="ok",
-        current_generation_id="generation-1",
         run_id="exp-run",
-        represented_generation_id="generation-1",
+        visible_params="none",
     )
 
     (phase,) = payload["phases"]
@@ -564,16 +588,3 @@ def test_the_delivery_remedy_counts_records_and_run_creations_apart(tmp_path: Pa
         "MLflow: 1 unconfirmed run creation pending for this run; "
     )
     assert (running["pending"], running["remedy"]) == (3, None)
-
-
-def test_winners_payload_defaults_claim_no_historical_provenance() -> None:
-    """An undisclosed provenance reads as unknown, never as "no drift".
-
-    The defaults exist for callers that have no represented generation to
-    describe (nothing published), so they must not assert that the current
-    config produced the result or that it still matches.
-    """
-    payload = _winners_payload("exp", [])
-
-    assert payload["result_context"] == "current_config"
-    assert payload["published_config_matches_current"] is None
