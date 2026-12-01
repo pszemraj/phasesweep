@@ -153,10 +153,7 @@ class _LockPolicy:
 def require_supported_runtime() -> None:
     """Require Linux or macOS process and filesystem primitives.
 
-    This is the filesystem platform check. Everything below it may use POSIX
-    primitives (``fcntl``, ``os.killpg``, ``os.O_NOFOLLOW``, ``signal.pthread_sigmask``)
-    without a per-call fallback; ``fcntl`` is imported after the gate so that
-    importing this module still works elsewhere.
+    ``fcntl`` is imported after this gate so that importing the module still works elsewhere.
 
     :raises PlatformCapabilityError: The host is neither Linux nor macOS.
     """
@@ -179,13 +176,8 @@ def xdg_home(variable: str, fallback: Path) -> Path:
 def phasesweep_home() -> Path | None:
     """Return the validated private root override, creating a missing one owner-only.
 
-    A missing directory, and any missing parent of it, is created with mode
-    ``0700``. An existing directory must already be owner-only, and no
-    component of the path may be a symlink.
-
     :return Path | None: Private root, or None when unset.
-    :raises UnsafePrivatePathError: The override is relative, has a symlinked
-        component, or names an existing directory that is not owner-only.
+    :raises UnsafePrivatePathError: The override is relative, symlinked, or not owner-only.
     """
     override = os.environ.get("PHASESWEEP_HOME")
     if not override:
@@ -202,19 +194,12 @@ def phasesweep_home() -> Path | None:
 def lock_dir(*, create: bool = True) -> Path:
     """Return the validated same-host phasesweep lock directory.
 
-    The default is ``.cache/phasesweep/locks`` under the effective user's
-    account home, independent of environment-based state/cache placement.
-    ``PHASESWEEP_LOCK_DIR`` selects an existing operator-provisioned directory
-    and is never created or chmodded by phasesweep.
-    macOS's root-owned ``/var`` and ``/tmp`` aliases resolve before the
-    no-symlink walk; operator-controlled path components still cannot be links.
+    ``PHASESWEEP_LOCK_DIR`` selects an operator-provisioned directory that is never created or
+    chmodded; the default lives under the OS account home so every shell of one user contends.
 
     :param bool create: Provision a missing default directory; false for read-only probes.
     :return Path: Directory used for host-local lock files.
-    :raises UnsafeLockPathError: ``PHASESWEEP_LOCK_DIR`` is relative, missing,
-        contains a symlinked component, or fails the private/shared
-        ownership-and-mode check; the OS account has no absolute home; or
-        the default lock directory fails the owner-only checks; or the OS refuses access.
+    :raises UnsafeLockPathError: The override or default directory is missing or unsafe.
     :raises PlatformCapabilityError: The host is neither Linux nor macOS.
     """
     override = os.environ.get(_LOCK_DIR_ENV)
@@ -273,12 +258,11 @@ def lock_dir(*, create: bool = True) -> Path:
 
 
 def _open_lock_dir(path: Path) -> tuple[int, _LockPolicy]:
-    """Open a lock directory and classify it as private (``0700``, ours) or shared (``03770``, root's).
+    """Open a lock directory and classify it as private (``0700``) or shared (``03770``).
 
     :param Path path: Lock directory to open.
     :return tuple[int, _LockPolicy]: Open descriptor, which the caller closes, and its policy.
-    :raises UnsafeLockPathError: ``path`` is missing, has a symlinked component, or fits
-        neither policy.
+    :raises UnsafeLockPathError: ``path`` is missing, symlinked, or fits neither policy.
     """
     name = f"Lock directory {_lock_dir_name(path)}"
     try:
@@ -452,17 +436,10 @@ def fsync_directory(path: Path) -> None:
 def absolute_path(path: Path) -> Path:
     """Return a lexical absolute path without resolving symlinks.
 
-    Anchors a relative path at the current working directory, then collapses
-    ``.`` and ``..`` components purely by name, matching
-    :func:`posixpath.normpath`. This must not touch the filesystem: callers
-    such as :func:`open_directory_fd` walk the resulting components with
-    ``O_NOFOLLOW`` specifically to detect symlinks, so resolving them here
-    would defeat that check.
+    Resolving symlinks here would defeat the ``O_NOFOLLOW`` walk in :func:`open_directory_fd`.
 
-    :param Path path: Candidate path, absolute or relative to the current
-        working directory.
-    :return Path: Absolute path with ``.`` and ``..`` components collapsed
-        lexically; a ``..`` above the root stays at the root.
+    :param Path path: Candidate path, absolute or relative to the current working directory.
+    :return Path: Absolute path with ``.`` and ``..`` collapsed; ``..`` above the root stays there.
     """
     anchored = path if path.is_absolute() else Path.cwd() / path
     collapsed: list[str] = []
@@ -482,9 +459,7 @@ def leaf_name(path: Path) -> str:
 
     :param Path path: Path whose final component is extracted.
     :return str: The final path component (``path.name``).
-    :raises UnsafePrivatePathError: If the final component is empty, ``"."``,
-        or ``".."`` — none of which name a single, unambiguous filesystem
-        entry safe to open relative to a parent directory descriptor.
+    :raises UnsafePrivatePathError: The final component is empty, ``"."`` or ``".."``.
     """
     leaf = path.name
     if leaf in {"", ".", ".."}:
@@ -495,7 +470,7 @@ def leaf_name(path: Path) -> str:
 def _require_private(path: Path, info: os.stat_result, *, directory: bool) -> None:
     """Refuse an entry that is not ours with mode ``0700`` (directory) or ``0600`` (file).
 
-    A private file must also be a regular file with one link, so no other path reaches it.
+    A private file must be a regular file with one link, so no other path reaches it.
 
     :param Path path: The entry, for the message.
     :param os.stat_result info: Metadata of the open entry.
@@ -527,7 +502,7 @@ def open_directory_fd(
     private_final: bool,
     umask_created_dirs: bool = False,
 ) -> int:
-    """Open a directory by a descriptor-relative walk that refuses symlinks and swapped components.
+    """Open a directory by a descriptor-relative walk that refuses symlinks and swapped parts.
 
     Shutdown signals stay deferred while descriptors change hands.
 
@@ -537,8 +512,7 @@ def open_directory_fd(
     :param bool umask_created_dirs: Create components with mode ``0777`` under the umask.
     :return int: Descriptor of the final directory, which the caller closes.
     :raises FileNotFoundError: A component is missing and ``create`` is false.
-    :raises UnsafePrivatePathError: The path is the root, a component is not a real
-        directory or changed while opened, or the final directory is not private.
+    :raises UnsafePrivatePathError: The path is the root, unsafe or swapped, or not private.
     """
     from phasesweep.runtime.shutdown import defer_shutdown_signals
 
@@ -616,8 +590,7 @@ def read_private_text_at(parent_fd: int, leaf: str, path: Path) -> str:
     :param str leaf: Single filename to open relative to ``parent_fd``.
     :param Path path: Display path used in validation errors.
     :return str: Complete UTF-8 contents of the validated owner-only file.
-    :raises UnsafePrivatePathError: The name is unsafe or the entry is not a
-        private, unshared regular file.
+    :raises UnsafePrivatePathError: The name is unsafe or the entry is not a private file.
     """
     if leaf != leaf_name(Path(leaf)):
         raise UnsafePrivatePathError(f"Private file {path} has an unsafe filename.")
@@ -654,8 +627,7 @@ def read_bytes_below(path: Path, *, root: Path) -> bytes:
 
     :param Path path: File to read.
     :param Path root: Artifact-tree directory that must lexically contain ``path``.
-    :raises OSError: If ``path`` escapes ``root``, any traversed component is a
-        symlink, or the file cannot be read.
+    :raises OSError: ``path`` escapes ``root``, a component is a symlink, or reading fails.
     :return bytes: Exact file contents.
     """
     try:
@@ -821,19 +793,14 @@ def _private_atomic_writer(
 ) -> Iterator[IO[str]]:
     """Stage private UTF-8 text and atomically replace a validated destination.
 
-    The file remains ``0600`` regardless of directory policy. Replacement is relative
-    to the validated parent descriptor; prepublication failures remove staging without
-    changing the destination. Directory fsync follows the selected failure policy.
+    The file stays ``0600`` whatever the directory policy, and an existing destination must be
+    a private regular file.
 
     :param Path path: Destination path to replace.
-    :param bool require_private_dir: Whether the destination directory must
-        itself be owner-only, as in lock and MCP state namespaces. ``False``
-        permits the operator-trusted experiment artifact tree. In either case,
-        an existing destination must be a private, unshared regular file.
+    :param bool require_private_dir: Require an owner-only destination directory.
     :param bool strict_dir_fsync: Raise on directory-fsync failure after replacement.
     :raises OSError: Staging or replacement failed, or strict directory fsync failed.
-    :return Iterator[IO[str]]: Writable text handle on the temporary file,
-        open for the caller to populate before the atomic replace.
+    :return Iterator[IO[str]]: Writable handle on the staging file, replaced on clean exit.
     """
     parent_fd = open_directory_fd(
         path.parent,
@@ -876,11 +843,9 @@ def private_atomic_write_text(
 
     :param Path path: Destination path to replace.
     :param str text: Text to write.
-    :param bool require_private_dir: Whether the destination directory must be
-        owner-only too; pass ``False`` to write an owner-only file into an
-        operator-trusted directory such as a trial directory.
+    :param bool require_private_dir: Require an owner-only destination directory.
     :param bool strict_dir_fsync: Raise on directory-fsync failure after replacement.
-    :raises OSError: Writing failed; a strict directory-fsync failure leaves the replacement published.
+    :raises OSError: Writing failed, or strict fsync failed after the replacement was published.
     """
     with _private_atomic_writer(
         path, require_private_dir=require_private_dir, strict_dir_fsync=strict_dir_fsync
@@ -892,8 +857,7 @@ def private_atomic_write_text(
 def atomic_text_writer(path: Path, *, newline: str | None = None) -> Iterator[IO[str]]:
     """Write text through a same-directory stage and atomically replace ``path``.
 
-    Create missing parent directories. New files use ``0666`` masked by umask;
-    replacements preserve the destination's mode.
+    New files use ``0666`` masked by umask; replacements preserve the destination's mode.
 
     :param Path path: Destination path that should be replaced atomically.
     :param str | None newline: Newline handling passed to the text-mode wrapper.
@@ -942,19 +906,14 @@ def atomic_create_text(
 ) -> bool:
     """Stage, optionally validate, and exclusively publish UTF-8 text.
 
-    A hard link publishes the complete fsynced stage, which is then removed.
-    Files use ``0666`` masked by umask; directory fsync is best-effort.
+    A hard link publishes the complete fsynced stage, so a reader never sees partial text.
 
     :param Path path: Destination that must not already exist.
     :param str text: Complete UTF-8 text to publish.
-    :param Callable[[Path], object] | None validate: Optional callable run on
-        the staged file before publication; may raise to refuse the write.
-    :return bool: True when published, or False if another writer already
-        holds ``path``.
-    :raises FileExistsError: If ten randomized staging names beside ``path``
-        all collide.
-    :raises OSError: If the staged file cannot be written, or ``validate``
-        or the hard link otherwise fails.
+    :param Callable[[Path], object] | None validate: Run on the staged file; may raise to refuse.
+    :return bool: True when published, False if another writer already holds ``path``.
+    :raises FileExistsError: Ten randomized staging names beside ``path`` all collide.
+    :raises OSError: Staging, ``validate`` or the hard link fails.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     staged: Path | None = None
@@ -1021,8 +980,7 @@ def local_storage_url(path: Path) -> str:
     """Encode an absolute journal filename as a local URI URL.
 
     :param Path path: Journal filename.
-    :return str: Absolute ``journal:///`` URL preserving reserved characters
-        in the filename.
+    :return str: Absolute ``journal:///`` URL preserving reserved characters in the filename.
     """
     return f"journal:///file:{quote(str(path.resolve()), safe='/')}?uri=true"
 
@@ -1030,22 +988,10 @@ def local_storage_url(path: Path) -> str:
 def file_url_path(storage: str) -> str:
     """Return the filesystem path component of a phasesweep file-style URL.
 
-    This file-style URL grammar uses three slashes for relative paths and
-    four for absolute POSIX paths (the fourth slash is the root ``/``). We
-    must preserve that distinction; ``lstrip("/")`` would destroy absolute
-    paths.
+    Three slashes mark a relative path and four an absolute one, so slashes are not stripped.
 
-    Supported forms::
-
-        journal:///relative.journal         -> relative.journal
-        journal:///relative.journal?x=1     -> relative.journal
-        journal:////tmp/absolute.journal    -> /tmp/absolute.journal
-        journal:///file:/tmp/a%3Fb?uri=true -> /tmp/a?b
-
-    :param str storage: A file-style storage URL whose scheme is already known to be file-based
-        (``journal``).
-    :return str: The bare filesystem path, without the scheme or leading slashes that belong
-        to URL grammar.
+    :param str storage: A journal storage URL.
+    :return str: The bare filesystem path, without the scheme or URL-grammar slashes.
     """
     scheme, rest = storage.split(":", 1)
 
@@ -1080,8 +1026,7 @@ def file_url_path(storage: str) -> str:
 def journal_file_path(storage: str) -> Path:
     """Resolve a file-backed journal URL to its canonical path.
 
-    Anchor a relative path at the current working directory and resolve symlinks so
-    storage and repair locks address the same journal.
+    Symlinks are resolved so storage and repair locks address the same journal.
 
     :param str storage: Journal storage URL, including escaped ``file:`` forms.
     :raises ValueError: ``storage`` does not name a journal file.
@@ -1096,13 +1041,10 @@ def journal_file_path(storage: str) -> Path:
 def storage_recovery_locator(storage: str | None) -> str | None:
     """Freeze a storage URL for later recovery from a different working directory.
 
-    Relative journal paths are invocation-relative. Active-attempt recovery
-    can happen after the caller changes directories, so the durable locator
-    must resolve those paths while the attempt is registered.
+    Recovery can run from another working directory, so relative paths resolve at registration.
 
     :param str | None storage: Configured Optuna storage URL.
-    :return str | None: Operationally equivalent locator with file paths made
-        absolute, or ``None`` for in-memory storage.
+    :return str | None: Equivalent locator with absolute file paths, or ``None`` for in-memory.
     :raises ValueError: ``storage`` does not name a journal file.
     """
     if storage is None:
@@ -1111,16 +1053,12 @@ def storage_recovery_locator(storage: str | None) -> str | None:
 
 
 def canonical_storage_identity(storage: str | None) -> str | None:
-    """Stable same-host identity string for a storage URL.
+    """Return a stable same-host identity string for a storage URL.
 
-    JournalStorage is resolved to an absolute path so two configs that differ
-    only in relative vs. absolute spelling still collide on the lock file.
+    The journal path is absolute so relative and absolute spellings collide on one lock file.
 
-    :param str | None storage: An Optuna storage URL, or ``None`` for in-memory
-        storage.
-    :return str | None: The canonical identity string used to derive the
-        same-host storage lock path, or ``None`` for in-memory storage (no
-        shared backend to collide on).
+    :param str | None storage: An Optuna storage URL, or ``None`` for in-memory storage.
+    :return str | None: Identity string deriving the storage lock path, or ``None`` if in-memory.
     :raises ValueError: ``storage`` does not name a journal file.
     """
     if storage is None:
