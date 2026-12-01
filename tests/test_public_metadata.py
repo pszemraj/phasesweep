@@ -234,6 +234,20 @@ def test_root_facade_exports_definition_objects() -> None:
     }
     assert set(phasesweep.__all__) == expected.keys()
     assert all(getattr(phasesweep, name) is value for name, value in expected.items())
+    assert set(phasesweep.__all__) <= set(dir(phasesweep))
+
+
+def test_a_trainer_importing_report_objective_loads_neither_optuna_nor_pydantic() -> None:
+    """``from phasesweep import report_objective``, run once per trial, leaves the engine, Optuna and Pydantic unloaded."""
+    probe = (
+        "import sys\n"
+        "from phasesweep import report_objective\n"
+        "print(sorted(name for name in ('optuna', 'pydantic', 'phasesweep.engine') if name in sys.modules))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=30
+    )
+    assert result.stdout.strip() == "[]"
 
 
 def test_published_generation_metadata_never_exposes_configured_secrets(
