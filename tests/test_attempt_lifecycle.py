@@ -81,7 +81,11 @@ def test_a_crashed_stale_trial_settles_when_the_config_no_longer_has_its_phase(
     ],
 )
 def test_attempt_process_resolution_table(
-    state: str | None, cleanup_confirmed: bool | None, identity_exists: bool, resolution: str
+    tmp_path: Path,
+    state: str | None,
+    cleanup_confirmed: bool | None,
+    identity_exists: bool,
+    resolution: str,
 ) -> None:
     """Only proof that no process can remain skips the identity read; any identity file keeps it."""
     lifecycle = (
@@ -95,7 +99,9 @@ def test_attempt_process_resolution_table(
             duration_seconds=None,
         )
     )
-    assert _attempt_process_resolution(lifecycle, identity_exists=identity_exists) == resolution
+    if identity_exists:
+        (tmp_path / PROCESS_IDENTITY_FILE).write_text("")
+    assert _attempt_process_resolution(tmp_path, lifecycle) == resolution
 
 
 def test_read_attempt_lifecycle_rejects_unreadable_record(tmp_path: Path) -> None:

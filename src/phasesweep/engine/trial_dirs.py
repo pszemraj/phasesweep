@@ -39,7 +39,6 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUnc
 from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline
 from phasesweep.runtime.files import broken_symlink_detail
 from phasesweep.runtime.process import read_attempt_lifecycle
-from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 
 
 class ProducingAttempt(NamedTuple):
@@ -638,13 +637,7 @@ def _trial_dir_for_attempt(
                 lifecycle = None
             # Recovery's own rule for an attempt that needs no signal: a process identity is
             # one it would have to inspect or clean first.
-            settled = (
-                lifecycle is not None
-                and _attempt_process_resolution(
-                    lifecycle, identity_exists=(source_dir / PROCESS_IDENTITY_FILE).exists()
-                )
-                != "identity"
-            )
+            settled = _attempt_process_resolution(source_dir, lifecycle) != "identity"
         else:
             settled = False
         if not settled:
