@@ -216,11 +216,6 @@ def unreadable_objective_step(*, persistent: bool) -> str:
 OTHER_FORMAT_STEP = "Set a new `experiment` name, and a new ledger if `storage` names one."
 
 
-#: The step for a recorded result that stopped short at a timeout, on every surface that
-#: refuses to use it while ``allow_incomplete_on_timeout`` is off.
-ACCEPT_INCOMPLETE_STEP = "Set allow_incomplete_on_timeout: true to use the incomplete result."
-
-
 def as_sentence(text: object) -> str:
     """End recorded text as a sentence, so the text after it starts a new one.
 

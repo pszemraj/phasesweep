@@ -77,7 +77,6 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import _abort_record, _failure_policy_abort_record
 from phasesweep.engine.trial import EnvironmentIdentity
 from phasesweep.errors import (
-    ACCEPT_INCOMPLETE_STEP,
     OTHER_FORMAT_STEP,
     ForeignPidNamespaceError,
     OperatorAction,
@@ -1423,7 +1422,10 @@ ORIGIN_CASES = (
         trigger=_resume_over_incomplete_winner,
         raised=WinnerIntegrityError,
         action=OperatorAction.FIX_CONFIG,
-        message=ACCEPT_INCOMPLETE_STEP,
+        message=(
+            "to finish its interrupted trials, or set allow_incomplete_on_timeout: true to use "
+            "the incomplete result."
+        ),
     ),
     RoutingCase(
         id="ledger_directory_path_unusable",

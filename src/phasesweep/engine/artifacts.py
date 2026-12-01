@@ -41,7 +41,6 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import _describe_environment_changes
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import (
-    ACCEPT_INCOMPLETE_STEP,
     OperatorAction,
     PhaseSweepError,
     operator_step,
@@ -466,10 +465,18 @@ def _load_winner(
 
     completion = data["completion"]
     if completion.get("incomplete") is True and not phase.allow_incomplete_on_timeout:
+        # Without the opt-in, running the phase continues the work its deadline left
+        # (study_policy._at_accepted_partial_target), so that step leads.
+        finish = (
+            "finish its interrupted trials" if experiment.persistent else "run it again in full"
+        )
         raise WinnerIntegrityError(
             f"Winner file {path} records an incomplete result for skipped phase {phase.name!r}.",
             action=OperatorAction.FIX_CONFIG,
-            remediation=ACCEPT_INCOMPLETE_STEP,
+            remediation=(
+                f"Run from `{phase.name}` (`--from-phase {phase.name}`) to {finish}, or set "
+                "allow_incomplete_on_timeout: true to use the incomplete result."
+            ),
         )
 
     try:

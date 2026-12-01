@@ -25,7 +25,7 @@ from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import PHASE_DECISION_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
-from phasesweep.errors import ACCEPT_INCOMPLETE_STEP, PhaseSweepError
+from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import ObjectiveExtractor
 from phasesweep.runtime.json import JsonObject
@@ -226,7 +226,10 @@ def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(tmp_pat
             {},
             publication=_published_for_resume(current),
         )
-    assert refused.value.remediation == ACCEPT_INCOMPLETE_STEP
+    assert refused.value.remediation == (
+        "Run from `p` (`--from-phase p`) to run it again in full, or set "
+        "allow_incomplete_on_timeout: true to use the incomplete result."
+    )
 
 
 @pytest.mark.integration
