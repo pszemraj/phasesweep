@@ -243,24 +243,6 @@ def _resolve_catalog_relative_path(base: Path, path: Path, *, label: str) -> Pat
         return (base / path.expanduser()).resolve()
 
 
-def _resolve_existing_dir(base: Path, path: Path, *, label: str) -> Path:
-    """Resolve an operator path and require that it names an existing directory.
-
-    :param Path base: Directory containing the catalog file.
-    :param Path path: Operator-authored directory path.
-    :param str label: Operator-facing name for the path in validation errors.
-    :return Path: Absolute, resolved existing directory path.
-    :raises CatalogError: If the resolved path is not an existing directory.
-    """
-    resolved = _resolve_catalog_relative_path(base, path, label=label)
-    if not resolved.is_dir():
-        raise CatalogError(
-            f"{label} is not an existing directory: {resolved}",
-            suggestion="create that directory, or point the entry's cwd at an existing one",
-        )
-    return resolved
-
-
 def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> Path:
     """Resolve, initialize and probe the run-store directories.
 
@@ -277,7 +259,19 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
             with tempfile.NamedTemporaryFile(dir=directory):
                 pass
         if check_runs:
-            _check_run_inventory(store)
+            with store.launch_lock() as acquired:
+                if not acquired:
+                    raise CatalogError(
+                        "another MCP launch or recovery holds the launch lock",
+                        suggestion="Run this check again after the launch or recovery finishes.",
+                    )
+                blocking = {
+                    record
+                    for record in store.launch_inventory()[1]
+                    if record.run_id is None or not store.is_pre_spawn_orphan(record.run_id)
+                }
+            if blocking:
+                raise CatalogError(str(RunCapacityUnknownError(blocking)))
     except UnsupportedStateFormatError as exc:
         raise CatalogError(
             f"state_dir is not usable: {exc}", suggestion=FRESH_STATE_DIR_STEP
@@ -290,28 +284,6 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
             suggestion=_state_dir_remediation(resolved),
         ) from exc
     return resolved
-
-
-def _check_run_inventory(store: RunStore) -> None:
-    """Report unreadable records that a launch cannot clear automatically.
-
-    :param RunStore store: Initialized run store to check without removing records.
-    :raises CatalogError: The inventory is busy or has unreadable records that block launch.
-    """
-    with store.launch_lock() as acquired:
-        if not acquired:
-            raise CatalogError(
-                "another MCP launch or recovery holds the launch lock",
-                suggestion="Run this check again after the launch or recovery finishes.",
-            )
-        _, unreadable = store.launch_inventory()
-        blocking = {
-            record
-            for record in unreadable
-            if record.run_id is None or not store.is_pre_spawn_orphan(record.run_id)
-        }
-        if blocking:
-            raise CatalogError(str(RunCapacityUnknownError(blocking)))
 
 
 def _state_dir_remediation(state_dir: Path) -> str:
@@ -334,32 +306,6 @@ def _state_dir_remediation(state_dir: Path) -> str:
                 f"(found uid {info.st_uid} and mode {mode:04o})"
             )
     return "set state_dir to a writable directory path (owner-only; not a file or symlink)"
-
-
-def _require_persistent_storage(experiment_id: str, experiment: Experiment) -> None:
-    """Reject MCP configs whose study cannot outlive the process that runs it.
-
-    :param str experiment_id: Catalog id being validated, used in operator-facing errors.
-    :param Experiment experiment: Parsed experiment config registered for MCP access.
-    :raises CatalogError: If storage is absent or in-memory.
-    """
-    if not experiment.persistent:
-        raise CatalogError(
-            f"{experiment_id!r}: storage must be persistent",
-            suggestion="set storage: auto (a ledger at <workdir>/<experiment>/study.journal)",
-        )
-
-
-def _current_sha256(path: Path) -> str | None:
-    """Hash a file's current bytes to detect an edit.
-
-    :param Path path: File to hash.
-    :return str | None: Hex SHA-256 digest, or ``None`` when the file cannot be read.
-    """
-    try:
-        return file_sha256(path)
-    except OSError:
-        return None
 
 
 def _parse_catalog(catalog_path: Path) -> tuple[_Catalog, Path, str]:
@@ -403,11 +349,14 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
                 "resolves against the catalog's directory"
             ),
         )
-    cwd = _resolve_existing_dir(
-        base,
-        entry.cwd if entry.cwd is not None else cfg_path.parent,
-        label=f"{entry.id!r}: cwd",
+    cwd = _resolve_catalog_relative_path(
+        base, entry.cwd if entry.cwd is not None else cfg_path.parent, label=f"{entry.id!r}: cwd"
     )
+    if not cwd.is_dir():
+        raise CatalogError(
+            f"{entry.id!r}: cwd is not an existing directory: {cwd}",
+            suggestion="create that directory, or point the entry's cwd at an existing one",
+        )
     invalid_config_fix = (
         f"correct the config until `{command_line('validate', str(cfg_path))}` passes"
     )
@@ -423,7 +372,11 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
         raise CatalogError(
             f"{entry.id!r}: invalid config {cfg_path}: {exc}", suggestion=invalid_config_fix
         ) from exc
-    _require_persistent_storage(entry.id, config)
+    if not config.persistent:
+        raise CatalogError(
+            f"{entry.id!r}: storage must be persistent",
+            suggestion="set storage: auto (a ledger at <workdir>/<experiment>/study.journal)",
+        )
     if config.execution.cwd is None:
         # Server fingerprints use the runner's effective trainer cwd.
         config = config.model_copy(
@@ -557,6 +510,13 @@ def _load_catalog_entries(
     namespace_owners: dict[str, str] = {}
     storage_owners: dict[str, str] = {}
     for entry in catalog.experiments:
+        allow = entry.allow
+        granted = (
+            ("launch", allow.launch),
+            ("cancel", allow.cancel),
+            ("from_phase", allow.from_phase),
+        )
+        actions = tuple(action for action, allowed in granted if allowed)
         try:
             if entry.id in seen:
                 raise CatalogError(
@@ -583,38 +543,15 @@ def _load_catalog_entries(
                     entry.id,
                     error=str(exc),
                     suggestion=exc.suggestion,
-                    actions=_granted_actions(entry.allow),
+                    actions=actions,
                 )
             )
             continue
 
         items[entry.id] = registered
         if collect_errors:
-            verdicts.append(
-                CatalogCheckEntry(
-                    entry.id,
-                    actions=_granted_actions(entry.allow),
-                    trainer_cwd=trainer_cwd,
-                )
-            )
+            verdicts.append(CatalogCheckEntry(entry.id, actions=actions, trainer_cwd=trainer_cwd))
     return items, tuple(verdicts)
-
-
-def _granted_actions(allow: _Allow) -> tuple[str, ...]:
-    """List the actions an entry's ``allow`` block grants, in the order ``check`` prints them.
-
-    :param _Allow allow: The entry's declared permissions.
-    :return tuple[str, ...]: Granted action names among ``launch``, ``cancel`` and ``from_phase``.
-    """
-    return tuple(
-        action
-        for action, allowed in (
-            ("launch", allow.launch),
-            ("cancel", allow.cancel),
-            ("from_phase", allow.from_phase),
-        )
-        if allowed
-    )
 
 
 def check_catalog(catalog_path: Path) -> CatalogCheckReport:
@@ -761,11 +698,12 @@ class Registry:
         """
         if self.failures:
             return False
-        if _current_sha256(self.catalog_path) != self.catalog_sha256:
+        try:
+            return file_sha256(self.catalog_path) == self.catalog_sha256 and all(
+                file_sha256(item.config_path) == item.config_sha256 for item in self._items.values()
+            )
+        except OSError:
             return False
-        return all(
-            _current_sha256(item.config_path) == item.config_sha256 for item in self._items.values()
-        )
 
     def get(self, experiment_id: str) -> RegisteredExperiment:
         """Look up a registered experiment by id, or raise ``UnknownExperimentError``.
