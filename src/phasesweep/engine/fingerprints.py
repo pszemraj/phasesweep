@@ -633,19 +633,30 @@ def _render_changed_values(old: object, new: object) -> tuple[str, str]:
     return window(old_text), window(new_text)
 
 
+def capped_listing(entries: Sequence[str]) -> str:
+    """Join the first :data:`_MAX_REPORTED_CHANGES` entries of a diagnostic and count the rest.
+
+    :param Sequence[str] entries: The rendered entries, in the order to show them.
+    :return str: The entries joined with ``"; "``, ending ``and N more`` past the cap; empty
+        when there are none.
+    """
+    shown = list(entries[:_MAX_REPORTED_CHANGES])
+    if len(entries) > _MAX_REPORTED_CHANGES:
+        shown.append(f"and {len(entries) - _MAX_REPORTED_CHANGES} more")
+    return "; ".join(shown)
+
+
 def format_changed_keys(changes: Sequence[tuple[str, object, object]]) -> str:
     """Format the bounded list of config differences shown in phase diagnostics.
 
     :param Sequence[tuple[str, object, object]] changes: Paths with their recorded and current values.
     :return str: The rendered differences and omitted count, or an empty string.
     """
-    shown = []
-    for path, old, new in changes[:_MAX_REPORTED_CHANGES]:
+    rendered = []
+    for path, old, new in changes:
         old_text, new_text = _render_changed_values(old, new)
-        shown.append(f"{path}: {old_text} -> {new_text}")
-    if len(changes) > _MAX_REPORTED_CHANGES:
-        shown.append(f"and {len(changes) - _MAX_REPORTED_CHANGES} more")
-    return "; ".join(shown)
+        rendered.append(f"{path}: {old_text} -> {new_text}")
+    return capped_listing(rendered)
 
 
 def restore_or_rename_step(phase: Phase, *, recorded: str) -> str:
@@ -709,10 +720,7 @@ def new_study_note(
     if published or not changes:
         change = format_changed_keys(changes) or "different values"
     else:
-        shown = [f"{path}: {_render_value(new)}" for path, _old, new in changes]
-        change = "; ".join(shown[:_MAX_REPORTED_CHANGES])
-        if len(shown) > _MAX_REPORTED_CHANGES:
-            change += f"; and {len(shown) - _MAX_REPORTED_CHANGES} more"
+        change = capped_listing([f"{path}: {_render_value(new)}" for path, _old, new in changes])
     return (
         f"inherits {change}, so it starts a new study; "
         f"the earlier study keeps its {plural(len(populated[-1]), 'trial')}."

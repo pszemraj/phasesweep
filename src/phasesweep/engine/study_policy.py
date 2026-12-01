@@ -32,11 +32,11 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
     _ABSENT,
-    _MAX_REPORTED_CHANGES,
     _changed_payload_keys,
     _recorded_inheritance,
     _render_value,
     _verify_recorded_identity,
+    capped_listing,
 )
 from phasesweep.engine.optuna import (
     _any_objective_unreadable,
@@ -1553,14 +1553,10 @@ def _describe_environment_changes(old: dict[str, str], new: dict[str, str]) -> s
 
     :param dict[str, str] old: Mapping a trial of the other cohort recorded.
     :param dict[str, str] new: Mapping this invocation composes.
-    :return str: The entries of :func:`_environment_entries` up to :data:`_MAX_REPORTED_CHANGES`
-        and a count of the rest; empty when the mappings are equal.
+    :return str: The entries of :func:`_environment_entries`, capped by
+        :func:`~phasesweep.engine.fingerprints.capped_listing`; empty when the mappings are equal.
     """
-    entries = [change.text for change in _environment_entries(old, new)]
-    shown = entries[:_MAX_REPORTED_CHANGES]
-    if len(entries) > _MAX_REPORTED_CHANGES:
-        shown.append(f"and {len(entries) - _MAX_REPORTED_CHANGES} more")
-    return "; ".join(shown)
+    return capped_listing([change.text for change in _environment_entries(old, new)])
 
 
 def _environment_difference(
