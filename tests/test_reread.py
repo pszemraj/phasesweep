@@ -166,6 +166,7 @@ def test_reread_uses_recorded_trainer_exit_after_evidence_worker_timeout(tmp_pat
     assert _launches(launches) == 1
 
 
+@pytest.mark.integration
 def test_reread_keeps_a_repeat_measurement_before_an_unsuccessful_retry(tmp_path: Path) -> None:
     """A repeat that measures on re-read takes no retry slot, so only its own group is selected."""
     counter = tmp_path / "launches"
@@ -212,6 +213,7 @@ def test_reread_keeps_a_repeat_measurement_before_an_unsuccessful_retry(tmp_path
     assert group.n == 2 and group.aggregate == 1.5 and group.winner
 
 
+@pytest.mark.integration
 def test_reread_keeps_its_own_attempt_identity_when_its_source_is_removed(tmp_path: Path) -> None:
     """A new draw in an enlarged reading study still belongs to its launch generation."""
     trainer, launches = _counting_trainer(tmp_path)
@@ -255,6 +257,7 @@ def test_reread_keeps_its_own_attempt_identity_when_its_source_is_removed(tmp_pa
     assert _launches(launches) == 2
 
 
+@pytest.mark.integration
 def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -303,6 +306,7 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     assert addressed_phase_study(typo).get_trials()[-1].state == optuna.trial.TrialState.WAITING
 
 
+@pytest.mark.integration
 def test_a_flipped_goal_re_reads_into_a_study_of_the_other_direction(tmp_path: Path) -> None:
     """Maximizing the same evidence flips the winner; the trials keep their numbers and directories."""
     trainer, launches = _counting_trainer(tmp_path)
@@ -358,6 +362,7 @@ def test_cmaes_topup_relearns_from_the_reread_values(tmp_path: Path) -> None:
     assert optimizer.generation == 3
 
 
+@pytest.mark.integration
 def test_managed_envelope_path_change_reuses_the_producing_envelope(tmp_path: Path) -> None:
     """Existing attempts keep their output path and new attempts use the changed path."""
     launches = tmp_path / "launches.txt"
@@ -592,6 +597,7 @@ def test_wandb_retry_logs_its_own_run_and_reads_the_checkpoint_run_where_it_was_
     assert paths == [("new-project", retry_id, [("original", opener_id)])]
 
 
+@pytest.mark.integration
 def test_published_reread_history_belongs_to_the_selecting_study(tmp_path: Path) -> None:
     """An older sibling can neither block replay nor replace the missing publisher."""
     launches = tmp_path / "launches.txt"
@@ -642,6 +648,7 @@ def test_published_reread_history_belongs_to_the_selecting_study(tmp_path: Path)
         run_experiment(reread)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("fixed", [False, True], ids=["grid", "fixed"])
 @pytest.mark.parametrize("private", [False, True], ids=["shared-json", "private-stdout"])
 def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
@@ -697,6 +704,7 @@ def test_reread_attributes_results_to_their_attempt_and_keeps_the_retry_budget(
     assert _launches(launches) == target
 
 
+@pytest.mark.integration
 def test_reread_does_not_score_a_file_overwritten_from_another_reading_study(
     tmp_path: Path,
 ) -> None:
@@ -741,6 +749,7 @@ def test_reread_does_not_score_a_file_overwritten_from_another_reading_study(
     assert _launches(launches) == 4
 
 
+@pytest.mark.integration
 def test_older_winner_warns_about_its_reused_checkpoint_directory(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -807,6 +816,7 @@ def test_older_winner_warns_about_its_reused_checkpoint_directory(
         assert warning in " ".join(shown.output.split())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("interrupt_adoption", [False, True])
 def test_retry_keeps_the_measured_evidence_of_a_sibling_reading_study(
     tmp_path: Path, interrupt_adoption: bool
@@ -1062,6 +1072,7 @@ def test_reread_refuses_undated_reuse_only_for_shared_evidence(tmp_path: Path) -
     assert _launches(launches) == 2
 
 
+@pytest.mark.integration
 def test_an_added_constraint_is_measured_for_every_finished_trial(tmp_path: Path) -> None:
     """The new constraint reads each kept result, so the trial it rules out loses the phase."""
     trainer, launches = _counting_trainer(tmp_path)
@@ -1082,6 +1093,7 @@ def test_an_added_constraint_is_measured_for_every_finished_trial(tmp_path: Path
     assert measured == {1: 10.0, 2: 20.0, 4: 40.0}
 
 
+@pytest.mark.integration
 def test_evidence_deleted_since_fails_only_its_trial_with_the_readers_reason(
     tmp_path: Path,
 ) -> None:
@@ -1103,6 +1115,7 @@ def test_evidence_deleted_since_fails_only_its_trial_with_the_readers_reason(
     assert (by_x[1].value, by_x[4].value) == (1.0, 4.0)
 
 
+@pytest.mark.integration
 def test_a_child_follows_its_re_read_parent_from_its_own_study(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1413,6 +1426,7 @@ def test_an_interrupted_adoption_reuses_new_trials_when_studies_grow(
     ]
 
 
+@pytest.mark.integration
 def test_reread_keeps_rows_committed_before_its_run_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1473,6 +1487,7 @@ def test_preview_checks_the_executable_before_launching_after_a_reread(tmp_path:
         run_experiment(changed, dry_run=True)
 
 
+@pytest.mark.integration
 def test_preview_checks_the_inherited_fills_trainer_cohort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1492,6 +1507,7 @@ def test_preview_checks_the_inherited_fills_trainer_cohort(
         run_experiment(changed, dry_run=True)
 
 
+@pytest.mark.integration
 def test_preview_refuses_a_reread_target_below_its_accepted_floor(tmp_path: Path) -> None:
     """A lower target adopts only its own slots, and a preview cannot go below the rows adopted."""
     trainer, launches = _counting_trainer(tmp_path)
@@ -1511,6 +1527,7 @@ def test_preview_refuses_a_reread_target_below_its_accepted_floor(tmp_path: Path
         )
 
 
+@pytest.mark.integration
 def test_preview_reserves_undrawn_cells_after_a_reread(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1555,6 +1572,7 @@ def test_preview_reserves_undrawn_cells_after_a_reread(
     assert kept.user_attrs[ATTEMPT_ID_ATTR] == failed.user_attrs[ATTEMPT_ID_ATTR]
 
 
+@pytest.mark.integration
 def test_preview_replays_the_partial_boundary_of_a_fully_read_fill(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

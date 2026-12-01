@@ -121,6 +121,7 @@ def _config(
     )
 
 
+@pytest.mark.integration
 def test_recovered_abort_accepts_sibling_draw_under_raised_target(tmp_path: Path) -> None:
     """A recovery target covers an adopted draw on both the recovering run and its replay."""
     trainer = write_trainer(
@@ -149,6 +150,7 @@ def test_recovered_abort_accepts_sibling_draw_under_raised_target(tmp_path: Path
     assert trainer.with_name("count").read_text() == "3"
 
 
+@pytest.mark.integration
 def test_returning_grid_reuses_finished_draws_without_launch_resources(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -190,6 +192,7 @@ def test_returning_grid_reuses_finished_draws_without_launch_resources(
     assert _launches(launches) == 4
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["random", "tpe"])
 def test_repeated_configs_keep_independent_draw_slots(
     tmp_path: Path, sampler: Literal["random", "tpe"]
@@ -238,6 +241,7 @@ def test_ordinary_trainer_failure_is_spent_without_another_launch(tmp_path: Path
     assert adopted.user_attrs[ATTEMPT_ID_ATTR] == failed.user_attrs[ATTEMPT_ID_ATTR]
 
 
+@pytest.mark.integration
 def test_grown_grid_reuses_a_later_donor_between_parallel_launches(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -272,6 +276,7 @@ def test_grown_grid_reuses_a_later_donor_between_parallel_launches(
     assert read_status(target)["publication_integrity"] == "ok"
 
 
+@pytest.mark.integration
 def test_returning_tpe_study_adopts_every_sibling_draw(tmp_path: Path) -> None:
     """A returning TPE study adopts every draw a sibling trained, whatever order it ranks them in."""
     trainer, launches = _trainer(tmp_path)
@@ -305,6 +310,7 @@ def test_stochastic_preview_stops_after_the_final_possible_donor(tmp_path: Path)
     assert _launches(launches) == 2
 
 
+@pytest.mark.integration
 def test_kept_grid_retry_and_new_cell_need_no_launch_preflight(tmp_path: Path) -> None:
     """A successful sibling retry and the next grid cell can cover one top-up together."""
     trainer, launches = _trainer(tmp_path)
@@ -349,6 +355,7 @@ def test_adaptive_donor_positions_bound_coverage_before_adoption(tmp_path: Path)
     assert _launches(launches) == 2
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("interrupted_fill", [False, True])
 def test_fill_preview_counts_donors_outside_its_source(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, interrupted_fill: bool
@@ -485,6 +492,7 @@ def test_stopped_adoption_takes_the_siblings_continuation_of_an_interrupted_draw
     ]
 
 
+@pytest.mark.integration
 def test_fill_preview_refuses_an_unavoidable_launch_outside_the_donor_domain(
     tmp_path: Path,
 ) -> None:
@@ -516,6 +524,7 @@ def test_fill_preview_refuses_an_unavoidable_launch_outside_the_donor_domain(
     assert addressed_phase_study(target).trials[-1].params["x"] in (1, 2)
 
 
+@pytest.mark.integration
 def test_adoption_stopped_before_launch_accepts_only_the_rows_it_holds(tmp_path: Path) -> None:
     """A Ctrl-C after adopting kept attempts leaves a floor of the adopted rows, not the requested target."""
     trainer, launches = _trainer(tmp_path)
@@ -536,6 +545,7 @@ def test_adoption_stopped_before_launch_accepts_only_the_rows_it_holds(tmp_path:
     assert _launches(launches) == 4
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("scope", "allow_partial"), [("phase", False), ("phase", True), ("run", True)]
 )
@@ -648,6 +658,7 @@ def _failed_retry_sibling(tmp_path: Path) -> tuple[Path, Path, Phase]:
     return trainer, launches, phase
 
 
+@pytest.mark.integration
 def test_returning_and_fresh_readings_reach_one_verdict_over_a_kept_retry(tmp_path: Path) -> None:
     """A returning study and a new reading both adopt a failed cell and its retry, launching nothing."""
     trainer, launches, phase = _failed_retry_sibling(tmp_path)
@@ -663,6 +674,7 @@ def test_returning_and_fresh_readings_reach_one_verdict_over_a_kept_retry(tmp_pa
     assert _launches(launches) == 4
 
 
+@pytest.mark.integration
 def test_the_run_names_a_kept_trainer_failure_as_one(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -681,6 +693,7 @@ def test_the_run_names_a_kept_trainer_failure_as_one(
     assert _launches(launches) == 4
 
 
+@pytest.mark.integration
 def test_a_child_never_adopts_a_draw_trained_under_another_parent_value(tmp_path: Path) -> None:
     """Only studies whose inherited values match the child's own give it kept attempts."""
     launches = tmp_path / "launches"
@@ -786,6 +799,7 @@ def test_an_adopted_attempt_belongs_to_the_study_that_launched_it(tmp_path: Path
     }
 
 
+@pytest.mark.integration
 def test_an_accepted_partial_result_replays_until_its_target_rises(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -813,6 +827,7 @@ def test_an_accepted_partial_result_replays_until_its_target_rises(
     assert _launches(launches) == 8
 
 
+@pytest.mark.integration
 def test_a_grown_grid_is_judged_with_the_cells_its_growth_adds(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -844,6 +859,7 @@ def test_a_grown_grid_is_judged_with_the_cells_its_growth_adds(
     assert _launches(launches) == 6
 
 
+@pytest.mark.integration
 def test_a_preview_counts_launches_when_only_failing_re_reads_would_abort(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -864,6 +880,7 @@ def test_a_preview_counts_launches_when_only_failing_re_reads_would_abort(
     assert _launches(launches) == 8
 
 
+@pytest.mark.integration
 def test_status_judges_a_grown_grid_target_over_the_attempts_it_adopts(tmp_path: Path) -> None:
     """A target only another reading's new cells and retry can fill reads as runnable, and runs."""
     trainer, launches = _trainer(tmp_path)
@@ -908,6 +925,7 @@ def test_projecting_adoption_prints_no_optuna_study_lines(
     assert not [notice for notice in notices if "A new study created in memory" in notice]
 
 
+@pytest.mark.integration
 def test_adopted_interrupted_trials_rerun_together(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1181,6 +1199,7 @@ def test_a_raised_target_replaces_an_older_partial_decision(
     ]
 
 
+@pytest.mark.integration
 def test_kept_attempts_that_reach_the_target_outrank_a_siblings_partial_result(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1308,6 +1327,7 @@ def test_a_preview_refuses_a_met_target_whose_kept_attempts_hold_no_winner(
             run_experiment(changed, dry_run=dry_run)
 
 
+@pytest.mark.integration
 def test_every_grid_cell_takes_a_slot_before_retries_of_a_failing_cell(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1337,6 +1357,7 @@ def test_every_grid_cell_takes_a_slot_before_retries_of_a_failing_cell(
     assert _launches(launches) == 6
 
 
+@pytest.mark.integration
 def test_a_new_reading_takes_kept_retries_of_two_failing_cells_in_their_rotation(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1384,6 +1405,7 @@ def test_a_new_reading_takes_kept_retries_of_two_failing_cells_in_their_rotation
     assert [row.user_attrs.get(RERUN_OF_ATTR) for row in rows] == [None, None, None, 1, 2, 3]
 
 
+@pytest.mark.integration
 def test_a_preview_over_a_re_read_failure_and_its_kept_retry_leaves_the_target_open(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
