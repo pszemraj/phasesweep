@@ -61,6 +61,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.trial_dirs import producing_attempts, reused_checkpoint_warnings
 from phasesweep.errors import (
+    MCP_RECOVER_RUN,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
@@ -332,7 +333,7 @@ def _run_experiment_outcome(
         except StudyStorageUnavailableError as exc:
             # Unreadable ownership state cannot rule out earlier live attempts.
             unknown = f"Could not check artifact ownership: {exc}"
-            for_mcp = "for an MCP run, then run `phasesweep mcp recover-run`"
+            for_mcp = f"for an MCP run, then run {MCP_RECOVER_RUN}"
             if isinstance(exc, IncompleteJournalRecordError):
                 # A partial final record's repair did not finish, and it names its
                 # own remedy; restoring the whole ledger instead would be wrong.

@@ -80,7 +80,6 @@ from phasesweep.runtime.reaper import (
     read_boot_id,
 )
 from phasesweep.runtime.shutdown import signal_handler_scope
-from phasesweep.runtime.terminal import command_line
 from phasesweep.runtime.time import utc_now_iso
 
 
@@ -728,9 +727,7 @@ def _load_recovery_studies(
     """
     # A storage refusal gains a recover-run retry here, but that retry cannot
     # succeed until the ledger is back, so these wraps route to restoring it.
-    recovery_step = (
-        f" Retry {command_line('mcp', 'recover-run')} after repairing the storage ledger."
-    )
+    recovery_step = " Repair the storage ledger, then run the same recover-run command again."
     try:
         ledger = validate_ledger(config)
         if confirm:

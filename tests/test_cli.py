@@ -1596,8 +1596,9 @@ def test_cli_trial_cleanup_refusal_names_the_cli_recovery(
     assert exit_code == 1
     assert after_banner(captured.err).strip() == (
         "phasesweep: Trial 0 cleanup could not be confirmed.\n"
-        "fix: run `phasesweep run` again with the same config for a CLI run, or "
-        "`phasesweep mcp recover-run` for an MCP run."
+        "fix: run `phasesweep run` again with the same config for a CLI run, or for an MCP run "
+        "`phasesweep mcp recover-run --state-dir STATE_DIR --run-id RUN_ID` (STATE_DIR is the "
+        "MCP catalog's `state_dir`, RUN_ID the run's id)."
     )
     assert str(refusal) == "Trial 0 cleanup could not be confirmed."
 
@@ -1777,7 +1778,7 @@ def test_cli_boundary_renders_action_once(
     assert fix_line.startswith("fix: ")
     assert fix_line.count(remedy) == 1
     if action is OperatorAction.RUN_RECOVER_RUN:
-        assert "`phasesweep mcp recover-run` for an MCP run" in fix_line
+        assert "for an MCP run `phasesweep mcp recover-run --state-dir STATE_DIR" in fix_line
 
 
 @pytest.mark.parametrize(

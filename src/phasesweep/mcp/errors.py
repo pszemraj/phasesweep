@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from typing import Literal, TypeAlias
 
+from phasesweep.errors import recover_run_command
 from phasesweep.mcp.runs import UnreadableRecord
 from phasesweep.runtime.reaper import in_initial_pid_namespace
 from phasesweep.runtime.terminal import command_line, plural
@@ -67,7 +68,7 @@ def recover_run_step(run_id: str, *, outside_sandbox: bool = False) -> str:
     :return str: A lower-case clause ending without a full stop.
     """
     where = "on the server host, outside any sandbox" if outside_sandbox else "on the server host"
-    command = command_line("mcp", "recover-run", "--state-dir", "STATE_DIR", "--run-id", run_id)
+    command = recover_run_command(run_id)
     return (
         f"run `{command}` {where} (STATE_DIR is the catalog's `state_dir`), then repeat it "
         "with `--confirm`"

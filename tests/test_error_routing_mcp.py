@@ -358,7 +358,7 @@ CASES = (
         trigger=_recovery_studies_damaged("tree", garbage),
         raised=RunRecoveryError,
         action=OperatorAction.RESTORE_LEDGER,
-        message="Retry phasesweep mcp recover-run after repairing the storage ledger.",
+        message="Repair the storage ledger, then run the same recover-run command again.",
     ),
     RoutingCase(
         id="recovery_published_missing",
@@ -367,7 +367,7 @@ CASES = (
         ),
         raised=RunRecoveryError,
         action=OperatorAction.RESTORE_LEDGER,
-        message="Retry phasesweep mcp recover-run after repairing the storage ledger.",
+        message="Repair the storage ledger, then run the same recover-run command again.",
     ),
     RoutingCase(
         id="recover_run_lock_busy",

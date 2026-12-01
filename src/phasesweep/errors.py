@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from enum import StrEnum
 from typing import ClassVar, Self
 
+from phasesweep.runtime.terminal import command_line
+
 
 class OperatorAction(StrEnum):
     """Operator remediation category for routing expected failures.
@@ -87,10 +89,24 @@ class PhaseSweepError(RuntimeError):
         return cls(*args, action=action, remediation=remediation)
 
 
+def recover_run_command(run_id: str = "RUN_ID") -> str:
+    """Spell the ``phasesweep mcp recover-run`` command, which refuses to run without its options.
+
+    :param str run_id: Run to recover, defaults to the placeholder ``RUN_ID``.
+    :return str: The command, its state directory the placeholder ``STATE_DIR``.
+    """
+    return command_line("mcp", "recover-run", "--state-dir", "STATE_DIR", "--run-id", run_id)
+
+
+#: The recover-run step for an operator who does not know which MCP run is meant.
+MCP_RECOVER_RUN = (
+    f"`{recover_run_command()}` (STATE_DIR is the MCP catalog's `state_dir`, RUN_ID the run's id)"
+)
+
 #: Recovery guidance for both CLI and MCP entry points.
 RERUN_CLEANUP_RECOVERY = (
-    "run `phasesweep run` again with the same config for a CLI run, or "
-    "`phasesweep mcp recover-run` for an MCP run"
+    "run `phasesweep run` again with the same config for a CLI run, or for an MCP run "
+    f"{MCP_RECOVER_RUN}"
 )
 
 

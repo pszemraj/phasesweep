@@ -46,6 +46,7 @@ from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
     operator_step,
+    recover_run_command,
 )
 from phasesweep.mcp.errors import NEW_RUN_RESUMES, recover_run_step, run_log_reference
 from phasesweep.mcp.runs import (
@@ -71,7 +72,6 @@ from phasesweep.runtime.shutdown import (
     install_signal_handlers,
     signal_name,
 )
-from phasesweep.runtime.terminal import command_line
 from phasesweep.runtime.time import utc_now_iso
 
 #: This module's file, which the MCP server launches by path as the detached runner.
@@ -634,7 +634,8 @@ def _write_status(
         except OSError:
             log.exception(
                 "failed to persist the finalized result snapshot state after every retry; "
-                f"recover it with `{command_line('mcp', 'recover-run')}`"
+                f"recover it with `{recover_run_command(str(payload['run_id']))}` (STATE_DIR is "
+                "the catalog's `state_dir`)"
             )
             return True
         except Exception as exc:  # preserve a serializable failed state
