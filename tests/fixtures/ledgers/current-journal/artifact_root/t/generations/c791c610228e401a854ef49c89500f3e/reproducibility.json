@@ -6,7 +6,7 @@
     "sha256": "2f44b3434ea7db0f9de42083e2d558a615b5638801d7bb35c908c71f0b9f6506"
   },
   "experiment": "t",
-  "generation_id": "ebae96c8bb5249d1bae721e6b7f42764",
+  "generation_id": "c791c610228e401a854ef49c89500f3e",
   "generation_id_source": "engine",
   "phase_config_fingerprints": [
     {
@@ -18,12 +18,12 @@
   "provenance": {
     "revision": "golden-fixture-v1"
   },
-  "schema_version": 4,
+  "schema_version": 5,
   "schema_versions": {
     "experiment_fingerprint": 11,
     "generation_summary": 10,
     "phase_fingerprint": 14,
-    "reproducibility": 4,
+    "reproducibility": 5,
     "study_storage": 27
   }
 }

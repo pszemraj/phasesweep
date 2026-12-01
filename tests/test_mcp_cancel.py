@@ -555,7 +555,7 @@ def test_cancel_cleanup_confirmation_policy(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
-        config_dir=str(config.parent),
+        config_path=str(config),
         allow_cancel=True,
     )
     store.create(handle)
@@ -687,7 +687,7 @@ def test_live_cancellation_reservation_preserves_a_runner_failure(
         experiment_id="srv",
         allow_cancel=True,
         config_sha256=hashlib.sha256(snapshot).hexdigest(),
-        config_dir=str(config.parent),
+        config_path=str(config),
     )
     store.create(handle)
     store.config_snapshot_path(handle.run_id).write_bytes(snapshot)

@@ -211,7 +211,7 @@ def _spawned_runner(
         store,
         run_id=run_id,
         config_sha256=config_sha256,
-        config_dir=config.resolve().parent,
+        config_path=config.resolve(),
         started_at=started_at,
         experiment_id="cancel_me",
     )
@@ -451,7 +451,7 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
             store,
             run_id=run_id,
             config_sha256=digest,
-            config_dir=config_path.resolve().parent,
+            config_path=config_path.resolve(),
             started_at=started_at,
             experiment_id="t",
         )
@@ -1114,8 +1114,9 @@ def test_runner_makes_cleanup_uncertainty_actionable_and_preserves_primary_cause
         terminal_callback,
         generation_id: str,
         publication_hook: object,
+        config_file: Path,
     ) -> None:
-        del config_obj, from_phase, dry_run, publication_hook
+        del config_obj, from_phase, dry_run, publication_hook, config_file
         terminal_callback(
             TerminalReport(
                 generation_id=generation_id,
@@ -1442,7 +1443,7 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
         store,
         run_id=run_id,
         config_sha256=config_sha256,
-        config_dir=config_path.resolve().parent,
+        config_path=config_path.resolve(),
         started_at=started_at,
         experiment_id=crash_boundary,
     )
@@ -1596,7 +1597,7 @@ def test_runner_binds_its_persisted_identity_to_the_current_boot(tmp_path: Path)
         store,
         run_id="r-boot",
         config_sha256="a" * 64,
-        config_dir=tmp_path,
+        config_path=tmp_path / "exp.yaml",
         started_at=started_at,
         experiment_id="cancel_me",
         visible_params_at_launch=["lr"],
@@ -1630,7 +1631,7 @@ def test_runner_refuses_protocol_metadata_that_differs_from_launch_reservation(
         store,
         run_id=run_id,
         config_sha256="a" * 64,
-        config_dir=tmp_path,
+        config_path=tmp_path / "exp.yaml",
         started_at=started_at,
     )
     pending = store.get(run_id)
@@ -1669,8 +1670,10 @@ def test_runner_persists_spawned_handle_for_restart_recovery(
         terminal_callback,
         generation_id: str,
         publication_hook: object,
+        config_file: Path,
     ) -> None:
         del publication_hook
+        assert config_file == config.resolve()
         assert generation_id == run_id
         calls.append((config_obj.experiment, from_phase, dry_run))
         mark_current_format(config_obj)
@@ -1754,7 +1757,7 @@ def test_runner_does_not_persist_a_receipt_without_process_identity(
         store,
         run_id=run_id,
         config_sha256="0" * 64,
-        config_dir=tmp_path,
+        config_path=tmp_path / "exp.yaml",
         started_at=started_at,
     )
     monkeypatch.setattr(mcp_runner, reader, lambda *_args: None)

@@ -784,8 +784,10 @@ def _derived(path: Path, monkeypatch: pytest.MonkeyPatch, *settings: str) -> Exp
         from_phase: str | None,
         dry_run: bool,
         terminal_callback: Callable[[TerminalReport], None],
+        config_file: Path,
     ) -> dict[str, Winner]:
         assert dry_run
+        assert config_file == path
         assert from_phase is None
         received.append(experiment)
         return {}

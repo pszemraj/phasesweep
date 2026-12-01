@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -24,7 +25,7 @@ from phasesweep.engine.paths import (
     _generation_dir,
     _generation_reproducibility_path,
 )
-from phasesweep.engine.provenance import _code_revision
+from phasesweep.engine.provenance import CodeRevision, _code_revision
 from phasesweep.engine.selection import _ranked_code_revisions, _ranked_revision_sources
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -34,6 +35,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.formats import REPRODUCIBILITY_SCHEMA_VERSION
+from phasesweep.mcp.runs import RunStore
 from tests.conftest import (
     invoke_cli_boundary,
     make_experiment,
@@ -43,7 +45,9 @@ from tests.conftest import (
     write_trainer,
     write_trial_zero_trainer,
 )
+from tests.experiments import project_directory, write_anchored_config
 from tests.ledger_fixtures import published_generation_id, winner_payload
+from tests.mcp_helpers import claim_runner_handle, runner_argv, runner_main
 from tests.recovery_helpers import runner_once
 
 
@@ -120,6 +124,15 @@ def _published_record(experiment: Experiment) -> dict[str, object]:
     return json.loads(path.read_text())
 
 
+def _commit_and_dirty(revision: CodeRevision | None) -> tuple[str, bool] | None:
+    """Return a recorded revision's commit and dirty flag, dropping its tree digest.
+
+    :param CodeRevision | None revision: A revision from :func:`_code_revision`.
+    :return tuple[str, bool] | None: Its commit and dirty flag, or ``None`` for no revision.
+    """
+    return None if revision is None else (revision["commit"], revision["dirty"])
+
+
 def test_code_revision_reports_commit_and_whether_tracked_files_changed(
     tmp_path: Path, hermetic_git: None
 ) -> None:
@@ -128,17 +141,81 @@ def test_code_revision_reports_commit_and_whether_tracked_files_changed(
     head = _committed_repo(repo)
     assert len(head) == 40
 
-    assert _code_revision(repo) == {"commit": head, "dirty": False}
+    clean = _code_revision(repo)
+    assert _commit_and_dirty(clean) == (head, False)
 
     (repo / "untracked.txt").write_text("new\n")
-    assert _code_revision(repo) == {"commit": head, "dirty": False}
+    assert _code_revision(repo) == clean
 
     (repo / "tracked.txt").write_text("v2\n")
-    assert _code_revision(repo) == {"commit": head, "dirty": True}
+    assert _commit_and_dirty(_code_revision(repo)) == (head, True)
 
-    # A subdirectory of the work tree resolves to the same repository.
+    # A subdirectory of the work tree resolves to the same repository and its whole tree.
     (repo / "sub").mkdir()
-    assert _code_revision(repo / "sub") == {"commit": head, "dirty": True}
+    below = _code_revision(repo / "sub")
+    assert clean is not None and below is not None
+    assert (below["commit"], below["tree"], below["dirty"]) == (head, clean["tree"], True)
+
+
+def test_code_revision_leaves_the_sweep_config_out_of_tree_and_dirty(
+    tmp_path: Path, hermetic_git: None
+) -> None:
+    """Editing or committing only the sweep config keeps the tree and dirty flag; source edits move them.
+
+    The config sits in a subdirectory with a space and a glob character in its name, read from
+    a trainer cwd in another subdirectory, so the exclusion is literal and repository-wide.
+    """
+    repo = tmp_path / "repo"
+    _committed_repo(repo)
+    (repo / "trainer").mkdir()
+    (repo / "sweeps").mkdir()
+    config = repo / "sweeps" / "depth [a].yaml"
+    config.write_text("n_trials: 1\n")
+    (repo / "sweeps" / "depth a.yaml").write_text("other: 1\n")
+    _git(repo, "add", "sweeps")
+    _git(repo, "commit", "-q", "-m", "sweep")
+    trainer = repo / "trainer"
+    first = _code_revision(trainer, config)
+    assert first is not None and first["dirty"] is False
+
+    config.write_text("n_trials: 2\n")
+    assert _code_revision(trainer, config) == first
+    assert _commit_and_dirty(_code_revision(trainer)) == (first["commit"], True)
+
+    _git(repo, "commit", "-q", "-am", "grow n_trials")
+    grown = _code_revision(trainer, config)
+    assert grown is not None and grown["commit"] != first["commit"]
+    assert (grown["tree"], grown["dirty"]) == (first["tree"], False)
+
+    # A file whose name the config's would match as a glob is still compared.
+    (repo / "sweeps" / "depth a.yaml").write_text("other: 2\n")
+    assert _commit_and_dirty(_code_revision(trainer, config)) == (grown["commit"], True)
+    _git(repo, "commit", "-q", "-am", "edit a sibling")
+    sibling = _code_revision(trainer, config)
+    assert sibling is not None and sibling["tree"] != first["tree"]
+
+    # A config outside the work tree leaves nothing out.
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("n_trials: 1\n")
+    assert _code_revision(trainer, outside) == _code_revision(trainer)
+
+
+def test_code_revision_is_unchanged_by_an_untracked_or_ignored_config(
+    tmp_path: Path, hermetic_git: None
+) -> None:
+    """A config git does not track is in neither the tree nor the dirty check, so editing it changes nothing."""
+    repo = tmp_path / "repo"
+    _committed_repo(repo)
+    (repo / ".gitignore").write_text("ignored.yaml\n")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-q", "-m", "ignore")
+    for name in ("untracked.yaml", "ignored.yaml"):
+        config = repo / name
+        config.write_text("n_trials: 1\n")
+        before = _code_revision(repo, config)
+        assert before is not None and before["dirty"] is False
+        config.write_text("n_trials: 2\n")
+        assert _code_revision(repo, config) == before == _code_revision(repo)
 
 
 def test_code_revision_ignores_a_repository_inherited_from_a_git_hook(
@@ -156,7 +233,7 @@ def test_code_revision_ignores_a_repository_inherited_from_a_git_hook(
     monkeypatch.setenv("GIT_WORK_TREE", str(other))
     monkeypatch.setenv("GIT_INDEX_FILE", str(other / ".git" / "index"))
 
-    assert _code_revision(tmp_path / "trainer") == {"commit": trainer_head, "dirty": False}
+    assert _commit_and_dirty(_code_revision(tmp_path / "trainer")) == (trainer_head, False)
     assert _git_describe(tmp_path / "trainer") == expected_description
 
 
@@ -198,7 +275,8 @@ def test_generation_records_the_trainer_cwd_git_revision_without_comparing_it(
 
     run_experiment(experiment)
     first = _published_record(experiment)
-    assert first["code_revision"] == {"commit": first_head, "dirty": False}
+    assert first["code_revision"] == _code_revision(repo)
+    assert _commit_and_dirty(_code_revision(repo)) == (first_head, False)
     assert first["schema_version"] == REPRODUCIBILITY_SCHEMA_VERSION
 
     # Tracked changes mark the next generation dirty without refusing the resume.
@@ -208,7 +286,8 @@ def test_generation_records_the_trainer_cwd_git_revision_without_comparing_it(
     run_experiment(experiment)
     second = _published_record(experiment)
     assert second["generation_id"] != first["generation_id"]
-    assert second["code_revision"] == {"commit": first_head, "dirty": True}
+    assert second["code_revision"] == _code_revision(repo)
+    assert _commit_and_dirty(_code_revision(repo)) == (first_head, True)
     assert second["config_fingerprint"] == first["config_fingerprint"]
 
     # A new commit moves the recorded revision; the study fingerprint stays put.
@@ -218,7 +297,8 @@ def test_generation_records_the_trainer_cwd_git_revision_without_comparing_it(
     experiment = experiment.model_copy(update={"phases": [phase]})
     run_experiment(experiment)
     third = _published_record(experiment)
-    assert third["code_revision"] == {"commit": second_head, "dirty": False}
+    assert third["code_revision"] == _code_revision(repo)
+    assert _commit_and_dirty(_code_revision(repo)) == (second_head, False)
     assert third["config_fingerprint"] == first["config_fingerprint"]
 
 
@@ -423,7 +503,11 @@ def test_ranked_revision_sources_include_sibling_checkpoint_writers(
         with monkeypatch.context() as patch:
             patch.setattr(
                 "phasesweep.engine.provenance._code_revision",
-                lambda _, commit=revision: {"commit": commit * 40, "dirty": False},
+                lambda *_, commit=revision: {
+                    "commit": commit * 40,
+                    "tree": commit * 64,
+                    "dirty": False,
+                },
             )
             experiment = make_experiment(
                 persistent=tmp_path,
@@ -446,6 +530,102 @@ def test_ranked_revision_sources_include_sibling_checkpoint_writers(
         "2" * 40,
         "3" * 40,
     ]
+
+
+@pytest.mark.integration
+def test_a_commit_that_only_grows_the_tracked_sweep_config_is_not_another_revision(
+    tmp_path: Path,
+    hermetic_git: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Growing ``n_trials`` in a config the trainer's repository tracks, then committing it, leaves ``code_revision`` ok; a trainer edit still flags."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    repo = tmp_path / "repo"
+    _committed_repo(repo)
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=write_trial_zero_trainer(tmp_path, otherwise='print("x=9.0")'),
+        n_trials=1,
+        gpu_policy="none",
+        execution=ExecutionContext(cwd=str(repo)),
+    )
+    (repo / "sweeps").mkdir()
+    config = write_experiment_config(repo / "sweeps" / "my sweep.yaml", experiment)
+    _git(repo, "add", "sweeps")
+    _git(repo, "commit", "-q", "-m", "add the sweep")
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+
+    grown = experiment.model_copy(
+        update={"phases": [experiment.phases[0].model_copy(update={"n_trials": 2})]}
+    )
+    write_experiment_config(config, grown)
+    _git(repo, "commit", "-q", "-am", "grow n_trials")
+    capsys.readouterr()
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    assert "code_revision" not in capsys.readouterr().err
+    generation_id = published_generation_id(grown)
+    assert generation_id is not None
+    check = winner_payload(grown, generation_id)["confound"]["checks"]["code_revision"]
+    assert check["verdict"] == "ok"
+    first, second = check["detail"]["generations"]
+    assert first["commit"] != second["commit"]
+    assert (first["tree"], first["dirty"]) == (second["tree"], False)
+
+    (repo / "tracked.txt").write_text("v2\n")
+    top_up = ["--set", "phases[p].n_trials=3"]
+    assert invoke_cli_boundary(["run", str(config), *top_up], monkeypatch) == 0
+    assert "flagged: code_revision\n" in capsys.readouterr().err
+
+
+@pytest.mark.integration
+def test_an_mcp_run_leaves_its_cataloged_config_out_of_the_code_revision(
+    tmp_path: Path, hermetic_git: None
+) -> None:
+    """The runner reads a state-directory snapshot, yet the record leaves out the cataloged config file."""
+    project = project_directory(tmp_path)
+    (project / "trainer").mkdir()
+    config = write_anchored_config(
+        project / "exp.yaml",
+        workdir="runs",
+        storage="journal:///study.journal",
+        provenance={"data": "toy"},
+        execution={"cwd": "trainer"},
+    )
+    (project / "trainer" / "train.py").write_text("print(1)\n")
+    _git(project, "init", "-q")
+    _git(project, "add", "exp.yaml", "trainer")
+    _git(project, "commit", "-q", "-m", "init")
+    store = RunStore(tmp_path / "state")
+    config_sha256 = hashlib.sha256(config.read_bytes()).hexdigest()
+    started_at = "2026-06-24T00:00:00Z"
+    claim_runner_handle(
+        store,
+        run_id="code-revision-run",
+        config_sha256=config_sha256,
+        config_path=config,
+        started_at=started_at,
+    )
+    snapshot = store.config_snapshot_path("code-revision-run")
+    snapshot.write_bytes(config.read_bytes())
+
+    argv = runner_argv(
+        store,
+        run_id="code-revision-run",
+        config=snapshot,
+        config_sha256=config_sha256,
+        experiment_id="srv",
+        started_at=started_at,
+    )
+    assert runner_main(argv, cwd=tmp_path) == 0
+
+    (record,) = (project / "runs" / "anchored" / "generations").glob("*/reproducibility.json")
+    recorded = json.loads(record.read_text())["code_revision"]
+    without_config = _code_revision(project / "trainer", config)
+    assert without_config is not None and recorded == without_config
+    with_config = _code_revision(project / "trainer")
+    assert with_config is not None and with_config["tree"] != without_config["tree"]
 
 
 @pytest.mark.integration
@@ -498,7 +678,7 @@ def test_a_top_up_under_another_commit_is_disclosed_on_the_winner(
     assert shown.exit_code == 0, shown.output
     summary = yaml.safe_load(shown.output.split("=== p ===", 1)[1])["confound"]["code_revision"]
     assert summary["verdict"] == "heterogeneous"
-    assert (summary["generations"], summary["commits"], summary["dirty"]) == (2, 2, 0)
+    assert (summary["generations"], summary["trees"], summary["dirty"]) == (2, 2, 0)
     assert "rename" not in summary["remedy"] and "retrain" not in summary["remedy"]
 
 

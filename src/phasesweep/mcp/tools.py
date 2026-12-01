@@ -1049,7 +1049,7 @@ class PhaseSweepMCP:
                 snapshot_path,
                 handle.config_sha256,
                 source=f"run snapshot {handle.run_id}",
-                config_dir=Path(handle.config_dir),
+                config_dir=Path(handle.config_path).parent,
             )
         except (OSError, ValueError) as exc:
             log.info("invalid config snapshot for run=%s: %s", handle.run_id, exc)
@@ -1662,7 +1662,7 @@ class PhaseSweepMCP:
             run_id=run_id,
             experiment_id=reg.id,
             config_sha256=reg.config_sha256,
-            config_dir=str(reg.config_path.parent),
+            config_path=str(reg.config_path),
             pid=None,
             pgid=None,
             pid_starttime=None,

@@ -1905,21 +1905,37 @@ def test_partially_dropped_provenance_record_is_current_format_tampering(tmp_pat
         ),
         pytest.param(
             _REPRODUCIBILITY_NAME,
-            lambda payload: {**payload, "code_revision": {"commit": "a" * 40}},
+            lambda payload: {**payload, "code_revision": {"commit": "a" * 40, "tree": "1" * 64}},
             "reproducibility artifact has a malformed code_revision "
-            "(it must be null or hold exactly commit and dirty)",
+            "(it must be null or hold exactly commit, tree and dirty)",
             id="reproducibility-omits-the-dirty-flag",
         ),
         pytest.param(
             _REPRODUCIBILITY_NAME,
-            lambda payload: {**payload, "code_revision": {"commit": "abc123", "dirty": False}},
+            lambda payload: {
+                **payload,
+                "code_revision": {"commit": "abc123", "tree": "1" * 64, "dirty": False},
+            },
             "reproducibility artifact has a malformed code_revision "
             "(commit must be a full lowercase hex git commit id)",
             id="reproducibility-records-a-short-commit",
         ),
         pytest.param(
             _REPRODUCIBILITY_NAME,
-            lambda payload: {**payload, "code_revision": {"commit": "a" * 40, "dirty": "no"}},
+            lambda payload: {
+                **payload,
+                "code_revision": {"commit": "a" * 40, "tree": "a" * 40, "dirty": False},
+            },
+            "reproducibility artifact has a malformed code_revision "
+            "(tree must be a lowercase hex SHA-256 digest)",
+            id="reproducibility-records-a-git-tree-id-as-the-tree",
+        ),
+        pytest.param(
+            _REPRODUCIBILITY_NAME,
+            lambda payload: {
+                **payload,
+                "code_revision": {"commit": "a" * 40, "tree": "1" * 64, "dirty": "no"},
+            },
             "reproducibility artifact has a malformed code_revision (dirty must be a boolean)",
             id="reproducibility-records-a-non-boolean-dirty",
         ),

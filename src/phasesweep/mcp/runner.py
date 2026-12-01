@@ -889,7 +889,7 @@ def main(argv: list[str] | None = None) -> int:
                 config_path,
                 args.config_sha256,
                 source=f"run snapshot {args.run_id}",
-                config_dir=Path(handle.config_dir),
+                config_dir=Path(handle.config_path).parent,
             )
         except (OSError, ValueError) as exc:
             raise RuntimeError(str(exc)) from exc
@@ -951,6 +951,7 @@ def main(argv: list[str] | None = None) -> int:
             terminal_callback=capture_terminal,
             generation_id=args.run_id,
             publication_hook=publication_hook,
+            config_file=Path(handle.config_path),
         )
     except PhaseSweepShutdown as exc:
         code = exc.code if isinstance(exc.code, int) else 1

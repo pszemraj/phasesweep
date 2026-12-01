@@ -257,10 +257,11 @@ class RunHandle:
     run_id: str
     experiment_id: str
     config_sha256: str
-    # Absolute directory of the cataloged config file. The run's config
-    # snapshot lives in the state directory, so its relative paths resolve
-    # against this recorded directory, never the snapshot's own location.
-    config_dir: str
+    # Absolute path of the cataloged config file. The run's config snapshot
+    # lives in the state directory, so its relative paths resolve against this
+    # file's directory, never the snapshot's own location, and the recorded
+    # trainer code revision leaves this file out.
+    config_path: str
     pid: int | None
     pgid: int | None
     # Native process start time; None only before spawn.
@@ -753,7 +754,7 @@ class RunStore:
             "run_id",
             "experiment_id",
             "config_sha256",
-            "config_dir",
+            "config_path",
             "started_at",
             "allow_cancel",
             "visible_params_at_launch",
@@ -973,7 +974,7 @@ class RunStore:
             return None
         if not is_sha256_hex(handle.config_sha256):
             return None
-        if not _valid_config_dir(handle.config_dir):
+        if not _valid_config_path(handle.config_path):
             return None
         if type(handle.allow_cancel) is not bool:
             return None
@@ -1483,10 +1484,10 @@ def _valid_positive_optional_int(value: object) -> TypeGuard[int | None]:
     return value is None or (type(value) is int and value > 0)
 
 
-def _valid_config_dir(value: object) -> TypeGuard[str]:
+def _valid_config_path(value: object) -> TypeGuard[str]:
     """Accept absolute path strings without NUL.
 
-    :param object value: Candidate configuration-directory path.
+    :param object value: Candidate cataloged config file path.
     :return TypeGuard[str]: Whether the value is a built-in string naming an absolute path without NUL.
     """
     return type(value) is str and "\0" not in value and Path(value).is_absolute()

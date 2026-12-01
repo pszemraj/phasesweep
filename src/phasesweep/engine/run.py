@@ -9,6 +9,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -211,6 +212,7 @@ def run_experiment(
     terminal_callback: Callable[[TerminalReport], None] | None = None,
     publication_hook: PublicationHook | None = None,
     generation_id: str | None = None,
+    config_file: Path | None = None,
 ) -> dict[str, Winner]:
     """Run the ordered phases and return their winners.
 
@@ -231,6 +233,10 @@ def run_experiment(
         commit, if supplied.
     :param str | None generation_id: Invocation identity, generated if omitted. Supplied names
         may contain only alphanumerics, underscores, and dashes.
+    :param Path | None config_file: The sweep config file ``experiment`` was loaded from.
+        Each generation's recorded trainer code revision leaves it out, so a commit that only
+        edits the sweep config does not read as other trainer code. ``None`` (an experiment
+        built in memory) leaves nothing out.
     :return dict[str, Winner]: Winners in declaration order. Dry runs return
         replayed winners where available and placeholders elsewhere.
     :raises NoFeasibleTrialError: A phase exhausted its failure limit or has no feasible trial.
@@ -270,6 +276,7 @@ def run_experiment(
         terminal_callback=terminal_callback,
         publication_hook=publication_hook,
         generation_id=generation_id,
+        config_file=config_file,
         environments_preflighted=environments_preflighted,
     )
     # Deliver shutdown deferred by the publication commit before returning to the caller.
@@ -288,6 +295,7 @@ def _run_experiment_outcome(
     terminal_callback: Callable[[TerminalReport], None] | None = None,
     publication_hook: PublicationHook | None = None,
     generation_id: str | None = None,
+    config_file: Path | None = None,
     environments_preflighted: bool = False,
 ) -> Mapping[str, Winner]:
     """Run the phases and publish their winners while holding the experiment lock.
@@ -302,6 +310,7 @@ def _run_experiment_outcome(
         callback.
     :param PublicationHook | None publication_hook: Optional required publication sidecar.
     :param str | None generation_id: Optional caller-owned invocation identity.
+    :param Path | None config_file: The sweep config file; see :func:`run_experiment`.
     :param bool environments_preflighted: Launch environments were checked before any
         writes to a fresh artifact tree.
     :return Mapping[str, Winner]: This invocation's winners, captured under the lock.
@@ -370,6 +379,7 @@ def _run_experiment_outcome(
             generation_id=generation_ops._new_generation_id(experiment, requested_generation_id),
             caller_owned_id=requested_generation_id is not None,
             from_phase=from_phase,
+            config_file=config_file,
         )
         generation_id = generation.generation_id
         terminal_error: BaseException | None = None

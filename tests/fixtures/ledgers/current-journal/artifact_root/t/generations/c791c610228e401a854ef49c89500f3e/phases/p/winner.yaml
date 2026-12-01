@@ -16,15 +16,15 @@ completion:
   incomplete: false
   reason: null
   timeout_scope: null
-generation_id: ebae96c8bb5249d1bae721e6b7f42764
-attempt_id: bde634eb4d024b31a2a1516e56e880f7
-trial_dir: trial_00000__bde634eb4d024b31a2a1516e56e880f7
+generation_id: c791c610228e401a854ef49c89500f3e
+attempt_id: a8dd9d0290334698b0d593149ac4d78f
+trial_dir: trial_00000__a8dd9d0290334698b0d593149ac4d78f
 winner_source:
   kind: phase_trial
   phase: p
   trial_number: 0
-  generation_id: ebae96c8bb5249d1bae721e6b7f42764
-  attempt_id: bde634eb4d024b31a2a1516e56e880f7
+  generation_id: c791c610228e401a854ef49c89500f3e
+  attempt_id: a8dd9d0290334698b0d593149ac4d78f
 trainer_input:
   schema_version: 1
   format: argparse
@@ -60,9 +60,10 @@ confound:
       verdict: ok
       detail:
         generations:
-        - generation_id: ebae96c8bb5249d1bae721e6b7f42764
+        - generation_id: c791c610228e401a854ef49c89500f3e
           record: unknown
           commit: null
+          tree: null
           dirty: null
           trials:
           - 0
@@ -76,7 +77,7 @@ objective_provenance:
   extractor:
     config_sha256: 600d03da027bd207d565a7cd606ddc0dd3c5b90ab73870b828f9de4819308def
     kind: log_regex
-  recorded_at: '2026-12-01T08:28:56+00:00'
+  recorded_at: '2026-12-01T08:51:52+00:00'
   schema_version: 9
   source:
     kind: file

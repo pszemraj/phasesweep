@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,7 @@ import yaml
 import phasesweep.engine.fingerprints as fingerprint_ops
 import phasesweep.engine.paths as path_ops
 from phasesweep._metadata import __version__
+from phasesweep.config.common import is_sha256_hex
 from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import WinnerIntegrityError
@@ -57,9 +59,15 @@ _GIT_REPOSITORY_ENV = frozenset(
 
 
 class CodeRevision(TypedDict):
-    """Git revision of the trainer's working directory, as recorded per generation."""
+    """Git revision of the trainer's working directory, as recorded per generation.
+
+    ``tree`` and ``dirty`` leave out the sweep config the run was launched from: its
+    semantics are bound by the fingerprints, and growing ``n_trials`` or a grid in place
+    changes no trainer code. ``commit`` is HEAD as it was, for a reader to check out.
+    """
 
     commit: str
+    tree: str
     dirty: bool
 
 
@@ -98,16 +106,21 @@ def _git_stdout(cwd: Path, *args: str) -> str | None:
     return completed.stdout if completed.returncode == 0 else None
 
 
-def _code_revision(cwd: Path) -> CodeRevision | None:
-    """Read the git commit checked out in ``cwd`` and whether tracked files differ from it.
+def _code_revision(cwd: Path, config_file: Path | None = None) -> CodeRevision | None:
+    """Read the git commit checked out in ``cwd``, its files, and whether tracked files differ.
 
-    The record is provenance only: it enters no fingerprint, environment cohort, or
-    resume check.
+    The sweep config is left out of ``tree`` and ``dirty`` when it lies in the work tree:
+    a commit or an edit that changes only the config changes no trainer code. The phase
+    ``trainer_config`` is not this file and stays in. The record is provenance only: it
+    enters no fingerprint, environment cohort, or resume check.
 
     :param Path cwd: Effective trainer working directory.
-    :return CodeRevision | None: ``commit`` is HEAD's full hex id and ``dirty`` is true
-        when tracked files differ from it (untracked files are ignored); ``None`` when
-        ``cwd`` is not inside a git work tree with a commit, or git failed.
+    :param Path | None config_file: The sweep config the run was launched from, or ``None``
+        for an experiment built in memory, which leaves nothing out.
+    :return CodeRevision | None: ``commit`` is HEAD's full hex id, ``tree`` the SHA-256 of
+        HEAD's recursive file listing without the config, and ``dirty`` is true when another
+        tracked file differs from HEAD (untracked files are ignored); ``None`` when ``cwd``
+        is not inside a git work tree with a commit, or git failed.
     """
     head = _git_stdout(cwd, "rev-parse", "HEAD")
     if head is None:
@@ -115,10 +128,41 @@ def _code_revision(cwd: Path) -> CodeRevision | None:
     commit = head.strip()
     if _GIT_COMMIT_PATTERN.fullmatch(commit) is None:
         return None
-    changes = _git_stdout(cwd, "status", "--porcelain", "--untracked-files=no")
+    excluded = _work_tree_path(cwd, config_file)
+    # --full-tree lists the whole repository, not only the part below cwd.
+    listing = _git_stdout(cwd, "ls-tree", "-r", "--full-tree", "-z", "HEAD")
+    if listing is None:
+        return None
+    files = [
+        entry for entry in listing.split("\0") if entry and entry.partition("\t")[2] != excluded
+    ]
+    # An exclude pathspec needs an include beside it; literal keeps glob characters in the
+    # config's name from excluding other files.
+    pathspec = () if excluded is None else ("--", ":(top)", f":(top,literal,exclude){excluded}")
+    changes = _git_stdout(cwd, "status", "--porcelain", "--untracked-files=no", *pathspec)
     if changes is None:
         return None
-    return {"commit": commit, "dirty": bool(changes)}
+    tree = hashlib.sha256("\0".join(files).encode()).hexdigest()
+    return {"commit": commit, "tree": tree, "dirty": bool(changes)}
+
+
+def _work_tree_path(cwd: Path, config_file: Path | None) -> str | None:
+    """Return the sweep config's path relative to the top of ``cwd``'s git work tree.
+
+    :param Path cwd: Effective trainer working directory, inside a work tree.
+    :param Path | None config_file: The sweep config, or ``None`` when there is none.
+    :return str | None: The POSIX path git names the file by, or ``None`` when there is no
+        config or it lies outside the work tree.
+    """
+    if config_file is None:
+        return None
+    top = _git_stdout(cwd, "rev-parse", "--show-toplevel")
+    if top is None:
+        return None
+    try:
+        return config_file.resolve().relative_to(Path(top.removesuffix("\n")).resolve()).as_posix()
+    except ValueError:
+        return None
 
 
 def _parse_code_revision(record: Mapping[str, object]) -> CodeRevision | None:
@@ -129,7 +173,7 @@ def _parse_code_revision(record: Mapping[str, object]) -> CodeRevision | None:
 
     :param Mapping[str, object] record: The decoded ``reproducibility.json``.
     :raises ValueError: The member is absent, or is neither ``null`` nor an object holding
-        exactly a full lowercase hex ``commit`` and a boolean ``dirty``.
+        exactly a full lowercase hex ``commit``, a SHA-256 hex ``tree`` and a boolean ``dirty``.
     :return CodeRevision | None: The recorded revision, or ``None`` when none was readable.
     """
     if "code_revision" not in record:
@@ -138,15 +182,18 @@ def _parse_code_revision(record: Mapping[str, object]) -> CodeRevision | None:
     if raw is None:
         return None
     revision = json_object(raw)
-    if set(revision) != {"commit", "dirty"}:
-        raise ValueError("it must be null or hold exactly commit and dirty")
+    if set(revision) != {"commit", "tree", "dirty"}:
+        raise ValueError("it must be null or hold exactly commit, tree and dirty")
     commit = json_text(revision, "commit")
     if _GIT_COMMIT_PATTERN.fullmatch(commit) is None:
         raise ValueError("commit must be a full lowercase hex git commit id")
+    tree = revision["tree"]
+    if not is_sha256_hex(tree):
+        raise ValueError("tree must be a lowercase hex SHA-256 digest")
     dirty = revision["dirty"]
     if not isinstance(dirty, bool):
         raise ValueError("dirty must be a boolean")
-    return {"commit": commit, "dirty": dirty}
+    return {"commit": commit, "tree": tree, "dirty": dirty}
 
 
 def _phase_config_fingerprint(phase_payload: JsonObject) -> str:
@@ -219,6 +266,7 @@ def _write_generation_provenance(
     generation_id: str,
     *,
     caller_owned_id: bool,
+    config_file: Path | None,
 ) -> None:
     """Freeze configuration and provenance immediately after generation claim.
 
@@ -239,6 +287,8 @@ def _write_generation_provenance(
     :param str generation_id: Freshly claimed generation namespace to write into.
     :param bool caller_owned_id: Whether ``generation_id`` was supplied by the
         caller rather than minted by the engine.
+    :param Path | None config_file: The sweep config the run was launched from, which
+        ``code_revision`` leaves out, or ``None`` for an experiment built in memory.
     :raises OSError: Either file could not be written; the claim must fail
         rather than run a generation whose configuration is unrecorded.
     :raises phasesweep.runtime.files.UnsafePrivatePathError: Something already
@@ -275,7 +325,7 @@ def _write_generation_provenance(
             for phase in fingerprint_ops._semantic_phase_plan(experiment.phases)
         ],
         "provenance": dict(sorted(experiment.provenance.items())),
-        "code_revision": _code_revision(Path(trainer_cwd)),
+        "code_revision": _code_revision(Path(trainer_cwd), config_file),
         "config_snapshot": {
             "path": GENERATION_CONFIG_SNAPSHOT_FILENAME,
             "sha256": file_sha256(snapshot_path),

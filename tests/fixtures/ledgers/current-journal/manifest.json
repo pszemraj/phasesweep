@@ -22,7 +22,7 @@
   "produced_by": {
     "cwd": "/home/pszemraj/workspace/projects/productivity/phasesweep/.claude/worktrees/agent-adb7b5f4c36fad645",
     "optuna": "4.9.0",
-    "phasesweep_git": "v0.3.16-2-geb5dc045-dirty",
+    "phasesweep_git": "v0.3.16-26-g0cd570fb-dirty",
     "python": "3.13.16",
     "sqlite": "3.54.0"
   }

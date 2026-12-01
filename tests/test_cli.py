@@ -501,8 +501,10 @@ def test_run_installs_signal_handlers_before_config_load(
         from_phase: str | None,
         dry_run: bool,
         terminal_callback: Callable[[TerminalReport], None],
+        config_file: Path,
     ) -> None:
         assert loaded is config
+        assert config_file == config_path
         assert from_phase is None
         assert dry_run is expected_dry_run
         events.append("run")

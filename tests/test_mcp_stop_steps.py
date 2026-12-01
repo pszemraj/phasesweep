@@ -66,7 +66,7 @@ def _launch_failure_record(
             run_id=RUN_ID,
             experiment_id=pending.experiment_id,
             config_sha256=pending.config_sha256,
-            config_dir=pending.config_dir,
+            config_path=pending.config_path,
         )
     )
     app._record_launch_failure(pending, cleanup_confirmed=False, error_class="RuntimeError")

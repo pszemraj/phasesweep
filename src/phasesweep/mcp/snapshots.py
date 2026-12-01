@@ -291,16 +291,18 @@ class TieSummary(_SnapshotModel):
 class CodeRevisionSummary(_SnapshotModel):
     """Whether ranked results may have used more than one recorded trainer code state.
 
-    A generation is one recorded state: the trainer working directory's git commit, and
-    whether tracked files differed from it. Edits made during a generation, and differences
-    between two dirty trees, are not recorded. An interrupted attempt that may have trained
-    in a ranked rerun's directory contributes its generation to the comparison.
+    A generation is one recorded state: the files of the trainer working directory's git
+    commit, and whether tracked files differed from it, both without the sweep config the run
+    was launched from, so a commit that only edits that config is the same state. Edits made
+    during a generation, and differences between two dirty work trees, are not recorded. An
+    interrupted attempt that may have trained in a ranked rerun's directory contributes its
+    generation to the comparison.
     """
 
     verdict: ConfoundVerdict = Field(
         description=(
             f"{_VERDICT_DESCRIPTION} Heterogeneous when ranked trials span generations that "
-            "recorded more than one commit, a dirty tree, or no readable revision; a single "
+            "recorded more than one tree, a dirty work tree, or no readable revision; a single "
             "generation is never flagged."
         )
     )
@@ -310,11 +312,17 @@ class CodeRevisionSummary(_SnapshotModel):
     generations: NonNegativeInt | None = Field(
         description="Generations that may have trained the ranked trials; null when not checked."
     )
-    commits: NonNegativeInt | None = Field(
-        description="Distinct commits those generations recorded; null when not checked."
+    trees: NonNegativeInt | None = Field(
+        description=(
+            "Distinct trees those generations recorded: their commit's files without the sweep "
+            "config; null when not checked."
+        )
     )
     dirty: NonNegativeInt | None = Field(
-        description="Generations that recorded a dirty tree; null when not checked."
+        description=(
+            "Generations whose tracked files, other than the sweep config, differed from their "
+            "commit; null when not checked."
+        )
     )
     unknown: NonNegativeInt | None = Field(
         description=(

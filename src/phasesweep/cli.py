@@ -738,7 +738,11 @@ def run(
         wall_start, started = time.time(), time.monotonic()
         try:
             run_experiment(
-                config, from_phase=from_phase, dry_run=dry_run, terminal_callback=finished.append
+                config,
+                from_phase=from_phase,
+                dry_run=dry_run,
+                terminal_callback=finished.append,
+                config_file=config_path,
             )
         except PhaseSweepShutdown as exc:
             if exc.published_result_committed:
@@ -1023,7 +1027,7 @@ def _code_revision_text(revision: CodeRevision | None) -> str:
     """Render a generation's recorded trainer revision for a ``show-winners`` comment line.
 
     :param CodeRevision | None revision: The recorded revision, ``None`` when none was readable.
-    :return str: The commit, marked ``(dirty)`` when tracked files differed, or ``unknown``.
+    :return str: The commit, ``(dirty)`` if files but the config differed, or ``unknown``.
     """
     if revision is None:
         return "unknown (not a git work tree or git unavailable)"

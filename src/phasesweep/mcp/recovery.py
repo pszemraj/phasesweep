@@ -612,7 +612,7 @@ def _load_recovery_config(store: RunStore, handle: RunHandle) -> Experiment:
             snapshot,
             handle.config_sha256,
             source=f"run snapshot {handle.run_id}",
-            config_dir=Path(handle.config_dir),
+            config_dir=Path(handle.config_path).parent,
         )
     except OSError as exc:
         raise RunRecoveryError(

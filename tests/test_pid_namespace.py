@@ -1052,7 +1052,7 @@ def test_runner_heartbeat_starts_before_launch_ready_and_refreshes_until_exit(
         store,
         run_id=run_id,
         config_sha256="a" * 64,
-        config_dir=tmp_path,
+        config_path=tmp_path / "exp.yaml",
         started_at=started_at,
         experiment_id="cancel_me",
     )
@@ -1273,7 +1273,7 @@ def test_runner_refuses_to_persist_a_receipt_without_a_pid_namespace(
         store,
         run_id="srv-no-namespace",
         config_sha256="0" * 64,
-        config_dir=tmp_path,
+        config_path=tmp_path / "exp.yaml",
         started_at=utc_now_iso(),
     )
     monkeypatch.setattr(mcp_runner, "read_pid_namespace", lambda: None)

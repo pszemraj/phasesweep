@@ -50,7 +50,13 @@ def _new_generation_id(experiment: Experiment, requested_id: str | None) -> str:
     return requested_id
 
 
-def _claim_generation(experiment: Experiment, generation_id: str, *, caller_owned_id: bool) -> None:
+def _claim_generation(
+    experiment: Experiment,
+    generation_id: str,
+    *,
+    caller_owned_id: bool,
+    config_file: Path | None,
+) -> None:
     """Exclusively create a generation namespace under the experiment lock.
 
     Freeze the effective configuration and reproducibility record before returning;
@@ -60,6 +66,7 @@ def _claim_generation(experiment: Experiment, generation_id: str, *, caller_owne
     :param Experiment experiment: Experiment whose generations root is created if missing.
     :param str generation_id: Id from :func:`_new_generation_id`.
     :param bool caller_owned_id: Whether the caller supplied ``generation_id``.
+    :param Path | None config_file: The sweep config the run was launched from, or ``None``.
     :raises OSError: The generation namespace already exists, or it or its
         provenance files could not be created.
     """
@@ -67,7 +74,7 @@ def _claim_generation(experiment: Experiment, generation_id: str, *, caller_owne
     path_ops._generations_dir(artifact_root).mkdir(parents=True, exist_ok=True)
     path_ops._generation_dir(artifact_root, generation_id).mkdir()
     provenance_ops._write_generation_provenance(
-        experiment, generation_id, caller_owned_id=caller_owned_id
+        experiment, generation_id, caller_owned_id=caller_owned_id, config_file=config_file
     )
 
 
@@ -89,6 +96,7 @@ class InvocationGeneration:
         generation_id: str,
         caller_owned_id: bool,
         from_phase: str | None,
+        config_file: Path | None,
     ) -> None:
         """Hold an unclaimed generation.
 
@@ -96,6 +104,8 @@ class InvocationGeneration:
         :param str generation_id: Id from :func:`_new_generation_id`.
         :param bool caller_owned_id: Whether the caller supplied ``generation_id``.
         :param str | None from_phase: Resume point recorded on the lifecycle state.
+        :param Path | None config_file: The sweep config the run was launched from, which the
+            recorded code revision leaves out, or ``None`` for an experiment built in memory.
         """
         self.experiment = experiment
         self.generation_id = generation_id
@@ -107,6 +117,7 @@ class InvocationGeneration:
         self.phase_counts: dict[str, PhaseCounts] = {}
         self._caller_owned_id = caller_owned_id
         self._from_phase = from_phase
+        self._config_file = config_file
         self._pending_winners: dict[str, Winner] = {}
 
     def claim(self) -> str:
@@ -118,7 +129,10 @@ class InvocationGeneration:
         """
         if not self.claimed:
             _claim_generation(
-                self.experiment, self.generation_id, caller_owned_id=self._caller_owned_id
+                self.experiment,
+                self.generation_id,
+                caller_owned_id=self._caller_owned_id,
+                config_file=self._config_file,
             )
             self.claimed = True
             _write_generation_state(

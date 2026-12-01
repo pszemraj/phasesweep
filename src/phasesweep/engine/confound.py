@@ -18,6 +18,7 @@ from typing import Literal, NotRequired, TypeAlias, TypedDict, get_args
 
 import optuna
 
+from phasesweep.config.common import is_sha256_hex
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.provenance import CodeRevision
 from phasesweep.engine.repeats import (
@@ -96,14 +97,15 @@ class TieDetail(TypedDict):
 class GenerationRevision(TypedDict):
     """The trainer revision one generation contributed to ranked trials.
 
-    ``record`` is ``recorded`` with the revision in ``commit`` and ``dirty``, ``unknown`` when
-    the generation found no git work tree to read, or ``unreadable`` when its record could
-    not be read; ``commit`` and ``dirty`` are ``None`` for the last two.
+    ``record`` is ``recorded`` with the revision in ``commit``, ``tree`` and ``dirty``,
+    ``unknown`` when the generation found no git work tree to read, or ``unreadable`` when
+    its record could not be read; the three are ``None`` for the last two.
     """
 
     generation_id: str
     record: Literal["recorded", "unknown", "unreadable"]
     commit: str | None
+    tree: str | None
     dirty: bool | None
     trials: list[int]
 
@@ -546,12 +548,14 @@ def _code_revision_check(
     """Compare the trainer revisions of generations that may have trained ranked trials.
 
     One generation is one recorded code state, so a population from one generation is never
-    flagged. Across generations the check flags more than one commit, any dirty tree (two
-    dirty trees at one commit may differ and the record cannot show them equal), and any
+    flagged. Across generations the check flags more than one tree, any dirty work tree (two
+    dirty work trees at one tree may differ and the record cannot show them equal), and any
     generation whose revision is unknown or unreadable, unless every generation is unknown:
     then nothing was recorded to compare, and the check is ``n/a`` with the generations
-    listed. A changed commit stays allowed on resume; this only says what the winner was
-    chosen among.
+    listed. The tree and the dirty state leave out the sweep config
+    (:func:`phasesweep.engine.provenance._code_revision`), so commits that differ only in it
+    compare equal. A changed commit stays allowed on resume; this only says what the winner
+    was chosen among.
 
     :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials by number; each carries
         its generation id, which selection requires.
@@ -578,10 +582,10 @@ def _code_revision_check(
             "reason": "no ranked generation recorded a code revision to compare",
             "detail": {"generations": generations},
         }
-    commits = {entry["commit"] for entry in generations if entry["commit"] is not None}
+    trees = {entry["tree"] for entry in generations if entry["tree"] is not None}
     # A dirty flag of None is a generation with no revision to compare.
     flagged = len(generations) > 1 and (
-        len(commits) > 1 or any(entry["dirty"] is not False for entry in generations)
+        len(trees) > 1 or any(entry["dirty"] is not False for entry in generations)
     )
     return {
         "verdict": "heterogeneous" if flagged else "ok",
@@ -604,6 +608,7 @@ def _generation_revision(
             "generation_id": generation_id,
             "record": read,
             "commit": None,
+            "tree": None,
             "dirty": None,
             "trials": trials,
         }
@@ -611,6 +616,7 @@ def _generation_revision(
         "generation_id": generation_id,
         "record": "recorded",
         "commit": read["commit"],
+        "tree": read["tree"],
         "dirty": read["dirty"],
         "trials": trials,
     }
@@ -881,26 +887,39 @@ def _validate_code_revision_detail(detail: object) -> CodeRevisionDetail:
         if not isinstance(entry, Mapping) or set(entry) != fields:
             raise ValueError("confound code_revision generation is malformed")
         generation_id, record = entry["generation_id"], entry["record"]
-        commit, dirty = entry["commit"], entry["dirty"]
+        commit, tree, dirty = entry["commit"], entry["tree"], entry["dirty"]
         trials = _trial_numbers(entry["trials"], label="code_revision trials")
         if not isinstance(generation_id, str) or not generation_id or not trials:
             raise ValueError("confound code_revision generation is malformed")
-        if record == "recorded" and isinstance(commit, str) and commit and isinstance(dirty, bool):
+        if (
+            record == "recorded"
+            and isinstance(commit, str)
+            and commit
+            and is_sha256_hex(tree)
+            and isinstance(dirty, bool)
+        ):
             generations.append(
                 {
                     "generation_id": generation_id,
                     "record": "recorded",
                     "commit": commit,
+                    "tree": tree,
                     "dirty": dirty,
                     "trials": trials,
                 }
             )
-        elif record in ("unknown", "unreadable") and commit is None and dirty is None:
+        elif (
+            record in ("unknown", "unreadable")
+            and commit is None
+            and tree is None
+            and dirty is None
+        ):
             generations.append(
                 {
                     "generation_id": generation_id,
                     "record": record,
                     "commit": None,
+                    "tree": None,
                     "dirty": None,
                     "trials": trials,
                 }
@@ -1033,16 +1052,21 @@ def _describe_evaluation_point(detail: EvaluationDetail, *, winner_trial: int) -
 def _describe_code_revision(detail: CodeRevisionDetail) -> str:
     """Say which distinct trainer revisions the ranked trials ran under, and which trials ran under each.
 
-    Generations that recorded the same commit and dirty state read as one revision, so a
-    revision that differs is never hidden behind repeats of the one that does not.
+    Generations that recorded the same tree and dirty state read as one revision, named by
+    the first one's commit, so a revision that differs is never hidden behind repeats of the
+    one that does not, and commits that differ only in the sweep config read as one.
 
     :param CodeRevisionDetail detail: Flagged code-revision evidence.
     :return str: The warning sentence.
     """
     generations = detail["generations"]
+    labels: dict[tuple[str | None, bool | None, str], str] = {}
     members: dict[str, set[int]] = {}
     for entry in generations:
-        members.setdefault(_revision_label(entry), set()).update(entry["trials"])
+        tree = entry["tree"]
+        key = (tree, entry["dirty"], entry["record"] if tree is None else "")
+        label = labels.setdefault(key, _revision_label(entry))
+        members.setdefault(label, set()).update(entry["trials"])
     listed = ", ".join(
         f"{label} ({_numbered('trial', sorted(numbers), ranges=True)})"
         for label, numbers in members.items()
@@ -1336,10 +1360,10 @@ def _confound_summary(
             "verdict": revision["verdict"],
             "remedy": _code_revision_remedy() if revision["verdict"] == "heterogeneous" else None,
             "generations": None if generations is None else len(generations),
-            "commits": (
+            "trees": (
                 None
                 if generations is None
-                else len({entry["commit"] for entry in generations if entry["commit"]})
+                else len({entry["tree"] for entry in generations if entry["tree"]})
             ),
             "dirty": (
                 None

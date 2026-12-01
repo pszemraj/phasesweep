@@ -216,19 +216,24 @@ def _generation_trials(*generations: str) -> list[optuna.trial.FrozenTrial]:
 
 _COMMIT_A = "a" * 40
 _COMMIT_B = "b" * 40
+_COMMIT_C = "c" * 40
+_TREE_A = "1" * 64
+_TREE_B = "2" * 64
 
 
 def test_code_revision_never_flags_one_generation_or_an_identical_clean_commit() -> None:
     """One generation is one recorded code state; two generations at one clean commit agree."""
     single = _generation_trials("g1", "g1", "g1")
-    block = _assess(single, single, revisions={"g1": {"commit": _COMMIT_A, "dirty": True}})
+    block = _assess(
+        single, single, revisions={"g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": True}}
+    )
     assert block["checks"]["code_revision"]["verdict"] == "ok"
     assert _flagged_checks(block) == []
 
     pair = _generation_trials("g1", "g2")
     same = {
-        "g1": {"commit": _COMMIT_A, "dirty": False},
-        "g2": {"commit": _COMMIT_A, "dirty": False},
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
     }
     check = _assess(pair, pair, revisions=same)["checks"]["code_revision"]
     assert check["verdict"] == "ok"
@@ -245,8 +250,8 @@ def test_code_revision_flags_what_cannot_be_shown_equal_and_never_raises() -> No
     """Another commit, a dirty tree, an unknown revision and an unreadable record each flag the check."""
     trials = _generation_trials("g1", "g1", "g2", "g3", "g4")
     revisions = {
-        "g1": {"commit": _COMMIT_A, "dirty": False},
-        "g2": {"commit": _COMMIT_A, "dirty": True},
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": True},
         "g3": "unknown",
     }
     block = _assess(trials, trials, revisions=revisions)
@@ -270,7 +275,7 @@ def test_code_revision_flags_what_cannot_be_shown_equal_and_never_raises() -> No
         block, winner_trial=4, extractor_kind="json_envelope", persistent=True
     )["code_revision"]
     assert summary["verdict"] == "heterogeneous"
-    assert (summary["generations"], summary["commits"], summary["dirty"], summary["unknown"]) == (
+    assert (summary["generations"], summary["trees"], summary["dirty"], summary["unknown"]) == (
         4,
         1,
         1,
@@ -280,8 +285,8 @@ def test_code_revision_flags_what_cannot_be_shown_equal_and_never_raises() -> No
 
     commits = _generation_trials("g1", "g2")
     split = {
-        "g1": {"commit": _COMMIT_A, "dirty": False},
-        "g2": {"commit": _COMMIT_B, "dirty": False},
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
     }
     assert _assess(commits, commits, revisions=split)["checks"]["code_revision"]["verdict"] == (
         "heterogeneous"
@@ -291,12 +296,12 @@ def test_code_revision_flags_what_cannot_be_shown_equal_and_never_raises() -> No
 def test_code_revision_warning_lists_each_distinct_revision_once_with_its_trials() -> None:
     """Generations at one commit read as one revision with its trial ranges, so the commit that differs stays listed."""
     trials = _generation_trials("g1", "g1", "g2", "g2", "g2", "g3", "g4", "g5")
-    clean_a = {"commit": _COMMIT_A, "dirty": False}
+    clean_a = {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False}
     revisions = {
         "g1": clean_a,
         "g2": clean_a,
-        "g3": {"commit": _COMMIT_B, "dirty": False},
-        "g4": {"commit": _COMMIT_B, "dirty": False},
+        "g3": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
+        "g4": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
         "g5": clean_a,
     }
     block = _assess(trials, trials, revisions=revisions)
@@ -305,6 +310,26 @@ def test_code_revision_warning_lists_each_distinct_revision_once_with_its_trials
     assert line == (
         "code_revision: ranked trials span 5 generations with 2 distinct trainer revisions "
         f"whose code may differ: {_COMMIT_A[:12]} (trials 0-4, 7), {_COMMIT_B[:12]} (trials 5, 6)"
+    )
+
+
+def test_code_revision_compares_trees_so_commits_to_the_sweep_config_alone_agree() -> None:
+    """Commits with one tree are one code state; the warning names a tree by its first commit."""
+    pair = _generation_trials("g1", "g2")
+    config_only = {
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_B, "tree": _TREE_A, "dirty": False},
+    }
+    check = _assess(pair, pair, revisions=config_only)["checks"]["code_revision"]
+    assert check["verdict"] == "ok"
+    assert [entry["commit"] for entry in check["detail"]["generations"]] == [_COMMIT_A, _COMMIT_B]
+
+    trials = _generation_trials("g1", "g2", "g3")
+    revisions = {**config_only, "g3": {"commit": _COMMIT_C, "tree": _TREE_B, "dirty": False}}
+    (line,) = _describe_flagged(_assess(trials, trials, revisions=revisions), winner_trial=0)
+    assert line == (
+        "code_revision: ranked trials span 3 generations with 2 distinct trainer revisions "
+        f"whose code may differ: {_COMMIT_A[:12]} (trials 0, 1), {_COMMIT_C[:12]} (trial 2)"
     )
 
 
@@ -327,7 +352,9 @@ def test_code_revision_is_unjudged_when_no_generation_recorded_a_revision() -> N
     assert (summary["verdict"], summary["generations"], summary["unknown"]) == ("n/a", 2, 2)
 
     mixed = _assess(
-        pair, pair, revisions={"g1": "unknown", "g2": {"commit": _COMMIT_A, "dirty": False}}
+        pair,
+        pair,
+        revisions={"g1": "unknown", "g2": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False}},
     )
     assert mixed["checks"]["code_revision"]["verdict"] == "heterogeneous"
     unreadable = _assess(pair, pair, revisions={"g1": "unknown"})
@@ -1196,7 +1223,7 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
             "verdict": "ok",
             "remedy": None,
             "generations": 1,
-            "commits": 0,
+            "trees": 0,
             "dirty": 0,
             "unknown": 1,
         },

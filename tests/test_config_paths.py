@@ -196,7 +196,7 @@ def test_file_loaded_relative_storage_is_bound_to_the_config_directory(
 
 @pytest.mark.integration
 def test_runner_snapshot_resolves_against_recorded_config_dir(tmp_path: Path) -> None:
-    """The runner anchors its state-directory snapshot to the recorded config directory."""
+    """The runner anchors its state-directory snapshot to the recorded config file's directory."""
     project = project_directory(tmp_path)
     (project / "trainer").mkdir()
     config = write_anchored_config(
@@ -215,7 +215,7 @@ def test_runner_snapshot_resolves_against_recorded_config_dir(tmp_path: Path) ->
         store,
         run_id=run_id,
         config_sha256=config_sha256,
-        config_dir=project,
+        config_path=config,
         started_at=started_at,
     )
     snapshot = store.config_snapshot_path(run_id)
@@ -246,30 +246,30 @@ def test_runner_snapshot_resolves_against_recorded_config_dir(tmp_path: Path) ->
     assert "x=0.5" in (attempt_dirs[0] / "stdout.log").read_text()
 
 
-def test_handle_config_dir_is_immutable(tmp_path: Path) -> None:
+def test_handle_config_path_is_immutable(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "state")
     pending = make_run_handle(
-        run_id="r-dir", launch_state="launching", config_dir=str(tmp_path / "a")
+        run_id="r-dir", launch_state="launching", config_path=str(tmp_path / "a.yaml")
     )
     store.create(pending)
     spawned = make_run_handle(
-        run_id="r-dir", started_at=pending.started_at, config_dir=str(tmp_path / "b")
+        run_id="r-dir", started_at=pending.started_at, config_path=str(tmp_path / "b.yaml")
     )
 
-    with pytest.raises(ValueError, match=r"immutable field\(s\): \['config_dir'\]"):
+    with pytest.raises(ValueError, match=r"immutable field\(s\): \['config_path'\]"):
         store.update(spawned)
-    store.update(replace(spawned, config_dir=pending.config_dir))
+    store.update(replace(spawned, config_path=pending.config_path))
 
     persisted = store.get("r-dir")
     assert persisted is not None
-    assert persisted.config_dir == str(tmp_path / "a")
+    assert persisted.config_path == str(tmp_path / "a.yaml")
 
 
-@pytest.mark.parametrize("config_dir", ["relative/dir", "", "/nul\0dir"])
-def test_handle_without_an_absolute_config_dir_is_malformed(
-    tmp_path: Path, config_dir: str
+@pytest.mark.parametrize("config_path", ["relative/exp.yaml", "", "/nul\0dir/exp.yaml"])
+def test_handle_without_an_absolute_config_path_is_malformed(
+    tmp_path: Path, config_path: str
 ) -> None:
     store = RunStore(tmp_path / "state")
-    store.create(make_run_handle(run_id="r-bad", config_dir=config_dir))
+    store.create(make_run_handle(run_id="r-bad", config_path=config_path))
 
     assert store.get("r-bad") is None

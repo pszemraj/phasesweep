@@ -270,7 +270,7 @@ def make_run_handle(
     run_id: str,
     experiment_id: str = "exp",
     config_sha256: str = "0" * 64,
-    config_dir: str = "/",
+    config_path: str = "/exp.yaml",
     pid: int | None = None,
     starttime: int | None = None,
     launch_state: RunLaunchState = "spawned",
@@ -285,7 +285,8 @@ def make_run_handle(
     :param str run_id: Run identifier.
     :param str experiment_id: Catalog experiment identifier.
     :param str config_sha256: Configuration digest the handle pins.
-    :param str config_dir: Absolute directory the snapshot's relative paths resolve against.
+    :param str config_path: Absolute cataloged config file, whose directory the snapshot's
+        relative paths resolve against.
     :param int | None pid: Runner PID, or this process when ``None``.
     :param int | None starttime: Runner start time, or the one read from ``/proc`` when ``None``.
     :param RunLaunchState launch_state: ``launching`` records no process identity at all.
@@ -316,7 +317,7 @@ def make_run_handle(
         run_id=run_id,
         experiment_id=experiment_id,
         config_sha256=config_sha256,
-        config_dir=config_dir,
+        config_path=config_path,
         pid=process_id,
         pgid=process_group_id,
         pid_starttime=process_starttime,
@@ -357,7 +358,7 @@ class DeadRunOptions(StagedRunOptions, total=False):
     """Arguments of :func:`make_run_handle` other than ``pid`` and ``starttime``."""
 
     config_sha256: str
-    config_dir: str
+    config_path: str
 
 
 def make_dead_run_handle(**kwargs: Unpack[DeadRunOptions]) -> RunHandle:
@@ -397,14 +398,14 @@ def claim_runner_handle(
     *,
     run_id: str,
     config_sha256: str,
-    config_dir: Path,
+    config_path: Path,
     started_at: str,
     experiment_id: str = "srv",
     visible_params_at_launch: VisibleParamsPolicy = "none",
 ) -> None:
     """Create the launch reservation a real MCP server owns before spawning.
 
-    ``config_dir`` is the cataloged config's directory, which the runner
+    ``config_path`` is the cataloged config file, whose directory the runner
     resolves the snapshot's relative paths against.
     """
     store.create(
@@ -412,7 +413,7 @@ def claim_runner_handle(
             run_id=run_id,
             experiment_id=experiment_id,
             config_sha256=config_sha256,
-            config_dir=str(config_dir),
+            config_path=str(config_path),
             started_at=started_at,
             launch_state="launching",
             visible_params_at_launch=visible_params_at_launch,
@@ -499,7 +500,7 @@ def run_claimed_runner(
         store,
         run_id=run_id,
         config_sha256=config_sha256,
-        config_dir=config.resolve().parent,
+        config_path=config.resolve(),
         started_at=started_at,
         experiment_id=experiment_id,
     )
@@ -574,7 +575,7 @@ def _stage_run(
     snapshot = config.read_bytes()
     handle = new_handle(
         config_sha256=hashlib.sha256(snapshot).hexdigest(),
-        config_dir=str(config.resolve().parent),
+        config_path=str(config.resolve()),
         **handle_kwargs,
     )
     store.create(handle)
