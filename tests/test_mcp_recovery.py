@@ -1358,7 +1358,7 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
     planned = "recover 1 cleanup-uncertain trial" if terminal else "settle 1 stale trial"
     assert planned in preflight.output
     assert preflight.output.count(f"Attempt {attempt_id} phase=") == 1
-    assert "training process group: recorded process group has exited" in preflight.output
+    assert "training process group: the recorded process group has exited" in preflight.output
     confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)
 
     assert confirmed.exit_code == 0, confirmed.output
