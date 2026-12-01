@@ -29,6 +29,7 @@ from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import trial_outcome_reason
 from phasesweep.engine.confound import (
+    ConfoundBlock,
     _confound_summary,
     _validate_confound_block,
 )
@@ -101,6 +102,7 @@ from phasesweep.engine.state import (
     TRIAL_STATE_NAMES,
     InterruptedReruns,
     PublicationState,
+    Winner,
     WinnerSource,
     _interrupted_reruns,
     _parse_winner_source,
@@ -353,34 +355,76 @@ def _winner_view(
             observed = dict(validated.observed)
         provenance = data.get("objective_provenance")
         study_name = data.get("study_name")
-        extractor = provenance.get("extractor") if isinstance(provenance, Mapping) else None
-        kind = extractor.get("kind") if isinstance(extractor, Mapping) else None
-        confound = _confound_summary(
-            confound_block,
-            winner_trial=trial_number,
-            extractor_kind=kind if isinstance(kind, str) else "unknown",
+        recorded = Winner(
+            trial_number=trial_number,
+            params=dict(params),
+            effective_overrides=dict(effective_overrides),
+            metric=metric,
+            gates=gates,
+            completion=dict(completion),
+            study_name=study_name if isinstance(study_name, str) else None,
+            source=source,
+            objective_provenance=dict(provenance) if isinstance(provenance, Mapping) else None,
+            observed=observed,
+            repeats=repeats,
+        )
+        return phase_winner_view(
+            recorded,
+            phase_name,
+            confound=confound_block,
             persistent=persistent,
             dependents=dependents,
         )
-        return PhaseWinnerView(
-            phase=phase_name,
-            trial_number=trial_number,
-            metric=metric,
-            params=dict(params),
-            effective_overrides=dict(effective_overrides),
-            gates_passed=(all(bool(g.get("passed")) for g in gates) if gates else None),
-            incomplete=bool(completion.get("incomplete", False)),
-            source=source,
-            study_name=study_name if isinstance(study_name, str) else None,
-            confound=confound,
-            confound_detail=confound_block,
-            finished_trials=_recorded_count(completion.get("finished_trials")),
-            observed=observed,
-            repeats=None if repeats is None else _repeats_summary(repeats),
-            repeats_detail=repeats,
-        )
     except (KeyError, ValueError, TypeError, OverflowError):
         return None
+
+
+def phase_winner_view(
+    winner: Winner,
+    phase_name: str,
+    *,
+    confound: ConfoundBlock,
+    persistent: bool,
+    dependents: Sequence[str],
+) -> PhaseWinnerView:
+    """Derive the facts a winner view shows from a winner, before read-time advice.
+
+    :param Winner winner: The winner, read from its file or from the engine's report.
+    :param str phase_name: Phase name exposed by the winner.
+    :param ConfoundBlock confound: The winner's validated confound block.
+    :param bool persistent: Whether the display config keeps its trials between runs, which
+        decides the survivorship remedy (:func:`phasesweep.engine.confound._confound_summary`).
+    :param Sequence[str] dependents: Phases that inherit this one in the display config.
+    :return PhaseWinnerView: The view, without advisories or generation identity.
+    """
+    provenance = winner.objective_provenance
+    extractor = provenance.get("extractor") if provenance is not None else None
+    kind = extractor.get("kind") if isinstance(extractor, Mapping) else None
+    return PhaseWinnerView(
+        phase=phase_name,
+        trial_number=winner.trial_number,
+        metric=winner.metric,
+        params=dict(winner.params),
+        effective_overrides=dict(winner.effective_overrides),
+        gates_passed=(
+            all(bool(gate.get("passed")) for gate in winner.gates) if winner.gates else None
+        ),
+        incomplete=bool(winner.completion.get("incomplete", False)),
+        source=winner.source,
+        study_name=winner.study_name,
+        confound=_confound_summary(
+            confound,
+            winner_trial=winner.trial_number,
+            extractor_kind=kind if isinstance(kind, str) else "unknown",
+            persistent=persistent,
+            dependents=dependents,
+        ),
+        confound_detail=confound,
+        finished_trials=_recorded_count(winner.completion.get("finished_trials")),
+        observed=dict(winner.observed),
+        repeats=None if winner.repeats is None else _repeats_summary(winner.repeats),
+        repeats_detail=winner.repeats,
+    )
 
 
 def _read_winner_path(

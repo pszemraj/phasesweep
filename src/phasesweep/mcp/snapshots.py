@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.artifacts import read_yaml_or_none
-from phasesweep.engine.confound import ConfoundCheck, ConfoundVerdict, _confound_summary
+from phasesweep.engine.confound import ConfoundCheck, ConfoundVerdict
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
 from phasesweep.engine.ledger import ValidatedLedger, validate_ledger
 from phasesweep.engine.optuna import _published_phase_trial_refs
@@ -22,12 +22,11 @@ from phasesweep.engine.read import (
     EngineStatus,
     PhaseWinnerView,
     ResultContext,
-    _recorded_count,
+    phase_winner_view,
     read_result,
     read_status,
     with_winner_advisories,
 )
-from phasesweep.engine.repeats import _repeats_summary
 from phasesweep.engine.state import (
     TRIAL_STATE_NAMES,
     InterruptedReruns,
@@ -428,35 +427,14 @@ def _engine_winner_view(
     :raises RuntimeError: The winner carries no confound verdicts.
     :return PhaseWinnerView: View of the winner with its advice.
     """
-    provenance = winner.objective_provenance
-    extractor = provenance.get("extractor") if isinstance(provenance, Mapping) else None
-    kind = extractor.get("kind") if isinstance(extractor, Mapping) else None
     if winner.confound is None:
         raise RuntimeError("Current-format winner is missing confound verdicts.")
-    view = PhaseWinnerView(
-        phase=phase,
-        trial_number=winner.trial_number,
-        metric=winner.metric,
-        params=dict(winner.params),
-        effective_overrides={},
-        gates_passed=(
-            all(bool(gate.get("passed")) for gate in winner.gates) if winner.gates else None
-        ),
-        incomplete=bool(winner.completion.get("incomplete", False)),
-        source=winner.source,
-        study_name=winner.study_name,
-        confound=_confound_summary(
-            winner.confound,
-            winner_trial=winner.trial_number,
-            extractor_kind=kind if isinstance(kind, str) else "unknown",
-            persistent=experiment.persistent,
-            dependents=experiment.phases_inheriting(phase),
-        ),
-        observed=dict(winner.observed),
-        repeats=None if winner.repeats is None else _repeats_summary(winner.repeats),
-        repeats_detail=winner.repeats,
-        confound_detail=winner.confound,
-        finished_trials=_recorded_count(winner.completion.get("finished_trials")),
+    view = phase_winner_view(
+        replace(winner, effective_overrides={}),
+        phase,
+        confound=winner.confound,
+        persistent=experiment.persistent,
+        dependents=experiment.phases_inheriting(phase),
     )
     return with_winner_advisories(experiment, view, config_matches=True, ledger=ledger)
 
