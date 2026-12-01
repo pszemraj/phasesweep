@@ -1778,6 +1778,23 @@ def _cleanup_recovered_trial_numbers(study: optuna.Study) -> set[int]:
     return {value for value in raw if type(value) is int and value >= 0}
 
 
+def _cleanup_uncertain_trials(study: optuna.Study) -> list[optuna.trial.FrozenTrial]:
+    """Return the terminal trials whose cleanup no recovery has confirmed yet.
+
+    :param optuna.Study study: Study whose trials and cleanup recovery ledger are read.
+    :return list[optuna.trial.FrozenTrial]: Finished trials outside the ledger for which
+        :func:`_trial_requires_cleanup_recovery` holds, in study order.
+    """
+    recovered = _cleanup_recovered_trial_numbers(study)
+    return [
+        trial
+        for trial in study.get_trials(deepcopy=False)
+        if trial.state.is_finished()
+        and trial.number not in recovered
+        and _trial_requires_cleanup_recovery(trial)
+    ]
+
+
 def _record_cleanup_recovery(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
     """Persist confirmed trial cleanup before retiring its other authorities.
 

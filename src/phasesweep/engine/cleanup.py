@@ -13,6 +13,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import (
     _AttemptRecord,
     _cleanup_recovered_trial_numbers,
+    _cleanup_uncertain_trials,
     _fail_stale_running_trial,
     _PreflightCleanupReport,
     _record_cleanup_recovery,
@@ -23,7 +24,6 @@ from phasesweep.engine.attempts import (
     _resolve_attempt,
     _trial_attempt_record,
     _trial_dir_from_attr,
-    _trial_requires_cleanup_recovery,
 )
 from phasesweep.engine.ledger import copy_studies_for_recovery
 from phasesweep.engine.paths import _trial_dir_for
@@ -299,15 +299,8 @@ def _recover_cleanup_uncertain_trials(
         or found when inspecting.
     :raises ProcessCleanupUncertainError: A recorded trial cannot be inspected or cleaned.
     """
-    recovered_trial_numbers = _cleanup_recovered_trial_numbers(study)
     count = 0
-    for trial in study.get_trials(deepcopy=False):
-        if not (
-            trial.state.is_finished()
-            and trial.number not in recovered_trial_numbers
-            and _trial_requires_cleanup_recovery(trial)
-        ):
-            continue
+    for trial in _cleanup_uncertain_trials(study):
         trial_dir = _trial_dir_from_attr(
             trial, f"recover cleanup-uncertain trial {trial.number} in study {study.study_name}"
         )

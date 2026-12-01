@@ -21,10 +21,7 @@ from phasesweep.config.search import (
     phase_draws,
     retry_target_ceiling,
 )
-from phasesweep.engine.attempts import (
-    _cleanup_recovered_trial_numbers,
-    _trial_requires_cleanup_recovery,
-)
+from phasesweep.engine.attempts import _cleanup_uncertain_trials
 from phasesweep.engine.bounds import bound_violations, recorded_constraints
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
@@ -1230,14 +1227,8 @@ def _awaits_cleanup_recovery(study: optuna.Study, abort: Mapping[str, object]) -
     :return bool: Whether the abort's policy is ``unsafe_process_cleanup`` and a terminal
         trial still lacks confirmed cleanup.
     """
-    if abort.get("policy") != "unsafe_process_cleanup":
-        return False
-    recovered = _cleanup_recovered_trial_numbers(study)
-    return any(
-        trial.state.is_finished()
-        and trial.number not in recovered
-        and _trial_requires_cleanup_recovery(trial)
-        for trial in study.get_trials(deepcopy=False)
+    return abort.get("policy") == "unsafe_process_cleanup" and bool(
+        _cleanup_uncertain_trials(study)
     )
 
 
