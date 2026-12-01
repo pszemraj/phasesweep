@@ -302,7 +302,6 @@ def _bind_lock_identities(
     devices: list[GpuDevice],
     *,
     uuid_map: dict[str, str] | None = None,
-    mig_uuids: set[str] | None = None,
 ) -> list[GpuDevice]:
     """Bind CUDA tokens to canonical GPU or MIG lock identities.
 
@@ -313,8 +312,6 @@ def _bind_lock_identities(
     :param list[GpuDevice] devices: Devices built from configured, ambient, or
         detected tokens.
     :param dict[str, str] | None uuid_map: Already-probed index-to-UUID map,
-        when available.
-    :param set[str] | None mig_uuids: Already-probed MIG instance identities,
         when available.
     :raises GpuConfigurationError: A token is neither a numeric index nor a
             ``GPU-``/``MIG-`` identity (see :func:`_validate_device_token_shapes`),
@@ -332,9 +329,7 @@ def _bind_lock_identities(
     if uuid_map is None and (numeric or gpu_tokens):
         uuid_map = _detect_gpu_inventory()[1]
     uuid_map = uuid_map or {}
-    if mig_uuids is None and mig_tokens:
-        mig_uuids = _detect_mig_uuid_set()
-    mig_uuids = mig_uuids or set()
+    mig_uuids = _detect_mig_uuid_set() if mig_tokens else set()
     if mig_tokens and not mig_uuids:
         raise _inventory_unusable(
             "nvidia-smi -L",
