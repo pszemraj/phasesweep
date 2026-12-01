@@ -924,11 +924,11 @@ def open_existing_studies(ledger: ValidatedLedger, phase_name: str) -> list[optu
     snapshot = _journal_snapshot_storage(ledger.storage_url, f"the studies of phase {phase_name!r}")
     if snapshot is None:
         return []
-    opened = (
-        _open_existing_journal_study(ledger.storage_url, name)
-        for name in _phase_study_names(snapshot, ledger.experiment_name, phase_name)
-    )
-    return [study for study in opened if study is not None]
+    captured = _phase_studies(snapshot, ledger.experiment_name, phase_name)
+    if not captured:
+        return []
+    live = _resolve_storage(ledger.storage_url)
+    return [_open_existing_journal_study(study, live, ledger.storage_url) for study in captured]
 
 
 def repair_incomplete_journal_record(ledger: ValidatedLedger) -> None:
@@ -1327,28 +1327,28 @@ def _require_replay_matches_snapshot(
             )
 
 
-def _open_existing_journal_study(storage_url: str, study_name: str) -> optuna.Study | None:
-    """Open a journal study live only after a complete snapshot proves it exists.
+def _open_existing_journal_study(
+    snapshot: optuna.Study, live_storage: JournalStorage, storage_url: str
+) -> optuna.Study:
+    """Open a journal study live once a complete snapshot, read first, has proved it exists.
 
-    This avoids Optuna creating a missing journal during lookup. The live replay
-    must retain the captured study and trial identities.
+    Opening only a study the snapshot holds keeps Optuna from creating a missing journal or
+    study during lookup. The live replay must retain the captured study and trial identities.
 
-    :param str storage_url: Journal storage URL holding the study.
-    :param str study_name: Study to open.
-    :return optuna.Study | None: The live study, or ``None`` when the complete
-        snapshot holds no such study.
-    :raises StudyStorageUnavailableError: The snapshot is unreadable or
-        incomplete, or the live replay disagrees with it.
+    :param optuna.Study snapshot: The study as the complete snapshot replayed it.
+    :param JournalStorage live_storage: Live storage on the same journal, built after the
+        snapshot was read; the studies of one phase share it, so it replays the journal once.
+    :param str storage_url: Journal storage URL holding the study, named in a refusal.
+    :return optuna.Study: The live study.
+    :raises StudyStorageUnavailableError: The live replay lost the study or disagrees with
+        the snapshot.
     """
-    snapshot = _load_journal_study_snapshot(storage_url, study_name)
-    if snapshot is None:
-        return None
     try:
-        live = optuna.load_study(study_name=study_name, storage=_resolve_storage(storage_url))
+        live = optuna.load_study(study_name=snapshot.study_name, storage=live_storage)
     except KeyError as exc:
         raise StudyStorageUnavailableError(
             f"Journal storage {journal_file_path(storage_url)} lost study "
-            f"{study_name!r} between its complete snapshot and the live replay."
+            f"{snapshot.study_name!r} between its complete snapshot and the live replay."
         ) from exc
     _require_replay_matches_snapshot(snapshot, live, storage_url)
     return live
@@ -1358,8 +1358,8 @@ def open_registry_study(locator: str, study_name: str) -> optuna.Study | None:
     """Validate and open the live study named by a recovery-registry locator.
 
     The caller holds the experiment lock. Scan the locator's whole ledger before
-    opening any study, repair a partial final record, then use
-    :func:`_open_existing_journal_study` to confirm absence or matching live replay.
+    opening any study, repair a partial final record, then confirm absence in a complete
+    snapshot or open the study live through :func:`_open_existing_journal_study`.
     Missing journals and studies return ``None`` without creating storage.
 
     :param str locator: Storage URL recorded in (or recovered for) the entry.
@@ -1376,4 +1376,7 @@ def open_registry_study(locator: str, study_name: str) -> optuna.Study | None:
     """
     _scan_ledger_format(locator)
     _repair_incomplete_journal_record(locator)
-    return _open_existing_journal_study(locator, study_name)
+    snapshot = _load_journal_study_snapshot(locator, study_name)
+    if snapshot is None:
+        return None
+    return _open_existing_journal_study(snapshot, _resolve_storage(locator), locator)
