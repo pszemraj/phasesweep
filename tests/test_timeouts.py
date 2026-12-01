@@ -13,7 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.config.models import Experiment, Metric, Phase
+from phasesweep.config.models import Experiment, Metric, Phase, _wandb_query
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import WinnerIntegrityError, phase_timeout
 from phasesweep.engine.ledger import _resolve_storage
@@ -872,6 +872,9 @@ def test_slow_wandb_position_read_never_costs_an_accepted_trial(
     experiment = make_experiment(workdir=tmp_path, metric=Metric(extractor=objective))
     executed = _executed_trial(
         tmp_path, ProcessResult(return_code=0, timed_out=False, pid=123, duration_seconds=0.1)
+    )
+    executed = replace(
+        executed, ctx=replace(executed.ctx, wandb_query=_wandb_query(experiment, []))
     )
 
     result = extract_trial_result(experiment=experiment, executed=executed, deadline=150.0)

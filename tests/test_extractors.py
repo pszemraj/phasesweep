@@ -901,7 +901,9 @@ def test_a_definite_gate_failure_outranks_an_unreadable_one(tmp_path, monkeypatc
         gates.append(RequiredFileGate(type="required_file", path="checkpoint.pt"))
     result = extract_trial_result(
         experiment=experiment,
-        executed=ExecutedTrial(make_trial_context(tmp_path), ProcessResult(0, False, -1, 1.0)),
+        executed=ExecutedTrial(
+            make_trial_context(tmp_path, wandb=gates[0]), ProcessResult(0, False, -1, 1.0)
+        ),
         gates=gates,
     )
     assert result.failure_reason is not None

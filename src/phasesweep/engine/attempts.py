@@ -1087,6 +1087,7 @@ def read_finished_attempt(
             None if producing.mlflow is None else producing.mlflow.target(polling=current.mlflow)
         ),
         mlflow_query=compile_mlflow_query(reading, gates),
+        wandb_query=_wandb_query(reading, gates),
         wandb_environment=environment,
         mlflow_environment=environment,
         baseline=baseline,
@@ -1099,7 +1100,7 @@ def read_finished_attempt(
         earlier_attempts=history.earlier,
     )
     worker: contextlib.AbstractContextManager[tuple[str, Path] | None] = contextlib.nullcontext()
-    if reader_generation_id is not None and (ctx.mlflow_query or _wandb_query(reading, gates)):
+    if reader_generation_id is not None and (ctx.mlflow_query or ctx.wandb_query):
         worker = tracking_operation(current, reader_generation_id)
     with worker as process_slot:
         result = extract_trial_result(

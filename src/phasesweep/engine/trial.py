@@ -861,12 +861,7 @@ def extract_trial_result(
         acceptance.
     :return TrialResult: Finite metric and feasibility, or no metric and a failure reason.
     """
-    executed = replace(
-        executed,
-        ctx=replace(
-            executed.ctx, wandb_query=_wandb_query(experiment, gates or []), earlier_files=[]
-        ),
-    )
+    executed = replace(executed, ctx=replace(executed.ctx, earlier_files=[]))
     rc = executed.process.return_code
     duration = executed.process.duration_seconds
     failure_reason = executed.process.failure_reason
