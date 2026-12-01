@@ -1,14 +1,7 @@
 """Shared supervised launch mechanics for remote SDK workers.
 
-W&B evidence reads and every MLflow operation the controller performs, writes included, run the
-tracker SDK in a separate process instead of in the controller. The engine promises one absolute
-deadline over SDK construction, requests and retries. A call blocked in an SDK's HTTP layer cannot
-be cancelled from the process that made it, and the SDKs retry on their own, so no timeout the
-code can hand an SDK is that deadline. A process the supervisor can kill is: it stops at the
-deadline and takes its descendants with it, where an in-process call would run past the trial,
-phase or run budget. Evidence reads use the trial attempt's durable process slot. Controller
-tracking operations register their own slots under the invoking generation so recovery can find
-and clean up those workers after the controller dies.
+Tracker SDK calls run in a killable process because a call blocked in an SDK's HTTP layer cannot
+be cancelled in-process, so only killing the process enforces the absolute deadline.
 """
 
 from __future__ import annotations
@@ -39,9 +32,7 @@ _BACKEND_NAMES = {"mlflow": "MLflow", "wandb": "W&B"}
 def report_reserve(budget_seconds: float, report_seconds: float) -> float:
     """Return how long before its deadline a polling worker stops polling.
 
-    The requests still to come after polling stops, and the response that reports them, finish
-    before the supervisor stops the worker, so a missing run or an unfinished one is reported as
-    such instead of surfacing as a timeout. An answer that arrives in the reserve is still used.
+    The reserve lets the final requests and report finish before the supervisor stops the worker.
 
     :param float budget_seconds: Time the worker has to poll and report.
     :param float report_seconds: Time the backend's last requests and report need.
@@ -53,11 +44,8 @@ def report_reserve(budget_seconds: float, report_seconds: float) -> float:
 def worker_environment(environment: Mapping[str, str] | None) -> dict[str, str]:
     """Retain composed credentials plus the orchestrator's Python bootstrap and opt-outs.
 
-    :param Mapping[str, str] | None environment: Composed trainer environment, or
-        ``None`` for the orchestrator's own environment.
-    :return dict[str, str]: Worker environment whose ``PYTHON*`` variables match
-        the orchestrator's exactly, carrying any telemetry opt-out the
-        orchestrator sets.
+    :param Mapping[str, str] | None environment: Composed trainer environment, or ``None``.
+    :return dict[str, str]: Environment whose ``PYTHON*`` variables match the orchestrator's.
     """
     worker_environment = dict(os.environ if environment is None else environment)
     # The worker runs the controller's interpreter and must import the SDK installation the
@@ -92,17 +80,14 @@ def run_worker(
     :param Mapping[str, object] request: Backend request payload; it must serialize to JSON.
     :param Path worker_path: Backend worker entry point.
     :param str backend: Backend name for scratch files and diagnostics.
-    :param frozenset[str] statuses: Response statuses the task can report; any
-        other outcome preserves the worker's stderr for diagnosis.
+    :param frozenset[str] statuses: Response statuses the task can report.
     :param str run_id: Immutable attempt ID, also used by process recovery.
     :param Path attempt_dir: Existing attempt directory and durable process slot.
     :param Mapping[str, str] | None environment: Actual composed trainer environment.
     :param float deadline: Absolute ``time.monotonic()`` time the worker is stopped at.
-    :return tuple[ProcessResult, JsonObject, Path | None]: The worker's
-        process result, its response (empty when it wrote none), and the
-        preserved stderr path, if any.
-    :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
-    :raises ValueError: The worker's response is not a JSON object.
+    :return tuple[ProcessResult, JsonObject, Path | None]: Result, response, stderr path if kept.
+    :raises UnsafeProcessCleanupError: when worker cleanup is uncertain.
+    :raises ValueError: when the worker's response is not a JSON object.
     """
     from phasesweep.errors import UnsafeProcessCleanupError
     from phasesweep.runtime.files import cache_dir, private_atomic_write_text
