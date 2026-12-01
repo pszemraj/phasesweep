@@ -417,7 +417,7 @@ systemctl --user enable --now phasesweep-sweep.service
 journalctl --user -u phasesweep-sweep.service -f
 ```
 
-`enable-linger` keeps the user's service manager running without a login, so the unit starts at boot. `enable --now` links the unit, reloads the manager and starts it. The journal holds the console output. See [Following a run](#following-a-run) for the full log.
+`enable-linger` keeps the user's service manager running without a login, so the unit starts at boot. Without lingering the service manager stops when the user's last session ends and stops the unit with it, so the sweep ends at the last logout; `loginctl show-user "$USER" --property=Linger` prints `Linger=yes` when lingering is on. `enable --now` links the unit, reloads the manager and starts it. The journal holds the console output. See [Following a run](#following-a-run) for the full log.
 
 To ride out a short tracker outage without a restart, raise the tracker's `timeout_seconds` (default 120 for MLflow, 600 for W&B). For MLflow it is `mlflow.timeout_seconds`, the one deadline over each tracker operation, retries included, so an operation that meets an outage shorter than it keeps retrying and the run goes on. It is outside the study fingerprint, so changing it keeps the study. For a W&B objective it is `metric.extractor.timeout_seconds`, the budget of each attempt to capture the finished summary, also outside the fingerprint. An outage longer than the deadline ends the run with status 75, which the unit restarts, and that restart is what a W&B sweep relies on for an outage longer than its extractor's `timeout_seconds`.
 
