@@ -560,7 +560,7 @@ def test_seed_audit_runs_one_configuration_once_per_repeat_value(
     assert winner.confound is not None
     assert winner.confound["checks"]["tie"] == {
         "verdict": "n/a",
-        "reason": "only one repeat group was ranked",
+        "reason": "only one configuration was ranked",
     }
 
 

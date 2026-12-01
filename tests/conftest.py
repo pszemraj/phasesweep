@@ -1160,7 +1160,7 @@ def single_trial_confound(trial_number: int) -> ConfoundBlock:
                     "failed_trials": [],
                 },
             },
-            "tie": {"verdict": "n/a", "reason": "only one trial was ranked"},
+            "tie": {"verdict": "n/a", "reason": "only one configuration was ranked"},
             "code_revision": {"verdict": "n/a", "reason": "only one trial was ranked"},
         },
     }

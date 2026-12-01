@@ -260,9 +260,7 @@ def _assess_population(
                 feasible={trial.number for trial in ordered} | set(incomplete_group),
                 axis=axis,
             ),
-            "tie": _tie(ordered, winner)
-            if ordered_groups is None
-            else _group_tie(ordered_groups, winner),
+            "tie": _tie(ordered, winner, ordered_groups),
             "code_revision": _code_revision_check(ordered, revisions, sources=revision_sources),
         },
     }
@@ -457,78 +455,40 @@ def _slot_state(
 def _tie(
     ranked: Sequence[optuna.trial.FrozenTrial],
     winner: optuna.trial.FrozenTrial,
+    groups: Sequence[RankedGroup] | None,
 ) -> TieCheck:
-    """Check whether the draw-position tiebreak chose between distinct configs.
+    """Check whether another configuration ties the winner exactly or, by group mean, within noise.
 
-    Selection breaks exact ties by lower draw position. Tied trials that share
-    the winner's params are repeats of one configuration and change nothing;
-    tied trials with other params mean the winner was chosen arbitrarily.
-    Single trials carry no noise estimate, so ``within_noise`` is ``None``.
+    A group ranked by median has no noise band, so without an exact tie its check is ``n/a``.
 
     :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials by number.
-    :param optuna.trial.FrozenTrial winner: The selected trial.
+    :param optuna.trial.FrozenTrial winner: The selected trial, or the winning group's last member.
+    :param Sequence[RankedGroup] | None groups: Ranked repeat groups, or ``None`` without repeats.
     :return TieCheck: The check record.
     """
-    if len(ranked) < 2:
-        return _not_checked("only one trial was ranked")
-    if all(trial.params == winner.params for trial in ranked):
+    units: dict[int, tuple[dict[str, object], float | None]] = (
+        {trial.number: (dict(trial.params), trial.value) for trial in ranked}
+        if groups is None
+        else {group.representative: (dict(group.params), group.aggregate) for group in groups}
+    )
+    params, value = units[winner.number]
+    if all(other == params for other, _ in units.values()):
         return _not_checked("only one configuration was ranked")
-    tied = [
-        trial.number
-        for trial in ranked
-        if trial.number != winner.number
-        and trial.value == winner.value
-        and trial.params != winner.params
-    ]
-    return {
-        "verdict": "heterogeneous" if tied else "ok",
-        "detail": {"tied_trials": tied, "within_noise": None, "pooled_sd": None, "df": None},
-    }
-
-
-def _group_tie(
-    groups: Sequence[RankedGroup],
-    winner: optuna.trial.FrozenTrial,
-) -> TieCheck:
-    """Check whether the winning repeat group stands clear of the other groups.
-
-    Both lists come from :func:`phasesweep.engine.repeats.tie_group_comparisons`.
-    ``tied_trials`` names the groups whose aggregate equals the winner's
-    exactly; the lowest member draw position broke that tie. ``within_noise``
-    names the groups whose mean lies within the noise band pooled over every
-    ranked configuration (:func:`phasesweep.engine.repeats.noise_band`), exact ties
-    included. Each group is named by its last member. A group with the winner's
-    params is another slot of the same configuration and is skipped, so with no other
-    configuration ranked the check is ``n/a``.
-
-    Groups ranked by median have no band. An exact tie still flags the check; without one
-    the check is ``n/a``, because seed noise was not judged and ``ok`` would claim it was.
-
-    :param Sequence[RankedGroup] groups: Ranked groups ordered by their members.
-    :param optuna.trial.FrozenTrial winner: The last member of the winning group.
-    :return TieCheck: The check record.
-    """
-    if len(groups) < 2:
-        return _not_checked("only one repeat group was ranked")
-    best = next(group for group in groups if group.representative == winner.number)
-    if all(dict(group.params) == dict(best.params) for group in groups):
-        # Every other group is another slot of the winner's configuration: nothing to compare.
-        return _not_checked("only one configuration was ranked")
-    comparisons = tie_group_comparisons(best, groups)
-    tied = sorted(each["trial_number"] for each in comparisons if each["gap"] == 0.0)
-    band = noise_band(groups)
-    if band is None:
-        if not tied:
+    tied = sorted(n for n, (other, score) in units.items() if other != params and score == value)
+    band = None if groups is None else noise_band(groups)
+    if groups is None or band is None:
+        if groups is not None and not tied:
             return _not_checked(
                 "reduce: median has no noise band, and no group matched the winner's median exactly"
             )
         return {
-            "verdict": "heterogeneous",
+            "verdict": "heterogeneous" if tied else "ok",
             "detail": {"tied_trials": tied, "within_noise": None, "pooled_sd": None, "df": None},
         }
-    noisy = sorted(each["trial_number"] for each in comparisons)
+    best = next(group for group in groups if group.representative == winner.number)
+    noisy = sorted(each["trial_number"] for each in tie_group_comparisons(best, groups))
     return {
-        "verdict": "heterogeneous" if tied or noisy else "ok",
+        "verdict": "heterogeneous" if noisy else "ok",
         "detail": {
             "tied_trials": tied,
             "within_noise": noisy,
@@ -955,23 +915,17 @@ def _describe_flagged(
     *,
     winner_trial: int,
     trials: Sequence[optuna.trial.FrozenTrial] = (),
-    noise_gaps: Mapping[int, tuple[float, float]] | None = None,
+    groups: Sequence[RankedGroup] | None = None,
 ) -> list[str]:
     """Describe each flagged check with the numbers behind it, for operator logs.
-
-    Each sentence states what the check found; ``show-winners`` and the MCP results carry each
-    flagged check's remedy (:func:`_confound_summary`).
 
     :param ConfoundBlock block: A freshly assessed block.
     :param int winner_trial: The selected trial, one of the block's ranked trials.
     :param Sequence[optuna.trial.FrozenTrial] trials: The assessed study's trials, whose
         params name the failed configurations, defaults to none.
-    :param Mapping[int, tuple[float, float]] | None noise_gaps: The gap and threshold of each
-        group within noise of the winning group, by the group's last member
-        (:func:`phasesweep.engine.repeats.tie_group_comparisons`), which a repeats phase's
-        flagged tie needs; defaults to None.
-    :raises ValueError: A repeats phase's tie flags groups within noise without ``noise_gaps``
-        for them.
+    :param Sequence[RankedGroup] | None groups: The ranked repeat groups the block was assessed
+        over, which a repeats phase's flagged tie needs; defaults to None.
+    :raises ValueError: A repeats phase's tie flags groups within noise without ``groups``.
     :return list[str]: One sentence per flagged check, led by the check's name and without a
         final period; empty when none flagged.
     """
@@ -991,16 +945,13 @@ def _describe_flagged(
     tie = checks["tie"]
     if tie["verdict"] == "heterogeneous":
         detail = tie["detail"]
-        groups = block["ranked_groups"]
-        if groups is None:
+        if block["ranked_groups"] is None:
             lines.append(
                 f"tie: {_numbered('trial', detail['tied_trials'])} matched the winner's value "
                 "exactly with different params"
             )
         else:
-            lines.append(
-                _describe_group_tie(detail, group_size=len(groups[0]), noise_gaps=noise_gaps)
-            )
+            lines.append(_describe_group_tie(detail, winner_trial=winner_trial, groups=groups))
     revision = checks["code_revision"]
     if revision["verdict"] == "heterogeneous":
         lines.append(_describe_code_revision(revision["detail"]))
@@ -1224,20 +1175,14 @@ def _numbered(noun: str, numbers: Sequence[int], *, ranges: bool = False) -> str
 
 
 def _describe_group_tie(
-    detail: TieDetail, *, group_size: int, noise_gaps: Mapping[int, tuple[float, float]] | None
+    detail: TieDetail, *, winner_trial: int, groups: Sequence[RankedGroup] | None
 ) -> str:
     """Describe a flagged tie between repeat groups, each named by its last member.
 
-    Exact ties are within noise too, so with a band they are listed among those groups at a
-    gap of 0. Groups ranked by median have no band and flag only on an exact tie. The band
-    pools configurations, not groups: slot groups with equal params are one configuration
-    that adds ``group_size - 1`` to ``df`` once (:func:`phasesweep.engine.repeats.noise_band`),
-    so ``df`` divided by that is the number of configurations it pooled.
-
     :param TieDetail detail: Flagged tie evidence of a repeats phase.
-    :param int group_size: Members of each complete group, one per repeat value, at least two.
-    :param Mapping[int, tuple[float, float]] | None noise_gaps: Gap and threshold by group.
-    :raises ValueError: A group within noise has no entry in ``noise_gaps``.
+    :param int winner_trial: The winning group's last member.
+    :param Sequence[RankedGroup] | None groups: The ranked repeat groups.
+    :raises ValueError: Groups within noise are flagged without ``groups``.
     :return str: The warning fragment.
     """
     noisy, pooled_sd, df = detail["within_noise"], detail["pooled_sd"], detail["df"]
@@ -1245,12 +1190,15 @@ def _describe_group_tie(
         return (
             f"tie: {_numbered('group', detail['tied_trials'])} matched the winner's median exactly"
         )
-    if noise_gaps is None or any(number not in noise_gaps for number in noisy):
-        raise ValueError("every repeat group within noise needs its gap and threshold")
+    if groups is None:
+        raise ValueError("a tie within noise is described from its ranked repeat groups")
+    best = next(group for group in groups if group.representative == winner_trial)
+    gaps = {each["trial_number"]: each for each in tie_group_comparisons(best, groups)}
     # Complete groups all hold one member per repeat value, so every pair shares a threshold.
-    threshold = noise_gaps[noisy[0]][1]
+    threshold = gaps[noisy[0]]["threshold"] or 0.0
+    group_size = best.spread["n"]
     listed = ", ".join(
-        f"group {number} at gap {objective_text(noise_gaps[number][0])}"
+        f"group {number} at gap {objective_text(gaps[number]['gap'])}"
         for number in noisy[:_LOGGED_VALUES]
     )
     if len(noisy) > _LOGGED_VALUES:

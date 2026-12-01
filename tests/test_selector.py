@@ -385,7 +385,7 @@ def test_repeats_group_with_failed_or_infeasible_member_cannot_rank(member: str)
     }
     assert winner.confound["checks"]["tie"] == {
         "verdict": "n/a",
-        "reason": "only one repeat group was ranked",
+        "reason": "only one configuration was ranked",
     }
 
 

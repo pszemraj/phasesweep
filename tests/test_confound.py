@@ -39,6 +39,7 @@ from phasesweep.engine.paths import _generation_winner_path
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.read import read_status
 from phasesweep.engine.repeats import (
+    RankedGroup,
     ReduceName,
     RepeatAxis,
     ranked_group,
@@ -709,6 +710,21 @@ def test_tie_between_repeats_of_one_config_is_unchecked(values: tuple[float, ...
     }
 
 
+def _ranked_groups(
+    trials: list[optuna.trial.FrozenTrial], groups: list[list[int]], reduce: ReduceName = "mean"
+) -> list[RankedGroup]:
+    """Rank complete grid repeat groups over ``seed`` by ``reduce``."""
+    by_number = {trial.number: trial for trial in trials}
+    return [
+        ranked_group(
+            [(number, float(by_number[number].value or 0.0)) for number in members],
+            {"x": by_number[members[0]].params["x"]},
+            reduce,
+        )
+        for members in groups
+    ]
+
+
 def _assess_groups(
     trials: list[optuna.trial.FrozenTrial],
     groups: list[list[int]],
@@ -718,14 +734,7 @@ def _assess_groups(
 ) -> dict[str, object]:
     """Assess complete grid repeat groups over ``seed`` by ``reduce``, lowest aggregate winning."""
     by_number = {trial.number: trial for trial in trials}
-    ranked_groups = [
-        ranked_group(
-            [(number, float(by_number[number].value or 0.0)) for number in members],
-            {"x": by_number[members[0]].params["x"]},
-            reduce,
-        )
-        for members in groups
-    ]
+    ranked_groups = _ranked_groups(trials, groups, reduce)
     best = min(ranked_groups, key=lambda group: (group.aggregate, group.numbers[0]))
     ranked = [by_number[number] for members in groups for number in members]
     return _assess_population(
@@ -739,26 +748,6 @@ def _assess_groups(
         groups=ranked_groups,
         incomplete_group=incomplete,
     )
-
-
-def _noise_gaps(
-    trials: list[optuna.trial.FrozenTrial], groups: list[list[int]]
-) -> dict[int, tuple[float, float]]:
-    """Return what selection hands the tie line: each group within noise's gap and threshold."""
-    by_number = {trial.number: trial for trial in trials}
-    ranked = [
-        ranked_group(
-            [(number, float(by_number[number].value or 0.0)) for number in members],
-            {"x": by_number[members[0]].params["x"]},
-            "mean",
-        )
-        for members in groups
-    ]
-    best = min(ranked, key=lambda group: (group.aggregate, group.numbers[0]))
-    return {
-        comparison["trial_number"]: (comparison["gap"], comparison["threshold"])
-        for comparison in tie_group_comparisons(best, ranked)
-    }
 
 
 def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
@@ -789,10 +778,15 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
         "pooled_sd": pytest.approx(math.sqrt(0.015)),
         "df": 3,
     }
-    gaps = _noise_gaps(trials, groups)
-    assert gaps == {3: (pytest.approx(0.1), pytest.approx(3.182446 * math.sqrt(0.015)))}
+    ranked = _ranked_groups(trials, groups)
+    (comparison,) = tie_group_comparisons(ranked[0], ranked)
+    assert (comparison["trial_number"], comparison["gap"], comparison["threshold"]) == (
+        3,
+        pytest.approx(0.1),
+        pytest.approx(3.182446 * math.sqrt(0.015)),
+    )
     assert _validate_confound_block(block, winner_trial=1) == block
-    (line,) = _describe_flagged(block, winner_trial=1, noise_gaps=gaps)
+    (line,) = _describe_flagged(block, winner_trial=1, groups=ranked)
     assert line == (
         "tie: 1 group is within noise of the winner, threshold 0.389768 (sd 0.122474 pooled "
         "over 3 configurations, df 3): group 3 at gap 0.1"
@@ -829,7 +823,9 @@ def test_pooled_band_holds_a_quiet_pair_the_per_pair_rule_called_clear() -> None
 
     assert block["checks"]["tie"]["detail"]["within_noise"] == [3]
     assert block["checks"]["tie"]["detail"]["pooled_sd"] == pytest.approx(math.sqrt(0.08 / 3))
-    assert _noise_gaps(trials, groups)[3][1] == pytest.approx(0.519691, abs=1e-6)
+    ranked = _ranked_groups(trials, groups)
+    (comparison,) = tie_group_comparisons(ranked[0], ranked)
+    assert comparison["threshold"] == pytest.approx(0.519691, abs=1e-6)
 
 
 def test_repeats_exact_group_tie_is_within_noise_and_clear_groups_are_ok() -> None:
@@ -847,7 +843,7 @@ def test_repeats_exact_group_tie_is_within_noise_and_clear_groups_are_ok() -> No
         "pooled_sd": 0.0,
         "df": 2,
     }
-    (line,) = _describe_flagged(tied, winner_trial=1, noise_gaps=_noise_gaps(trials, groups))
+    (line,) = _describe_flagged(tied, winner_trial=1, groups=_ranked_groups(trials, groups))
     assert line.endswith("(sd 0 pooled over 2 configurations, df 2): group 3 at gap 0")
 
     clear = _trials(
@@ -881,7 +877,7 @@ def test_repeats_tie_warning_counts_slot_groups_of_one_configuration_once() -> N
     groups = [[0, 1], [2, 3], [4, 5]]
     block = _assess_groups(trials, groups)
     assert block["checks"]["tie"]["detail"]["df"] == 2
-    (line,) = _describe_flagged(block, winner_trial=1, noise_gaps=_noise_gaps(trials, groups))
+    (line,) = _describe_flagged(block, winner_trial=1, groups=_ranked_groups(trials, groups))
     assert line.endswith("(sd 0.0141421 pooled over 2 configurations, df 2): group 3 at gap 0.01")
 
 
@@ -954,7 +950,7 @@ def test_repeats_single_group_leaves_tie_unchecked() -> None:
 
     assert block["checks"]["tie"] == {
         "verdict": "n/a",
-        "reason": "only one repeat group was ranked",
+        "reason": "only one configuration was ranked",
     }
     assert _validate_confound_block(block, winner_trial=1) == block
     assert _confound_summary(

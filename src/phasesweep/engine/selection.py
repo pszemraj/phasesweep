@@ -53,7 +53,6 @@ from phasesweep.engine.repeats import (
     observed_means,
     ranked_group,
     standing_repeat_attempts,
-    tie_group_comparisons,
 )
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -481,15 +480,7 @@ def select_winner(
         confound,
         winner_trial=best.number,
         trials=trials,
-        noise_gaps=(
-            None
-            if winning is None or ranking is None
-            else {
-                comparison["trial_number"]: (comparison["gap"], threshold)
-                for comparison in tie_group_comparisons(winning, ranking.groups)
-                if (threshold := comparison["threshold"]) is not None
-            }
-        ),
+        groups=None if ranking is None else ranking.groups,
     )
     if flagged and emit_advisories:
         # The warning states what each check found; the run's closing summary gives the
