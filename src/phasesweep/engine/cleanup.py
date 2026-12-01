@@ -156,7 +156,10 @@ def _recover_study_trials(
                 record = _trial_attempt(trial, phase_name)
                 report.process_actions[record] = _resolve_attempt(
                     record,
-                    context=f"Trial {trial.number} in study {study.study_name!r}",
+                    context=(
+                        f"{'Finished' if terminal else 'RUNNING'} trial {trial.number} "
+                        f"in study {study.study_name!r}"
+                    ),
                     evidence_action=OperatorAction.INSPECT_LOGS,
                     lifecycle_settles=not terminal,
                     confirm=confirm,

@@ -1301,7 +1301,9 @@ def _tell_recovered_trial(
         else:
             study.tell(trial.number, metric)
     except Exception as exc:
-        raise _settlement_error(study, trial, "make it terminal", exc) from exc
+        raise _settlement_error(
+            study, trial, "make it terminal after its processes were confirmed gone", exc
+        ) from exc
     if metric is not None:
         report.retained_results += 1
     if line is None:
