@@ -4,12 +4,6 @@ Run directly under ``python -I -S`` with a minimal pre-ACK environment and stdli
 imports only. The blocked child becomes the trainer group leader; the guardian
 stays outside that group, adopts the trainer's orphaned descendants where Linux
 allows, and retains GPU leases until cleanup.
-
-Without the package, two liveness rules here are copies of the controller's in
-``phasesweep.runtime.reaper``: :func:`_has_exited` of ``reaper._has_exited``, and the
-group-member rule of :func:`_trainer_group_alive` of
-``reaper._process_group_alive_with_members`` and ``reaper._group_member_pids``. Change
-each pair together.
 """
 
 from __future__ import annotations
@@ -174,23 +168,20 @@ def _read_launch_payload(ack_fd: int) -> tuple[str, dict[str, str], str | None] 
     return cmd, env, cwd
 
 
-def _has_exited(pid: int, state: bytes) -> bool:
+def has_exited(pid: int, state: str) -> bool:
     """Return whether a process whose ``stat`` reads ``state`` can no longer run.
 
-    ``X`` always means exited. ``Z`` means exited only once
-    ``/proc/<pid>/task`` lists no thread but the leader's own: a leader that
-    ends with ``pthread_exit`` reads ``Z`` while its other threads keep running.
-    An exiting thread leaves that listing without ever reading ``Z``, so the
-    other entries' own states are not read. A vanished entry has exited; an
-    unreadable listing keeps the lease.
+    A leader that ends with ``pthread_exit`` reads ``Z`` while ``/proc/<pid>/task`` still
+    lists its running threads, so ``Z`` means exited only once that listing holds the
+    leader alone; a missing listing (a vanished process, or macOS) means exited.
 
     :param int pid: Process whose ``stat`` was read.
-    :param bytes state: Its state field from ``/proc/<pid>/stat``.
+    :param str state: Its one-letter state.
     :return bool: Whether every thread of the process has exited.
     """
-    if state == b"X":
+    if state == "X":
         return True
-    if state != b"Z":
+    if state != "Z":
         return False
     try:
         with os.scandir(f"/proc/{pid}/task") as tasks:
@@ -201,14 +192,11 @@ def _has_exited(pid: int, state: bytes) -> bool:
         return False
 
 
-def _stat_fields(pid: int) -> list[bytes]:
-    """Read ``/proc/<pid>/stat`` and return the fields after the command name.
-
-    The command name sits in parentheses and may itself contain spaces or ``)``, so the
-    fields start after the last ``)``: state first, then the parent PID and process group.
+def stat_fields(pid: int) -> list[bytes]:
+    """Return the fields of ``/proc/<pid>/stat`` after the command name, state first.
 
     :param int pid: Process whose ``stat`` is read.
-    :return list[bytes]: The whitespace-separated fields after the command name.
+    :return list[bytes]: The whitespace-separated fields after the last ``)``.
     :raises FileNotFoundError: The process has vanished.
     :raises OSError: The ``stat`` file cannot be read.
     """
@@ -217,36 +205,15 @@ def _stat_fields(pid: int) -> list[bytes]:
     return data[data.rfind(b")") + 2 :].split()
 
 
-def _unreadable_member(pid: int, pgid: int) -> bool | None:
-    """Decide whether a process whose ``stat`` could not be read is in the trainer group.
+def group_alive(pgid: int, members: list[int] | None = None) -> bool:
+    """Return whether a process group still has a member that can run, or that is unknown.
 
-    ``getpgid`` answers without procfs. It is asked only while ``killpg`` finds the group,
-    which cannot gain members once it is gone.
+    Without a readable ``/proc`` only ``killpg(pgid, 0)`` answers, so an existing group counts
+    as alive.
 
-    :param int pid: Process whose ``stat`` was unreadable.
-    :param int pgid: Trainer process group.
-    :return bool | None: ``True`` for a member, ``False`` for none, ``None`` when unknown.
-    """
-    try:
-        return os.getpgid(pid) == pgid
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return None
-
-
-def _trainer_group_alive(pgid: int, members: list[int] | None = None) -> bool:
-    """Return whether the trainer root's process group still has a member that can run.
-
-    ``killpg(..., 0)`` is the primary existence probe. On Linux a procfs scan checks for
-    group members that have not exited, by :func:`_has_exited`. Unreadable possible members
-    keep the lease, as :func:`_unreadable_member` decides. Processes that left the group are
-    :func:`_trainer_alive`'s concern.
-
-    :param int pgid: Trainer process-group identifier.
-    :param list[int] | None members: When given, the scan continues past the first
-        live member and appends every live or unreadable member's PID here; the
-        verdict is the same either way.
+    :param int pgid: Process group to probe.
+    :param list[int] | None members: When given, every live or unreadable member's PID is
+        appended here; the verdict is the same either way.
     :return bool: ``True`` while a live member exists or absence is uncertain.
     """
     try:
@@ -270,30 +237,33 @@ def _trainer_group_alive(pgid: int, members: list[int] | None = None) -> bool:
                 continue
             pid = int(entry.name)
             try:
-                fields = _stat_fields(pid)
-                state = fields[0]
+                fields = stat_fields(pid)
+                state = fields[0].decode("ascii")
                 member_pgid = int(fields[2])
             except FileNotFoundError:
                 continue
             except (IndexError, OSError, ValueError):
-                verdict = _unreadable_member(pid, pgid)
-                if verdict is None:
+                # getpgid answers without procfs.
+                try:
+                    if os.getpgid(pid) != pgid:
+                        continue
+                except ProcessLookupError:
+                    continue
+                except OSError:
                     complete = False
-                if not verdict:
                     continue
             else:
                 if member_pgid != pgid:
                     continue
                 found_member = True
-                if _has_exited(pid, state):
+                if has_exited(pid, state):
                     continue
             live_member = True
             if members is None:
                 return True
             members.append(pid)
 
-    # A group that exists but had no readable member, or a scan with missing
-    # evidence, is not enough proof to release a host-wide GPU lock.
+    # A group killpg finds but whose members the scan missed or could not read stays alive.
     return live_member or not (found_member and complete)
 
 
@@ -336,7 +306,7 @@ def _adopted_children(root: int) -> list[int]:
             if not entry.name.isdigit() or entry.name == str(root):
                 continue
             try:
-                parent = int(_stat_fields(int(entry.name))[1])
+                parent = int(stat_fields(int(entry.name))[1])
             except (IndexError, OSError, ValueError):
                 continue
             if parent == guardian:
@@ -363,13 +333,13 @@ def _trainer_alive(pgid: int, members: list[int] | None = None, *, adopts: bool)
     :param bool adopts: Whether this process adopts the trainer's orphaned descendants.
     :return bool: ``True`` while something the trainer started may still run.
     """
-    group_alive = _trainer_group_alive(pgid, members)
+    group_lives = group_alive(pgid, members)
     if not adopts:
-        return group_alive
+        return group_lives
     children_alive = _children_remain()
     if children_alive and members is not None:
         members.extend(pid for pid in _adopted_children(pgid) if pid not in members)
-    return group_alive or children_alive
+    return group_lives or children_alive
 
 
 def _describe_members(pids: list[int]) -> str:

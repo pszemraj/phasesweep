@@ -75,11 +75,11 @@ from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.process import write_attempt_lifecycle
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
-    _process_group_alive,
     read_boot_id,
     read_proc_starttime,
 )
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
+from phasesweep.runtime.supervisor import group_alive
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import (
     console_script,
@@ -1913,7 +1913,7 @@ def test_runner_cancel_records_cancelled(tmp_path: Path) -> None:
     assert status["result_snapshot_state"] == "complete"
     assert status["result_snapshot"]["status"]["phases"][0]["trials"]["INTERRUPTED"] == 1
     assert status["result_snapshot"]["winners"] == []
-    assert not _process_group_alive(trial_pgid)
+    assert not group_alive(trial_pgid)
 
 
 @pytest.mark.integration

@@ -1100,7 +1100,7 @@ def test_recovery_after_a_runner_kill_reads_the_reruns_own_run(
         assert set(tracker.lookups.read_text().splitlines()) == {f"e/p/{rerun_id}"}
     finally:
         if reader is not None:
-            reaper.cleanup_stale_trial_process(reader, grace_seconds=0.2)
+            reaper.cleanup_stale_trial_process(reader)
 
 
 @pytest.mark.integration
@@ -1178,4 +1178,4 @@ def test_recovery_stops_the_reader_of_a_killed_reread(
         assert (tmp_path / "launches").read_text().splitlines() == ["launch"]
     finally:
         if reader is not None and reaper.stale_trial_process_decision(reader).action != "gone":
-            reaper.cleanup_stale_trial_process(reader, grace_seconds=0.2)
+            reaper.cleanup_stale_trial_process(reader)

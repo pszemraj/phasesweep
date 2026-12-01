@@ -1468,7 +1468,8 @@ def test_guardian_sigkill_interrupts_its_trial_which_reruns_in_place(
 ) -> None:
     """A killed guardian leaves its live trainer for direct cleanup; the trial is interrupted, not failed, and reruns in its directory in the same run."""
     import phasesweep.runtime.process as process
-    from phasesweep.runtime.reaper import _process_group_alive, read_stale_process_identity
+    from phasesweep.runtime.reaper import read_stale_process_identity
+    from phasesweep.runtime.supervisor import group_alive
 
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -1534,7 +1535,7 @@ def test_guardian_sigkill_interrupts_its_trial_which_reruns_in_place(
             attempt = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if attempt_dir is not None and isinstance(attempt, str):
                 identity = read_stale_process_identity(attempt_dir, expected_attempt_id=attempt)
-                if _process_group_alive(identity.pgid):
+                if group_alive(identity.pgid):
                     real_terminate((identity.pgid,), grace_seconds=0.05)
 
     first, second, rerun = phase_study(experiment).trials
@@ -1546,7 +1547,7 @@ def test_guardian_sigkill_interrupts_its_trial_which_reruns_in_place(
     assert rerun.user_attrs[RERUN_OF_ATTR] == first.number
     assert rerun.user_attrs[TRIAL_DIR_ATTR] == first.user_attrs[TRIAL_DIR_ATTR]
     assert winners["p"].metric == 0.5
-    assert len(cleaned) == 1 and not _process_group_alive(cleaned[0])
+    assert len(cleaned) == 1 and not group_alive(cleaned[0])
     first_attempt_dir = _trial_attempt_dir(first)
     assert first_attempt_dir is not None
     lifecycle = read_attempt_lifecycle(

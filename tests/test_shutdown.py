@@ -1116,16 +1116,16 @@ def test_cleanup_takes_over_when_guardian_dies_in_final_confirmation(
     ]
     trainer = subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=True)
     guardian = subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=True)
-    real_probe = reaper._process_group_alive_with_members
+    real_probe = reaper._supervisor.group_alive
     killed_guardian = False
 
-    def probe(pgid: int, members: set[int] | None) -> bool:
+    def probe(pgid: int, members: list[int] | None = None) -> bool:
         nonlocal killed_guardian
         if pgid == trainer.pid and not killed_guardian:
             killed_guardian = True
             guardian.kill()
             deadline = time.monotonic() + 5
-            while reaper._process_group_alive(guardian.pid):
+            while real_probe(guardian.pid):
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
         return real_probe(pgid, members)
@@ -1134,7 +1134,7 @@ def test_cleanup_takes_over_when_guardian_dies_in_final_confirmation(
         for proc in (trainer, guardian):
             assert proc.stdout is not None and fd_ready(proc.stdout.fileno(), timeout=5)
             assert proc.stdout.readline() == b"ready\n"
-        monkeypatch.setattr(reaper, "_process_group_alive_with_members", probe)
+        monkeypatch.setattr(reaper._supervisor, "group_alive", probe)
         if guardian_wait_locked:
             guardian._waitpid_lock.acquire()
         try:
@@ -1146,7 +1146,7 @@ def test_cleanup_takes_over_when_guardian_dies_in_final_confirmation(
                 guardian._waitpid_lock.release()
         assert killed_guardian
         assert verdicts == {trainer.pid: True}
-        assert not real_probe(trainer.pid, None)
+        assert not real_probe(trainer.pid)
     finally:
         for proc in (trainer, guardian):
             if proc.poll() is None:

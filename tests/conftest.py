@@ -79,11 +79,10 @@ from phasesweep.formats import (
     STUDY_SCHEMA_VERSION,
     TRIAL_OUTCOME_SCHEMA_VERSION,
 )
-from phasesweep.runtime.darwin import read_process_info
 from phasesweep.runtime.files import file_url_path
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.process import ProcessResult
-from phasesweep.runtime.reaper import _read_proc_stat
+from phasesweep.runtime.reaper import process_info
 
 if TYPE_CHECKING:
     from phasesweep.engine.confound import ConfoundBlock
@@ -260,12 +259,8 @@ def temporary_umask(mask: int) -> Iterator[None]:
 
 def is_pid_zombie(pid: int) -> bool:
     """Return whether a test subprocess has exited but awaits parent reaping."""
-    stat = (
-        read_process_info(pid)
-        if sys.platform == "darwin"
-        else _read_proc_stat(Path("/proc") / str(pid))
-    )
-    return stat is not None and stat.state == "Z"
+    info = process_info(pid)
+    return info is not None and info.state == "Z"
 
 
 # Bound at import, so a test that patches ``subprocess.Popen`` or ``os.waitpid``

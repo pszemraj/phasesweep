@@ -38,6 +38,7 @@ from phasesweep.mcp.runs import RunHandle, RunStore
 from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import process as runtime_process
+from phasesweep.runtime.darwin import ProcessInfo
 from phasesweep.runtime.process import (
     _trial_process_identity,
     _write_process_identity,
@@ -187,10 +188,12 @@ def test_read_pid_namespace_refuses_procfs_of_another_namespace(
 ) -> None:
     """A procfs whose ``self`` is not this PID cannot answer for this namespace's numbers."""
     proc = tmp_path / "proc"
-    _write_process(proc, 1, nspid=None, namespace=None, starttime=100)
     _write_process(proc, os.getpid(), nspid=None, namespace=RECORDED)
     monkeypatch.setattr(reaper, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(reaper, "_PROC", proc)
+    monkeypatch.setattr(
+        reaper, "process_info", lambda pid: ProcessInfo(100, 1, "S") if pid == 1 else None
+    )
 
     (proc / "self").symlink_to(str(os.getpid() + 1))
     assert read_pid_namespace() is None
@@ -209,6 +212,7 @@ def test_read_pid_namespace_needs_its_pid_1_start_time(
     monkeypatch.setattr(reaper, "sys", SimpleNamespace(platform="linux"))
     (proc / "self").symlink_to(str(os.getpid()))
     monkeypatch.setattr(reaper, "_PROC", proc)
+    monkeypatch.setattr(reaper, "process_info", lambda _pid: None)
 
     assert read_pid_namespace() is None
 
@@ -569,7 +573,7 @@ def test_a_live_guardian_without_its_birth_identity_blocks_group_fallback(
     identity = replace(_identity(pid_namespace=RECORDED), guardian_pid=65, guardian_starttime=None)
     monkeypatch.setattr(reaper, "read_boot_id", lambda: identity.boot_id)
     monkeypatch.setattr(reaper, "read_pid_namespace", lambda: RECORDED)
-    monkeypatch.setattr(reaper, "_process_stat", lambda _: None)
+    monkeypatch.setattr(reaper, "process_info", lambda _: None)
     monkeypatch.setattr(reaper, "is_pid_alive", lambda _: True)
     monkeypatch.setattr(
         reaper,
@@ -578,7 +582,7 @@ def test_a_live_guardian_without_its_birth_identity_blocks_group_fallback(
     )
     monkeypatch.setattr(
         reaper,
-        "_terminate_process_group",
+        "_terminate_process_groups",
         lambda *_args, **_kwargs: pytest.fail("guardian may own more than the trainer group"),
     )
 
@@ -594,9 +598,11 @@ def test_cleanup_stale_trial_process_signals_only_within_the_same_namespace(
     monkeypatch.setattr(reaper, "is_pid_alive", lambda pid: pid == 4242)
     monkeypatch.setattr(reaper, "read_proc_starttime", lambda _: 111)
     monkeypatch.setattr(reaper.os, "getpgid", lambda _: 4242)
-    monkeypatch.setattr(reaper, "_process_group_alive", lambda _: True)
+    monkeypatch.setattr(reaper._supervisor, "group_alive", lambda _: True)
     monkeypatch.setattr(
-        reaper, "_terminate_process_group", lambda pgid, **_: signalled.append(pgid) or True
+        reaper,
+        "_terminate_process_groups",
+        lambda pgids, **_: {pgid: signalled.append(pgid) or True for pgid in pgids},
     )
 
     assert cleanup_stale_trial_process(_identity(pid_namespace=RECORDED)) is True

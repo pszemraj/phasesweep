@@ -1218,7 +1218,7 @@ def test_wandb_launch_failure_cannot_use_trainer_identity(tmp_path, monkeypatch,
     """Uncertain worker cleanup is never downgraded, even for the advisory position read."""
     from phasesweep.errors import UnsafeProcessCleanupError
     from phasesweep.evidence.wandb import locate_wandb_position, poll_wandb_summary
-    from phasesweep.runtime import process
+    from phasesweep.runtime import process, supervisor
 
     with (tmp_path / "trainer.log").open("w") as output:
         result = process.run_supervised(
@@ -1268,7 +1268,7 @@ def test_wandb_launch_failure_cannot_use_trainer_identity(tmp_path, monkeypatch,
     assert lifecycle.ended_by == "not_started"
     assert lifecycle.return_code is None
     assert aborted_groups
-    assert all(not process._process_group_alive(pgid) for pgid in aborted_groups)
+    assert all(not supervisor.group_alive(pgid) for pgid in aborted_groups)
 
 
 @pytest.mark.parametrize("stage", ["constructor", "lookup"])

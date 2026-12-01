@@ -703,7 +703,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
                 time.sleep(0.01)
             assert failed.exists()
             assert guardian.poll() is None
-            assert reaper._process_group_alive(pgid) is not trainer_completed
+            assert reaper._supervisor.group_alive(pgid) is not trainer_completed
             with lease.open("w") as contender, pytest.raises(BlockingIOError):
                 fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if trainer_completed:
@@ -727,7 +727,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
             ("cancelled", None) if cancelled else ("trainer", 0)
         )
         assert lifecycle.cleanup_confirmed
-        assert not reaper._process_group_alive(pgid)
+        assert not reaper._supervisor.group_alive(pgid)
     finally:
         release.touch()
         publish.touch()
@@ -737,7 +737,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
         if ack_write >= 0:
             os.close(ack_write)
         os.close(status_read)
-        reaper._terminate_process_group(pgid, grace_seconds=0.1)
+        reaper._terminate_process_groups((pgid,), grace_seconds=0.1)
         if guardian.poll() is None:
             guardian.kill()
         guardian.wait(timeout=5)
@@ -982,7 +982,7 @@ else:
             if (sdk_worker and not shutdown_sdk) or (terminated and not guardian_cancel):
                 lifecycle = read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt)
                 assert lifecycle is not None and lifecycle.state == "launching"
-                assert reaper._process_group_alive(orphan_identity.pgid)
+                assert reaper._supervisor.group_alive(orphan_identity.pgid)
             else:
                 while time.monotonic() < deadline:
                     lifecycle = read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt)
@@ -1192,25 +1192,25 @@ else:
                     name = "_record_recovery_interruption"
                     replacement = interrupt_intent
                 else:
-                    original_terminate = reaper._terminate_process_group
+                    original_terminate = reaper._terminate_process_groups
 
                     def interrupt_termination(
-                        pgid: int,
+                        pgids: tuple[int, ...],
                         *,
                         grace_seconds: float,
-                    ) -> bool:
+                    ) -> dict[int, bool]:
                         """Stop recovery after SIGTERM cleanup and before trial settlement.
 
-                        :param int pgid: Trainer group selected for termination.
+                        :param tuple[int, ...] pgids: Trainer group selected for termination.
                         :param float grace_seconds: SIGTERM grace before escalation.
                         :raises KeyboardInterrupt: After real group cleanup completes.
-                        :return bool: Never returns because recovery is interrupted.
+                        :return dict[int, bool]: Never returns because recovery is interrupted.
                         """
-                        assert original_terminate(pgid, grace_seconds=grace_seconds)
+                        assert all(original_terminate(pgids, grace_seconds=grace_seconds).values())
                         raise KeyboardInterrupt
 
                     target = reaper
-                    name = "_terminate_process_group"
+                    name = "_terminate_process_groups"
                     replacement = interrupt_termination
                 with monkeypatch.context() as interrupted:
                     interrupted.setattr(target, name, replacement)
@@ -1224,7 +1224,7 @@ else:
                     pending, _parsed_trial_outcome(pending.user_attrs.get(TRIAL_OUTCOME_ATTR))
                 ) == ("INTERRUPTED")
                 assert _cause(pending) == _STALE_CAUSE
-                assert reaper._process_group_alive(orphan_identity.pgid) is (
+                assert reaper._supervisor.group_alive(orphan_identity.pgid) is (
                     recovery_stage == "interrupt-intent"
                 )
             if recovery_stage in {"mcp-terminate", "mcp-finished"}:
@@ -1288,7 +1288,7 @@ else:
             else:
                 assert _trial_interrupted(recovered)
             assert launches.read_text() == "launch\n"
-            assert not reaper._process_group_alive(orphan_identity.pgid)
+            assert not reaper._supervisor.group_alive(orphan_identity.pgid)
             if terminated:
                 lifecycle = read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt)
                 assert lifecycle is not None and lifecycle.return_code is None
@@ -1316,7 +1316,7 @@ else:
                     orphan_identity = reaper.read_stale_process_identity(
                         attempt_dir, expected_attempt_id=attempt
                     )
-                reaper.cleanup_stale_trial_process(orphan_identity, grace_seconds=0.2)
+                reaper.cleanup_stale_trial_process(orphan_identity)
 
 
 def _assert_evidence_pending(experiment: Experiment, trial: optuna.trial.FrozenTrial) -> None:
@@ -1905,7 +1905,7 @@ def test_recovery_defers_a_killed_runs_finished_trial_while_its_tracker_is_unrea
             # The run's own refusal and recover-run end with the same step.
             assert "Left 1 completed trial(s) pending" in recovered_run.output
             assert f"). {TRACKER_UNREADABLE_STEP}\n" in recovered_run.output
-        assert not reaper._process_group_alive(reader.pgid)
+        assert not reaper._supervisor.group_alive(reader.pgid)
         (trial,) = phase_trials(experiment)
         _assert_evidence_pending(experiment, trial)
         assert tracker.lookups("denied") == 1
@@ -1915,7 +1915,7 @@ def test_recovery_defers_a_killed_runs_finished_trial_while_its_tracker_is_unrea
             runner.kill()
         runner.wait(timeout=5)
         if reader is not None:
-            reaper.cleanup_stale_trial_process(reader, grace_seconds=0.2)
+            reaper.cleanup_stale_trial_process(reader)
 
 
 @pytest.mark.parametrize(
@@ -1938,11 +1938,10 @@ def test_recovery_preview_names_trial_group_liveness(
     monkeypatch.setattr(reaper, "is_pid_alive", lambda pid: pid == 12345 and case == "live")
     monkeypatch.setattr(reaper, "read_proc_starttime", lambda _: 1)
     monkeypatch.setattr(reaper.os, "getpgid", lambda _: 12345)
-    monkeypatch.setattr(reaper, "_process_group_exists", lambda _: case != "group_exited")
-    monkeypatch.setattr(reaper, "_process_group_alive", lambda _: case != "group_exited")
+    monkeypatch.setattr(reaper._supervisor, "group_alive", lambda _: case != "group_exited")
     monkeypatch.setattr(
         reaper,
-        "_process_stat",
+        "process_info",
         lambda pid: (
             SimpleNamespace(pgrp=12345, starttime=2)
             if pid == 12345 and case == "reused_group"
@@ -1951,7 +1950,9 @@ def test_recovery_preview_names_trial_group_liveness(
     )
     signalled: list[int] = []
     monkeypatch.setattr(
-        reaper, "_terminate_process_group", lambda pgid, **_: signalled.append(pgid) or True
+        reaper,
+        "_terminate_process_groups",
+        lambda pgids, **_: {pgid: signalled.append(pgid) or True for pgid in pgids},
     )
     record = _AttemptRecord("preview", tmp_path, tmp_path, "generation", "p", 0)
     attempts_module._resolve_attempt(

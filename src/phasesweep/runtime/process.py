@@ -31,7 +31,6 @@ from phasesweep.runtime.reaper import (
     _KILL_GRACE_SECONDS,
     PROCESS_IDENTITY_FILE,
     StaleProcessIdentity,
-    _process_group_alive,
     _terminate_process_groups,
     guardian_exit_timeout,
     read_boot_id,
@@ -1015,7 +1014,7 @@ def run_supervised(
                         "the trainer wait for its children before exiting."
                     )
             # Root exit is insufficient: surviving descendants still require group cleanup.
-            if failure_reason is None and _process_group_alive(pgid):
+            if failure_reason is None and _supervisor.group_alive(pgid):
                 failure_reason = (
                     f"lease guardian {proc.pid} exited with code {proc.returncode}, "
                     f"but trainer process group {pgid} remained alive"

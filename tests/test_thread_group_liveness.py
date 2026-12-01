@@ -2,8 +2,8 @@
 
 A thread-group leader that calls ``pthread_exit``, as a C or C++ trainer can, reads ``Z``
 in ``/proc/<pid>/stat`` while its other threads keep running. The controller's reaper and
-the lease guardian's stdlib copy both count it live, signal it and only then report it
-gone, while a dead, unreaped zombie still counts as gone.
+the lease guardian count it live, signal it and only then report it gone, while a dead,
+unreaped zombie still counts as gone.
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ def _leader_exited(pid: int) -> bool:
     :param int pid: Process to inspect.
     :return bool: Whether its main thread has ended and another thread still runs.
     """
-    stat = reaper._read_proc_stat(Path("/proc") / str(pid))
+    stat = reaper.process_info(pid)
     try:
         tasks = os.listdir(f"/proc/{pid}/task")
     except FileNotFoundError:
@@ -89,11 +89,8 @@ def test_leader_exited_process_is_live_to_reaper_and_guardian(
     """Every group and identity probe counts a ``Z`` leader with a running thread as live."""
     pid = leader_exited.pid
 
-    assert reaper._process_group_alive(pid)
-    assert not reaper._group_member_pids(pid).all_members_terminal
-    assert reaper._member_pids_alive(pid, {pid})
+    assert supervisor.group_alive(pid)
     assert reaper.is_same_live_process(pid, reaper.read_proc_starttime(pid))
-    assert supervisor._trainer_group_alive(pid)
 
 
 @pytest.mark.integration
@@ -175,11 +172,9 @@ def test_dead_unreaped_zombie_still_counts_as_gone() -> None:
         _wait_for(lambda: is_pid_zombie(proc.pid), "the child to exit")
         assert os.listdir(f"/proc/{proc.pid}/task") == [str(proc.pid)]
 
-        assert not reaper._process_group_alive(proc.pid)
-        assert reaper._group_member_pids(proc.pid).all_members_terminal
+        assert not supervisor.group_alive(proc.pid)
         assert not reaper.is_same_live_process(proc.pid, starttime)
         assert reaper._stale_group_decision(proc.pid, starttime, pgid=proc.pid).action == "gone"
-        assert not supervisor._trainer_group_alive(proc.pid)
     finally:
         proc.wait(timeout=5)
 
@@ -195,21 +190,13 @@ def test_dead_unreaped_zombie_still_counts_as_gone() -> None:
 def test_zombie_without_a_thread_listing_is_live_only_while_it_may_still_run(
     monkeypatch: pytest.MonkeyPatch, error: type[OSError], exited: bool
 ) -> None:
-    """Both copies of the rule fail closed on an unreadable ``task`` listing."""
-    real_iterdir = Path.iterdir
-
-    def fail_task_listing(path: Path) -> Iterator[Path]:
-        if path.name == "task":
-            raise error(str(path))
-        return real_iterdir(path)
+    """The rule fails closed on an unreadable ``task`` listing."""
 
     def fail_scandir(path: str) -> NoReturn:
         raise error(path)
 
-    monkeypatch.setattr(Path, "iterdir", fail_task_listing)
     monkeypatch.setattr("phasesweep.runtime.supervisor.os.scandir", fail_scandir)
 
-    assert reaper._has_exited(4242, "Z") is exited
-    assert supervisor._has_exited(4242, b"Z") is exited
-    assert reaper._has_exited(4242, "X") and supervisor._has_exited(4242, b"X")
-    assert not reaper._has_exited(4242, "S") and not supervisor._has_exited(4242, b"S")
+    assert supervisor.has_exited(4242, "Z") is exited
+    assert supervisor.has_exited(4242, "X")
+    assert not supervisor.has_exited(4242, "S")

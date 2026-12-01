@@ -13,6 +13,7 @@ from collections.abc import Container, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
+from typing import NoReturn
 
 import optuna
 import pytest
@@ -66,10 +67,10 @@ from phasesweep.runtime.process import write_attempt_lifecycle
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
     StaleProcessIdentity,
-    _read_proc_stat,
     cleanup_stale_trial_process,
     is_same_live_process,
     kill_stale_group,
+    process_info,
     read_proc_starttime,
     read_stale_process_identity,
 )
@@ -105,19 +106,29 @@ def test_read_proc_starttime_self():
     assert st is not None and st > 0
 
 
-def test_read_proc_stat_tolerates_non_utf8_comm(tmp_path: Path) -> None:
-    """``/proc/<pid>/stat`` comm bytes are not guaranteed to be UTF-8."""
-    proc_entry = tmp_path / "123"
-    proc_entry.mkdir()
-    fields = [b"S", b"1", b"4321"] + [b"0"] * 16 + [b"987654"] + [b"0"] * 8
-    (proc_entry / "stat").write_bytes(b"123 (trainer-\xff-worker) " + b" ".join(fields))
+@pytest.mark.skipif(sys.platform != "linux", reason="renames a process through Linux prctl")
+def test_process_info_tolerates_non_utf8_comm() -> None:
+    """A process whose command name is not UTF-8, with spaces and ``)``, still reads."""
+    script = (
+        "import ctypes, sys, time\n"
+        "ctypes.CDLL(None).prctl(15, b'tr) \\xff (w', 0, 0, 0)\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+    try:
+        assert proc.stdout is not None and proc.stdout.readline() == b"ready\n"
+        assert Path(f"/proc/{proc.pid}/comm").read_bytes() == b"tr) \xff (w\n"
 
-    stat = _read_proc_stat(proc_entry)
+        info = process_info(proc.pid)
 
-    assert stat is not None
-    assert stat.state == "S"
-    assert stat.pgrp == 4321
-    assert stat.starttime == 987654
+        assert info is not None
+        assert info.state in {"S", "R"}
+        assert info.pgrp == os.getpgrp()
+        assert info.starttime == read_proc_starttime(proc.pid) > 0
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="denies reads from the real Linux procfs")
@@ -138,14 +149,10 @@ def test_is_same_live_process_fails_closed_when_proc_entry_is_unreadable(
         pytest.skip("/proc process identity is unavailable on this platform")
     assert is_same_live_process(pid, saved_starttime) is True  # control: readable /proc matches
 
-    real_read_bytes = Path.read_bytes
+    def deny_proc_reads(path: str, *_args: object) -> NoReturn:
+        raise PermissionError(f"{path} is unreadable")
 
-    def deny_proc_reads(self: Path, *args: object, **kwargs: object) -> bytes:
-        if str(self).startswith("/proc/"):
-            raise PermissionError(f"{self} is unreadable")
-        return real_read_bytes(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_bytes", deny_proc_reads)
+    monkeypatch.setattr("phasesweep.runtime.supervisor.open", deny_proc_reads, raising=False)
 
     assert is_same_live_process(pid, saved_starttime) is False
 
@@ -752,7 +759,6 @@ class _KillStaleGroupCase:
     pgid: int | None
     pid_alive: bool | object = _MISSING
     proc_starttime: int | None | object = _MISSING
-    group_exists: bool | object = _MISSING
     proc_stat: object = _MISSING
     group_alive: bool | object = _MISSING
     derived_pgid: int | object = _MISSING
@@ -790,7 +796,6 @@ class _KillStaleGroupCase:
                 saved_starttime=111,
                 pgid=12345,
                 pid_alive=True,
-                group_exists=True,
                 proc_stat=None,
                 group_alive=True,
             ),
@@ -802,7 +807,7 @@ class _KillStaleGroupCase:
                 saved_starttime=111,
                 pgid=12345,
                 pid_alive=False,
-                group_exists=True,
+                group_alive=True,
                 proc_stat=SimpleNamespace(state="S", pgrp=12345, starttime=999),
             ),
             id="refuse-reused-pgid-leader",
@@ -814,7 +819,7 @@ class _KillStaleGroupCase:
                 pgid=12345,
                 pid_alive=True,
                 proc_starttime=999,
-                group_exists=False,
+                group_alive=False,
                 expected=True,
             ),
             id="accept-reused-pgid-when-group-gone",
@@ -824,7 +829,7 @@ class _KillStaleGroupCase:
                 pid=None,
                 saved_starttime=111,
                 pgid=12345,
-                group_exists=False,
+                group_alive=False,
                 proc_stat=SimpleNamespace(state="S", pgrp=7777, starttime=999),
                 expected=True,
             ),
@@ -836,7 +841,6 @@ class _KillStaleGroupCase:
                 saved_starttime=111,
                 pgid=12345,
                 pid_alive=True,
-                group_exists=True,
                 proc_stat=SimpleNamespace(state="S", pgrp=7777, starttime=999),
                 group_alive=True,
                 expected=True,
@@ -850,7 +854,6 @@ class _KillStaleGroupCase:
                 saved_starttime=111,
                 pgid=42,
                 pid_alive=False,
-                group_exists=True,
                 proc_stat=None,
                 group_alive=True,
                 expected=True,
@@ -878,7 +881,7 @@ class _KillStaleGroupCase:
                 saved_starttime=None,
                 pgid=12345,
                 pid_alive=True,
-                group_exists=True,
+                group_alive=True,
             ),
             id="refuse-live-pid-without-starttime",
         ),
@@ -906,26 +909,21 @@ def test_kill_stale_group_pid_pgid_decision_matrix(
             "phasesweep.runtime.reaper.read_proc_starttime",
             lambda _pid, value=case.proc_starttime: value,
         )
-    if case.group_exists is not _MISSING:
-        monkeypatch.setattr(
-            "phasesweep.runtime.reaper._process_group_exists",
-            lambda _pgid, value=case.group_exists: value,
-        )
     if case.proc_stat is not _MISSING:
         monkeypatch.setattr(
-            "phasesweep.runtime.reaper._read_proc_stat",
-            lambda _entry, value=case.proc_stat: value,
+            "phasesweep.runtime.reaper.process_info",
+            lambda _pid, value=case.proc_stat: value,
         )
     if case.group_alive is not _MISSING:
         monkeypatch.setattr(
-            "phasesweep.runtime.reaper._process_group_alive",
+            "phasesweep.runtime.supervisor.group_alive",
             lambda _pgid, value=case.group_alive: value,
         )
     if case.derived_pgid is not _MISSING:
         monkeypatch.setattr("os.getpgid", lambda _pid, value=case.derived_pgid: value)
     monkeypatch.setattr(
-        "phasesweep.runtime.reaper._terminate_process_group",
-        lambda pgid, *, grace_seconds: calls.append(pgid) or True,
+        "phasesweep.runtime.reaper._terminate_process_groups",
+        lambda pgids, *, grace_seconds: {pgid: calls.append(pgid) or True for pgid in pgids},
     )
 
     confirmed = kill_stale_group(
