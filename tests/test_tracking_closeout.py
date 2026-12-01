@@ -1397,12 +1397,14 @@ def test_a_run_with_another_mlflow_target_saves_no_recovered_outcome(
     assert uploads == []
     # The warning and the refusal give one step, which names the overrides as well as the file.
     assert f"those runs used. {session.ORIGINAL_TARGET_STEP}" in caplog.text
-    with pytest.raises(TrackingSyncRefusedError, match="belongs to a different target") as refused:
+    with pytest.raises(TrackingSyncRefusedError, match="not the one those runs used") as refused:
         publication.sync_tracking(moved)
     assert refused.value.remediation == session.ORIGINAL_TARGET_STEP
     assert "`--set` overrides the sweep ran with" in session.ORIGINAL_TARGET_STEP
     assert (sorted(delivery.glob("*.json")), uploads) == (recorded, [])
     assert publication.sync_tracking(experiment)["pending"] == 0
+    # With nothing left to send, the moved config's sync-tracking reports that instead of refusing.
+    assert publication.sync_tracking(moved)["pending"] == 0
     assert _sent(uploads, attempts) == (["KILLED"] if in_flight else [])
     assert _summaries(uploads) == [(generation, "KILLED")]
     for path in delivery.glob("*.json"):

@@ -182,7 +182,11 @@ def _read_delivery(path: Path) -> _Delivery:
     generation_id = record.get("generation_id")
     if not isinstance(state, str) or state not in {"pending", "delivered"}:
         raise ValueError(f"MLflow delivery record {path} has unknown state {state!r}.")
-    if not isinstance(generation_id, str) or not isinstance(finish, str | None):
+    if (
+        not isinstance(generation_id, str)
+        or generation_id != record_generation(path)
+        or not isinstance(finish, str | None)
+    ):
         raise ValueError(f"MLflow delivery record {path} has a malformed generation or finish.")
     projection = member("projection")
     timestamp = projection.get("timestamp")
@@ -1433,22 +1437,23 @@ def _deliver_outstanding(
     from phasesweep.engine.trial import _environment_identity
 
     assert experiment.mlflow is not None
-    different = "Tracking delivery belongs to a different target or generation."
-    if not target_recorded(experiment):
-        raise TrackingSyncRefusedError(different, remediation=ORIGINAL_TARGET_STEP)
+    source = experiment.mlflow.evidence_identity()
+    if not target_recorded(experiment) or any(
+        _read_delivery(path).source != source for path in _records(experiment, scope, skip=skip)
+    ):
+        if delivery_counts(experiment, scope, live=skip).pending:
+            raise TrackingSyncRefusedError(
+                "MLflow records of earlier runs were neither saved nor sent: this config's "
+                "MLflow target is not the one those runs used.",
+                remediation=ORIGINAL_TARGET_STEP,
+            )
+        return
     unresolved: dict[str, TrackingSyncRefusedError] = {}
     try:
         generations = _delivery_generations(experiment, scope, skip)
         _stage_outstanding(experiment, ledger, generations, unresolved=unresolved)
         if published and skip is not None:
             own = _save_published(experiment, ledger, skip)
-        for path in _records(experiment, scope, skip=skip):
-            delivery = _read_delivery(path)
-            if (
-                delivery.source != experiment.mlflow.evidence_identity()
-                or delivery.generation_id != record_generation(path)
-            ):
-                raise TrackingSyncRefusedError(different, remediation=ORIGINAL_TARGET_STEP)
         creations = pending_creation_records(experiment, scope, skip=skip)
         # A closing run that published without launching has its summary run created here too.
         unbound = _unbound_summaries(
@@ -1528,25 +1533,6 @@ def _deliver_outstanding(
         errors.extend(unresolved.values())
 
 
-def _owed(experiment: Experiment, skip: str | None) -> bool:
-    """Report whether any generation but ``skip`` has something left to save or send.
-
-    That is a pending record or creation, a summary run with no record, as an invocation
-    killed outright leaves, or a published generation whose summary run is yet to be created.
-
-    :param Experiment experiment: Configured experiment.
-    :param str | None skip: Generation left out, a live invocation's own.
-    :raises OSError: A record cannot be read.
-    :raises ValueError: A record does not use the current format.
-    :return bool: Whether an ended generation still owes MLflow anything.
-    """
-    return bool(
-        _pending_records(experiment, None, skip=skip)
-        or pending_creation_records(experiment, skip=skip)
-        or any(owed_summaries(experiment, None, skip))
-    )
-
-
 def owed_summaries(
     experiment: Experiment, scope: str | None = None, skip: str | None = None
 ) -> tuple[list[str], list[str]]:
@@ -1623,14 +1609,6 @@ def deliver_ended_generations(
     checked = not recovering and summary_binding_path(experiment, generation_id).is_file()
     errors: list[TrackingSyncRefusedError] = []
     try:
-        if not target_recorded(experiment):
-            if _owed(experiment, skip):
-                log.warning(
-                    "MLflow: records of earlier runs were neither saved nor sent: this config's "
-                    "MLflow target is not the one those runs used. %s",
-                    ORIGINAL_TARGET_STEP,
-                )
-            return
         _deliver_outstanding(
             experiment,
             ledger,
@@ -1646,10 +1624,10 @@ def deliver_ended_generations(
         )
     except ProcessCleanupUncertainError:
         raise
-    except TrackingTargetUnavailableError as exc:
+    except PhaseSweepError as exc:
         tally.sending = False
-        log.warning("%s", exc)
-    except (OSError, ValueError, PhaseSweepError) as exc:
+        log.warning("%s %s", exc, operator_step(exc))
+    except (OSError, ValueError) as exc:
         tally.sending = False
         log.warning(
             "MLflow: records were not all sent (%s). Once that is resolved, run %s.",

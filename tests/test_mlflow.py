@@ -1850,7 +1850,7 @@ def test_run_preparation_failure_never_acquires_gpu(tmp_path, monkeypatch, failu
             run_experiment(native_experiment(tmp_path))
     else:
         monkeypatch.setattr(
-            "phasesweep.tracking.session.require_tracking_target", lambda *a, **k: None
+            "phasesweep.tracking.session.require_tracking_target", lambda *a, **k: (False, "1")
         )
         monkeypatch.setattr("phasesweep.tracking.session.prepare_attempt", unavailable)
         experiment = native_experiment(tmp_path)
