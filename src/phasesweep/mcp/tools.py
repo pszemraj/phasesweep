@@ -102,7 +102,6 @@ from phasesweep.mcp.runs import (
     RunnerView,
     RunState,
     RunStore,
-    UnreadableRecord,
     write_status_file_if_absent,
 )
 from phasesweep.mcp.snapshots import (
@@ -259,15 +258,6 @@ def _cursor_offset(cursor: str | None) -> int:
     if offset < 0:
         raise McpToolError("invalid cursor; use next_cursor returned by list_experiments")
     return offset
-
-
-def _unreadable_run_ids(unreadable: set[UnreadableRecord]) -> list[str]:
-    """Return the run ids that unreadable launch-inventory records name.
-
-    :param set[UnreadableRecord] unreadable: Records from :meth:`RunStore.launch_inventory`.
-    :return list[str]: Run ids, leaving out handle files that name none.
-    """
-    return [record.run_id for record in unreadable if record.run_id is not None]
 
 
 def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int | None:
@@ -463,61 +453,41 @@ class PhaseSweepMCP:
             "remediation": str(refusal.error()) if refusal is not None else None,
         }
 
-    def _audit_success(
+    def _record_audit(
         self,
         tool: str,
-        args: JsonObject | None = None,
+        args: JsonObject,
+        resolved: JsonObject,
+        state_before: JsonObject | None,
         *,
-        resolved: JsonObject | None = None,
-        state_before: JsonObject | None = None,
         state_after: JsonObject | None = None,
-        result_counts: dict[str, int] | None = None,
+        error: Exception | None = None,
     ) -> None:
-        """Record a successful state-changing tool call.
+        """Record one launch or cancel call, successful when ``error`` is ``None``.
 
         :param str tool: MCP tool name.
-        :param JsonObject | None args: Safe agent-supplied arguments.
-        :param JsonObject | None resolved: Safe server-resolved identifiers.
-        :param JsonObject | None state_before: Safe state summary before the call.
-        :param JsonObject | None state_after: Safe state summary after the call.
-        :param dict[str, int] | None result_counts: Result counts that avoid copying full payloads.
+        :param JsonObject args: Agent-supplied arguments.
+        :param JsonObject resolved: Server-resolved identifiers.
+        :param JsonObject | None state_before: State summary before the call, once known.
+        :param JsonObject | None state_after: State summary after a successful call.
+        :param Exception | None error: The failure the call raises, if any.
         """
         self._audit.record(
             tool=tool,
             args=args,
-            outcome="success",
+            outcome="success" if error is None else "error",
             resolved=resolved,
             state_before=state_before,
             state_after=state_after,
-            result_counts=result_counts,
-        )
-
-    def _audit_error(
-        self,
-        tool: str,
-        args: JsonObject | None,
-        exc: Exception,
-        *,
-        resolved: JsonObject | None = None,
-        state_before: JsonObject | None = None,
-    ) -> None:
-        """Record a failed state-changing tool call.
-
-        :param str tool: MCP tool name.
-        :param JsonObject | None args: Safe agent-supplied arguments.
-        :param Exception exc: Exception that will be surfaced through the safe tool wrapper.
-        :param JsonObject | None resolved: Safe server-resolved identifiers known before failure.
-        :param JsonObject | None state_before: Safe state summary before the failure.
-        """
-        message = str(exc) if isinstance(exc, McpToolError) else "internal error"
-        self._audit.record(
-            tool=tool,
-            args=args,
-            outcome="error",
-            resolved=resolved,
-            state_before=state_before,
-            error_type=type(exc).__name__,
-            error=message,
+            result_counts={"runs": 1} if error is None else None,
+            error_type=None if error is None else type(error).__name__,
+            error=(
+                None
+                if error is None
+                else str(error)
+                if isinstance(error, McpToolError)
+                else "internal error"
+            ),
         )
 
     def list_experiments(
@@ -1035,19 +1005,14 @@ class PhaseSweepMCP:
                 if not acquired:
                     raise LaunchInProgressError()
                 handles, unreadable = self._runs.launch_inventory()
-                abandoned = {
-                    handle.run_id
-                    for handle in handles
-                    if self._runs.launch_lease_path(handle.run_id).is_file()
-                    and self._runs.is_pre_spawn_orphan(handle.run_id)
-                }
-                abandoned.update(
+                abandoned = sorted(
                     run_id
-                    for run_id in _unreadable_run_ids(unreadable)
+                    for run_id in {handle.run_id for handle in handles}
+                    | {record.run_id for record in unreadable if record.run_id is not None}
                     if self._runs.launch_lease_path(run_id).is_file()
                     and self._runs.is_pre_spawn_orphan(run_id)
                 )
-                for abandoned_run_id in sorted(abandoned):
+                for abandoned_run_id in abandoned:
                     recovered_log = self._runs.clear_pre_spawn_orphan(abandoned_run_id)
                     if recovered_log is not None:
                         log.info(
@@ -1059,9 +1024,10 @@ class PhaseSweepMCP:
                     handles, unreadable = self._runs.launch_inventory()
                 if unreadable:
                     recoverable = sorted(
-                        run_id
-                        for run_id in _unreadable_run_ids(unreadable)
-                        if self._runs.is_pre_spawn_orphan(run_id)
+                        record.run_id
+                        for record in unreadable
+                        if record.run_id is not None
+                        and self._runs.is_pre_spawn_orphan(record.run_id)
                     )
                     raise RunCapacityUnknownError(unreadable, recoverable)
                 live: list[RunHandle] = []
@@ -1139,32 +1105,17 @@ class PhaseSweepMCP:
                 finally:
                     self._runs.finish_launch_preparation(preparation)
                 assert handle is not None
-            result: JsonObject = {
-                "run_id": handle.run_id,
-                "experiment_id": experiment_id,
-                "state": "running",
-            }
         except Exception as exc:
-            self._audit_error(
-                TOOL_LAUNCH_RUN,
-                args,
-                exc,
-                resolved=resolved,
-                state_before=state_before,
-            )
+            self._record_audit(TOOL_LAUNCH_RUN, args, resolved, state_before, error=exc)
             raise
-        self._audit_success(
+        self._record_audit(
             TOOL_LAUNCH_RUN,
             args,
-            resolved={"experiment_id": experiment_id, "run_id": handle.run_id},
-            state_before=state_before,
-            state_after={
-                "run_state": "running",
-                "live_runs": len(live) + 1,
-            },
-            result_counts={"runs": 1},
+            resolved,
+            state_before,
+            state_after={"run_state": "running", "live_runs": len(live) + 1},
         )
-        return result
+        return {"run_id": handle.run_id, "experiment_id": experiment_id, "state": "running"}
 
     def cancel(self, run_id: str) -> JsonObject:
         """Stop a running sweep: SIGTERM -> grace -> SIGKILL the runner's group.
@@ -1202,53 +1153,44 @@ class PhaseSweepMCP:
                 )
             view = self._runs.runner_view(handle)
             observation = self._runs.observe(handle, view=view)
-            before = observation.state
-            recovery_required = observation.recovery_required
             state_before = {
-                "run_state": before,
-                "recovery_required": recovery_required,
+                "run_state": observation.state,
+                "recovery_required": observation.recovery_required,
             }
-            if before == "running":
+            if observation.state == "running":
                 with self._runs.transition_lock(handle):
                     # Refresh the durable handle and runner view under the transition lock.
                     handle = self._require_run_handle(run_id)
                     view = self._runs.runner_view(handle)
                     observation = self._runs.observe(handle, view=view)
-                    before = observation.state
-                    recovery_required = observation.recovery_required
                     state_before = {
-                        "run_state": before,
-                        "recovery_required": recovery_required,
+                        "run_state": observation.state,
+                        "recovery_required": observation.recovery_required,
                     }
-                    if before == "running" and handle.launch_state == "launching":
-                        # A pre-spawn handle supplies no process identity to cancel.
-                        raise RunLaunchUnsettledError(run_id)
-                    if (
-                        before == "running"
-                        and observation.recovery_required
-                        and (
+                    if observation.state == "running":
+                        if handle.launch_state == "launching":
+                            # A pre-spawn handle supplies no process identity to cancel.
+                            raise RunLaunchUnsettledError(run_id)
+                        if observation.recovery_required and (
                             view.visibility != "observable"
                             or not self._runs.runner_may_be_alive(handle, view=view)
-                        )
-                    ):
-                        failure = run_failure_payload(
-                            self._runs, handle, view=view, observation=observation
-                        )
-                        if failure is not None:
-                            if observation.terminal_status is None:
-                                self._runs.mark_cleanup_uncertain(handle, failure=failure)
-                            raise McpToolError(str(failure["remediation"]))
-                    if before == "running" and view.visibility == "unobservable":
-                        # Foreign-namespace numbers cannot be signalled locally.
-                        raise RunNamespaceMismatchError(run_id)
-                    if before == "running":
+                        ):
+                            failure = run_failure_payload(
+                                self._runs, handle, view=view, observation=observation
+                            )
+                            if failure is not None:
+                                if observation.terminal_status is None:
+                                    self._runs.mark_cleanup_uncertain(handle, failure=failure)
+                                raise McpToolError(str(failure["remediation"]))
+                        if view.visibility == "unobservable":
+                            # Foreign-namespace numbers cannot be signalled locally.
+                            raise RunNamespaceMismatchError(run_id)
                         # Reserve cleanup before releasing the transition lock.
                         self._runs.mark_cleanup_uncertain(handle)
-            after: RunState
-            if before != "running":
-                after = before
-                confirmed: bool | None = None
-            else:
+            after: RunState = observation.state
+            recovery_required = observation.recovery_required
+            confirmed: bool | None = None
+            if after == "running":
                 # Signal outside the transition lock; concurrent cancels may find the group gone.
                 # Separate trial groups require runner-reported cleanup evidence.
                 identity = self._runs.cleanup_identity(handle)
@@ -1320,28 +1262,12 @@ class PhaseSweepMCP:
                     self._runs, handle, view=view, observation=observation
                 )
         except Exception as exc:
-            self._audit_error(
-                TOOL_CANCEL_RUN,
-                args,
-                exc,
-                resolved=resolved,
-                state_before=state_before,
-            )
+            self._record_audit(TOOL_CANCEL_RUN, args, resolved, state_before, error=exc)
             raise
-        state_after: JsonObject = {
-            "run_state": after,
-            "recovery_required": recovery_required,
-        }
+        state_after: JsonObject = {"run_state": after, "recovery_required": recovery_required}
         if confirmed is not None:
             state_after["cleanup_confirmed"] = confirmed
-        self._audit_success(
-            TOOL_CANCEL_RUN,
-            args,
-            resolved=resolved,
-            state_before=state_before,
-            state_after=state_after,
-            result_counts={"runs": 1},
-        )
+        self._record_audit(TOOL_CANCEL_RUN, args, resolved, state_before, state_after=state_after)
         return result
 
     def _require_resume_ready(self, reg: RegisteredExperiment, from_phase: str) -> None:
