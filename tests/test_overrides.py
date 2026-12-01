@@ -16,7 +16,6 @@ from phasesweep.config.models import Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, Sampler
 from phasesweep.runtime.commands import (
     TRAINER_INPUT_FILENAMES,
-    compose_trainer_config,
     compose_trainer_input,
     flatten_trainer_config,
     format_cli_overrides,
@@ -157,14 +156,15 @@ def test_yaml_file_dump_is_deterministic_across_mapping_order() -> None:
     )
 
 
-def test_compose_trainer_config_replaces_exact_leaf_but_rejects_scalar_descent() -> None:
-    assert compose_trainer_config(
-        {"model": {"depth": 4, "legacy": True}},
-        {"model": "pretrained/model"},
-    ) == {"model": "pretrained/model"}
+def test_compose_trainer_input_replaces_exact_leaf_but_rejects_scalar_descent() -> None:
+    composed = compose_trainer_input(
+        {"model": {"depth": 4, "legacy": True}}, {"model": "pretrained/model"}, "json_file"
+    )
+    assert isinstance(composed, str)
+    assert json.loads(composed) == {"model": "pretrained/model"}
 
     with pytest.raises(ValueError, match=r"path 'model'.*not a mapping"):
-        compose_trainer_config({"model": "pretrained/model"}, {"model.depth": 8})
+        compose_trainer_input({"model": "pretrained/model"}, {"model.depth": 8}, "json_file")
 
 
 def test_yaml_file_is_the_default_and_requires_config_path(tmp_path: Path) -> None:

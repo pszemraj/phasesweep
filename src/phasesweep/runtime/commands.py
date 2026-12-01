@@ -205,47 +205,6 @@ def encode_overrides_json(payload: object) -> str:
     return json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
 
 
-def compose_trainer_config(
-    trainer_config: dict[str, JsonValue],
-    overrides: dict[str, JsonValue],
-    *,
-    substitutions: dict[str, str] | None = None,
-) -> dict[str, JsonValue]:
-    """Apply dotted overrides to a deep copy of the trainer configuration.
-
-    :param dict[str, JsonValue] trainer_config: Operator-authored base trainer config.
-    :param dict[str, JsonValue] overrides: Composed inherited, fixed, and sampled values.
-    :param dict[str, str] | None substitutions: Runtime placeholder replacements.
-    :raises ValueError: when an override path descends through a non-mapping value.
-    :return dict[str, JsonValue]: Deep-copied complete configuration for one trial.
-    """
-    base = trainer_config
-    if substitutions:
-        expanded = _substitute_trainer_config_placeholders(trainer_config, substitutions)
-        assert isinstance(expanded, dict)  # a mapping expands to a mapping
-        base = expanded
-    composed = deepcopy(base)
-    for key, value in overrides.items():
-        current = composed
-        parts = key.split(".")
-        for index, part in enumerate(parts[:-1]):
-            existing = current.get(part)
-            if existing is None and part not in current:
-                child: dict[str, JsonValue] = {}
-                current[part] = child
-                current = child
-                continue
-            if not isinstance(existing, dict):
-                prefix = ".".join(parts[: index + 1])
-                raise ValueError(
-                    f"Cannot apply override {key!r}: trainer_config path {prefix!r} "
-                    f"is {type(existing).__name__}, not a mapping."
-                )
-            current = existing
-        current[parts[-1]] = deepcopy(value)
-    return composed
-
-
 def _substitute_trainer_config_placeholders(
     value: JsonValue, substitutions: dict[str, str]
 ) -> JsonValue:
@@ -309,13 +268,14 @@ def compose_trainer_input(
     *,
     substitutions: dict[str, str] | None = None,
 ) -> str | dict[str, JsonValue]:
-    """Compose trainer input without writing files.
+    """Apply dotted overrides to a copy of the trainer configuration and encode it for ``fmt``.
 
     :param dict[str, JsonValue] trainer_config: Base trainer configuration.
     :param dict[str, JsonValue] overrides: Fully composed trial overrides.
     :param str fmt: One of the four supported override formats.
     :param dict[str, str] | None substitutions: Runtime placeholder replacements.
-    :raises ValueError: when the format is unknown, paths collide, or a value is not finite JSON.
+    :raises ValueError: when the format is unknown, paths collide, an override path descends
+        through a non-mapping value, or a value is not finite JSON.
     :return str | dict[str, JsonValue]: Deterministic file text, or merged CLI values.
     """
     if fmt not in ("yaml_file", "json_file", "argparse", "hydra"):
@@ -329,7 +289,30 @@ def compose_trainer_input(
                 raise ValueError(
                     f"Cannot expand override {key!r}: a parent key is also overridden."
                 )
-    composed = compose_trainer_config(trainer_config, overrides, substitutions=substitutions)
+    composed = (
+        _substitute_trainer_config_placeholders(trainer_config, substitutions)
+        if substitutions
+        else deepcopy(trainer_config)
+    )
+    assert isinstance(composed, dict)  # a mapping expands to a mapping
+    for key, value in overrides.items():
+        current = composed
+        parts = key.split(".")
+        for index, part in enumerate(parts[:-1]):
+            existing = current.get(part)
+            if existing is None and part not in current:
+                child: dict[str, JsonValue] = {}
+                current[part] = child
+                current = child
+                continue
+            if not isinstance(existing, dict):
+                prefix = ".".join(parts[: index + 1])
+                raise ValueError(
+                    f"Cannot apply override {key!r}: trainer_config path {prefix!r} "
+                    f"is {type(existing).__name__}, not a mapping."
+                )
+            current = existing
+        current[parts[-1]] = deepcopy(value)
     if fmt == "yaml_file":
         _validate_file_config_value(composed, position="trainer_config")
         return yaml.safe_dump(composed, sort_keys=True, allow_unicode=True)
