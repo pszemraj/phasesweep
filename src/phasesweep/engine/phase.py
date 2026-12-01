@@ -180,16 +180,14 @@ def _winner_completion(
     reason: str | None,
     timeout_scope: str | None,
 ) -> JsonObject:
-    """Build the completion metadata a phase's :class:`Winner` persists.
+    """Build the completion metadata a phase's winner persists.
 
     :param int requested_trials: Trial target the phase was configured to reach.
     :param int finished_trials: Finished trial count backing this completion.
-    :param int measured_trials: Finished trials that measured their values, feasible or not,
-        so that no bound edit changes the count a later read compares with a recount.
+    :param int measured_trials: Finished trials that measured their values, feasible or not.
     :param bool incomplete: Whether the phase stopped short of its trial target.
     :param str | None reason: Why the phase is incomplete, or ``None`` when complete.
-    :param str | None timeout_scope: Timeout guard that stopped the phase, or ``None``
-        when the phase did not stop on a timeout.
+    :param str | None timeout_scope: Timeout guard that stopped the phase, or ``None``.
     :return JsonObject: Completion metadata in the shape ``Winner.completion`` expects.
     """
     return {
@@ -203,43 +201,27 @@ def _winner_completion(
 
 
 class _DeadlineTrialExecutionError(TrialExecutionError):
-    """Raised when a trial fails specifically because a run deadline expired."""
+    """Raised when a trial fails because a run deadline expired."""
 
 
 class _UnlaunchedAbortError(TrialExecutionError):
-    """Raised when a phase abort stops a trial before its trainer launched.
-
-    The trial has no trainer outcome to count, so it is recorded as
-    interrupted and reruns once the abort is recovered by raising ``n_trials``.
-    """
+    """Raised when a phase abort stops a trial before its trainer launched."""
 
 
 class _InterruptedTrialError(TrialExecutionError):
-    """Raised for a trial owed a rerun: stopped or unstarted trainer, or nothing to score.
-
-    A trainer that ended by itself keeps its own verdict even while a shutdown is serviced.
-    """
+    """Raised for a trial owed a rerun: stopped or unstarted trainer, or nothing to score."""
 
 
 _UNLAUNCHED_ABORT_CAUSE = "phase aborted before this trial's trainer launched"
 
 
 class _TrialLeftRunning(BaseException):
-    """Keep a trial RUNNING for evidence or journal recovery and stop the phase with ``error``.
-
-    Optuna does not catch this BaseException subclass, so it commits no terminal
-    state. A preparation worker with unresolved cleanup leaves its unlaunched trial for recovery.
-    After workers drain, ``_run_phase`` raises ``error``, unless a worker's
-    unconfirmed process cleanup outranks it. Stale recovery
-    then settles the trial: it records an outcome that could not be persisted
-    before committing the terminal state, or extracts finished training once
-    the tracker that gave no answer about it answers.
-    """
+    """Keep a trial RUNNING for recovery and stop the phase with ``error``."""
 
     def __init__(self, error: PhaseSweepError) -> None:
         """Carry the operator error the phase stops with.
 
-        :param PhaseSweepError error: Error ``_run_phase`` raises after workers drain.
+        :param PhaseSweepError error: Error raised after workers drain.
         """
         super().__init__(str(error))
         self.error = error
@@ -263,7 +245,7 @@ class CsvSnapshotThrottle:
 
         :param int finished: Current number of finished trials.
         :param float now: Current timestamp in the throttle's clock domain.
-        :return bool: Whether either the trial or elapsed-time threshold was reached.
+        :return bool: Whether the trial or elapsed-time threshold was reached.
         """
         return (
             finished - self.last_finished >= self.min_trials
@@ -284,9 +266,6 @@ def _composed_overrides(
     phase: Phase, params: JsonObject, inherited_winners: dict[str, Winner], *, winner: bool
 ) -> JsonObject:
     """Merge inherited winners, fixed overrides and params, each layer replacing the one before.
-
-    A winner stands on members that each ran a different repeat value, so its overrides carry
-    no repeat key.
 
     :param Phase phase: The phase whose ``fixed_overrides`` and inheritance list apply.
     :param JsonObject params: A trial's sampled values, or a winner's params.
@@ -312,8 +291,6 @@ class _PhaseResume:
     policy_state: _PhasePolicyState
     phase_fingerprint: str
     partial_decision: _AcceptedPartialDecision | None
-    # A durable abort that the raised n_trials or max_consecutive_failures authorizes this run
-    # to recover from.
     recovery_abort: JsonObject | None
 
 
@@ -330,34 +307,20 @@ def _judge_recorded_phase(
 ) -> _PhaseResume | Winner:
     """Apply the trial-target, partial-decision and abort rules to a phase's recorded study.
 
-    Replays the study without writing it. When ``verify_evidence`` is true,
-    the selected winner is checked against its frozen evidence and its
-    environment is compared with the current run.
-
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being judged.
     :param dict[str, Winner] inherited_winners: Winners for phases earlier in the chain.
     :param optuna.Study study: The phase's study, live or a read-only snapshot.
     :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
     :param str phase_fingerprint: Fingerprint carried on a replayed winner.
-    :param bool verify_evidence: Whether a replayed winner's evidence is re-proved;
-        see :func:`_select_phase_winner` for everything it covers.
+    :param bool verify_evidence: Whether a replayed winner's evidence is re-proved.
     :param bool emit_advisories: Whether a replayed partial result logs selection diagnostics.
-    :raises TrialTargetRefusedError: ``phase.n_trials`` is below the accepted
-        target, or a fixed configuration asks for more attempts than it may retry.
-    :raises PhaseAbortRefusedError: The phase aborted and the current config does not
-        retire the abort (see :func:`~phasesweep.engine.study_policy._config_retires_abort`),
-        a trial of its unsafe-cleanup abort still awaits cleanup recovery, or its streak
-        meets the current limit with work remaining, at an accepted target its current
-        ``n_trials`` does not exceed.
-    :raises TimeoutError: An accepted partial-timeout decision replays with no
-        feasible trial.
-    :raises StudySchemaMismatchError: Durable phase state is malformed or
-        contradicts the study's trials.
-    :raises TrialEvidenceMissingError: A replayed winner's evidence is missing
-        or altered; only when ``verify_evidence`` is set.
-    :return _PhaseResume | Winner: The validated state, or the winner an
-        accepted partial-timeout decision replays.
+    :raises TrialTargetRefusedError: ``phase.n_trials`` is below the accepted target.
+    :raises PhaseAbortRefusedError: A recorded abort or failure streak still stops the phase.
+    :raises TimeoutError: An accepted partial-timeout decision replays with no feasible trial.
+    :raises StudySchemaMismatchError: Durable phase state contradicts the study's trials.
+    :raises TrialEvidenceMissingError: A replayed winner's evidence is missing or altered.
+    :return _PhaseResume | Winner: The validated state, or the replayed partial-timeout winner.
     """
     _validate_trial_target(study, phase)
     partial_decision = _load_accepted_partial_decision(study)
@@ -391,8 +354,6 @@ def _judge_recorded_phase(
             verify_evidence=verify_evidence,
             emit_advisories=emit_advisories,
         )
-    # A later success or a lowered failure limit does not clear a recorded abort. A live run's
-    # preflight confirms cleanup before this point; a dry run cannot.
     refusal = _phase_refusal(experiment, phase, study, policy_state)
     if refusal is not None:
         raise refusal
@@ -405,7 +366,7 @@ def _judge_recorded_phase(
 
 
 class _PhaseBudget(NamedTuple):
-    """The wallclock budget a phase's optimize loop runs under; ``None`` means unbounded."""
+    """Wallclock budget of a phase's optimize loop; ``None`` means unbounded."""
 
     timeout: float | None
     deadline: float | None
@@ -415,13 +376,11 @@ class _PhaseBudget(NamedTuple):
 def _phase_budget(experiment: Experiment, phase: Phase, run_deadline: float | None) -> _PhaseBudget:
     """Combine the phase timeout and the remaining run wallclock into one budget.
 
-    :param Experiment experiment: Experiment whose storage decides what a rerun keeps.
+    :param Experiment experiment: Experiment named in a timeout refusal.
     :param Phase phase: Phase supplying ``timeout_seconds_per_phase``.
-    :param float | None run_deadline: Whole-run ``time.monotonic()`` deadline,
-        when configured.
+    :param float | None run_deadline: Whole-run ``time.monotonic()`` deadline, if configured.
     :raises TimeoutError: The run deadline has already passed.
-    :return _PhaseBudget: The optimize timeout in seconds, its monotonic
-        deadline, and which guard (``"phase"`` or ``"run"``) sets it.
+    :return _PhaseBudget: Timeout in seconds, monotonic deadline, and guard (``"phase"``/``"run"``).
     """
     timeout_source: str | None = None
     optimize_timeout = phase.timeout_seconds_per_phase
@@ -448,16 +407,7 @@ def _phase_budget(experiment: Experiment, phase: Phase, run_deadline: float | No
 
 @dataclass
 class _PhaseExecution:
-    """One live phase execution, shared by its objective workers and callbacks.
-
-    Built once the phase has remaining work, its GPU pool, and its wallclock
-    budget, and before the durable trial target is recorded. The context
-    fields never change afterwards. The state fields are what the workers
-    share: ``outcome_lock`` orders outcome recording, ``fatal_lock`` guards the
-    first fatal error, ``csv_lock`` orders CSV snapshots, and every flag only ever goes from ``False`` to
-    ``True``. The methods change memory and Optuna's stop flag only; every
-    durable write stays with its caller.
-    """
+    """One live phase execution, shared by its objective workers and callbacks."""
 
     experiment: Experiment
     phase: Phase
@@ -473,20 +423,15 @@ class _PhaseExecution:
     completion_sequence: int = 0
     consecutive_failures: int = 0
     recorded_outcomes: dict[int, str] = field(default_factory=dict)
-    # Trials that count toward n_trials: the study's at phase start, then one per recorded
-    # outcome other than ``interrupted``. ``finished_ordinals`` keeps the count each trial's
-    # outcome took, so a trial's progress line states its own position however callbacks interleave.
+    # Trials counting toward n_trials; ``finished_ordinals`` keeps the count each trial took.
     finished_trials: int = 0
     finished_ordinals: dict[int, int] = field(default_factory=dict)
-    # Shared by the consecutive-failure and fatal-error paths. Queued
-    # objectives check it inside the GPU lease and stop, interrupted, before launching.
     aborted: bool = False
     # Set once an outcome carrying this execution's abort record is durable.
     abort_recorded: bool = False
     # An outcome write could not be verified, so the next completion sequence is unknown.
     unconfirmed_outcome: StudyStorageUnavailableError | None = None
     deadline_exhausted: bool = False
-    # Retain the first fatal worker exception for propagation after all workers drain.
     fatal_error: BaseException | None = None
     csv_throttle: CsvSnapshotThrottle = field(default_factory=CsvSnapshotThrottle)
     csv_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -497,19 +442,13 @@ class _PhaseExecution:
     def resume_from(self, policy_state: _PhasePolicyState) -> None:
         """Continue the completion order the durable outcome ledger replays.
 
-        :param _PhasePolicyState policy_state: State replayed by
-            :func:`phasesweep.engine.study_policy._load_phase_policy_state`.
+        :param _PhasePolicyState policy_state: Replayed durable policy state.
         """
         self.completion_sequence = policy_state.max_sequence
         self.consecutive_failures = policy_state.consecutive_failures
 
     def advance(self, trial_number: int, outcome: str) -> None:
         """Apply one durably recorded outcome in completion order.
-
-        The caller holds ``outcome_lock`` and has already written the outcome
-        at sequence ``completion_sequence + 1``. The transition is the one the
-        durable replay applies, so a restarted process reconstructs the same
-        streak.
 
         :param int trial_number: Trial whose outcome was recorded.
         :param str outcome: The recorded terminal outcome.
@@ -527,7 +466,7 @@ class _PhaseExecution:
         self.gpu_pool.cancel_waiters()
 
     def stop_for_deadline(self) -> None:
-        """Record causal deadline exhaustion and stop scheduling peer trials."""
+        """Record deadline exhaustion and stop scheduling peer trials."""
         self.deadline_exhausted = True
         with contextlib.suppress(Exception):
             self.study.stop()
@@ -535,11 +474,7 @@ class _PhaseExecution:
     def record_fatal(self, error: BaseException) -> None:
         """Record the first fatal objective or post-trial exception and stop peer launches.
 
-        First-writer wins so the root failure is not replaced by secondary
-        peer-abort or persistence fallout, except that unconfirmed process cleanup
-        replaces a trial left RUNNING: a leaked group may hold the GPU, so it must
-        stop all work until recovery whichever worker recorded first. The original
-        exception object keeps its worker traceback for the post-optimize re-raise.
+        Unconfirmed process cleanup replaces an earlier trial left RUNNING.
 
         :param BaseException error: The fatal exception a worker observed.
         """
@@ -551,8 +486,6 @@ class _PhaseExecution:
             if recorded:
                 self.fatal_error = error
         if recorded:
-            # The error re-raised once the workers drain reaches the console in operator words;
-            # run.log keeps this line with the exception type.
             log.info(
                 "phase=%s FATAL OBJECTIVE ERROR (%s): %s",
                 self.phase.name,
@@ -564,12 +497,9 @@ class _PhaseExecution:
             self.study.stop()
 
     def raise_if_fatal(self) -> None:
-        """Re-raise the first fatal worker exception with its original traceback.
+        """Re-raise the first fatal worker exception, if any, with its original traceback.
 
-        A no-op when no worker recorded a fatal abort.
-
-        :raises BaseException: The exception :meth:`record_fatal` captured
-            first, re-raised with its original worker traceback.
+        :raises BaseException: The first exception a worker recorded as fatal.
         """
         with self.fatal_lock:
             error = self.fatal_error
@@ -581,8 +511,7 @@ def _refuse_launch_after_deadline(run: _PhaseExecution) -> None:
     """Refuse to launch a trial once the optimize deadline has passed.
 
     :param _PhaseExecution run: The phase execution whose deadline is checked.
-    :raises _DeadlineTrialExecutionError: The deadline has passed; peer
-        launches are stopped first.
+    :raises _DeadlineTrialExecutionError: The deadline has passed.
     """
     if run.optimize_deadline is not None and run.optimize_deadline - time.monotonic() <= 0.0:
         run.stop_for_deadline()
@@ -594,8 +523,7 @@ def _refuse_launch_after_deadline(run: _PhaseExecution) -> None:
 def _refuse_launch_during_shutdown() -> None:
     """Refuse to start a trial while a shutdown signal is being serviced.
 
-    :raises _InterruptedTrialError: A shutdown is being serviced, so
-        :func:`_objective` records the trial as interrupted by that signal.
+    :raises _InterruptedTrialError: A shutdown is being serviced.
     """
     signum = servicing_shutdown_signal()
     if signum is not None:
@@ -605,13 +533,13 @@ def _refuse_launch_during_shutdown() -> None:
 def _trial_recording_error(
     run: _PhaseExecution, trial: optuna.Trial, record: str, detail: str
 ) -> StudyStorageUnavailableError:
-    """Report an unconfirmed trial write and what the operator can recover.
+    """Build the refusal for an unconfirmed trial write.
 
     :param _PhaseExecution run: Phase execution whose study owns the trial.
     :param optuna.Trial trial: Trial whose evidence or outcome could not be confirmed.
     :param str record: Name of the trial record being written.
     :param str detail: Cause of the write or readback failure.
-    :return StudyStorageUnavailableError: The operator refusal carried out of optimization.
+    :return StudyStorageUnavailableError: The operator refusal.
     """
     message = (
         f"Could not confirm {record} for trial {trial.number} "
@@ -640,22 +568,14 @@ def _record_outcome(
 ) -> None:
     """Persist an outcome and its abort decision before the trial becomes terminal.
 
-    Sequence numbers follow lock-acquisition order, independent of trial number.
-    Read back a failed write under the lock before another writer can assign its sequence.
-    Only a confirmed absent outcome retries with a new decision after backoff.
-    Already-recorded trials are ignored. A later success cannot clear an abort.
-
-    :param _PhaseExecution run: Phase execution whose counters advance after the durable write.
+    :param _PhaseExecution run: Phase execution whose counters advance after the write.
     :param optuna.Trial trial: Trial receiving the outcome record.
     :param str outcome: ``success``, ``failure``, ``interrupted``, or ``fatal``.
-    :param float | None metric: Measured objective of a ``success``, also when it violates bounds.
+    :param float | None metric: Measured objective of a ``success``, also when out of bounds.
     :param str | None cause: Optional explanation stored in the outcome.
     :param str | None fatal_policy: Optional policy stored in the outcome and fatal abort.
-    :param bool within_bounds: Whether a ``success`` measured values inside the current bounds;
-        the failure streak counts one outside them as a failure
-        (:func:`~phasesweep.engine.study_policy._counted_outcome`), defaults to True.
-    :raises _TrialLeftRunning: Retries exhausted or an outcome remains unconfirmed; leave
-        the trial RUNNING and stop launches for stale-attempt recovery.
+    :param bool within_bounds: Whether a ``success`` is inside the bounds, defaults to True.
+    :raises _TrialLeftRunning: Retries exhausted or an outcome remains unconfirmed.
     """
     write_error: Exception | None = None
     abort_record: JsonObject | None = None
@@ -690,8 +610,7 @@ def _record_outcome(
                 trial.set_user_attr(TRIAL_OUTCOME_ATTR, payload)
             except Exception as exc:
                 write_error = exc
-                # Trial.user_attrs comes from Optuna's local cache, which a failed
-                # acknowledgment may leave behind the journal.
+                # Trial.user_attrs is Optuna's local cache, which may lag the journal.
                 stored: object
                 try:
                     stored = run.study._storage.get_trial(trial._trial_id).user_attrs.get(
@@ -743,10 +662,10 @@ def _record_outcome(
 def _persist_trial_evidence(run: _PhaseExecution, trial: optuna.Trial) -> Iterator[None]:
     """Leave the trial RUNNING when the ledger cannot save its evidence.
 
-    :param _PhaseExecution run: Live phase whose workers must stop on a storage failure.
-    :param optuna.Trial trial: Trial whose trainer exit or extraction evidence is being saved.
+    :param _PhaseExecution run: Live phase whose workers stop on a storage failure.
+    :param optuna.Trial trial: Trial whose evidence is being saved.
     :raises _TrialLeftRunning: The trial's evidence could not be written.
-    :return Iterator[None]: Context covering only evidence reads and writes to the ledger.
+    :return Iterator[None]: Context around ledger evidence reads and writes.
     """
     try:
         yield
@@ -763,26 +682,21 @@ def _persist_trial_evidence(run: _PhaseExecution, trial: optuna.Trial) -> Iterat
 
 
 def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
-    """Optuna objective: sample, launch trial subprocess, extract, return metric.
+    """Sample, launch the trial subprocess, extract its result and return the metric.
 
     :param _PhaseExecution run: The phase execution the trial belongs to.
     :param optuna.Trial trial: The active Optuna trial being evaluated.
-    :raises _UnlaunchedAbortError: A peer trial tripped a soft abort (max_consecutive_failures)
-        or a fatal error before this trial's trainer launched, so it must not start.
-    :raises UnsafeProcessCleanupError: The subprocess's cleanup could not be confirmed; the
-        phase hard-aborts before another trial can acquire the just-released GPU lease.
+    :raises _UnlaunchedAbortError: A peer's abort or fatal error stopped this trial before launch.
+    :raises UnsafeProcessCleanupError: The subprocess's cleanup could not be confirmed.
     :raises TrialExecutionError: The subprocess returned non-zero or produced no metric.
-        Caught by ``study.optimize(catch=...)``.
-    :raises PhaseSweepShutdown: Shutdown interrupted the trial or left completed training pending extraction.
-    :raises ActiveAttemptPersistenceError: Required attempt recovery metadata could not be
-        persisted; nothing was launched and no GPU lease was consumed.
-    :raises _TrialLeftRunning: Evidence or the outcome could not be persisted, tracking preparation could not confirm cleanup, or the tracker gave no answer about finished training in a persistent study.
-    :return float: The extracted metric value (Optuna minimizes/maximizes per ``direction``).
+    :raises PhaseSweepShutdown: Shutdown interrupted the trial or left training pending extraction.
+    :raises ActiveAttemptPersistenceError: Attempt recovery metadata could not be persisted.
+    :raises _TrialLeftRunning: Evidence or outcome could not be persisted or confirmed.
+    :return float: The extracted metric value.
     """
     experiment = run.experiment
     phase = run.phase
 
-    # Record the allocation cohort even if preparation or a peer abort prevents launch.
     trial.set_user_attr(TRAINER_ENV_DIGEST_ATTR, run.environment_identity.digest)
     trial.set_user_attr(TRAINER_ENV_ATTR, dict(run.environment_identity.tracked))
 
@@ -817,13 +731,11 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 attempts,
             ).earlier
     except PhaseSweepError as exc:
-        # Unconfirmed cleanup or a directory that cannot be inspected stops the launch.
         run.record_fatal(exc)
         raise _TrialLeftRunning(exc) from exc
     trial_dir = directory.path
     opened_by = (directory.opener_number, directory.opener_attempt_id)
     attempt_dir = _attempt_dir(_phase_dir(experiment, phase.name), attempt_id)
-    # Persist allocated before discovery and GPU waiting; no identity then means no launch.
     try:
         trial_dir.mkdir(parents=True, exist_ok=True)
         attempt_dir.mkdir(parents=True, exist_ok=True)
@@ -835,7 +747,6 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             attempt_dir,
             exc,
         ) from exc
-    # Register before leasing or launch; retain unsafe-cleanup entries until recovery.
     _register_active_attempt(
         experiment,
         attempt_id=attempt_id,
@@ -858,7 +769,6 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             directory.restart_reason,
         )
     trial.set_user_attr(OVERRIDES_ATTR, json.dumps(overrides, default=str, sort_keys=True))
-    # GPU lease covers only subprocess lifetime, not extraction.
     try:
         _refuse_launch_after_deadline(run)
         if reusing_directory and run.other_studies:
@@ -893,11 +803,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                     deadline=run.optimize_deadline,
                 )
             except ProcessCleanupUncertainError as exc:
-                # The registered tracking worker owns its cleanup. This trainer never launched.
                 run.record_fatal(exc)
                 raise _TrialLeftRunning(exc) from exc
             except (OSError, ValueError, RuntimeError) as exc:
-                # A shutdown stops the preparation worker too; that is no failure of the trial.
                 _refuse_launch_during_shutdown()
                 reason = f"MLflow run preparation: {exc}"
                 log.warning("[%s/trial_%d] %s", phase.name, trial.number, reason)
@@ -906,11 +814,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                     raise _DeadlineTrialExecutionError(reason) from exc
                 raise TrialExecutionError(reason) from exc
         with run.gpu_pool.acquire(deadline=run.optimize_deadline) as gpu_assignment:
-            # Queued workers must observe aborts that occurred while waiting for the lease.
             if run.aborted:
                 raise _UnlaunchedAbortError(_UNLAUNCHED_ABORT_CAUSE)
-            # A shutdown's kill sweep frees leases; a queued worker that takes
-            # one afterwards must not start a trainer no handler will kill.
             _refuse_launch_during_shutdown()
 
             _refuse_launch_after_deadline(run)
@@ -941,10 +846,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                     environment_identity=run.environment_identity,
                 )
             except ShutdownLaunchRefusedError as exc:
-                # The shutdown began between the check above and the launch lock.
                 raise _InterruptedTrialError(interruption_cause(exc.signum)) from exc
 
-            # Block queued launches before releasing a GPU whose process cleanup is uncertain.
             if not executed.process.cleanup_confirmed:
                 cleanup_error = UnsafeProcessCleanupError(
                     f"Trial {trial.number} cleanup could not be confirmed: "
@@ -953,7 +856,6 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 )
                 run.record_fatal(cleanup_error)
 
-                # Diagnostic writes must not mask the fatal cleanup error already recorded.
                 with contextlib.suppress(Exception):
                     trial.set_user_attr(
                         FAILURE_REASON_ATTR,
@@ -968,7 +870,6 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         _refuse_launch_during_shutdown()
         raise _UnlaunchedAbortError(_UNLAUNCHED_ABORT_CAUSE) from exc
 
-    # SDK readers reuse the process slot; preserve the trainer's result before extraction.
     with _persist_trial_evidence(run, trial):
         if executed.process.failure_reason is not None:
             trial.set_user_attr(FAILURE_REASON_ATTR, executed.process.failure_reason)
@@ -976,7 +877,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         trial.set_user_attr(RETURN_CODE_ATTR, executed.process.return_code)
 
     def check_shutdown_after_trainer_exit() -> None:
-        """Preserve finished training, keep a crash's own failure, and interrupt a stopped trainer.
+        """Raise for a shutdown being serviced after the trainer exited.
 
         :raises PhaseSweepShutdown: Shutdown prevents extraction of a successful trainer's result.
         :raises _InterruptedTrialError: Shutdown stopped the trainer before it finished.
@@ -996,12 +897,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             raise _InterruptedTrialError(interruption_cause(signum))
         raise TrialExecutionError(reason)
 
-    # Extraction releases the GPU but still consumes the phase/run budget.
     check_shutdown_after_trainer_exit()
     if not executed.process.timed_out:
-        # A trainer PhaseSweep stopped outside a shutdown, as after its guardian died, is
-        # interrupted by the rule recovery applies (_trainer_failure_reason), and reruns in
-        # its directory. A deadline cap is a timeout, which the extraction below reports.
         try:
             lifecycle = _trial_lifecycle(trial)
         except ValueError:
@@ -1021,9 +918,6 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         raise PhaseSweepShutdown(exc.signum, ShutdownCleanupReport(exc.signum, True, ())) from exc
     check_shutdown_after_trainer_exit()
     if result.evidence_unreadable and not result.deadline_exhausted and experiment.persistent:
-        # No answer from the tracker says nothing about the training, so no outcome
-        # is recorded: recovery extracts it once the tracker answers. An in-memory
-        # study has no later run to do that, so there the trial fails with the reason.
         _warn_deferred_extraction(attempt_id, phase.name, trial.number, persistent=True)
         left_running = _TrialLeftRunning(
             tracker_unreadable(
@@ -1034,12 +928,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         run.record_fatal(left_running)
         raise left_running
     if result.deadline_exhausted:
-        # Only a deadline-caused failure counts as a timeout.
         run.stop_for_deadline()
         if experiment.persistent and _completed_trainer_duration(trial, None) is not None:
-            # Finished training that the deadline kept from being read stays pending, as after
-            # a tracker outage: no outcome is recorded, so the run stops before any partial
-            # decision freezes the phase's counts, and recovery extracts it on the next run.
             _warn_deferred_extraction(attempt_id, phase.name, trial.number, persistent=True)
             left_running = _TrialLeftRunning(
                 phase_timeout(
@@ -1058,7 +948,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             trial, result, overrides_json=json.dumps(overrides, default=str, sort_keys=True)
         )
 
-    if result.failure_reason:  # Optuna FAIL state; nothing to score is owed a fresh rerun.
+    if result.failure_reason:
         if result.deadline_exhausted:
             with _persist_trial_evidence(run, trial):
                 trial.set_user_attr(FAILURE_REASON_ATTR, result.failure_reason)
@@ -1068,8 +958,6 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         raise TrialExecutionError(result.failure_reason)
 
     assert result.metric is not None  # guaranteed when failure_reason is None
-    # A measurement is a success whatever the bounds say; only the failure streak counts it
-    # as a failure while it is outside them.
     _record_outcome(
         run,
         trial,
@@ -1082,7 +970,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
 
 
 def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
-    """Record objective outcomes, preserving completed training when shutdown interrupts extraction.
+    """Run one trial and record its outcome, including failures and interruptions.
 
     :param _PhaseExecution run: Phase execution receiving the outcome and any fatal error.
     :param optuna.Trial trial: Active Optuna trial.
@@ -1092,27 +980,20 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         try:
             return _execute_objective(run, trial)
         except _TrialLeftRunning:
-            # Recovery owns the unresolved trial and any outcome already in the journal.
             raise
         except (_DeadlineTrialExecutionError, _UnlaunchedAbortError) as exc:
             _record_outcome(run, trial, "interrupted", cause=str(exc))
             raise
         except TrialExecutionError as exc:
-            # Under n_jobs > 1 the shutdown handler runs in the main thread and kills this
-            # worker's trainer; the worker's lifecycle check names that an interruption.
             interrupted = isinstance(exc, _InterruptedTrialError)
             cause = str(exc)
             _record_outcome(run, trial, "interrupted" if interrupted else "failure", cause=cause)
-            # An earlier diagnostic would prevent recovery from reading a finished trainer's
-            # evidence if its outcome could not be committed.
             if interrupted or FAILURE_REASON_ATTR not in trial.user_attrs:
                 with _persist_trial_evidence(run, trial):
                     trial.set_user_attr(FAILURE_REASON_ATTR, cause)
             raise
         except UnsafeProcessCleanupError as exc:
             run.record_fatal(exc)
-            # Both trainer and evidence-worker cleanup failures retain this
-            # diagnostic; the fatal policy below remains the recovery authority.
             with contextlib.suppress(Exception):
                 trial.set_user_attr(CLEANUP_CONFIRMED_ATTR, False)
             _record_outcome(
@@ -1149,16 +1030,12 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 if reason is None:
                     _record_outcome(run, trial, "interrupted", cause=interruption_cause(exc.signum))
                 else:
-                    # A trainer that crashed before the shutdown keeps its own failure.
                     _record_outcome(run, trial, "failure", cause=reason)
                     with contextlib.suppress(Exception):
                         trial.set_user_attr(FAILURE_REASON_ATTR, reason)
             elif isinstance(attempt_id, str) and not (
                 run.experiment.persistent and trial.number in run.recorded_outcomes
             ):
-                # A persistent trial whose outcome is already recorded needs no extraction:
-                # the exit settlement commits it and logs it as kept. Only training that
-                # nothing recorded is left to the next run.
                 _warn_deferred_extraction(
                     attempt_id,
                     run.phase.name,
@@ -1185,9 +1062,6 @@ def _after_trial(
 ) -> None:
     """Log a finished trial, retire its cleaned attempt, snapshot the CSV and mirror MLflow.
 
-    Optuna never retrieves the futures of its final ``n_jobs > 1`` batch, so an error escaping
-    this callback is recorded as fatal before it propagates; a shutdown is not.
-
     :param _PhaseExecution run: The phase execution the trial belongs to.
     :param optuna.Study study: The running Optuna study.
     :param optuna.trial.FrozenTrial trial: The just-finished trial.
@@ -1198,15 +1072,11 @@ def _after_trial(
             with contextlib.suppress(Exception):
                 study.stop()
         finished = _finished_trial_count(study.get_trials(deepcopy=False))
-        # Peers finish while this callback waits, so the study's count here can repeat or skip
-        # a value; the ordinal this trial's outcome took is its own.
         ordinal = run.finished_ordinals.get(trial.number, finished)
         log_trial_line(experiment, phase, trial, ordinal, recovered=False)
         outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
         if outcome is not None and outcome.abort is not None:
-            # The raised abort error reaches the console with its fix; run.log keeps this line.
             log.info("phase=%s ABORTED: %s", phase.name, outcome.abort["cause"])
-        # Unsafe-cleanup entries stay until recovery; run reconciliation covers skipped ones.
         cleaned = not _trial_requires_cleanup_recovery(trial)
         attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
         if isinstance(attempt_id, str) and attempt_id and cleaned:
@@ -1239,12 +1109,9 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
 
     :param _PhaseExecution run: The drained phase execution.
     :param str phase_fingerprint: Verified semantic fingerprint for the phase.
-    :raises NoFeasibleTrialError: An abort tripped and no timeout left work
-        undone, or no finished trial is feasible; the subclass says whether a trial failed.
-    :raises TimeoutError: The deadline left the phase incomplete and partial
-        publication is disabled, or no trial completed before it.
-    :raises RuntimeError: Optuna returned short of the trial target without a
-        timeout or abort.
+    :raises NoFeasibleTrialError: The phase aborted or no finished trial is feasible.
+    :raises TimeoutError: The deadline left the phase incomplete without partial publication.
+    :raises RuntimeError: Optuna returned short of the trial target without a timeout or abort.
     :return Winner: The selected phase winner.
     """
     experiment = run.experiment
@@ -1253,7 +1120,6 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     trials_after = study.get_trials(deepcopy=False)
     finished_after = _finished_trial_count(trials_after)
     measured_after = _measured_trial_count(trials_after)
-    # An expired budget with unfinished slots takes precedence over a failure-streak abort.
     incomplete = finished_after < phase.n_trials
     if incomplete and run.optimize_deadline is not None:
         run.deadline_exhausted |= time.monotonic() >= run.optimize_deadline
@@ -1263,7 +1129,6 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         aborted_state = _load_phase_policy_state(study, experiment)
         abort = aborted_state.abort
         assert abort is not None  # an aborted run recorded its abort with the tripping outcome
-        # Without storage there is no study to continue, so the whole run starts again.
         advice = (
             _recovery_advice(experiment, phase, study, abort)
             if experiment.persistent
@@ -1288,8 +1153,6 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     if incomplete and not timed_out_incomplete:
         interrupted = _pending_rerun_count(study, None)
         if interrupted:
-            # A pass whose every trial PhaseSweep stopped finished none, so the run stops
-            # rather than rerun them without end; the next run reruns them in place.
             raise PhaseSweepError(
                 f"Phase {phase.name!r} stopped after {finished_after}/{phase.n_trials} "
                 f"finished trials with {plural(interrupted, 'interrupted trial')} left to rerun.",
@@ -1310,7 +1173,6 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         recovered_abort_sequence = (
             _abort_sequence(recorded_abort) if recorded_abort is not None else None
         )
-        # Persist the frozen timeout boundary before selection; retries replay it without launch.
         assert run.timeout_source is not None  # Only a deadline accepts a partial result.
         _record_accepted_partial_decision(
             study,
@@ -1322,7 +1184,6 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             recovered_abort_sequence=recovered_abort_sequence,
         )
     if recorded_abort is not None and timed_out_incomplete:
-        # Consume the abort before timeout handling so a larger timeout can resume refused work.
         _record_recovery_boundary(study, phase, _abort_sequence(recorded_abort))
     if timed_out_incomplete and not phase.allow_incomplete_on_timeout:
         completed_after = sum(
@@ -1364,50 +1225,27 @@ def _run_phase(
     run_deadline: float | None = None,
     tracking: DeliveryTally | None = None,
 ) -> Winner:
-    """Execute one phase end-to-end (sampler, study.optimize, winner selection).
-
-    Open the study addressed by the parents' winners and reading settings, and let it take the
-    kept attempts other studies of the phase trained for its slots (:mod:`.reread`). Validate
-    the target and failure policy before adopting results. Claim the generation for new
-    launches only after their checks pass.
+    """Execute one phase end-to-end: open its study, optimize, and select the winner.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase to execute.
     :param dict[str, Winner] inherited_winners: Winners loaded for phases earlier in the chain.
     :param InvocationGeneration generation: The current engine invocation's generation.
-    :param ClaimedLedger ledger: The claimed ledger, for ``experiment``, that this phase opens
-        its live study through.
-    :param float | None run_deadline: Optional ``time.monotonic()`` deadline inherited from the
-        experiment-level wallclock guard.
-    :param DeliveryTally | None tracking: The run's MLflow delivery, which the pass after the
-        run's first target check counts into, or ``None`` for a run without MLflow.
-    :raises NoFeasibleTrialError: ``max_consecutive_failures`` tripped, no finished trial is
-        feasible, or the recorded trials a met target replays hold no feasible one.
-    :raises PhaseAbortRefusedError: A recorded abort or a replayed failure streak stops the
-        phase before it launches a trial.
-    :raises UnsafeProcessCleanupError: A trial's process group could not be confirmed dead;
-        phase hard-aborted.
-    :raises ProcessCleanupUncertainError: An MLflow worker of the target check, or of the
-        delivery after it, may still be running; no trial was started.
-    :raises ArtifactRootConflictError: This phase's persistent study is bound to a different
-        artifact root than the config's workdir offers.
-    :raises TrialEvidenceMissingError: The selected winner's evidence directory, audit
-        artifacts, or objective source are missing or no longer match the provenance frozen at
-        extraction.
-    :raises ActiveAttemptPersistenceError: A trial's required recovery metadata could not be
-        persisted, so it was never launched.
+    :param ClaimedLedger ledger: The claimed ledger this phase opens its live study through.
+    :param float | None run_deadline: Optional ``time.monotonic()`` deadline for the whole run.
+    :param DeliveryTally | None tracking: The run's MLflow delivery tally, or ``None``.
+    :raises NoFeasibleTrialError: The failure limit tripped or no finished trial is feasible.
+    :raises PhaseAbortRefusedError: A recorded abort or failure streak stops the phase.
+    :raises UnsafeProcessCleanupError: A trial's process group could not be confirmed dead.
+    :raises ProcessCleanupUncertainError: An MLflow worker may still be running.
+    :raises ArtifactRootConflictError: The study is bound to a different artifact root.
+    :raises TrialEvidenceMissingError: The selected winner's evidence is missing or altered.
+    :raises ActiveAttemptPersistenceError: A trial's recovery metadata could not be persisted.
     :raises StudyStorageUnavailableError: A trial's evidence or outcome could not be persisted.
-        A persistent trial is left ``RUNNING`` with its attempt record intact and recovers on
-        the next run once storage is writable.
-    :raises StudySchemaMismatchError: Persisted phase recovery state contradicts the study's
-        finished trial count.
-    :raises TimeoutError: The phase or run deadline expires before the requested trial budget
-        completes and partial publication is disabled, or before any trial completes.
-    :raises PhaseSweepShutdown: The orchestrator receives a handled shutdown signal;
-        propagated after recording a non-failure trial outcome, also when Optuna's own
-        cleanup raised another error over it.
-    :raises RuntimeError: Optuna returned before the requested trial budget without a timeout,
-        abort, or exception, which violates the runner invariant.
+    :raises StudySchemaMismatchError: Persisted recovery state contradicts the study's trials.
+    :raises TimeoutError: The deadline expires before the target without partial publication.
+    :raises PhaseSweepShutdown: The orchestrator received a handled shutdown signal.
+    :raises RuntimeError: Optuna returned short of the target without a timeout or abort.
     :return Winner: The selected phase winner.
     """
     inherited = _inherited_override_payload(phase, inherited_winners)
@@ -1420,7 +1258,6 @@ def _run_phase(
     stamp_adoption_identity(experiment, phase, inherited, study, others)
     _initialize_study_schema(study)
     _recover_study_trials(study, experiment, phase.name, confirm=True)
-    # Recovery must leave a valid policy record before the fingerprint and adoption write.
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)
     adopted = adopt_kept_attempts(
@@ -1445,13 +1282,9 @@ def _run_phase(
         note = new_study_note(experiment, phase, inherited, others)
         if note is not None:
             report.info("%s  %s", phase.name, note)
-    # Preflight checks root studies before their rows can change and before child
-    # addresses are known.
     if phase.inherits or adopted.total:
         _validate_selection_evidence(experiment, {phase.name: study})
     if others:
-        # Recovery refreshes trials.csv from each study it settles, which can leave it showing
-        # a study this run does not address. Like every trials.csv snapshot it is best-effort.
         with contextlib.suppress(Exception):
             _write_trials_csv(
                 study,
@@ -1476,7 +1309,6 @@ def _run_phase(
             experiment, phase, inherited_winners, study, resume, verify_evidence=True
         )
 
-    # No-op replay needs no launch environment; new allocations must be able to start.
     environment_identity = _launch_preflight(experiment, phase.name, study)
 
     from phasesweep.config.models import _wandb_query
@@ -1506,9 +1338,6 @@ def _run_phase(
         if bound and tracking is not None:
             from phasesweep.tracking.publication import deliver_ended_generations
 
-            # Once per run, before its first trial: what an interrupted earlier run left reaches
-            # MLflow now rather than after this run's training. Its requests are cut at the run
-            # deadline, the phase's budget starts after it, and the closeout sends what is left.
             deliver_ended_generations(
                 experiment, ledger, generation.generation_id, tracking, deadline=run_deadline
             )
@@ -1528,16 +1357,12 @@ def _run_phase(
         finished_trials=finished,
     )
     run.resume_from(resume.policy_state)
-    # Accept the target only after environment, tracking, GPU, and budget checks pass.
     if resume.recovery_abort is not None:
-        # Atomically accept the recovery target and retire the abort before updating the target attr.
         _record_recovery_boundary(study, phase, _abort_sequence(resume.recovery_abort))
         run.resume_from(_load_phase_policy_state(study, experiment))
     if phase.n_trials != study.user_attrs.get(TRIAL_TARGET_ATTR):
         study.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
     if resume.partial_decision is not None:
-        # A decision that does not govern this run (a raised target, or the opt-in dropped)
-        # never governs the study again once it launches past the boundary.
         study.set_user_attr(PHASE_DECISION_ATTR, None)
     try:
         try:
@@ -1546,7 +1371,6 @@ def _run_phase(
                 generation_id=generation_id,
                 trainer_environment=environment_identity.digest,
             )
-            # WAITING reruns precede new draws and share the allocation context.
             recorded_reruns = _record_reruns(study, phase)
             timeout = budget.timeout
             try:
@@ -1564,8 +1388,6 @@ def _run_phase(
                         callbacks=[functools.partial(_after_trial, run)],
                         catch=(TrialExecutionError,),
                     )
-                    # An interrupted trial (a stopped trainer, nothing to score) reruns in
-                    # this invocation while each pass settles trials, otherwise in the next one.
                     finished_after = _finished_trial_count(study.get_trials(deepcopy=False))
                     remaining = phase.n_trials - finished_after
                     if (
@@ -1592,7 +1414,6 @@ def _run_phase(
                                 before_launch=False,
                             )
                         except PhaseTimeoutError:
-                            # A partial winner would freeze the target before this finished trial is read.
                             raise phase_timeout(
                                 f"Phase {phase.name!r} hit its {budget.source} deadline while "
                                 "re-reading kept evidence between launches. "
@@ -1620,22 +1441,16 @@ def _run_phase(
                     if not recorded_reruns and not bounded:
                         break
             except BaseException as exc:
-                # Drain workers before run reconciliation can reap their trials.
                 if phase.n_jobs > 1:
                     _await_worker_trials(run.workers, study)
                 if not isinstance(exc, _TrialLeftRunning):
-                    # The handler raises in the main thread at whatever bytecode is running,
-                    # and a library's cleanup code can raise over it: Optuna's tell raises
-                    # UnboundLocalError from its finally block. The run is still stopping.
+                    # Optuna's tell raises UnboundLocalError over a shutdown from its finally block.
                     shutdown = shutdown_raised_over(exc)
                     if shutdown is None or shutdown is exc:
                         raise
                     raise shutdown from None
-                # A trial left RUNNING stops the phase with whichever recorded fatal
-                # error outranks it once every worker has recorded its own.
                 run.record_fatal(exc)
         finally:
-            # Snapshot CSV on every exit without masking the optimize error.
             with contextlib.suppress(Exception):
                 _write_trials_csv(
                     study,
@@ -1644,7 +1459,6 @@ def _run_phase(
                     repeats=repeat_axis(phase),
                 )
 
-        # Propagate swallowed worker/callback errors before selection or timeout classification.
         run.raise_if_fatal()
     except _TrialLeftRunning as exc:
         raise exc.error from exc
@@ -1663,23 +1477,15 @@ def _replay_met_target(
 ) -> Winner:
     """Select the winner of a phase whose trial target is already met, launching nothing.
 
-    The winner is selected from the recorded trials again. Replay must neither
-    require launch resources (GPU discovery on a CPU-only host) nor mutate the
-    durable accepted target.
-
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase whose recorded trials meet its target.
     :param dict[str, Winner] inherited_winners: Winners from earlier phases in the chain.
     :param optuna.Study study: The phase's study, live or a read-only snapshot.
     :param _PhaseResume resume: The phase's validated durable state.
-    :param bool verify_evidence: Whether the winner's evidence is re-proved; see
-        :func:`_select_phase_winner` for everything it covers.
-    :raises StudySchemaMismatchError: The study accepted an abort recovery target
-        but has no remaining trial slots.
-    :raises ReplayWithoutFeasibleTrialError: No recorded trial is complete, feasible and
-        inside the metric's bounds, or with ``repeats`` no group is complete.
-    :raises TrialEvidenceMissingError: The selected winner's evidence is missing or
-        altered; only when ``verify_evidence`` is set.
+    :param bool verify_evidence: Whether the winner's evidence is re-proved.
+    :raises StudySchemaMismatchError: An abort recovery target was accepted with no slots left.
+    :raises ReplayWithoutFeasibleTrialError: No recorded trial is complete, feasible and in bounds.
+    :raises TrialEvidenceMissingError: The selected winner's evidence is missing or altered.
     :return Winner: The winner the recorded trials select.
     """
     if resume.recovery_abort is not None:
@@ -1739,14 +1545,11 @@ def _select_phase_winner(
     :param JsonObject completion: Completion metadata persisted with the winner.
     :param int study_outcome_sequence: Last durable outcome sequence that stood at selection.
     :param str | None deadline_scope: The deadline that cut the phase short, if one did.
-    :param bool verify_evidence: Whether to verify the winner's evidence and warn if its
-        environment differs from the current run.
+    :param bool verify_evidence: Whether to verify the winner's evidence and environment.
     :param bool emit_advisories: Whether to log fresh selection diagnostics.
-    :raises NoFeasibleTrialError: No trial is complete, feasible and inside the metric's
-        bounds, or with ``repeats`` no group is complete.
+    :raises NoFeasibleTrialError: No trial is complete, feasible and inside the metric's bounds.
     :raises PhaseTimeoutError: No trial is feasible and ``deadline_scope`` is set.
-    :raises TrialEvidenceMissingError: The selected trial's or a group member's evidence is
-        missing or no longer matches its frozen provenance.
+    :raises TrialEvidenceMissingError: The selected trial's evidence is missing or altered.
     :return Winner: The selected winner with composed overrides and source identity.
     """
     try:
@@ -1768,7 +1571,6 @@ def _select_phase_winner(
         ) from exc
     if verify_evidence:
         _verify_winner_evidence(experiment, phase, selected)
-        # Replayed winners may predate the current environment cohort.
         _warn_environment_drift(
             experiment, phase.name, selected.trainer_env_digest, selected.trainer_env
         )
@@ -1796,7 +1598,6 @@ def _select_phase_winner(
         ),
         objective_provenance=selected.objective_provenance,
         trainer_input=dict(selected.trainer_input),
-        # Preserve the winning trial's environment, including on no-op replay.
         trainer_env_digest=selected.trainer_env_digest,
         confound=selected.confound,
         observed=selected.observed,
