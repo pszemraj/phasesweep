@@ -55,7 +55,6 @@ from phasesweep.engine.optuna import (
     _finished_trial_count,
     _PhaseTrialStats,
     _published_phase_trial_refs,
-    _published_trial_history_available,
     _trial_count_state,
     _trial_run_state,
     _TrialRef,
@@ -256,8 +255,7 @@ def _phase_status_payloads(
             "generation_trials": generation_counts,
             "trial_data_available": stats.available,
             "published_study_unavailable": (
-                phase.name in published_trials
-                and not _published_trial_history_available(stats, published_trials[phase.name])
+                phase.name in published_trials and not stats.published_trial_available
             ),
             "phase": phase.name,
             "interrupted_reruns": stats.reruns.reruns,

@@ -985,7 +985,7 @@ def walk(
         sampler = mirror.sampler
         assert isinstance(sampler, _PositionGridSampler)
         assert _recorded_identity(mirror) is not None
-        cells = sampler.cell_count(mirror)
+        cells = len(sampler.cell_order(mirror))
     launching: set[int] = set()
     while pool:
         trials = mirror.get_trials(deepcopy=False)

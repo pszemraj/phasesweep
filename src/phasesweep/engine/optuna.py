@@ -7,7 +7,6 @@ chokepoint; nothing here opens a ledger.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import threading
 import warnings
@@ -36,6 +35,7 @@ from phasesweep.config.search import (
 from phasesweep.engine.bounds import trial_bound_violations
 from phasesweep.engine.grid_order import (
     GridCell,
+    _derived_seed,
     grid_axis_names,
     grid_cell_order,
     recorded_search_space,
@@ -216,19 +216,13 @@ def _published_phase_trial_refs(
         generation = item.get("generation_id")
         attempt = item.get("attempt_id")
         completion = item.get("completion")
-        finished_trials = (
-            completion.get("finished_trials")
+        finished, measured = (
+            count
             if isinstance(completion, Mapping)
-            and type(completion.get("finished_trials")) is int
-            and completion["finished_trials"] >= 0
+            and type(count := completion.get(key)) is int
+            and count >= 0
             else None
-        )
-        measured_trials = (
-            completion.get("measured_trials")
-            if isinstance(completion, Mapping)
-            and type(completion.get("measured_trials")) is int
-            and completion["measured_trials"] >= 0
-            else None
+            for key in ("finished_trials", "measured_trials")
         )
         winner = None if winners is None else winners.get(name)
         refs[name] = (
@@ -236,8 +230,8 @@ def _published_phase_trial_refs(
                 number,
                 generation,
                 attempt,
-                finished_trials,
-                measured_trials,
+                finished,
+                measured,
                 study_name=None if winner is None else winner.study_name,
             )
             if isinstance(number, int)
@@ -268,7 +262,13 @@ def published_history_issue(
     trials = study.get_trials(deepcopy=False)
     if not trials:
         return "contains no trials"
-    if not any(_published_trial_matches(trial, expected) for trial in trials):
+    if not any(
+        trial.state == optuna.trial.TrialState.COMPLETE
+        and trial.number == expected.trial_number
+        and trial.user_attrs.get(GENERATION_ID_ATTR) == expected.generation_id
+        and trial.user_attrs.get(ATTEMPT_ID_ATTR) == expected.attempt_id
+        for trial in trials
+    ):
         return (
             "does not contain the published trial identity "
             f"(trial {expected.trial_number}, generation {expected.generation_id!r}, "
@@ -291,33 +291,6 @@ def published_history_issue(
     return (
         f"has only {finished} finished and {measured} measured trials, "
         f"below the published completion boundary ({boundary})"
-    )
-
-
-def _published_trial_history_available(
-    stats: _PhaseTrialStats, published_trial: _TrialRef | None
-) -> bool:
-    """Return whether one storage snapshot retains a published trial history.
-
-    :param _PhaseTrialStats stats: Counts and identity result from one storage read.
-    :param _TrialRef | None published_trial: Published trial and count boundary.
-    :return bool: ``True`` when identity and every recorded count boundary survive.
-    """
-    return stats.available and stats.published_trial_available and published_trial is not None
-
-
-def _published_trial_matches(trial: optuna.trial.FrozenTrial, expected: _TrialRef) -> bool:
-    """Return whether a completed trial has the published identity.
-
-    :param optuna.trial.FrozenTrial trial: Ledger trial to compare.
-    :param _TrialRef expected: Published trial number, generation, and attempt identity.
-    :return bool: ``True`` when the trial is complete and all identity fields match.
-    """
-    return (
-        trial.state == optuna.trial.TrialState.COMPLETE
-        and trial.number == expected.trial_number
-        and trial.user_attrs.get(GENERATION_ID_ATTR) == expected.generation_id
-        and trial.user_attrs.get(ATTEMPT_ID_ATTR) == expected.attempt_id
     )
 
 
@@ -361,23 +334,6 @@ def _draw_position(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> int:
     """
     trials = study._storage.get_all_trials(study._study_id, deepcopy=False)
     return _draw_positions(trials)[trial.number]
-
-
-def _position_seed(base_seed: int, study_name: str, position: int, label: str) -> int:
-    """Derive the seed of one random choice from the draw position that owns it.
-
-    :param int base_seed: The phase's ``sampler.seed``.
-    :param str study_name: The phase's namespace (:func:`_study_namespace`), so every study of
-        a phase draws the same configurations whatever values it inherits.
-    :param int position: The trial's draw position.
-    :param str label: What the seed is for, such as a parameter name.
-    :return int: A 32-bit seed, the same in every process for the same inputs.
-    """
-    material = json.dumps(
-        [base_seed, study_name, position, label],
-        separators=(",", ":"),
-    ).encode()
-    return int.from_bytes(hashlib.sha256(material).digest()[:4], "big")
 
 
 def _distribution(param: SearchParam) -> optuna.distributions.BaseDistribution:
@@ -467,7 +423,7 @@ class _PositionRandomSampler(optuna.samplers.RandomSampler):
         :param optuna.distributions.BaseDistribution param_distribution: The
             parameter's distribution.
         :return object: The repeat value for the repeat key, otherwise the value a
-            fresh ``RandomSampler`` seeded by :func:`_position_seed` draws from the search space
+            fresh ``RandomSampler`` seeded by :func:`_derived_seed` draws from the search space
             in effect at the configuration's first position (:func:`_distribution_at`).
         """
         position = _draw_position(study, trial)
@@ -478,7 +434,7 @@ class _PositionRandomSampler(optuna.samplers.RandomSampler):
                 return self._repeats.values[position % count]
             position //= count
             first = position * count
-        seed = _position_seed(
+        seed = _derived_seed(
             self._base_seed, _study_namespace(study.study_name), position, param_name
         )
         sampler = optuna.samplers.RandomSampler(seed=seed)
@@ -525,10 +481,10 @@ class _PositionGridSampler(optuna.samplers.BaseSampler):
         self._names = grid_axis_names(list(own), repeats)
         self._orders: dict[str, list[GridCell]] = {}
 
-    def _order(self, study: optuna.Study) -> list[GridCell]:
-        """Return the study's cell order, computed once per recorded history.
+    def cell_order(self, study: optuna.Study) -> list[GridCell]:
+        """Return the cell at each draw position of a study, computed once per recorded history.
 
-        :param optuna.Study study: The active study.
+        :param optuna.Study study: The active study or an in-memory projection.
         :return list[GridCell]: Cells by draw position.
         """
         record = _recorded_identity(study)
@@ -539,14 +495,6 @@ class _PositionGridSampler(optuna.samplers.BaseSampler):
                 history, seed=self._seed, repeats=self._repeats, phase_name=study.study_name
             )
         return self._orders[key]
-
-    def cell_count(self, study: optuna.Study) -> int:
-        """Count the draw positions in the same order the sampler uses to assign cells.
-
-        :param optuna.Study study: The active study or an in-memory projection.
-        :return int: The number of cells in the study's grid history.
-        """
-        return len(self._order(study))
 
     def before_trial(self, study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
         """Assign the cell at the trial's draw position, unless the trial already has one.
@@ -563,7 +511,7 @@ class _PositionGridSampler(optuna.samplers.BaseSampler):
         if "grid_id" in trial.system_attrs:
             return
         position = _draw_position(study, trial)
-        cells = self.cell_count(study)
+        cells = len(self.cell_order(study))
         if position >= cells:
             raise RuntimeError(
                 f"Trial {trial.number} of study {study.study_name!r} has draw position "
@@ -618,7 +566,7 @@ class _PositionGridSampler(optuna.samplers.BaseSampler):
         grid_id = trial.system_attrs.get("grid_id")
         if type(grid_id) is not int:
             raise RuntimeError(f"Trial {trial.number} has no grid_id to sample from.")
-        return self._order(study)[grid_id][self._names.index(param_name)]
+        return self.cell_order(study)[grid_id][self._names.index(param_name)]
 
 
 class _ThreadRandomState(threading.local):
@@ -697,7 +645,7 @@ class _PositionTPESampler(optuna.samplers.TPESampler):
         position = _draw_position(study, trial)
         label = f"tpe:{param_name}"
         self._rng = LazyRandomState(
-            _position_seed(self._base_seed, _study_namespace(study.study_name), position, label)
+            _derived_seed(self._base_seed, _study_namespace(study.study_name), position, label)
         )
         return super().sample_independent(study, trial, param_name, param_distribution)
 
@@ -763,7 +711,7 @@ class _PositionCmaEsSampler(optuna.samplers.CmaEsSampler):
         """
         position = _draw_position(study, trial)
         self._cma_rng = LazyRandomState(
-            _position_seed(self._base_seed, _study_namespace(study.study_name), position, "cmaes")
+            _derived_seed(self._base_seed, _study_namespace(study.study_name), position, "cmaes")
         )
         positioned = copy.copy(trial)
         positioned.number = position
@@ -1041,14 +989,3 @@ def _study_namespace(study_name: str) -> str:
     :return str: Its ``<experiment>::<phase>`` part.
     """
     return "::".join(study_name.split("::")[:2])
-
-
-def _belongs_to_phase(study_name: str, experiment_name: str, phase_name: str) -> bool:
-    """Say whether a study holds trials of one phase, under any inherited values and reading.
-
-    :param str study_name: Study name read from storage.
-    :param str experiment_name: The experiment's name.
-    :param str phase_name: The phase's name.
-    :return bool: Whether the name is the phase's namespace with an address digest.
-    """
-    return study_name.startswith(f"{_phase_namespace(experiment_name, phase_name)}::")

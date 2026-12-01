@@ -93,15 +93,14 @@ def _shuffled(cells: list[GridCell], seed: int) -> list[GridCell]:
     return [cells[int(index)] for index in LazyRandomState(seed).rng.permutation(len(cells))]
 
 
-def _layer_seed(seed: int | None, layer: int) -> int:
-    """Derive the shuffle seed of a later search space from the phase seed and its index.
+def _derived_seed(*material: int | str | None) -> int:
+    """Derive a 32-bit seed from its inputs, the same in every process.
 
-    :param int | None seed: The phase's ``sampler.seed``.
-    :param int layer: Index of the search space in the study's history, at least 1.
-    :return int: A 32-bit seed, the same in every process.
+    :param int | str | None material: The inputs, such as a phase seed and a draw position.
+    :return int: The seed.
     """
-    material = json.dumps([seed, layer], separators=(",", ":")).encode()
-    return int.from_bytes(hashlib.sha256(material).digest()[:4], "big")
+    encoded = json.dumps(list(material), separators=(",", ":")).encode()
+    return int.from_bytes(hashlib.sha256(encoded).digest()[:4], "big")
 
 
 def _configurations(cells: Sequence[GridCell], repeat_index: int) -> list[GridCell]:
@@ -173,7 +172,7 @@ def grid_cell_order(
             )
         kept = order[:first]
         cells = _grid_cells(entry["search_space"], repeats, phase_name)
-        shuffle_seed = (seed or 0) if layer == 0 else _layer_seed(seed, layer)
+        shuffle_seed = (seed or 0) if layer == 0 else _derived_seed(seed, layer)
         if repeats is None or repeat_index is None:
             drawn = {_cell_key(cell) for cell in kept}
             fresh = [cell for cell in cells if _cell_key(cell) not in drawn]

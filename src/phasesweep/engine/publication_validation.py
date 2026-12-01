@@ -17,7 +17,7 @@ from phasesweep.config.search import Repeats
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.confound import ConfoundBlock, _validate_confound_block
 from phasesweep.engine.errors import PublicationAccessError, PublicationIntegrityError
-from phasesweep.engine.optuna import _belongs_to_phase
+from phasesweep.engine.optuna import _study_phase
 from phasesweep.engine.provenance import (
     CodeRevision,
     _parse_code_revision,
@@ -346,7 +346,7 @@ def _validate_generation_manifest(
         if (
             not isinstance(study_name, str)
             or not isinstance(experiment_name, str)
-            or not _belongs_to_phase(study_name, experiment_name, name)
+            or _study_phase(study_name) != (experiment_name, name)
         ):
             raise _fail(f"winner for phase {name!r} has no valid study_name")
         study_outcome_sequence = payload.get("study_outcome_sequence")
