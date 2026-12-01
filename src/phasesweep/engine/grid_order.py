@@ -1,12 +1,7 @@
 """The order in which a grid phase draws its cells, across every search space it ran under.
 
-A grid study assigns draw position ``p`` the cell at index ``p`` of one order, and records
-``p`` as the trial's ``grid_id``. The order is built from the study's search-space history
-(:class:`~phasesweep.engine.state.SearchSpaceEntry`): the first space gets a seeded shuffle of
-its whole grid, and each later space keeps every position drawn before it took effect and
-appends a seeded shuffle of the cells of its grid not among them. A position's cell therefore
-never changes once it is drawn, failed-cell retries keyed by ``grid_id`` stay on their cell, and
-a grid that grew draws only cells it has not run.
+Draw position ``p`` gets the cell at index ``p``, recorded as ``grid_id``; a drawn position's cell
+never changes, and a grown grid appends only cells it has not drawn.
 """
 
 from __future__ import annotations
@@ -46,10 +41,7 @@ def recorded_search_space(space: JsonObject) -> dict[str, SearchParam]:
 
 
 def grid_axis_names(space: Sequence[str], repeats: Repeats | None) -> list[str]:
-    """Return a grid's axis names in the order its cells hold their values.
-
-    Sorted, as Optuna's grid sampler sorts them, so the order of keys in a config file never
-    reorders a grid.
+    """Return a grid's axis names sorted, the order its cells hold their values.
 
     :param Sequence[str] space: The phase's ``search_space`` keys.
     :param Repeats | None repeats: The phase's repeat axis, whose key is an axis too.
@@ -126,12 +118,8 @@ def grid_cell_order(
 ) -> list[GridCell]:
     """Return the cell each draw position of a grid study is assigned, across its history.
 
-    The first space's order is Optuna's seeded shuffle of its grid. Each later space keeps the
-    first ``first_position`` cells of the order before it and appends a shuffle, seeded from
-    ``[seed, index]``, of every other cell of its own grid, including earlier cells never
-    drawn, so a partial grid still spreads over the grown space. Under repeats the shuffle is
-    over configurations and each configuration's repeat values follow in configured order, so a
-    ``first_position`` that is a whole number of configurations keeps every group whole.
+    Each later space keeps the first ``first_position`` cells and appends a seeded shuffle of
+    its grid's other configurations, each followed by its repeat values in configured order.
 
     :param Sequence[SearchSpaceEntry] search_spaces: The study's search-space history.
     :param int | None seed: The phase's ``sampler.seed``; None shuffles as seed 0 does.

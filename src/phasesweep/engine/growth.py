@@ -1,20 +1,8 @@
 """Whether a changed search-space key only gains values, so its study can continue in place.
 
-A phase's study keeps its finished trials when its new ``search_space`` holds every value its
-trials could have drawn and Optuna accepts the changed parameter. Values compare by their JSON
-text, so ``1`` and ``1.0``, or ``true`` and ``1``, are a removal plus an addition.
-
-- A grid gains values when its enumerated values are a superset of the recorded ones and the
-  axis stays an int or float axis (:func:`~phasesweep.engine.optuna._grid_axis_kind`): Optuna
-  fixes a categorical's choices for the life of a study, and its journal drops a param whose
-  choices changed when another process replays it.
-- Seeded random and TPE gain values when an int or float range keeps its type and ``log``,
-  reaches at least as low and as high, and keeps its drawable values. A singleton contributes
-  one point to the new lattice regardless of its old step. TPE re-encodes earlier trials with
-  the current distribution, so it continues soundly. Choices
-  under these samplers are categorical, so they cannot grow.
-- CMA-ES uses only the params whose distribution is the same in every trial, so a changed range
-  would be sampled at random for the rest of the study; it never grows in place.
+Values compare by their JSON text. A grid grows while its axis stays an int or float range, since
+Optuna fixes a categorical's choices; random and TPE grow a widened range that keeps its type,
+``log`` and drawable values; CMA-ES never grows, since it samples a changed range at random.
 """
 
 from __future__ import annotations
@@ -176,9 +164,6 @@ def _search_space_growth(
 def describe_gains(gained: Mapping[str, Sequence[str]], *, sampler: Sampler) -> str:
     """Name the values a grown search space adds, key by key, the same way on every surface.
 
-    A grid's added values read ``+value``; the other samplers gain a widened range, which
-    already reads ``old -> new``.
-
     :param Mapping[str, Sequence[str]] gained: Added values or widened ranges, by key.
     :param Sampler sampler: The sampler the growth was judged under.
     :return str: Such as ``lr +0.003, +0.01``, or ``wd 0..0.1 -> 0..0.3`` for a range.
@@ -190,15 +175,12 @@ def describe_gains(gained: Mapping[str, Sequence[str]], *, sampler: Sampler) -> 
 
 
 def recorded_growth(record: PhaseIdentityRecord) -> tuple[tuple[int, str], ...]:
-    """Name each growth a study's identity records, as the draw position it took effect at.
-
-    Each recorded search space after the first gained values over the one before it, judged under
-    the sampler the study recorded, so the text reads the same whatever the config says now.
+    """Name each growth a study's identity records, judged under its recorded sampler.
 
     :param PhaseIdentityRecord record: The study's identity record.
     :raises pydantic.ValidationError: The record holds an invalid sampler or search parameter.
     :return tuple[tuple[int, str], ...]: ``(first_position, gains)`` per growth, such as
-        ``(12, "lr +0.003, +0.01")``; a range reads ``wd 0..0.1 -> 0..0.3``.
+        ``(12, "lr +0.003, +0.01")``.
     """
     phase = record["payload"].get("phase")
     raw_sampler = phase.get("sampler") if isinstance(phase, dict) else None
