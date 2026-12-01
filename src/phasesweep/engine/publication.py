@@ -64,16 +64,14 @@ def _resolve_publication_pointer(experiment: Experiment) -> PublicationPointer:
     """
     try:
         path_ops._last_successful_generation_path(experiment).lstat()
-        target = validation_ops._read_pointer_target(experiment)
     except FileNotFoundError:
         return PublicationPointer(state="absent", generation_id=None, error=None)
-    except PermissionError:
-        error = str(validation_ops._unreadable("last-success pointer"))
-        return PublicationPointer(state="permission_denied", generation_id=None, error=error)
+    except OSError:
+        pass
+    try:
+        target = validation_ops._read_pointer_target(experiment)
     except PublicationAccessError as exc:
         return PublicationPointer(state="permission_denied", generation_id=None, error=str(exc))
-    except OSError:
-        target = None
     if target is None:
         return PublicationPointer(
             state="failed",

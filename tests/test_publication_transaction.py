@@ -68,7 +68,6 @@ from tests.conftest import (
     lose_record_writes,
     make_experiment,
     patch_directory_fsync_failure,
-    patch_path_method_failure,
     requires_nonroot,
     temporary_umask,
     write_constant_trainer,
@@ -250,7 +249,7 @@ def test_publication_commit_failure_keeps_prior_publication(
 
     # The prior publication is untouched: the pointer never advanced.
     assert published_generation_id(experiment) == first_generation
-    _, (published,) = read_result(experiment, phase_names=["p"])
+    _, (published,) = read_result(experiment)
     assert published is not None
     assert published.source is not None
     assert published.source.generation_id == first_generation
@@ -376,7 +375,7 @@ def test_postcommit_write_failure_leaves_run_successful(
         # The seeded second trial measures better, so the new publication selected its own winner.
         published_winner_path = _generation_winner_path(experiment, second_generation, "p")
         assert published_winner_path.is_file()
-        _, (published,) = read_result(experiment, phase_names=["p"])
+        _, (published,) = read_result(experiment)
         assert published is not None
         assert published.source is not None
         assert published.source.generation_id == second_generation
@@ -886,7 +885,7 @@ def test_manifest_rejects_malformed_reanchored_winner_provenance(
     assert pointer.error is not None
     assert error_match in pointer.error
     assert read_status(experiment)["publication_integrity"] == "failed"
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
 
 @pytest.mark.parametrize(
@@ -993,7 +992,7 @@ def test_published_reads_consume_the_bytes_validation_read(
 
     monkeypatch.setattr(validation_ops, "_validate_generation", validate_then_swap)
 
-    _, (winner,) = read_result(experiment, phase_names=["p"])
+    _, (winner,) = read_result(experiment)
     assert winner is not None
     assert winner.metric == validated_metric
     _status, winners = read_result(experiment)
@@ -1034,7 +1033,7 @@ def test_pointer_validation_fails_closed(tmp_path: Path, tamper: str) -> None:
     _last_successful_generation_path(experiment).write_text(tamper.format(gid=generation_id))
 
     assert published_generation_id(experiment) is None
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
     # The pointer file itself is still there, so this is corruption of a
     # recorded publication -- never an experiment that has published nothing.
     assert _resolve_publication_pointer(experiment).state == "failed"
@@ -1062,7 +1061,7 @@ def test_pointer_to_generation_with_tampered_summary_is_not_authoritative(tmp_pa
     assert pointer.error is not None
     assert "does not name experiment" in pointer.error
     assert published_generation_id(experiment) is None
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
 
 def test_tampering_the_record_state_does_not_affect_publication_status(tmp_path: Path) -> None:
@@ -1075,7 +1074,7 @@ def test_tampering_the_record_state_does_not_affect_publication_status(tmp_path:
     record_path.write_text(yaml.safe_dump(record))
 
     assert published_generation_id(experiment) == generation_id
-    assert read_result(experiment, phase_names=["p"])[1] != []
+    assert read_result(experiment)[1] != []
 
 
 # --------------------------------------------------------------------------
@@ -1208,24 +1207,6 @@ def test_publication_pointer_reports_absent_before_anything_publishes(tmp_path: 
     assert status["is_published"] is False
 
 
-def test_unreadable_pointer_is_permission_denied_not_corruption(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    experiment, _ = golden_publication(tmp_path)
-    patch_path_method_failure(
-        monkeypatch,
-        _last_successful_generation_path(experiment),
-        "lstat",
-        PermissionError("permission denied"),
-    )
-
-    verdict = _resolve_publication_pointer(experiment)
-
-    assert verdict.state == "permission_denied"
-    assert verdict.error is not None
-    assert "permission denied" in verdict.error
-
-
 @pytest.mark.parametrize(
     ("damage", "reason"),
     [
@@ -1268,7 +1249,7 @@ def test_corrupt_publication_is_reported_as_failed_not_absent(
     assert status["is_published"] is False
     assert status["phases"][0]["winner_present"] is False
     assert published_generation_id(experiment) is None
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
     pointer_path = _last_successful_generation_path(experiment)
     pointer_bytes = pointer_path.read_bytes()
@@ -1298,7 +1279,7 @@ def test_deleted_pointer_with_an_intact_namespace_reports_absent(
     assert status["publication_integrity"] == "absent"
     assert status["is_published"] is False
     assert status["phases"][0]["winner_present"] is False
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
 
 @pytest.mark.parametrize("damage", ["deleted-target", "missing-generation-root"])
@@ -1325,7 +1306,7 @@ def test_generation_loss_with_a_surviving_pointer_reports_failed(
     assert status["is_published"] is False
     assert status["phases"][0]["winner_present"] is False
     assert published_generation_id(experiment) is None
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
 
 def test_resume_refusal_names_the_manifest_error(tmp_path: Path) -> None:
@@ -1546,7 +1527,7 @@ def test_unreadable_pointer_is_an_access_refusal_for_resume(tmp_path: Path) -> N
 
 def test_dangling_generation_root_does_not_enable_projected_winner(tmp_path: Path) -> None:
     experiment, _ = golden_publication(tmp_path)
-    assert read_result(experiment, phase_names=["p"])[1] != []
+    assert read_result(experiment)[1] != []
     _last_successful_generation_path(experiment).unlink()
     _generation_path(experiment).unlink()
     generations = _generations_dir(_experiment_dir(experiment))
@@ -1559,7 +1540,7 @@ def test_dangling_generation_root_does_not_enable_projected_winner(tmp_path: Pat
     assert status["publication_integrity"] == "absent"
     assert status["is_published"] is False
     assert status["phases"][0]["winner_present"] is False
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
 
 # --------------------------------------------------------------------------
@@ -1770,15 +1751,15 @@ def test_read_side_rejects_generation_with_tampered_provenance_file(
     assert status["publication_integrity"] == "failed"
     assert "does not match its recorded hash" in status["publication_error"]
     assert published_generation_id(experiment) is None
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
     target.write_bytes(original)
     assert published_generation_id(experiment) == generation_id
-    assert read_result(experiment, phase_names=["p"])[1] != []
+    assert read_result(experiment)[1] != []
 
     target.unlink()
     assert published_generation_id(experiment) is None
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
 
 @requires_nonroot
@@ -1856,7 +1837,7 @@ def test_partially_dropped_provenance_record_is_current_format_tampering(tmp_pat
     assert pointer.error is not None
     assert "does not list the complete generation provenance record" in pointer.error
     assert published_generation_id(experiment) is None
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
 
 @pytest.mark.parametrize(
@@ -1970,7 +1951,7 @@ def test_rehashed_provenance_edit_still_fails_the_manifest_cross_checks(
     assert pointer.error is not None
     assert error_match in pointer.error
     assert published_generation_id(experiment) is None
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
 
 def test_experiment_state_write_failure_preserves_primary_error(

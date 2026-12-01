@@ -162,15 +162,22 @@ def _invalid(
     )
 
 
-def _unreadable(subject: str) -> PublicationAccessError:
-    """Build the error for a publication file the current user cannot read.
+def _read_bytes(path: Path, root: Path, subject: str) -> bytes:
+    """Read a publication file below ``root``, refusing symlinks.
 
+    :param Path path: File to read.
+    :param Path root: Directory the file must lie below.
     :param str subject: The file, named by role, never by path.
-    :return PublicationAccessError: The error.
+    :raises PublicationAccessError: The current user may not read the file.
+    :raises OSError: The file is missing, a symlink, or cannot be read.
+    :return bytes: The file's exact bytes.
     """
-    return PublicationAccessError(
-        f"The {subject} is not readable as this user (permission denied)."
-    )
+    try:
+        return read_bytes_below(path, root=root)
+    except PermissionError as exc:
+        raise PublicationAccessError(
+            f"The {subject} is not readable as this user (permission denied)."
+        ) from exc
 
 
 def _read_pointer_target(experiment: Experiment) -> _PointerTarget | None:
@@ -184,10 +191,8 @@ def _read_pointer_target(experiment: Experiment) -> _PointerTarget | None:
     pointer_path = path_ops._last_successful_generation_path(experiment)
     try:
         payload = yaml.safe_load(
-            read_bytes_below(pointer_path, root=pointer_path.parent).decode("utf-8")
+            _read_bytes(pointer_path, pointer_path.parent, "last-success pointer").decode("utf-8")
         )
-    except PermissionError as exc:
-        raise _unreadable("last-success pointer") from exc
     except (OSError, ValueError, yaml.YAMLError):
         return None
     if (
@@ -230,9 +235,7 @@ def _read_summary(
         f"{experiment.experiment!r} and this generation"
     )
     try:
-        content = read_bytes_below(path, root=path.parent.parent)
-    except PermissionError as exc:
-        raise _unreadable(f"generation {generation_id!r} summary") from exc
+        content = _read_bytes(path, path.parent.parent, f"generation {generation_id!r} summary")
     except OSError as exc:
         raise _invalid(generation_id, unusable) from exc
     if anchor is not None and (len(content), hashlib.sha256(content).hexdigest()) != (
@@ -245,7 +248,7 @@ def _read_summary(
         )
     try:
         summary = yaml.safe_load(content)
-    except yaml.YAMLError as exc:
+    except (ValueError, yaml.YAMLError) as exc:
         raise _invalid(generation_id, unusable) from exc
     if (
         not isinstance(summary, dict)
@@ -331,18 +334,18 @@ def _validate_generation(
     for name, entry in listed.items():
         artifact_path = path_ops._phase_winner_path(generation_dir, name)
         try:
-            content = read_bytes_below(artifact_path, root=generation_dir.parent)
-        except PermissionError as exc:
-            raise _unreadable(
-                f"generation {generation_id!r} winner artifact for phase {name!r}"
-            ) from exc
+            content = _read_bytes(
+                artifact_path,
+                generation_dir.parent,
+                f"generation {generation_id!r} winner artifact for phase {name!r}",
+            )
         except OSError as exc:
             raise fail(f"winner artifact for phase {name!r} is missing or unreadable") from exc
         if hashlib.sha256(content).hexdigest() != entry["sha256"]:
             raise fail(f"winner artifact for phase {name!r} does not match its recorded hash")
         try:
             payload = yaml.safe_load(content)
-        except yaml.YAMLError as exc:
+        except (ValueError, yaml.YAMLError) as exc:
             raise fail(f"winner artifact for phase {name!r} is not parseable") from exc
         if not isinstance(payload, Mapping):
             raise fail(f"winner artifact for phase {name!r} is not a mapping")
@@ -492,9 +495,11 @@ def _validate_generation_provenance_files(
     digests: dict[str, str] = {}
     for kind, filename in _GENERATION_FILE_FILENAMES.items():
         try:
-            content = read_bytes_below(generation_dir / filename, root=generation_dir.parent)
-        except PermissionError as exc:
-            raise _unreadable(f"generation {generation_id!r} {kind} artifact") from exc
+            content = _read_bytes(
+                generation_dir / filename,
+                generation_dir.parent,
+                f"generation {generation_id!r} {kind} artifact",
+            )
         except OSError as exc:
             raise fail(f"{kind} artifact is missing or unreadable") from exc
         digest = hashlib.sha256(content).hexdigest()
@@ -505,7 +510,7 @@ def _validate_generation_provenance_files(
 
     try:
         snapshot = yaml.safe_load(contents["config_snapshot"])
-    except yaml.YAMLError as exc:
+    except (ValueError, yaml.YAMLError) as exc:
         raise fail("config_snapshot artifact is not parseable") from exc
     if not isinstance(snapshot, Mapping):
         raise fail("config_snapshot artifact is not a mapping")
