@@ -29,20 +29,14 @@ from phasesweep.config.common import (
     _validate_optional_bounds,
 )
 
-#: Configured paths that name the attempt's own captured streams in its attempt directory,
-#: so every extractor, gate and verification reading one sees only what this attempt printed.
-CAPTURED_STREAMS = frozenset({"stdout.log", "stderr.log"})
-
 
 def is_captured_stream(relative: str | Path) -> bool:
-    """Say whether a configured path names one of the attempt's captured streams.
-
-    Config load normalizes every configured path, so an exact name match is the whole test.
+    """Say whether a normalized configured path names one of the attempt's captured streams.
 
     :param str | Path relative: Configured trial-relative path.
-    :return bool: Whether it is in :data:`CAPTURED_STREAMS`.
+    :return bool: Whether it is ``stdout.log`` or ``stderr.log``.
     """
-    return str(relative) in CAPTURED_STREAMS
+    return str(relative) in {"stdout.log", "stderr.log"}
 
 
 def validate_trial_path(value: str, *, allow_root: bool = False) -> str:
@@ -315,27 +309,22 @@ ObjectiveExtractor = (
     JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor | WandbExtractor | MlflowExtractor
 )
 LocalExtractor = JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor
-"""The extractors that read a trial's own files. The remote kinds fail the trial when a requested key is missing."""
 
 ExtractorKind = Literal["json", "json_envelope", "log_regex", "wandb", "mlflow"]
-"""The ``type`` of every objective extractor, as recorded evidence names it."""
 
 EXTRACTOR_KINDS: frozenset[ExtractorKind] = frozenset(get_args(ExtractorKind))
-""":data:`ExtractorKind` as a set, for checking a ``kind`` read back from disk."""
 
+#: The kinds whose recorded evidence names where on the evaluation axis the objective was measured.
 POSITIONED_EXTRACTOR_KINDS: frozenset[ExtractorKind] = frozenset(
     {"json_envelope", "wandb", "mlflow"}
 )
-"""The kinds whose recorded evidence names where on the evaluation axis the objective was
-measured. ``json`` and ``log_regex`` objectives record no position, so selection's
-``evaluation_point`` check cannot run on them."""
 
 
 def no_position_reason(kinds: Sequence[str]) -> str:
     """State why objectives of these extractor kinds leave the ``evaluation_point`` check n/a.
 
     :param Sequence[str] kinds: The extractor kinds that record no position.
-    :return str: The clause both ``validate`` and the selection record use.
+    :return str: A clause without a final period.
     """
     return f"{', '.join(kinds)} objectives record no evaluation position"
 
@@ -344,7 +333,7 @@ def best_value_position_reason(select: str) -> str:
     """State why an MLflow best-value selector leaves the ``evaluation_point`` check n/a.
 
     :param str select: The MLflow selector, ``min`` or ``max``.
-    :return str: The clause both ``validate`` and the selection record use.
+    :return str: A clause without a final period.
     """
     return (
         f"mlflow select: {select} records the step where the best value fell, "
@@ -519,10 +508,7 @@ def compose_wandb_environment(
     *,
     require_online: bool = True,
 ) -> dict[str, str]:
-    """Bind remote evidence before environment identity, preserving other settings.
-
-    The run ID and resume policy are the attempt's, bound at launch: every attempt, a rerun
-    from its trial's checkpoint included, starts a new run named by its attempt ID.
+    """Bind the W&B destination into the trainer environment, leaving run ID and resume to launch.
 
     :param WandbQuery query: Phase's agreed target and evidence requirements.
     :param Mapping[str, str] configured: Explicit experiment environment entries.
