@@ -45,14 +45,12 @@ repos:
         entry: bash scripts/check_module_size.sh
         language: system
         files: ^(src|tests)/.*\.py$
-      # Any, typing.cast and `# type: ignore` on a line the commit adds. The
-      # script reads the staged diff itself, so it takes no file arguments.
+      # Any, typing.cast and `# type: ignore` anywhere in each staged file.
       - id: typing-escapes
         name: typing escapes
         entry: python scripts/check_typing_escapes.py
         language: system
         files: ^(src|tests)/.*\.py$
-        pass_filenames: false
       # Review provenance ("review vX / blocker N", "PR #N", "Pre-vX") belongs
       # in git history; a comment states its reason in place.
       - id: no-review-tags
