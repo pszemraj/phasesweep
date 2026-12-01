@@ -52,7 +52,6 @@ from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     STUDY_SCHEMA_ATTR,
     _interrupted_reruns,
-    _recovered_trial_state,
     _study_schema_supported,
     _unique_trial_outcomes,
 )
@@ -705,6 +704,7 @@ def phase_trial_stats(
     :param tuple[optuna.Study, ...] studies: Every study of the phase, from the same capture.
     :return _PhaseTrialStats: Counts and RUNNING identities.
     """
+    from phasesweep.engine.attempts import _stale_trial_settlement
     from phasesweep.engine.trial_dirs import producing_attempts
 
     trials = [] if study is None else study.get_trials(deepcopy=False)
@@ -724,7 +724,7 @@ def phase_trial_stats(
                 trial_number=trial.number,
                 generation_id=generation_id if isinstance(generation_id, str) else None,
                 attempt_id=attempt_id if isinstance(attempt_id, str) else None,
-                recovers_as=_recovered_trial_state(trial, outcomes.get(trial.number)),
+                recovers_as=_stale_trial_settlement(trial, outcomes.get(trial.number))[0],
             )
         )
     producers = producing_attempts(studies)

@@ -625,34 +625,6 @@ def _trial_attempt_dir(trial: FrozenTrial | Trial) -> Path | None:
     return _attempt_dir(directory.parent, attempt_id)
 
 
-def _recovered_trial_state(
-    trial: FrozenTrial, outcome: _ParsedTrialOutcome | None
-) -> RecoveredTrialState:
-    """Predict the state recovery will give a RUNNING trial; an unreadable record predicts an interruption.
-
-    :param FrozenTrial trial: Trial whose finished training may await extraction.
-    :param _ParsedTrialOutcome | None outcome: Its unique committed outcome, if any.
-    :return RecoveredTrialState: Pending evidence, a recorded failure or a trainer's own
-        crash, or an interruption.
-    """
-    if outcome is not None:
-        if outcome.metric is not None:
-            return "EVIDENCE_PENDING"
-        return "INTERRUPTED" if outcome.outcome == "interrupted" else "FAIL"
-    from phasesweep.engine.trial import _trainer_failure_reason
-
-    try:
-        lifecycle = _trial_lifecycle(trial)
-    except ValueError:
-        return "INTERRUPTED"
-    if lifecycle is not None and _completed_trainer_duration(trial, lifecycle) is not None:
-        return "EVIDENCE_PENDING"
-    directory = _trial_attempt_dir(trial)
-    if directory is not None and _trainer_failure_reason(trial, lifecycle, directory) is not None:
-        return "FAIL"
-    return "INTERRUPTED"
-
-
 def _trial_interrupted(trial: FrozenTrial) -> bool:
     """Return whether a finished trial was interrupted rather than measured.
 

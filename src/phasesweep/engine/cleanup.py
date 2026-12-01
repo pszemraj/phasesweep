@@ -21,6 +21,7 @@ from phasesweep.engine.attempts import (
     _record_stale_trial_outcome,
     _record_unfinished_trial_outcome,
     _resolve_attempt,
+    _stale_trial_settlement,
     _trial_attempt,
 )
 from phasesweep.engine.ledger import copy_studies_for_recovery
@@ -30,7 +31,6 @@ from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
-    _recovered_trial_state,
     _trial_outcome_payload,
     _unique_trial_outcomes,
 )
@@ -81,7 +81,7 @@ def project_stale_trials(
         outcomes = _unique_trial_outcomes(mirror.study_name, mirror.get_trials(deepcopy=False))
         for trial in mirror.get_trials(deepcopy=False, states=(_RUNNING,)):
             outcome = outcomes.get(trial.number)
-            predicted = _recovered_trial_state(trial, outcome)
+            predicted, _ = _stale_trial_settlement(trial, outcome)
             if TRIAL_DIR_ATTR not in trial.user_attrs:
                 _trial_environment(mirror, trial, restore=True)
             if predicted == "EVIDENCE_PENDING":

@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import optuna
 
@@ -40,10 +40,14 @@ from phasesweep.engine.state import (
     RETURN_CODE_ATTR,
     TRAINER_INPUT_ATTR,
     TRIAL_OUTCOME_ATTR,
+    RecoveredTrialState,
     _completed_trainer_duration,
     _parsed_trial_outcome,
     _ParsedTrialOutcome,
+    _recorded_trial_dir,
     _required_trial_dir,
+    _trial_attempt_dir,
+    _trial_lifecycle,
     _trial_outcome_payload,
     _unique_trial_outcomes,
 )
@@ -1110,25 +1114,83 @@ def read_finished_attempt(
     return result, overrides_json
 
 
+class _FinishedTraining(NamedTuple):
+    """A stale attempt's training whose trainer exited 0, with what recovery extracts its result from."""
+
+    generation_id: str
+    trial_dir: Path
+    trainer_duration: float
+    baseline: EvidenceBaseline
+
+
+def _stale_trial_settlement(
+    trial: optuna.trial.FrozenTrial, outcome: _ParsedTrialOutcome | None
+) -> tuple[RecoveredTrialState, _FinishedTraining | None]:
+    """Decide how recovery settles a stale RUNNING trial whose processes are gone.
+
+    :param optuna.trial.FrozenTrial trial: The trial, with the attributes its launch recorded.
+    :param _ParsedTrialOutcome | None outcome: Its unique committed outcome, if any.
+    :return tuple[RecoveredTrialState, _FinishedTraining | None]: The state, and the finished
+        training recovery extracts when the trial recorded no outcome.
+    """
+    from phasesweep.engine.trial import _trainer_failure_reason
+    from phasesweep.evidence.baseline import read_evidence_baseline
+
+    if outcome is not None:
+        if outcome.metric is not None:
+            return "EVIDENCE_PENDING", None
+        return ("INTERRUPTED" if outcome.outcome == "interrupted" else "FAIL"), None
+    try:
+        lifecycle = _trial_lifecycle(trial)
+    except ValueError:
+        return "INTERRUPTED", None
+    attempt_dir = _trial_attempt_dir(trial)
+    if attempt_dir is None:
+        return "INTERRUPTED", None
+    trial_dir = _recorded_trial_dir(trial)
+    generation_id = trial.user_attrs.get(GENERATION_ID_ATTR)
+    trainer_duration = None if lifecycle is None else _completed_trainer_duration(trial, lifecycle)
+    if (
+        trainer_duration is not None
+        and trial_dir is not None
+        and isinstance(generation_id, str)
+        and generation_id
+    ):
+        try:
+            baseline = read_evidence_baseline(attempt_dir)
+        except ValueError as exc:
+            # Launch writes it before the trainer starts; without it no value file can be shown
+            # to be this attempt's own, so the training is not accepted and the trial reruns.
+            log.warning("Attempt %s cannot be recovered as finished: %s", attempt_dir.name, exc)
+        else:
+            finished = _FinishedTraining(generation_id, trial_dir, trainer_duration, baseline)
+            return "EVIDENCE_PENDING", finished
+    if _trainer_failure_reason(trial, lifecycle, attempt_dir) is not None:
+        return "FAIL", None
+    return "INTERRUPTED", None
+
+
 def _recover_completed_trial(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
+    finished: _FinishedTraining,
     *,
     record: _AttemptRecord,
     current: Experiment,
     report: _PreflightCleanupReport,
-) -> bool | None:
+) -> bool:
     """Settle a stale trial whose trainer finished, from its evidence read under its producing config.
 
     :param optuna.Study study: Owning study whose trial is still RUNNING.
     :param optuna.trial.FrozenTrial trial: Stale trial with retained trainer evidence.
-    :param _AttemptRecord record: Attempt identity and original trial directory.
+    :param _FinishedTraining finished: The training :func:`_stale_trial_settlement` accepted.
+    :param _AttemptRecord record: The trial's attempt.
     :param Experiment current: Recovery invocation supplying the artifact root and MLflow
         polling controls.
     :param _PreflightCleanupReport report: Collector for retained results and for evidence the
         tracker gave no answer about.
-    :return bool | None: True once the trial is settled, False without proof the trainer
-        finished, or None when shutdown or an unreadable tracker leaves extraction pending.
+    :return bool: True once the trial is settled, False when shutdown or an unreadable tracker
+        leaves extraction pending.
     :raises WinnerIntegrityError: The producing configuration snapshot is unavailable or invalid.
     :raises StudySchemaMismatchError: The study's recorded outcomes cannot be replayed to
         decide the verdict's abort.
@@ -1145,23 +1207,12 @@ def _recover_completed_trial(
         directory_launches,
         producing_attempts,
     )
-    from phasesweep.evidence.baseline import read_evidence_baseline
 
-    lifecycle = read_attempt_lifecycle(record.attempt_dir, expected_attempt_id=record.attempt_id)
-    trainer_duration = None if lifecycle is None else _completed_trainer_duration(trial, lifecycle)
-    if (
-        _attempt_process_resolution(record.attempt_dir, lifecycle)
-        not in {"exited", "payload_withheld"}
-        or trainer_duration is None
-        or record.generation_id is None
-        or record.trial_dir is None
-    ):
-        return False
     if servicing_shutdown_signal() is not None:
         _warn_deferred_extraction(
             record.attempt_id, record.phase_name, trial.number, persistent=True
         )
-        return None
+        return False
     if report.unreadable_tracker is not None:
         # This pass already found a tracker unreadable or the run's budget spent; keep the
         # training without spending another read's timeout on it.
@@ -1169,34 +1220,27 @@ def _recover_completed_trial(
         _warn_deferred_extraction(
             record.attempt_id, record.phase_name, trial.number, persistent=True
         )
-        return None
-    try:
-        baseline = read_evidence_baseline(record.attempt_dir)
-    except ValueError as exc:
-        # Launch writes it before the trainer starts; without it no value file can be shown
-        # to be this attempt's own, so the training is not accepted and the trial reruns.
-        log.warning("Attempt %s cannot be recovered as finished: %s", record.attempt_id, exc)
         return False
-    experiment = _load_generation_experiment(_experiment_dir(current), record.generation_id)
+    experiment = _load_generation_experiment(_experiment_dir(current), finished.generation_id)
     phase = experiment.phase(record.phase_name)
     active_trial = optuna.Trial(study, trial._trial_id)
     try:
-        active_trial.set_user_attr(DURATION_ATTR, trainer_duration)
+        active_trial.set_user_attr(DURATION_ATTR, finished.trainer_duration)
         active_trial.set_user_attr(RETURN_CODE_ATTR, 0)
     except Exception as exc:
         raise _settlement_error(study, trial, "record its trainer exit", exc) from exc
     history = DirectoryHistory()
-    if baseline.reused:
+    if finished.baseline.reused:
         attempts = producing_attempts(phase_studies_for(study))
-        launches = directory_launches(attempts, directory=record.trial_dir)
+        launches = directory_launches(attempts, directory=finished.trial_dir)
         history = directory_history(
             launches,
-            record.trial_dir,
+            finished.trial_dir,
             {other.number: other for other in study.get_trials(deepcopy=False)},
             trial,
             attempts,
             attempt_id=record.attempt_id,
-            baseline=baseline,
+            baseline=finished.baseline,
         )
     try:
         result, overrides_json = read_finished_attempt(
@@ -1206,8 +1250,8 @@ def _recover_completed_trial(
             producing=experiment,
             reading=experiment,
             current=current,
-            trainer_duration=trainer_duration,
-            baseline=baseline,
+            trainer_duration=finished.trainer_duration,
+            baseline=finished.baseline,
         )
     except PhaseSweepShutdown:
         _warn_deferred_extraction(
@@ -1218,7 +1262,7 @@ def _recover_completed_trial(
         _warn_deferred_extraction(
             record.attempt_id, record.phase_name, trial.number, persistent=True
         )
-        return None
+        return False
     if result.evidence_unreadable and result.failure_reason is not None:
         # No answer says nothing about the training; the pass refuses new work once it is done.
         report.unreadable_evidence[record.attempt_id] = result.failure_reason
@@ -1232,7 +1276,7 @@ def _recover_completed_trial(
         _warn_deferred_extraction(
             record.attempt_id, record.phase_name, trial.number, persistent=True
         )
-        return None
+        return False
     # A failure is committed, so finished training is never trained again.
     cause = result.failure_reason
     if cause is None:
@@ -1354,6 +1398,7 @@ def _fail_stale_running_trial(
         raise
     except Exception as exc:
         raise _settlement_error(study, trial, "read its recorded outcome", exc) from exc
+    state, finished = _stale_trial_settlement(trial, outcome)
     if outcome is not None and outcome.metric is not None:
         from phasesweep.engine.evidence import _EvidenceVerification
 
@@ -1382,16 +1427,14 @@ def _fail_stale_running_trial(
             study, trial, outcome.metric, report, (producing.phase(record.phase_name), producing)
         )
         return True
-    if outcome is None and record is not None:
-        extracted = _recover_completed_trial(
-            study, trial, record=record, current=experiment, report=report
+    if finished is not None:
+        # The trial records the attempt every discovery source builds its record from.
+        assert record is not None
+        return _recover_completed_trial(
+            study, trial, finished, record=record, current=experiment, report=report
         )
-        if extracted is None:
-            return False
-        if extracted:
-            return True
     line = _record_unfinished_trial_outcome(
-        study, trial, outcome, record=record, experiment=experiment
+        study, trial, outcome, record=record if state == "FAIL" else None, experiment=experiment
     )
     _tell_recovered_trial(study, trial, None, report, line)
     return True

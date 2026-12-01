@@ -33,6 +33,7 @@ from phasesweep.engine.attempts import (
     _fail_stale_running_trial,
     _PreflightCleanupReport,
     _record_stale_trial_outcome,
+    _stale_trial_settlement,
 )
 from phasesweep.engine.errors import (
     TRACKER_UNREADABLE_STEP,
@@ -71,7 +72,6 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
     _parsed_trial_outcome,
-    _recovered_trial_state,
     _trial_attempt_dir,
     _trial_interrupted,
 )
@@ -207,7 +207,7 @@ def test_stale_recovery_records_interrupted_unless_the_objective_recorded_a_fail
     _finished(study, 1, "failure")
     _finished(study, 2, "failure")
     trial = _running_trial(study, deepcopy(recorded))
-    predicted = _recovered_trial_state(trial, _parsed_trial_outcome(recorded))
+    predicted, _ = _stale_trial_settlement(trial, _parsed_trial_outcome(recorded))
     expected = (
         recorded if recorded is not None else trial_outcome(3, "interrupted", cause=_STALE_CAUSE)
     )
@@ -1116,9 +1116,9 @@ else:
                 )
             if return_code == 0 and not terminated:
                 assert (
-                    _recovered_trial_state(
+                    _stale_trial_settlement(
                         trial, _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                    )
+                    )[0]
                     == "EVIDENCE_PENDING"
                 )
                 with pytest.raises(
@@ -1220,9 +1220,9 @@ else:
                         )
                 pending = phase_trials(experiment)[0]
                 assert pending.state.name == "RUNNING"
-                assert _recovered_trial_state(
+                assert _stale_trial_settlement(
                     pending, _parsed_trial_outcome(pending.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                ) == ("INTERRUPTED")
+                )[0] == ("INTERRUPTED")
                 assert _cause(pending) == _STALE_CAUSE
                 assert reaper._supervisor.group_alive(orphan_identity.pgid) is (
                     recovery_stage == "interrupt-intent"
@@ -1331,7 +1331,7 @@ def _assert_evidence_pending(experiment: Experiment, trial: optuna.trial.FrozenT
     assert FAILURE_REASON_ATTR not in trial.user_attrs
     assert TRIAL_OUTCOME_ATTR not in trial.user_attrs
     assert (_attempts_dir(experiment) / f"{trial.user_attrs[ATTEMPT_ID_ATTR]}.json").is_file()
-    assert _recovered_trial_state(trial, None) == "EVIDENCE_PENDING"
+    assert _stale_trial_settlement(trial, None)[0] == "EVIDENCE_PENDING"
 
 
 def _assert_restored_tracker_keeps_training(

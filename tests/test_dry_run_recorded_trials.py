@@ -43,6 +43,7 @@ from phasesweep.engine.preview import _placeholder_winner, validate_trial_target
 from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    GENERATION_ID_ATTR,
     RERUN_OF_ATTR,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
@@ -54,6 +55,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import _record_reruns
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.models import JsonExtractor
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
@@ -994,10 +996,15 @@ def _add_pending_evidence(experiment: Experiment, phase: str, directory: Path) -
         return_code=0,
         duration_seconds=1.0,
     )
+    write_evidence_baseline(experiment, experiment.phase(phase), directory, attempt_dir)
     phase_study(experiment, phase).add_trial(
         optuna.trial.create_trial(
             state=_STATE.RUNNING,
-            user_attrs={ATTEMPT_ID_ATTR: "pending", TRIAL_DIR_ATTR: str(directory)},
+            user_attrs={
+                ATTEMPT_ID_ATTR: "pending",
+                GENERATION_ID_ATTR: "pending-generation",
+                TRIAL_DIR_ATTR: str(directory),
+            },
         )
     )
 

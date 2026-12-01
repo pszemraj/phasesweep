@@ -23,6 +23,7 @@ from phasesweep.engine.preview import _read_recorded_phases
 from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    GENERATION_ID_ATTR,
     PHASE_RECOVERY_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
@@ -36,6 +37,7 @@ from phasesweep.engine.study_policy import (
 )
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
+from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.process import write_attempt_lifecycle
@@ -184,9 +186,12 @@ def test_evidence_pending_preview_routes_to_resume(
         return_code=0,
         duration_seconds=1.0,
     )
+    experiment = make_experiment(persistent=tmp_path)
+    write_evidence_baseline(experiment, experiment.phases[0], directory, attempt_dir)
     study = optuna.create_study()
     running = study.ask()
     running.set_user_attr(ATTEMPT_ID_ATTR, "attempt")
+    running.set_user_attr(GENERATION_ID_ATTR, "generation")
     running.set_user_attr(TRIAL_DIR_ATTR, str(directory))
     monkeypatch.setattr(
         "phasesweep.engine.preview.read_every_phase_study", lambda *_: {"p": [study]}
@@ -194,7 +199,7 @@ def test_evidence_pending_preview_routes_to_resume(
     with pytest.raises(
         PhaseSweepError, match="completed trainer evidence awaiting recovery"
     ) as caught:
-        _read_recorded_phases(make_experiment(persistent=tmp_path), active=False)
+        _read_recorded_phases(experiment, active=False)
 
     error = caught.value
     assert error.action is OperatorAction.RUN_RECOVER_RUN

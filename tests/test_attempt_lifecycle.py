@@ -11,8 +11,10 @@ import pytest
 
 from phasesweep.engine import attempts
 from phasesweep.engine.attempts import _attempt_process_resolution, _AttemptRecord, _resolve_attempt
+from phasesweep.engine.cleanup import project_stale_trials
 from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.paths import _attempts_dir
+from phasesweep.engine.state import _trial_interrupted
 from phasesweep.errors import OperatorAction
 from phasesweep.formats import ATTEMPT_LIFECYCLE_SCHEMA_VERSION, PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import reaper
@@ -62,6 +64,44 @@ def test_a_crashed_stale_trial_settles_when_the_config_no_longer_has_its_phase(
     )
     settled = study.get_trials(deepcopy=False)[number]
     assert str(settled.user_attrs[attempts.FAILURE_REASON_ATTR]).startswith("non-zero exit code 3")
+
+
+@pytest.mark.parametrize("unaccepted", ["no-baseline", "no-generation"])
+def test_the_recovery_projection_settles_a_finished_trainer_as_recovery_does(
+    tmp_path: Path, unaccepted: str
+) -> None:
+    """A trainer that exited 0 but whose training recovery cannot accept, for want of an evidence baseline or a generation, projects as the interruption recovery records."""
+    experiment = make_experiment(persistent=tmp_path, gpu_policy="none")
+    stale = fabricate_stale_trial(
+        experiment,
+        "p",
+        attempt_id="finished-attempt",
+        persist_generation_id=unaccepted != "no-generation",
+    )
+    write_attempt_lifecycle(
+        stale.attempt_dir,
+        attempt_id="finished-attempt",
+        state="exited",
+        ended_by="trainer",
+        return_code=0,
+        cleanup_confirmed=True,
+        duration_seconds=3.0,
+    )
+
+    projection = project_stale_trials(experiment, "p", [stale.study])
+    trial = stale.study.trials[stale.number]
+    assert attempts._fail_stale_running_trial(
+        stale.study,
+        trial,
+        record=attempts._trial_attempt(trial, "p"),
+        experiment=experiment,
+        report=attempts._PreflightCleanupReport(),
+    )
+
+    assert _trial_interrupted(stale.study.trials[stale.number])
+    assert not projection.evidence_pending
+    (projected,) = projection.studies
+    assert _trial_interrupted(projected.trials[stale.number])
 
 
 @pytest.mark.parametrize(
