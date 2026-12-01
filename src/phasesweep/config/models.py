@@ -1246,8 +1246,8 @@ class Experiment(_Frozen):
             has_input = bool(overrides) or bool(self.trainer_config) or fmt == "yaml_file"
             if own not in fields and has_input:
                 raise ValueError(
-                    f"trial_command lacks {{{own}}}, which carries the trainer input under "
-                    f"override_format {fmt}; add it."
+                    f"phases[{name}] passes a trainer input, but trial_command lacks {{{own}}}, "
+                    f"which carries it under override_format {fmt}; add it."
                 )
 
             from phasesweep.evidence.mlflow import compile_query
@@ -1358,9 +1358,13 @@ def _export_origins(
     exported.update({key: f"{phase.name}:sampled" for key in phase.search_space})
     collisions = _find_prefix_collisions(set(exported) | ({repeat_key} if repeat_key else set()))
     if collisions:
-        pairs = ", ".join(f"{a!r} ⊏ {b!r}" for a, b in collisions)
+        owner = {key: origin.rpartition(":")[0] for key, origin in exported.items()}
+        pairs = ", ".join(
+            f"{a!r} (set in {owner.get(a, phase.name)}) ⊏ {b!r} (set in {owner.get(b, phase.name)})"
+            for a, b in collisions
+        )
         raise ValueError(
-            f"phases[{phase.name}] sets keys that are dotted prefixes of each other: {pairs}; "
+            f"phases[{phase.name}] carries keys that are dotted prefixes of each other: {pairs}; "
             "rename one of each pair."
         )
     return exported

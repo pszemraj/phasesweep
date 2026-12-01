@@ -138,7 +138,7 @@ def load_yaml_mapping(text: str, source: str | Path) -> dict[object, object]:
 
 
 def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> str:
-    """Render one ``location: message`` line per error, without inputs or library URLs.
+    """Render one ``location: message`` line per error, without library URLs.
 
     :param ValidationError exc: Model validation failure.
     :param bool hints: Append ``see: phasesweep explain KEY`` for the first three distinct documented config keys; only an :class:`Experiment` failure has such keys.
@@ -146,9 +146,11 @@ def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> st
     """
     lines: list[str] = []
     paths: list[str] = []
-    for error in exc.errors(include_input=False, include_url=False):
+    for error in exc.errors(include_url=False):
         location = ".".join(str(part) for part in error["loc"])
         message = error["msg"].removeprefix("Value error, ")
+        if error["type"] == "finite_number":
+            message = f"must be finite; got {error['input']!r}"
         lines.append(f"{location}: {message}" if location else message)
         path = loc_to_path(error["loc"]) if hints else None
         if path is not None and path not in paths:
