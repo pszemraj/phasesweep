@@ -138,7 +138,10 @@ def _build_phase_study(
     :return optuna.Study: The study.
     """
     sampler = _build_sampler(
-        phase.sampler, sampler_search_space(phase), n_jobs=phase.n_jobs, repeats=phase.repeats
+        phase.sampler,
+        sampler_search_space(phase.search_space, phase.repeats),
+        n_jobs=phase.n_jobs,
+        repeats=phase.repeats,
     )
     pruner = optuna.pruners.NopPruner()
     if storage is not None:

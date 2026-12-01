@@ -485,7 +485,8 @@ def _domain(phase: Phase) -> dict[str, optuna.distributions.BaseDistribution]:
     :param Phase phase: The phase.
     :return dict[str, optuna.distributions.BaseDistribution]: Distribution by parameter name.
     """
-    return {name: _distribution(param) for name, param in sampler_search_space(phase).items()}
+    space = sampler_search_space(phase.search_space, phase.repeats)
+    return {name: _distribution(param) for name, param in space.items()}
 
 
 def kept_attempts(

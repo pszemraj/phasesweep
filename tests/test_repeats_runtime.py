@@ -86,7 +86,7 @@ def test_seeded_random_repeats_share_draws_per_slot_across_batches_and_workers(
         search_space={"x": CategoricalParam(type="categorical", choices=list(range(1000)))}
     )
     assert phase.repeats is not None
-    space = sampler_search_space(phase)
+    space = sampler_search_space(phase.search_space, phase.repeats)
 
     def sampled(storage: Path, batches: list[int], n_jobs: int = 1) -> list[tuple[int, int]]:
         resolved = _resolve_storage(f"journal:///{storage}")

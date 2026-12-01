@@ -807,7 +807,7 @@ def _suggest_all(trial: optuna.Trial, phase: Phase) -> JsonObject:
     grid = phase.sampler.type == "grid"
     recorded = trial.params
     sampled: JsonObject = {}
-    for name, param in sampler_search_space(phase).items():
+    for name, param in sampler_search_space(phase.search_space, phase.repeats).items():
         if name in recorded:
             # A rerun carries its source's value under its source's distribution, which a grown
             # space widened; suggesting it again would return the same value and only warn.

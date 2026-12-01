@@ -250,7 +250,7 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
             flags += [
                 f"--{key} (phase {phase.name!r} "
                 f"{'repeats' if phase.repeats is not None and key == phase.repeats.key else 'search_space'})"
-                for key, param in sampler_search_space(phase).items()
+                for key, param in sampler_search_space(phase.search_space, phase.repeats).items()
                 if isinstance(param, CategoricalParam)
                 and any(isinstance(choice, bool) for choice in param.choices)
             ]
@@ -1138,7 +1138,7 @@ class Experiment(_Frozen):
                 (f"{prefix}.fixed_overrides.{key}", value, None)
                 for key, value in phase.fixed_overrides.items()
             ]
-            for key, param in sampler_search_space(phase).items():
+            for key, param in sampler_search_space(phase.search_space, phase.repeats).items():
                 if isinstance(param, CategoricalParam):
                     field = (
                         "repeats.values"
@@ -1224,7 +1224,9 @@ class Experiment(_Frozen):
 
             overrides: JsonObject = {key: "<inherited>" for key in exported}
             overrides.update(phase.fixed_overrides)
-            overrides.update(_placeholder_values_for(sampler_search_space(phase)))
+            overrides.update(
+                _placeholder_values_for(sampler_search_space(phase.search_space, phase.repeats))
+            )
             try:
                 render_command(
                     self.trial_command,

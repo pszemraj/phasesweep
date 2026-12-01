@@ -912,7 +912,7 @@ def test_grid_repeat_axis_visits_each_configuration_once_per_value() -> None:
         search_space={"x": CategoricalParam(type="categorical", choices=["a", "b"])},
         repeats=Repeats(key="seed", values=[0, 1, 2]),
     )
-    space = sampler_search_space(phase)
+    space = sampler_search_space(phase.search_space, phase.repeats)
     assert list(space) == ["x", "seed"]
     study = optuna.create_study(sampler=_build_sampler(phase.sampler, space, repeats=phase.repeats))
     study.optimize(

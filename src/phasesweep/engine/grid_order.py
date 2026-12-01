@@ -16,10 +16,10 @@ from pydantic import TypeAdapter
 
 from phasesweep.config.common import StrictJsonScalar
 from phasesweep.config.search import (
-    CategoricalParam,
     Repeats,
     SearchParam,
     grid_search_space,
+    sampler_search_space,
 )
 from phasesweep.engine.state import SearchSpaceEntry
 from phasesweep.runtime.json import JsonObject
@@ -68,9 +68,7 @@ def _grid_cells(space: JsonObject, repeats: Repeats | None, phase_name: str) -> 
     :raises ValueError: The space cannot be enumerated as a grid.
     :return list[GridCell]: The cells, each in :func:`grid_axis_names` order.
     """
-    params = recorded_search_space(space)
-    if repeats is not None:
-        params[repeats.key] = CategoricalParam(type="categorical", choices=list(repeats.values))
+    params = sampler_search_space(recorded_search_space(space), repeats)
     axes = grid_search_space(params, phase_name=phase_name)
     return list(itertools.product(*(axes[name] for name in grid_axis_names(list(space), repeats))))
 

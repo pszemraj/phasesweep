@@ -91,7 +91,7 @@ def _by_params(
     :return tuple[list[int], list[_Column]]: Row indices in display order, and the columns in
         that order, ``-`` where a row lacks the key.
     """
-    space = sampler_search_space(phase)
+    space = sampler_search_space(phase.search_space, phase.repeats)
     names = [*space, *(key for row in params for key in row)]
     keys = list(dict.fromkeys(key for key in names if key != leave_out))
 

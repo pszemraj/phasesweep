@@ -150,17 +150,18 @@ class Repeats(_Frozen):
     )
 
 
-def sampler_search_space(phase: Phase) -> dict[str, SearchParam]:
-    """Return the search space with the repeat axis appended when configured.
+def sampler_search_space(
+    search_space: Mapping[str, SearchParam], repeats: Repeats | None
+) -> dict[str, SearchParam]:
+    """Return a search space with the repeat axis appended when configured.
 
-    :param Phase phase: Phase whose axes are listed.
+    :param Mapping[str, SearchParam] search_space: A phase's ``search_space``.
+    :param Repeats | None repeats: The phase's repeat axis.
     :return dict[str, SearchParam]: ``search_space`` plus ``repeats.key`` as a categorical axis.
     """
-    space: dict[str, SearchParam] = dict(phase.search_space)
-    if phase.repeats is not None:
-        space[phase.repeats.key] = CategoricalParam(
-            type="categorical", choices=list(phase.repeats.values)
-        )
+    space = dict(search_space)
+    if repeats is not None:
+        space[repeats.key] = CategoricalParam(type="categorical", choices=list(repeats.values))
     return space
 
 
@@ -364,7 +365,9 @@ def grid_cardinality(phase: Phase) -> int:
     :param Phase phase: Phase whose grid can be enumerated.
     :return int: Number of cells in the grid.
     """
-    grid = grid_search_space(sampler_search_space(phase), phase_name=phase.name)
+    grid = grid_search_space(
+        sampler_search_space(phase.search_space, phase.repeats), phase_name=phase.name
+    )
     return math.prod(len(values) for values in grid.values())
 
 
