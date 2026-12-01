@@ -99,10 +99,10 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
+    _abort_retired,
     _abort_sequence,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
-    _config_retires_abort,
     _counted_outcome,
     _initialize_study_schema,
     _load_accepted_partial_decision,
@@ -111,8 +111,8 @@ from phasesweep.engine.study_policy import (
     _record_accepted_partial_decision,
     _record_recovery_boundary,
     _recorded_outcome_sequence,
-    _replayed_streak_abort,
     _scheduled_reruns,
+    _standing_abort,
     _undrawn_grid_cells,
 )
 from phasesweep.engine.trial import TrialResult, _failed_trial, record_trial_result
@@ -1316,25 +1316,6 @@ def _with_abort(step: Adopt) -> optuna.trial.FrozenTrial:
     return row
 
 
-def _standing_abort(
-    experiment: Experiment, phase: Phase, study: optuna.Study
-) -> tuple[JsonObject | None, bool]:
-    """Return the abort any adopted row would follow, and whether the config retires it.
-
-    Rows past an abort are new work, so adoption adds them, through the ordinary walk or a
-    sibling's partial cohort alike, only when the config retires the abort, as before a launch.
-
-    :param Experiment experiment: Current config.
-    :param Phase phase: Phase whose target and failure limit judge the abort.
-    :param optuna.Study study: The study before adoption, live or an in-memory copy.
-    :return tuple[JsonObject | None, bool]: The recorded abort or the one a replayed failure
-        streak at the current limit would record, if any, and whether rows may follow it.
-    """
-    state = _load_phase_policy_state(study, experiment)
-    abort = state.abort or _replayed_streak_abort(phase, study, state)
-    return abort, abort is None or _config_retires_abort(phase, study, abort)
-
-
 def _partial_replay(
     experiment: Experiment,
     phase: Phase,
@@ -1524,7 +1505,10 @@ def adopt_kept_attempts(
     if _recorded_identity(study) is None:
         return adoption
     pool, draws = kept_attempts(experiment, phase, study, others)
-    abort, retired = _standing_abort(experiment, phase, study)
+    # Rows past a standing abort are new work, so adoption adds them, through the ordinary walk
+    # or a sibling's partial cohort alike, only once the abort is retired, as before a launch.
+    abort = _standing_abort(phase, study, _load_phase_policy_state(study, experiment))
+    retired = abort is None or _abort_retired(phase, study, abort)
     replay = (
         _partial_replay(experiment, phase, study, others, pool, draws)
         if before_launch and others and retired
@@ -1765,7 +1749,8 @@ def plan_adoption(
         if not _compatible_studies(experiment, phase, mirror, others):
             return None
         pool, draws = kept_attempts(experiment, phase, mirror, others)
-        retired = _standing_abort(experiment, phase, mirror)[1]
+        standing = _standing_abort(phase, mirror, _load_phase_policy_state(mirror, experiment))
+        retired = standing is None or _abort_retired(phase, mirror, standing)
         if not retired:
             # The run adopts nothing past an abort the config does not retire.
             pool = []

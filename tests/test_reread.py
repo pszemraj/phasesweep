@@ -39,16 +39,21 @@ from phasesweep.engine.read import inspect_status, read_status, read_trial_table
 from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    CLEANUP_CONFIRMED_ATTR,
     EARLIER_ATTEMPT_RESULT_ATTR,
     FAILURE_REASON_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     PHASE_DECISION_ATTR,
     PHASE_IDENTITY_ATTR,
     RERUN_OF_ATTR,
+    TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
+    TRIAL_OUTCOME_ABORT_KEY,
+    TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
     _trial_attempt_dir,
 )
+from phasesweep.engine.study_policy import _abort_record
 from phasesweep.evidence.baseline import EVIDENCE_BASELINE_FILE
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import (
@@ -70,6 +75,7 @@ from tests.conftest import (
     make_experiment,
     record_accepted_partial_timeout,
     study_name,
+    trial_outcome,
     write_experiment_config,
     write_trainer,
 )
@@ -1619,6 +1625,48 @@ def test_preview_checks_a_failure_streak_when_no_read_can_change_it(tmp_path: Pa
 
     with pytest.raises(PhaseAbortRefusedError, match="1 consecutive failed/infeasible"):
         run_experiment(changed, dry_run=True)
+
+
+def test_projected_adoption_stops_at_an_abort_awaiting_cleanup_recovery(tmp_path: Path) -> None:
+    """A raised target does not let the projection adopt past an unconfirmed-cleanup abort."""
+    trainer, _ = _counting_trainer(tmp_path)
+    grid = _phases()[0].model_copy(update={"allow_partial_grid": True})
+    run_experiment(_experiment(tmp_path, trainer, _metric("acc"), phases=[grid]))
+    first = grid.model_copy(update={"n_trials": 1})
+    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[first]))
+    target = _experiment(tmp_path, trainer, _metric("loss"), phases=[grid])
+    study = addressed_phase_study(target)
+    (kept,) = study.get_trials(deepcopy=False)
+    sequence = kept.user_attrs[TRIAL_OUTCOME_ATTR]["sequence"] + 1
+    outcome = trial_outcome(sequence, "fatal", policy="unsafe_process_cleanup")
+    outcome[TRIAL_OUTCOME_ABORT_KEY] = _abort_record(
+        policy="unsafe_process_cleanup",
+        completion_sequence=sequence,
+        trial_target=2,
+        cause="trial cleanup could not be confirmed",
+    )
+    study.add_trial(
+        optuna.trial.create_trial(
+            state=optuna.trial.TrialState.FAIL,
+            user_attrs={
+                TRAINER_ENV_DIGEST_ATTR: kept.user_attrs[TRAINER_ENV_DIGEST_ATTR],
+                TRIAL_OUTCOME_ATTR: outcome,
+                CLEANUP_CONFIRMED_ATTR: False,
+            },
+        )
+    )
+    study.set_user_attr(TRIAL_TARGET_ATTR, 2)
+    storage = _resolve_storage(target.resolved_storage)
+    studies = [
+        optuna.load_study(study_name=name, storage=storage)
+        for name in optuna.get_all_study_names(storage=storage)
+    ]
+
+    plan = reread_ops.plan_adoption(
+        target, target.phases[0], {}, study, studies, study_name=study.study_name
+    )
+
+    assert plan is not None and plan.adoption.total == 0
 
 
 @pytest.mark.integration

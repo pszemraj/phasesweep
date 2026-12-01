@@ -71,14 +71,12 @@ from phasesweep.engine.state import (
     constraint_attr,
 )
 from phasesweep.engine.study_policy import (
-    _accepted_trial_target,
-    _awaits_cleanup_recovery,
-    _config_retires_abort,
+    _abort_retired,
     _PhasePolicyState,
     _raised_target_step,
     _recovery_action,
     _recovery_advice,
-    _replayed_streak_abort,
+    _standing_abort,
 )
 from phasesweep.engine.trial_dirs import (
     directory_history,
@@ -366,15 +364,13 @@ def _phase_refusal(
     :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
     :return PhaseAbortRefusedError | None: The refusal, or ``None`` when the phase may run.
     """
-    abort = policy_state.abort
-    if abort is not None and (
-        _awaits_cleanup_recovery(study, abort) or not _config_retires_abort(phase, study, abort)
-    ):
-        return _prior_phase_abort_error(experiment, phase, abort, study)
-    streak = _replayed_streak_abort(phase, study, policy_state)
-    if streak is not None and phase.n_trials <= _accepted_trial_target(study):
-        return _streak_at_limit_error(experiment, phase, streak, study)
-    return None
+    abort = _standing_abort(phase, study, policy_state)
+    if abort is None or _abort_retired(phase, study, abort):
+        return None
+    if policy_state.abort is None:
+        # A replayed streak meets the current limit, so only a raised n_trials retires it.
+        return _streak_at_limit_error(experiment, phase, abort, study)
+    return _prior_phase_abort_error(experiment, phase, abort, study)
 
 
 @dataclass(frozen=True)

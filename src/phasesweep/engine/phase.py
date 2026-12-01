@@ -119,8 +119,8 @@ from phasesweep.engine.study_policy import (
     _record_trial_target,
     _recovery_action,
     _recovery_advice,
-    _replayed_streak_abort,
     _settled_trial_count,
+    _standing_abort,
     _streak_trials_all_infeasible,
     _validate_study_direction,
     _validate_trial_target,
@@ -521,14 +521,11 @@ def _judge_recorded_phase(
     refusal = _phase_refusal(experiment, phase, study, policy_state)
     if refusal is not None:
         raise refusal
-    active_abort = policy_state.abort
-    if active_abort is None:
-        active_abort = _replayed_streak_abort(phase, study, policy_state)
     return _PhaseResume(
         policy_state=policy_state,
         phase_fingerprint=phase_fingerprint,
         partial_decision=partial_decision,
-        recovery_abort=active_abort,
+        recovery_abort=_standing_abort(phase, study, policy_state),
     )
 
 

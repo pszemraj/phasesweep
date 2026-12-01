@@ -281,6 +281,33 @@ def _replayed_streak_abort(
     )
 
 
+def _standing_abort(
+    phase: Phase, study: optuna.Study, policy_state: _PhasePolicyState
+) -> JsonObject | None:
+    """Return the abort new work must get past: the recorded one, else a replayed streak's.
+
+    :param Phase phase: The phase being judged.
+    :param optuna.Study study: The phase's study.
+    :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
+    :return JsonObject | None: The abort, or ``None`` when none stands.
+    """
+    return policy_state.abort or _replayed_streak_abort(phase, study, policy_state)
+
+
+def _abort_retired(phase: Phase, study: optuna.Study, abort: JsonObject) -> bool:
+    """Say whether new work may follow a standing abort.
+
+    An unsafe-cleanup abort first needs its cleanup recovery; then the current config must
+    retire the abort (:func:`_config_retires_abort`).
+
+    :param Phase phase: Phase whose current ``n_trials`` and limit are judged.
+    :param optuna.Study study: The phase's study.
+    :param JsonObject abort: The standing abort (:func:`_standing_abort`).
+    :return bool: Whether a run may recover from the abort.
+    """
+    return not _awaits_cleanup_recovery(study, abort) and _config_retires_abort(phase, study, abort)
+
+
 @dataclass(frozen=True)
 class _AcceptedPartialDecision:
     """Durable terminal decision to select from an incomplete timed-out phase."""
