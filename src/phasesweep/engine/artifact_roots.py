@@ -54,30 +54,21 @@ log = logging.getLogger(__name__)
 BindingState = Literal["bound", "unbound"]
 
 
-def _artifact_root_storage_key(experiment: Experiment) -> str | None:
-    """Hash the canonical local ledger identity, or return None for in-memory storage.
-
-    :param Experiment experiment: Experiment whose persistent ledger is identified.
-    :return str | None: Full SHA-256 hex digest of the canonical persistent
-        storage identity, or ``None`` for in-memory execution.
-    """
-    storage_identity = canonical_storage_identity(experiment.resolved_storage)
-    if storage_identity is None:
-        return None
-    return hashlib.sha256(storage_identity.encode("utf-8")).hexdigest()
-
-
 def _artifact_root_binding_payload(experiment: Experiment) -> JsonObject:
-    """Build the format and ownership record for one artifact root.
+    """Build the ownership record an artifact root holds for this config.
 
     :param Experiment experiment: Experiment whose artifact root is bound.
-    :return JsonObject: Versioned experiment, root, and optional storage identity record.
+    :return JsonObject: The record; ``storage_key`` is the SHA-256 of the canonical ledger
+        identity, or ``None`` for in-memory storage.
     """
+    storage_identity = canonical_storage_identity(experiment.resolved_storage)
     return {
         "schema_version": ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
         "experiment": experiment.experiment,
         "artifact_root": _artifact_root_identity(experiment),
-        "storage_key": _artifact_root_storage_key(experiment),
+        "storage_key": None
+        if storage_identity is None
+        else hashlib.sha256(storage_identity.encode("utf-8")).hexdigest(),
     }
 
 
