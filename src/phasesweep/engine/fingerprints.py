@@ -9,7 +9,7 @@ import platform
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Literal, Protocol, TypedDict
 
 import optuna
 from pydantic.main import IncEx
@@ -40,7 +40,7 @@ from phasesweep.formats import (
     FINGERPRINT_SCHEMA_VERSION,
     PHASE_IDENTITY_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, json_object
+from phasesweep.runtime.json import JsonObject, JsonValue, json_object
 from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
@@ -75,7 +75,15 @@ READING_KEY = "reading"
 _BOUND_KEYS = frozenset({"min", "max"})
 
 
-def _execution_identity(experiment: Experiment) -> dict[str, Any]:
+class ExecutionIdentity(TypedDict):
+    """The execution context a fingerprint covers; the generation snapshot records its cwd."""
+
+    cwd: str
+    inherit_env: str | list[str]
+    passthrough_env: list[str]
+
+
+def _execution_identity(experiment: Experiment) -> ExecutionIdentity:
     """Return execution-context semantics for fingerprinting.
 
     Include the resolved trainer cwd, inheritance policy,
@@ -83,7 +91,7 @@ def _execution_identity(experiment: Experiment) -> dict[str, Any]:
     cohort; pass-through values may change without altering semantics.
 
     :param Experiment experiment: Parsed experiment supplying the contract.
-    :return dict[str, Any]: JSON-serialisable execution-identity payload.
+    :return ExecutionIdentity: JSON-serialisable execution-identity payload.
     """
     return {
         "cwd": str(experiment.execution.resolved_cwd() or Path.cwd().resolve()),
@@ -276,7 +284,7 @@ def _semantic_phase_plan(phases: Sequence[Phase]) -> list[JsonObject]:
     ]
 
 
-def _semantic_phase_dump(phase: Phase) -> dict[str, Any]:
+def _semantic_phase_dump(phase: Phase) -> JsonObject:
     """Return phase execution and output semantics, excluding run control and parent names.
 
     GPU identities are excluded. Under ``whole_node``, their count defines trainer
@@ -286,9 +294,9 @@ def _semantic_phase_dump(phase: Phase) -> dict[str, Any]:
     fingerprints that record the graph add it themselves.
 
     :param Phase phase: Phase whose semantic payload is being built.
-    :return dict[str, Any]: JSON-serializable semantic phase payload.
+    :return JsonObject: JSON-serializable semantic phase payload.
     """
-    dump = {
+    dump: JsonObject = {
         k: v
         for k, v in phase.model_dump(mode="json", exclude=_PHASE_READ_CONTROLS).items()
         if k not in _RUN_CONTROL_KEYS and k != "inherits"
@@ -321,10 +329,10 @@ class CarriesOverrides(Protocol):
     """A winner as a child sees it: the composed overrides it passes on."""
 
     @property
-    def effective_overrides(self) -> Mapping[str, object]:
+    def effective_overrides(self) -> Mapping[str, JsonValue]:
         """Return the winner's composed overrides.
 
-        :return Mapping[str, object]: Override value by trainer key.
+        :return Mapping[str, JsonValue]: Override value by trainer key.
         """
         ...
 
@@ -350,12 +358,12 @@ def _inherited_override_suppliers(
 
 def _inherited_override_payload(
     phase: Phase, inherited_winners: Mapping[str, CarriesOverrides]
-) -> dict[str, object]:
+) -> JsonObject:
     """Return the parent layer of a trial's composed overrides.
 
     :param Phase phase: The phase whose local keys and inheritance precedence apply.
     :param Mapping[str, CarriesOverrides] inherited_winners: Parent winners supplying overrides.
-    :return dict[str, object]: Parent values, including keys the phase replaces.
+    :return JsonObject: Parent values, including keys the phase replaces.
     """
     return {
         key: inherited_winners[parent].effective_overrides[key]

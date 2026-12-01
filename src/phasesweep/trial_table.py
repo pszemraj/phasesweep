@@ -160,8 +160,8 @@ def _sort_key(
         value = params[key]
         param = space.get(key)
         if isinstance(param, CategoricalParam):
-            listed = value in param.choices
-            ordered.append((0, float(param.choices.index(value)), "") if listed else (1, 0.0, ""))
+            index = next((i for i, choice in enumerate(param.choices) if choice == value), None)
+            ordered.append((0, float(index), "") if index is not None else (1, 0.0, ""))
         elif _is_number(value):
             ordered.append((0, float(value), ""))
         else:

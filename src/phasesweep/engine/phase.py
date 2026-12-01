@@ -314,21 +314,21 @@ class CsvSnapshotThrottle:
 def _composed_overrides(
     experiment: Experiment,
     phase: Phase,
-    sampled: dict[str, object],
+    sampled: JsonObject,
     inherited_winners: dict[str, Winner],
-) -> dict[str, object]:
+) -> JsonObject:
     """Merge inherited winners, fixed overrides, and sampled params.
 
     :param Experiment experiment: The experiment whose phase graph says which
         inherited keys an ancestor sampled.
     :param Phase phase: The phase whose ``fixed_overrides`` and inheritance list apply.
-    :param dict[str, object] sampled: Values Optuna suggested for this trial.
+    :param JsonObject sampled: Values Optuna suggested for this trial.
     :param dict[str, Winner] inherited_winners: Parent-phase winners supplying
         the lowest-priority override layer.
     :raises ValueError: If the sampled parameters try to replace a value that
         an ancestor phase sampled. A sampled value replaces an inherited fixed
         one, and a repeat value replaces any inherited one.
-    :return dict[str, object]: Fully composed overrides for the trainer command.
+    :return JsonObject: Fully composed overrides for the trainer command.
     """
     repeat_keys = set() if phase.repeats is None else {phase.repeats.key}
     resampled = experiment.sampled_locked_keys(phase.name) & (set(sampled) - repeat_keys)
@@ -346,9 +346,9 @@ def _composed_overrides(
 def _winner_overrides(
     experiment: Experiment,
     phase: Phase,
-    params: dict[str, object],
+    params: JsonObject,
     inherited_winners: dict[str, Winner],
-) -> dict[str, object]:
+) -> JsonObject:
     """Compose a winner's effective overrides, which never carry the repeat key.
 
     A repeats winner stands on members that each ran a different repeat value,
@@ -357,9 +357,9 @@ def _winner_overrides(
 
     :param Experiment experiment: The experiment owning the phase graph.
     :param Phase phase: The phase whose winner is composed.
-    :param dict[str, object] params: The winner's params, without the repeat key.
+    :param JsonObject params: The winner's params, without the repeat key.
     :param dict[str, Winner] inherited_winners: Parent-phase winners.
-    :return dict[str, object]: Composed overrides without the repeat key.
+    :return JsonObject: Composed overrides without the repeat key.
     """
     sampled = {key: params[key] for key in phase.search_space if key in params}
     effective = _composed_overrides(experiment, phase, sampled, inherited_winners)

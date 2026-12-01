@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import importlib
 import math
 import re
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal, TypeGuard
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SkipValidation, field_validator, model_validator
 
 from phasesweep.config.common import (
     ConfigFloat,
@@ -22,6 +23,7 @@ from phasesweep.runtime.terminal import plural
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Phase
+    from phasesweep.runtime.json import JsonObject
 
 
 _OPTUNA_EXACT_INT_LIMIT = 1 << 53
@@ -135,19 +137,23 @@ class CategoricalParam(_Frozen):
     """Categorical search parameter with an explicit list of choices."""
 
     type: Literal["categorical"]
-    choices: list[Any] = Field(min_length=1)
+    # The validator below names the offending choice and its type; pydantic's own scalar check
+    # would refuse first with a bare union error.
+    choices: list[SkipValidation[StrictJsonScalar]] = Field(min_length=1)
 
     @field_validator("choices")
     @classmethod
-    def _choices_are_unique_optuna_scalars(cls, choices: list[Any]) -> list[Any]:
+    def _choices_are_unique_optuna_scalars(
+        cls, choices: list[StrictJsonScalar]
+    ) -> list[StrictJsonScalar]:
         """Require finite Optuna scalars distinct under Python equality.
 
         Optuna persists the first equal choice, so ``1``, ``1.0``, and ``True``
         cannot coexist as choices. Duplicates also alter random sampling weights.
 
-        :param list choices: Candidate choices in configured order.
+        :param list[StrictJsonScalar] choices: Candidate choices in configured order.
         :raises ValueError: A choice is unsupported, non-finite, or equal to an earlier choice.
-        :return list: The choices, unchanged.
+        :return list[StrictJsonScalar]: The choices, unchanged.
         """
         _validate_optuna_choices(choices, label="categorical choices")
         return choices
@@ -367,11 +373,11 @@ _EXPONENT_LITERAL = re.compile(r"([+-]?\d+)(?:\.(\d*))?e([+-]?)(\d+)")
 _MAX_DECIMAL_SPELLING_CHARS = 24
 
 
-def _is_numeric_string(choice: object) -> bool:
+def _is_numeric_string(choice: object) -> TypeGuard[str]:
     """Say whether a categorical choice is a string that Python reads as a finite float.
 
     :param object choice: One configured categorical choice.
-    :return bool: ``True`` for a string such as ``"1e-4"`` that YAML 1.1 left as text.
+    :return TypeGuard[str]: ``True`` for a string such as ``"1e-4"`` that YAML 1.1 left as text.
     """
     if not isinstance(choice, str):
         return False
@@ -596,7 +602,8 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool = False) ->
                 f"remove the categorical params from this phase."
             )
         try:
-            import cmaes  # type: ignore[import-untyped]  # noqa: F401
+            # cmaes ships no type information; importing it by name only proves it imports.
+            importlib.import_module("cmaes")
         except ImportError as exc:
             raise ValueError(
                 f"Phase {phase.name!r}: sampler.type='cmaes' requires the "
@@ -774,11 +781,11 @@ def grid_search_space(
     return grid
 
 
-def _placeholder_values_for(search_space: Mapping[str, SearchParam]) -> dict[str, Any]:
+def _placeholder_values_for(search_space: Mapping[str, SearchParam]) -> JsonObject:
     """Choose deterministic preflight values for every sampler axis.
 
     :param Mapping[str, SearchParam] search_space: Parameters keyed by override name.
-    :return dict: One valid value per parameter.
+    :return JsonObject: One valid value per parameter.
     """
     return {
         name: param.low if isinstance(param, (FloatParam, IntParam)) else param.choices[0]

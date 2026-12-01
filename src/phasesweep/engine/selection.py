@@ -223,7 +223,7 @@ class SelectedTrial:
     """
 
     trial_number: int
-    params: dict[str, object]
+    params: JsonObject
     metric: float
     generation_id: str
     attempt_id: str

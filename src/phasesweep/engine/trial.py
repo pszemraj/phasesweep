@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR
-from typing import Any, Protocol
+from typing import Protocol
 
 import optuna
 from optuna.trial import FrozenTrial
@@ -112,7 +112,7 @@ class PreparedTrainerInput:
         """Return the identity injected into the trainer environment."""
         return hashlib.sha256(self.content).hexdigest()
 
-    def record(self) -> dict[str, Any]:
+    def record(self) -> JsonObject:
         """Return the versioned Optuna user-attribute payload."""
         return {
             "schema_version": TRAINER_INPUT_SCHEMA_VERSION,
@@ -134,7 +134,7 @@ class TrialResult:
     failure_reason: str | None = None
     gate_results: list[GateResult] | None = None
     # Evidence captured at metric extraction; absent when extraction failed.
-    objective_provenance: dict[str, Any] | None = None
+    objective_provenance: JsonObject | None = None
     # True only when the phase/run deadline caused the failure.
     deadline_exhausted: bool = False
     # True only when every failure is a tracker that gave no answer, so a persistent
@@ -708,7 +708,7 @@ def _failed_trial(
     deadline_exhausted: bool = False,
     evidence_unreadable: bool = False,
     nothing_to_score: bool = False,
-    objective_provenance: dict[str, Any] | None = None,
+    objective_provenance: JsonObject | None = None,
 ) -> TrialResult:
     """Build a ``TrialResult`` representing a failed trial.
 
@@ -726,7 +726,7 @@ def _failed_trial(
     :param bool evidence_unreadable: Whether every failure is a tracker that gave no answer.
     :param bool nothing_to_score: Whether every failure shows the attempt left nothing to
         score in a directory an earlier attempt used.
-    :param dict[str, object] | None objective_provenance: Frozen evidence already captured
+    :param JsonObject | None objective_provenance: Frozen evidence already captured
         before a later gate failed.
     :return TrialResult: A result with ``metric=None``.
     """
@@ -763,7 +763,7 @@ def prepare_trainer_input(
     trial_id: int,
     attempt_id: str,
     trial_dir: Path,
-    overrides: dict[str, Any],
+    overrides: JsonObject,
 ) -> PreparedTrainerInput:
     """Atomically write and identify the exact input one trainer will consume.
 
@@ -778,7 +778,7 @@ def prepare_trainer_input(
     :param int trial_id: Numeric trial identifier used for placeholders.
     :param str attempt_id: Attempt identity used in ``run_name`` placeholders.
     :param Path trial_dir: Per-trial artifact directory.
-    :param dict[str, Any] overrides: Fully composed trial overrides.
+    :param JsonObject overrides: Fully composed trial overrides.
     :return PreparedTrainerInput: Materialized input bytes with their format, filename and digest.
     """
     trial_dir.mkdir(parents=True, exist_ok=True)
@@ -819,7 +819,7 @@ def launch_trial(
     attempt_dir: Path,
     opened_by: tuple[int, str] | None = None,
     earlier_attempts: tuple[tuple[str, str], ...] = (),
-    overrides: dict[str, Any],
+    overrides: JsonObject,
     timeout_seconds: float | None,
     wallclock_deadline: float | None = None,
     gpu_id: int | str | None = None,
@@ -846,7 +846,7 @@ def launch_trial(
     :param tuple[tuple[str, str], ...] earlier_attempts: ``(generation_id, attempt_id)`` of
         the earlier attempts that trained in ``trial_dir``, oldest first, whose tracker
         histories the objective is read over; defaults to none.
-    :param dict overrides: Inherited, fixed, and sampled overrides.
+    :param JsonObject overrides: Inherited, fixed, and sampled overrides.
     :param float | None timeout_seconds: Optional per-trial wallclock budget.
     :param float | None wallclock_deadline: Absolute phase/run deadline including launch
         preparation.

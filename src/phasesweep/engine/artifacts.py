@@ -516,8 +516,8 @@ def _load_winner(
         # parsed winner_source's.
         winner = Winner(
             trial_number=validated.source.trial_number,
-            params=dict(json_object(data["params"])),
-            effective_overrides=dict(json_object(data["effective_overrides"])),
+            params=json_object(data["params"]),
+            effective_overrides=json_object(data["effective_overrides"]),
             metric=validated.metric,
             constraints={k: float(v) for k, v in constraints.items()},
             gates=[json_object(item) for item in gates if isinstance(item, dict)],

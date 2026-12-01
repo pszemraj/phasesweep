@@ -134,8 +134,8 @@ class Winner:
     """
 
     trial_number: int
-    params: dict[str, object]  # sampled params only
-    effective_overrides: dict[str, object]  # full composed overrides (fixed + inherited + sampled)
+    params: JsonObject  # sampled params only
+    effective_overrides: JsonObject  # full composed overrides (fixed + inherited + sampled)
     metric: float
     constraints: dict[str, float] = field(default_factory=dict)
     gates: list[JsonObject] = field(default_factory=list)

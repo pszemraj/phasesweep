@@ -14,7 +14,7 @@ import warnings
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, assert_never
+from typing import TYPE_CHECKING, Literal, assert_never
 
 import optuna
 from optuna._transform import _SearchSpaceTransform
@@ -55,7 +55,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _trial_interrupted,
 )
-from phasesweep.runtime.json import dump_json, json_object
+from phasesweep.runtime.json import JsonObject, dump_json, json_object
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 
 if TYPE_CHECKING:
@@ -236,13 +236,13 @@ def _any_objective_unreadable(trials: Iterable[optuna.trial.FrozenTrial]) -> boo
 
 
 def _published_phase_trial_refs(
-    summary: Mapping[str, Any] | None,
+    summary: Mapping[str, object] | None,
     *,
     winners: Mapping[str, ValidatedWinner] | None = None,
 ) -> dict[str, _TrialRef | None]:
     """Return each published phase's local winning-trial identity.
 
-    :param Mapping[str, Any] | None summary: Already-resolved publication summary.
+    :param Mapping[str, object] | None summary: Already-resolved publication summary.
     :param Mapping[str, ValidatedWinner] | None winners: Validated winner artifacts that
         name their selecting studies, for callers checking the ledger.
     :return dict[str, _TrialRef | None]: Local trial identities by phase, with
@@ -250,7 +250,10 @@ def _published_phase_trial_refs(
         phase does not record a complete identity.
     """
     refs: dict[str, _TrialRef | None] = {}
-    for item in (summary or {}).get("phases", ()):
+    phases = (summary or {}).get("phases", ())
+    if not isinstance(phases, Iterable):
+        raise TypeError("the summary's phases are not iterable")
+    for item in phases:
         if not isinstance(item, Mapping) or not isinstance(item.get("name"), str):
             continue
         name = item["name"]
@@ -956,7 +959,7 @@ def _build_sampler(
     assert_never(cfg.type)
 
 
-def _suggest(trial: optuna.Trial, name: str, p: SearchParam) -> Any:
+def _suggest(trial: optuna.Trial, name: str, p: SearchParam) -> float | int | str | bool | None:
     """Dispatch to the right Optuna ``trial.suggest_*`` based on param type.
 
     :param optuna.Trial trial: The active Optuna trial.
@@ -997,7 +1000,7 @@ def _grid_axis_kind(values: Sequence[object]) -> GridAxisKind:
     return "categorical"
 
 
-def _suggest_all(trial: optuna.Trial, phase: Phase) -> dict[str, object]:
+def _suggest_all(trial: optuna.Trial, phase: Phase) -> JsonObject:
     """Suggest every sampler axis of a phase, the one path a trial's params are drawn through.
 
     A grid's numeric choices register as an int or float range spanning them
@@ -1007,11 +1010,11 @@ def _suggest_all(trial: optuna.Trial, phase: Phase) -> dict[str, object]:
 
     :param optuna.Trial trial: The active Optuna trial.
     :param Phase phase: Phase whose ``search_space`` and repeat axis are drawn.
-    :return dict[str, object]: The drawn value of every axis, by name.
+    :return JsonObject: The drawn value of every axis, by name.
     """
     grid = phase.sampler.type == "grid"
     recorded = trial.params
-    sampled: dict[str, object] = {}
+    sampled: JsonObject = {}
     for name, param in sampler_search_space(phase).items():
         if name in recorded:
             # A rerun carries its source's value under its source's distribution, which a grown
@@ -1020,11 +1023,14 @@ def _suggest_all(trial: optuna.Trial, phase: Phase) -> dict[str, object]:
             continue
         if grid and isinstance(param, CategoricalParam):
             kind = _grid_axis_kind(param.choices)
+            # The kind says every choice has that exact type, so each list holds them all.
             if kind == "int":
-                sampled[name] = trial.suggest_int(name, min(param.choices), max(param.choices))
+                ints = [choice for choice in param.choices if type(choice) is int]
+                sampled[name] = trial.suggest_int(name, min(ints), max(ints))
                 continue
             if kind == "float":
-                sampled[name] = trial.suggest_float(name, min(param.choices), max(param.choices))
+                floats = [choice for choice in param.choices if type(choice) is float]
+                sampled[name] = trial.suggest_float(name, min(floats), max(floats))
                 continue
         sampled[name] = _suggest(trial, name, param)
     return sampled

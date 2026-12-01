@@ -177,8 +177,8 @@ class PhaseWinnerView:
     phase: str
     trial_number: int
     metric: float
-    params: dict[str, object]
-    effective_overrides: dict[str, object]
+    params: JsonObject
+    effective_overrides: JsonObject
     gates_passed: bool | None  # None when the phase declared no gates
     incomplete: bool  # True when a wallclock timeout produced a partial winner
     source: WinnerSource | None = None
@@ -1144,7 +1144,7 @@ def _unsettled_trial_count(phase_studies: Iterable[Sequence[optuna.Study]]) -> i
 class _RecordedOverrides:
     """A winner file's composed overrides, all a phase's study address needs from it."""
 
-    effective_overrides: Mapping[str, object]
+    effective_overrides: Mapping[str, JsonValue]
 
 
 def _latest_parent_overrides(

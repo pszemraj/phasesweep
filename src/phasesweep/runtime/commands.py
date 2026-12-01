@@ -15,14 +15,14 @@ from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import yaml
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from pydantic import JsonValue as PydanticJsonValue
 
 from phasesweep.config.common import _find_prefix_collisions
-from phasesweep.runtime.json import JsonValue
+from phasesweep.runtime.json import JsonObject, JsonValue
 
 _CliOverrideFormat = Literal["argparse", "hydra"]
 # Validation needs pydantic's own alias: its tagged-union error types and locations are
@@ -72,7 +72,7 @@ class _OverrideValueError(TypeError):
 
 
 def _render_override_value(
-    value: Any,
+    value: object,
     fmt: _CliOverrideFormat,
     *,
     position: str = "",
@@ -80,7 +80,7 @@ def _render_override_value(
 ) -> str:
     """Render one value using the scalar/list CLI override contract.
 
-    :param Any value: Scalar or recursively list-like override value.
+    :param object value: Scalar or recursively list-like override value.
     :param _CliOverrideFormat fmt: Target CLI override grammar.
     :param str position: Nested list position used in diagnostics.
     :param set[int] | None _ancestors: Internal recursive-container guard.
@@ -391,14 +391,14 @@ def trial_substitutions(
 
 def render_command(
     template: str,
-    overrides: dict[str, Any],
+    overrides: JsonObject,
     fmt: str,
     *,
     trial_dir: Path,
     trial_id: int,
     phase: str,
     run_name: str,
-    trainer_config: dict[str, Any] | None = None,
+    trainer_config: JsonObject | None = None,
     materialized_input_path: Path | None = None,
     quote: Callable[[str], str] = shlex.quote,
 ) -> str:
@@ -410,14 +410,14 @@ def render_command(
     :param str template: The user's ``trial_command`` template with ``{...}`` placeholders.
         Supported keys: ``config_path``, ``overrides``, ``overrides_path``, ``trial_dir``,
         ``trial_id``, ``phase``, ``run_name``.
-    :param dict[str, object] overrides: The composed overrides for this trial.
+    :param JsonObject overrides: The composed overrides for this trial.
     :param str fmt: One of ``yaml_file``, ``argparse``, ``hydra``, or ``json_file``.
     :param Path trial_dir: Per-trial directory used for ``{trial_dir}``.
     :param int trial_id: Numeric trial number, used for ``{trial_id}``.
     :param str phase: Phase name, used for ``{phase}``.
     :param str run_name: Composite ``<experiment>-<phase>-<trial_id>-<attempt_id>`` identifier
         used for ``{run_name}``.
-    :param dict[str, object] | None trainer_config: Base trainer configuration embedded in the
+    :param JsonObject | None trainer_config: Base trainer configuration embedded in the
         PhaseSweep YAML. Every format composes the overrides into it; strings in it expand the
         runtime placeholders (``{trial_dir}``, ``{trial_id}``, ``{phase}``, ``{run_name}``).
     :param Path | None materialized_input_path: Exact generated input already written by the

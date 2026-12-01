@@ -83,6 +83,7 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.run_report import rerun_clause
 from phasesweep.runtime.commands import render_command
 from phasesweep.runtime.gpu import GpuPool
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural, shell_word
 
 # Every line of a preview is for the person reading the dry run, so all of it is report.
@@ -948,7 +949,7 @@ def _placeholder_winner(
     phase: Phase,
     inherited_winners: dict[str, Winner],
     *,
-    sampled_params: dict[str, object] | None = None,
+    sampled_params: JsonObject | None = None,
 ) -> Winner:
     """Build a dry-run winner from preview samples or deterministic parameter defaults.
 
@@ -958,7 +959,7 @@ def _placeholder_winner(
     :param Experiment experiment: Experiment defining the phase graph.
     :param Phase phase: Phase needing a placeholder.
     :param dict[str, Winner] inherited_winners: Winners from earlier phases.
-    :param dict[str, object] | None sampled_params: Preview samples, or None for low bounds and first choices.
+    :param JsonObject | None sampled_params: Preview samples, or None for low bounds and first choices.
     :return Winner: Placeholder with trial number -1 and a NaN metric.
     """
     placeholder_params = (
