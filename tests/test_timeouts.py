@@ -158,6 +158,41 @@ def _killed_while_training(cut: list[ProcessResult]) -> bool:
     ]
 
 
+def _evidence_read_outlasts_the_deadline(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
+    """Make the first evidence read outlast the phase deadline, without waiting it out.
+
+    Before the read starts, the clock of the phase loop, the trial's extraction and the
+    evidence reader jumps past every deadline, as a read that slow would leave it; the real
+    reader's own deadline check then refuses it. The trainer before it ran on the real clock,
+    and a later run in the test gets a whole budget on the shifted one.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the patched modules.
+    :return list[float | None]: Filled with the deadline the slowed read was given.
+    """
+    import phasesweep.engine.phase as phase_mod
+    import phasesweep.engine.trial as trial_mod
+    import phasesweep.evidence.evaluation as evaluation_mod
+
+    offset = _offset_clock(monkeypatch, phase_mod, trial_mod, evaluation_mod)
+    real_extractor = trial_mod.run_extractor
+    read_under: list[float | None] = []
+
+    def slow_once(
+        ctx: TrialContext,
+        cfg: ObjectiveExtractor,
+        *,
+        deadline: float | None = None,
+        provenance: JsonObject | None = None,
+    ) -> float:
+        if not read_under:
+            read_under.append(deadline)
+            offset["seconds"] = 10_000.0
+        return real_extractor(ctx, cfg, deadline=deadline, provenance=provenance)
+
+    monkeypatch.setattr(trial_mod, "run_extractor", slow_once)
+    return read_under
+
+
 def _executed_trial(tmp_path: Path, process: ProcessResult) -> ExecutedTrial:
     """Attach the standard trial context to a process result for extraction checks."""
     return ExecutedTrial(
@@ -1011,7 +1046,7 @@ def test_slow_extraction_cannot_publish_complete_past_phase_timeout(
 ) -> None:
     """A quick trainer with slow extraction times out and publishes nothing.
 
-    The trainer finishes inside the 0.5s budget but extraction takes 3s. The
+    The trainer finishes inside the phase budget but its evidence read outlasts it. The
     run must report a timeout rather than publish a complete winner, and must
     return within 20s of starting.
     """
@@ -1020,18 +1055,9 @@ def test_slow_extraction_cannot_publish_complete_past_phase_timeout(
         workdir=tmp_path / "runs",
         trainer=trainer,
         n_trials=1,
-        timeout_seconds_per_phase=0.5,
+        timeout_seconds_per_phase=60.0,
     )
-
-    import phasesweep.engine.trial as trial_mod
-
-    real_extractor = trial_mod.run_extractor
-
-    def slow_extractor(*args, **kwargs):
-        time.sleep(3.0)
-        return real_extractor(*args, **kwargs)
-
-    monkeypatch.setattr("phasesweep.engine.trial.run_extractor", slow_extractor)
+    read_under = _evidence_read_outlasts_the_deadline(monkeypatch)
 
     started = time.monotonic()
     with pytest.raises(TimeoutError):
@@ -1039,6 +1065,7 @@ def test_slow_extraction_cannot_publish_complete_past_phase_timeout(
     elapsed = time.monotonic() - started
 
     assert elapsed < 20.0
+    assert len(read_under) == 1 and read_under[0] is not None
     assert not _last_successful_generation_path(exp).exists()
 
 
@@ -1058,29 +1085,11 @@ def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
             search_space={"x": IntParam(type="int", low=0, high=10)},
         )
 
-    import phasesweep.engine.trial as trial_mod
-
-    real_extractor = trial_mod.run_extractor
-    slowed: list[None] = []
-
-    def slow_once(
-        ctx: TrialContext,
-        cfg: ObjectiveExtractor,
-        *,
-        deadline: float | None = None,
-        provenance: JsonObject | None = None,
-    ) -> float:
-        if not slowed:
-            slowed.append(None)
-            assert deadline is not None
-            # Outlast the phase deadline from wherever the trainer's exit left it.
-            time.sleep(max(0.0, deadline - time.monotonic()) + 0.3)
-        return real_extractor(ctx, cfg, deadline=deadline, provenance=provenance)
-
-    monkeypatch.setattr("phasesweep.engine.trial.run_extractor", slow_once)
+    read_under = _evidence_read_outlasts_the_deadline(monkeypatch)
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(3.0)])
     with pytest.raises(TimeoutError, match="while reading the evidence of trial 0, which finished"):
         run_experiment(short)
+    assert len(read_under) == 1 and read_under[0] is not None
     assert len(calls.read_text().splitlines()) == 1
 
     roomy = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(60.0)])
