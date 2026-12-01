@@ -369,10 +369,15 @@ def _phase_plan(
     entries: list[PruneEntry] = []
     for path in _trial_directories(phase_dir):
         name = path.name
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            # This reading holds no lock, so a confirmed prune may remove an entry it listed.
+            continue
         size = _tree_size(path)
         opener = int(name.removeprefix("trial_").partition("__")[0])
         rows = found.rows.get(name, [])
-        if S_ISLNK(path.lstat().st_mode):
+        if S_ISLNK(mode):
             kept: str | None = "a symlink, which prune never follows"
         elif name in found.kept:
             kept = found.kept[name]
@@ -382,7 +387,7 @@ def _phase_plan(
             kept = f"a trial's directory record is unusable ({found.unresolved})"
         elif not rows:
             kept = "no trial in the ledger names it"
-        elif not S_ISDIR(path.lstat().st_mode):
+        elif not S_ISDIR(mode):
             kept = "not a directory"
         else:
             kept = None
@@ -408,11 +413,18 @@ def _phase_plan(
             )
         )
     pruning = phase_dir / PRUNING_DIR
-    leftovers = (
-        tuple((path, _tree_size(path)) for path in sorted(pruning.iterdir()))
-        if pruning.is_dir() and not pruning.is_symlink()
-        else ()
-    )
+    leftovers: tuple[tuple[Path, int], ...] = ()
+    # Absent, or removed by a confirmed prune that finished since this reading began.
+    with contextlib.suppress(FileNotFoundError):
+        if not S_ISDIR(pruning.lstat().st_mode):
+            # A confirmed prune renames into it and removes what it holds: through a link that
+            # would be another directory's entries.
+            raise PruneRefusedError(
+                f"{pruning} is not a directory, and prune moves each trial directory into a "
+                "directory of that name before removing it.",
+                remediation=f"Move {pruning} away, then rerun prune.",
+            )
+        leftovers = tuple((path, _tree_size(path)) for path in sorted(pruning.iterdir()))
     return PhasePrune(phase, tuple(sorted(entries, key=lambda entry: entry.trial)), leftovers)
 
 
@@ -422,7 +434,8 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
     Reads without the experiment lock, as ``status`` does, and writes nothing.
 
     :param Experiment experiment: Current config.
-    :raises PruneRefusedError: The experiment keeps no ledger, or a winner record is unreadable.
+    :raises PruneRefusedError: The experiment keeps no ledger, a winner record is unreadable, or a
+        phase's ``.pruning`` is not a directory.
     :raises StudyStorageUnavailableError: The ledger could not be read completely.
     :return PrunePlan: Every phase's entries and leftovers.
     """

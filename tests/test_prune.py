@@ -424,6 +424,30 @@ def test_confirm_refuses_while_another_holder_has_the_lock(
     assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
 
 
+def test_a_pruning_entry_that_is_a_link_refuses_and_a_vanished_listing_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``.pruning`` that is a link refuses the report and the confirmed prune, leaving the link's target alone; a trial directory another prune removed after the listing is left out of the plan."""
+    experiment = _experiment(tmp_path)
+    loser = _losers(experiment)[0]
+    phase_dir = _phase_dir(experiment, "p")
+    listed = prune_ops._trial_directories
+    gone = phase_dir / f"trial_99999__{_directory(loser).name.partition('__')[2]}"
+    monkeypatch.setattr(prune_ops, "_trial_directories", lambda root: [*listed(root), gone])
+    (phase,) = prune_ops.plan_prune(experiment).phases
+    assert gone not in {entry.path for entry in phase.entries}
+
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "kept").mkdir(parents=True)
+    (phase_dir / prune_ops.PRUNING_DIR).symlink_to(elsewhere, target_is_directory=True)
+    before = tree_snapshot(tmp_path / "runs")
+    for refused in (prune_ops.plan_prune, _prune):
+        with pytest.raises(prune_ops.PruneRefusedError, match=r"\.pruning is not a directory"):
+            refused(experiment)
+    assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
+    assert (elsewhere / "kept").is_dir()
+
+
 def test_a_prune_stopped_after_its_rename_reads_as_pruned_and_the_next_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
