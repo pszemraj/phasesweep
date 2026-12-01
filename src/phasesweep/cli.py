@@ -116,7 +116,6 @@ from phasesweep.run_report import (
     INTERRUPTED_LABEL,
     Banner,
     LogLine,
-    NothingToRun,
     Summary,
     banner,
     interrupted_clause,
@@ -773,10 +772,10 @@ def run(
                 echo_sync_step(config, config_path, settings)
 
 
-def _print_block(block: Banner | Summary | NothingToRun | LogLine) -> None:
+def _print_block(block: Banner | Summary | LogLine) -> None:
     """Write a block the run prints but does not log to stderr, fitted to its width and colour.
 
-    :param Banner | Summary | NothingToRun | LogLine block: The block to draw.
+    :param Banner | Summary | LogLine block: The block to draw.
     """
     stream = sys.stderr
     lines = block.render(terminal_width(stream), color=use_color(stream))

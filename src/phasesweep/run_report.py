@@ -376,40 +376,33 @@ class BannerRow:
     is_path: bool = False
 
 
-@dataclass(frozen=True)
-class BannerPhase:
-    """One phase of the banner: its name and the facts of what it will run."""
+def _value_lines(row: BannerRow, room: int, *, color: bool) -> list[str]:
+    """Fit a row's value to ``room`` columns: a path dim and broken at slashes, prose wrapped.
 
-    name: str
-    facts: tuple[str, ...]
-
-
-def _label_column(label: str, *, color: bool) -> str:
-    """Pad a banner label to its column and style it.
-
-    :param str label: The label text.
-    :param bool color: Whether to style the label.
-    :return str: The indent, the label padded to the column and its styling.
-    """
-    return INDENT + paint(label, "label", color=color) + " " * (_BANNER_LABEL_WIDTH - len(label))
-
-
-def _value_lines(text: str, room: int, *, is_path: bool, color: bool) -> list[str]:
-    """Fit one banner value to ``room`` columns, a path broken at slashes and prose wrapped.
-
-    :param str text: The value to draw.
+    :param BannerRow row: The row.
     :param int room: Columns left after the label column.
-    :param bool is_path: Whether the value is a path, which is dim and breaks only at slashes.
     :param bool color: Whether to style a path.
     :return list[str]: The value's lines, without the label column.
     """
-    if len(text) <= room:
-        lines = [text]
-    elif is_path:
-        lines = break_path(text, room)
+    if len(row.text) <= room:
+        lines = [row.text]
     else:
-        lines = wrap(text, room)
-    return [paint(line, "path", color=color) if is_path else line for line in lines]
+        lines = break_path(row.text, room) if row.is_path else wrap(row.text, room)
+    return [paint(line, "path", color=color) for line in lines] if row.is_path else lines
+
+
+def _labelled(label: str, lines: list[str], *, indent: str, column: int, color: bool) -> list[str]:
+    """Hang ``lines`` beside a styled label padded to ``column``.
+
+    :param str label: The label text.
+    :param list[str] lines: The value's lines.
+    :param str indent: Prefix before the label.
+    :param int column: Columns the indent and padded label take.
+    :param bool color: Whether to style the label.
+    :return list[str]: The lines, the label on the first only.
+    """
+    lead = indent + paint(label, "label", color=color) + " " * (column - len(indent) - len(label))
+    return hang(lead, lines, visible=column)
 
 
 @dataclass(frozen=True)
@@ -417,9 +410,10 @@ class Banner:
     """What a run is about to do: the experiment, its phases and where everything goes."""
 
     experiment: str
-    head: tuple[BannerRow, ...]
-    phases: tuple[BannerPhase, ...]
-    tail: tuple[BannerRow, ...]
+    #: Each phase's name and the facts of what it will run.
+    phases: tuple[tuple[str, tuple[str, ...]], ...]
+    #: The labelled values; the phases are drawn after the first.
+    rows: tuple[BannerRow, ...]
 
     def render(self, width: int, *, color: bool) -> list[str]:
         """Draw the banner as labelled rows under its title.
@@ -428,36 +422,19 @@ class Banner:
         :param bool color: Whether to style the labels and paths.
         :return list[str]: The lines, ending with a blank line that separates the progress.
         """
-        indent = len(INDENT) + _BANNER_LABEL_WIDTH
-        room = max(width - indent, MIN_TEXT_WIDTH)
-        lines = [f"{paint('phasesweep run', 'label', color=color)}{GAP}{self.experiment}", ""]
-        for row in self.head:
-            lines.extend(self._row(row, room, color=color))
-        name_width = max((len(phase.name) for phase in self.phases), default=0)
+        column = len(INDENT) + _BANNER_LABEL_WIDTH
+        room = max(width - column, MIN_TEXT_WIDTH)
+        name_width = max(len(name) for name, _facts in self.phases)
         plans = [
             line
-            for phase in self.phases
-            for line in _lay_out(phase.name, name_width, phase.facts[:1], phase.facts[1:], room)
+            for name, facts in self.phases
+            for line in _lay_out(name, name_width, facts[:1], facts[1:], room)
         ]
-        lines.extend(hang(_label_column("phases", color=color), plans, visible=indent))
-        for row in self.tail:
-            lines.extend(self._row(row, room, color=color))
+        rows = [(row.label, _value_lines(row, room, color=color)) for row in self.rows]
+        lines = [f"{paint('phasesweep run', 'label', color=color)}{GAP}{self.experiment}", ""]
+        for label, drawn in [rows[0], ("phases", plans), *rows[1:]]:
+            lines.extend(_labelled(label, drawn, indent=INDENT, column=column, color=color))
         return [*lines, ""]
-
-    @staticmethod
-    def _row(row: BannerRow, room: int, *, color: bool) -> list[str]:
-        """Draw one labelled value, its label on the first line only.
-
-        :param BannerRow row: The row to draw.
-        :param int room: Columns left after the label column.
-        :param bool color: Whether to style the label and a path.
-        :return list[str]: The row's lines.
-        """
-        return hang(
-            _label_column(row.label, color=color),
-            _value_lines(row.text, room, is_path=row.is_path, color=color),
-            visible=len(INDENT) + _BANNER_LABEL_WIDTH,
-        )
 
 
 def _gpu_fact(phase: Phase) -> str:
@@ -512,16 +489,8 @@ def banner(
     :param str | None from_phase: The phase ``--from-phase`` starts at, if given.
     :return Banner: The block to log.
     """
-    storage = "none (in memory)" if experiment.storage is None else experiment.storage
-    tail = [BannerRow("from", from_phase)] if from_phase is not None else []
-    tail += [
-        BannerRow("storage", storage),
-        BannerRow("tracker", _trackers(experiment)),
-        BannerRow("workdir", workdir, is_path=True),
-        BannerRow("log", log_path, is_path=True),
-    ]
     phases = tuple(
-        BannerPhase(
+        (
             phase.name,
             (
                 plural(phase.n_trials, "trial"),
@@ -532,12 +501,17 @@ def banner(
         )
         for phase in experiment.phases
     )
-    return Banner(
-        experiment.experiment,
-        (BannerRow("config", config_path, is_path=True),),
-        phases,
-        tuple(tail),
-    )
+    rows = [
+        BannerRow("config", config_path, is_path=True),
+        *([BannerRow("from", from_phase)] if from_phase is not None else []),
+        BannerRow(
+            "storage", "none (in memory)" if experiment.storage is None else experiment.storage
+        ),
+        BannerRow("tracker", _trackers(experiment)),
+        BannerRow("workdir", workdir, is_path=True),
+        BannerRow("log", log_path, is_path=True),
+    ]
+    return Banner(experiment.experiment, phases, tuple(rows))
 
 
 def duration_text(seconds: float) -> str:
@@ -593,156 +567,85 @@ def interrupted_clause(reruns: InterruptedReruns) -> str | None:
     return text
 
 
-def _next_line(command: str, *, color: bool) -> str:
-    """Draw the command a run closes by pointing to.
-
-    A command is pasted, so it stays on one line whatever the width.
-
-    :param str command: The command that reads the result.
-    :param bool color: Whether to style the label.
-    :return str: The ``Next:`` line.
-    """
-    return f"{paint('Next:', 'label', color=color)} {command}"
-
-
 @dataclass(frozen=True)
 class Summary:
     """What a finished run did and where it went: counts, winners, files and the next command."""
 
     headline: str
-    phases: tuple[SummaryPhase, ...]
-    written_root: str
-    written: tuple[str, ...]
     next_command: str
+    phases: tuple[SummaryPhase, ...] = ()
+    written_root: str = ""
+    written: tuple[str, ...] = ()
     #: The ``show-winners`` command, as typed, that a flagged winner's line points to.
-    show_winners_command: str
+    show_winners_command: str = ""
 
     def render(self, width: int, *, color: bool) -> list[str]:
-        """Draw the summary in sections separated by blank lines.
+        """Draw the summary in sections separated by blank lines; commands stay on one line.
 
         :param int width: Columns available to each line.
         :param bool color: Whether to style the labels, the winner mark and the paths.
         :return list[str]: The lines, starting with a blank line that separates the progress.
         """
+        headline = wrap(self.headline, width)
+        headline[0] = paint_word(headline[0], self.headline.split(":")[0], "label", color=color)
+        sections = [headline, self._phase_lines(width, color=color)]
+        if self.written:
+            head = f"Written under {self.written_root}"
+            drawn = (
+                [head]
+                if len(head) <= width
+                else ["Written under", *break_path(self.written_root, width, indent=INDENT)]
+            )
+            drawn[0] = paint_word(drawn[0], "Written under", "label", color=color)
+            sections.append(
+                [*drawn, *(INDENT + paint(p, "path", color=color) for p in self.written)]
+            )
+        sections.append([f"{paint('Next:', 'label', color=color)} {self.next_command}"])
+        return [line for section in sections if section for line in ["", *section]]
+
+    def _phase_lines(self, width: int, *, color: bool) -> list[str]:
+        """Draw each phase's counts and, under them, its winner and the notes on it.
+
+        :param int width: Columns available to each line.
+        :param bool color: Whether to style the labels, the winner mark and the paths.
+        :return list[str]: The lines, empty when the summary names no phase.
+        """
         name_width = max((len(phase.name) for phase in self.phases), default=0)
         pad = INDENT + " " * (name_width + len(GAP))
-        lines = ["", *self._headline_lines(width, color=color), ""]
+        notes = pad + " " * len(f"{_WINNER_WORD}{GAP}")
+
+        def note(label: str, text: str, style: Style) -> list[str]:
+            """Draw a labelled note under the winner's facts.
+
+            :param str label: The note's label.
+            :param str text: The note.
+            :param Style style: How the console styles the label.
+            :return list[str]: The note's lines.
+            """
+            drawn = wrap_labeled(label, text, width - len(notes))
+            drawn[0] = paint_word(drawn[0], label, style, color=color)
+            return [notes + line for line in drawn]
+
+        lines: list[str] = []
         for phase in self.phases:
-            drawn_counts = _lay_out(
+            counts = _lay_out(
                 phase.name, name_width, phase.counts, (), width - len(INDENT), separator=", "
             )
-            lines.extend(INDENT + line for line in drawn_counts)
-            if phase.winner:
-                drawn = [
-                    pad + line
-                    for line in _lay_out(
-                        _WINNER_WORD, len(_WINNER_WORD), phase.winner, (), width - len(pad)
-                    )
-                ]
-                drawn[0] = paint_word(drawn[0], _WINNER_WORD, "winner", start=len(pad), color=color)
-                lines.extend(drawn)
-                lines.extend(self._flagged_lines(phase, pad, width, color=color))
-                if phase.interrupted is not None:
-                    indent = pad + " " * len(f"{_WINNER_WORD}{GAP}")
-                    drawn = wrap_labeled(INTERRUPTED_LABEL, phase.interrupted, width - len(indent))
-                    drawn[0] = paint_word(drawn[0], INTERRUPTED_LABEL, "label", color=color)
-                    lines.extend(indent + line for line in drawn)
-                lines.extend(
-                    pad + line
-                    for line in directory_lines(
-                        phase.winner_dirs, width=width - len(pad), color=color
-                    )
-                )
-        if self.written:
-            lines.append("")
-            lines.extend(self._written_lines(width, color=color))
-        return [*lines, "", _next_line(self.next_command, color=color)]
-
-    def _flagged_lines(
-        self, phase: SummaryPhase, pad: str, width: int, *, color: bool
-    ) -> list[str]:
-        """Draw the confound checks a winner's selection flagged, under its facts.
-
-        The one warning printed as the phase ended scrolls away in a long sweep, so the summary
-        names the checks again and gives the command that prints the numbers and remedies
-        behind them, on one line because it is pasted.
-
-        :param SummaryPhase phase: The phase whose winner is drawn.
-        :param str pad: Indent of the winner's label column.
-        :param int width: Columns available to each line.
-        :param bool color: Whether to style the labels.
-        :return list[str]: The lines under the winner's text column, empty when none was flagged.
-        """
-        if not phase.flagged:
-            return []
-        indent = pad + " " * len(f"{_WINNER_WORD}{GAP}")
-        lines = wrap_labeled("flagged:", ", ".join(phase.flagged), width - len(indent))
-        lines[0] = paint_word(lines[0], "flagged:", "warning", color=color)
-        details = f"{paint('details:', 'label', color=color)} {self.show_winners_command}"
-        return [indent + line for line in (*lines, details)]
-
-    def _headline_lines(self, width: int, *, color: bool) -> list[str]:
-        """Wrap the headline, styling its opening words.
-
-        :param int width: Columns available to each line.
-        :param bool color: Whether to style the opening words.
-        :return list[str]: The headline's lines.
-        """
-        lines = wrap(self.headline, width)
-        lines[0] = paint_word(lines[0], self.headline.split(":")[0], "label", color=color)
+            lines.extend(INDENT + line for line in counts)
+            if not phase.winner:
+                continue
+            winner = _lay_out(_WINNER_WORD, len(_WINNER_WORD), phase.winner, (), width - len(pad))
+            winner[0] = paint_word(winner[0], _WINNER_WORD, "winner", color=color)
+            lines.extend(pad + line for line in winner)
+            if phase.flagged:
+                lines.extend(note("flagged:", ", ".join(phase.flagged), "warning"))
+                details = paint("details:", "label", color=color)
+                lines.append(f"{notes}{details} {self.show_winners_command}")
+            if phase.interrupted is not None:
+                lines.extend(note(INTERRUPTED_LABEL, phase.interrupted, "label"))
+            dirs = directory_lines(phase.winner_dirs, width=width - len(pad), color=color)
+            lines.extend(pad + line for line in dirs)
         return lines
-
-    def _written_lines(self, width: int, *, color: bool) -> list[str]:
-        """Draw the files the run wrote, relative to the directory they are under.
-
-        :param int width: Columns available to each line.
-        :param bool color: Whether to style the label and the paths.
-        :return list[str]: The section's lines.
-        """
-        head = f"Written under {self.written_root}"
-        if len(head) > width:
-            drawn = [
-                "Written under",
-                *break_path(self.written_root, width, indent=INDENT),
-            ]
-        else:
-            drawn = [head]
-        drawn[0] = paint_word(drawn[0], "Written under", "label", color=color)
-        return [
-            *drawn,
-            *(INDENT + paint(path, "path", color=color) for path in self.written),
-        ]
-
-
-@dataclass(frozen=True)
-class NothingToRun:
-    """The sentence a run closes with when every trial was already finished and nothing changed."""
-
-    elapsed: str
-    trials: int
-    generation_id: str
-    next_command: str
-
-    def _text(self) -> str:
-        """Say that the run launched nothing and wrote nothing.
-
-        :return str: The sentence.
-        """
-        return (
-            f"Finished in {self.elapsed}: nothing to run, {plural(self.trials, 'trial')} already "
-            f"finished, and generation {self.generation_id} already publishes these winners."
-        )
-
-    def render(self, width: int, *, color: bool) -> list[str]:
-        """Draw the sentence wrapped to the terminal, then the command that reads the result.
-
-        :param int width: Columns available to each line.
-        :param bool color: Whether to style the opening words and the label.
-        :return list[str]: A blank line, the sentence, a blank line and the ``Next:`` line.
-        """
-        lines = wrap(self._text(), width)
-        lines[0] = paint_word(lines[0], f"Finished in {self.elapsed}", "label", color=color)
-        return ["", *lines, "", _next_line(self.next_command, color=color)]
 
 
 @dataclass(frozen=True)
@@ -758,34 +661,10 @@ class LogLine:
         :param bool color: Whether to style the label and the path.
         :return list[str]: The lines of the log line.
         """
-        label = "log:"
-        taken = len(label) + 1
-        values = _value_lines(
-            self.path, max(width - taken, MIN_TEXT_WIDTH), is_path=True, color=color
-        )
-        return hang(paint(label, "label", color=color) + " ", values, visible=taken)
-
-
-def _count_clauses(counts: PhaseCounts) -> tuple[str, ...]:
-    """List a phase's nonzero trial counts, such as ``3 complete`` and ``1 failed``.
-
-    The clauses add up to the trials that count toward ``n_trials``. Interrupted trials never
-    count, so they follow in parentheses on the last clause, as the ``status --trials`` heading
-    names them: ``3 complete, 1 failed (1 interrupted)``.
-
-    :param PhaseCounts counts: The phase's counts.
-    :return tuple[str, ...]: One clause per nonzero counted state, or ``no trials`` when there
-        are none, the last clause carrying any interrupted trials.
-    """
-    named = [
-        (counts.complete, "complete"),
-        (counts.failed, "failed"),
-        (counts.infeasible, "infeasible"),
-    ]
-    clauses = [f"{count} {name}" for count, name in named if count] or ["no trials"]
-    if counts.interrupted:
-        clauses[-1] += f" ({counts.interrupted} interrupted)"
-    return tuple(clauses)
+        column = len("log: ")
+        row = BannerRow("log:", self.path, is_path=True)
+        lines = _value_lines(row, max(width - column, MIN_TEXT_WIDTH), color=color)
+        return _labelled(row.label, lines, indent="", column=column, color=color)
 
 
 def summary(
@@ -820,29 +699,35 @@ def summary(
     reached = {phase.name for _index, phase in experiment.phases_from(from_phase)}
     phases = []
     for phase in experiment.phases:
-        winner = winners.get(phase.name)
+        counted = counts.get(phase.name) if phase.name in reached else None
         if phase.name not in reached:
-            clauses: tuple[str, ...] = ("skipped",)
-        elif phase.name in counts:
-            clauses = _count_clauses(counts[phase.name])
+            clauses = ["skipped"]
+        elif counted is None:
+            clauses = ["trial counts unavailable"]
         else:
-            clauses = ("trial counts unavailable",)
-        facts: tuple[str, ...] = ()
-        directories: tuple[str, ...] = ()
-        flagged: tuple[str, ...] = ()
-        interrupted = (
-            interrupted_clause(counts[phase.name].reruns)
-            if phase.name in reached and phase.name in counts
-            else None
+            named = [
+                (counted.complete, "complete"),
+                (counted.failed, "failed"),
+                (counted.infeasible, "infeasible"),
+            ]
+            clauses = [f"{count} {name}" for count, name in named if count] or ["no trials"]
+            if counted.interrupted:
+                clauses[-1] += f" ({counted.interrupted} interrupted)"
+        winner = winners.get(phase.name)
+        head, tail = ([], []) if winner is None else winner_facts(winner, experiment.metric.name)
+        directories = () if winner is None or counted is None else counted.winner_dirs
+        phases.append(
+            SummaryPhase(
+                phase.name,
+                tuple(clauses),
+                (*head, *tail),
+                tuple(display_path(path) for path in directories),
+                ()
+                if winner is None or winner.confound is None
+                else tuple(_flagged_checks(winner.confound)),
+                None if counted is None else interrupted_clause(counted.reruns),
+            )
         )
-        if winner is not None:
-            head, tail = winner_facts(winner, experiment.metric.name)
-            facts = (*head, *tail)
-            if winner.confound is not None:
-                flagged = tuple(_flagged_checks(winner.confound))
-            if phase.name in counts:
-                directories = tuple(display_path(path) for path in counts[phase.name].winner_dirs)
-        phases.append(SummaryPhase(phase.name, clauses, facts, directories, flagged, interrupted))
     headline = f"Finished in {duration_text(elapsed)}: {run_totals(counts)}"
     if launch_free_generation_id is not None:
         headline += (
@@ -850,17 +735,8 @@ def summary(
             "winners under the current config."
         )
     return Summary(
-        headline, tuple(phases), written_root, tuple(written), next_command, show_winners_command
+        headline, next_command, tuple(phases), written_root, tuple(written), show_winners_command
     )
-
-
-def _trial_total(counts: Mapping[str, PhaseCounts]) -> int:
-    """Sum the trials of every phase that count toward its ``n_trials``.
-
-    :param Mapping[str, PhaseCounts] counts: Trial counts of each phase.
-    :return int: The counted trials of all the phases; interrupted ones are not among them.
-    """
-    return sum(item.counted for item in counts.values())
 
 
 def run_totals(counts: Mapping[str, PhaseCounts]) -> str:
@@ -872,22 +748,27 @@ def run_totals(counts: Mapping[str, PhaseCounts]) -> str:
     :param Mapping[str, PhaseCounts] counts: Trial counts of each phase the run executed.
     :return str: For example ``2 phases, 6 trials, 4 from a previous run``.
     """
+    trials = sum(item.counted for item in counts.values())
     earlier = sum(item.earlier for item in counts.values())
     return (
-        f"{plural(len(counts), 'phase')}, {plural(_trial_total(counts), 'trial')}, "
-        f"{earlier} from a previous run"
+        f"{plural(len(counts), 'phase')}, {plural(trials, 'trial')}, {earlier} from a previous run"
     )
 
 
 def nothing_to_run(
     *, elapsed: float, counts: Mapping[str, PhaseCounts], generation_id: str, next_command: str
-) -> NothingToRun:
+) -> Summary:
     """Build the closing block of a run that replayed a published result unchanged.
 
     :param float elapsed: Wall-clock seconds the engine took.
     :param Mapping[str, PhaseCounts] counts: Trial counts of each phase the run replayed.
     :param str generation_id: The generation that already publishes the winners.
     :param str next_command: The command that reads the result.
-    :return NothingToRun: The block to log.
+    :return Summary: The block to print: the sentence and the command, no phases.
     """
-    return NothingToRun(duration_text(elapsed), _trial_total(counts), generation_id, next_command)
+    trials = sum(item.counted for item in counts.values())
+    return Summary(
+        f"Finished in {duration_text(elapsed)}: nothing to run, {plural(trials, 'trial')} "
+        f"already finished, and generation {generation_id} already publishes these winners.",
+        next_command,
+    )

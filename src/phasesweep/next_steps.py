@@ -23,7 +23,7 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.run import TerminalReport
 from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING
-from phasesweep.run_report import NothingToRun, Summary, nothing_to_run, summary
+from phasesweep.run_report import Summary, nothing_to_run, summary
 from phasesweep.runtime.terminal import (
     command_line,
     display_path,
@@ -123,7 +123,7 @@ def closing_block(
     config_path: Path,
     settings: tuple[str, ...],
     from_phase: str | None,
-) -> Summary | NothingToRun:
+) -> Summary:
     """Build what a successful run closes with: its summary, or that it had nothing to run.
 
     :param Experiment config: The config that ran.
@@ -134,7 +134,7 @@ def closing_block(
     :param Path config_path: The config path as typed.
     :param tuple[str, ...] settings: The ``--set`` assignments as typed.
     :param str | None from_phase: The ``--from-phase`` value, if given.
-    :return Summary | NothingToRun: The block to print.
+    :return Summary: The block to print.
     """
     next_command = command_line("status", *config_arguments(config_path, settings), "--trials")
     if outcome.replayed_generation_id is not None:
