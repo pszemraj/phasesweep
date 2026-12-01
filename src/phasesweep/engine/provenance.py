@@ -227,22 +227,6 @@ def _checked_code_revision(commit: object, tree: object, dirty: object) -> CodeR
     return {"commit": commit, "tree": tree, "dirty": dirty}
 
 
-def _phase_config_fingerprint(phase_payload: JsonObject) -> str:
-    """Hash a phase's configured semantics independently of inherited winners.
-
-    This identifies phase-level config drift before execution. Winner fingerprints
-    also bind inherited effective overrides.
-
-    :param JsonObject phase_payload: The phase's configured semantic payload.
-    :return str: SHA-256 hex digest (64 characters) of the canonicalised payload.
-    """
-    payload = {
-        "fingerprint_schema_version": EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
-        **phase_payload,
-    }
-    return fingerprint_ops._semantic_payload_digest(payload)
-
-
 def _load_generation_experiment(artifact_root: Path, generation_id: str) -> Experiment:
     """Verify the producing configuration against its frozen reproducibility anchor.
 
@@ -352,7 +336,12 @@ def _write_generation_provenance(
         },
         "config_fingerprint": fingerprint_ops._experiment_semantic_fingerprint(experiment),
         "phase_config_fingerprints": [
-            {"name": phase["name"], "sha256": _phase_config_fingerprint(phase)}
+            {
+                "name": phase["name"],
+                "sha256": fingerprint_ops._semantic_payload_digest(
+                    {"fingerprint_schema_version": EXPERIMENT_FINGERPRINT_SCHEMA_VERSION, **phase}
+                ),
+            }
             for phase in fingerprint_ops._semantic_phase_plan(experiment.phases)
         ],
         "provenance": dict(sorted(experiment.provenance.items())),
