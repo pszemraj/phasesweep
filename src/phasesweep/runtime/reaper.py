@@ -1,10 +1,4 @@
-"""Process-group probes, termination, and stale trial cleanup.
-
-Reads kernel identity to decide whether a recorded PID or process group is still the
-one phasesweep launched, terminates groups SIGTERM -> grace -> SIGKILL, and
-cleans a stale trial's group only when the boot- and process-bound identity in
-``process_identity.json`` proves that signalling it cannot hit a reused PID.
-"""
+"""Process-group probes, termination, and stale trial cleanup."""
 
 from __future__ import annotations
 
@@ -80,9 +74,6 @@ def read_boot_id() -> str | None:
 def identity_from_earlier_boot(boot_id: str | None, current_boot_id: str | None) -> bool:
     """Return whether known, different boot IDs prove the recorded process gone.
 
-    Unknown IDs return ``False``. Cleanup callers must separately refuse signaling
-    when either boot identity is unknown.
-
     :param str | None boot_id: Boot identity recorded when the process launched.
     :param str | None current_boot_id: This boot's identity, from :func:`read_boot_id`.
     :return bool: Whether both boot ids are known and differ.
@@ -94,7 +85,7 @@ def is_pid_namespace(value: object) -> TypeGuard[str]:
     """Return whether ``value`` is a PID namespace as phasesweep records it.
 
     :param object value: Candidate namespace identity.
-    :return bool: Whether it is ``darwin`` or ``pid:[<inode>]@<PID 1 start time>``.
+    :return bool: Whether it is ``darwin`` or ``pid:[<inode>]@<start>``.
     """
     return isinstance(value, str) and (
         value == "darwin" or _PID_NAMESPACE_PATTERN.fullmatch(value) is not None
@@ -113,19 +104,10 @@ def _pid_namespace_link(pid_namespace: str) -> str:
 def read_pid_namespace() -> str | None:
     """Return the PID namespace this process's PID numbers belong to.
 
-    PID plus start time identifies a process only inside one PID namespace: the
-    same number can name an unrelated process elsewhere. ``/proc`` is
-    trustworthy for that only when it is this namespace's own procfs, which
-    ``/proc/self`` proves by naming this process's own PID; its ``/proc/1`` is
-    then this namespace's PID 1, whose start time keeps a reused inode from
-    naming a namespace that has ended.
+    ``/proc`` is trusted only when ``/proc/self`` names this process's own PID; the start time
+    of its PID 1 keeps a reused inode from naming a namespace that has ended.
 
-    macOS has one host PID space, named ``darwin`` to keep its microsecond
-    start times distinct from Linux clock ticks.
-
-    :return str | None: ``darwin``, ``pid:[<inode>]@<PID 1 start time>``, or ``None`` when
-        ``/proc`` is missing, unreadable, mounted from another PID namespace,
-        or hides this namespace's PID 1.
+    :return str | None: ``darwin``, ``pid:[<inode>]@<PID 1 start>``, or ``None`` when unreadable.
     """
     if sys.platform == "darwin":
         return "darwin"
@@ -145,8 +127,7 @@ def read_pid_namespace() -> str | None:
 def in_initial_pid_namespace() -> bool:
     """Return whether this process runs in the host's PID space.
 
-    :return bool: Whether this is macOS's host PID space or Linux's initial namespace;
-        ``False`` when the namespace is unreadable.
+    :return bool: Whether this is macOS's host space or Linux's initial namespace.
     """
     current = read_pid_namespace()
     return current == "darwin" or (
@@ -156,10 +137,6 @@ def in_initial_pid_namespace() -> bool:
 
 def same_pid_namespace(pid_namespace: str) -> bool:
     """Return whether PIDs recorded in ``pid_namespace`` can be probed from this process.
-
-    Both the inode and the start time of the namespace's PID 1 must match, so
-    a namespace that reuses an ended one's inode does not pass for it. An
-    unreadable namespace on this side never matches.
 
     :param str pid_namespace: Namespace recorded with the process identity.
     :return bool: Whether this process is in that namespace.
@@ -180,8 +157,7 @@ def ps_inspect_command(pids: str) -> str:
 def group_members_command(pgid: str) -> str:
     """Render the ``pgrep`` command that lists every live member of a process group.
 
-    A group outlives its leader while any child remains, and ``ps -p`` on the leader's PID
-    and the group number then prints nothing, so the group is listed by its number.
+    A group outlives its leader while any child remains, so it is listed by its number.
 
     :param str pgid: The recorded process group, or a placeholder for the reader to fill in.
     :return str: The command, in backticks, for a refusal's remedy.
@@ -192,14 +168,12 @@ def group_members_command(pgid: str) -> str:
 def recorded_process_check(identity_location: str, entry: str = "the entry file") -> str:
     """Word the manual check of a recorded trial process and the deletion it makes safe.
 
-    The recorded group number means something only where the sweep ran: from a host shell,
-    a number a container recorded names another group or none.
+    The recorded group number means something only where the sweep ran, so the step names
+    where to run the command.
 
-    :param str identity_location: Where the ``process_identity.json`` to read is, as a
-        path or a description of the directory holding it.
+    :param str identity_location: Path or description of where ``process_identity.json`` is.
     :param str entry: The registry entry to delete, as a path or ``the entry file``.
-    :return str: The step naming the file to read, where to run the command that lists
-        every member of the recorded process group, and the entry deletion that follows.
+    :return str: The step to read the group, list its members and then delete the entry.
     """
     return (
         f"Read pgid from {identity_location} and run {group_members_command('<pgid>')} on the "
@@ -212,16 +186,13 @@ def recorded_process_blocker(
 ) -> str | None:
     """Explain why recorded processes in another PID namespace cannot be proven gone.
 
-    Only the host's initial PID namespace can make this proof. Nested PID, group and
-    session IDs identify candidates; a matching or unreadable namespace blocks it.
-    Outer-level group matches also block it. Start times are not compared across time
-    namespaces. Processes that escaped their recorded group remain a blind spot.
+    Only the host's initial PID namespace can make this proof, and start times are not
+    compared across time namespaces. Processes that escaped their recorded group stay unseen.
 
     :param str pid_namespace: Namespace the processes were recorded in.
     :param Collection[int] pids: Recorded PIDs, numbered in that namespace.
     :param Collection[int] pgids: Recorded process groups, numbered in that namespace.
-    :return str | None: ``None`` when no candidate remains; otherwise a clause
-        naming what blocked the proof, including every blocking host PID.
+    :return str | None: ``None`` when no candidate remains, else a clause naming the blocker.
     """
     if read_pid_namespace() == "darwin":
         return "macOS cannot inspect processes recorded in a Linux PID namespace"
@@ -259,8 +230,7 @@ def _may_be_recorded_process(
     :param str link: ``ns/pid`` link text of the recorded namespace.
     :param Collection[int] pids: Recorded PIDs, numbered in that namespace.
     :param Collection[int] pgids: Recorded process groups, numbered in that namespace.
-    :return bool: Whether the entry is a candidate that its namespace link
-        cannot rule out. A process that exits mid-scan is not.
+    :return bool: Whether the entry is a candidate its namespace link cannot rule out.
     """
     try:
         status = (entry / "status").read_text(encoding="utf-8", errors="replace")
@@ -327,8 +297,7 @@ def read_proc_starttime(pid: int) -> int | None:
     """Read the kernel's start time of a process, which with its PID identifies it in one boot.
 
     :param int pid: The process ID to inspect.
-    :return int | None: Clock ticks on Linux, microseconds since the epoch on macOS, or
-        ``None`` when unreadable.
+    :return int | None: Clock ticks on Linux, epoch microseconds on macOS, or ``None``.
     """
     info = process_info(pid)
     return None if info is None else info.starttime
@@ -338,8 +307,7 @@ def is_pid_alive(pid: int) -> bool:
     """Check whether a PID exists.
 
     :param int pid: The process ID to probe via ``kill(pid, 0)``.
-    :return bool: ``True`` if the PID exists (or exists but is owned by another user);
-        ``False`` if the kernel reports ``ProcessLookupError``.
+    :return bool: Whether the PID exists, including when another user owns it.
     """
     try:
         os.kill(pid, 0)
@@ -368,9 +336,6 @@ def is_same_live_process(pid: int | None, saved_starttime: int | None) -> bool:
 def reap_child(pid: int) -> bool:
     """Best-effort non-blocking reap of one exited child.
 
-    Running processes, non-children and already-reaped children are unchanged.
-    A child exiting after this call waits for a later reap.
-
     :param int pid: PID of a runner this process spawned.
     :return bool: ``True`` when this call reaped ``pid``; ``False`` otherwise.
     """
@@ -390,9 +355,8 @@ def read_stale_process_identity(
 
     :param Path attempt_dir: Attempt directory containing ``process_identity.json``.
     :param str expected_attempt_id: Attempt identity stored on the Optuna trial.
-    :raises OSError: The identity record is missing or unreadable.
-    :raises ValueError: The identity record is malformed, partial, of an unsupported schema, or
-        belongs to another attempt.
+    :raises OSError: When the identity record is missing or unreadable.
+    :raises ValueError: When the record is malformed, partial, of another schema or attempt.
     :return StaleProcessIdentity: A complete, attempt-bound identity.
     """
     path = attempt_dir / PROCESS_IDENTITY_FILE
@@ -425,11 +389,9 @@ def read_stale_process_identity(
     def positive_int(field: str) -> int:
         """Validate and return one required positive-int identity field.
 
-        :param str field: Name of the top-level identity field to read from the payload and
-            validate; it also names the field in the error message.
-        :raises ValueError: The field is missing, not an ``int`` (or is a ``bool``), or not
-            strictly positive.
-        :return int: The field's value, a non-bool ``int`` greater than zero.
+        :param str field: Name of the identity field to read, also used in the error message.
+        :raises ValueError: When the field is missing, not a non-bool ``int``, or not positive.
+        :return int: The field's value.
         """
         value = payload.get(field)
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -476,7 +438,7 @@ def stale_trial_process_decision(identity: StaleProcessIdentity) -> StaleProcess
     """Decide whether a guardian owns cleanup or the recorded trial group needs it.
 
     :param StaleProcessIdentity identity: Attempt-bound durable process identity.
-    :raises ForeignPidNamespaceError: Another namespace's processes cannot be proven absent.
+    :raises ForeignPidNamespaceError: When another namespace's processes cannot be proven absent.
     :return StaleProcessDecision: Current action and the evidence supporting it.
     """
     current_boot_id = read_boot_id()
@@ -521,13 +483,10 @@ def cleanup_stale_trial_process(
     """Clean up a stale trial's processes as :func:`stale_trial_process_decision` decides.
 
     :param StaleProcessIdentity identity: Attempt-bound durable process identity.
-    :param Callable[[], None] | None before_signal: Check the caller's authority before any
-        signal to a guardian or trainer group.
-    :param Callable[[], None] | None before_terminate: Record recovery intent before
-        signalling a live group; raising prevents the signal.
-    :param Callable[[], bool] | None guardian_completed: Read the guardian's durable verdict
-        after it exits.
-    :raises ForeignPidNamespaceError: Another namespace's processes cannot be proven absent.
+    :param Callable[[], None] | None before_signal: Check the caller's authority before any signal.
+    :param Callable[[], None] | None before_terminate: Record intent before signalling a live group.
+    :param Callable[[], bool] | None guardian_completed: Read the guardian's verdict after it exits.
+    :raises ForeignPidNamespaceError: When another namespace's processes cannot be proven absent.
     :return bool: Whether cleanup is confirmed; unsafe identities remain untouched.
     """
     decision = stale_trial_process_decision(identity)
@@ -546,10 +505,10 @@ def cleanup_stale_trial_process(
 
 
 def _stale_guardian_state(identity: StaleProcessIdentity) -> Literal["alive", "gone", "unknown"]:
-    """Check the guardian's birth and session ownership in the verified namespace and boot.
+    """Check the guardian's birth and group ownership in the verified namespace and boot.
 
     :param StaleProcessIdentity identity: Identity recorded before the payload crossed.
-    :return str: Whether the recorded guardian lives, is gone, or cannot be verified.
+    :return Literal["alive", "gone", "unknown"]: Whether the guardian lives, is gone, or is unknown.
     """
     pid = identity.guardian_pid
     info = process_info(pid)
@@ -567,9 +526,8 @@ def _stale_guardian_state(identity: StaleProcessIdentity) -> Literal["alive", "g
 def _stop_stale_guardian(identity: StaleProcessIdentity) -> bool:
     """Ask the original guardian to settle and wait for its bounded cleanup window.
 
-    A pidfd pins the Linux signal target while its birth is rechecked. macOS uses the
-    native birth check immediately before signalling, as for its other recovered processes.
-    A guardian that vanishes during the request can still have finished its record.
+    A pidfd pins the Linux signal target while its birth is rechecked, so PID reuse cannot
+    redirect the signal.
 
     :param StaleProcessIdentity identity: The same-boot, same-namespace attempt identity.
     :return bool: Whether the guardian exited and its completion record can be examined.
@@ -619,7 +577,7 @@ def _apply_stale_process_decision(
 
     :param StaleProcessDecision decision: Current process evidence and signal target.
     :param float grace_seconds: SIGTERM grace before SIGKILL.
-    :param Callable[[], None] | None before_terminate: Persist recovery intent before sending a signal.
+    :param Callable[[], None] | None before_terminate: Persist intent before sending a signal.
     :return bool: Whether the group is confirmed gone.
     """
     log.warning("Stale process cleanup: %s.", decision.reason)
@@ -634,9 +592,8 @@ def _apply_stale_process_decision(
 def guardian_exit_timeout() -> float:
     """Return how long the controller waits for a guardian whose trainer root has exited.
 
-    Such a guardian ignores cancellation, waits out its helper settle, then gives survivors its
-    SIGTERM grace. Both the wait for a guardian's exit and the guarded shutdown window allow
-    this, read from the guardian's constants at each call.
+    Such a guardian ignores cancellation, waits out its helper settle, then gives survivors
+    its SIGTERM grace.
 
     :return float: The helper settle plus the SIGTERM grace plus the margin, in seconds.
     """
@@ -656,14 +613,9 @@ def _terminate_process_groups(
 ) -> dict[int, bool]:
     """Stop process groups, delegating each guarded group to its live guardian.
 
-    Every group gets SIGTERM, or its live guardian ``cancel_signal``, then one shared grace;
-    a group still alive without a live guardian then gets SIGKILL and a short confirmation
-    window, which grows to the rest of :func:`guardian_exit_timeout` while a guardian runs.
-
     :param tuple[int, ...] pgids: Target process groups.
     :param float grace_seconds: Shared wait before SIGKILL, in seconds.
-    :param Mapping[int, subprocess.Popen[bytes]] | None guardians: Each guarded group's
-        guardian, which records the cancellation and signals its trainer while it lives.
+    :param Mapping[int, subprocess.Popen[bytes]] | None guardians: Each guarded group's guardian.
     :param int cancel_signal: Signal a live guardian receives; it records how the attempt ended.
     :return dict[int, bool]: Per group, whether it and its guardian are confirmed gone.
     """
@@ -671,7 +623,7 @@ def _terminate_process_groups(
     guarded = dict(guardians or {})
 
     def group_alive(pgid: int) -> bool:
-        """Probe a group, first reaping it on macOS, where an owned zombie keeps it visible.
+        """Probe a group, reaping it first on macOS, where an owned zombie keeps it visible.
 
         :param int pgid: Process group to probe.
         :return bool: Whether a member may still run.
@@ -778,8 +730,7 @@ def kill_stale_group(
     """Terminate a stale group in this PID namespace, only when its identity is safe to signal.
 
     :param int | None pid: Recorded root PID.
-    :param int | None saved_starttime: Recorded root start time; without it nothing live is
-        signalled.
+    :param int | None saved_starttime: Recorded root start time; without it nothing is signalled.
     :param int | None pgid: Recorded process group.
     :param float grace_seconds: Seconds between SIGTERM and SIGKILL.
     :return bool: Whether the group is confirmed gone, or nothing needed cleaning.
@@ -794,8 +745,8 @@ def _stale_group_decision(
 ) -> StaleProcessDecision:
     """Resolve a signal target inside an already verified PID namespace.
 
-    The live root's own group is the target; once the root has exited or its PID is reused,
-    the recorded group is, unless a process of another birth now leads it.
+    The live root's own group is the target; once the root exited or its PID is reused, the
+    recorded group is, unless a process of another birth now leads it.
 
     :param int | None pid: Recorded process leader.
     :param int | None saved_starttime: Recorded leader birth time.
