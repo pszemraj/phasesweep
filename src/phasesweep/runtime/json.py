@@ -119,19 +119,19 @@ def float_or_none(value: object) -> float | None:
 
 
 def json_float(value: object, *, label: str) -> float:
-    """Require a JSON number and convert it to float with a keyed error message.
+    """Require what :func:`float_or_none` reads as a number.
 
     :param object value: JSON scalar value to coerce.
-    :param str label: Human-readable key or metric label for errors.
-    :raises ValueError: If ``value`` is not an integer or float, excluding booleans.
-    :return float: Coerced numeric value.
+    :param str label: Key or metric the value came from, for the message.
+    :raises ValueError: ``value`` is a boolean, not a number, or an integer a float cannot hold.
+    :return float: The value as a float.
     """
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"Value at {label!r} is not a JSON number: {value!r}")
-    try:
-        return float(value)
-    except OverflowError as exc:
-        raise ValueError(f"Value at {label!r} is outside the finite scalar range.") from exc
+    number = float_or_none(value)
+    if number is None:
+        raise ValueError(
+            f"Value at {label!r} ({type(value).__name__}) is not a number a float can hold."
+        )
+    return number
 
 
 def json_value(value: object) -> JsonValue:

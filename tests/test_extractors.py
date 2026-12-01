@@ -99,10 +99,10 @@ def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_pat
 def test_json_float_overflow_is_invalid_evidence(tmp_path):
     from phasesweep.runtime.json import json_float
 
-    with pytest.raises(ValueError, match="finite scalar range"):
+    with pytest.raises(ValueError, match="not a number a float can hold"):
         json_float(10**400, label="objective")
     (tmp_path / "result.json").write_text(json.dumps({"x": 10**400}))
-    with pytest.raises(ExtractorError, match="finite scalar range"):
+    with pytest.raises(ExtractorError, match="not a number a float can hold"):
         run_extractor(
             make_trial_context(tmp_path), JsonExtractor(type="json", path="result.json", key="x")
         )
@@ -1384,9 +1384,9 @@ def _assert_log_regex_provenance(
     [
         ("nope.json", "x", None, "not found"),
         ("result.json", "a.c", {"a": {"b": 1}}, "not found"),
-        ("result.json", "x", {"x": "abc"}, "not a JSON number"),
-        ("result.json", "x", {"x": "1.25"}, "not a JSON number"),
-        ("result.json", "x", {"x": True}, "not a JSON number"),
+        ("result.json", "x", {"x": "abc"}, r"\(str\) is not a number"),
+        ("result.json", "x", {"x": "1.25"}, r"\(str\) is not a number"),
+        ("result.json", "x", {"x": True}, r"\(bool\) is not a number"),
     ],
     ids=["missing_file", "missing_key", "non_numeric", "numeric_string", "boolean"],
 )
