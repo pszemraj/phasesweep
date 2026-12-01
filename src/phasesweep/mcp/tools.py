@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Literal, NoReturn
 
 from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
@@ -119,7 +119,7 @@ from phasesweep.mcp.snapshots import (
 )
 from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN, TOOL_LAUNCH_RUN
 from phasesweep.runtime.files import ensure_private_dir, open_private_text
-from phasesweep.runtime.json import JsonObject, JsonValue, json_object
+from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_text
 from phasesweep.runtime.process import fd_ready
 from phasesweep.runtime.reaper import (
     kill_stale_group,
@@ -303,22 +303,19 @@ _AwaitFacts = tuple[str, bool, tuple[tuple[str, bool, tuple[tuple[str, int], ...
 """Run state, recovery requirement, and each phase's winner presence and trial counts."""
 
 
-def _await_snapshot(
-    state: str,
-    recovery_required: bool,
-    status: StatusSnapshot,
-) -> _AwaitFacts:
+def _await_snapshot(run: JsonObject, status: StatusSnapshot) -> _AwaitFacts:
     """Reduce a status read to the comparable facts await_run watches.
 
-    :param str state: Derived run state at read time.
-    :param bool recovery_required: Whether the run needs operator recovery.
+    :param JsonObject run: Run state from :meth:`PhaseSweepMCP._run_payload`, whose
+        ``state`` is always a string and ``recovery_required`` a boolean.
     :param StatusSnapshot status: Live or frozen status of the run.
+    :raises ValueError: ``state`` is not a string, which ``_run_payload`` never writes.
     :return _AwaitFacts: Hashable snapshot of run state, recovery requirement,
         and per-phase winner presence and dense trial-state counts.
     """
     return (
-        state,
-        recovery_required,
+        json_text(run, "state"),
+        run["recovery_required"] is True,
         tuple(
             (phase.phase, phase.winner_present, tuple(sorted(phase.trials.items())))
             for phase in status.phases
@@ -547,22 +544,19 @@ class PhaseSweepMCP:
         *,
         limit: int = DEFAULT_LIST_LIMIT,
         cursor: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> JsonObject:
         """Return a path-free catalog page (ids, descriptions, phases, metric).
 
         :param int limit: Maximum catalog entries to return.
         :param str | None cursor: Optional pagination cursor returned by a prior call.
-        :return dict[str, Any]: Catalog page safe for the agent.
+        :return JsonObject: Catalog page safe for the agent.
         :raises McpToolError: If ``limit`` is outside ``1..MAX_LIST_LIMIT`` or the cursor is not a non-negative integer offset.
         """
         if limit < 1 or limit > MAX_LIST_LIMIT:
             raise McpToolError(f"limit must be between 1 and {MAX_LIST_LIMIT}")
         offset = _cursor_offset(cursor)
         registry, refusal = self._refresh_registry()
-        experiments = registry.summaries()
-        if refusal is not None:
-            for experiment in experiments:
-                experiment["capabilities"] = without_launch(experiment["capabilities"])
+        experiments = registry.summaries(launch_refused=refusal is not None)
         total_count = len(experiments)
         page = experiments[offset : offset + limit]
         next_offset = offset + len(page)
@@ -618,11 +612,11 @@ class PhaseSweepMCP:
             "notes": "",
         }
 
-    def validate(self, experiment_id: str) -> dict[str, Any]:
+    def validate(self, experiment_id: str) -> JsonObject:
         """Report an experiment's phase structure (never the command/env/storage).
 
         :param str experiment_id: Catalog experiment id to inspect.
-        :return dict[str, Any]: Path-free validation payload for the agent.
+        :return JsonObject: Path-free validation payload for the agent.
         :raises CatalogReloadRefusedError: If this experiment's config was edited
             but the catalog reread that would load it was refused.
         :raises ConfigChangedError: If the config changed after this call's reread.
@@ -631,13 +625,13 @@ class PhaseSweepMCP:
         reg = registry.get(experiment_id)
         self._current_config_bytes(reg, refusal)
         exp = reg.experiment
-        phases = [
+        phases: list[JsonValue] = [
             {
                 "name": p.name,
                 "n_trials": p.n_trials,
                 "sampler": p.sampler.type,
-                "inherits": p.inherits,
-                "search_space": sorted(p.search_space),  # keys only, not ranges
+                "inherits": list(p.inherits),
+                "search_space": list(sorted(p.search_space)),  # keys only, not ranges
                 # The count only: the repeat key and values are config-authored.
                 "repeats": None if p.repeats is None else len(p.repeats.values),
             }
@@ -646,18 +640,18 @@ class PhaseSweepMCP:
         return {
             "experiment_id": reg.id,
             "metric": reg.metric_payload,
-            "capabilities": (
+            "capabilities": dict(
                 reg.capabilities if refusal is None else without_launch(reg.capabilities)
             ),
             "phases": phases,
             "catalog_status": self._catalog_status(),
         }
 
-    def latest_run(self, experiment_id: str) -> dict[str, Any]:
+    def latest_run(self, experiment_id: str) -> JsonObject:
         """Return the newest durable MCP run for one catalog experiment.
 
         :param str experiment_id: Catalog id whose latest run should be resolved.
-        :return dict[str, Any]: Path-free result with one computed run or ``found=false``.
+        :return JsonObject: Path-free result with one computed run or ``found=false``.
         :raises UnknownExperimentError: If ``experiment_id`` is not cataloged.
         """
         # Only the id and the run store are needed, so an entry that failed to load still answers.
@@ -718,7 +712,7 @@ class PhaseSweepMCP:
             ),
         }
 
-    def status(self, run_id: str) -> dict[str, Any]:
+    def status(self, run_id: str) -> JsonObject:
         """Per-phase trial counts and winner presence plus the run process state.
 
         Reads are always scoped to one persisted ``run_id``. A live run reads
@@ -726,7 +720,7 @@ class PhaseSweepMCP:
         a terminal run reads its frozen result snapshot.
 
         :param str run_id: Detached run id returned by ``launch`` or ``latest_run``.
-        :return dict: Path-free status payload for the agent.
+        :return JsonObject: Path-free status payload for the agent.
         """
         # Config drift and visibility below compare against the reread catalog.
         self._serving_registry()
@@ -739,7 +733,7 @@ class PhaseSweepMCP:
         self,
         run_id: str,
         timeout_seconds: int = AWAIT_DEFAULT_TIMEOUT_SECONDS,
-    ) -> dict[str, Any]:
+    ) -> JsonObject:
         """Wait for terminal state, required recovery, a new phase winner or the clamped timeout.
 
         Read-only rechecks resolve durable state every ``AWAIT_RECHECK_SECONDS``. Reserve time
@@ -749,7 +743,7 @@ class PhaseSweepMCP:
         :param str run_id: Detached run id to wait on.
         :param int timeout_seconds: Requested wait, clamped to
             [``AWAIT_MIN_TIMEOUT_SECONDS``, ``AWAIT_MAX_TIMEOUT_SECONDS``].
-        :return dict[str, Any]: ``status`` payload plus ``changed`` and
+        :return JsonObject: ``status`` payload plus ``changed`` and
             ``reason`` (``recovery_required`` / ``terminal`` /
             ``phase_completed`` / ``timeout``).
         """
@@ -767,7 +761,7 @@ class PhaseSweepMCP:
                 run_id=run_id,
             )
             read_seconds = time.monotonic() - read_started
-            snapshot = _await_snapshot(run["state"], run["recovery_required"], status)
+            snapshot = _await_snapshot(run, status)
             if baseline is None:
                 baseline = snapshot
             if run["recovery_required"]:
@@ -801,7 +795,7 @@ class PhaseSweepMCP:
     ) -> tuple[
         str,
         StatusSnapshot,
-        dict[str, Any],
+        JsonObject,
         RunHandle,
         ResultSource,
         dict[str, int] | None,
@@ -1006,23 +1000,23 @@ class PhaseSweepMCP:
         self,
         target_id: str,
         status: StatusSnapshot,
-        run: dict[str, Any],
+        run: JsonObject,
         handle: RunHandle,
         result_source: ResultSource,
         tracking_delivery: dict[str, int] | None,
-    ) -> dict[str, Any]:
+    ) -> JsonObject:
         """Build the common path-free response for status and await_run.
 
         :param str target_id: Experiment id represented by ``status``.
         :param StatusSnapshot status: Live or frozen status.
-        :param dict[str, Any] run: Derived detached-run state.
+        :param JsonObject run: Derived detached-run state from :meth:`_run_payload`.
         :param RunHandle handle: Already-resolved detached-run handle.
         :param ResultSource result_source: Current shared state or frozen run snapshot.
         :param dict[str, int] | None tracking_delivery: The run's MLflow delivery counts, or
             ``None`` without MLflow.
-        :return dict[str, Any]: Agent-safe status response.
+        :return JsonObject: Agent-safe status response.
         """
-        elapsed_seconds = _run_elapsed_seconds(self._runs, handle, run["state"])
+        elapsed_seconds = _run_elapsed_seconds(self._runs, handle, json_text(run, "state"))
         result = status_payload(
             target_id,
             status,
@@ -1055,13 +1049,13 @@ class PhaseSweepMCP:
             log.info("invalid config snapshot for run=%s: %s", handle.run_id, exc)
             raise RunSnapshotUnavailableError(handle.run_id) from None
 
-    def winners(self, run_id: str) -> dict[str, Any]:
+    def winners(self, run_id: str) -> JsonObject:
         """Return winning sampled hyperparameters under the run's visibility policy.
 
         Use the run's saved config for live results and its frozen snapshot after termination.
 
         :param str run_id: Detached run id whose snapshot should be read.
-        :return dict[str, Any]: Path-free winners payload for the agent.
+        :return JsonObject: Path-free winners payload for the agent.
         """
         # Config drift and visibility below compare against the reread catalog.
         self._serving_registry()

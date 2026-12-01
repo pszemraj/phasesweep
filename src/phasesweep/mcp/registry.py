@@ -19,7 +19,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
@@ -55,7 +55,7 @@ from phasesweep.runtime.files import (
     file_sha256,
     require_supported_runtime,
 )
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.reaper import read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.terminal import command_line, shell_word
 
@@ -795,18 +795,23 @@ class Registry:
         """
         return experiment_id in self._cancellable_failed_ids
 
-    def summaries(self) -> list[dict[str, Any]]:
+    def summaries(self, *, launch_refused: bool = False) -> list[JsonValue]:
         """Path-free catalog listing for ``list_experiments``.
 
-        :return list[dict[str, Any]]: Agent-visible summaries without paths, commands, storage URLs, or env values.
+        :param bool launch_refused: The server refuses every launch, so no entry offers one,
+            defaults to False.
+        :return list[JsonValue]: Agent-visible summary objects without paths, commands,
+            storage URLs, or env values.
         """
         return [
             {
                 "id": item.id,
                 "description": item.description,
-                "phases": item.phase_names,
+                "phases": list(item.phase_names),
                 "metric": item.metric_payload,
-                "capabilities": item.capabilities,
+                "capabilities": dict(
+                    without_launch(item.capabilities) if launch_refused else item.capabilities
+                ),
             }
             for item in self._items.values()
         ]
