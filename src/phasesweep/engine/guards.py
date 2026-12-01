@@ -191,8 +191,8 @@ def _preflight_existing_studies(
                     recovered_attempts=recovered_terminal_attempts,
                 )
             finally:
+                report.recovered_attempt_ids.update(recovered_terminal_attempts)
                 report.record_generations(recovered_terminal_attempts)
-            report.recovered_attempt_ids.update(recovered_terminal_attempts)
             for attempt_id in recovered_terminal_attempts:
                 _retire_active_attempt(experiment, attempt_id)
             reaped_attempts: dict[str, _AttemptRecord] = {}

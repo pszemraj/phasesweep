@@ -456,11 +456,11 @@ def test_mixed_preflight_errors_keep_cleanup_uncertainty_actionable(
     assert exc_info.value.action is OperatorAction.INSPECT_LOGS
 
 
+@pytest.mark.parametrize("stage", ["_reap_stale_trials", "_recover_cleanup_uncertain_trials"])
 def test_preflight_keeps_attempts_reaped_before_a_later_refusal(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
 ) -> None:
-    """Attempts already failed before a later trial refuses stay in the cleanup report."""
+    """Attempts either recovery stage settled before a later trial refuses stay in the cleanup report."""
     experiment = make_experiment(workdir=tmp_path / "runs")
     phase_name = experiment.phases[0].name
     studies = {phase_name: optuna.create_study(study_name=phase_name, direction="minimize")}
@@ -491,7 +491,7 @@ def test_preflight_keeps_attempts_reaped_before_a_later_refusal(
         )
         raise ProcessCleanupUncertainError("a later trial's cleanup is uncertain")
 
-    monkeypatch.setattr("phasesweep.engine.guards._reap_stale_trials", reap_one_then_refuse)
+    monkeypatch.setattr(f"phasesweep.engine.guards.{stage}", reap_one_then_refuse)
     report = _PreflightCleanupReport()
 
     with pytest.raises(ProcessCleanupUncertainError, match="cleanup is uncertain"):
