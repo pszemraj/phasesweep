@@ -1,9 +1,4 @@
-"""Format override dictionaries into the shape the trial command expects.
-
-Placeholder values are shell-quoted via shlex.quote, or the quoting a caller
-passes, except the integer {trial_id} and {overrides}, a sequence of
-individually shell-quoted tokens.
-"""
+"""Format override dictionaries into the shape the trial command expects."""
 
 from __future__ import annotations
 
@@ -139,10 +134,9 @@ def format_cli_overrides(
 
     :param Mapping[str, object] overrides: Scalar/list values keyed by dotted parameter names.
     :param _CliOverrideFormat fmt: ``argparse`` prefixes keys with ``--``; Hydra uses bare keys.
-    :param Callable[[str], str] quote: Quotes one token for the shell, defaults to the POSIX
-        quoting ``/bin/sh`` reads.
+    :param Callable[[str], str] quote: Quotes one token for the shell, defaults to POSIX quoting.
     :return str: Space-separated ``key=value`` tokens sorted by key.
-    :raises TypeError: A value has no faithful representation in the selected grammar.
+    :raises TypeError: when a value has no faithful form in the selected grammar.
     """
     prefix = "--" if fmt == "argparse" else ""
     return " ".join(
@@ -156,7 +150,7 @@ def _validate_file_config_value(payload: object, *, position: str) -> None:
 
     :param object payload: Trainer configuration subtree to validate as finite JSON values.
     :param str position: Root label prepended to the failing value's nested path.
-    :raises ValueError: A value is non-finite, recursive, has a non-string key, or is outside the JSON domain.
+    :raises ValueError: when a value is non-finite, recursive, or not JSON, or a key is not text.
     """
     try:
         _FILE_CONFIG_VALUE.validate_python(payload)
@@ -194,7 +188,7 @@ def dump_overrides_json(payload: JsonValue) -> str:
 
     :param JsonValue payload: JSON-compatible scalar, list, or string-keyed mapping.
     :return str: Deterministic JSON text.
-    :raises ValueError: A value is non-finite, recursive, or outside the strict JSON domain.
+    :raises ValueError: when a value is non-finite, recursive, or outside the strict JSON domain.
     """
     _validate_file_config_value(payload, position="JSON overrides")
     return encode_overrides_json(payload)
@@ -205,8 +199,8 @@ def encode_overrides_json(payload: object) -> str:
 
     :param object payload: Values accepted by the JSON encoder.
     :return str: Sorted, two-space-indented JSON without a trailing newline.
-    :raises TypeError: A value cannot be JSON-encoded.
-    :raises ValueError: A value is non-finite or recursive.
+    :raises TypeError: when a value cannot be JSON-encoded.
+    :raises ValueError: when a value is non-finite or recursive.
     """
     return json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
 
@@ -219,13 +213,10 @@ def compose_trainer_config(
 ) -> dict[str, JsonValue]:
     """Apply dotted overrides to a deep copy of the trainer configuration.
 
-    Create missing mappings and replace the exact leaf, including mapping or list
-    values. Expand placeholders in base strings before applying literal overrides.
-
     :param dict[str, JsonValue] trainer_config: Operator-authored base trainer config.
     :param dict[str, JsonValue] overrides: Composed inherited, fixed, and sampled values.
     :param dict[str, str] | None substitutions: Runtime placeholder replacements.
-    :raises ValueError: An override path must descend through a non-mapping value.
+    :raises ValueError: when an override path descends through a non-mapping value.
     :return dict[str, JsonValue]: Deep-copied complete configuration for one trial.
     """
     base = trainer_config
@@ -260,9 +251,7 @@ def _substitute_trainer_config_placeholders(
 ) -> JsonValue:
     """Expand PhaseSweep runtime placeholders inside trainer-config strings.
 
-    Each source string is scanned once so placeholder-like text inside a real
-    replacement value (for example, a workdir containing ``{phase}``) remains
-    literal instead of being substituted again.
+    Each string is scanned once, so placeholder-like text inside a replacement stays literal.
 
     :param JsonValue value: Configuration subtree to copy and expand.
     :param dict[str, str] substitutions: Literal placeholder-to-value mapping.
@@ -286,13 +275,9 @@ def _substitute_trainer_config_placeholders(
 def flatten_trainer_config(mapping: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """Flatten nested mappings into dotted keys for a command-line wire.
 
-    Lists and scalars are leaves. An empty mapping stays a leaf so the CLI
-    renderer refuses it with its usual message.
-
     :param Mapping[str, JsonValue] mapping: Trainer configuration, possibly nested.
-    :raises TypeError: A mapping key is not a string.
-    :raises ValueError: Two paths flatten to one dotted key, as a literal
-        ``"a.b"`` key does beside a nested ``a: {b: ...}``.
+    :raises TypeError: when a mapping key is not a string.
+    :raises ValueError: when two paths flatten to one dotted key.
     :return dict[str, JsonValue]: Dotted key to leaf value, in traversal order.
     """
     flat: dict[str, JsonValue] = {}
@@ -326,16 +311,11 @@ def compose_trainer_input(
 ) -> str | dict[str, JsonValue]:
     """Compose trainer input without writing files.
 
-    File modes return serialized text. CLI modes return flattened values for rendering.
-    An empty CLI base preserves supported tuple values.
-    Placeholders expand only in base strings, before overrides apply.
-
     :param dict[str, JsonValue] trainer_config: Base trainer configuration.
     :param dict[str, JsonValue] overrides: Fully composed trial overrides.
     :param str fmt: One of the four supported override formats.
     :param dict[str, str] | None substitutions: Runtime placeholder replacements.
-    :raises ValueError: The format is unknown, configuration paths collide, or
-        a file value is outside the finite JSON domain.
+    :raises ValueError: when the format is unknown, paths collide, or a value is not finite JSON.
     :return str | dict[str, JsonValue]: Deterministic file text, or merged CLI values.
     """
     if fmt not in ("yaml_file", "json_file", "argparse", "hydra"):
@@ -392,32 +372,18 @@ def render_command(
 ) -> str:
     """Render the trial command with shell-quoted path substitutions.
 
-    Never write input files. A supplied ``materialized_input_path`` is reused exactly;
-    otherwise compose input for preview or validation without filesystem writes.
-
-    :param str template: The user's ``trial_command`` template with ``{...}`` placeholders.
-        Supported keys: ``config_path``, ``overrides``, ``overrides_path``, ``trial_dir``,
-        ``trial_id``, ``phase``, ``run_name``.
+    :param str template: The ``trial_command`` template with ``{...}`` placeholders.
     :param JsonObject overrides: The composed overrides for this trial.
     :param str fmt: One of ``yaml_file``, ``argparse``, ``hydra``, or ``json_file``.
     :param Path trial_dir: Per-trial directory used for ``{trial_dir}``.
     :param int trial_id: Numeric trial number, used for ``{trial_id}``.
     :param str phase: Phase name, used for ``{phase}``.
-    :param str run_name: Composite ``<experiment>-<phase>-<trial_id>-<attempt_id>`` identifier
-        used for ``{run_name}``.
-    :param JsonObject | None trainer_config: Base trainer configuration embedded in the
-        PhaseSweep YAML. Every format composes the overrides into it; strings in it expand the
-        runtime placeholders (``{trial_dir}``, ``{trial_id}``, ``{phase}``, ``{run_name}``).
-    :param Path | None materialized_input_path: Exact generated input already written by the
-        launch path. When supplied for a file mode, command rendering uses this path without
-        serializing or rewriting the input.
-    :param Callable[[str], str] quote: Quotes each substituted word, defaults to the POSIX
-        quoting the ``/bin/sh`` that runs a trial reads. A command shown for pasting passes
-        :func:`phasesweep.runtime.terminal.shell_word`, which keeps it on one line.
-    :raises ValueError: ``fmt`` is not one of the four supported formats, or a dotted override
-        cannot be composed into ``trainer_config``.
-    :raises TypeError: A configured value cannot be represented by the selected command or
-        generated-file format.
+    :param str run_name: Attempt-specific run name, used for ``{run_name}``.
+    :param JsonObject | None trainer_config: Base trainer configuration, placeholders expanded.
+    :param Path | None materialized_input_path: Input file already written, reused as is.
+    :param Callable[[str], str] quote: Quotes each substituted word, defaults to POSIX quoting.
+    :raises ValueError: when ``fmt`` is unsupported or an override cannot be composed.
+    :raises TypeError: when a value cannot be represented in the selected format.
     :return str: The fully rendered, shell-ready command string.
     """
     config_path = ""
