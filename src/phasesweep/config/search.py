@@ -462,47 +462,6 @@ def retry_target_ceiling(phase: Phase, *, finished: int, measured: int) -> int |
     return finished + grid_cardinality(phase) - measured
 
 
-def fixed_configuration_target_refusal(
-    phase: Phase, *, finished: int, measured: int
-) -> tuple[str, str] | None:
-    """Refuse extra measurements of an already completed fixed configuration.
-
-    A COMPLETE result closes a fixed configuration, whether it was feasible or not.
-    Without one, the target may allow one attempt beyond its finished failures
-    (:func:`retry_target_ceiling`). Interrupted reruns do not count. Sampled
-    phases are unrestricted here.
-
-    :param Phase phase: Phase whose ``n_trials`` is checked.
-    :param int finished: Finished attempts its study already holds, interrupted
-        ones left out, zero when the study does not exist yet.
-    :param int measured: Draws that have a COMPLETE attempt, feasible or not.
-    :return tuple[str, str] | None: Refusal diagnosis and remedy, or ``None`` when the target is allowed.
-    """
-    if phase_draws(phase):
-        return None
-    name, target = phase.name, phase.n_trials
-    ceiling = retry_target_ceiling(phase, finished=finished, measured=measured)
-    if ceiling is None or target <= ceiling:
-        return None
-    if measured >= 1:
-        return (
-            f"Phase {name!r} is a fixed configuration that already has a COMPLETE or "
-            f"INFEASIBLE trial; n_trials={target} would run the same configuration again.",
-            f"Keep n_trials at {finished}.",
-        )
-    if finished == 0:
-        return (
-            f"Phase {name!r}: n_trials={target} with an empty search_space would run {target} "
-            "identical trials.",
-            "Use n_trials: 1.",
-        )
-    return (
-        f"Phase {name!r} is a fixed configuration with {plural(finished, 'failed attempt')} and "
-        "no completed one; raising n_trials retries it one attempt at a time.",
-        f"Use n_trials at most {finished + 1}, not {target}.",
-    )
-
-
 def grid_cardinality(phase: Phase) -> int:
     """Return the validated grid size, including its repeat axis.
 
@@ -527,38 +486,60 @@ def _repeat_note(phase: Phase, cardinality: int) -> str:
     return f" ({cardinality // repeats} configurations x {repeats} repeats)"
 
 
-def grid_target_refusal(phase: Phase, *, finished: int, measured: int) -> tuple[str, str] | None:
-    """Refuse a grid target above the ceiling :func:`retry_target_ceiling` allows.
+def trial_target_refusal(phase: Phase, *, finished: int, measured: int) -> tuple[str, str] | None:
+    """Refuse a fixed-configuration or grid target above :func:`retry_target_ceiling`.
 
-    Finished failures remain spent. Raising the target may retry each failed
-    cell once, or visit an unvisited cell; a completed cell is closed even if
-    its metric was infeasible. With nothing finished there are no failures to count or retry,
-    so the diagnosis says only that the target exceeds the grid's cells. A grid that gained
-    values continues its study, and its ceiling counts the new cells.
+    Finished failures remain spent, and interrupted reruns do not count. A COMPLETE result
+    closes a fixed configuration, or a grid cell, whether it was feasible or not; without one
+    the target may allow one more attempt. A grid that gained values continues its study, and
+    its ceiling counts the new cells. With nothing finished there are no failures to count or
+    retry, so the diagnosis says only that the target exceeds the configurations there are.
+    Other sampled phases are unrestricted.
 
-    :param Phase phase: Phase whose target is checked.
-    :param int finished: Finished attempts, excluding interruptions.
-    :param int measured: Grid cells whose trial is COMPLETE, in bounds or not.
-    :return tuple[str, str] | None: Refusal diagnosis and remedy when the target exceeds the available cells.
+    :param Phase phase: Phase whose ``n_trials`` is checked.
+    :param int finished: Finished attempts its study already holds, interrupted
+        ones left out, zero when the study does not exist yet.
+    :param int measured: Draws that have a COMPLETE attempt, feasible or not.
+    :return tuple[str, str] | None: Refusal diagnosis and remedy, or ``None`` when the target
+        is allowed.
     """
-    maximum = retry_target_ceiling(phase, finished=finished, measured=measured)
-    if phase.sampler.type != "grid" or maximum is None or phase.n_trials <= maximum:
+    ceiling = retry_target_ceiling(phase, finished=finished, measured=measured)
+    name, target = phase.name, phase.n_trials
+    if ceiling is None or target <= ceiling:
         return None
-    cardinality = grid_cardinality(phase)
-    repeat_note = _repeat_note(phase, cardinality)
-    remedy = f"Set phases[{phase.name}].n_trials to at most {maximum}."
-    if finished == 0:
+    if phase_draws(phase):
+        cardinality = grid_cardinality(phase)
+        repeat_note = _repeat_note(phase, cardinality)
+        remedy = f"Set phases[{name}].n_trials to at most {ceiling}."
+        if finished == 0:
+            return (
+                f"Phase {name!r}: n_trials={target} exceeds the grid cardinality "
+                f"{cardinality}{repeat_note}.",
+                remedy,
+            )
         return (
-            f"Phase {phase.name!r}: n_trials={phase.n_trials} exceeds the grid cardinality "
-            f"{cardinality}{repeat_note}.",
+            f"Phase {name!r}: n_trials={target} exceeds the grid's available "
+            f"attempts: {plural(finished, 'finished attempt')} and "
+            f"{plural(measured, 'COMPLETE or INFEASIBLE cell')} "
+            f"in a {cardinality}-cell grid{repeat_note} allow at most {ceiling}.",
             remedy,
         )
+    if measured >= 1:
+        return (
+            f"Phase {name!r} is a fixed configuration that already has a COMPLETE or "
+            f"INFEASIBLE trial; n_trials={target} would run the same configuration again.",
+            f"Keep n_trials at {finished}.",
+        )
+    if finished == 0:
+        return (
+            f"Phase {name!r}: n_trials={target} with an empty search_space would run {target} "
+            "identical trials.",
+            "Use n_trials: 1.",
+        )
     return (
-        f"Phase {phase.name!r}: n_trials={phase.n_trials} exceeds the grid's available "
-        f"attempts: {plural(finished, 'finished attempt')} and "
-        f"{plural(measured, 'COMPLETE or INFEASIBLE cell')} "
-        f"in a {cardinality}-cell grid{repeat_note} allow at most {maximum}.",
-        remedy,
+        f"Phase {name!r} is a fixed configuration with {plural(finished, 'failed attempt')} and "
+        "no completed one; raising n_trials retries it one attempt at a time.",
+        f"Use n_trials at most {finished + 1}, not {target}.",
     )
 
 
@@ -566,18 +547,20 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool = False) ->
     """Validate sampler compatibility and the concrete trial target at config load.
 
     Grid counts include the repeat axis, float rounding, step fidelity, bounds,
-    and the cardinality cap without materializing values. Fixed configurations
-    instead use :func:`fixed_configuration_target_refusal`.
+    and the cardinality cap without materializing values. A fresh in-memory study has
+    no failures to retry, so its fixed configuration or grid target is checked here
+    with :func:`trial_target_refusal`.
 
     :param Phase phase: Phase whose sampler and search space are checked together.
-    :param bool persistent: Whether recorded failed cells can justify grid retries.
+    :param bool persistent: Whether recorded failed attempts can justify retries.
     :raises ValueError: If ``allow_partial_grid`` is set with a non-grid sampler
         or with ``repeats``, if ``repeats`` is set without grid or seeded random
         or with a trial count that does not cover every repeat, if the CMA-ES
         sampler is paired with categorical params or the ``cmaes`` package is
         not importable, if the grid sampler cannot enumerate a parameter
-        (raised by :func:`_grid_value_counts`), or if ``n_trials`` exceeds the
-        grid cardinality on in-memory storage or is below it without
+        (raised by :func:`_grid_value_counts`), if ``n_trials`` exceeds one
+        trial for a fixed configuration or the grid cardinality on in-memory
+        storage, or if it is below the grid cardinality without
         ``allow_partial_grid``. Persistent upper targets are checked against
         the recorded attempts at launch.
     """
@@ -610,13 +593,11 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool = False) ->
                 "'cmaes' package, which is not installed. Install it with `pip install cmaes`."
             ) from exc
 
+    if not persistent and (refusal := trial_target_refusal(phase, finished=0, measured=0)):
+        raise ValueError(" ".join(refusal))
     if sampler_type == "grid" and phase_draws(phase):
         cardinality = grid_cardinality(phase)
         repeat_note = _repeat_note(phase, cardinality)
-        if not persistent:
-            refusal = grid_target_refusal(phase, finished=0, measured=0)
-            if refusal is not None:
-                raise ValueError(" ".join(refusal))
         if not phase.allow_partial_grid and phase.n_trials < cardinality:
             remedy = (
                 "increase n_trials or set allow_partial_grid: true."

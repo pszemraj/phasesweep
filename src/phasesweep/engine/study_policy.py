@@ -15,11 +15,10 @@ import optuna
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
-    fixed_configuration_target_refusal,
     grid_cardinality,
-    grid_target_refusal,
     phase_draws,
     retry_target_ceiling,
+    trial_target_refusal,
 )
 from phasesweep.engine.attempts import _cleanup_uncertain_trials
 from phasesweep.engine.bounds import bound_violations, recorded_constraints
@@ -864,13 +863,11 @@ def _validate_fixed_configuration_target(
     :raises TrialTargetRefusedError: The fixed configuration asks for more
         attempts than it may retry; the message names the largest allowed target.
     """
-    refusal = fixed_configuration_target_refusal(phase, finished=finished, measured=measured)
-    # A completed fixed configuration's remedy already names its one target.
-    bounded = refusal is None or measured == 0
-    if refusal is None:
-        refusal = grid_target_refusal(phase, finished=finished, measured=measured)
+    refusal = trial_target_refusal(phase, finished=finished, measured=measured)
     if refusal is not None:
         message, remediation = refusal
+        # A completed fixed configuration's remedy already names its one target.
+        bounded = phase_draws(phase) or measured == 0
         if (
             bounded
             and retry_target_ceiling(phase, finished=finished, measured=measured) == accepted

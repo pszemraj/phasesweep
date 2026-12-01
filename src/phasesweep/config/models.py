@@ -39,7 +39,6 @@ from phasesweep.config.search import (
     SearchParam,
     _placeholder_values_for,
     _validate_sampler_search_space,
-    fixed_configuration_target_refusal,
     phase_draws,
     sampler_capability_line,
     sampler_search_space,
@@ -1486,7 +1485,6 @@ class Experiment(_Frozen):
 
             _validate_sampler_search_space(phase, persistent=self.persistent)
             _validate_persistent_sampler_seed(self, phase)
-            _validate_in_memory_fixed_target(self, phase)
             _validate_cli_override_values(self, phase)
             _validate_trial_command_template(self, phase, frozenset(inherited_origins))
             from phasesweep.evidence.mlflow import compile_query
@@ -1589,24 +1587,6 @@ def _validate_persistent_sampler_seed(experiment: Experiment, phase: Phase) -> N
             "requires an explicit sampler.seed. Add an integer `seed` to the phase's sampler "
             "block."
         )
-
-
-def _validate_in_memory_fixed_target(experiment: Experiment, phase: Phase) -> None:
-    """Require one trial for a fixed configuration on in-memory storage.
-
-    A fresh study has no failures to retry. Persistent retry targets are checked
-    against the existing study at launch.
-
-    :param Experiment experiment: Experiment whose storage decides whether it is persistent.
-    :param Phase phase: Phase whose trial target is checked.
-    :raises ValueError: The experiment is in-memory and the phase, a fixed
-        configuration, asks for more than one trial.
-    """
-    if experiment.persistent:
-        return
-    refusal = fixed_configuration_target_refusal(phase, finished=0, measured=0)
-    if refusal is not None:
-        raise ValueError(" ".join(refusal))
 
 
 def _validate_cli_override_values(experiment: Experiment, phase: Phase) -> None:

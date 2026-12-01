@@ -20,7 +20,7 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.cli import _operational_error_text
 from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Experiment, Metric, Phase
-from phasesweep.config.search import IntParam, Sampler, fixed_configuration_target_refusal
+from phasesweep.config.search import IntParam, Sampler, trial_target_refusal
 from phasesweep.engine.errors import TrialTargetRefusedError
 from phasesweep.engine.fingerprints import _fresh_identity, _stamp_identity
 from phasesweep.engine.preview import validate_trial_targets
@@ -478,7 +478,7 @@ def test_fixed_configuration_target_rule(
 ) -> None:
     """The whole rule in one table: F failures allow F + 1, and a COMPLETE trial closes it."""
     phase = Phase(name="p", n_trials=n_trials, fixed_overrides={"x": 1})
-    message = fixed_configuration_target_refusal(phase, finished=finished, measured=measured)
+    message = trial_target_refusal(phase, finished=finished, measured=measured)
     if refusal is None:
         assert message is None
     else:
