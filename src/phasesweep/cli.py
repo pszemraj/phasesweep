@@ -281,7 +281,7 @@ class _StandardStreamFile(io.FileIO):
     Text for a gone reader is dropped as if written, so the command carries on, no text stays
     buffered for interpreter shutdown to fail on (which would turn any exit status into 120),
     and Click's own handling of a broken pipe, which ends a command with status 1, is never
-    reached. Any other write error, such as a full disk, is raised once, so the command ends
+    reached. Every other write error, such as a full disk, is raised once, so the command ends
     with it as an operational error and status 1; the stream then drops what it is given, so
     the flush at interpreter exit neither reports the lost text again nor changes that status.
     """

@@ -213,7 +213,7 @@ def shell_word(word: str) -> str:
 
     A word holding a control character, such as a newline, takes ANSI-C quoting (``$'...'``),
     which bash and zsh read: printed with its newline, the word's later lines would be indented
-    and wrapped like prose, and the pasted command would pass different text. Any other word
+    and wrapped like prose, and the pasted command would pass different text. Every other word
     takes :func:`shlex.quote`.
 
     :param str word: One argument, exactly as the program should receive it.

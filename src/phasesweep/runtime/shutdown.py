@@ -270,7 +270,7 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
             # Avoid reacquiring locks held by the interrupted critical section.
             _deferred_shutdown_signum = signum
             return
-        # Any recorded-but-unserviced signal is superseded by this invocation.
+        # This invocation supersedes every recorded-but-unserviced signal.
         _deferred_shutdown_signum = None
         _servicing_signum = signum
         for waker in _shutdown_wakers:

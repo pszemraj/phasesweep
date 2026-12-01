@@ -384,7 +384,7 @@ def _survivorship(
     a slot (:func:`phasesweep.engine.repeats.configuration_slot`). It is ranked when selection
     ranked one of its trials; infeasible when a slot was measured outside a bound or
     constraint; failed when a slot's attempts all failed, with nothing measured and no rerun
-    pending for it. Any other configuration is still waiting for an attempt, which only a
+    pending for it. Every other configuration is still waiting for an attempt, which only a
     phase cut short by an accepted timeout leaves, and the winner's completion record reports
     that shortfall instead. A grid never leaves a cell unreached under a target that covers
     it, because it retries a failed cell only once every cell is drawn

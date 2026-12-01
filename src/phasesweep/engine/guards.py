@@ -104,7 +104,7 @@ def _reconcile_existing_studies(
     try:
         claimed = claim_ledger(validate_ledger(experiment), from_phase=from_phase)
     except Exception as exc:
-        # Any discovery failure (including unreadable or conflicting roots)
+        # Every discovery failure (including unreadable or conflicting roots)
         # aborts before the attempt registry can be inspected, so cleanup
         # cannot be reported as confirmed. Post-reap validation is separate.
         cleanup_report.mark_uncertain(exc)
@@ -294,7 +294,7 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     :raises StudyStorageUnavailableError: Every collected refusal is one.
     :raises TrialTargetRefusedError: Every collected refusal is one.
     :raises LaunchEnvironmentError: Every collected refusal is one.
-    :raises ProcessCleanupUncertainError: Any collected refusal is one.
+    :raises ProcessCleanupUncertainError: Every collected refusal is one.
     :raises PhaseSweepError: The collected refusals are expected but of mixed kinds.
     :raises RuntimeError: At least one collected error is an unexpected
         implementation failure that must retain traceback reporting.
