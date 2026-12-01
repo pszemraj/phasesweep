@@ -12,7 +12,6 @@ block selection, publication, or top-ups.
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Literal, NotRequired, TypeAlias, TypedDict, get_args
 
@@ -490,24 +489,10 @@ def _code_revision_check(
         trial_generations = dict.fromkeys((*earlier, str(trial.user_attrs[GENERATION_ID_ATTR])))
         for generation in trial_generations:
             members.setdefault(generation, []).append(trial.number)
-    generations: list[GenerationRevision] = []
-    for generation_id, numbers in members.items():
-        read = read_revision(generation_id)
-        commit, tree, dirty = (
-            (None, None, None)
-            if isinstance(read, str)
-            else (read["commit"], read["tree"], read["dirty"])
-        )
-        generations.append(
-            {
-                "generation_id": generation_id,
-                "record": read if isinstance(read, str) else "recorded",
-                "commit": commit,
-                "tree": tree,
-                "dirty": dirty,
-                "trials": numbers,
-            }
-        )
+    generations = [
+        _generation_entry(generation_id, read_revision(generation_id), numbers)
+        for generation_id, numbers in members.items()
+    ]
     if len(generations) > 1 and all(entry["record"] == "unknown" for entry in generations):
         return {
             "verdict": "n/a",
@@ -522,6 +507,35 @@ def _code_revision_check(
     return {
         "verdict": "heterogeneous" if flagged else "ok",
         "detail": {"generations": generations},
+    }
+
+
+def _generation_entry(
+    generation_id: str, read: RevisionRead, trials: list[int]
+) -> GenerationRevision:
+    """Record one generation's revision beside the ranked trials it may have trained.
+
+    :param str generation_id: The generation.
+    :param RevisionRead read: Its recorded revision, or why there is none.
+    :param list[int] trials: Ranked trials of the generation, ascending.
+    :return GenerationRevision: The generation's entry.
+    """
+    if isinstance(read, str):
+        return {
+            "generation_id": generation_id,
+            "record": read,
+            "commit": None,
+            "tree": None,
+            "dirty": None,
+            "trials": trials,
+        }
+    return {
+        "generation_id": generation_id,
+        "record": "recorded",
+        "commit": read["commit"],
+        "tree": read["tree"],
+        "dirty": read["dirty"],
+        "trials": trials,
     }
 
 
@@ -604,23 +618,21 @@ def _validate_code_revision_check(check: object) -> CodeRevisionCheck:
         lists one that recorded a revision or fewer than two generations.
     :return CodeRevisionCheck: The validated record.
     """
+    listed = None
     if isinstance(check, Mapping) and check.get("verdict") == "n/a" and "detail" in check:
-        if set(check) != {"verdict", "reason", "detail"}:
-            raise ValueError("confound check 'code_revision' is n/a without a reason")
-        reason = check["reason"]
-        if not isinstance(reason, str) or not reason:
-            raise ValueError("confound check 'code_revision' is n/a without a reason")
-        detail = _validate_code_revision_detail(check["detail"])
-        generations = detail["generations"]
+        listed = _validate_code_revision_detail(check["detail"])
+        generations = listed["generations"]
         if len(generations) < 2 or any(entry["record"] != "unknown" for entry in generations):
             raise ValueError(
                 "confound code_revision n/a lists a generation that recorded a revision"
             )
-        return {"verdict": "n/a", "reason": reason, "detail": detail}
+        check = {key: value for key, value in check.items() if key != "detail"}
     revision = _checked_record("code_revision", check)
-    if isinstance(revision, str):
+    if isinstance(revision, tuple):
+        return {"verdict": revision[0], "detail": _validate_code_revision_detail(revision[1])}
+    if listed is None:
         return {"verdict": "n/a", "reason": revision}
-    return {"verdict": revision[0], "detail": _validate_code_revision_detail(revision[1])}
+    return {"verdict": "n/a", "reason": revision, "detail": listed}
 
 
 def _validate_ranked_groups(value: object) -> list[list[int]] | None:
@@ -738,12 +750,8 @@ def _validate_tie_detail(detail: object) -> TieDetail:
     if not isinstance(detail, Mapping) or set(detail) != fields:
         raise ValueError(f"confound tie evidence must hold {', '.join(sorted(fields))}")
     noisy, pooled_sd, df = detail["within_noise"], detail["pooled_sd"], detail["df"]
-    if pooled_sd is not None and (
-        isinstance(pooled_sd, bool)
-        or not isinstance(pooled_sd, int | float)
-        or not math.isfinite(pooled_sd)
-        or pooled_sd < 0
-    ):
+    sd = finite_nonnegative(pooled_sd)
+    if pooled_sd is not None and sd is None:
         raise ValueError("confound tie pooled_sd is not a finite non-negative number")
     if df is not None and (type(df) is not int or df < 1):
         raise ValueError("confound tie df is not a positive count")
@@ -752,7 +760,7 @@ def _validate_tie_detail(detail: object) -> TieDetail:
         "within_noise": (
             None if noisy is None else _trial_numbers(noisy, label="tie within_noise")
         ),
-        "pooled_sd": None if pooled_sd is None else float(pooled_sd),
+        "pooled_sd": None if sd is None else float(sd),
         "df": df,
     }
 
@@ -780,41 +788,18 @@ def _validate_code_revision_detail(detail: object) -> CodeRevisionDetail:
         trials = _trial_numbers(entry["trials"], label="code_revision trials")
         if not isinstance(generation_id, str) or not generation_id or not trials:
             raise ValueError("confound code_revision generation is malformed")
+        inconsistent = ValueError("confound code_revision generation record is inconsistent")
         if record == "recorded":
             try:
                 revision = _checked_code_revision(commit, tree, dirty)
             except ValueError as exc:
-                raise ValueError(
-                    "confound code_revision generation record is inconsistent"
-                ) from exc
-            generations.append(
-                {
-                    "generation_id": generation_id,
-                    "record": "recorded",
-                    "commit": revision["commit"],
-                    "tree": revision["tree"],
-                    "dirty": revision["dirty"],
-                    "trials": trials,
-                }
-            )
-        elif (
-            record in ("unknown", "unreadable")
-            and commit is None
-            and tree is None
-            and dirty is None
-        ):
-            generations.append(
-                {
-                    "generation_id": generation_id,
-                    "record": record,
-                    "commit": None,
-                    "tree": None,
-                    "dirty": None,
-                    "trials": trials,
-                }
-            )
+                raise inconsistent from exc
+            read: RevisionRead = revision
+        elif record in ("unknown", "unreadable") and (commit, tree, dirty) == (None, None, None):
+            read = "unknown" if record == "unknown" else "unreadable"
         else:
-            raise ValueError("confound code_revision generation record is inconsistent")
+            raise inconsistent
+        generations.append(_generation_entry(generation_id, read, trials))
     return {"generations": generations}
 
 
@@ -844,14 +829,7 @@ def _flagged_checks(block: ConfoundBlock) -> list[ConfoundCheck]:
     :param ConfoundBlock block: A validated or freshly assessed block.
     :return list[ConfoundCheck]: Flagged check names.
     """
-    checks = block["checks"]
-    verdicts: dict[ConfoundCheck, ConfoundVerdict] = {
-        "evaluation_point": checks["evaluation_point"]["verdict"],
-        "survivorship": checks["survivorship"]["verdict"],
-        "tie": checks["tie"]["verdict"],
-        "code_revision": checks["code_revision"]["verdict"],
-    }
-    return [name for name in CONFOUND_CHECKS if verdicts[name] == "heterogeneous"]
+    return [name for name in CONFOUND_CHECKS if block["checks"][name]["verdict"] == "heterogeneous"]
 
 
 def _describe_flagged(
@@ -919,22 +897,31 @@ def _describe_evaluation_point(detail: EvaluationDetail, *, winner_trial: int) -
         for number, value in sorted(position.items())
         if value < (1 - _POSITION_TOLERANCE) * furthest
     ]
-    listed = ", ".join(short[:_LOGGED_VALUES])
-    if len(short) > _LOGGED_VALUES:
-        listed += f" and {len(short) - _LOGGED_VALUES} more"
     return (
         f"evaluation_point: the winner, trial {winner_trial}, was measured at {axis} "
         f"{param_text(position[winner_trial])}; {plural(len(short), 'ranked trial')} fell more "
-        f"than {_POSITION_TOLERANCE:.0%} short of the furthest, {param_text(furthest)}: {listed}"
+        f"than {_POSITION_TOLERANCE:.0%} short of the furthest, {param_text(furthest)}: "
+        f"{_listed(short)}"
     )
+
+
+def _listed(entries: Sequence[str]) -> str:
+    """Join log entries, counting the ones past the first few instead of spelling them out.
+
+    :param Sequence[str] entries: The entries, in order.
+    :return str: Such as ``a, b, c, d, e and 2 more``.
+    """
+    listed = ", ".join(entries[:_LOGGED_VALUES])
+    if len(entries) > _LOGGED_VALUES:
+        listed += f" and {len(entries) - _LOGGED_VALUES} more"
+    return listed
 
 
 def _describe_code_revision(detail: CodeRevisionDetail) -> str:
     """Say which distinct trainer revisions the ranked trials ran under, and which trials ran under each.
 
     Generations that recorded the same tree and dirty state read as one revision, named by
-    the first one's commit, so a revision that differs is never hidden behind repeats of the
-    one that does not, and commits that differ only in the sweep config read as one.
+    the first one's commit.
 
     :param CodeRevisionDetail detail: Flagged code-revision evidence.
     :return str: The warning sentence.
@@ -943,9 +930,14 @@ def _describe_code_revision(detail: CodeRevisionDetail) -> str:
     labels: dict[tuple[str | None, bool | None, str], str] = {}
     members: dict[str, set[int]] = {}
     for entry in generations:
-        tree = entry["tree"]
+        tree, commit = entry["tree"], entry["commit"]
         key = (tree, entry["dirty"], entry["record"] if tree is None else "")
-        label = labels.setdefault(key, _revision_label(entry))
+        label = labels.setdefault(
+            key,
+            entry["record"]
+            if commit is None
+            else f"{commit[:12]}{' dirty' if entry['dirty'] else ''}",
+        )
         members.setdefault(label, set()).update(entry["trials"])
     listed = ", ".join(
         f"{label} ({_numbered('trial', sorted(numbers), ranges=True)})"
@@ -955,18 +947,6 @@ def _describe_code_revision(detail: CodeRevisionDetail) -> str:
         f"code_revision: ranked trials span {plural(len(generations), 'generation')} with "
         f"{plural(len(members), 'distinct trainer revision')} whose code may differ: {listed}"
     )
-
-
-def _revision_label(entry: GenerationRevision) -> str:
-    """Name the revision one generation recorded.
-
-    :param GenerationRevision entry: The generation's evidence.
-    :return str: Such as ``1a2b3c4d5e6f dirty``, ``unknown`` or ``unreadable``.
-    """
-    commit = entry["commit"]
-    if commit is None:
-        return entry["record"]
-    return f"{commit[:12]}{' dirty' if entry['dirty'] else ''}"
 
 
 def _describe_survivorship(
@@ -983,25 +963,22 @@ def _describe_survivorship(
     missing = detail["failed"]
     total = detail["ranked"] + detail["infeasible"] + missing
     entries = [
-        f"trial {number}{_params_text(trial_params.get(number, {}))} failed"
+        " ".join(
+            [
+                f"trial {number}",
+                *(
+                    f"{name}={param_text(value)}"
+                    for name, value in trial_params.get(number, {}).items()
+                ),
+                "failed",
+            ]
+        )
         for number in detail["failed_trials"]
     ]
-    listed = ", ".join(entries[:_LOGGED_VALUES])
-    if len(entries) > _LOGGED_VALUES:
-        listed += f" and {len(entries) - _LOGGED_VALUES} more"
     return (
         f"survivorship: {missing} of {plural(total, 'configuration')} "
-        f"{'has' if missing == 1 else 'have'} no result ({listed})"
+        f"{'has' if missing == 1 else 'have'} no result ({_listed(entries)})"
     )
-
-
-def _params_text(params: Mapping[str, object]) -> str:
-    """Write params as the run report writes them, after a leading space.
-
-    :param Mapping[str, object] params: Recorded params, empty for a fixed configuration.
-    :return str: `` key=value`` items, or empty without params.
-    """
-    return "".join(f" {name}={param_text(value)}" for name, value in params.items())
 
 
 def _evaluation_point_remedy(kind: str, *, axis: str = "step") -> str:
@@ -1068,34 +1045,6 @@ def _survivorship_remedy(*, persistent: bool, dependents: Sequence[str]) -> str:
     return step
 
 
-def _noise_remedy() -> str:
-    """Return guidance for an exact tie between configurations measured once each.
-
-    It leads with coverage, not seeds: docs/config.md ("Noisy objectives and small budgets")
-    says when repeats are worth their budget.
-
-    :return str: Configuration-comparison guidance shared by winner output and MCP results.
-    """
-    return (
-        "The tied configurations scored identically, so draw order chose the winner; compare "
-        "more distinct values around them."
-    )
-
-
-def _code_revision_remedy() -> str:
-    """Say what the ranking compared when ranked trials may have run under different code.
-
-    A changed trainer commit stays allowed on resume, so this states the fact and leaves the
-    judgment to the reader: only they know whether the difference can move the objective.
-
-    :return str: The fact and what to weigh, shared by winner output and MCP results.
-    """
-    return (
-        "Ranked trials may have run under different trainer code; judge whether a difference "
-        "can move the objective."
-    )
-
-
 def _numbered(noun: str, numbers: Sequence[int], *, ranges: bool = False) -> str:
     """Name trials or groups by number, the noun in the plural for more than one.
 
@@ -1140,17 +1089,15 @@ def _describe_group_tie(
     gaps = {each["trial_number"]: each for each in tie_group_comparisons(best, groups)}
     # Complete groups all hold one member per repeat value, so every pair shares a threshold.
     threshold = gaps[noisy[0]]["threshold"] or 0.0
-    group_size = best.spread["n"]
-    listed = ", ".join(
-        f"group {number} at gap {objective_text(gaps[number]['gap'])}"
-        for number in noisy[:_LOGGED_VALUES]
+    listed = _listed(
+        [f"group {number} at gap {objective_text(gaps[number]['gap'])}" for number in noisy]
     )
-    if len(noisy) > _LOGGED_VALUES:
-        listed += f" and {len(noisy) - _LOGGED_VALUES} more"
+    # Slot groups of one configuration add n - 1 to df once, so df / (n - 1) counts configurations.
+    configurations = df // (best.spread["n"] - 1)
     return (
         f"tie: {len(noisy)} {'group is' if len(noisy) == 1 else 'groups are'} within noise of "
         f"the winner, threshold {objective_text(threshold)} (sd {objective_text(pooled_sd)} "
-        f"pooled over {plural(df // (group_size - 1), 'configuration')}, df {df}): {listed}"
+        f"pooled over {plural(configurations, 'configuration')}, df {df}): {listed}"
     )
 
 
@@ -1220,7 +1167,8 @@ def _confound_summary(
         "tie": {
             "verdict": tie["verdict"],
             "remedy": (
-                _noise_remedy()
+                "The tied configurations scored identically, so draw order chose the winner; "
+                "compare more distinct values around them."
                 if block["ranked_groups"] is None and tie["verdict"] == "heterogeneous"
                 else None
             ),
@@ -1235,7 +1183,12 @@ def _confound_summary(
         },
         "code_revision": {
             "verdict": revision["verdict"],
-            "remedy": _code_revision_remedy() if revision["verdict"] == "heterogeneous" else None,
+            "remedy": (
+                "Ranked trials may have run under different trainer code; judge whether a "
+                "difference can move the objective."
+                if revision["verdict"] == "heterogeneous"
+                else None
+            ),
             "generations": None if generations is None else len(generations),
             "trees": (
                 None

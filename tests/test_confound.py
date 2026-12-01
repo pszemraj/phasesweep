@@ -29,7 +29,6 @@ from phasesweep.engine.confound import (
     _describe_flagged,
     _evaluation_point_remedy,
     _flagged_checks,
-    _noise_remedy,
     _validate_confound_block,
 )
 from phasesweep.engine.errors import TrialEvidenceMissingError
@@ -73,6 +72,11 @@ from tests.ledger_fixtures import published_generation_id, winner_payload
 
 _COMPLETE = optuna.trial.TrialState.COMPLETE
 _FAIL = optuna.trial.TrialState.FAIL
+# The tie remedy asks for coverage, never for seeds.
+_NOISE_REMEDY = (
+    "The tied configurations scored identically, so draw order chose the winner; compare more "
+    "distinct values around them."
+)
 _RUNNING = optuna.trial.TrialState.RUNNING
 
 
@@ -690,7 +694,7 @@ def test_noise_remedy_accompanies_only_a_flagged_tie() -> None:
     )["tie"]
 
     assert (clear_tie["verdict"], clear_tie["remedy"]) == ("ok", None)
-    assert (tied_tie["verdict"], tied_tie["remedy"]) == ("heterogeneous", _noise_remedy())
+    assert (tied_tie["verdict"], tied_tie["remedy"]) == ("heterogeneous", _NOISE_REMEDY)
 
 
 @pytest.mark.parametrize("values", [(0.5, 0.5), (0.5, 0.6, 0.7)])
@@ -1236,7 +1240,7 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
         },
         "tie": {
             "verdict": "heterogeneous",
-            "remedy": _noise_remedy(),
+            "remedy": _NOISE_REMEDY,
             "tied_trials": 1,
             "within_noise": None,
             "pooled_sd": None,
@@ -1254,9 +1258,6 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
     rendered = json.dumps(summary)
     assert "/abs/ckpt.pt" not in rendered
     assert summary["evaluation_point"]["axis"] == "tokens"
-    # The tie remedy asks for coverage, never for seeds.
-    assert _noise_remedy().endswith("compare more distinct values around them.")
-    assert "repeats" not in _noise_remedy()
 
 
 @pytest.mark.parametrize(
