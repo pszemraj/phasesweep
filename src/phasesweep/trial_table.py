@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TypeGuard
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import CategoricalParam, SearchParam, sampler_search_space
+from phasesweep.config.search import CategoricalParam, sampler_search_space
 from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.paths import TRIALS_CSV_FILENAME
 from phasesweep.engine.read import (
@@ -27,7 +27,7 @@ from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.state import OBSERVED_PREFIX
 from phasesweep.errors import operator_step
 from phasesweep.run_report import INTERRUPTED_LABEL, duration_text, interrupted_clause
-from phasesweep.runtime.json import JsonObject, JsonValue, json_integer
+from phasesweep.runtime.json import JsonObject, JsonValue, json_integer, json_object
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -42,15 +42,6 @@ from phasesweep.runtime.terminal import (
 
 #: The word that marks a winning row, and so the width of the leading marker column.
 _WINNER_WORD = "winner"
-_REPEAT_GROUPS_HEADING = "Repeat groups (statistics include infeasible measured members):"
-_REPEAT_GROUPS_NOTE = "Group numbers can change as members arrive."
-#: How a winner's generation is labelled when its recorded config does not match the current one,
-#: in the words ``show-winners`` uses for the same publication.
-_HISTORICAL = "does not match the current config"
-
-#: How a value sorts within one parameter column: listed choices, then unlisted values, then
-#: missing ones; the second and third fields order values within the first kind.
-_SortKey = tuple[int, float, str]
 
 
 @dataclass(frozen=True)
@@ -82,16 +73,6 @@ def _number_text(value: JsonValue) -> str:
     return objective_text(float(value))
 
 
-def _reason(row: JsonObject) -> str | None:
-    """Read a trial row's recorded cause, if the table carries one.
-
-    :param JsonObject row: A trial-table row.
-    :return str | None: The failure, interruption or infeasibility cause, or ``None``.
-    """
-    value = row.get("reason")
-    return value if isinstance(value, str) else None
-
-
 def _optional_text(value: JsonValue) -> str:
     """Format an identifier cell, ``-`` when the row has none.
 
@@ -101,83 +82,59 @@ def _optional_text(value: JsonValue) -> str:
     return "-" if value is None else str(value)
 
 
-def _params(row: JsonObject) -> JsonObject:
-    """Read a trial row's sampled params.
+def _by_params(
+    phase: Phase,
+    params: Sequence[JsonObject],
+    numbers: Sequence[int],
+    *,
+    leave_out: str | None = None,
+) -> tuple[list[int], list[_Column]]:
+    """Order rows by their parameter values, ties by number, and build a column per parameter.
 
-    :param JsonObject row: A trial-table row.
-    :raises TypeError: The row's params are not a mapping.
-    :return JsonObject: The params by key.
-    """
-    value = row["params"]
-    if not isinstance(value, dict):
-        raise TypeError("Trial table column 'params' must hold a mapping.")
-    return value
+    Columns follow the search space in config order, then other recorded keys. A categorical
+    value sorts by its place in the configured choices, after which come values outside them;
+    a number sorts by value, and a missing value sorts last.
 
-
-def _param_keys(
-    space: dict[str, SearchParam], recorded: Sequence[JsonObject], *, leave_out: str | None = None
-) -> list[str]:
-    """List the parameter columns: the search space in config order, then other recorded keys.
-
-    :param dict[str, SearchParam] space: The phase's sampler search space, repeat key included.
-    :param Sequence[JsonObject] recorded: Params of every row to show.
+    :param Phase phase: The configured phase, for its search space.
+    :param Sequence[JsonObject] params: Each row's sampled params.
+    :param Sequence[int] numbers: Each row's trial or group number.
     :param str | None leave_out: A key that gets no column, the repeat key of a group table.
-    :return list[str]: Keys in display order.
+    :return tuple[list[int], list[_Column]]: Row indices in display order, and the columns in
+        that order, ``-`` where a row lacks the key.
     """
-    keys = dict.fromkeys(key for key in space if key != leave_out)
-    for params in recorded:
-        keys.update(dict.fromkeys(key for key in params if key != leave_out))
-    return list(keys)
+    space = sampler_search_space(phase)
+    keys = list(dict.fromkeys(key for row in (space, *params) for key in row if key != leave_out))
 
+    def sort_key(index: int) -> tuple[list[tuple[int, float, str]], int]:
+        """Order one row by its parameter values, left to right, then by number.
 
-def _sort_key(
-    params: JsonObject, keys: Sequence[str], space: dict[str, SearchParam]
-) -> list[_SortKey]:
-    """Order a row by its parameter values, left to right.
+        :param int index: The row.
+        :return tuple[list[tuple[int, float, str]], int]: Per column the value's kind (listed,
+            unlisted, missing) and its order within that kind, then the row's number.
+        """
+        ordered: list[tuple[int, float, str]] = []
+        for key in keys:
+            value = params[index].get(key)
+            param = space.get(key)
+            if key not in params[index]:
+                ordered.append((2, 0.0, ""))
+            elif isinstance(param, CategoricalParam):
+                choice = next((i for i, item in enumerate(param.choices) if item == value), None)
+                ordered.append((1, 0.0, "") if choice is None else (0, float(choice), ""))
+            elif _is_number(value):
+                ordered.append((0, float(value), ""))
+            else:
+                ordered.append((0, 0.0, str(value)))
+        return ordered, numbers[index]
 
-    A categorical value sorts by its place in the configured choices, a number by value and a
-    value outside the choices after the listed ones; a missing value sorts last.
-
-    :param JsonObject params: The row's sampled params.
-    :param Sequence[str] keys: Parameter columns in display order.
-    :param dict[str, SearchParam] space: The phase's sampler search space.
-    :return list[_SortKey]: One sort key per parameter column.
-    """
-    ordered: list[_SortKey] = []
+    order = sorted(range(len(params)), key=sort_key)
+    columns = []
     for key in keys:
-        if key not in params:
-            ordered.append((2, 0.0, ""))
-            continue
-        value = params[key]
-        param = space.get(key)
-        if isinstance(param, CategoricalParam):
-            index = next((i for i, choice in enumerate(param.choices) if choice == value), None)
-            ordered.append((0, float(index), "") if index is not None else (1, 0.0, ""))
-        elif _is_number(value):
-            ordered.append((0, float(value), ""))
-        else:
-            ordered.append((0, 0.0, str(value)))
-    return ordered
-
-
-def _param_columns(keys: Sequence[str], params: Sequence[JsonObject]) -> list[_Column]:
-    """Build one column per parameter key, numbers right-aligned and anything else left.
-
-    :param Sequence[str] keys: Parameter columns in display order.
-    :param Sequence[JsonObject] params: Sampled params of each row, in row order.
-    :return list[_Column]: A column per key, ``-`` where a row lacks the key.
-    """
-    columns: list[_Column] = []
-    for key in keys:
-        present = [row[key] for row in params if key in row]
-        columns.append(
-            _Column(
-                header=key,
-                cells=tuple(param_text(row[key]) if key in row else "-" for row in params),
-                numeric=bool(present) and all(_is_number(value) for value in present),
-            )
-        )
-    return columns
+        present = [params[index][key] for index in order if key in params[index]]
+        cells = (param_text(params[i][key]) if key in params[i] else "-" for i in order)
+        numeric = bool(present) and all(_is_number(value) for value in present)
+        columns.append(_Column(key, tuple(cells), numeric))
+    return order, columns
 
 
 def _table_lines(
@@ -245,21 +202,14 @@ def _trial_lines(
     :param bool color: Whether to style the winner rows.
     :return list[str]: The table, with a trial's reason under its row.
     """
-    space = sampler_search_space(phase)
-    recorded = {json_integer(row, "trial"): _params(row) for row in table.rows}
-    keys = _param_keys(space, list(recorded.values()))
-    rows = sorted(
-        table.rows,
-        key=lambda row: (
-            _sort_key(recorded[json_integer(row, "trial")], keys, space),
-            json_integer(row, "trial"),
-        ),
-    )
-    params = [recorded[json_integer(row, "trial")] for row in rows]
+    params = [json_object(row["params"]) for row in table.rows]
+    numbers = [json_integer(row, "trial") for row in table.rows]
+    order, param_columns = _by_params(phase, params, numbers)
+    rows = [table.rows[index] for index in order]
     columns = [
         _Column("trial", tuple(str(row["trial"]) for row in rows), numeric=True),
         _Column(metric_name, tuple(_number_text(row["value"]) for row in rows), numeric=True),
-        *_param_columns(keys, params),
+        *param_columns,
     ]
     if _REPEAT_GROUP_COLUMN in table.columns:
         cells = tuple(_optional_text(row[_REPEAT_GROUP_COLUMN]) for row in rows)
@@ -282,7 +232,9 @@ def _trial_lines(
             [row["winner"] == "*" for row in rows],
             width=width,
             color=color,
-            reasons=[_reason(row) for row in rows],
+            reasons=[
+                reason if isinstance(reason := row.get("reason"), str) else None for row in rows
+            ],
         ),
         *_winner_dir_lines(rows, width=width, color=color),
     ]
@@ -326,13 +278,16 @@ def _group_lines(
     :param bool color: Whether to style the winner rows.
     :return list[str]: Two explanatory lines, then the table.
     """
-    space = sampler_search_space(phase)
-    leave_out = None if phase.repeats is None else phase.repeats.key
-    keys = _param_keys(space, [group.params for group in groups], leave_out=leave_out)
-    ordered = sorted(groups, key=lambda group: (_sort_key(group.params, keys, space), group.group))
+    order, param_columns = _by_params(
+        phase,
+        [group.params for group in groups],
+        [group.group for group in groups],
+        leave_out=None if phase.repeats is None else phase.repeats.key,
+    )
+    ordered = [groups[index] for index in order]
     columns = [
         _Column("group", tuple(str(group.group) for group in ordered), numeric=True),
-        *_param_columns(keys, [group.params for group in ordered]),
+        *param_columns,
         _Column(
             "n/expected",
             tuple(f"{group.n}/{group.expected}" for group in ordered),
@@ -358,18 +313,14 @@ def _group_lines(
         columns.append(_Column(f"observed_n:{name}", counts, numeric=True))
     return [
         "",
-        *wrap(_REPEAT_GROUPS_HEADING, width),
-        *wrap(_REPEAT_GROUPS_NOTE, width),
+        *wrap("Repeat groups (statistics include infeasible measured members):", width),
+        *wrap("Group numbers can change as members arrive.", width),
         *_table_lines(columns, [group.winner for group in ordered], width=width, color=color),
     ]
 
 
-def _source_text(tables: TrialTables, generation: str, published: bool) -> str:
+def _generation_text(tables: TrialTables, generation: str, published: bool) -> str:
     """Name a generation the winner marks come from, its publication state and config match.
-
-    A generation whose recorded config does not match the current one marks the winner that
-    config selected, which a row's current state (``INFEASIBLE`` after a bound edit) can
-    contradict; ``show-winners`` labels the same publication historical, so this says it too.
 
     :param TrialTables tables: The tables, for which generations are historical.
     :param str generation: The generation id.
@@ -378,37 +329,8 @@ def _source_text(tables: TrialTables, generation: str, published: bool) -> str:
     """
     text = f"{'published' if published else 'unpublished'} generation {generation}"
     if generation in tables.historical_generations:
-        text = f"{text} ({_HISTORICAL})"
+        text += " (does not match the current config)"
     return text
-
-
-def _generation_line(tables: TrialTables) -> str:
-    """Say which generation the winner marks come from, once for the whole listing.
-
-    :param TrialTables tables: The tables one publication resolution produced.
-    :return str: The common generation and its publication state, a pointer to the per-phase
-        lines when the winners differ, or a no-winner message when there is no generation.
-    """
-    sources = set(tables.winner_generations.values())
-    if len(sources) == 1:
-        generation, published = next(iter(sources))
-        return _source_text(tables, generation, published)
-    if len(sources) > 1:
-        return "winners come from different generations; each phase names its own"
-    represented = tables.represented_generation_id or tables.published_generation_id
-    if represented is None:
-        return "no generation is published, so no winner is marked"
-    state = "published" if represented == tables.published_generation_id else "unpublished"
-    return f"{state} generation {represented}"
-
-
-def _direction(goal: str) -> str:
-    """Say which values are better under a metric goal.
-
-    :param str goal: ``minimize`` or ``maximize``.
-    :return str: ``lower`` for ``minimize``, else ``higher``.
-    """
-    return "lower" if goal == "minimize" else "higher"
 
 
 def _phase_lines(
@@ -459,9 +381,9 @@ def _phase_lines(
             count = f"{count} ({others})"
         if (interrupted := interrupted_clause(table.reruns)) is not None:
             notes.append(f"{INTERRUPTED_LABEL} {interrupted}")
+    better = "lower" if experiment.metric.goal == "minimize" else "higher"
     lines = wrap(
-        f"{table.phase}: {count}, {experiment.metric.name} "
-        f"({_direction(experiment.metric.goal)} is better)",
+        f"{table.phase}: {count}, {experiment.metric.name} ({better} is better)",
         width,
         subsequent_indent=INDENT,
     )
@@ -482,14 +404,9 @@ def _phase_lines(
     if table.pruned:
         notes.append(pruned_trials_note(table.pruned))
     notes.extend(table.checkpoint_warnings)
-    sources = set(tables.winner_generations.values())
     source = tables.winner_generations.get(table.phase)
-    if len(sources) > 1 and source is not None:
-        generation, published = source
-        state = "published" if published else "unpublished"
-        if generation in tables.historical_generations:
-            state = f"{state}, {_HISTORICAL}"
-        notes.append(f"winner from generation {generation} ({state})")
+    if len(set(tables.winner_generations.values())) > 1 and source is not None:
+        notes.append(f"winner from {_generation_text(tables, *source)}")
     for note in notes:
         lines.extend(wrap(note, width, indent=INDENT, subsequent_indent=INDENT))
     if table.rows:
@@ -521,8 +438,19 @@ def render_trial_tables(
     :param str | None rerun_command: Shell-quoted run command for a phase waiting to re-read.
     :return str: The experiment name, the generation line, then each phase's heading and table.
     """
+    sources = set(tables.winner_generations.values())
+    represented = tables.represented_generation_id or tables.published_generation_id
+    if len(sources) > 1:
+        generation = "winners come from different generations; each phase names its own"
+    elif sources:
+        generation = _generation_text(tables, *next(iter(sources)))
+    elif represented is not None:
+        published = represented == tables.published_generation_id
+        generation = _generation_text(tables, represented, published)
+    else:
+        generation = "no generation is published, so no winner is marked"
     phases = {phase.name: phase for phase in experiment.phases}
-    lines = [tables.experiment, *wrap(_generation_line(tables), width)]
+    lines = [tables.experiment, *wrap(generation, width)]
     for table in tables.phases:
         lines.append("")
         lines.extend(
