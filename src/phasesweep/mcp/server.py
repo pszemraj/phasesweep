@@ -26,6 +26,7 @@ from phasesweep.engine.artifacts import LOG_FORMAT
 from phasesweep.engine.read import CostAdvisoryStatus, EdgeAdvisoryStatus
 from phasesweep.engine.read import ResultContext as ResultContextLiteral
 from phasesweep.engine.state import TrialStateName, WinnerSourceKind
+from phasesweep.errors import with_fix
 from phasesweep.mcp import MCP_EXTRA_INSTALL_COMMAND, agent_prompt_text
 from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger, AuditTransport
 from phasesweep.mcp.errors import CatalogError, McpToolError
@@ -1050,9 +1051,7 @@ def _open_app(catalog: Path, transport: AuditTransport) -> PhaseSweepMCP | None:
     except CatalogError as exc:
         registry, failures = None, [(str(exc), exc.suggestion)]
     for error, suggestion in failures:
-        print(f"phasesweep mcp: {error}", file=sys.stderr)
-        if suggestion:
-            print(f"fix: {suggestion}", file=sys.stderr)
+        print(f"phasesweep mcp: {with_fix(error, suggestion)}", file=sys.stderr)
     if registry is None:
         return None
     for experiment in registry:

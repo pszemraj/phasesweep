@@ -21,7 +21,7 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.run import TerminalReport
-from phasesweep.errors import PhaseSweepError, operator_step
+from phasesweep.errors import PhaseSweepError, operator_step, with_fix
 from phasesweep.run_report import Summary, nothing_to_run, summary
 from phasesweep.runtime.terminal import (
     command_line,
@@ -70,7 +70,7 @@ def refusal_lines(
     if isinstance(refusal, PendingRereadNotice) and rerun is not None:
         commands.append(rerun)
     if width is None:
-        prose = [*f"{label}{' ' if label else ''}{refusal}".splitlines(), f"fix: {step}"]
+        prose = with_fix(f"{label}{' ' if label else ''}{refusal}", step).splitlines()
     else:
         room = width - len(indent)
         prose = [

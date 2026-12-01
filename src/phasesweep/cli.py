@@ -89,6 +89,7 @@ from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
     phase_names,
+    with_fix,
 )
 from phasesweep.mcp.errors import CatalogError
 from phasesweep.mcp.recovery import recover_run
@@ -1403,17 +1404,6 @@ def mcp() -> None:
     """Run MCP operator commands."""
 
 
-def _catalog_error_text(exc: CatalogError) -> str:
-    """Render a catalog error with its optional actionable fix; paths may be included.
-
-    :param CatalogError exc: Raised catalog error to render.
-    :return str: Message, plus a trailing ``fix:`` line when a suggestion exists.
-    """
-    if exc.suggestion:
-        return f"{exc}\nfix: {exc.suggestion}"
-    return str(exc)
-
-
 @mcp.command(
     name="recover-run",
     context_settings=CONTEXT_SETTINGS,
@@ -1461,7 +1451,7 @@ def mcp_recover_run(state_dir: Path, run_id: str, confirm: bool) -> None:
     try:
         require_supported_mcp_host()
     except CatalogError as exc:
-        _refuse("mcp recover-run", _catalog_error_text(exc), status=_FAILURE_EXIT)
+        _refuse("mcp recover-run", with_fix(exc, exc.suggestion), status=_FAILURE_EXIT)
     # The engine's warnings, such as a record MLflow refused, print on the console as
     # sync-tracking's do; recovery writes no run.log of its own.
     with _console_logging(verbose=False):
@@ -1563,7 +1553,7 @@ def mcp_check(ctx: click.Context, catalog: Path) -> None:
     try:
         report = check_catalog(catalog)
     except CatalogError as exc:
-        _refuse("mcp check", _catalog_error_text(exc))
+        _refuse("mcp check", with_fix(exc, exc.suggestion))
     _echo_catalog_report(report)
     if not report.ok:
         ctx.exit(2)
@@ -1639,7 +1629,7 @@ def init_catalog(from_configs: tuple[Path, ...], output: Path) -> None:
         text = scaffold_catalog_text(output, from_configs)
         written = atomic_create_text(output, text, validate=validate_scaffold)
     except CatalogError as exc:
-        _refuse("mcp init-catalog", _catalog_error_text(exc))
+        _refuse("mcp init-catalog", with_fix(exc, exc.suggestion))
     except OSError as exc:
         _refuse("mcp init-catalog", f"cannot write {output}: {exc}")
     if not written:

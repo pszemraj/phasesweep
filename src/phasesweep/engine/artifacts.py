@@ -34,6 +34,7 @@ from phasesweep.errors import (
     PhaseSweepError,
     operator_step,
     short_digest,
+    with_fix,
 )
 from phasesweep.runtime.files import atomic_text_writer
 
@@ -99,10 +100,10 @@ def _file_log_handler(path: Path) -> Iterator[None]:
         error_info = (
             (type(exc), exc, exc.__traceback__) if logger.isEnabledFor(logging.DEBUG) else None
         )
-        for line, info in ((str(exc), error_info), (f"fix: {operator_step(exc)}", None)):
-            handler.handle(
-                logger.makeRecord(logger.name, logging.ERROR, __file__, 0, "%s", (line,), info)
-            )
+        text = with_fix(exc, operator_step(exc))
+        handler.handle(
+            logger.makeRecord(logger.name, logging.ERROR, __file__, 0, "%s", (text,), error_info)
+        )
         raise
     finally:
         logger.removeHandler(handler)

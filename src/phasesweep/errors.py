@@ -236,6 +236,16 @@ def operator_step(error: PhaseSweepError) -> str:
     return error.remediation or f"{OPERATOR_STEPS[error.action]}."
 
 
+def with_fix(message: object, step: str | None) -> str:
+    """Follow a failure's message with its ``fix:`` line, when it has a step.
+
+    :param object message: The failure or its text.
+    :param str | None step: What the operator does next, if anything.
+    :return str: The message, then ``fix: <step>`` on a line of its own.
+    """
+    return f"{message}\nfix: {step}" if step else str(message)
+
+
 class ProcessCleanupUncertainError(PhaseSweepError):
     """A subprocess group may still be alive."""
 
