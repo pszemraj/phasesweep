@@ -151,43 +151,28 @@ class ReadPath(NamedTuple):
     kind: ReadKind
 
 
-def _extractor_read_path(extractor: ObjectiveExtractor) -> ReadPath | None:
-    """Return the trial-relative file an extractor reads its value from, if it reads one.
+def _read_path(reader: ObjectiveExtractor | Gate) -> ReadPath | None:
+    """Return the trial-relative path an extractor or gate reads, if it reads one.
 
-    Every extractor type is named, so a new one is a type error here until it says whether
-    it reads a file in the trial directory.
-
-    :param ObjectiveExtractor extractor: A metric, constraint or observation extractor.
-    :return ReadPath | None: The path, or ``None`` when the value comes from no trial file.
+    :param ObjectiveExtractor | Gate reader: A configured extractor or phase gate.
+    :return ReadPath | None: The path, or ``None`` for a reader of a tracker.
     """
-    if isinstance(extractor, JsonExtractor | JsonEnvelopeExtractor):
-        return ReadPath(extractor.path, "value")
-    if isinstance(extractor, LogRegexExtractor):
-        return ReadPath(extractor.file, "value")
-    if isinstance(extractor, WandbExtractor | MlflowExtractor):
-        return None
-    assert_never(extractor)
-
-
-def _gate_read_path(gate: Gate) -> ReadPath | None:
-    """Return the trial-relative path a gate reads, if it reads one.
-
-    Every gate type is named, so a new one is a type error here until it says whether it
-    reads a path in the trial directory.
-
-    :param Gate gate: A phase gate.
-    :return ReadPath | None: The path, or ``None`` when the gate reads no trial path.
-    """
-    if isinstance(gate, JsonEqualsGate | JsonScalarBoundGate):
-        return ReadPath(gate.path, "value")
-    if isinstance(gate, ArtifactSizeGate):
+    if isinstance(reader, JsonExtractor | JsonEnvelopeExtractor | JsonEqualsGate):
+        return ReadPath(reader.path, "value")
+    if isinstance(reader, JsonScalarBoundGate):
+        return ReadPath(reader.path, "value")
+    if isinstance(reader, LogRegexExtractor):
+        return ReadPath(reader.file, "value")
+    if isinstance(reader, ArtifactSizeGate):
         kinds: dict[str, ReadKind] = {"json": "value", "file": "artifact", "directory": "tree"}
-        return ReadPath(gate.path, kinds[gate.source])
-    if isinstance(gate, RequiredFileGate | Sha256Gate):
-        return ReadPath(gate.path, "artifact")
-    if isinstance(gate, WandbSummaryRequiredGate | MlflowRequiredGate):
+        return ReadPath(reader.path, kinds[reader.source])
+    if isinstance(reader, RequiredFileGate | Sha256Gate):
+        return ReadPath(reader.path, "artifact")
+    if isinstance(
+        reader, WandbExtractor | MlflowExtractor | WandbSummaryRequiredGate | MlflowRequiredGate
+    ):
         return None
-    assert_never(gate)
+    assert_never(reader)
 
 
 def read_paths(experiment: Experiment, phase: Phase) -> set[ReadPath]:
@@ -203,15 +188,13 @@ def read_paths(experiment: Experiment, phase: Phase) -> set[ReadPath]:
     :return set[ReadPath]: The distinct paths with how each is read; a path two readers read
         differently appears once per kind.
     """
-    extractors = [
+    readers = [
         experiment.metric.extractor,
         *(constraint.extractor for constraint in experiment.constraints),
         *(observation.extractor for observation in experiment.observe),
+        *phase.gates,
     ]
-    paths = [
-        *(_extractor_read_path(extractor) for extractor in extractors),
-        *(_gate_read_path(gate) for gate in phase.gates),
-    ]
+    paths = (_read_path(reader) for reader in readers)
     return {path for path in paths if path is not None and not is_captured_stream(path.relative)}
 
 
