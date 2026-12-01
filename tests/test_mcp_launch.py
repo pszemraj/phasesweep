@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -164,12 +165,11 @@ def _launch_with_poison_project(
 
 
 def test_safe_tool_returns_safe_mcp_error() -> None:
-    @_safe_tool
     def boom() -> None:
         raise UnknownExperimentError("srv")
 
     with pytest.raises(ValueError, match="unknown experiment id 'srv'"):
-        boom()
+        asyncio.run(_safe_tool(boom, "boom")())
 
 
 def test_concurrency_limit_error_bounds_actionable_run_ids() -> None:
@@ -289,12 +289,11 @@ def test_capacity_refusal_qualifies_unobservable_runner_liveness(
 
 
 def test_safe_tool_redacts_unexpected_exception() -> None:
-    @_safe_tool
-    def boom() -> None:
+    async def boom() -> None:
         raise OSError("/tmp/SECRET_PATH/config.yaml")
 
     with pytest.raises(ValueError) as excinfo:
-        boom()
+        asyncio.run(_safe_tool(boom, "boom")())
     assert str(excinfo.value) == (
         "internal server error in boom; report it to the operator and do not retry immediately"
     )

@@ -368,7 +368,6 @@ def test_fastmcp_registers_its_tools(tmp_path: Path) -> None:
     key_schema = schemas[TOOL_EXPLAIN_CONFIG]["properties"]["key"]
     assert key_schema["description"]
     assert {"type": "string", "maxLength": 200} in key_schema["anyOf"]
-    assert server._tool_manager.get_tool(TOOL_EXPLAIN_CONFIG).is_async is False
     assert schemas[TOOL_GET_GUIDE]["properties"] == {}
     assert sorted(schemas[TOOL_LIST_EXPERIMENTS]["properties"]) == ["cursor", "limit"]
     assert schemas[TOOL_LIST_EXPERIMENTS].get("required") is None
