@@ -534,7 +534,9 @@ def test_trial_failure_reasons_and_their_stderr_quote_never_reach_status_or_snap
 
 def test_the_delivery_remedy_counts_records_and_run_creations_apart(tmp_path: Path) -> None:
     """``pending`` sums the two, and the remedy words them as a run's closing line does, once the run has ended."""
-    status = status_snapshot(read_status(make_experiment(persistent=tmp_path)))
+    status = run_result_snapshot(
+        read_status(make_experiment(persistent=tmp_path)), [], represented_config_fingerprint=None
+    ).status
 
     def delivery(counts: dict[str, int], state: str) -> dict[str, object]:
         payload = status_payload(
