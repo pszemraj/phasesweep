@@ -1109,7 +1109,7 @@ class PhaseSweepMCP:
                 )
                 with self._runs.transition_lock(handle):
                     terminal_status = self._runs.recorded_terminal_status(handle)
-                    cleanup_recovered = self._runs._cleanup_recovered(handle)
+                    cleanup_recovered = self._runs.cleanup_recovery(handle) is not None
                     confirmed = runner_group_gone and (
                         gone
                         or (

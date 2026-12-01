@@ -215,7 +215,7 @@ def recover_run(
                 needs,
                 confirm=confirm,
                 view=view,
-                cleanup_recorded=store._cleanup_recovered(handle),
+                cleanup_recorded=store.cleanup_recovery(handle) is not None,
             )
             # The runner may have written its terminal status after the initial
             # read. Cleanup has now confirmed it is dead, so use its final status

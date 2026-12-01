@@ -869,7 +869,7 @@ def test_run_state_json_live_symlinks_are_rejected(tmp_path: Path, record_kind: 
     elif record_kind == "cleanup_uncertain":
         assert not store.cleanup_uncertain(handle)
     else:
-        assert not store._cleanup_recovered(handle)
+        assert not store.cleanup_recovery(handle)
 
 
 @pytest.mark.parametrize(
@@ -1305,6 +1305,35 @@ def test_cleanup_uncertain_marker_shape_is_validated(tmp_path: Path, payload: ob
     assert tree_snapshot(tmp_path / "state") == before
 
 
+def test_pending_handle_takes_its_cleanup_markers_identity_even_without_a_pid(
+    tmp_path: Path,
+) -> None:
+    """A launching handle's valid marker supplies the runner identity, whatever it records."""
+    store = RunStore(tmp_path / "state")
+    pending = make_run_handle(run_id="exp-1", config_sha256="a" * 64, launch_state="launching")
+    store.create(pending)
+    earlier_boot = "00000000-0000-4000-8000-000000000001"
+    private_atomic_write_text(
+        store.cleanup_uncertain_path("exp-1"),
+        json.dumps(
+            {
+                "schema_version": CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
+                "run_id": "exp-1",
+                "config_sha256": "a" * 64,
+                "pid": None,
+                "pgid": None,
+                "pid_starttime": None,
+                "boot_id": earlier_boot,
+                "pid_namespace": None,
+                "cleanup_confirmed": False,
+                "failure": None,
+            }
+        ),
+    )
+
+    assert store.cleanup_identity(pending).boot_id == earlier_boot
+
+
 def test_cleanup_uncertain_marker_preserves_spawned_identity_for_pending_handle(
     tmp_path: Path,
 ) -> None:
@@ -1619,7 +1648,7 @@ def test_cleanup_recovery_rejects_records_that_cannot_release_the_reservation(
         ),
     )
 
-    assert not store._cleanup_recovered(handle)
+    assert not store.cleanup_recovery(handle)
     observation = store.observe(handle)
     assert observation.state == "running"
     assert observation.recovery_required

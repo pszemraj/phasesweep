@@ -907,7 +907,12 @@ class RunStore:
             return None
         if not isinstance(experiment_id, str) or not SAFE_NAME_PATTERN.fullmatch(experiment_id):
             return None
-        if not is_sha256_hex(config_sha256) or not _valid_config_path(config_path):
+        if (
+            not is_sha256_hex(config_sha256)
+            or not isinstance(config_path, str)
+            or "\0" in config_path
+            or not Path(config_path).is_absolute()
+        ):
             return None
         if type(allow_cancel) is not bool:
             return None
@@ -1000,7 +1005,7 @@ class RunStore:
         needs_recovery_evidence = cleanup_confirmed is False or (
             status is None and handle.launch_state == "spawned" and not runner_alive and not gone
         )
-        cleanup_recovered = needs_recovery_evidence and self._cleanup_recovered(handle)
+        cleanup_recovered = needs_recovery_evidence and self.cleanup_recovery(handle) is not None
         terminal_cleanup_uncertain = cleanup_confirmed is False and not cleanup_recovered
         cleanup_recovery = marker_reserves or terminal_cleanup_uncertain
         snapshot_recovery = (
@@ -1070,15 +1075,11 @@ class RunStore:
         :param RunHandle handle: Run handle whose cleanup is uncertain.
         :param Mapping[str, object] | None failure: Operator failure retained for readers that cannot inspect the runner.
         """
-        existing = self._read_cleanup_identity(handle)
-        candidate = handle.process_identity
-        candidate_has_identity = candidate.pid is not None or candidate.pgid is not None
-        identity = existing if existing is not None and not candidate_has_identity else candidate
         payload = {
             "schema_version": CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
             "run_id": handle.run_id,
             "config_sha256": handle.config_sha256,
-            **asdict(identity),
+            **asdict(self.cleanup_identity(handle)),
             "cleanup_confirmed": False,
             "failure": dict(failure) if failure is not None else self.cleanup_failure(handle),
         }
@@ -1093,10 +1094,8 @@ class RunStore:
         :param RunHandle handle: Run whose cleanup failure should be read.
         :return object: Recorded failure for validation by the tool layer, or None.
         """
-        if self._read_cleanup_identity(handle) is None:
-            return None
-        payload = _read_json_object(self.cleanup_uncertain_path(handle.run_id))
-        return None if payload is None else payload.get("failure")
+        marker = self._read_cleanup_marker(handle)
+        return None if marker is None else marker[1]
 
     def clear_cleanup_uncertain(self, handle: RunHandle) -> None:
         """Clear a previously persisted cleanup uncertainty marker.
@@ -1112,23 +1111,18 @@ class RunStore:
         :param RunHandle handle: Run handle whose cleanup marker should be checked.
         :return bool: Whether a valid cleanup uncertainty marker exists.
         """
-        return self._read_cleanup_identity(handle) is not None
+        return self._read_cleanup_marker(handle) is not None
 
     def cleanup_identity(self, handle: RunHandle) -> ProcessIdentity:
-        """Return a valid cleanup marker's process identity, or the durable handle identity.
-
-        A marker may hold the only PID/PGID when the saved handle is still pre-spawn.
+        """Return the runner identity: a pre-spawn handle's cleanup marker's, else the handle's.
 
         :param RunHandle handle: Run handle whose runner identity is needed.
-        :return ProcessIdentity: Marker identity when stronger, otherwise handle identity.
+        :return ProcessIdentity: The marker's identity for a launching handle with a valid
+            marker, otherwise the handle's.
         """
-        marker_identity = self._read_cleanup_identity(handle)
-        if (
-            handle.launch_state == "launching"
-            and marker_identity is not None
-            and (marker_identity.pid is not None or marker_identity.pgid is not None)
-        ):
-            return marker_identity
+        marker = self._read_cleanup_marker(handle)
+        if handle.launch_state == "launching" and marker is not None:
+            return marker[0]
         return handle.process_identity
 
     def runner_view(self, handle: RunHandle) -> RunnerView:
@@ -1202,7 +1196,7 @@ class RunStore:
                     for attempt_id in recovered_ids
                     if generations.get(attempt_id) == handle.run_id
                 )
-        payload = self._read_cleanup_recovery(handle)
+        payload = self.cleanup_recovery(handle)
         if payload is None:
             return attempt_ids, {}
         authorized = set(payload["reaped_attempt_ids"])
@@ -1273,47 +1267,38 @@ class RunStore:
         payload = _read_json_object(self.status_path(handle.run_id))
         return payload if payload is not None and _valid_terminal_status(payload, handle) else None
 
-    def _cleanup_recovered(self, handle: RunHandle) -> bool:
-        """Return whether operator recovery evidence confirms cleanup for this run.
+    def cleanup_recovery(self, handle: RunHandle) -> CleanupRecovery | None:
+        """Read operator cleanup evidence bound to this run and its config digest.
 
-        :param RunHandle handle: Run handle whose recovery evidence should be checked.
-        :return bool: Whether valid recovery evidence confirms cleanup.
-        """
-        return self._read_cleanup_recovery(handle) is not None
-
-    def _read_cleanup_recovery(self, handle: RunHandle) -> CleanupRecovery | None:
-        """Read matching operator cleanup evidence for a run handle.
-
-        :param RunHandle handle: Run handle whose recovery evidence should be read.
-        :return CleanupRecovery | None: The recovery payload when the file
-            exists, parses as a JSON object, and its ``run_id``,
-            ``config_sha256``, and ``cleanup_confirmed`` fields match this
-            handle; ``None`` otherwise.
+        :param RunHandle handle: Run whose recovery evidence is read.
+        :return CleanupRecovery | None: The validated record, or ``None`` when absent or invalid.
         """
         payload = _read_json_object(self.cleanup_recovery_path(handle.run_id))
-        return payload if payload is not None and _valid_cleanup_recovery(payload, handle) else None
+        if payload is None or (payload.get("run_id"), payload.get("config_sha256")) != (
+            handle.run_id,
+            handle.config_sha256,
+        ):
+            return None
+        try:
+            return _CLEANUP_RECOVERY_ADAPTER.validate_python(payload, strict=True)
+        except ValidationError:
+            return None
 
-    def _read_cleanup_identity(
-        self,
-        handle: RunHandle,
-    ) -> ProcessIdentity | None:
-        """Read and validate this run's cleanup uncertainty marker.
+    def _read_cleanup_marker(self, handle: RunHandle) -> tuple[ProcessIdentity, object] | None:
+        """Read this run's cleanup uncertainty marker.
 
-        :param RunHandle handle: Run handle whose cleanup marker should be read.
-        :return ProcessIdentity | None: Valid marker identity, or ``None`` if unavailable.
+        :param RunHandle handle: Run whose marker is read.
+        :return tuple[ProcessIdentity, object] | None: The marker's runner identity and recorded
+            failure, or ``None`` when absent or invalid.
         """
         payload = _read_json_object(self.cleanup_uncertain_path(handle.run_id))
-        if payload is None:
+        if (
+            payload is None
+            or payload.get("cleanup_confirmed") is not False
+            or (payload.get("schema_version"), payload.get("run_id"), payload.get("config_sha256"))
+            != (CLEANUP_UNCERTAINTY_SCHEMA_VERSION, handle.run_id, handle.config_sha256)
+        ):
             return None
-        if payload.get("schema_version") != CLEANUP_UNCERTAINTY_SCHEMA_VERSION:
-            return None
-        if payload.get("run_id") != handle.run_id:
-            return None
-        if payload.get("config_sha256") != handle.config_sha256:
-            return None
-        if payload.get("cleanup_confirmed") is not False:
-            return None
-
         identity = _recorded_process_identity(payload)
         if identity is None:
             return None
@@ -1332,7 +1317,7 @@ class RunStore:
                 for name, value in asdict(identity).items()
             ):
                 return None
-        return identity
+        return identity, payload.get("failure")
 
 
 def _valid_terminal_status(
@@ -1366,28 +1351,6 @@ def _valid_terminal_status(
             return False
         if result_publication_state == "prepared" and result_snapshot_state != "pending":
             return False
-    return True
-
-
-def _valid_cleanup_recovery(
-    payload: dict[str, object], handle: RunHandle
-) -> TypeGuard[CleanupRecovery]:
-    """Validate run binding and every operator-authorized recovered trial location.
-
-    :param dict[str, object] payload: Decoded operator cleanup recovery JSON.
-    :param RunHandle handle: Run and configuration identity that the record must name.
-    :return bool: Whether the binding and every recovered attempt location are valid.
-    """
-    if not (
-        payload.get("run_id") == handle.run_id
-        and payload.get("config_sha256") == handle.config_sha256
-        and payload.get("cleanup_confirmed") is True
-    ):
-        return False
-    try:
-        _CLEANUP_RECOVERY_ADAPTER.validate_python(payload, strict=True)
-    except ValidationError:
-        return False
     return True
 
 
@@ -1426,15 +1389,6 @@ def _valid_positive_optional_int(value: object) -> TypeGuard[int | None]:
     :return TypeGuard[int | None]: Whether the value is None or a positive built-in integer.
     """
     return value is None or (type(value) is int and value > 0)
-
-
-def _valid_config_path(value: object) -> TypeGuard[str]:
-    """Accept absolute path strings without NUL.
-
-    :param object value: Candidate cataloged config file path.
-    :return TypeGuard[str]: Whether the value is a built-in string naming an absolute path without NUL.
-    """
-    return type(value) is str and "\0" not in value and Path(value).is_absolute()
 
 
 def _valid_optional_boot_id(value: object) -> TypeGuard[str | None]:
