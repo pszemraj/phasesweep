@@ -157,11 +157,8 @@ def _metric_semantics_payload(metric: Metric) -> JsonObject:
 def _extractor_fields(extractor: _Frozen) -> tuple[str, ...]:
     """Describe an extractor as its kind and its set ``key=value`` fields.
 
-    A string is written as configured, in double quotes when it is empty or holds whitespace
-    or a double quote, and as an escaped literal when it spans lines.
-
     :param _Frozen extractor: A configured metric or observation extractor.
-    :return tuple[str, ...]: The kind, then the fields in declaration order.
+    :return tuple[str, ...]: The kind, then the fields in declaration order; a string is quoted when empty or holding whitespace or a double quote, and escaped when it spans lines.
     """
     fields = extractor.model_dump(mode="json", exclude_none=True)
     kind = fields.pop("type")
@@ -283,8 +280,7 @@ def experiment_disclosures(
     """Yield the contract and warning lines ``validate`` and ``run --dry-run`` print, in order.
 
     :param Experiment experiment: Loaded experiment to describe.
-    :return Iterator[tuple[Phase | None, list[tuple[bool, str | ReportFields]]]]: The phase
-        (``None`` for the experiment block) and its lines, each flagged ``True`` when a warning.
+    :return Iterator[tuple[Phase | None, list[tuple[bool, str | ReportFields]]]]: The phase (``None`` for the experiment block) and its lines, each flagged ``True`` when a warning.
     """
     yield (
         None,
@@ -351,13 +347,10 @@ def _evaluation_point_line(metric: Metric) -> str:
 
 
 def _environment_contract_line(experiment: Experiment) -> str:
-    """Describe the trainer environment contract and which of its values pin a study.
-
-    The line reads the config, never ``os.environ``, so every shell prints the same text.
+    """Describe the trainer environment contract and which of its values pin a study, from the config alone so every shell prints the same text.
 
     :param Experiment experiment: Loaded experiment.
-    :return str: One line naming the digested inherited names, the ``env`` keys and the
-        pass-through names; a pass-through name also set under ``env`` is flagged as digested.
+    :return str: One line naming the digested inherited names, the ``env`` keys and the pass-through names; a pass-through name also set under ``env`` is flagged as digested.
     """
     execution = experiment.execution
     contract = execution.inherit_env
@@ -630,8 +623,7 @@ class Phase(_Frozen):
     def _validate_gpu_isolation_config(self) -> Phase:
         """Refuse ambiguous GPU isolation settings.
 
-        :raises ValueError: The device lists, ``gpu_policy``, ``n_jobs`` and
-            ``allow_no_gpu_isolation`` contradict each other.
+        :raises ValueError: The device lists, ``gpu_policy``, ``n_jobs`` and ``allow_no_gpu_isolation`` contradict each other.
         :return Phase: Self, unchanged.
         """
         if self.gpu_ids is not None and self.gpu_devices is not None:
@@ -665,8 +657,7 @@ class Phase(_Frozen):
     def _override_keys(self) -> Iterator[tuple[str, str]]:
         """Yield each trainer key the phase sets, with the field that sets it.
 
-        :return Iterator[tuple[str, str]]: ``(field, key)`` pairs for ``fixed_overrides``,
-            ``search_space`` and ``repeats.key``.
+        :return Iterator[tuple[str, str]]: ``(field, key)`` pairs for ``fixed_overrides``, ``search_space`` and ``repeats.key``.
         """
         yield from (("fixed_overrides", key) for key in self.fixed_overrides)
         yield from (("search_space", key) for key in self.search_space)
@@ -826,8 +817,7 @@ class ExecutionContext(_Frozen):
     def _validate_inherit_names(self) -> ExecutionContext:
         """Refuse listed names no environment variable can have, repeats and overlaps.
 
-        :raises ValueError: A name is empty, padded or holds ``=`` or NUL, a list repeats a
-            name, ``inherit_env`` lists a built-in pass-through name, or the lists overlap.
+        :raises ValueError: A name is empty, padded or holds ``=`` or NUL, a list repeats a name, ``inherit_env`` lists a built-in pass-through name, or the lists overlap.
         :return ExecutionContext: Self, unchanged.
         """
         named_contracts = {"passthrough_env": self.passthrough_env}
@@ -890,8 +880,7 @@ class ExecutionContext(_Frozen):
     def inherited_env_names(self) -> tuple[str, ...] | None:
         """List the ambient variable names the ``inherit_env`` contract admits.
 
-        :return tuple[str, ...] | None: The tracked names, or None when ``inherit_env`` is
-            ``all`` and every ambient variable is admitted.
+        :return tuple[str, ...] | None: The tracked names, or None when ``inherit_env`` is ``all`` and every ambient variable is admitted.
         """
         return None if self.inherit_env == "all" else self.tracked_env_names()
 
@@ -1011,8 +1000,7 @@ class Experiment(_Frozen):
         """Yield the phases a run starting at ``from_phase`` reaches, in order.
 
         :param str | None from_phase: Phase to start at; ``None`` starts at the first.
-        :return Iterator[tuple[int, Phase]]: Each reached phase with its declaration index;
-            empty when ``from_phase`` names no phase.
+        :return Iterator[tuple[int, Phase]]: Each reached phase with its declaration index; empty when ``from_phase`` names no phase.
         """
         reached = from_phase is None
         for index, phase in enumerate(self.phases):
@@ -1027,10 +1015,8 @@ class Experiment(_Frozen):
 
         :param str | None value: Configured Optuna storage locator.
         :param ValidationInfo info: Validation info carrying the config directory, if any.
-        :raises ValueError: The locator is another URL, carries a query or fragment, names no
-            file, or anchors under a config directory holding ``?`` or ``#``.
-        :return str | None: The locator, with a relative journal path anchored to the config
-            file's directory as a four-slash URL.
+        :raises ValueError: The locator is another URL, carries a query or fragment, names no file, or anchors under a config directory holding ``?`` or ``#``.
+        :return str | None: The locator, with a relative journal path anchored to the config file's directory as a four-slash URL.
         """
         if value is None or value == "auto":
             return value
@@ -1067,8 +1053,7 @@ class Experiment(_Frozen):
         """Refuse entries a process environment cannot carry and names PhaseSweep sets.
 
         :param dict[str, str] value: Configured trainer environment.
-        :raises ValueError: A name is empty or holds ``=`` or NUL, a value holds NUL, or a
-            name is set per attempt.
+        :raises ValueError: A name is empty or holds ``=`` or NUL, a value holds NUL, or a name is set per attempt.
         :return dict[str, str]: The mapping, unchanged.
         """
         bad_names = [name for name in value if not _is_environment_name(name)]
@@ -1127,8 +1112,7 @@ class Experiment(_Frozen):
     def _validate_override_wire(self) -> Experiment:
         """Require every value the trainer receives to have a form under ``override_format``.
 
-        :raises ValueError: A trainer_config value, fixed override or choice has no such form,
-            or two choices of one key render alike.
+        :raises ValueError: A trainer_config value, fixed override or choice has no such form, or two choices of one key render alike.
         :return Experiment: Self, unchanged.
         """
         fmt = self.override_format
@@ -1289,8 +1273,7 @@ def _trial_command_fields(command: str, fmt: OverrideFormat) -> set[str]:
 
     :param str command: The ``trial_command`` template.
     :param OverrideFormat fmt: The experiment's ``override_format``.
-    :raises ValueError: The template has unbalanced braces, a format spec or conversion, an
-        unknown placeholder, or another format's input placeholder.
+    :raises ValueError: The template has unbalanced braces, a format spec or conversion, an unknown placeholder, or another format's input placeholder.
     :return set[str]: Placeholder names the template references.
     """
     try:
@@ -1330,17 +1313,12 @@ def _trial_command_fields(command: str, fmt: OverrideFormat) -> set[str]:
 def _export_origins(
     phase: Phase, origins_by_phase: Mapping[str, Mapping[str, str]]
 ) -> dict[str, str]:
-    """Check how a phase combines its parents' keys with its own, and return what it exports.
-
-    An origin is ``<phase>:fixed`` or ``<phase>:sampled``. A re-exported key keeps its origin,
-    so a diamond through one origin is valid; the repeat key is never exported.
+    """Check how a phase combines its parents' keys with its own, and return what it exports (a re-exported key keeps its origin, so a diamond is valid).
 
     :param Phase phase: Phase being checked.
-    :param Mapping[str, Mapping[str, str]] origins_by_phase: Exported origins of each
-        earlier phase.
-    :raises ValueError: Parents export one key with different origins the phase does not fix,
-        the phase searches a key a parent sampled, or two keys are dotted prefixes.
-    :return dict[str, str]: Origin of each key the phase exports.
+    :param Mapping[str, Mapping[str, str]] origins_by_phase: Exported origins of each earlier phase.
+    :raises ValueError: Parents export one key with different origins the phase does not fix, the phase searches a key a parent sampled, or two keys are dotted prefixes.
+    :return dict[str, str]: Origin (``<phase>:fixed`` or ``<phase>:sampled``) of each key the phase exports; the repeat key is never exported.
     """
     inherited: dict[str, set[str]] = {}
     for parent in phase.inherits:
