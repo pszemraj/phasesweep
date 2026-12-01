@@ -66,7 +66,13 @@ from phasesweep.runtime.time import utc_now_iso
 
 if TYPE_CHECKING:
     from phasesweep.runtime.json import JsonObject, JsonValue
-    from phasesweep.tracking.records import MlflowCapture, MlflowQuery, MlflowTarget, RunBinding
+    from phasesweep.tracking.records import (
+        MlflowCapture,
+        MlflowQuery,
+        MlflowTarget,
+        RunBinding,
+        RunIdentity,
+    )
 
 log = logging.getLogger(__name__)
 
@@ -1260,13 +1266,14 @@ def locate_objective_position(
     )
 
 
-def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunBinding) -> list[RunBinding]:
+def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[RunBinding]:
     """Collect the bound runs of the earlier attempts that trained in the trial's directory.
 
     An earlier attempt that never bound a run logged nothing to merge.
 
     :param TrialContext ctx: Attempt naming its earlier attempts, oldest first.
-    :param RunBinding binding: This attempt's verified binding.
+    :param RunIdentity binding: This attempt's verified binding, or its launch identity when
+        its trainer bound no run.
     :raises ValueError: An earlier binding is unreadable or names another target or trial input.
     :return list[RunBinding]: The earlier bindings, oldest first.
     """
@@ -1306,17 +1313,21 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
     :raises EvidenceUnreadableError: MLflow gave no answer: it was unreachable, refused
         access, lacked its SDK, timed out, or the reader's outcome is unknown.
     :raises MlflowObjectiveMissingError: A finished managed first attempt lacks the objective metric.
-    :raises NothingToScoreError: A retry in a reused directory never bound a run, or it omitted
-        the objective and either logged other trainer metrics or has no earlier selected point.
+    :raises NothingToScoreError: A retry in a reused directory omitted the objective and either
+        logged other trainer metrics or has no earlier selected point, or, trainer-owned, logged
+        nothing (or bound no run) and has no FINISHED earlier run to score it.
     :raises ExtractorError: Binding or remote evidence cannot be accepted.
     """
     from phasesweep.evidence.mlflow import validate_capture
     from phasesweep.tracking.mlflow import ObjectiveMissingError, request_operation
+    from phasesweep.tracking.records import validate_identity
     from phasesweep.tracking.session import (
         BINDING_FILE,
+        EXPECTED_BINDING_FILE,
         attempt_tracking_dir,
         gave_no_answer,
         read_attempt_binding,
+        read_record,
     )
 
     if ctx.mlflow_capture:
@@ -1327,24 +1338,29 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
         ctx.trial_dir.parent.parent, ctx.generation_id, ctx.attempt_id
     )
     # Managed runs are bound before launch, so only a trainer-owned run can be missing. A
-    # rerun in a reused directory that never opened a run skipped work, so it reruns afresh.
+    # rerun in a reused directory that never opened a run found its training finished, so
+    # its trial's earlier runs are read without one.
     unbound = not (tracking_dir / BINDING_FILE).is_file()
     never_bound = (
         "The trainer never bound its MLflow run; call "
         "phasesweep.tracking.bind_mlflow_run(run_id) inside its active run."
     )
-    if unbound and _in_reused_directory(ctx):
-        raise NothingToScoreError(never_bound)
+    binding: RunBinding | None = None
     try:
-        if unbound:
+        if unbound and not _in_reused_directory(ctx):
             raise ValueError(never_bound)
-        binding = read_attempt_binding(
-            tracking_dir,
-            generation_id=ctx.generation_id,
-            attempt_id=ctx.attempt_id,
-            overrides_sha256=ctx.overrides_sha256,
-        )
-        earlier = _earlier_mlflow_bindings(ctx, binding)
+        if unbound:
+            identity = validate_identity(read_record(tracking_dir / EXPECTED_BINDING_FILE))
+        else:
+            binding = identity = read_attempt_binding(
+                tracking_dir,
+                generation_id=ctx.generation_id,
+                attempt_id=ctx.attempt_id,
+                overrides_sha256=ctx.overrides_sha256,
+            )
+        earlier = _earlier_mlflow_bindings(ctx, identity)
+        if binding is None and not earlier:
+            raise ObjectiveMissingError(never_bound)
         stop = time.monotonic() + ctx.mlflow_settings["timeout_seconds"]
         worker_id, worker_dir = ctx.process_slot
         retrieved = request_operation(
@@ -1361,7 +1377,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
             environment=ctx.mlflow_environment or {},
             deadline=min(stop, deadline) if deadline is not None else stop,
         )
-        source_run = retrieved.pop("objective_run_id", binding["run_id"])
+        source_run = retrieved.pop("objective_run_id", None)
         if not isinstance(source_run, str):
             raise ValueError("MLflow capture names no run for its objective.")
         capture = validate_capture(retrieved)
@@ -1369,7 +1385,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
         # A retry with no usable objective gets a fresh directory on its next launch.
         if _in_reused_directory(ctx):
             raise NothingToScoreError(str(exc)) from exc
-        if binding["run_mode"] != "managed":
+        if identity["run_mode"] != "managed":
             raise ExtractorError(str(exc)) from exc
         raise MlflowObjectiveMissingError(str(exc)) from exc
     except (OSError, ValueError, RuntimeError) as exc:  # every NO_ANSWER error included
@@ -1382,7 +1398,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
         raise EvidenceUnreadableError(str(exc)) from exc
     # The objective's selected point in an earlier attempt's run discloses the trial's result
     # the way an earlier attempt's value file does; delivery still goes to the bound run.
-    if source_run != binding["run_id"]:
+    if binding is None or source_run != binding["run_id"]:
         ctx.earlier_files.append(f"mlflow:{source_run}")
     ctx.mlflow_capture.update(retrieved)
     return capture

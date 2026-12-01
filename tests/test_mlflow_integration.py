@@ -612,6 +612,82 @@ with mlflow.start_run() as run:
     assert delivery_status(original)["pending"] == 0
 
 
+@pytest.mark.parametrize("stopped", ["after_its_run_ended", "inside_its_run"])
+def test_a_trainer_owned_rerun_that_binds_no_run_is_scored_from_a_finished_earlier_run(
+    local_server, harness, tmp_path: Path, stopped: str
+) -> None:
+    """A trainer-owned rerun that finds its training finished and exits 0 without a run is scored from the earlier attempt's run when its trainer ended that run FINISHED, so nothing trains twice; a run its interruption left unfinished did not reach its end, and the trial trains again in a fresh directory."""
+    import signal
+
+    from phasesweep.tracking.records import WINNER_TAG
+
+    uri, client, experiment_id, _process = local_server
+    gate = harness.gate
+    inside = stopped == "inside_its_run"
+    trainer = tmp_path / "resuming_trainer.py"
+    trainer.write_text(
+        f"""import argparse, os, time
+from pathlib import Path
+import mlflow
+from phasesweep.tracking import bind_mlflow_run
+
+gate = Path({str(gate)!r})
+parser = argparse.ArgumentParser()
+parser.add_argument("--x", type=int)
+x = parser.parse_args().x
+done = Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "trained"
+if done.exists():
+    raise SystemExit(0)
+with (gate / "trainings").open("a") as log:
+    log.write("trained\\n")
+
+
+def hold():
+    if (gate / "hold-0").exists():
+        (gate / "reached-0").touch()
+        while (gate / "hold-0").exists():
+            time.sleep(0.05)
+
+
+with mlflow.start_run() as run:
+    bind_mlflow_run(run.info.run_id)
+    mlflow.log_metric("loss", x + 5, step=1)
+    done.touch()
+    if {inside}:
+        hold()
+hold()
+""",
+        encoding="utf-8",
+    )
+    config = _managed_loss_experiment(tmp_path, uri, experiment_id, trainer, n_trials=1).model_dump(
+        mode="json"
+    )
+    config["mlflow"]["run_mode"] = "trainer"
+    config["storage"] = f"journal:///{tmp_path / 'study.journal'}"
+    experiment = Experiment.model_validate(config)
+    path = harness.config(experiment)
+
+    attempts = "tags.`phasesweep.phase` = 'p'"
+    harness.interrupt(path, 0, signal.SIGINT)
+    (first,) = client.search_runs([experiment_id], filter_string=attempts)
+    assert (first.info.status == "FINISHED") is not inside
+    harness.release()
+    harness.complete(path)
+
+    _, (winner,) = read_result(experiment, phase_names=["p"])
+    assert winner is not None and winner.metric in (5, 6)
+    trained = 2 if inside else 1
+    assert len((gate / "trainings").read_text().splitlines()) == trained
+    assert len(client.search_runs([experiment_id], filter_string=attempts)) == trained
+    if not inside:
+        assert client.get_run(first.info.run_id).data.tags[WINNER_TAG] == "true"
+        # Replaying the published winner verifies the earlier run it was scored from.
+        replayed = run_experiment(experiment)["p"]
+        assert replayed.metric == winner.metric
+        capture = replayed.objective_provenance["remote_capture"]
+        assert capture["binding"]["run_id"] == first.info.run_id
+
+
 @pytest.mark.parametrize(
     "trainer_outcome", ["bare_crash", "ended_crash", "no_objective", "ended_then_logged"]
 )

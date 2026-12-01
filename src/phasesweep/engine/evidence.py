@@ -733,7 +733,9 @@ def _verify_trial_evidence_dir(
     elif verification.mlflow_query is not None:
         from phasesweep.evidence.mlflow import observation_id
         from phasesweep.evidence.models import MlflowExtractor
+        from phasesweep.tracking.records import validate_binding
         from phasesweep.tracking.session import (
+            BINDING_FILE,
             attempt_tracking_dir,
             read_attempt_binding,
             read_binding,
@@ -741,12 +743,27 @@ def _verify_trial_evidence_dir(
 
         tracking_dir = attempt_tracking_dir(trial_dir.parent.parent, generation_id, attempt_id)
         try:
-            binding = read_attempt_binding(
-                tracking_dir,
-                generation_id=generation_id,
-                attempt_id=attempt_id,
-                overrides_sha256=trainer_input["sha256"],
-            )
+            if (tracking_dir / BINDING_FILE).is_file():
+                binding = read_attempt_binding(
+                    tracking_dir,
+                    generation_id=generation_id,
+                    attempt_id=attempt_id,
+                    overrides_sha256=trainer_input["sha256"],
+                )
+            else:
+                # A trainer-owned rerun that bound no run is scored from its trial's newest
+                # earlier run, which must still be the one that attempt bound.
+                if not isinstance(capture, Mapping):
+                    raise ValueError("it bound no run and has no MLflow capture")
+                binding = validate_binding(capture["binding"])
+                standing_in = attempt_tracking_dir(
+                    trial_dir.parent.parent, binding["generation_id"], binding["attempt_id"]
+                )
+                if (
+                    binding["overrides_sha256"] != trainer_input["sha256"]
+                    or read_binding(standing_in) != binding
+                ):
+                    raise ValueError("the earlier run it was scored from is not its trial's")
             if (
                 capture is None
                 or capture.get("kind") != "mlflow"

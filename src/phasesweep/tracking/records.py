@@ -99,8 +99,10 @@ class MlflowQuery(TypedDict):
 class MlflowCapture(TypedDict):
     """Frozen native evidence captured from one finished run and the trial's earlier runs.
 
-    ``earlier_bindings`` names, oldest first, the runs of the earlier attempts that ran in
-    the same trial directory, whose metric histories were merged under the bound run's.
+    ``binding`` names the attempt's own run or, for a trainer-owned rerun that bound none, the
+    trial's newest earlier run. ``earlier_bindings`` names, oldest first, the other runs of the
+    earlier attempts that ran in the same trial directory, whose metric histories were merged
+    under the bound run's.
     """
 
     kind: Literal["mlflow"]
@@ -202,11 +204,15 @@ class PendingCreation(TypedDict):
 
 
 class CaptureRequest(TypedDict):
-    """Worker request to fetch finished evidence for a bound run and the trial's earlier runs."""
+    """Worker request to fetch finished evidence for a bound run and the trial's earlier runs.
+
+    ``binding`` is ``None`` for a trainer-owned rerun that bound no run, which ``earlier``
+    then scores alone.
+    """
 
     action: Literal["capture"]
     settings: MlflowTarget
-    binding: RunBinding
+    binding: RunBinding | None
     earlier: list[RunBinding]
     query: MlflowQuery
     timeout_at: float

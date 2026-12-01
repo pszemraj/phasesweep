@@ -558,8 +558,8 @@ def publish_trial(
 ) -> None:
     """Mirror a terminal trial after confirmed process cleanup.
 
-    COMPLETE trials publish accepted evidence to their bound native run.
-    Failed or interrupted trials finish only managed runs; unbound attempts
+    COMPLETE trials publish accepted evidence to their bound native run. Failed or
+    interrupted trials finish only managed runs. Unbound attempts, whatever their outcome,
     and trainer-owned failed runs are left alone. An upload MLflow does not answer stays
     pending for the run's closeout, which retries its own records.
 
@@ -580,7 +580,7 @@ def publish_trial(
             raise ValueError(f"Completed trial {trial.number} records no attempt id.")
         return
     directory = attempt_tracking_dir(_experiment_dir(experiment), generation_id, attempt_id)
-    if trial.state != TrialState.COMPLETE and not (directory / BINDING_FILE).is_file():
+    if not (directory / BINDING_FILE).is_file():
         return
     binding = read_binding(directory)
     paths = _save_attempt_intents(

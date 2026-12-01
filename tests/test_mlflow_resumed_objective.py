@@ -32,6 +32,7 @@ def _rerun(
     run_mode: str = "managed",
     gate: MlflowRequiredGate | None = None,
     own_metrics: dict[str, float] | None = None,
+    earlier_status: str = "FINISHED",
 ) -> tuple[dict[str, str | int], TrialContext]:
     """Bind a rerun in a reused directory whose own run logged ``own_metrics``, over one earlier run.
 
@@ -45,6 +46,7 @@ def _rerun(
     :param MlflowRequiredGate | None gate: Optional gate in the query, defaults to None.
     :param dict[str, float] | None own_metrics: What the rerun's own run logged, defaults to
         nothing.
+    :param str earlier_status: The earlier run's MLflow status, defaults to ``FINISHED``.
     :return tuple[dict[str, str | int], TrialContext]: The earlier binding and the rerun's context.
     """
     import mlflow
@@ -80,7 +82,9 @@ def _rerun(
     )
     own = mlflow_run(binding)
     own.data.metrics = dict(own_metrics or {})
-    earlier = mlflow_run(prior, metrics={"eval/loss": earlier_steps[-1][1], "n_params": 42.0})
+    earlier = mlflow_run(
+        prior, status=earlier_status, metrics={"eval/loss": earlier_steps[-1][1], "n_params": 42.0}
+    )
     earlier.data.params = {"lr": "0.1"}
     earlier.data.tags = {**earlier.data.tags, "dataset": "v2"}
     histories = {
@@ -181,16 +185,42 @@ def test_a_trainer_owned_rerun_without_the_point_anywhere_leaves_nothing_to_scor
     assert type(raised.value) is ExtractorError
 
 
-def test_a_trainer_owned_rerun_that_never_bound_a_run_leaves_nothing_to_score(
+def test_a_trainer_owned_rerun_that_never_bound_a_run_is_scored_from_its_finished_earlier_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A trainer-owned rerun in its trial's directory that exits without binding a run leaves nothing to score instead of failing the trial; outside a reused directory it fails."""
-    _, ctx = _rerun(tmp_path, monkeypatch, earlier_steps=[(100, 0.25)], run_mode="trainer")
+    """A trainer-owned rerun in its trial's directory that exits without binding a run is scored from its trial's newest earlier run, which the capture names as its binding and the objective's source; outside a reused directory it fails."""
+    prior, ctx = _rerun(tmp_path, monkeypatch, earlier_steps=[(100, 0.25)], run_mode="trainer")
     directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
     (directory / session.BINDING_FILE).unlink()
-    with pytest.raises(NothingToScoreError, match="never bound"):
-        run_extractor(ctx, _OBJECTIVE)
-    fresh = dataclasses.replace(ctx, baseline=EvidenceBaseline(False, {}))
+    fresh = dataclasses.replace(
+        ctx, baseline=EvidenceBaseline(False, {}), mlflow_capture={}, earlier_files=[]
+    )
+    provenance: JsonObject = {}
+    assert run_extractor(ctx, _OBJECTIVE, provenance=provenance) == 0.25
+    capture = provenance["remote_capture"]
+    assert isinstance(capture, dict)
+    assert (capture["binding"], capture["earlier_bindings"]) == (prior, [])
+    assert ctx.earlier_files == ["mlflow:stopped"]
     with pytest.raises(ExtractorError, match="never bound") as raised:
         run_extractor(fresh, _OBJECTIVE)
     assert type(raised.value) is ExtractorError
+
+
+@pytest.mark.parametrize("bound", [True, False], ids=["empty_run", "no_run"])
+def test_a_trainer_owned_rerun_is_not_scored_from_an_earlier_run_its_trainer_did_not_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: bool
+) -> None:
+    """A trainer-owned rerun that logged nothing, or bound no run, is not scored from an earlier run its interruption left RUNNING, since that run may lack the end of its training: it leaves nothing to score."""
+    _, ctx = _rerun(
+        tmp_path,
+        monkeypatch,
+        earlier_steps=[(100, 0.25)],
+        run_mode="trainer",
+        earlier_status="RUNNING",
+    )
+    if not bound:
+        directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
+        (directory / session.BINDING_FILE).unlink()
+    with pytest.raises(NothingToScoreError, match="is RUNNING, so it did not reach the end"):
+        run_extractor(ctx, _OBJECTIVE)
+    assert ctx.earlier_files == []

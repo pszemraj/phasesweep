@@ -652,6 +652,15 @@ def _finished_without(
     return f"MLflow run finished without {', '.join(lacking)}; available {'; '.join(available)}."
 
 
+def _trainer_metrics(data: _SdkRunData) -> list[str]:
+    """Name the metrics a run's trainer logged, leaving out the ``phasesweep.*`` ones delivered.
+
+    :param _SdkRunData data: Logged data of the run.
+    :return list[str]: The trainer's metric keys, sorted.
+    """
+    return sorted(key for key in data.metrics if not key.startswith("phasesweep."))
+
+
 def _metric_records(client: _SdkClient, run_id: str, key: str) -> list[Mapping[str, object]]:
     """Read one run's complete history of a metric as plain records.
 
@@ -685,13 +694,17 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
     them. A gate's param or tag the bound run lacks can come from the newest earlier run that
     logged it. A run that lacks the objective left nothing to score when its trainer logged
     other metrics, since it then ran without reporting the objective, or when the merged
-    history holds no selected point either.
+    history holds no selected point either. A trainer-owned rerun that bound no run, or whose
+    run logged no trainer metrics, is scored from its trial's earlier runs only when the
+    newest one that logged trainer metrics is FINISHED: its trainer ended that run, so the
+    training it recorded reached its end.
 
     :param _SdkClient client: Public MLflow client in the supervised worker.
-    :param CaptureRequest request: Trusted target, bound run, the trial's earlier runs
-        oldest first, and shared query.
+    :param CaptureRequest request: Trusted target, bound run or ``None``, the trial's earlier
+        runs oldest first, and shared query.
     :raises ObjectiveMissingError: The finished run omitted the objective and either logged
-        other trainer metrics or has no earlier observation the objective can select.
+        other trainer metrics or has no earlier observation the objective can select, or a
+        trainer-owned rerun that logged nothing has no FINISHED earlier run to score it.
     :raises ValueError: The run or an earlier run no longer matches its binding, the run ended
         FAILED or KILLED independently of delivery, restarted during capture, or finished without a required metric,
         param or tag (the message names it and the keys the run has) or without a metric's
@@ -703,7 +716,12 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
     from phasesweep.evidence.mlflow import merge_histories, observation_id, select_observation
     from phasesweep.evidence.models import MlflowExtractor, MlflowRequiredGate
 
-    binding, query = request["binding"], request["query"]
+    query, own, earlier = request["query"], request["binding"], request["earlier"]
+    # A rerun that bound no run is read from its trial's runs alone, the newest standing in
+    # for its own; the capture names that run.
+    binding = earlier[-1] if own is None else own
+    if own is None:
+        earlier = earlier[:-1]
     # Stop just before timeout_at, a shared monotonic instant, so the worker can report
     # the run's state; a nearer phase or run deadline still stops it first.
     reserve = report_reserve(request["settings"]["timeout_seconds"], _REPORT_SECONDS)
@@ -716,6 +734,12 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
             run = client.get_run(binding["run_id"])
             verify_remote(run, binding)
         status = run.info.status
+        if own is None and status != "FINISHED":
+            # No attempt is running that run any more, so waiting cannot change its status.
+            raise ObjectiveMissingError(
+                f"The trainer bound no MLflow run, and its trial's newest earlier run "
+                f"{binding['run_id']} is {status}, so it did not reach the end of its training."
+            )
         if readable_run_state(status, binding["run_mode"], run.data.tags):
             selections = {
                 identity: MlflowExtractor.model_validate(specification)
@@ -727,17 +751,20 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
             objective_key, objective_run = objective.metric_key, binding["run_id"]
             gate_params = {key for gate in gates for key in gate.params}
             gate_tags = {key for gate in gates for key in gate.tags}
-            earlier = request["earlier"]
             earlier_metrics: set[str] = set()
             # A newer run's value wins; the bound run's own values win over every earlier one.
             params: dict[str, str] = {}
             tags: dict[str, str] = {}
+            # The status of the newest run that logged trainer metrics before the rerun.
+            trained: str | None = None
             for prior in earlier:
                 prior_run = client.get_run(prior["run_id"])
                 verify_remote(prior_run, prior)
                 earlier_metrics.update(prior_run.data.metrics)
                 params.update((k, v) for k, v in prior_run.data.params.items() if k in gate_params)
                 tags.update((k, v) for k, v in prior_run.data.tags.items() if k in gate_tags)
+                if _trainer_metrics(prior_run.data):
+                    trained = prior_run.info.status
             lacking = _finished_without(
                 run.data,
                 metrics=keys,
@@ -749,7 +776,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 if objective_key not in earlier_metrics.union(run.data.metrics):
                     raise ObjectiveMissingError(lacking)
                 raise ValueError(lacking)
-            logged = sorted(key for key in run.data.metrics if not key.startswith("phasesweep."))
+            logged = _trainer_metrics(run.data)
             if objective_key not in run.data.metrics and logged:
                 # A trainer that logged metrics ran and did not report the objective, so an
                 # earlier run's point is not its result; only a run that logged nothing
@@ -757,6 +784,16 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 raise ObjectiveMissingError(
                     f"MLflow run finished without metric {objective_key!r} though its trainer "
                     f"logged {', '.join(logged)}, so its trial's earlier runs do not score it."
+                )
+            if own is None and logged:
+                trained = status
+            # A trainer-owned run is FINISHED only when its trainer ended it, so any other status
+            # means the training that run recorded may lack its end.
+            empty_rerun = own is None or not logged
+            if binding["run_mode"] == "trainer" and empty_rerun and trained != "FINISHED":
+                raise ObjectiveMissingError(
+                    "The rerun logged no trainer metrics, and its trial's newest earlier run "
+                    f"that did is {trained}, so it did not reach the end of its training."
                 )
             observations: dict[str, Observation] = {}
             for key in keys:
@@ -995,7 +1032,9 @@ def _dispatch(request: JsonObject) -> JsonObject:
             {
                 "action": "capture",
                 "settings": settings,
-                "binding": validate_binding(request["binding"]),
+                "binding": (
+                    None if request["binding"] is None else validate_binding(request["binding"])
+                ),
                 "earlier": [validate_binding(item) for item in _earlier_bindings(request)],
                 "query": parse_query(request["query"]),
                 "timeout_at": json_number(request, "timeout_at"),

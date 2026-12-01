@@ -214,10 +214,7 @@ def test_unsuccessful_remote_cannot_be_finished(status, delivered):
     run.data.tags.update({"phasesweep.outcome": status} if delivered else {})
     client = SimpleNamespace(get_run=lambda _: run)
     with pytest.raises(ValueError, match="unsuccessfully"):
-        _capture(
-            client,
-            {"binding": binding, "query": {}, "settings": {"timeout_seconds": 1}, "timeout_at": 0},
-        )
+        _capture(client, _capture_request(binding, timeout_seconds=1, timeout_at=0))
 
 
 def test_worker_keeps_sdk_retries_for_idempotent_operations(tmp_path, monkeypatch):
@@ -1150,10 +1147,7 @@ def test_trainer_run_is_never_finished_by_controller():
     binding = {**mlflow_binding(), "run_mode": "trainer"}
     client = SimpleNamespace(get_run=lambda _: mlflow_run(binding, status="RUNNING"))
     with pytest.raises(TimeoutError, match="was still RUNNING when timeout_seconds ran out"):
-        _capture(
-            client,
-            {"binding": binding, "query": {}, "settings": {"timeout_seconds": 0}, "timeout_at": 0},
-        )
+        _capture(client, _capture_request(binding, timeout_seconds=0, timeout_at=0))
 
 
 @pytest.fixture
