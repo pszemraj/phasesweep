@@ -1,12 +1,8 @@
 """The report of a ``phasesweep run``: the facts a person reads on the console, as blocks.
 
-Each block is one fact of the run, held as plain values. The progress blocks (phase start, trial,
-rerun, skipped phase and winner) are logged on ``phasesweep.report``: ``str()`` is the one-line
-text that ``run.log`` and captured records carry, and ``render`` draws the same facts for a
-terminal of a given width, styled only when the caller says so. The banner, the closing summary,
-the replay sentence and the log line are written to stderr by the CLI and reach no log file, so
-they have ``render`` alone. Nothing here touches a stream or a clock, so a block's text is a pure function
-of its fields.
+Progress lines are logged on ``phasesweep.report``: ``str()`` is the one-line text ``run.log``
+carries and ``render`` draws the same facts for a terminal. The banner, the summary and the log
+line go to stderr only, so they have ``render`` alone. No block touches a stream or a clock.
 """
 
 from __future__ import annotations
@@ -165,12 +161,10 @@ def progress_line(
 def winner_facts(winner: Winner, metric_name: str) -> tuple[list[str], list[str]]:
     """Split a phase winner into the facts that stay with its line and those that may move below.
 
-    The winner's trial, objective and an accepted partial result make the head. The sampled
-    configuration and, for a repeats phase, the reducer, spread and member trials make the tail.
-
     :param Winner winner: The phase's selected winner.
     :param str metric_name: Name the objective is shown under.
-    :return tuple[list[str], list[str]]: The head and the tail.
+    :return tuple[list[str], list[str]]: The head (trial, objective, an accepted partial result)
+        and the tail (configuration and, for a repeats phase, reducer, spread and members).
     """
     head = [f"trial {winner.trial_number}", f"{metric_name} {objective_text(winner.metric)}"]
     completion = winner.completion
@@ -419,13 +413,10 @@ class Banner:
 
 
 def _trackers(experiment: Experiment) -> str:
-    """Name the services a run reads results from, MLflow and W&B, or ``none``.
+    """Name the services a run reads results from, MLflow and W&B, never a credential.
 
-    Only the target is named, never a credential or an environment value. W&B is named from
-    each phase's compiled query, the one its trials read, so a phase whose only W&B reader is
-    an evidence gate names it too.
-
-    :param Experiment experiment: The experiment.
+    :param Experiment experiment: The experiment; W&B is named from each phase's compiled query,
+        so a phase whose only W&B reader is a gate names it too.
     :return str: The services, comma-separated, or ``none``.
     """
     names = []
@@ -516,9 +507,7 @@ INTERRUPTED_LABEL = "interrupted:"
 
 
 def interrupted_clause(reruns: InterruptedReruns) -> str | None:
-    """Say how many of a phase's results reran an interrupted trial, as every report words it.
-
-    It is a fact, not a warning: a rerun continues its source's work by design.
+    """Say how many of a phase's results reran an interrupted trial, as a fact, not a warning.
 
     :param InterruptedReruns reruns: The phase's counts (:func:`_interrupted_reruns`).
     :return str | None: Such as ``2 of 13 results came from a rerun, the winner among them; 1
@@ -714,10 +703,8 @@ def summary(
 def run_totals(counts: Mapping[str, PhaseCounts]) -> str:
     """Count the phases and trials a run covered, as the summary headline and ``run.log`` say it.
 
-    The trials are those that count toward each phase's ``n_trials``, as the ``status --trials``
-    headings count them, and the previous run's share is the part of them it recorded.
-
-    :param Mapping[str, PhaseCounts] counts: Trial counts of each phase the run executed.
+    :param Mapping[str, PhaseCounts] counts: Trial counts toward each executed phase's
+        ``n_trials``, as ``status --trials`` counts them, with the previous run's share.
     :return str: For example ``2 phases, 6 trials, 4 from a previous run``.
     """
     trials = sum(item.counted for item in counts.values())
