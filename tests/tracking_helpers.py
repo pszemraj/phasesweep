@@ -511,9 +511,7 @@ def killed_sweep(
         else:
             patch.setattr(generation_module, "_publish_generation", dies_unpublished)
         patch.setattr(guards_module, "_reconcile_existing_studies", lambda *args, **kwargs: None)
-        patch.setattr(
-            generation_module, "_persist_failed_state_unless_recorded", lambda *args: None
-        )
+        patch.setattr(generation_module.InvocationGeneration, "record_failure", lambda *args: None)
         patch.setattr(publication, "deliver_closeout", lambda *args, **kwargs: None)
         with pytest.raises(RunnerKilled):
             run_experiment(experiment, generation_id=generation_id)

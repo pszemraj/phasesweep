@@ -257,8 +257,7 @@ def test_reap_runs_before_fingerprint_check(tmp_path, monkeypatch):
             inherited_winners={},
             generation=InvocationGeneration(
                 exp,
-                generation_id="generation-test",
-                caller_owned_id=True,
+                requested_id="generation-test",
                 from_phase=None,
                 config_file=None,
             ),

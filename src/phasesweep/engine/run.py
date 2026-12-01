@@ -272,8 +272,7 @@ def run_experiment(
         )
         generation = generation_ops.InvocationGeneration(
             experiment,
-            generation_id=generation_ops._new_generation_id(experiment, requested_generation_id),
-            caller_owned_id=requested_generation_id is not None,
+            requested_id=requested_generation_id,
             from_phase=from_phase,
             config_file=config_file,
         )
@@ -355,19 +354,8 @@ def run_experiment(
             cleanup.mark_uncertain_if_unconfirmed(exc)
             primary_error = control_error or exc
             primary_cleanup_uncertain = cleanup.mark_uncertain_if_unconfirmed(primary_error)
-            failed_error_class = type(primary_error).__name__
-            if generation.claimed:
-                generation_ops._persist_failed_state_unless_recorded(
-                    path_ops._generation_record_path(experiment, generation_id),
-                    lambda: generation_ops._write_generation_state(
-                        experiment,
-                        generation_id=generation_id,
-                        state="failed",
-                        from_phase=from_phase,
-                        publish_current=True,
-                        error_class=failed_error_class,
-                    ),
-                )
+            # Keeps a more specific publication_failed record and pointer intact.
+            generation.record_failure(type(primary_error).__name__)
             if experiment.mlflow is not None and cleanup.cleanup_confirmed:
                 from phasesweep.tracking.publication import deliver_closeout
 
