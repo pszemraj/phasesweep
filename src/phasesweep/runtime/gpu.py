@@ -1,11 +1,7 @@
 """Lease CUDA or MPS devices and prevent double-booking through host lock files.
 
-Numeric indices and GPU UUID spellings bind to one canonical GPU UUID.
-Single-job CPU work needs no pool; parallel CPU work requires an explicit opt-in.
-MIG tokens lock individual instances and do not exclude their parent GPU.
-
-Locks coordinate orchestrators using the same directory. The default is per-user;
-cross-user coordination requires a shared ``PHASESWEEP_LOCK_DIR``.
+MIG tokens lock individual instances and do not exclude their parent GPU. Locks coordinate only
+orchestrators sharing a lock directory, so cross-user coordination needs a shared one.
 """
 
 from __future__ import annotations
@@ -55,21 +51,15 @@ class GpuLeaseTimeoutError(TimeoutError):
 
 
 class GpuLeaseCancelledError(RuntimeError):
-    """Raised when the owning phase cancels queued GPU lease waits, or a shutdown is being serviced."""
+    """Raised when the phase cancels queued GPU lease waits or a shutdown is being serviced."""
 
 
 @dataclass(frozen=True)
 class GpuDevice:
     """A CUDA visibility token or discovered MPS device with a safe lock stem.
 
-    ``visible_token`` is what a CUDA trainer sees in ``CUDA_VISIBLE_DEVICES``;
-    the discovered ``mps`` token leases the device without changing visibility.
-    GPU/MIG prefixes are replaced with the inventory's canonical spelling;
-    numeric indices keep the operator's ordinal.
-    ``lock_token`` is the canonical physical-device identity the host lock keys
-    on — normally the GPU UUID resolved from a numeric index at pool
-    construction. It defaults to the visible token, while pool construction
-    resolves every UUID spelling to the inventory's canonical identity.
+    ``visible_token`` is what the trainer sees in ``CUDA_VISIBLE_DEVICES``; ``lock_token`` is the
+    canonical physical-device identity the host lock keys on, defaulting to the visible token.
     """
 
     visible_token: str
@@ -84,8 +74,7 @@ class GpuDevice:
     def lock_name(self) -> str:
         """Return a stable, path-safe lock identifier for this device's physical GPU.
 
-        Derived from :attr:`lock_identity`, never from the visible token, so a
-        numeric index and the GPU UUID naming the same card share one lock file.
+        Derived from :attr:`lock_identity`, so an index and the UUID of one card share a lock file.
         """
         identity = self.lock_identity
         if identity.isdigit() or identity == "mps":
@@ -146,9 +135,10 @@ def _try_host_gpu_lease(device: GpuDevice) -> IO[str] | None:
 def _release_host_gpu_lease(lease: IO[str] | None) -> None:
     """Close this process's lease copy without unlocking guardian copies.
 
-    ``flock(LOCK_UN)`` operates on the shared open-file description and would
-    release the supervisor guardian's inherited lock too. The lock stays held
-    until the last descriptor closes.
+    ``flock(LOCK_UN)`` acts on the shared open-file description and would release the guardian's
+    inherited lock too; the lock stays held until the last descriptor closes.
+
+    :param IO[str] | None lease: This process's lease handle, or None for no lease.
     """
     if lease is None:
         return
@@ -160,8 +150,7 @@ def _nvidia_smi(*args: str) -> str | None:
     """Run ``nvidia-smi`` with ``args`` and return its output when it succeeds.
 
     :param str args: Arguments passed to ``nvidia-smi``.
-    :return str | None: Standard output on exit code 0; ``None`` when the binary is missing
-        or not runnable, exits nonzero, or does not finish within 5 seconds.
+    :return str | None: Stdout on exit code 0; ``None`` if missing, failing or over 5 seconds.
     """
     # nvidia-smi is the inventory the refusals and docs name; NVML through ctypes would be
     # more code than these two probes.
@@ -181,10 +170,7 @@ def _nvidia_smi(*args: str) -> str | None:
 def _detect_gpu_inventory() -> tuple[list[int], dict[str, str]]:
     """Probe ``nvidia-smi`` once for visible indices and usable device UUIDs.
 
-    :return tuple[list[int], dict[str, str]]: Numeric indices plus the subset mapped to a
-        ``GPU-...`` or ``MIG-...`` identity, keyed by index. Both are empty when there is no
-        usable ``nvidia-smi``: the binary is missing or not runnable, it exits nonzero, or it
-        times out. Callers turn an empty inventory into their own refusal.
+    :return tuple[list[int], dict[str, str]]: Indices and the index-to-UUID map; empty if no probe.
     """
     stdout = _nvidia_smi("--query-gpu=index,uuid", "--format=csv,noheader")
     if stdout is None:
@@ -205,8 +191,7 @@ def _detect_gpu_inventory() -> tuple[list[int], dict[str, str]]:
 def _detect_mig_uuid_set() -> set[str]:
     """Return MIG instance UUIDs reported by ``nvidia-smi -L``.
 
-    :return set[str]: Canonical ``MIG-...`` identities, empty when the probe
-        is unavailable or reports none.
+    :return set[str]: Canonical ``MIG-...`` identities, empty when the probe reports none.
     """
     stdout = _nvidia_smi("-L")
     if stdout is None:
@@ -217,10 +202,8 @@ def _detect_mig_uuid_set() -> set[str]:
 def _nvidia_driver_reports_gpus() -> bool:
     """Return whether the NVIDIA kernel driver lists any GPUs on this host.
 
-    Distinguishes a genuinely CPU-only host from a GPU host whose
-    ``nvidia-smi`` probe failed (missing from a minimal PATH, wedged, or
-    timing out): ``/proc/driver/nvidia/gpus`` holds one directory per card
-    the kernel driver knows about, independent of userspace tooling.
+    Tells a CPU-only host from a GPU host whose ``nvidia-smi`` probe failed, since
+    ``/proc/driver/nvidia/gpus`` is independent of userspace tooling.
 
     :return bool: ``True`` when the driver procfs lists at least one GPU.
     """
@@ -249,7 +232,7 @@ def _validate_device_token_shapes(devices: list[GpuDevice]) -> None:
 def _inventory_unusable(
     source: str, kind: str, tokens: list[str], settings: str
 ) -> GpuConfigurationError:
-    """Build the refusal for configured tokens that no usable ``nvidia-smi`` inventory can validate.
+    """Build the refusal for configured tokens that no usable ``nvidia-smi`` inventory validates.
 
     :param str source: The probe that reported nothing, such as ``nvidia-smi``.
     :param str kind: The inventory the tokens need, such as ``MIG`` or ``GPU UUID``.
@@ -285,8 +268,7 @@ def _match_inventory_token(token: str, inventory: Iterable[str], kind: str) -> s
 def _no_gpus_parallel(n_jobs: int, *, host: str = "") -> GpuConfigurationError:
     """Build the refusal for a parallel phase on a host where no GPU was detected.
 
-    Explicit ``gpu_ids`` or ``gpu_devices`` resolve through the same inventory, so they cannot
-    cure an empty one; only the opt-in admits the parallel CPU-only sweep.
+    Explicit ``gpu_ids`` or ``gpu_devices`` use the same inventory, so only the opt-in cures it.
 
     :param int n_jobs: The phase's parallel trial count.
     :param str host: Optional host qualifier appended to the fact, such as `` on this Intel Mac``.
@@ -305,21 +287,13 @@ def _bind_lock_identities(
 ) -> list[GpuDevice]:
     """Bind CUDA tokens to canonical GPU or MIG lock identities.
 
-    Indices and unique UUID prefixes resolve through the NVIDIA inventory. Missing or
-    unreadable identities are refused. Preserve aliases and order so whole-node
-    validation can detect a declared world size larger than the physical device set.
+    Aliases and order are preserved so whole-node validation can detect a world size larger than
+    the physical device set.
 
-    :param list[GpuDevice] devices: Devices built from configured, ambient, or
-        detected tokens.
-    :param dict[str, str] | None uuid_map: Already-probed index-to-UUID map,
-        when available.
-    :raises GpuConfigurationError: A token is neither a numeric index nor a
-            ``GPU-``/``MIG-`` identity (see :func:`_validate_device_token_shapes`),
-            ``nvidia-smi`` cannot validate an opaque token, or a configured
-            numeric/UUID identity is absent from the readable inventory.
-    :return list[GpuDevice]: The same devices, in order, with ``lock_token``
-        set to its canonical GPU or MIG identity. A token that cannot be resolved
-        raises instead, so no device is dropped.
+    :param list[GpuDevice] devices: Devices built from configured, ambient, or detected tokens.
+    :param dict[str, str] | None uuid_map: Already-probed index-to-UUID map, when available.
+    :raises GpuConfigurationError: A token is malformed, or absent from the readable inventory.
+    :return list[GpuDevice]: The same devices, in order, with ``lock_token`` set; none dropped.
     """
     _validate_device_token_shapes(devices)
     numeric = [device for device in devices if device.visible_token.isdigit()]
@@ -401,14 +375,10 @@ def _require_distinct_whole_node_devices(requested: list[str], bound: list[GpuDe
     """Refuse whole-node tokens that name fewer devices than the declared world size.
 
     Exact repeats, empty tokens and shared bound identities count as collapses.
-    Single-per-trial pool deduplication is handled separately.
 
-    :param list[str] requested: Stripped device tokens exactly as configured,
-        before normalization dropped anything.
-    :param list[GpuDevice] bound: Normalized devices with lock identities bound
-        but not yet deduplicated.
-    :raises GpuConfigurationError: The configured tokens name fewer distinct physical
-        GPUs than the declared world size.
+    :param list[str] requested: Stripped device tokens exactly as configured.
+    :param list[GpuDevice] bound: Normalized devices with lock identities bound, not deduplicated.
+    :raises GpuConfigurationError: The tokens name fewer distinct GPUs than the world size.
     """
     mig_devices = [device for device in bound if device.lock_identity[:4].upper() == "MIG-"]
     if mig_devices and len(bound) > 1:
@@ -458,10 +428,8 @@ class GpuPool:
         """Build a pool from a fixed list of CUDA or MPS device tokens.
 
         :param list[GpuDevice] devices: Tokens to manage; empty means no GPU leases.
-            Prefer :meth:`create` for discovery and policy handling.
         :param bool whole_node: Lease all devices as one comma-joined assignment.
-        :param str | None pinned_visible_devices: Visibility for an inactive pool,
-            including a CUDA-disable sentinel that must reach the trainer.
+        :param str | None pinned_visible_devices: Visibility an inactive pool hands the trainer.
         """
         self._devices = devices
         # Free local slots: one per device, or one holding every device for a whole-node pool.
@@ -504,19 +472,12 @@ class GpuPool:
         """Build a pool, applying phasesweep's GPU isolation policy.
 
         :param int n_jobs: Number of parallel trials.
-        :param list[int] | None explicit_ids: GPU indices, or None for autodetection,
-            including single-job runs. Mutually exclusive with ``explicit_devices``.
-        :param list[str] | None explicit_devices: Numeric, GPU UUID, or MIG instance tokens
-            on Linux. macOS discovers its pool and refuses explicit device lists.
-        :param bool allow_no_gpu: Allow unresolved inventory or auto-detected parallel
-            CPU-only work. An explicit CUDA-disable value needs no opt-in.
-        :param GpuPolicy policy: ``single_per_trial`` leases one token; ``whole_node``
-            leases all tokens together; ``none`` disables isolation and GPU locks.
-        :param str | None cuda_visible_devices: Configured visibility override;
-            None uses the ambient value.
-        :raises GpuConfigurationError: Parallel work has no GPUs without opt-in;
-            hardware inventory cannot be read without opt-in; tokens cannot resolve
-            to physical identities; or whole-node tokens collapse to fewer devices.
+        :param list[int] | None explicit_ids: GPU indices, or None to autodetect.
+        :param list[str] | None explicit_devices: Numeric, GPU UUID, or MIG tokens, on Linux only.
+        :param bool allow_no_gpu: Allow an unresolved inventory or parallel CPU-only work.
+        :param GpuPolicy policy: ``single_per_trial``, ``whole_node``, or ``none`` (no isolation).
+        :param str | None cuda_visible_devices: Configured visibility override, or None for ambient.
+        :raises GpuConfigurationError: The inventory is unreadable or tokens do not resolve.
         :return GpuPool: Configured pool; inactive acquisitions retain disable sentinels.
         """
         if policy == "none":
@@ -656,10 +617,8 @@ class GpuPool:
 
         :param float | None deadline: Optional ``time.monotonic()`` deadline.
         :return float | None: Remaining seconds, or ``None`` when no deadline is active.
-        :raises GpuLeaseTimeoutError: The deadline has already passed, so
-            waiting further would overrun the phase/run wallclock budget.
-        :raises GpuLeaseCancelledError: The owning phase cancelled queued waits,
-            or a shutdown signal is being serviced.
+        :raises GpuLeaseTimeoutError: The deadline has already passed.
+        :raises GpuLeaseCancelledError: The phase cancelled queued waits or a shutdown is serviced.
         """
         if self._cancelled.is_set():
             raise GpuLeaseCancelledError("GPU lease wait cancelled by phase abort.")
@@ -774,9 +733,7 @@ class GpuPool:
         """Block until a GPU is available and yield its visibility plus lease FDs.
 
         :param float | None deadline: Optional monotonic deadline for the wait.
-        :return Generator[GpuAssignment, None, None]: Context manager yielding GpuAssignment
-            visibility and guardian-inherited lock FDs. Inactive pools carry a configured disable
-            sentinel or None visibility.
+        :return Generator[GpuAssignment, None, None]: Context manager yielding the assignment.
         :raises GpuLeaseTimeoutError: The deadline expired before acquisition.
         :raises GpuLeaseCancelledError: The owning phase cancelled queued waits.
         """
@@ -858,8 +815,7 @@ def _cvd_tokens(value: str) -> list[str]:
 def _is_cuda_disable_value(value: str) -> bool:
     """Return whether a visibility string is an empty or ``-1`` sentinel.
 
-    A value of only commas, such as ``","``, has no tokens but is not blank, so it is not
-    a sentinel and its caller refuses it.
+    A value of only commas has no tokens but is not blank, so it is not a sentinel.
 
     :param str value: CUDA visibility string to classify.
     :return bool: Whether ``value`` disables CUDA device visibility.
