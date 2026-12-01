@@ -74,6 +74,7 @@ from phasesweep.engine.state import (
     _parsed_trial_outcome,
 )
 from phasesweep.engine.study_policy import (
+    _abort_decision,
     _launch_preflight,
     _load_phase_policy_state,
     _record_recovery_boundary,
@@ -1565,7 +1566,14 @@ def test_live_outcome_transition_agrees_with_durable_replay(outcomes: list[str])
             streak.append(trial.number)
         elif outcome == "success":
             streak.clear()
-        abort = run.abort_decision(trial.number, outcome, cause=None, fatal_policy=None)
+        abort = _abort_decision(
+            phase,
+            trial.number,
+            outcome,
+            completion_sequence=run.completion_sequence,
+            consecutive_failures=run.consecutive_failures,
+            abort_recorded=run.abort_recorded,
+        )
         payload = trial_outcome(run.completion_sequence + 1, outcome)
         if abort is not None:
             payload[TRIAL_OUTCOME_ABORT_KEY] = abort

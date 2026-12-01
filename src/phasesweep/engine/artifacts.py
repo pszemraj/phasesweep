@@ -14,6 +14,7 @@ import yaml
 
 import phasesweep.engine.paths as path_ops
 from phasesweep.config.models import Experiment
+from phasesweep.engine.fingerprints import capped_listing
 from phasesweep.engine.optuna import _study_phase, _trial_count_state, study_named
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import (
@@ -27,7 +28,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _trial_attempt_dir,
 )
-from phasesweep.engine.study_policy import _describe_environment_changes
+from phasesweep.engine.study_policy import _environment_entries
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import (
     PhaseSweepError,
@@ -307,7 +308,9 @@ def _warn_environment_drift(
     if stored_digest == current.digest:
         return
     differences = (
-        _describe_environment_changes(stored_environment, current.tracked)
+        capped_listing(
+            [change.text for change in _environment_entries(stored_environment, current.tracked)]
+        )
         if stored_environment is not None
         else ""
     )

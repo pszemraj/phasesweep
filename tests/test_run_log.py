@@ -523,7 +523,7 @@ def test_trial_lines_carry_their_own_completion_ordinal(
     caplog.set_level(logging.INFO)
 
     for number in numbers:
-        phase_ops._settle_finished_trial(run, run.study, run.study.trials[number])
+        phase_ops._after_trial(run, run.study, run.study.trials[number])
 
     ordinals = [
         _field(record.getMessage(), r"  (\d+/6)(?:  |$)")

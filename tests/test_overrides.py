@@ -942,7 +942,7 @@ def test_runtime_allows_resampling_a_key_the_parent_only_fixed() -> None:
         )
     }
 
-    composed = _composed_overrides(experiment.phases[1], {"epochs": 4}, inherited)
+    composed = _composed_overrides(experiment.phases[1], {"epochs": 4}, inherited, winner=False)
 
     assert composed == {"epochs": 4}
 

@@ -53,22 +53,6 @@ class UnpublishedWinnerStep:
     fix: str
 
 
-def _status_phase_refusal(
-    experiment: Experiment, phase: Phase, study: optuna.Study
-) -> PhaseAbortRefusedError | None:
-    """Give status the failure-policy refusal when a partial decision does not take precedence.
-
-    :param Experiment experiment: Config whose bounds judge the recorded trials.
-    :param Phase phase: Phase whose target and failure limit apply.
-    :param optuna.Study study: Read-only phase study containing the recorded decisions.
-    :return PhaseAbortRefusedError | None: Failure-policy refusal to report, if any.
-    """
-    policy = _load_phase_policy_state(study, experiment)
-    if _at_accepted_partial_target(_load_accepted_partial_decision(study), phase):
-        return None
-    return _phase_refusal(experiment, phase, study, policy)
-
-
 class PendingParentNotice(PhaseSweepError):
     """The displayed child's rows depend on a parent whose winner may change."""
 
@@ -113,9 +97,11 @@ def _study_diagnostics(
         assert projected is not None
         study = projected
         _validate_recorded_adoption_target(experiment, phase, study, recovery.studies)
-        refusal = _status_phase_refusal(experiment, phase, study)
-        if refusal is not None:
-            return refusal, ()
+        policy = _load_phase_policy_state(study, experiment)
+        if not _at_accepted_partial_target(_load_accepted_partial_decision(study), phase):
+            refusal = _phase_refusal(experiment, phase, study, policy)
+            if refusal is not None:
+                return refusal, ()
         return None, _selection_evidence(experiment, phase, study)
     except (
         StudyFingerprintMismatchError,

@@ -1835,14 +1835,11 @@ def test_zero_trial_crash_after_target_record_does_not_poison_fingerprint(
             gpu_policy="none",
         )
 
-    real_record = phase_module._record_trial_target
-
-    def record_then_crash(study: optuna.Study, phase: Phase) -> None:
-        real_record(study, phase)
+    def crash_after_target_record(study: optuna.Study, **_: str) -> None:
         raise RuntimeError("simulated crash after target record")
 
     with monkeypatch.context() as ctx:
-        ctx.setattr(phase_module, "_record_trial_target", record_then_crash)
+        ctx.setattr(phase_module, "_record_allocation_context", crash_after_target_record)
         with pytest.raises(RuntimeError, match="simulated crash"):
             run_experiment(_exp("false {overrides}"))
 

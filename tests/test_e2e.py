@@ -118,7 +118,7 @@ def test_bound_topup_survives_child_preflight_failure_with_empty_fingerprinted_s
 ) -> None:
     """An upstream top-up is not blocked by a fingerprinted child with no trials.
 
-    ``_resume_phase`` stamps a child study's fingerprint before
+    ``_run_phase`` stamps a child study's fingerprint before
     ``GpuPool.create``, so a child that fails GPU preflight leaves a
     fingerprinted study with zero trials. No child result exists whose meaning
     could change, so the parent top-up completes and the child binds to the

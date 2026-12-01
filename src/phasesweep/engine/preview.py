@@ -63,7 +63,6 @@ from phasesweep.engine.phase import (
     _PhaseResume,
     _replay_met_target,
     _winner_completion,
-    _winner_overrides,
 )
 from phasesweep.engine.progress import _log_phase_header
 from phasesweep.engine.reread import AdoptionPlan, plan_adoption
@@ -336,41 +335,26 @@ def validate_trial_targets(experiment: Experiment) -> None:
             raise TrialTargetRefusedError(refusal[0], remediation=refusal[1])
 
 
-def _refuse_as_a_launch_would(
-    experiment: Experiment,
-    recorded: RecordedStudies,
-    *,
-    from_phase: str | None,
-) -> dict[str, AdoptionPlan]:
-    """Apply claim and preflight refusals to snapshots in launch order.
+def _preview_ledger(
+    experiment: Experiment, *, from_phase: str | None, active: bool
+) -> RecordedStudies | None:
+    """Read what the ledger holds and refuse what a launch would refuse over it, in launch order.
 
-    The reached studies get the checks a launch gives them after its recovery, from the same
-    function (:func:`phasesweep.engine.study_policy._reached_study_refusals`): recorded
-    identity, then target, then the launch preflight of a phase that needs new trials, then
-    the selection evidence. Preview inspects each study's artifact-root claim
-    without making it, and leaves the winner's digest check to the run's selection.
+    The reached studies get the checks of
+    :func:`phasesweep.engine.study_policy._reached_study_refusals`, which a launch runs after its
+    recovery. An unreadable ledger is not refused here: the preview warns and previews every
+    phase as fresh.
 
     :param Experiment experiment: Parsed experiment being previewed.
-    :param RecordedStudies recorded: Every study the ledger holds for each phase.
     :param str | None from_phase: Optional first phase a launch would execute.
-    :raises PublishedStudyMissingError: A reached phase has a published winner
-        whose trial is missing from, or below the history boundary of, its study.
-    :raises PublicationAccessError: The last publication cannot be read.
-    :raises PublicationIntegrityError: The last publication no longer validates.
-    :raises ArtifactRootConflictError: A study publishes into another artifact root, or
-        holds trials without recording one.
-    :raises LaunchEnvironmentError: A reached phase cannot start its trials.
-    :raises StudySchemaMismatchError: A study's direction differs from the
-        config's, or its failure-policy state is malformed.
-    :raises StudyFingerprintMismatchError: A reached study recorded another config, or its
-        trials ran under another trainer environment.
-    :raises TrialTargetRefusedError: A study already accepted a higher target
-        than its phase requests, or a fixed configuration asks for more
-        attempts than it may retry.
-    :raises TrialEvidenceMissingError: A candidate's evidence changed, or the trial a reached
-        phase would select has no directory.
-    :return dict[str, AdoptionPlan]: Checked adoption projections by study name.
+    :param bool active: Whether another operation held the experiment lock when probed.
+    :raises PhaseSweepError: A launch would refuse the recorded studies.
+    :return RecordedStudies | None: Every study of each phase with its checked adoption
+        projection, or ``None`` when the ledger could not be read.
     """
+    recorded = _read_recorded_phases(experiment, active=active)
+    if recorded is None:
+        return None
     studies = {
         name: tuple(record.study for record in records if record.study is not None)
         for name, records in recorded.items()
@@ -406,35 +390,12 @@ def _refuse_as_a_launch_would(
     resume_ops._reject_fixed_targets_without_study(
         experiment, from_phase=from_phase, existing_studies=studies
     )
-    return plans
-
-
-def _preview_ledger(
-    experiment: Experiment, *, from_phase: str | None, active: bool
-) -> RecordedStudies | None:
-    """Read what the ledger holds and refuse what a launch would refuse over it.
-
-    :param Experiment experiment: Parsed experiment being previewed.
-    :param str | None from_phase: Optional first phase a launch would execute.
-    :param bool active: Whether another operation held the experiment lock when probed.
-    :raises ArtifactRootConflictError: The tree is bound to a different owner.
-    :raises PhaseSweepError: A launch would refuse the recorded studies, as
-        :func:`_refuse_as_a_launch_would` documents. A ledger that cannot be
-        read is not refused here: the preview cannot tell what it holds, so it
-        warns and previews every phase as fresh, where a launch refuses it.
-    :return RecordedStudies | None: Every study of each phase, or ``None`` when the ledger
-        could not be read.
-    """
-    recorded = _read_recorded_phases(experiment, active=active)
-    if recorded is None:
-        return None
-    plans = _refuse_as_a_launch_would(experiment, recorded, from_phase=from_phase)
     if not plans:
         return recorded
     return {
         phase_name: [
-            replace(record, plan=plans[study.study_name])
-            if (study := record.study) is not None and study.study_name in plans
+            replace(record, plan=plans[held.study_name])
+            if (held := record.study) is not None and held.study_name in plans
             else record
             for record in records
         ]
@@ -569,30 +530,12 @@ def _preview_phase(
         return _replayed_phase_preview(phase, inherited_winners, winner)
     if recorded is None or phase.inherits:
         # A readable ledger had the launch of every reached phase whose study is known before
-        # any phase runs preflighted before any phase previewed (_refuse_as_a_launch_would).
+        # any phase runs preflighted before any phase previewed (_preview_ledger).
         # One previewed fresh from an unreadable ledger, or one whose study its parents'
         # winners pick, gets it here, as a run's does when it reaches the phase.
         _launch_preflight(experiment, phase.name, None if recorded is None else recorded.study)
     GpuPool.for_phase(phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"))
     return _preview_launches(experiment, phase, inherited_winners, remaining, reruns)
-
-
-def _projections_cover_every_outcome(plan: AdoptionPlan) -> bool:
-    """Say whether the two projections are the only ways the run's re-reads can end.
-
-    A re-read measures or fails, so one re-read has exactly the two outcomes the projections
-    assume, unless its failure lets the run adopt further kept attempts (a retry slot a kept
-    retry fills) whose own re-reads could mix verdicts neither projection holds.
-
-    :param AdoptionPlan plan: The projections.
-    :return bool: Whether at most one attempt is re-read and both projections hold the same
-        attempts.
-    """
-    attempts = [
-        {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in projected.get_trials(deepcopy=False)}
-        for projected in (plan.complete, plan.failed)
-    ]
-    return plan.adoption.rereads <= 1 and attempts[0] == attempts[1]
 
 
 def _refusal_over_both_verdicts(
@@ -713,11 +656,16 @@ def _preview_adoption(
             except PhaseSweepError as exc:
                 verdicts.append(exc)
         refusals = [verdict for verdict in verdicts if isinstance(verdict, PhaseSweepError)]
-        # Refusals of one kind bracket every mix of re-read outcomes, and a lone re-read has no
-        # mix. Otherwise a ceiling refusal one way and a streak abort the other leave a mix
-        # that meets neither, as the run may find.
+        # Refusals of one kind bracket every mix of re-read outcomes, and a lone re-read whose
+        # failure adopts nothing further has no mix. Otherwise a ceiling refusal one way and a
+        # streak abort the other leave a mix that meets neither, as the run may find.
+        attempts = [
+            {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in projected.get_trials(deepcopy=False)}
+            for projected in (plan.complete, plan.failed)
+        ]
+        lone_reread = plan.adoption.rereads <= 1 and attempts[0] == attempts[1]
         if len(refusals) == len(verdicts) and (
-            type(refusals[0]) is type(refusals[1]) or _projections_cover_every_outcome(plan)
+            type(refusals[0]) is type(refusals[1]) or lone_reread
         ):
             raise _refusal_over_both_verdicts(phase, plan, refusals)
         if len(refusals) == len(verdicts):
@@ -967,7 +915,7 @@ def _placeholder_winner(
         if sampled_params is None
         else {name: value for name, value in sampled_params.items() if name in phase.search_space}
     )
-    effective = _winner_overrides(phase, placeholder_params, inherited_winners)
+    effective = _composed_overrides(phase, placeholder_params, inherited_winners, winner=True)
     carried = _inherited_placeholder_keys(phase, inherited_winners)
     stand_ins = set(placeholder_params).union(*carried.values())
     return Winner(
@@ -1005,7 +953,7 @@ def _preview_trial_command(
     """
     sample_trial = open_preview_study(experiment, phase).ask()
     sampled = _suggest_all(sample_trial, phase)
-    overrides = _composed_overrides(phase, sampled, inherited_winners)
+    overrides = _composed_overrides(phase, sampled, inherited_winners, winner=False)
     preview_dir = _phase_dir(experiment, phase.name) / "trial_dryrun"
     cmd = render_command(
         experiment.trial_command,

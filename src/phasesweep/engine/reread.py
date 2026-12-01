@@ -106,12 +106,12 @@ from phasesweep.engine.study_policy import (
     _initialize_study_schema,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
-    _prelaunch_trial_environment,
     _record_accepted_partial_decision,
     _record_recovery_boundary,
     _recorded_outcome_sequence,
     _scheduled_reruns,
     _standing_abort,
+    _trial_environment,
     _undrawn_grid_cells,
 )
 from phasesweep.engine.trial import TrialResult, _failed_trial, record_trial_result
@@ -836,7 +836,7 @@ def _adopted_row(
         sequence, outcome.outcome, metric=outcome.metric, cause=outcome.cause, policy=outcome.policy
     )
     if not attrs.get(TRAINER_ENV_DIGEST_ATTR):
-        environment = _prelaunch_trial_environment(candidate.owner.study, candidate.owner.trial)
+        environment = _trial_environment(candidate.owner.study, candidate.owner.trial)
         if environment is not None:
             attrs[TRAINER_ENV_DIGEST_ATTR] = environment
     if slot.rerun is not None:

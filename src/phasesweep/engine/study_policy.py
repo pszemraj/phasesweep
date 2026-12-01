@@ -800,19 +800,6 @@ def _validate_recorded_adoption_target(
     return plan
 
 
-def _record_trial_target(study: optuna.Study, phase: Phase) -> None:
-    """Persist the target the phase was validated against before it launches work.
-
-    The caller has already run :func:`_validate_trial_target` on this study under the
-    experiment lock, before claiming the generation.
-
-    :param optuna.Study study: Study whose accepted trial target is stored.
-    :param Phase phase: Phase config supplying the new ``n_trials`` target.
-    """
-    if phase.n_trials != study.user_attrs.get(TRIAL_TARGET_ATTR):
-        study.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
-
-
 def _allocation_contexts(study: optuna.Study) -> list[_AllocationRecord]:
     """Return valid pre-Optuna allocation records from a study's durable context.
 
@@ -1118,66 +1105,30 @@ def _recovery_advice(
 ) -> str | None:
     """Say how to continue a phase whose study recorded ``abort``, or that nothing can.
 
-    Recovery messages take their advice from here, and :func:`_recovery_action` routes it.
-    Recovery retains recorded results. Bounds are not part of the study's identity: every read
-    judges the recorded values under the current ones, so correcting a bound the tripping
-    trials violated re-judges them. A fix that changes the study's identity meets its own
-    refusal, which gives its own step.
-
     :param Experiment experiment: Config whose bounds judge the recorded trials.
     :param Phase phase: Phase that aborted.
     :param optuna.Study study: The phase's study.
     :param Mapping[str, object] abort: The recorded abort.
     :return str | None: The advice, or ``None`` when no remedy or explanation applies.
     """
-    if _streak_trials_all_infeasible(study, _load_phase_policy_state(study, experiment)):
-        remedies = _recovery_remedies(experiment, phase, study, abort, lead_in="Otherwise, ")
-        if remedies is None:
-            return None
-        return (
-            "The tripping trials were outside the metric bounds or constraints. "
-            f"{REJUDGE_BOUNDS_STEP} {remedies}"
-        )
     trials = study.get_trials(deepcopy=False)
-    unreadable = any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials)
-    # Corrected metric settings re-read every finished trial, so the retry is the
-    # alternative for a trainer-side failure, not a step after the correction.
-    objective_lead = f"{unreadable_objective_step(persistent=True)} " if unreadable else ""
-    fix = (
-        f"{timeout_step(phase.name)} and fix any other cause"
-        if any(_failure_reason_starts(t, TIMEOUT_REASON_PREFIX) for t in trials)
-        else "Fix the cause"
-    )
-    lead_in = f"Otherwise, {fix[0].lower()}{fix[1:]}, then " if unreadable else f"{fix}, then "
-    remedies = _recovery_remedies(experiment, phase, study, abort, lead_in=lead_in)
-    if remedies is None:
-        return None
-    return f"{objective_lead}{remedies}"
-
-
-def _recovery_remedies(
-    experiment: Experiment,
-    phase: Phase,
-    study: optuna.Study,
-    abort: Mapping[str, object],
-    *,
-    lead_in: str,
-) -> str | None:
-    """Name the step that continues a phase whose study recorded ``abort``, or say none does.
-
-    An unconfirmed unsafe-cleanup abort needs cleanup recovery before any target retires
-    it. Otherwise the step is a raised ``n_trials``, which retires any abort, a grid or fixed
-    configuration raising it only as far as its retry ceiling allows. At that ceiling a
-    streak abort with trials left is retired by a ``max_consecutive_failures`` above the
-    recorded count instead.
-
-    :param Experiment experiment: Config whose bounds judge the recorded trials.
-    :param Phase phase: Phase that aborted.
-    :param optuna.Study study: The phase's study.
-    :param Mapping[str, object] abort: The recorded abort.
-    :param str lead_in: Words the caller puts before the raised ``n_trials`` or limit step.
-    :return str | None: The step, or ``None`` when no remedy or explanation applies.
-    """
+    if _streak_trials_all_infeasible(study, _load_phase_policy_state(study, experiment)):
+        lead = (
+            "The tripping trials were outside the metric bounds or constraints. "
+            f"{REJUDGE_BOUNDS_STEP} "
+        )
+        lead_in = "Otherwise, "
+    else:
+        unreadable = any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials)
+        # Corrected metric settings re-read every finished trial, so the retry is the
+        # alternative for a trainer-side failure, not a step after the correction.
+        lead = f"{unreadable_objective_step(persistent=True)} " if unreadable else ""
+        fix = (
+            f"{timeout_step(phase.name)} and fix any other cause"
+            if any(_failure_reason_starts(t, TIMEOUT_REASON_PREFIX) for t in trials)
+            else "Fix the cause"
+        )
+        lead_in = f"Otherwise, {fix[0].lower()}{fix[1:]}, then " if unreadable else f"{fix}, then "
     name, target = phase.name, phase.n_trials
     if _awaits_cleanup_recovery(study, abort):
         aborted_at = abort["trial_target"]
@@ -1186,8 +1137,7 @@ def _recovery_remedies(
             if isinstance(aborted_at, int) and target > aborted_at
             else f"Then raise phases[{name}].n_trials above {target}."
         )
-        return f"First confirm the cleanup: {RERUN_CLEANUP_RECOVERY}. {then}"
-    trials = study.get_trials(deepcopy=False)
+        return f"{lead}First confirm the cleanup: {RERUN_CLEANUP_RECOVERY}. {then}"
     finished = _finished_trial_count(trials)
     ceiling = retry_target_ceiling(
         phase, finished=finished, measured=len(_measured_draw_positions(trials))
@@ -1200,16 +1150,19 @@ def _recovery_remedies(
             f"{plural(target - finished, 'trial')} still left."
         )
     if step is not None:
-        return f"{lead_in}{step}"
+        return f"{lead}{lead_in}{step}"
     if ceiling is None or ceiling > finished:
         return None
     if any(_trial_count_state(trial, experiment) == "COMPLETE" for trial in trials):
-        return "Nothing is left to run or retry."
+        return f"{lead}Nothing is left to run or retry."
     if phase_draws(phase):
-        return "Every cell was measured and none is feasible, so change the search space or bounds."
+        return (
+            f"{lead}Every cell was measured and none is feasible, so change the search space "
+            "or bounds."
+        )
     return (
-        "Its configuration was measured and is not feasible, so change fixed_overrides or "
-        "the bounds."
+        f"{lead}Its configuration was measured and is not feasible, so change fixed_overrides "
+        "or the bounds."
     )
 
 
@@ -1249,22 +1202,19 @@ def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[tuple[int, 
     return [(source.number, reruns[source.number]) for source in sources]
 
 
-def _prelaunch_trial_environment(
-    study: optuna.Study,
-    trial: optuna.trial.FrozenTrial,
-) -> str | None:
-    """Return the recorded environment for an allocation that never launched.
+def _trial_environment(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> str | None:
+    """Return a trial's environment digest, or its allocation's when it never launched.
 
-    A context can cover a missing trial identity only when the trial number is
-    at or after its durable pre-allocation boundary and the trial never reached
-    the per-attempt metadata written before any trainer can start. This keeps
-    executed trials with missing environment provenance rejected.
+    A trial that reached its per-attempt metadata without recording a digest has none.
 
     :param optuna.Study study: Study containing the allocation context.
-    :param optuna.trial.FrozenTrial trial: Trial with a missing environment attr.
-    :return str | None: Covered environment digest, or ``None`` when unknown.
+    :param optuna.trial.FrozenTrial trial: The trial.
+    :return str | None: The digest, or ``None`` when unknown.
     """
     attrs = trial.user_attrs
+    recorded = attrs.get(TRAINER_ENV_DIGEST_ATTR)
+    if isinstance(recorded, str) and recorded:
+        return recorded
     if any(attr in attrs for attr in (TRIAL_DIR_ATTR, ATTEMPT_ID_ATTR, GENERATION_ID_ATTR)):
         return None
     for record in reversed(_allocation_contexts(study)):
@@ -1274,25 +1224,16 @@ def _prelaunch_trial_environment(
 
 
 def _restore_prelaunch_environment_identity(
-    study: optuna.Study,
-    trial: optuna.trial.FrozenTrial,
-) -> bool:
-    """Restore environment provenance for one covered unlaunched trial.
+    study: optuna.Study, trial: optuna.trial.FrozenTrial
+) -> None:
+    """Write the allocation's environment digest onto an unlaunched trial that lacks one.
 
     :param optuna.Study study: Study containing the allocation context.
     :param optuna.trial.FrozenTrial trial: Still-RUNNING prelaunch allocation.
-    :return bool: Whether a missing environment identity was restored.
     """
-    if (
-        isinstance(trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR), str)
-        and trial.user_attrs[TRAINER_ENV_DIGEST_ATTR]
-    ):
-        return False
-    environment = _prelaunch_trial_environment(study, trial)
-    if environment is None:
-        return False
-    optuna.Trial(study, trial._trial_id).set_user_attr(TRAINER_ENV_DIGEST_ATTR, environment)
-    return True
+    environment = _trial_environment(study, trial)
+    if environment is not None and environment != trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR):
+        optuna.Trial(study, trial._trial_id).set_user_attr(TRAINER_ENV_DIGEST_ATTR, environment)
 
 
 _NO_RECORDED_ENVIRONMENT = (
@@ -1383,17 +1324,6 @@ def _path_list_difference(before: str, after: str) -> str:
     return "; ".join(parts)
 
 
-def _describe_environment_changes(old: dict[str, str], new: dict[str, str]) -> str:
-    """Render how a tracked environment differs, for the cohort refusal and the drift warning.
-
-    :param dict[str, str] old: Mapping a trial of the other cohort recorded.
-    :param dict[str, str] new: Mapping this invocation composes.
-    :return str: The entries of :func:`_environment_entries`, capped by
-        :func:`~phasesweep.engine.fingerprints.capped_listing`; empty when the mappings are equal.
-    """
-    return capped_listing([change.text for change in _environment_entries(old, new)])
-
-
 def _environment_difference(
     current: EnvironmentIdentity, trials: Sequence[optuna.trial.FrozenTrial]
 ) -> tuple[str, list[str], list[str]]:
@@ -1418,7 +1348,7 @@ def _environment_difference(
         if changes:
             restore = [change.name for change in changes if change.recorded]
             unset = [change.name for change in changes if not change.recorded]
-            description = _describe_environment_changes(recorded, current.tracked)
+            description = capped_listing([change.text for change in changes])
             return f"Compared with trial {trial.number}: {description}.", restore, unset
     return _NO_RECORDED_ENVIRONMENT, [], []
 
@@ -1465,9 +1395,7 @@ def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdenti
     recorded: set[str] = set()
     elsewhere: list[optuna.trial.FrozenTrial] = []
     for trial in trials:
-        environment = trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR)
-        if not (isinstance(environment, str) and environment):
-            environment = _prelaunch_trial_environment(study, trial)
+        environment = _trial_environment(study, trial)
         if environment is None:
             missing.append(trial.number)
             continue

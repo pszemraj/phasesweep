@@ -26,7 +26,6 @@ from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR
 from phasesweep.engine.study_policy import (
-    _describe_environment_changes,
     _environment_cohort_remediation,
     _validate_environment_cohort,
 )
@@ -345,7 +344,6 @@ def test_a_long_path_shows_only_the_entries_that_differ_in_both_printers(
     entries = "PATH: only recorded: /opt/a/bin; only current: /opt/b/bin"
     assert f"Compared with trial 0: {entries}." in message
     assert "/opt/tool-00/bin" not in message
-    assert _describe_environment_changes(recorded.tracked, current.tracked) == entries
 
 
 def test_the_remediation_names_the_variables_that_differ(monkeypatch: pytest.MonkeyPatch) -> None:
