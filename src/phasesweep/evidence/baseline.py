@@ -82,10 +82,7 @@ class DirectoryWalk(NamedTuple):
 def walk_directory(directory: Path) -> DirectoryWalk:
     """Sum the sizes of the files under a directory and digest every entry's stamps.
 
-    Directory links are not followed, and a link to a file counts its target. The digest
-    covers each entry's relative path and link text and each file's size, modification time
-    and change time, so a change anywhere in the tree changes it. No file is opened, so the
-    cost is one directory listing per directory and one ``stat`` per file.
+    Directory links are not followed; a link to a file counts its target. No file is opened.
 
     :param Path directory: Directory to measure.
     :raises OSError: A directory could not be listed or an entry inspected; the error names it.
@@ -178,10 +175,7 @@ def _read_path(reader: ObjectiveExtractor | Gate) -> ReadPath | None:
 def read_paths(experiment: Experiment, phase: Phase) -> set[ReadPath]:
     """Collect every trial-directory path the configured readers and the phase's gates read.
 
-    This is the one list of them: a launch baseline stamps every path, an earlier attempt's
-    re-read checks its paths against the stamps the next launch recorded, and ``prune`` keeps
-    copies of the ``value`` files. A captured stream is left out whichever extractor or gate
-    reads it: it is the attempt's own, in its attempt directory.
+    Captured streams are left out, since they live in the attempt directory.
 
     :param Experiment experiment: Metric, constraints and observations.
     :param Phase phase: Gates of the phase the attempt runs in.
@@ -209,12 +203,7 @@ def write_evidence_baseline(
 ) -> EvidenceBaseline:
     """Record where each read path resolves and the stamp of any file or measured tree there.
 
-    Only a directory an earlier attempt used can hold a file this attempt did not write, so a
-    fresh directory records no paths. The stamps tell this attempt's reads which files it
-    wrote, and tell a later re-read of an earlier attempt which files are still as that
-    attempt left them. An I/O error that leaves a path's prior state uncertain is recorded
-    for the individual reader to handle. A reused directory also records the current time,
-    which orders the launches sharing it.
+    A fresh directory records no paths; a reused one also records the launch time.
 
     :param Experiment experiment: Metric, constraints and observations.
     :param Phase phase: Gates of the phase the attempt runs in.
@@ -274,8 +263,7 @@ def read_evidence_baseline(attempt_dir: Path) -> EvidenceBaseline:
     """Load an attempt's baseline for recovery's extraction.
 
     :param Path attempt_dir: The attempt's directory.
-    :raises ValueError: The record is missing, unreadable, malformed or in another format;
-        without it no value file can be shown to be the attempt's own.
+    :raises ValueError: The record is missing, unreadable, malformed or in another format.
     :return EvidenceBaseline: The baseline.
     """
     path = attempt_dir / EVIDENCE_BASELINE_FILE
