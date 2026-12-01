@@ -132,10 +132,7 @@ class _PreflightCleanupReport:
             self.error = error
 
     def mark_uncertain_if_unconfirmed(self, error: BaseException) -> bool:
-        """Mark the report uncertain when ``error`` left process cleanup unconfirmed.
-
-        That is a :class:`ProcessCleanupUncertainError`, or a :class:`PhaseSweepShutdown` whose
-        handler could not confirm that the groups it stopped are gone.
+        """Mark the report uncertain for a cleanup refusal or a shutdown that left its groups unconfirmed.
 
         :param BaseException error: The error that ended or interrupted the work.
         :return bool: Whether ``error`` left cleanup unconfirmed, so the report was marked.
@@ -258,10 +255,7 @@ _TRACKING_RECEIPTS_DIR = "cleanup-receipts"
 
 
 def _tracking_cleanup_receipts(experiment: Experiment) -> dict[str, str]:
-    """Read the tracking operations whose cleanup was confirmed, keyed to their generation.
-
-    A receipt that is unreadable, malformed, or filed under another name is skipped with a
-    warning, so damage can only withhold proof.
+    """Read the tracking operations whose cleanup was confirmed, skipping damaged receipts with a warning.
 
     :param Experiment experiment: Local experiment namespace.
     :return dict[str, str]: Operation ids mapped to their producing generation ids.
@@ -303,10 +297,7 @@ def _register_active_attempt(
     attempt_dir: Path,
     generation_id: str,
 ) -> None:
-    """Durably register a newly allocated attempt before anything is launched.
-
-    The producing phase, study and frozen storage locator support recovery
-    after phase or storage configuration changes.
+    """Durably register a newly allocated attempt, with what recovery needs after config changes, before anything launches.
 
     :param Experiment experiment: Experiment supplying the registry root.
     :param str attempt_id: Immutable attempt identity and entry filename.
@@ -342,10 +333,7 @@ def _register_active_attempt(
 
 
 def _retire_active_attempt(experiment: Experiment, attempt_id: str) -> None:
-    """Best-effort removal of a registry entry whose trial is durably terminal.
-
-    A failed deletion leaves the entry for the next preflight, which resolves
-    its terminal trial's ``exited`` lifecycle without changing the study.
+    """Best-effort removal of a registry entry whose trial is durably terminal; the next preflight retires a leftover.
 
     :param Experiment experiment: Experiment supplying the registry root.
     :param str attempt_id: Attempt whose trial reached a terminal state.
@@ -489,10 +477,6 @@ def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
 def _attempt_process_resolution(attempt_dir: Path, lifecycle: AttemptLifecycle | None) -> str:
     """Classify what recovery may conclude about one interrupted attempt's process.
 
-    ``launching`` with no identity file means no payload crossed: the launch sends it only
-    after writing that file, and under the experiment lock the controller holding the payload
-    pipe is dead. An identity file that exists at all, even partial, keeps the strict read.
-
     :param Path attempt_dir: Attempt directory holding the process identity file.
     :param AttemptLifecycle | None lifecycle: Validated durable lifecycle, if present.
     :return str: ``"exited"`` for confirmed cleanup, ``"allocated"`` when launch provably
@@ -503,6 +487,9 @@ def _attempt_process_resolution(attempt_dir: Path, lifecycle: AttemptLifecycle |
         return "identity"
     if lifecycle.state == "exited" and lifecycle.cleanup_confirmed:
         return "exited"
+    # Launch sends the payload only after writing the identity file, and under the experiment
+    # lock the controller holding the payload pipe is dead; any identity file, even partial,
+    # keeps the strict read.
     if (
         lifecycle.state in {"allocated", "launching"}
         and not (attempt_dir / PROCESS_IDENTITY_FILE).exists()
@@ -512,11 +499,7 @@ def _attempt_process_resolution(attempt_dir: Path, lifecycle: AttemptLifecycle |
 
 
 def _trial_requires_cleanup_recovery(trial: optuna.trial.FrozenTrial) -> bool:
-    """Return whether a terminal trial still lacks positive cleanup evidence.
-
-    A false cleanup attribute or a fatal ``unsafe_process_cleanup`` outcome
-    requires recovery. The outcome covers a failed best-effort attribute write.
-    Confirmed recovery is recorded in the study-level recovery ledger.
+    """Return whether a terminal trial records unconfirmed cleanup, by attribute or by ``unsafe_process_cleanup`` outcome.
 
     :param optuna.trial.FrozenTrial trial: Trial whose durable cleanup state is inspected.
     :return bool: Whether ordinary preflight must confirm cleanup before new work.
@@ -591,15 +574,13 @@ def _record_stale_trial_outcome(
 
 
 def _record_recovery_interruption(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
-    """Preserve a trainer interruption before recovery can signal its process group.
-
-    Trainer ledger attributes identify an already completed trainer whose process slot
-    now belongs to an evidence worker. Terminating that worker keeps the trainer result.
+    """Preserve a trainer interruption before recovery can signal its process group, unless the trainer already exited.
 
     :param optuna.Study study: Owning study used to persist interruption intent.
     :param optuna.trial.FrozenTrial trial: Trial whose current process slot is being terminated.
     :raises StudyStorageUnavailableError: Interruption intent could not be made durable.
     """
+    # A completed trainer's slot now belongs to an evidence worker; stopping it keeps the result.
     if (
         trial.state == optuna.trial.TrialState.RUNNING
         and _completed_trainer_duration(trial, None) is None
@@ -846,17 +827,11 @@ def _preflight_active_attempts(
 
 @dataclass(frozen=True)
 class _AttemptRecord:
-    """One discovered attempt: its identity, its directories, and producing trial.
+    """One discovered attempt, which every discovery source builds before :func:`_resolve_attempt` acts.
 
-    Every source that discovers an attempt (a registry entry, a stale RUNNING
-    trial, a terminal trial that recorded cleanup uncertainty) normalizes it
-    into this record before :func:`_resolve_attempt` may inspect or signal
-    anything. A status snapshot's trial reference never becomes one: without
-    a durable attempt id and trial directory it is not a recovery identity.
-
-    ``attempt_dir`` holds the lifecycle record and process identity. ``trial_dir`` is
-    the trainer's directory, ``None`` for a tracking operation, which has none.
-    ``generation_id`` is ``None`` when the trial records no valid generation.
+    :ivar Path attempt_dir: Directory holding the lifecycle record and process identity.
+    :ivar Path | None trial_dir: The trainer's directory, ``None`` for a tracking operation.
+    :ivar str | None generation_id: Producing generation, ``None`` when none valid is recorded.
     """
 
     attempt_id: str
@@ -880,15 +855,12 @@ def _resolve_attempt(
 ) -> bool:
     """Inspect or clean one attempt using its durable lifecycle and process identity.
 
-    When ``lifecycle_settles`` is true, three slots need no signal: confirmed exited
-    attempts, allocated attempts without an identity, and launching attempts without an
-    identity, whose payload never crossed. Terminal cleanup uncertainty requires a valid
-    identity regardless of lifecycle. Confirmed resolution cleans the identified group.
-
     :param _AttemptRecord record: Attempt identity and evidence directory to resolve.
     :param str context: Discovery source, including its registry path or study and trial.
     :param OperatorAction evidence_action: Remedy for invalid lifecycle or identity evidence.
-    :param bool lifecycle_settles: Whether lifecycle evidence can prove cleanup.
+    :param bool lifecycle_settles: Whether lifecycle evidence can prove cleanup, as
+        :func:`_attempt_process_resolution` reads it; False for terminal cleanup uncertainty,
+        which needs a valid identity.
     :param bool confirm: Clean the process group; False validates evidence without signalling.
     :param Callable[[], None] | None before_signal: Confirm authority before requesting any signal.
     :param Callable[[], None] | None before_terminate: Preserve the owning trainer outcome before directly terminating a live group.
@@ -1045,19 +1017,13 @@ def read_finished_attempt(
 ) -> tuple[TrialResult, str]:
     """Read a finished attempt's kept evidence after the fact, through the live extraction path.
 
-    The one way PhaseSweep reads a trainer that finished while nothing was reading it: recovery
-    of a finished orphan reads it under its producing configuration, and a study filled under
-    changed reading settings (:mod:`phasesweep.engine.reread`) reads it under the current one.
-    What the trainer ran and where it logged (run name, tracker target, environment) always
-    come from ``producing``; the extractors, constraints and gates come from ``reading``; the
-    attempt's own evidence baseline says which value files are its own.
-
     :param DirectoryHistory history: Physical launches, and the next launch's baseline, of the
         directory the attempt trained in.
     :param optuna.trial.FrozenTrial trial: The trial whose attempt finished.
     :param _AttemptRecord record: Its attempt, with a trial directory and generation.
-    :param Experiment producing: The configuration that launched the attempt.
-    :param Experiment reading: The configuration whose reading settings apply.
+    :param Experiment producing: The configuration that launched the attempt, which names its
+        run, tracker target and environment.
+    :param Experiment reading: The configuration whose extractors, constraints and gates apply.
     :param Experiment current: The invocation's configuration, for its MLflow polling controls.
     :param float trainer_duration: The trainer's recorded wall-clock seconds.
     :param EvidenceBaseline baseline: The attempt's evidence baseline.
@@ -1153,10 +1119,6 @@ def _recover_completed_trial(
     report: _PreflightCleanupReport,
 ) -> bool | None:
     """Settle a stale trial whose trainer finished, from its evidence read under its producing config.
-
-    Evidence that answers with a failure commits that failure, so finished training is never
-    trained again; an attempt that left nothing to score in a reused directory commits an
-    interruption whose rerun opens a fresh directory.
 
     :param optuna.Study study: Owning study whose trial is still RUNNING.
     :param optuna.trial.FrozenTrial trial: Stale trial with retained trainer evidence.
@@ -1271,6 +1233,7 @@ def _recover_completed_trial(
             record.attempt_id, record.phase_name, trial.number, persistent=True
         )
         return None
+    # A failure is committed, so finished training is never trained again.
     cause = result.failure_reason
     if cause is None:
         assert result.metric is not None
@@ -1362,12 +1325,7 @@ def _fail_stale_running_trial(
     experiment: Experiment,
     report: _PreflightCleanupReport,
 ) -> bool:
-    """Settle a resolved RUNNING trial using completed evidence when available.
-
-    Re-extract a confirmed successful trainer through its producing configuration.
-    Otherwise preserve failures or record an interruption. The outcome and cleanup
-    ledger precede Optuna's terminal transition. Recovery may read tracker evidence.
-    The run delivers MLflow outcomes for settled generations from the ledger.
+    """Settle a resolved RUNNING trial from its recorded measurement, its finished trainer's evidence, or its verdict.
 
     :param optuna.Study study: Study containing ``trial``.
     :param optuna.trial.FrozenTrial trial: Stale RUNNING trial whose attempt
@@ -1445,11 +1403,7 @@ def _record_unfinished_trial_outcome(
     record: _AttemptRecord | None,
     experiment: Experiment,
 ) -> tuple[Phase, Experiment] | None:
-    """Record the verdict of a stale trial no measurement settled.
-
-    A trainer that crashed keeps its failure, timed from its lifecycle record, and counts toward
-    the producing phase's ``max_consecutive_failures``; anything PhaseSweep stopped or never
-    started, or whose ending is unknown, is interrupted and reruns.
+    """Record a stale unmeasured trial as its trainer's failure under the producing phase, or as interrupted.
 
     :param optuna.Study study: Owning study.
     :param optuna.trial.FrozenTrial trial: Stale trial being settled.
