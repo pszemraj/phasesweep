@@ -1121,7 +1121,7 @@ else:
                 with pytest.raises(
                     PhaseSweepError, match="completed trainer evidence awaiting recovery"
                 ):
-                    _preview_ledger(experiment, from_phase=None)
+                    _preview_ledger(experiment, from_phase=None, active=False)
 
                 def lose_terminal_commit(*_args: object, **_kwargs: object) -> None:
                     raise RuntimeError("interrupted terminal commit")

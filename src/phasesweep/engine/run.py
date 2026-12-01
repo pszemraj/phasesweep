@@ -741,7 +741,7 @@ def _run_experiment_inner(
                 "snapshot. In-flight trials can still finish without a rerun."
             )
         # A tree this PhaseSweep cannot use refuses before the preview, as a launch would.
-        recorded = _preview_ledger(experiment, from_phase=from_phase)
+        recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
         for _phase, lines in experiment_disclosures(experiment):
             for warning, line in lines:
                 if warning:

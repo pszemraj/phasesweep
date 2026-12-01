@@ -388,7 +388,7 @@ def test_phase_reads_capture_trial_data_once_whatever_the_phase_count(
     if reader == "status":
         counts = [phase["trials"] for phase in read_status(experiment)["phases"]]
     else:
-        snapshots = _read_recorded_phases(experiment)
+        snapshots = _read_recorded_phases(experiment, active=False)
         assert snapshots is not None
         counts = []
         for records in snapshots.values():

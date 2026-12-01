@@ -54,7 +54,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import _record_reruns
 from phasesweep.engine.trial import _environment_identity
-from phasesweep.errors import PhaseSweepError
+from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.models import JsonExtractor
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
@@ -1015,15 +1015,24 @@ def test_validate_counts_pending_evidence_as_the_failure_a_run_may_record(tmp_pa
     validate_trial_targets(_two_cell_grid(tmp_path, 4))
     with pytest.raises(TrialTargetRefusedError, match="allow at most 4"):
         validate_trial_targets(_two_cell_grid(tmp_path, 5))
-    with (
-        _experiment_lock(experiment),
-        pytest.raises(
-            PhaseSweepError, match="completed trainer evidence awaiting recovery"
-        ) as pending,
-    ):
+    with pytest.raises(PhaseSweepError, match="completed trainer evidence awaiting recovery"):
         run_experiment(_two_cell_grid(tmp_path, 3), dry_run=True)
+
+
+def test_dry_run_during_a_live_read_asks_to_retry_instead_of_starting_a_run(
+    tmp_path: Path,
+) -> None:
+    """While the lock holder has yet to read a finished trainer's result, the dry run retries later."""
+    experiment = _two_cell_grid(tmp_path, 2)
+    _record(experiment, "g", _STATE.FAIL, target=2)
+    _add_pending_evidence(experiment, "g", tmp_path / "pending")
+
+    with _experiment_lock(experiment), pytest.raises(PhaseSweepError) as pending:
+        run_experiment(experiment, dry_run=True)
+    assert "the active operation has not read yet" in str(pending.value)
+    assert pending.value.action is OperatorAction.RETRY
     assert pending.value.remediation is not None
-    assert pending.value.remediation.startswith("Run `phasesweep run` with the same config")
+    assert "phasesweep status --trials" in pending.value.remediation
 
 
 def test_validate_allows_the_retry_a_fixed_configurations_pending_evidence_may_justify(

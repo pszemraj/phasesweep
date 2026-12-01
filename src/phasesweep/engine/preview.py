@@ -157,14 +157,17 @@ def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
 RecordedStudies = Mapping[str, Sequence[RecordedPhase]]
 
 
-def _read_recorded_phases(experiment: Experiment) -> RecordedStudies | None:
+def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedStudies | None:
     """Read every study of every phase from one write-free ledger capture.
 
     A phase that inherits has a study for each set of values it inherited; the preview picks
     the one its parents' winners address as it reaches the phase. An unreadable ledger leaves
-    phases unknown; preview warns and uses fresh in-memory studies.
+    phases unknown; preview warns and uses fresh in-memory studies. A finished trainer whose
+    result is unread leaves the count unknown until a run reads it: the active operation is
+    normally reading it now, so the refusal then asks to retry rather than to start a run.
 
     :param Experiment experiment: Parsed experiment being previewed.
+    :param bool active: Whether another operation held the experiment lock when probed.
     :raises ArtifactRootConflictError: The tree is bound to a different owner.
     :raises StudySchemaMismatchError: A ledger study uses an unsupported schema.
     :raises PhaseSweepError: A RUNNING attempt's completed trainer evidence awaits recovery.
@@ -184,6 +187,16 @@ def _read_recorded_phases(experiment: Experiment) -> RecordedStudies | None:
     recorded = {}
     for phase in experiment.phases:
         projected = project_stale_trials(experiment, phase.name, studies[phase.name])
+        if projected.evidence_pending and active:
+            raise PhaseSweepError(
+                f"Phase {phase.name!r} has a trial whose training finished and whose result the "
+                "active operation has not read yet, so the dry run cannot count its trials.",
+                action=OperatorAction.RETRY,
+                remediation=(
+                    "Run the dry run again once the active run has recorded that trial's result, "
+                    "which `phasesweep status --trials` with the same config shows."
+                ),
+            )
         if projected.evidence_pending:
             raise PhaseSweepError(
                 f"Phase {phase.name!r} has completed trainer evidence awaiting recovery, so the "
@@ -395,11 +408,14 @@ def _refuse_as_a_launch_would(
     return plans
 
 
-def _preview_ledger(experiment: Experiment, *, from_phase: str | None) -> RecordedStudies | None:
+def _preview_ledger(
+    experiment: Experiment, *, from_phase: str | None, active: bool
+) -> RecordedStudies | None:
     """Read what the ledger holds and refuse what a launch would refuse over it.
 
     :param Experiment experiment: Parsed experiment being previewed.
     :param str | None from_phase: Optional first phase a launch would execute.
+    :param bool active: Whether another operation held the experiment lock when probed.
     :raises ArtifactRootConflictError: The tree is bound to a different owner.
     :raises PhaseSweepError: A launch would refuse the recorded studies, as
         :func:`_refuse_as_a_launch_would` documents. A ledger that cannot be
@@ -408,7 +424,7 @@ def _preview_ledger(experiment: Experiment, *, from_phase: str | None) -> Record
     :return RecordedStudies | None: Every study of each phase, or ``None`` when the ledger
         could not be read.
     """
-    recorded = _read_recorded_phases(experiment)
+    recorded = _read_recorded_phases(experiment, active=active)
     if recorded is None:
         return None
     plans = _refuse_as_a_launch_would(experiment, recorded, from_phase=from_phase)

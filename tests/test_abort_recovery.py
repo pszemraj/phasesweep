@@ -194,7 +194,7 @@ def test_evidence_pending_preview_routes_to_resume(
     with pytest.raises(
         PhaseSweepError, match="completed trainer evidence awaiting recovery"
     ) as caught:
-        _read_recorded_phases(make_experiment(persistent=tmp_path))
+        _read_recorded_phases(make_experiment(persistent=tmp_path), active=False)
 
     error = caught.value
     assert error.action is OperatorAction.RUN_RECOVER_RUN
