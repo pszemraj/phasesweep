@@ -598,7 +598,7 @@ def _publication_recovery_action(
 
 
 def _load_recovery_studies(
-    config: Experiment, needs: _RecoveryNeeds, *, confirm: bool = False
+    config: Experiment, needs: _RecoveryNeeds, *, confirm: bool
 ) -> tuple[ValidatedLedger, dict[str, tuple[optuna.Study, ...]]]:
     """Validate study ownership, then load every study of each phase for trial cleanup.
 

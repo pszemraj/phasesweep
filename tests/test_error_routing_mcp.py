@@ -100,7 +100,7 @@ def _recovery_studies_damaged(
         needs = load_only_recovery_needs(
             ownership_storage_unavailable=ownership_storage_unavailable
         )
-        return _load_recovery_studies(materialized.experiment, needs)
+        return _load_recovery_studies(materialized.experiment, needs, confirm=False)
 
     return trigger
 

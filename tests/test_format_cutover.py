@@ -814,7 +814,7 @@ def test_writers_repair_a_partial_final_journal_record(tmp_path: Path, damage: s
     assert_repaired(journal, complete, damaged)
 
     experiment, journal, complete, damaged = freshly_damaged("inspect")
-    _load_recovery_studies(experiment, load_only_recovery_needs())
+    _load_recovery_studies(experiment, load_only_recovery_needs(), confirm=False)
     assert journal.read_bytes() == damaged
     assert not list(journal.parent.glob(f"{journal.name}.*.bak"))
 

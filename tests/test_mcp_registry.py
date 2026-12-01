@@ -93,7 +93,7 @@ def test_valid_catalog_loads_and_summaries_are_path_free(tmp_path: Path) -> None
     config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
     registry = Registry.load(_catalog(tmp_path, config))
 
-    summaries = registry.summaries()
+    summaries = registry.summaries(launch_refused=False)
     assert len(summaries) == 1
     summary = summaries[0]
     assert summary["id"] == "reg_ok"
@@ -423,7 +423,7 @@ def test_collecting_load_records_failed_entries_and_serves_the_rest(tmp_path: Pa
 
     assert [failure.experiment_id for failure in registry.failures] == ["bad"]
     assert "storage must be persistent" in (registry.failures[0].error or "")
-    assert [summary["id"] for summary in registry.summaries()] == ["good"]
+    assert [summary["id"] for summary in registry.summaries(launch_refused=False)] == ["good"]
     assert registry.get("good").id == "good"
     with pytest.raises(CatalogEntryInvalidError, match="failed to load") as caught:
         registry.get("bad")

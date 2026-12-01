@@ -572,12 +572,12 @@ class Registry:
         self,
         state_dir: Path,
         items: dict[str, RegisteredExperiment],
-        max_concurrent_runs: int = 1,
+        max_concurrent_runs: int,
         *,
         catalog_path: Path,
         catalog_sha256: str,
-        failures: tuple[CatalogCheckEntry, ...] = (),
-        cancellable_failed_ids: frozenset[str] = frozenset(),
+        failures: tuple[CatalogCheckEntry, ...],
+        cancellable_failed_ids: frozenset[str],
     ) -> None:
         """Create an immutable registry from already validated entries.
 
@@ -725,11 +725,10 @@ class Registry:
         """
         return experiment_id in self._cancellable_failed_ids
 
-    def summaries(self, *, launch_refused: bool = False) -> list[JsonValue]:
+    def summaries(self, *, launch_refused: bool) -> list[JsonValue]:
         """Path-free catalog listing for ``list_experiments``.
 
-        :param bool launch_refused: The server refuses every launch, so no entry offers one,
-            defaults to False.
+        :param bool launch_refused: The server refuses every launch, so no entry offers one.
         :return list[JsonValue]: Agent-visible summary objects without paths, commands,
             storage URLs, or env values.
         """
