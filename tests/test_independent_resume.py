@@ -324,7 +324,7 @@ def test_from_phase_refusal_explains_an_inspectable_unpublished_predecessor(
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(experiment)
 
-    _, generation_id, _ = _read_generation_selection(experiment, latest=True)
+    generation_id = _read_generation_selection(experiment, latest=True).represented_id
     assert generation_id is not None
     _, winners = read_result(experiment, generation_id=generation_id)
     parent = next(winner for winner in winners if winner.phase == "parent")

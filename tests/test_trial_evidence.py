@@ -289,10 +289,7 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
     monkeypatch.delenv("WANDB_API_KEY", raising=False)
     monkeypatch.setitem(sys.modules, "wandb", None)
     monkeypatch.setitem(sys.modules, "wandb.apis.public", None)
-    assert (
-        len(read_result(experiment, phase_names=[phase.name for phase in experiment.phases])[1])
-        == 2
-    )
+    assert len(read_result(experiment)[1]) == 2
     with monkeypatch.context() as replay_env:
         replay_env.setenv("WANDB_MODE", "offline")
         assert run_experiment(experiment)["next"].attempt_id == winners["next"].attempt_id

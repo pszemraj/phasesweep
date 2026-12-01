@@ -181,7 +181,7 @@ def test_observe_failure_records_nothing_and_keeps_trial_complete(
     assert yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())[
         "observed"
     ] == {"mem": 3.0}
-    _, (published,) = read_result(experiment, phase_names=["p"])
+    _, (published,) = read_result(experiment)
     assert published is not None
     assert published.observed == {"mem": 3.0}
 
@@ -310,7 +310,7 @@ def test_manifest_accepts_a_well_formed_observed_block(tmp_path: Path) -> None:
     reseal_winner(experiment, generation_id, winner)
 
     assert _resolve_publication_pointer(experiment).state == "ok"
-    _, (view,) = read_result(experiment, phase_names=["p"])
+    _, (view,) = read_result(experiment)
     assert view is not None
     assert view.observed == {"peak": 7.5, "steps": 3.0}
 

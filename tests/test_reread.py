@@ -792,8 +792,8 @@ def test_older_winner_warns_about_its_reused_checkpoint_directory(
     assert not any("shared checkpoint directory" in message for message in caplog.messages)
     latest_overrides = read._latest_parent_overrides
 
-    def retry_before_trial_capture(experiment, publication, current_generation_id):
-        overrides = latest_overrides(experiment, publication, current_generation_id)
+    def retry_before_trial_capture(experiment, publication, latest_id):
+        overrides = latest_overrides(experiment, publication, latest_id)
         later = run_experiment(config(2))["p"]
         assert first.trial_dir == later.trial_dir and first.attempt_id != later.attempt_id
         return overrides

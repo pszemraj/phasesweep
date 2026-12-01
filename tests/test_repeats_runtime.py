@@ -412,7 +412,7 @@ def test_manifest_binds_the_repeats_block_to_the_snapshot_axis(
     assert "winner for phase 'p' has no valid repeats block" in pointer.error
     assert reason in pointer.error
     assert read_status(experiment)["publication_integrity"] == "failed"
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
 
 @pytest.mark.integration
@@ -455,7 +455,7 @@ def test_winner_view_projects_the_repeats_summary(
     metrics = [member["metric"] for member in _members(winner)]
     assert all(isinstance(value, float) for value in metrics)
 
-    _, (view,) = read_result(experiment, phase_names=["p"])
+    _, (view,) = read_result(experiment)
     assert view is not None
     assert view.repeats is not None
     assert view.repeats["reduce"] == "mean"
@@ -473,7 +473,7 @@ def test_trial_tables_label_repeat_groups_and_star_every_winning_member(
 ) -> None:
     """A repeats phase's table groups trials as trials.csv does and stars the whole winning group."""
     experiment, _ = readonly_repeats_publication
-    _, (view,) = read_result(experiment, phase_names=["p"])
+    _, (view,) = read_result(experiment)
     assert view is not None and view.repeats is not None
 
     (table,) = read_trial_tables(experiment).phases

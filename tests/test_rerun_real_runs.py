@@ -139,8 +139,8 @@ def _assert_matches_control(experiment: Experiment, control: Experiment) -> list
     assert _finished_trial_count(trials) == phase.n_trials
     study = addressed_phase_study(experiment)
     assert _load_phase_policy_state(study, experiment).consecutive_failures == 0
-    _, (winner,) = read_result(experiment, phase_names=["p"])
-    _, (expected,) = read_result(control, phase_names=["p"])
+    _, (winner,) = read_result(experiment)
+    _, (expected,) = read_result(control)
     assert winner is not None and expected is not None
     repeat_key = None if phase.repeats is None else phase.repeats.key
     assert {k: v for k, v in winner.params.items() if k != repeat_key} == {
@@ -282,7 +282,7 @@ def test_fixed_configuration_killed_mid_trial_reruns_its_one_attempt(
     harness.complete(config)
 
     assert _assert_matches_control(experiment, control) == [0]
-    _, (winner,) = read_result(experiment, phase_names=["p"])
+    _, (winner,) = read_result(experiment)
     assert winner is not None and winner.trial_number == 1
 
 

@@ -743,9 +743,7 @@ def test_published_result_is_not_reinterpreted_by_config_drift(tmp_path: Path) -
     assert status["published_config_matches_current"] is False
     assert status["phases"][0]["winner_present"] is True
 
-    result_status, winners = read_result(
-        drifted, phase_names=[phase.name for phase in drifted.phases]
-    )
+    result_status, winners = read_result(drifted)
     assert len(winners) == 1
     assert winners[0].config_matches_current is False
     assert result_status["published_config_matches_current"] is False
@@ -837,20 +835,8 @@ def test_published_result_keeps_its_own_phase_plan_after_a_rename(tmp_path: Path
     assert status["phases"][0]["winner_present"] is False
 
     generation_id = status["represented_generation_id"]
-    # Progress readers explicitly select the phases configured today;
-    # result readers default to the historical generation's recorded plan.
-    assert (
-        read_result(
-            renamed,
-            generation_id=generation_id,
-            phase_names=[phase.name for phase in renamed.phases],
-        )[1]
-        == []
-    )
-
-    result_status, (winner,) = read_result(
-        renamed, generation_id=generation_id, phase_names=status["result_phase_plan"]
-    )
+    # Result readers follow the historical generation's recorded plan, not today's phases.
+    result_status, (winner,) = read_result(renamed, generation_id=generation_id)
     assert winner.phase == "p"
     assert (result_status["metric"]["name"], result_status["metric"]["goal"]) == (
         "objective",
@@ -880,7 +866,7 @@ def test_read_result_rejects_a_malformed_winner_source(
     winner["winner_source"][field] = value
     winner_path.write_text(yaml.safe_dump(winner, sort_keys=False))
 
-    assert read_result(experiment, generation_id=generation_id, phase_names=["p"])[1] == []
+    assert read_result(experiment, generation_id=generation_id)[1] == []
 
 
 @pytest.mark.parametrize(
@@ -910,7 +896,7 @@ def test_pinned_reads_treat_malformed_winner_as_absent(
         path.write_bytes(contents)
 
     if reader == "winner":
-        assert read_result(experiment, generation_id=generation_id, phase_names=["p"])[1] == []
+        assert read_result(experiment, generation_id=generation_id)[1] == []
     else:
         snapshot = capture_result_snapshot(experiment, generation_id=generation_id)
         assert snapshot["winners"] == []
@@ -971,10 +957,10 @@ def test_read_status_reuses_the_pointer_authenticated_summary(
     summary_path.write_bytes(summary_path.read_bytes() + b"\n# changed after resolution\n")
     monkeypatch.setattr(engine_read, "_resolve_publication_pointer", lambda _exp: publication)
 
-    def unexpected_reread(_path: Path | None):
+    def unexpected_reread(*_args: object, **_kwargs: object):
         raise AssertionError("authenticated summary was reopened")
 
-    monkeypatch.setattr(engine_read, "_read_summary_payload", unexpected_reread)
+    monkeypatch.setattr(engine_read, "_read_summary", unexpected_reread)
 
     status = read_status(experiment)
     assert status["publication_integrity"] == "ok"
@@ -1024,39 +1010,6 @@ def test_read_status_addresses_child_from_the_validated_parent_winner(
     assert status["phases"][1]["phase"] == "child"
     assert status["phases"][1]["trials"] == {"COMPLETE": 1}
     assert _resolve_publication_pointer(experiment).state == "failed"
-
-
-@pytest.mark.parametrize("unsafe_name", ["../escape", "", "phases/p"])
-def test_read_result_refuses_phase_names_that_are_not_path_components(
-    tmp_path: Path, unsafe_name: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Explicit plans become path segments, so they are validated like config names.
-
-    Plans parsed off disk are filtered before they reach here, so this guards
-    the remaining way an unsafe name could arrive: a caller passing one.
-    """
-    exp = _experiment(tmp_path)
-
-    def unexpected_read(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("unsafe phase names must fail before storage reads")
-
-    monkeypatch.setattr(engine_read, "_read_status", unexpected_read)
-    with pytest.raises(ValueError, match="phase name"):
-        read_result(exp, phase_names=[unsafe_name])
-
-
-@pytest.mark.parametrize("phase_names", [[], ["missing"], ["p"], ["missing", "p", "p"]])
-def test_read_result_phase_filter_preserves_status_and_requested_order(
-    tmp_path: Path, phase_names: list[str]
-) -> None:
-    """A winner selection does not rewrite status; requested order is retained."""
-    experiment = _published(tmp_path)
-    expected_status, default_winners = read_result(experiment)
-    status, winners = read_result(experiment, phase_names=phase_names)
-
-    assert status == expected_status
-    assert [winner.phase for winner in default_winners] == ["p"]
-    assert [winner.phase for winner in winners] == [name for name in phase_names if name == "p"]
 
 
 def test_read_trial_tables_has_no_rows_without_a_persisted_study(tmp_path: Path) -> None:

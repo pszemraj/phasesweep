@@ -229,6 +229,5 @@ def test_appended_phase_runs_alone_and_inherits_the_replayed_winner(tmp_path: Pa
     assert winners["later"].effective_overrides["x"] == inherited_x
     assert len(phase_study(both, "first").trials) == 3
     assert len(phase_study(both, "later").trials) == 2
-    _, (published,) = read_result(both, phase_names=["later"])
-    assert published is not None
+    published = next(winner for winner in read_result(both)[1] if winner.phase == "later")
     assert published.params == winners["later"].params

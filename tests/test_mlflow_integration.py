@@ -441,10 +441,7 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
     assert all(point["step"] == 1 for point in rate_capture["observations"].values())
     process.terminate()
     process.wait(timeout=15)
-    before = [
-        (w.phase, w.metric, w.params)
-        for w in read_result(experiment, phase_names=[phase.name for phase in experiment.phases])[1]
-    ]
+    before = [(w.phase, w.metric, w.params) for w in read_result(experiment)[1]]
     original_import = builtins.__import__
 
     def no_sdk(name, *args, **kwargs):
@@ -461,10 +458,7 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
     monkeypatch.setattr(transport, "request_operation", no_network)
     replay = run_experiment(experiment)
     assert {k: w.metric for k, w in replay.items()} == {k: w.metric for k, w in winners.items()}
-    assert [
-        (w.phase, w.metric, w.params)
-        for w in read_result(experiment, phase_names=[phase.name for phase in experiment.phases])[1]
-    ] == before
+    assert [(w.phase, w.metric, w.params) for w in read_result(experiment)[1]] == before
     assert all(p["trials"]["COMPLETE"] == 2 for p in read_status(experiment)["phases"])
 
 
@@ -744,7 +738,7 @@ hold()
     harness.release()
     harness.complete(path)
 
-    _, (winner,) = read_result(experiment, phase_names=["p"])
+    _, (winner,) = read_result(experiment)
     assert winner is not None and winner.metric in (5, 6)
     trained = 2 if stopped == "before_its_final_evaluation" else 1
     assert len((gate / "trainings").read_text().splitlines()) == trained

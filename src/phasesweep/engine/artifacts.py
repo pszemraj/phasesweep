@@ -187,8 +187,10 @@ def _refresh_recovered_trials_csv(
     projected: dict[str, optuna.Study] = {}
     if studies:
         try:
-            current, _, publication = _read_generation_selection(experiment)
-            latest = _latest_parent_overrides(experiment, publication, current)
+            selection = _read_generation_selection(experiment)
+            latest = _latest_parent_overrides(
+                experiment, selection.publication, selection.latest_id
+            )
             addressed, _ = replay_study_names(experiment, studies, latest)
         except Exception as exc:
             log.warning("Could not address recovered studies for trials.csv: %s", exc)

@@ -1248,9 +1248,7 @@ def test_run_winner_visibility_intersects_launch_and_restarted_catalog_policy(
     run_id = "srv-historical"
     stage_live_run(store, run_id, config, reg.id, visible_params_at_launch=reg.visible_params)
     run_experiment(experiment, generation_id=run_id)
-    (published,) = read_result(experiment, phase_names=[phase.name for phase in experiment.phases])[
-        1
-    ]
+    (published,) = read_result(experiment)[1]
     expected = published.params["lr"] if visible else "<redacted>"
 
     write_srv_catalog(tmp_path, config, visible_params=current_policy)

@@ -206,10 +206,7 @@ def test_read_path_never_constructs_file_backed_storage_or_writes_bytes(
         if read_path == "engine-read_status":
             read_status(materialized.experiment)
         elif read_path == "engine-read_result":
-            read_result(
-                materialized.experiment,
-                phase_names=[phase.name for phase in materialized.experiment.phases],
-            )
+            read_result(materialized.experiment)
         elif read_path == "engine-read_trial_tables":
             read_trial_tables(materialized.experiment)
         elif read_path == "engine-validate_trial_targets":

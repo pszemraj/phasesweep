@@ -520,7 +520,7 @@ def test_repeated_in_memory_run_cannot_reuse_stale_trial_and_preserves_last_good
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(second)
 
-    _, (published_winner,) = read_result(second, phase_names=["p"])
+    _, (published_winner,) = read_result(second)
     status = read_status(second)
     assert published_winner is not None
     # The failed rerun (second) claimed a new current generation, but the
