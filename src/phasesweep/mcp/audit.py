@@ -15,7 +15,7 @@ from typing import Literal
 from uuid import uuid4
 
 from phasesweep.runtime.files import open_private_text
-from phasesweep.runtime.json import JsonObject, JsonValue
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.time import utc_now_iso
 
 log = logging.getLogger("phasesweep.mcp.audit")
@@ -24,26 +24,18 @@ MAX_AUDIT_STRING_LENGTH = 256
 AuditTransport = Literal["stdio", "cli"]
 
 
-def _compact_value(value: JsonValue) -> JsonValue:
-    """Return an audit-safe scalar with bounded string size.
-
-    :param JsonValue value: Scalar value to compact.
-    :return JsonValue: The original value, or a truncated copy when it is an overlong string.
-    """
-    if isinstance(value, str) and len(value) > MAX_AUDIT_STRING_LENGTH:
-        return f"{value[: MAX_AUDIT_STRING_LENGTH - 3]}..."
-    return value
-
-
 def _compact_mapping(values: JsonObject | None) -> JsonObject:
     """Return a copy without ``None`` values and with overlong strings truncated.
 
     :param JsonObject | None values: Optional mapping to compact.
-    :return JsonObject: Empty dict for ``None`` or a shallow copy with null-valued entries removed.
+    :return JsonObject: The compacted copy, empty for ``None``.
     """
-    if values is None:
-        return {}
-    return {key: _compact_value(value) for key, value in values.items() if value is not None}
+    limit = MAX_AUDIT_STRING_LENGTH
+    return {
+        key: f"{value[: limit - 3]}..." if isinstance(value, str) and len(value) > limit else value
+        for key, value in (values or {}).items()
+        if value is not None
+    }
 
 
 @dataclass
