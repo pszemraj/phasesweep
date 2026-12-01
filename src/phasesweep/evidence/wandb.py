@@ -20,7 +20,7 @@ from phasesweep.evidence.history import merge_attempt_histories
 from phasesweep.runtime.json import (
     JsonObject,
     finite_nonnegative,
-    json_float,
+    float_or_none,
     json_text,
     json_text_list,
 )
@@ -172,15 +172,6 @@ def _http_status(exc: BaseException) -> int | None:
     return status if isinstance(status, int) else None
 
 
-def _is_nonretryable_authorization_error(exc: Exception) -> bool:
-    """Recognize permanent HTTP authorization denial through SDK wrappers.
-
-    :param Exception exc: Error raised while creating the client or reading the run.
-    :return bool: Whether any error in the chain carries HTTP 401 or 403.
-    """
-    return any(_http_status(error) in {401, 403} for error in _error_chain(exc))
-
-
 def _is_retryable_setup_error(exc: Exception) -> bool:
     """Recognize temporary transport failures using public SDK/request errors.
 
@@ -190,7 +181,7 @@ def _is_retryable_setup_error(exc: Exception) -> bool:
     """
     import requests.exceptions as request_errors
 
-    if _is_nonretryable_authorization_error(exc):
+    if any(_http_status(error) in {401, 403} for error in _error_chain(exc)):
         return False
     for error in _error_chain(exc):
         if _http_status(error) in _RETRYABLE_HTTP_STATUSES or isinstance(
@@ -217,24 +208,6 @@ def _error_detail(exc: Exception) -> str:
     statuses = [str(status) for error in _error_chain(exc) if (status := _http_status(error))]
     suffix = f" (HTTP {', '.join(statuses)})" if statuses else ""
     return f"{type(exc).__name__}{suffix}"
-
-
-def _is_missing_run_error(exc: Exception) -> bool:
-    """Recognize the public API's absent-run answer by its message.
-
-    The SDK raises a ``ValueError`` and its error wrapper re-raises it as a ``CommError``
-    with the same message, keeping the original as the cause; either one in the chain
-    is the answer.
-
-    :param Exception exc: Error raised by an exact ``Api.run`` lookup.
-    :return bool: Whether W&B reported that the requested run could not be found.
-    """
-    from wandb.errors import CommError
-
-    return any(
-        isinstance(error, (ValueError, CommError)) and str(error).startswith("Could not find run ")
-        for error in _error_chain(exc)
-    )
 
 
 def poll_wandb_summary(
@@ -513,11 +486,15 @@ def _history_position(
         for candidate in candidates:
             if candidate not in logged_keys:
                 continue
-            literal: bool | None = False
+            literal = False
             if candidate == metric_key and len(candidates) > 1 and axis != "_step":
-                literal = _contains_series(run, candidate, last_step=last_step, deadline=deadline)
-                if literal is None:
+                # Whether a row carries the literal key, with or without the axis beside it.
+                found = _read_series(
+                    run, [candidate, "_step"], last_step=last_step, deadline=deadline
+                )
+                if found is None:
                     return "retry", None
+                literal = any(row.get(candidate) is not None for row in found)
                 if not literal:
                     continue
             read = _read_series(run, [candidate, axis], last_step=last_step, deadline=deadline)
@@ -538,11 +515,8 @@ def _history_position(
                 continue
             final_value = None
             final_position = finite_nonnegative(row.get(axis))
-            try:
-                logged = json_float(row[series], label=series)
-            except ValueError:
-                continue
-            if not math.isfinite(logged):
+            logged = _metric_number(row[series])
+            if logged is None or not math.isfinite(logged):
                 continue
             final_value = logged
             if logged == value:
@@ -611,21 +585,6 @@ def _read_series(
     return rows
 
 
-def _contains_series(
-    run: _HistoryReader, key: str, *, last_step: int | float, deadline: float
-) -> bool | None:
-    """Check the exact series without requiring an evaluation axis on the same row.
-
-    :param _HistoryReader run: Finished public-API run.
-    :param str key: Literal history key, potentially also a summary key.
-    :param int | float last_step: The summary's last W&B history step.
-    :param float deadline: Monotonic deadline for history queries.
-    :return bool | None: Whether a row carries the series, or ``None`` after deadline.
-    """
-    rows = _read_series(run, [key, "_step"], last_step=last_step, deadline=deadline)
-    return None if rows is None else any(row.get(key) is not None for row in rows)
-
-
 class _Run(_HistoryReader, Protocol):
     """The public-API run fields the summary reader uses."""
 
@@ -666,33 +625,15 @@ class _Scored(NamedTuple):
     borrowed: list[str]
 
 
-def _metric_number(value: object, key: str) -> float:
+def _metric_number(value: object) -> float | None:
     """Decode a W&B number, including the SDK's string encoding of non-finite values.
 
     :param object value: Summary or history value.
-    :param str key: Metric name for an invalid-value error.
-    :raises ValueError: The value is not numeric.
-    :return float: The recorded number.
+    :return float | None: The recorded number, or ``None`` for anything else.
     """
     if isinstance(value, str) and value in {"NaN", "Infinity", "-Infinity"}:
         return float(value)
-    return json_float(value, label=key)
-
-
-def _finite_metric(metrics: Mapping[str, object], key: str) -> float | None:
-    """Return a finite numeric metric from a summary or a history row.
-
-    :param Mapping[str, object] metrics: W&B summary or history row.
-    :param str key: Metric key.
-    :return float | None: The value when it exists and is a finite number.
-    """
-    if key not in metrics:
-        return None
-    try:
-        value = _metric_number(metrics[key], key)
-    except ValueError:
-        return None
-    return value if math.isfinite(value) else None
+    return float_or_none(value)
 
 
 def _attempt_series(
@@ -714,11 +655,7 @@ def _attempt_series(
     for row in rows:
         if (value := finite_nonnegative(row.get(axis))) is not None:
             progress = value
-        if series not in row:
-            continue
-        try:
-            metric = _metric_number(row[series], series)
-        except ValueError:
+        if series not in row or (metric := _metric_number(row[series])) is None:
             continue
         if progress is None:
             raise _RetainedHistoryError(
@@ -750,8 +687,8 @@ def _merged_extrema(
     if axis == "_step":
         for key in keys:
             reduce = min if key.endswith(".min") else max
-            numbers = (_finite_metric(run.summary_metrics, key) for run in runs)
-            reduced[key] = reduce(n for n in numbers if n is not None)
+            numbers = (_metric_number(run.summary_metrics.get(key)) for run in runs)
+            reduced[key] = reduce(n for n in numbers if n is not None and math.isfinite(n))
         return reduced
 
     retained: dict[str, list[float]] = {}
@@ -848,10 +785,10 @@ def _score_summaries(
             continue
         if source_index < len(runs) - 1:
             borrowed.append(key)
-        value = _metric_number(runs[source_index].summary_metrics[key], key)
+        value = _metric_number(runs[source_index].summary_metrics[key])
+        if value is None or (key not in history_keys and not math.isfinite(value)):
+            raise ValueError(f"W&B metric {key!r} is not a finite number.")
         if key not in history_keys:
-            if not math.isfinite(value):
-                raise ValueError(f"W&B metric {key!r} is non-finite.")
             values[key] = value
     present = sorted(key for key in presence if any(key in run.summary_metrics for run in runs))
     return _Scored(values, present, missing, borrowed)
@@ -871,7 +808,7 @@ def _lookup(clients: dict[str, _Api], address: WandbRunAddress, deadline: float)
     :return _Run | None: The run, or ``None`` when W&B answered that it does not exist.
     """
     from wandb.apis.public import Api
-    from wandb.errors import AuthenticationError, UsageError
+    from wandb.errors import AuthenticationError, CommError, UsageError
 
     run_id = address["run_id"]
     api = clients.get(address["base_url"])
@@ -898,30 +835,15 @@ def _lookup(clients: dict[str, _Api], address: WandbRunAddress, deadline: float)
             and not _is_retryable_setup_error(exc)
         ):
             raise WandbSetupError(run_id, _error_detail(exc)) from exc
-        # "No such run" answers the lookup; any other failure leaves it unanswered.
-        if _is_missing_run_error(exc):
+        # "No such run" answers the lookup; any other failure leaves it unanswered. The SDK
+        # raises a ValueError that its wrapper re-raises as a CommError with the same message.
+        if any(
+            isinstance(error, (ValueError, CommError))
+            and str(error).startswith("Could not find run ")
+            for error in _error_chain(exc)
+        ):
             return None
         raise _NoAnswer(_error_detail(exc)) from exc
-
-
-def _answer_key(run: _Run | None) -> str | None:
-    """Snapshot one lookup so later polls can tell whether its evidence changed.
-
-    :param _Run | None run: The run returned by the lookup, or None for a missing run.
-    :return str | None: The run's state, row count, indexed step and summary, or None.
-    """
-    if run is None:
-        return None
-    return json.dumps(
-        [
-            run.state,
-            _row_count(run),
-            _last_history_step(run),
-            dict(run.summary_metrics),
-        ],
-        sort_keys=True,
-        default=str,
-    )
 
 
 def _poll_wandb_summary(
@@ -1149,7 +1071,17 @@ def _poll_wandb_summary(
         :return _Run | None: The fetched run, or ``None`` when W&B reports it missing.
         """
         run = _lookup(clients, address, deadline)
-        answers.append(_answer_key(run))
+        # The answer's state, row count, indexed step and summary tell a later poll whether
+        # the evidence changed.
+        answers.append(
+            None
+            if run is None
+            else json.dumps(
+                [run.state, _row_count(run), _last_history_step(run), dict(run.summary_metrics)],
+                sort_keys=True,
+                default=str,
+            )
+        )
         return run
 
     def earlier_runs() -> list[tuple[WandbRunAddress, _Run]]:

@@ -337,10 +337,10 @@ def test_nonfinite_first_measurement_replaces_the_earlier_suffix(
         evaluation_axis="eval/step",
     )
     assert capture["values"] == {key: 1.0}
-    with pytest.raises(ValueError, match="non-finite"):
+    with pytest.raises(ValueError, match="not a finite number"):
         _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
     retry.summary_metrics[key] = "invalid"
-    with pytest.raises(ValueError, match="not a JSON number"):
+    with pytest.raises(ValueError, match="not a finite number"):
         _poll(
             "opener",
             required=(key,),
