@@ -13,9 +13,6 @@ from phasesweep.config.common import CONFIG_DIR_CONTEXT
 from phasesweep.config.models import Experiment
 from phasesweep.config.reference import explain_command, loc_to_path
 
-# Hint lines after a validation error; the first errors are the likeliest root causes.
-_MAX_HINTS = 3
-
 
 class ConfigError(ValueError):
     """A source-labelled failure to read or parse experiment configuration."""
@@ -112,14 +109,13 @@ def load_yaml_document(text: str) -> object:
     return value
 
 
-def _load_yaml_mapping_from_text(text: str, source: str | Path) -> dict[object, object]:
-    """Load YAML text as a strict mapping.
+def load_yaml_mapping(text: str, source: str | Path) -> dict[object, object]:
+    """Parse YAML text whose top level must be a mapping.
 
     :param str text: YAML text to parse.
-    :param str | Path source: Human-readable source label for errors.
-    :raises ConfigError: If parsing fails or the top level is not a mapping.
-    :return dict[object, object]: Parsed top-level YAML mapping, whose keys a model's
-        validation checks.
+    :param str | Path source: Source label for errors.
+    :raises ConfigError: Parsing fails or the top level is not a mapping.
+    :return dict[object, object]: Parsed top-level mapping.
     """
     try:
         data = load_yaml_document(text)
@@ -140,36 +136,24 @@ def _load_yaml_mapping_from_text(text: str, source: str | Path) -> dict[object, 
     return data
 
 
-def format_validation_error(exc: ValidationError) -> str:
-    """Render validation locations and messages without inputs or library help URLs.
+def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> str:
+    """Render one ``location: message`` line per error, without inputs or library URLs.
 
     :param ValidationError exc: Model validation failure.
-    :return str: One concise line per invalid field or model-level condition.
+    :param bool hints: Append ``see: phasesweep explain KEY`` for the first three distinct
+        documented config keys; only an :class:`Experiment` failure has such keys.
+    :return str: The error lines, then any hint lines.
     """
     lines: list[str] = []
+    paths: list[str] = []
     for error in exc.errors(include_input=False, include_url=False):
         location = ".".join(str(part) for part in error["loc"])
         message = error["msg"].removeprefix("Value error, ")
         lines.append(f"{location}: {message}" if location else message)
-    return "\n".join(lines)
-
-
-def describe_validation_error(exc: ValidationError) -> str:
-    """Append up to three configuration-reference hints to a validation error.
-
-    Hints name the deepest documented key for each distinct error location,
-    in error order, and are shell-quoted. Undocumented locations add no hint.
-
-    :param ValidationError exc: Validation failure of an :class:`Experiment`.
-    :return str: Concise validation messages plus up to three hint lines.
-    """
-    paths: list[str] = []
-    for error in exc.errors(include_input=False):
-        path = loc_to_path(error["loc"])
+        path = loc_to_path(error["loc"]) if hints else None
         if path is not None and path not in paths:
             paths.append(path)
-    hints = [f"see: {explain_command(path)}" for path in paths[:_MAX_HINTS]]
-    return "\n".join([format_validation_error(exc), *hints])
+    return "\n".join([*lines, *(f"see: {explain_command(path)}" for path in paths[:3])])
 
 
 def load_experiment_bytes(
@@ -192,7 +176,7 @@ def load_experiment_bytes(
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ConfigError(f"{source}: config must be UTF-8 text: {exc}") from exc
-    parsed = _load_yaml_mapping_from_text(text, source)
+    parsed = load_yaml_mapping(text, source)
     context = None if config_dir is None else {CONFIG_DIR_CONTEXT: config_dir}
     return Experiment.model_validate(parsed, context=context)
 

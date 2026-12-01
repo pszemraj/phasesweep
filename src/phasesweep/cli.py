@@ -25,9 +25,9 @@ import yaml
 from phasesweep.config.common import CONFIG_DIR_CONTEXT
 from phasesweep.config.io import (
     ConfigError,
-    _load_yaml_mapping_from_text,
     describe_validation_error,
     load_experiment,
+    load_yaml_mapping,
 )
 from phasesweep.config.models import Experiment, Phase, experiment_disclosures
 from phasesweep.config.reference import (
@@ -799,7 +799,7 @@ def _command_config(path: Path, *, settings: tuple[str, ...]) -> Experiment:
     if not settings:
         return _load_cli_config(path)
     try:
-        payload = json_object(_load_yaml_mapping_from_text(path.read_text(encoding="utf-8"), path))
+        payload = json_object(load_yaml_mapping(path.read_text(encoding="utf-8"), path))
     except ConfigError:
         raise
     except ValueError as exc:

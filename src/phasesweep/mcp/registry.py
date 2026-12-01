@@ -25,10 +25,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from phasesweep.config.common import ConfigInt, _validate_safe_name
 from phasesweep.config.io import (
-    _load_yaml_mapping_from_text,
     describe_validation_error,
-    format_validation_error,
     load_experiment_bytes,
+    load_yaml_mapping,
 )
 from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.errors import LaunchEnvironmentError
@@ -374,13 +373,15 @@ def _parse_catalog(catalog_path: Path) -> tuple[_Catalog, Path, str]:
     """
     try:
         data = catalog_path.read_bytes()
-        raw = _load_yaml_mapping_from_text(data.decode(), catalog_path)
+        raw = load_yaml_mapping(data.decode(), catalog_path)
     except (OSError, ValueError) as exc:
         raise CatalogError(f"cannot read catalog {catalog_path}: {exc}") from exc
     try:
         catalog = _Catalog.model_validate(raw)
     except ValidationError as exc:
-        raise CatalogError(f"catalog {catalog_path}: {format_validation_error(exc)}") from exc
+        raise CatalogError(
+            f"catalog {catalog_path}: {describe_validation_error(exc, hints=False)}"
+        ) from exc
     return catalog, catalog_path.resolve().parent, hashlib.sha256(data).hexdigest()
 
 
