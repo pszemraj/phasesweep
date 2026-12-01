@@ -508,6 +508,17 @@ def _represented_winners(
             )
             for name in phase_names
         ]
+    # Each generation's config snapshot is loaded once for the whole read, and its first load
+    # raises a WinnerIntegrityError where it always did.
+    loaded_configs: dict[str, Experiment] = {}
+
+    def producing_config(generation_id: str) -> Experiment:
+        if generation_id not in loaded_configs:
+            loaded_configs[generation_id] = _load_generation_experiment(
+                _experiment_dir(experiment), generation_id
+            )
+        return loaded_configs[generation_id]
+
     chosen: list[PhaseWinnerView] = []
     for name, view in zip(phase_names, views, strict=True):
         view_generation = represented_generation_id
@@ -533,9 +544,7 @@ def _represented_winners(
                     phase_count=len(validated.phase_plan),
                 )
             else:
-                producing = _load_generation_experiment(
-                    _experiment_dir(experiment), view_generation
-                )
+                producing = producing_config(view_generation)
                 config_matches = _recorded_config_matches(
                     comparison,
                     _experiment_semantic_fingerprint(producing),
@@ -558,10 +567,9 @@ def _represented_winners(
             )
             cost_status = view.cost_advisory_status
             if advice_matches is not True and cost_status == "not_configured":
-                producing = _load_generation_experiment(
-                    _experiment_dir(experiment), view_generation
+                cost_status = cost_advisory_status(
+                    producing_config(view_generation), name, None, available=False
                 )
-                cost_status = cost_advisory_status(producing, name, None, available=False)
             chosen.append(
                 replace(
                     view,
