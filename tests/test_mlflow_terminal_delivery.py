@@ -472,7 +472,9 @@ def test_failed_invocation_leaves_a_pending_trials_managed_run_open_only_when_pe
     (pending,) = study.get_trials()
     study.tell(pending.number, 0.5)
     _write_generation_provenance(experiment, generation, caller_owned_id=True, config_file=None)
-    publication._rebuild_attempt_intents(experiment, validate_ledger(experiment), [generation])
+    publication._stage_outstanding(
+        experiment, validate_ledger(experiment), [generation], unresolved={}
+    )
     record = read_record(delivery / f"attempt-{attempt}.json")
     assert record["finish"] == "FINISHED"
     assert record["projection"]["metrics"]["phasesweep.objective"] == 0.5
@@ -505,7 +507,9 @@ def test_recovered_cleanup_settles_only_the_attempt_of_its_own_study(tmp_path, m
             0,
             trial=create_trial(state=TrialState.FAIL, user_attrs={CLEANUP_CONFIRMED_ATTR: False}),
         )
-    publication._rebuild_attempt_intents(experiment, validate_ledger(experiment), [generation])
+    publication._stage_outstanding(
+        experiment, validate_ledger(experiment), [generation], unresolved={}
+    )
     delivery = tracking_root(experiment) / generation / "delivery"
     assert [path.name for path in delivery.glob("attempt-*.json")] == [f"attempt-{'1' * 32}.json"]
     assert read_record(delivery / f"attempt-{'1' * 32}.json")["finish"] == "FAILED"
@@ -534,7 +538,9 @@ def test_interrupted_attempt_finishes_its_managed_run_killed(tmp_path, monkeypat
             number,
             trial=create_trial(state=TrialState.FAIL, user_attrs={TRIAL_OUTCOME_ATTR: record}),
         )
-    publication._rebuild_attempt_intents(experiment, validate_ledger(experiment), [generation])
+    publication._stage_outstanding(
+        experiment, validate_ledger(experiment), [generation], unresolved={}
+    )
     delivery = tracking_root(experiment) / generation / "delivery"
     assert read_record(delivery / f"attempt-{'1' * 32}.json")["finish"] == "KILLED"
     assert read_record(delivery / f"attempt-{'2' * 32}.json")["finish"] == "FAILED"
@@ -1594,7 +1600,10 @@ def test_only_an_in_memory_generation_ends_an_attempt_its_ledger_lost(
     }
     write_record(directory / BINDING_FILE, binding)
 
-    publication._rebuild_attempt_intents(experiment, ledger, [generation])
+    recorded = {generation: publication._generation_publication_record(experiment, generation)}
+    publication._rebuild_attempt_intents(
+        experiment, ledger, [generation], unresolved={}, recorded=recorded
+    )
 
     record = tracking_root(experiment) / generation / "delivery" / f"attempt-{attempt}.json"
     assert (read_record(record)["finish"] if record.exists() else None) == finish

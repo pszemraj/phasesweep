@@ -596,23 +596,31 @@ def publish_trial(
 
 
 def _unrecorded_attempts(
-    experiment: Experiment, generation_id: str
+    experiment: Experiment, generation_id: str, directories: Iterable[Path] | None = None
 ) -> list[tuple[Path, RunBinding]]:
-    """Find a generation's bound attempts that have no delivery record yet.
+    """Read the bindings of the bound attempts that have no record in a generation yet.
 
     :param Experiment experiment: Configured experiment.
-    :param str generation_id: Producing generation.
+    :param str generation_id: Generation whose records are checked.
+    :param Iterable[Path] | None directories: Attempt tracking directories to check, or ``None``
+        for those of the attempts ``generation_id`` launched.
+    :raises ValueError: A binding names another generation or attempt than its directory.
     :return list[tuple[Path, RunBinding]]: Tracking directory and binding of each such attempt.
     """
+    if directories is None:
+        bindings = attempt_tracking_records(experiment, BINDING_FILE, generation_id)
+        directories = [path.parent for path in bindings]
     attempts: list[tuple[Path, RunBinding]] = []
-    for path in attempt_tracking_records(experiment, BINDING_FILE, generation_id):
-        binding = read_binding(path.parent)
-        if binding["generation_id"] != generation_id or binding["attempt_id"] != path.parent.name:
-            raise ValueError(f"MLflow binding {path} belongs to a different generation or attempt.")
-        if not delivery_record_path(
-            experiment, generation_id, f"attempt-{binding['attempt_id']}"
-        ).exists():
-            attempts.append((path.parent, binding))
+    for directory in directories:
+        if delivery_record_path(experiment, generation_id, f"attempt-{directory.name}").exists():
+            continue
+        binding = read_binding(directory)
+        if (binding["generation_id"], binding["attempt_id"]) != (
+            directory.parent.parent.name,
+            directory.name,
+        ):
+            raise ValueError(f"MLflow binding in {directory} names another generation or attempt.")
+        attempts.append((directory, binding))
     return attempts
 
 
@@ -813,7 +821,7 @@ def _reading_attempts(
     :param Experiment experiment: Configured experiment.
     :param ValidatedLedger ledger: The experiment's ledger.
     :param ValidatedPublication publication: The generation's validated publication.
-    :raises ValueError: An attempt's binding names another attempt.
+    :raises ValueError: An attempt's binding names another generation or attempt.
     :return tuple[list[tuple[Path, RunBinding]], dict[str, _AttemptTrial]]: Each attempt the
         generation records no outcome for, with its tracking directory and binding, and the
         generation's rows by attempt ID.
@@ -823,12 +831,10 @@ def _reading_attempts(
     from phasesweep.engine.optuna import study_named
     from phasesweep.engine.state import ATTEMPT_ID_ATTR, TRIAL_OUTCOME_ATTR, _parsed_trial_outcome
 
-    generation_id = publication.generation_id
     bound = {
         path.parent.name: path.parent
         for path in attempt_tracking_records(experiment, BINDING_FILE, None)
     }
-    attempts: list[tuple[Path, RunBinding]] = []
     trials: dict[str, _AttemptTrial] = {}
     for phase, winner in sorted(publication.winners.items()):
         try:
@@ -848,13 +854,8 @@ def _reading_attempts(
             if outcome is None or outcome.sequence > winner.study_outcome_sequence:
                 continue
             trials[attempt_id] = _AttemptTrial(trial, trial.number in recovered)
-            if delivery_record_path(experiment, generation_id, f"attempt-{attempt_id}").exists():
-                continue
-            binding = read_binding(bound[attempt_id])
-            if binding["attempt_id"] != attempt_id:
-                raise ValueError(f"MLflow binding in {bound[attempt_id]} names another attempt.")
-            attempts.append((bound[attempt_id], binding))
-    return attempts, trials
+    directories = [bound[attempt_id] for attempt_id in trials]
+    return _unrecorded_attempts(experiment, publication.generation_id, directories), trials
 
 
 def _save_reading(
@@ -1122,24 +1123,16 @@ def _rebuild_attempt_intents(
     ledger: ValidatedLedger,
     generation_ids: Iterable[str],
     *,
-    unresolved: dict[str, TrackingSyncRefusedError] | None = None,
-    recorded: Mapping[str, _RecordedGeneration] | None = None,
+    unresolved: dict[str, TrackingSyncRefusedError],
+    recorded: Mapping[str, _RecordedGeneration],
 ) -> None:
-    """Save the attempt records an interrupted or failed invocation never saved.
-
-    Each is built from the row that launched the attempt, which is the generation's own.
-    Without persistent storage the ledger that held an ended generation's trials is gone, so
-    each managed attempt ends with the status :func:`_ended_status` names for its generation.
+    """Save the attempt records an interrupted or failed invocation never saved, from its own rows.
 
     :param Experiment experiment: Configured experiment.
     :param ValidatedLedger ledger: The experiment's validated ledger, holding the attempts' trials.
-    :param Iterable[str] generation_ids: Ended generations whose attempts are checked, published
-        ones only without persistent storage; never a live invocation's.
-    :param dict[str, TrackingSyncRefusedError] | None unresolved: Collect per-generation lifecycle
-        errors when rebuilding across generations. Raise on the first such error by default.
-    :param Mapping[str, _RecordedGeneration] | None recorded: Lifecycle states the caller already
-        read, by generation, as :func:`_ended_status` takes them.
-    :raises TrackingSyncRefusedError: A record it needs is unreadable and no collector is set.
+    :param Iterable[str] generation_ids: Ended generations whose attempts are checked.
+    :param dict[str, TrackingSyncRefusedError] unresolved: Collects per-generation errors.
+    :param Mapping[str, _RecordedGeneration] recorded: Lifecycle states by generation.
     """
     from phasesweep.engine.paths import _experiment_dir
     from phasesweep.engine.provenance import _load_generation_experiment
@@ -1168,20 +1161,14 @@ def _rebuild_attempt_intents(
                     action=OperatorAction.RESTORE_TREE,
                     remediation=f"Restore the config snapshot, then run {SYNC_TRACKING_STEP}.",
                 )
-                if unresolved is None:
-                    raise error from exc
+                error.__cause__ = exc
                 unresolved[generation_id] = error
                 continue
         # A persistent ledger still holds the trials.
         ended = (
             None
             if experiment.persistent
-            else _ended_status(
-                experiment,
-                generation_id,
-                unresolved=unresolved,
-                recorded=None if recorded is None else recorded.get(generation_id),
-            )
+            else _ended_status(experiment, generation_id, unresolved, recorded)
         )
         _save_attempt_intents(
             experiment,
@@ -1198,86 +1185,37 @@ def _rebuild_attempt_intents(
 def _ended_status(
     experiment: Experiment,
     generation_id: str,
-    *,
-    unresolved: dict[str, TrackingSyncRefusedError] | None = None,
-    recorded: _RecordedGeneration | None = None,
+    unresolved: dict[str, TrackingSyncRefusedError],
+    recorded: Mapping[str, _RecordedGeneration],
 ) -> tuple[str, str | None] | None:
-    """Name the status and failure that end a generation's runs.
+    """Name the status and failure class that end an ended generation's runs.
 
-    It is the status the failure in the generation's lifecycle record maps to, KILLED when no
-    terminal record was written, as when the invocation was killed outright, or, for a published
-    generation, FAILED: its trials ended their runs, so a run bound later never had a trainer.
+    A published generation's later-bound runs end FAILED, as they never had a trainer, and a
+    generation with no terminal lifecycle record ends KILLED.
 
     :param Experiment experiment: Configured experiment.
     :param str generation_id: Ended generation.
-    :param dict[str, TrackingSyncRefusedError] | None unresolved: Collect unreadable or malformed
-        records so the caller can finish other generations. Each broken record is read once.
-    :param _RecordedGeneration | None recorded: The state the caller already read, so one pass
-        reads each record once; ``None`` reads it here.
-    :raises TrackingSyncRefusedError: The record cannot supply a status and no collector is set.
-    :return tuple[str, str | None] | None: ``FAILED`` or ``KILLED`` and the failure class when
-        recorded. ``None`` for an unresolved generation.
+    :param dict[str, TrackingSyncRefusedError] unresolved: Collects an unreadable lifecycle record.
+    :param Mapping[str, _RecordedGeneration] recorded: Lifecycle states by generation.
+    :return tuple[str, str | None] | None: The status and failure class, or ``None`` when the
+        generation is unresolved.
     """
     from phasesweep.engine.paths import _generation_record_path
 
-    if unresolved is not None and generation_id in unresolved:
+    if generation_id in unresolved:
         return None
-    if recorded is None:
-        recorded = _generation_publication_record(experiment, generation_id)
-    if recorded.problem is not None:
+    record = recorded[generation_id]
+    if record.problem is not None:
         path = _generation_record_path(experiment, generation_id)
-        error = TrackingSyncRefusedError(
-            f"MLflow terminal outcome is unresolved: generation record {path} "
-            f"is {recorded.problem}.",
+        unresolved[generation_id] = TrackingSyncRefusedError(
+            f"MLflow terminal outcome is unresolved: generation record {path} is {record.problem}.",
             action=OperatorAction.RESTORE_TREE,
             remediation=f"Restore the generation record, then run {SYNC_TRACKING_STEP}.",
         )
-        if unresolved is None:
-            raise error
-        unresolved[generation_id] = error
         return None
-    if recorded.state in {"failed", "publication_failed", "published"}:
-        return _failure_status(recorded.error_class), recorded.error_class
+    if record.state in {"failed", "publication_failed", "published"}:
+        return _failure_status(record.error_class), record.error_class
     return "KILLED", None
-
-
-def _save_ended_summaries(
-    experiment: Experiment,
-    generation_ids: Iterable[str],
-    *,
-    unresolved: dict[str, TrackingSyncRefusedError],
-    recorded: Mapping[str, _RecordedGeneration],
-) -> None:
-    """Save the summary-run record each ended, unpublished generation's invocation never saved.
-
-    An invocation killed outright saves none, so its summary run would stay open. It ends with
-    the status :func:`_ended_status` names. A record already saved is kept as it is, its
-    lifecycle record unread. Callers hold the experiment lock and pass no live invocation's
-    generation: a run never passes its own, and recover-run passes the run whose runner it
-    proved dead.
-
-    :param Experiment experiment: Configured experiment.
-    :param Iterable[str] generation_ids: Ended, unpublished generations to check.
-    :param dict[str, TrackingSyncRefusedError] unresolved: Collects per-generation lifecycle
-        errors, so other generations are finished.
-    :param Mapping[str, _RecordedGeneration] recorded: Lifecycle states already read, by
-        generation.
-    :raises OSError: A record or binding cannot be written or the binding cannot be read.
-    """
-    for generation_id in sorted(set(generation_ids)):
-        if (
-            not summary_binding_path(experiment, generation_id).is_file()
-            or delivery_record_path(experiment, generation_id, SUMMARY_RECORD).exists()
-        ):
-            continue
-        ended = _ended_status(
-            experiment,
-            generation_id,
-            unresolved=unresolved,
-            recorded=recorded.get(generation_id),
-        )
-        if ended is not None:
-            _save_failure_summary(experiment, generation_id, *ended)
 
 
 def _delivery_generations(experiment: Experiment, scope: str | None, skip: str | None) -> list[str]:
@@ -1375,7 +1313,14 @@ def _stage_outstanding(
     ended = [name for name in generation_ids if name not in published]
     rebuilt = ended if experiment.persistent else generation_ids
     _rebuild_attempt_intents(experiment, ledger, rebuilt, unresolved=unresolved, recorded=recorded)
-    _save_ended_summaries(experiment, ended, unresolved=unresolved, recorded=recorded)
+    for generation_id in ended:
+        # A summary-run record already saved is kept, its lifecycle record unread.
+        if (
+            summary_binding_path(experiment, generation_id).is_file()
+            and not delivery_record_path(experiment, generation_id, SUMMARY_RECORD).exists()
+            and (status := _ended_status(experiment, generation_id, unresolved, recorded))
+        ):
+            _save_failure_summary(experiment, generation_id, *status)
     for generation_id in published:
         _save_reading(experiment, ledger, generation_id, ended=True)
 
