@@ -1393,7 +1393,7 @@ def test_summary_reports_unchecked_counts_as_null() -> None:
 
 
 def test_validator_rejects_an_absent_block() -> None:
-    with pytest.raises(ValueError, match="confound block is missing"):
+    with pytest.raises(ValueError, match="confound block is not a JSON object"):
         _validate_confound_block(None, winner_trial=0)
 
 

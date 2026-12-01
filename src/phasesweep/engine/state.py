@@ -23,6 +23,7 @@ from phasesweep.runtime.json import (
     finite_number,
     float_or_none,
     json_object,
+    versioned_object,
 )
 
 if TYPE_CHECKING:
@@ -338,14 +339,13 @@ def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
     if value is None:
         return None
     try:
-        if not isinstance(value, dict) or set(value) != PhaseIdentityRecord.__required_keys__:
+        record = versioned_object(value, record="the record", version=PHASE_IDENTITY_SCHEMA_VERSION)
+        if set(record) != PhaseIdentityRecord.__required_keys__:
             raise ValueError("the record's fields differ from the current format")
-        if value["schema_version"] != PHASE_IDENTITY_SCHEMA_VERSION:
-            raise ValueError(f"schema_version {value['schema_version']!r}")
         fingerprint, payload, entries = (
-            value["fingerprint"],
-            value["payload"],
-            value["search_spaces"],
+            record["fingerprint"],
+            record["payload"],
+            record["search_spaces"],
         )
         if not isinstance(fingerprint, str) or not isinstance(entries, list) or not entries:
             raise ValueError("fingerprint or search_spaces is malformed")
@@ -467,39 +467,42 @@ def _parsed_trial_outcome(value: object) -> _ParsedTrialOutcome | None:
     :param object value: Raw ``TRIAL_OUTCOME_ATTR`` user-attr value to validate.
     :return _ParsedTrialOutcome | None: The outcome, or ``None`` when the payload is malformed.
     """
-    if not isinstance(value, dict):
+    try:
+        record = versioned_object(value, record="the outcome", version=TRIAL_OUTCOME_SCHEMA_VERSION)
+        abort = record.get(TRIAL_OUTCOME_ABORT_KEY)
+        abort_record = (
+            None
+            if abort is None
+            else versioned_object(abort, record="the abort", version=ABORT_RECORD_SCHEMA_VERSION)
+        )
+    except ValueError:
         return None
-    schema_version = value.get("schema_version")
-    sequence = value.get("sequence")
-    outcome = value.get("outcome")
-    metric = value.get("metric")
-    cause = value.get("cause")
-    policy = value.get("policy")
-    abort = value.get(TRIAL_OUTCOME_ABORT_KEY)
+    sequence = record.get("sequence")
+    outcome = record.get("outcome")
+    metric = record.get("metric")
+    cause = record.get("cause")
+    policy = record.get("policy")
     if (
-        schema_version != TRIAL_OUTCOME_SCHEMA_VERSION
-        or type(sequence) is not int
+        type(sequence) is not int
         or sequence < 1
         or not isinstance(outcome, str)
         or outcome not in _TRIAL_OUTCOMES
         or (outcome == "success") != (metric is not None)
-        or (cause is not None and not isinstance(cause, str))
+        or not isinstance(cause, str | None)
         or (
             policy is not None and (outcome != "fatal" or not isinstance(policy, str) or not policy)
         )
         or (
-            abort is not None
+            abort_record is not None
             and (
                 outcome == "interrupted"
-                or not isinstance(abort, dict)
-                or abort.get("schema_version") != ABORT_RECORD_SCHEMA_VERSION
-                or type(abort.get("completion_sequence")) is not int
-                or abort["completion_sequence"] != sequence
-                or type(trial_target := abort.get("trial_target")) is not int
+                or type(abort_record.get("completion_sequence")) is not int
+                or abort_record["completion_sequence"] != sequence
+                or type(trial_target := abort_record.get("trial_target")) is not int
                 or trial_target < 1
-                or not isinstance(abort_policy := abort.get("policy"), str)
+                or not isinstance(abort_policy := abort_record.get("policy"), str)
                 or not abort_policy
-                or not isinstance(abort_cause := abort.get("cause"), str)
+                or not isinstance(abort_cause := abort_record.get("cause"), str)
                 or not abort_cause
             )
         )
@@ -507,10 +510,6 @@ def _parsed_trial_outcome(value: object) -> _ParsedTrialOutcome | None:
         return None
     number = None if metric is None else float_or_none(metric)
     if metric is not None and (number is None or not math.isfinite(number)):
-        return None
-    try:
-        abort_record = None if abort is None else json_object(abort)
-    except ValueError:
         return None
     return _ParsedTrialOutcome(
         sequence=sequence,

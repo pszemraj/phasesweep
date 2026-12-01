@@ -311,7 +311,7 @@ def test_check_catalog_tells_the_operator_to_restore_a_malformed_format_marker(
     )
     state_dir = tmp_path / "state"
     RunStore(state_dir)
-    private_atomic_write_text(state_dir / ".phasesweep-format.json", '{"schema_version": "x"}\n')
+    private_atomic_write_text(state_dir / ".phasesweep-format.json", '{"schema_version": \n')
 
     result = CliRunner().invoke(cli_main, ["mcp", "check", "--catalog", str(catalog)])
 

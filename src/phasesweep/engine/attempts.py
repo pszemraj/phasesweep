@@ -56,7 +56,6 @@ from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
-    format_mismatch,
     operator_step,
 )
 from phasesweep.formats import ATTEMPT_REGISTRY_SCHEMA_VERSION, TRACKING_RECEIPT_SCHEMA_VERSION
@@ -74,6 +73,7 @@ from phasesweep.runtime.json import (
     finite_nonnegative,
     json_required,
     strict_json_loads,
+    versioned_object,
 )
 from phasesweep.runtime.process import (
     AttemptLifecycle,
@@ -268,17 +268,17 @@ def _tracking_cleanup_receipts(experiment: Experiment) -> dict[str, str]:
     receipts: dict[str, str] = {}
     for path in sorted(tracking_root(experiment).glob(f"*/{_TRACKING_RECEIPTS_DIR}/*.json")):
         try:
-            payload: object = strict_json_loads(read_private_text(path, require_private_dir=False))
+            payload = versioned_object(
+                strict_json_loads(read_private_text(path, require_private_dir=False)),
+                record="the receipt",
+                version=TRACKING_RECEIPT_SCHEMA_VERSION,
+            )
         except (OSError, UnsafePrivatePathError, ValueError) as exc:
             log.warning("Ignoring unreadable tracking cleanup receipt %s: %s", path, exc)
             continue
         generation_id = path.parent.parent.name
         if not (
-            isinstance(payload, dict)
-            and set(payload)
-            == {"schema_version", "operation_id", "generation_id", "cleanup_confirmed"}
-            and type(payload["schema_version"]) is int
-            and payload["schema_version"] == TRACKING_RECEIPT_SCHEMA_VERSION
+            set(payload) == {"schema_version", "operation_id", "generation_id", "cleanup_confirmed"}
             and payload["operation_id"] == path.stem
             and payload["generation_id"] == generation_id
             and payload["cleanup_confirmed"] is True
@@ -389,9 +389,6 @@ def _open_attempt_registry(
         os.close(directory_fd)
 
 
-_PARTIAL_SCHEMA = "has an unsupported or partial schema"
-
-
 def _unusable_entry_error(
     entry_path: Path, problem: str, *, kind: str = "Attempt"
 ) -> ProcessCleanupUncertainError:
@@ -423,17 +420,14 @@ def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
         format — recovery cannot know whether a process from it is still alive.
     """
     try:
-        payload = strict_json_loads(read_private_text_at(directory_fd, entry_path.name, entry_path))
+        payload = versioned_object(
+            strict_json_loads(read_private_text_at(directory_fd, entry_path.name, entry_path)),
+            record="the entry",
+            version=ATTEMPT_REGISTRY_SCHEMA_VERSION,
+        )
     except (OSError, UnsafePrivatePathError, ValueError) as exc:
-        raise _unusable_entry_error(entry_path, f"is unreadable or malformed: {exc}") from exc
-    if (
-        isinstance(payload, dict)
-        and "schema_version" in payload
-        and payload["schema_version"] != ATTEMPT_REGISTRY_SCHEMA_VERSION
-    ):
-        found = format_mismatch(payload["schema_version"], ATTEMPT_REGISTRY_SCHEMA_VERSION)
-        raise _unusable_entry_error(entry_path, found)
-    if isinstance(payload, dict) and payload.get("kind") == "tracking":
+        raise _unusable_entry_error(entry_path, f"cannot be read: {exc}") from exc
+    if payload.get("kind") == "tracking":
         required = {
             "schema_version",
             "kind",
@@ -458,15 +452,14 @@ def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
         ):
             return payload
         raise _unusable_entry_error(entry_path, "is malformed", kind="Tracking operation")
-    if isinstance(payload, dict) and isinstance(locator := payload.get("storage_locator"), str):
+    if isinstance(locator := payload.get("storage_locator"), str):
         try:
             # Recovery opens the locator, so one that names no journal file is refused here.
             journal_file_path(locator)
         except ValueError as exc:
-            raise _unusable_entry_error(entry_path, _PARTIAL_SCHEMA) from exc
+            raise _unusable_entry_error(entry_path, "is malformed") from exc
     if (
-        not isinstance(payload, dict)
-        or not {"schema_version", "experiment", "storage_locator", "trial_number"} <= set(payload)
+        not {"experiment", "storage_locator", "trial_number"} <= set(payload)
         or payload.get("kind") != "trial"
         or not all(
             isinstance(payload.get(name), str)
@@ -477,7 +470,7 @@ def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
         or not payload["generation_id"]
         or type(payload["trial_number"]) is not int
     ):
-        raise _unusable_entry_error(entry_path, _PARTIAL_SCHEMA)
+        raise _unusable_entry_error(entry_path, "is malformed")
     return payload
 
 

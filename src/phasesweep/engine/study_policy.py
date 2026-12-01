@@ -87,7 +87,7 @@ from phasesweep.formats import (
     PHASE_DECISION_SCHEMA_VERSION,
     PHASE_RECOVERY_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, json_map
+from phasesweep.runtime.json import JsonObject, json_map, versioned_object
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 from phasesweep.runtime.terminal import plural
 
@@ -328,7 +328,10 @@ def _load_accepted_partial_decision(
     raw = study.user_attrs.get(PHASE_DECISION_ATTR)
     if raw is None:
         return None
-    fields = raw if isinstance(raw, dict) else {}
+    try:
+        fields = versioned_object(raw, record="the record", version=PHASE_DECISION_SCHEMA_VERSION)
+    except ValueError as exc:
+        raise _malformed_record(study, PHASE_DECISION_ATTR, str(exc)) from exc
     trial_target = fields.get("trial_target")
     outcome_sequence = fields.get("outcome_sequence")
     finished_trials = fields.get("finished_trials")
@@ -336,8 +339,7 @@ def _load_accepted_partial_decision(
     timeout_scope = fields.get("timeout_scope")
     recovered_abort_sequence = fields.get("recovered_abort_sequence")
     if (
-        fields.get("schema_version") != PHASE_DECISION_SCHEMA_VERSION
-        or fields.get("decision") != "accepted_partial_timeout"
+        fields.get("decision") != "accepted_partial_timeout"
         or type(trial_target) is not int
         or trial_target < 1
         or type(outcome_sequence) is not int
@@ -420,13 +422,17 @@ def _load_recovery_record(study: optuna.Study) -> _RecoveryRecord | None:
     recovery = study.user_attrs.get(PHASE_RECOVERY_ATTR)
     if recovery is None:
         return None
-    fields = recovery if isinstance(recovery, dict) else {}
+    try:
+        fields = versioned_object(
+            recovery, record="the record", version=PHASE_RECOVERY_SCHEMA_VERSION
+        )
+    except ValueError as exc:
+        raise _malformed_record(study, PHASE_RECOVERY_ATTR, str(exc)) from exc
     start_after_sequence = fields.get("start_after_sequence")
     recovered_abort_sequence = fields.get("recovered_abort_sequence")
     trial_target = fields.get("trial_target")
     if (
-        fields.get("schema_version") != PHASE_RECOVERY_SCHEMA_VERSION
-        or type(start_after_sequence) is not int
+        type(start_after_sequence) is not int
         or start_after_sequence < 1
         or type(recovered_abort_sequence) is not int
         or recovered_abort_sequence < 1
@@ -712,29 +718,39 @@ def _allocation_contexts(study: optuna.Study) -> list[_AllocationRecord]:
     :param optuna.Study study: Study holding the allocation context.
     :return list[_AllocationRecord]: Valid allocation records, ordered by creation.
     """
-    raw = study.user_attrs.get(_ALLOCATION_CONTEXT_ATTR)
-    if not isinstance(raw, dict) or raw.get("schema_version") != ALLOCATION_CONTEXT_SCHEMA_VERSION:
+    try:
+        allocations = versioned_object(
+            study.user_attrs.get(_ALLOCATION_CONTEXT_ATTR),
+            record="the allocation context",
+            version=ALLOCATION_CONTEXT_SCHEMA_VERSION,
+        ).get("allocations")
+    except ValueError:
         return []
-    allocations = raw.get("allocations")
     if not isinstance(allocations, list):
         return []
     records: list[_AllocationRecord] = []
     for record in allocations:
+        if not isinstance(record, dict):
+            continue
+        generation_id, first, environment = (
+            record.get("generation_id"),
+            record.get("first_trial_number"),
+            record.get("trainer_environment"),
+        )
         if (
-            not isinstance(record, dict)
-            or not isinstance(record.get("generation_id"), str)
-            or not record["generation_id"]
-            or type(record.get("first_trial_number")) is not int
-            or record["first_trial_number"] < 0
-            or not isinstance(record.get("trainer_environment"), str)
-            or not record["trainer_environment"]
+            not isinstance(generation_id, str)
+            or not generation_id
+            or type(first) is not int
+            or first < 0
+            or not isinstance(environment, str)
+            or not environment
         ):
             continue
         records.append(
             {
-                "generation_id": record["generation_id"],
-                "first_trial_number": record["first_trial_number"],
-                "trainer_environment": record["trainer_environment"],
+                "generation_id": generation_id,
+                "first_trial_number": first,
+                "trainer_environment": environment,
             }
         )
     return records

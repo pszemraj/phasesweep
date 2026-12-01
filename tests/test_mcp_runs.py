@@ -518,14 +518,16 @@ def test_run_store_marks_fresh_scaffolded_state(tmp_path: Path) -> None:
         ),
         (
             '{"schema_version": 0}\n',
-            f"format marker declares format 0; this PhaseSweep reads format "
-            f"{MCP_STATE_FORMAT_VERSION}",
+            f"format marker uses format 0; this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
         ),
         (
             json.dumps({"schema_version": MCP_STATE_FORMAT_VERSION - 1}),
-            f"format marker declares format {MCP_STATE_FORMAT_VERSION - 1}; "
+            f"format marker uses format {MCP_STATE_FORMAT_VERSION - 1}; "
             f"this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
         ),
+        # A boolean is not a version, and a marker without one is in no format this reads.
+        ('{"schema_version": true}\n', "format marker uses format True; this PhaseSweep reads"),
+        ("{}\n", "format marker has no format version; this PhaseSweep reads"),
     ],
 )
 def test_run_store_rejects_invalid_format_marker_without_mutation(
@@ -690,7 +692,7 @@ def _under_unsearchable_dir(tmp_path: Path) -> Path:
         (_symlink_to_state_dir, "is a symlink"),
         (
             _marker_text('{"schema_version": 0}\n'),
-            f"declares format 0; this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
+            f"uses format 0; this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
         ),
         # No marker and no run handles: the path names some other directory,
         # whatever its layout or permissions, and no chmod turns it into state.

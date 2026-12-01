@@ -7,6 +7,8 @@ import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, TypeVar
 
+from phasesweep.errors import format_mismatch
+
 if TYPE_CHECKING:
     from pydantic import BaseModel
 
@@ -177,6 +179,28 @@ def json_object(value: object) -> JsonObject:
     if not isinstance(narrowed, dict):
         raise ValueError(f"Expected a JSON object, not {type(value).__name__}.")
     return narrowed
+
+
+class RecordFormatError(ValueError):
+    """Raised when a record's ``schema_version`` is not the version this PhaseSweep reads."""
+
+
+def versioned_object(value: object, *, record: str, version: int) -> JsonObject:
+    """Narrow a decoded record whose ``schema_version`` must be ``version``.
+
+    :param object value: Decoded JSON or YAML value.
+    :param str record: What the record is, as the subject of the message.
+    :param int version: The format version this PhaseSweep reads.
+    :raises RecordFormatError: The version is missing, not an integer, or another integer.
+    :raises ValueError: The value is not a JSON object.
+    :return JsonObject: The narrowed record.
+    """
+    if not isinstance(value, dict):
+        raise ValueError(f"{record} is not a JSON object")
+    found = value.get("schema_version")
+    if type(found) is not int or found != version:
+        raise RecordFormatError(f"{record} {format_mismatch(found, version)}")
+    return json_object(value)
 
 
 def dump_json(model: BaseModel) -> JsonObject:

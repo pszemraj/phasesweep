@@ -22,7 +22,7 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, UnsafeProcessClea
 from phasesweep.formats import ATTEMPT_LIFECYCLE_SCHEMA_VERSION, PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import supervisor as _supervisor
 from phasesweep.runtime.files import atomic_write_text
-from phasesweep.runtime.json import finite_nonnegative, strict_json_loads
+from phasesweep.runtime.json import finite_nonnegative, strict_json_loads, versioned_object
 from phasesweep.runtime.reaper import (
     _KILL_GRACE_SECONDS,
     PROCESS_IDENTITY_FILE,
@@ -263,20 +263,15 @@ def read_attempt_lifecycle(
     """
     path = attempt_dir / ATTEMPT_LIFECYCLE_FILE
     try:
-        raw = path.read_text(encoding="utf-8")
+        payload = versioned_object(
+            strict_json_loads(path.read_text(encoding="utf-8")),
+            record="the record",
+            version=ATTEMPT_LIFECYCLE_SCHEMA_VERSION,
+        )
     except FileNotFoundError:
         return None
-    except OSError as exc:
-        raise ValueError(f"Attempt lifecycle record at {path} is unreadable.") from exc
-    try:
-        payload = strict_json_loads(raw)
-    except ValueError as exc:
-        raise ValueError(f"Malformed attempt lifecycle record at {path}.") from exc
-    if not isinstance(payload, dict):
-        raise ValueError(f"Attempt lifecycle record at {path} must be a JSON object.")
-    schema_version = payload.get("schema_version")
-    if type(schema_version) is not int or schema_version != ATTEMPT_LIFECYCLE_SCHEMA_VERSION:
-        raise ValueError(f"Unsupported attempt lifecycle schema at {path}.")
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Attempt lifecycle record at {path} cannot be read: {exc}") from exc
     if payload.get("attempt_id") != expected_attempt_id:
         raise ValueError(f"Attempt lifecycle record at {path} belongs to another attempt.")
     state = payload.get("state")

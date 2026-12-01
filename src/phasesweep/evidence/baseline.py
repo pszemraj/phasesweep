@@ -32,7 +32,12 @@ from phasesweep.evidence.models import (
 )
 from phasesweep.formats import EVIDENCE_BASELINE_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_write_text
-from phasesweep.runtime.json import json_object, json_required, strict_json_loads
+from phasesweep.runtime.json import (
+    json_object,
+    json_required,
+    strict_json_loads,
+    versioned_object,
+)
 
 if TYPE_CHECKING:
     from os import stat_result
@@ -268,14 +273,13 @@ def read_evidence_baseline(attempt_dir: Path) -> EvidenceBaseline:
     """
     path = attempt_dir / EVIDENCE_BASELINE_FILE
     try:
-        payload = strict_json_loads(path.read_text(encoding="utf-8"))
+        payload = versioned_object(
+            strict_json_loads(path.read_text(encoding="utf-8")),
+            record="the record",
+            version=EVIDENCE_BASELINE_SCHEMA_VERSION,
+        )
     except (OSError, ValueError) as exc:
-        raise ValueError(f"Evidence baseline {path} is missing or unreadable: {exc}") from exc
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema_version") != EVIDENCE_BASELINE_SCHEMA_VERSION
-    ):
-        raise ValueError(f"Evidence baseline {path} is malformed or in another format.")
+        raise ValueError(f"Evidence baseline {path} cannot be read: {exc}") from exc
     reused, files = payload.get("reused"), payload.get("files")
     launched_at = payload.get("launched_at")
     if (
@@ -285,7 +289,7 @@ def read_evidence_baseline(attempt_dir: Path) -> EvidenceBaseline:
         or (launched_at is None) == reused
         or not (launched_at is None or (type(launched_at) is float and launched_at > 0))
     ):
-        raise ValueError(f"Evidence baseline {path} is malformed or in another format.")
+        raise ValueError(f"Evidence baseline {path} is malformed.")
     baseline: dict[str, FileStamp | DirectoryStamp | str | None] = {}
     for relative, fields in files.items():
         if fields is None or isinstance(fields, str):

@@ -28,7 +28,7 @@ from phasesweep.evidence.models import (
     no_position_reason,
 )
 from phasesweep.formats import CONFOUND_SCHEMA_VERSION
-from phasesweep.runtime.json import finite_nonnegative, json_path
+from phasesweep.runtime.json import finite_nonnegative, json_path, versioned_object
 from phasesweep.runtime.terminal import objective_text, param_facts, param_text, plural
 
 ConfoundVerdict = Literal["ok", "heterogeneous", "n/a"]
@@ -516,11 +516,9 @@ def _validate_confound_block(data: object, *, winner_trial: int) -> ConfoundBloc
         not rank the winner, or a check record or its evidence is malformed.
     :return ConfoundBlock: The validated block, rebuilt from plain values.
     """
-    keys = {"schema_version", "ranked_trials", "ranked_groups", "checks"}
-    if not isinstance(data, Mapping) or set(data) != keys:
-        raise ValueError("confound block is missing or has unexpected keys")
-    if type(data["schema_version"]) is not int or data["schema_version"] != CONFOUND_SCHEMA_VERSION:
-        raise ValueError(f"confound schema_version is not {CONFOUND_SCHEMA_VERSION}")
+    data = versioned_object(data, record="confound block", version=CONFOUND_SCHEMA_VERSION)
+    if set(data) != {"schema_version", "ranked_trials", "ranked_groups", "checks"}:
+        raise ValueError("confound block has unexpected keys")
     ranked = _trial_numbers(data["ranked_trials"], label="ranked_trials")
     if winner_trial not in ranked:
         raise ValueError(

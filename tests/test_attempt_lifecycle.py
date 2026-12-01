@@ -147,18 +147,18 @@ def test_attempt_process_resolution_table(
 def test_read_attempt_lifecycle_rejects_unreadable_record(tmp_path: Path) -> None:
     attempt_dir = tmp_path / "attempt"
     (attempt_dir / ATTEMPT_LIFECYCLE_FILE).mkdir(parents=True)
-    with pytest.raises(ValueError, match="is unreadable"):
+    with pytest.raises(ValueError, match="cannot be read"):
         read_attempt_lifecycle(attempt_dir, expected_attempt_id="expected")
 
 
 @pytest.mark.parametrize(
     ("fields", "message"),
     [
-        ("{", "Malformed attempt lifecycle record"),
-        ("[]", "must be a JSON object"),
+        ("{", "Attempt lifecycle record at .* cannot be read: Expecting"),
+        ("[]", "cannot be read: the record is not a JSON object"),
         (
             {"schema_version": ATTEMPT_LIFECYCLE_SCHEMA_VERSION + 1},
-            "Unsupported attempt lifecycle schema",
+            f"the record uses format {ATTEMPT_LIFECYCLE_SCHEMA_VERSION + 1}",
         ),
         ({"attempt_id": "other"}, "belongs to another attempt"),
         ({"state": "unknown"}, "Unknown attempt lifecycle state"),

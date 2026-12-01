@@ -43,7 +43,6 @@ from phasesweep.errors import (
     OTHER_FORMAT_STEP,
     OperatorAction,
     as_sentence,
-    format_mismatch,
     short_digest,
 )
 from phasesweep.evidence.baseline import read_evidence_baseline
@@ -70,7 +69,13 @@ from phasesweep.runtime.files import (
     file_sha256,
     fsync_directory,
 )
-from phasesweep.runtime.json import JsonObject, finite_nonnegative, float_or_none
+from phasesweep.runtime.json import (
+    JsonObject,
+    RecordFormatError,
+    finite_nonnegative,
+    float_or_none,
+    versioned_object,
+)
 from phasesweep.runtime.process import (
     read_attempt_lifecycle,
 )
@@ -254,16 +259,21 @@ def _validate_objective_provenance(provenance: Mapping[str, object], *, subject:
             f"{subject} has malformed {OBJECTIVE_PROVENANCE_ATTR!r} evidence ({reason})."
         )
 
-    if provenance.get("schema_version") != EVIDENCE_PROVENANCE_SCHEMA_VERSION:
-        found = format_mismatch(
-            provenance.get("schema_version"), EVIDENCE_PROVENANCE_SCHEMA_VERSION
+    try:
+        versioned_object(
+            provenance,
+            record=f"{subject} has {OBJECTIVE_PROVENANCE_ATTR!r} evidence that",
+            version=EVIDENCE_PROVENANCE_SCHEMA_VERSION,
         )
+    except RecordFormatError as exc:
         raise TrialEvidenceMissingError(
-            f"{subject} has {OBJECTIVE_PROVENANCE_ATTR!r} evidence that {found}.",
+            f"{exc}.",
             action=OperatorAction.FRESH_NAMESPACE,
             # The evidence is a trial attribute, so it stays in an explicit ledger.
             remediation=OTHER_FORMAT_STEP,
-        )
+        ) from exc
+    except ValueError as exc:
+        fail(str(exc))
     extractor = provenance.get("extractor")
     if not isinstance(extractor, Mapping):
         fail("missing extractor identity")
@@ -488,21 +498,22 @@ def _verify_trainer_input_evidence(
     :raises TrialEvidenceMissingError: The record is absent or malformed, or the file is
         missing, outside the trial, or changed.
     """
-    if not isinstance(record, Mapping):
-        raise TrialEvidenceMissingError(
-            f"{subject} has no valid {TRAINER_INPUT_ATTR!r} record, so its historical "
-            f"trainer input cannot be verified."
+    try:
+        record = versioned_object(
+            record,
+            record=f"its {TRAINER_INPUT_ATTR!r} record",
+            version=TRAINER_INPUT_SCHEMA_VERSION,
         )
+    except ValueError as exc:
+        raise TrialEvidenceMissingError(
+            f"{subject} cannot verify its historical trainer input: {exc}."
+        ) from exc
     input_format = record.get("format")
     filename = record.get("filename")
     expected_filename = (
         TRAINER_INPUT_FILENAMES.get(input_format) if isinstance(input_format, str) else None
     )
-    if (
-        record.get("schema_version") != TRAINER_INPUT_SCHEMA_VERSION
-        or expected_filename is None
-        or filename != expected_filename
-    ):
+    if expected_filename is None or filename != expected_filename:
         raise TrialEvidenceMissingError(
             f"{subject} has a malformed or unsupported {TRAINER_INPUT_ATTR!r} record "
             f"{dict(record)!r}, so its historical trainer input cannot be located safely."

@@ -118,7 +118,7 @@ def test_recovery_cli_renders_state_directory_remedy(tmp_path: Path) -> None:
 
     assert result.exit_code == 1
     assert result.output.startswith("phasesweep: ")
-    assert f"format marker declares format {MCP_STATE_FORMAT_VERSION + 1}" in result.output
+    assert f"format marker uses format {MCP_STATE_FORMAT_VERSION + 1}" in result.output
     assert f"fix: {FRESH_STATE_DIR_STEP}" in result.output
     assert "artifact root" not in result.output
     assert marker.read_bytes() == before

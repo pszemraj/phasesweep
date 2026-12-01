@@ -10,7 +10,7 @@ from typing_extensions import TypedDict
 
 from phasesweep.config.common import is_sha256_hex
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, MlflowRecordSchemaVersion
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, versioned_object
 
 RunMode: TypeAlias = Literal["managed", "trainer"]
 """Whether PhaseSweep creates the attempt's MLflow run or the trainer does."""
@@ -239,7 +239,7 @@ class PublishRequest(TypedDict):
 _IDENTITY_ADAPTER: TypeAdapter[RunIdentity] = TypeAdapter(RunIdentity)
 
 
-_INVALID_BINDING = "MLflow run binding is malformed or not in the current format."
+_INVALID_BINDING = "MLflow run binding is malformed."
 
 
 def validate_identity(identity: object) -> RunIdentity:
@@ -249,11 +249,10 @@ def validate_identity(identity: object) -> RunIdentity:
     :raises ValueError: The identity is malformed or not in the current format.
     :return RunIdentity: The narrowed identity.
     """
-    if (
-        not isinstance(identity, dict)
-        or identity.get("schema_version") != MLFLOW_RECORD_SCHEMA_VERSION
-        or not is_sha256_hex(identity.get("overrides_sha256"))
-    ):
+    identity = versioned_object(
+        identity, record="MLflow run binding", version=MLFLOW_RECORD_SCHEMA_VERSION
+    )
+    if not is_sha256_hex(identity.get("overrides_sha256")):
         raise ValueError(_INVALID_BINDING)
     try:
         return _IDENTITY_ADAPTER.validate_python(

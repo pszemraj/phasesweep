@@ -20,7 +20,7 @@ from phasesweep.errors import ForeignPidNamespaceError
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import supervisor as _supervisor
 from phasesweep.runtime.darwin import ProcessInfo, read_boot_session_uuid, read_process_info
-from phasesweep.runtime.json import strict_json_loads
+from phasesweep.runtime.json import strict_json_loads, versioned_object
 
 # Process supervision logs on one channel, whichever module does the work.
 log = logging.getLogger("phasesweep.runtime.process")
@@ -358,13 +358,14 @@ def read_stale_process_identity(
     """
     path = attempt_dir / PROCESS_IDENTITY_FILE
     try:
-        payload = strict_json_loads(path.read_text(encoding="utf-8"))
+        payload = versioned_object(
+            strict_json_loads(path.read_text(encoding="utf-8")),
+            record="the record",
+            version=PROCESS_IDENTITY_SCHEMA_VERSION,
+        )
     except ValueError as exc:
-        raise ValueError(f"Malformed trial process identity at {path}.") from exc
-    if not isinstance(payload, dict):
-        raise ValueError(f"Trial process identity at {path} must be a JSON object.")
+        raise ValueError(f"Trial process identity at {path} cannot be read: {exc}") from exc
     required_fields = {
-        "schema_version",
         "attempt_id",
         "pid",
         "pgid",
@@ -376,9 +377,6 @@ def read_stale_process_identity(
     }
     if not required_fields.issubset(payload):
         raise ValueError(f"Trial process identity at {path} is partial.")
-    schema_version = payload["schema_version"]
-    if type(schema_version) is not int or schema_version != PROCESS_IDENTITY_SCHEMA_VERSION:
-        raise ValueError(f"Unsupported trial process identity schema at {path}.")
     attempt_id = payload.get("attempt_id")
     if attempt_id != expected_attempt_id:
         raise ValueError(f"Trial process identity at {path} belongs to another attempt.")

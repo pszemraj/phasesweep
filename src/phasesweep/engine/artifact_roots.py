@@ -32,12 +32,16 @@ from phasesweep.errors import (
     FRESH_STUDY,
     OTHER_FORMAT_STEP,
     OperatorAction,
-    format_mismatch,
     restore_or_new_study,
 )
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_write_text, storage_locator
-from phasesweep.runtime.json import JsonObject, strict_json_loads
+from phasesweep.runtime.json import (
+    JsonObject,
+    RecordFormatError,
+    strict_json_loads,
+    versioned_object,
+)
 from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
@@ -198,7 +202,11 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingState:
     path = _artifact_root_binding_path(experiment)
     expected = _artifact_root_binding_payload(experiment)
     try:
-        raw = strict_json_loads(path.read_text(encoding="utf-8"))
+        raw = versioned_object(
+            strict_json_loads(path.read_text(encoding="utf-8")),
+            record=f"Artifact root {expected['artifact_root']!r}",
+            version=ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
+        )
     except FileNotFoundError:
         durable_entry = _root_durable_state_entry(experiment)
         if durable_entry is not None:
@@ -209,17 +217,13 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingState:
         return "unbound"
     except PermissionError as exc:
         raise _artifact_access_refusal(exc, path) from exc
+    except RecordFormatError as exc:
+        raise ArtifactRootConflictError(f"{exc}.", remediation=OTHER_FORMAT_STEP) from exc
     except (OSError, ValueError) as exc:
         raise ArtifactRootConflictError(
             f"Artifact-root binding {path} is unreadable or malformed: {exc}.",
             action=OperatorAction.RESTORE_TREE,
         ) from exc
-    if isinstance(raw, dict) and raw.get("schema_version") != ARTIFACT_ROOT_BINDING_SCHEMA_VERSION:
-        raise ArtifactRootConflictError(
-            f"Artifact root {expected['artifact_root']!r} "
-            f"{format_mismatch(raw.get('schema_version'), ARTIFACT_ROOT_BINDING_SCHEMA_VERSION)}.",
-            remediation=OTHER_FORMAT_STEP,
-        )
     if raw != expected:
         raise _binding_mismatch(path, raw, expected, experiment)
     return "bound"

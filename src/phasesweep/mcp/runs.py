@@ -39,7 +39,12 @@ from phasesweep.runtime.files import (
     unlink_durably,
     unlock_file,
 )
-from phasesweep.runtime.json import json_list
+from phasesweep.runtime.json import (
+    RecordFormatError,
+    json_list,
+    strict_json_loads,
+    versioned_object,
+)
 from phasesweep.runtime.reaper import (
     foreign_pid_namespace_reason,
     guardian_exit_timeout,
@@ -431,17 +436,14 @@ class RunStore:
                 remediation="restore the marker and this account's access to it",
             ) from exc
         try:
-            payload = json.loads(raw)
+            payload = versioned_object(
+                strict_json_loads(raw), record="format marker", version=MCP_STATE_FORMAT_VERSION
+            )
+        except RecordFormatError as exc:
+            raise UnsupportedStateFormatError(marker.parent, str(exc)) from exc
         except ValueError:
             payload = None
-        version = payload.get("schema_version") if isinstance(payload, dict) else None
-        if type(version) is int and version != MCP_STATE_FORMAT_VERSION:
-            raise UnsupportedStateFormatError(
-                marker.parent,
-                f"format marker declares format {version}; "
-                f"this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
-            )
-        if type(version) is not int or payload != {"schema_version": version}:
+        if payload != _STATE_FORMAT_MARKER_PAYLOAD:
             raise UnsafePrivatePathError(
                 f"MCP state format marker {marker} is malformed.",
                 remediation="restore the marker from a backup of the state directory",
@@ -1260,15 +1262,18 @@ class RunStore:
         :return tuple[ProcessIdentity, object] | None: The marker's runner identity and recorded
             failure, or ``None`` when absent or invalid.
         """
-        payload = _read_json_object(self.cleanup_uncertain_path(handle.run_id))
-        if (
-            payload is None
-            or payload.get("cleanup_confirmed") is not False
-            # The version is compared by type too: true and 1.0 both equal 1.
-            or type(payload.get("schema_version")) is not int
-            or (payload.get("schema_version"), payload.get("run_id"), payload.get("config_sha256"))
-            != (CLEANUP_UNCERTAINTY_SCHEMA_VERSION, handle.run_id, handle.config_sha256)
-        ):
+        try:
+            payload = versioned_object(
+                _read_json_object(self.cleanup_uncertain_path(handle.run_id)),
+                record="cleanup marker",
+                version=CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
+            )
+        except ValueError:
+            return None
+        if payload.get("cleanup_confirmed") is not False or (
+            payload.get("run_id"),
+            payload.get("config_sha256"),
+        ) != (handle.run_id, handle.config_sha256):
             return None
         identity = _recorded_process_identity(payload)
         if identity is None:

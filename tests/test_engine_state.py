@@ -39,6 +39,15 @@ def test_the_outcome_parser_rejects_an_unknown_label_and_another_schema_version(
     assert _parsed_trial_outcome(previous) is None
 
 
+@pytest.mark.parametrize("version", [True, float(TRIAL_OUTCOME_SCHEMA_VERSION)])
+def test_the_outcome_parser_takes_only_an_integer_version(version: JsonValue) -> None:
+    """A boolean or float equal to the current version is not a version, so the outcome parses as nothing."""
+    payload = trial_outcome(1, "interrupted")
+    assert _parsed_trial_outcome(payload) is not None
+    payload["schema_version"] = version
+    assert _parsed_trial_outcome(payload) is None
+
+
 @pytest.mark.parametrize("metric", [None, True, "1", float("inf"), float("nan")])
 def test_outcome_parser_requires_a_finite_numeric_success_metric(metric: JsonValue) -> None:
     """A successful outcome must carry a finite numeric measurement."""

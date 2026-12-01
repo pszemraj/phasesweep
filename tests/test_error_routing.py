@@ -1317,14 +1317,14 @@ ORIGIN_CASES = (
         trigger=_scan_registry(damage=_entry_garbled),
         raised=ProcessCleanupUncertainError,
         action=OperatorAction.RESTORE_TREE,
-        message="is unreadable or malformed:",
+        message="cannot be read:",
     ),
     RoutingCase(
         id="registry_entry_partial_schema",
         trigger=_scan_registry(damage=_field_dropped),
         raised=ProcessCleanupUncertainError,
         action=OperatorAction.RESTORE_TREE,
-        message="has an unsupported or partial schema.",
+        message="is malformed.",
     ),
     RoutingCase(
         id="registry_entry_other_format",
@@ -1341,7 +1341,7 @@ ORIGIN_CASES = (
         trigger=_scan_registry(damage=_locator_not_a_journal),
         raised=ProcessCleanupUncertainError,
         action=OperatorAction.RESTORE_TREE,
-        message="has an unsupported or partial schema.",
+        message="is malformed.",
     ),
     RoutingCase(
         id="registry_entry_attempt_dir_missing",

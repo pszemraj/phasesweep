@@ -19,11 +19,7 @@ from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.confound import ConfoundBlock, _validate_confound_block
 from phasesweep.engine.errors import PublicationAccessError, PublicationIntegrityError
 from phasesweep.engine.optuna import _study_phase
-from phasesweep.engine.provenance import (
-    CodeRevision,
-    _parse_code_revision,
-    _parse_reproducibility_record,
-)
+from phasesweep.engine.provenance import CodeRevision, _parse_code_revision
 from phasesweep.engine.repeats import RepeatsRecord, _check_repeats_axis, _validate_repeats_block
 from phasesweep.engine.state import (
     _GENERATION_FILE_FILENAMES,
@@ -32,10 +28,21 @@ from phasesweep.engine.state import (
     _parse_winner_source,
     _validate_observed_block,
 )
-from phasesweep.errors import OTHER_FORMAT_STEP, as_sentence, format_mismatch
-from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION, PUBLICATION_POINTER_SCHEMA_VERSION
+from phasesweep.errors import OTHER_FORMAT_STEP, as_sentence
+from phasesweep.formats import (
+    GENERATION_SUMMARY_SCHEMA_VERSION,
+    PUBLICATION_POINTER_SCHEMA_VERSION,
+    REPRODUCIBILITY_SCHEMA_VERSION,
+)
 from phasesweep.runtime.files import file_sha256, read_bytes_below
-from phasesweep.runtime.json import JsonObject, json_object, json_required
+from phasesweep.runtime.json import (
+    JsonObject,
+    RecordFormatError,
+    json_object,
+    json_required,
+    strict_json_loads,
+    versioned_object,
+)
 
 
 class PlannedPhase(NamedTuple):
@@ -191,16 +198,18 @@ def _read_pointer_target(experiment: Experiment) -> _PointerTarget | None:
     """
     pointer_path = path_ops._last_successful_generation_path(experiment)
     try:
-        payload = yaml.safe_load(
-            _read_bytes(pointer_path, pointer_path.parent, "last-success pointer").decode("utf-8")
+        payload = versioned_object(
+            yaml.safe_load(
+                _read_bytes(pointer_path, pointer_path.parent, "last-success pointer").decode(
+                    "utf-8"
+                )
+            ),
+            record="the last-success pointer",
+            version=PUBLICATION_POINTER_SCHEMA_VERSION,
         )
     except (OSError, ValueError, yaml.YAMLError):
         return None
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema_version") != PUBLICATION_POINTER_SCHEMA_VERSION
-        or payload.get("experiment") != experiment.experiment
-    ):
+    if payload.get("experiment") != experiment.experiment:
         return None
     target_id = payload.get("generation_id")
     size = payload.get("summary_size_bytes")
@@ -218,7 +227,7 @@ def _read_pointer_target(experiment: Experiment) -> _PointerTarget | None:
 
 def _read_summary(
     experiment: Experiment, generation_id: str, *, anchor: _PointerTarget | None = None
-) -> tuple[dict[str, object], bytes]:
+) -> tuple[JsonObject, bytes]:
     """Read a generation's summary, which must name the experiment and the generation.
 
     :param Experiment experiment: Experiment that owns the generation.
@@ -228,7 +237,7 @@ def _read_summary(
     :raises PublicationAccessError: The summary cannot be read by the current user.
     :raises PublicationIntegrityError: The summary is missing, unreadable, names another
         experiment or generation, is in another format, or disagrees with ``anchor``.
-    :return tuple[dict[str, object], bytes]: The summary and its exact bytes.
+    :return tuple[JsonObject, bytes]: The summary and its exact bytes.
     """
     path = path_ops._generation_summary_path(experiment, generation_id)
     unusable = (
@@ -248,19 +257,21 @@ def _read_summary(
             "the summary's byte length or digest does not match the last-success pointer",
         )
     try:
-        summary = yaml.safe_load(content)
+        summary = versioned_object(
+            yaml.safe_load(content),
+            record="the summary",
+            version=GENERATION_SUMMARY_SCHEMA_VERSION,
+        )
+    except RecordFormatError as exc:
+        # The summary's studies may sit in an explicit ledger, which a new name leaves behind.
+        raise _invalid(generation_id, str(exc), remediation=OTHER_FORMAT_STEP) from exc
     except (ValueError, yaml.YAMLError) as exc:
         raise _invalid(generation_id, unusable) from exc
     if (
-        not isinstance(summary, dict)
-        or summary.get("experiment") != experiment.experiment
+        summary.get("experiment") != experiment.experiment
         or summary.get("generation_id") != generation_id
     ):
         raise _invalid(generation_id, unusable)
-    if summary.get("schema_version") != GENERATION_SUMMARY_SCHEMA_VERSION:
-        found = format_mismatch(summary.get("schema_version"), GENERATION_SUMMARY_SCHEMA_VERSION)
-        # The summary's studies may sit in an explicit ledger, which a new name leaves behind.
-        raise _invalid(generation_id, f"the summary {found}", remediation=OTHER_FORMAT_STEP)
     return summary, content
 
 
@@ -282,7 +293,7 @@ def _validate_generation(
     fail = partial(_invalid, generation_id)
     generation_dir = path_ops._generation_dir(path_ops._experiment_dir(experiment), generation_id)
 
-    raw_artifacts = summary.get("artifacts")
+    raw_artifacts: object = summary.get("artifacts")
     if not isinstance(raw_artifacts, list):
         raise fail("summary has no artifact manifest")
     listed: dict[str, Mapping[str, object]] = {}
@@ -313,7 +324,7 @@ def _validate_generation(
     if phase_plan is None:
         raise fail("summary phase plan is malformed")
 
-    raw_phases = summary.get("phases")
+    raw_phases: object = summary.get("phases")
     if not isinstance(raw_phases, list):
         raise fail("summary has no phase winner list")
     phase_items: dict[str, Mapping[str, object]] = {}
@@ -519,7 +530,11 @@ def _validate_generation_provenance_files(
         raise fail("config_snapshot artifact names a different experiment")
 
     try:
-        record = _parse_reproducibility_record(contents["reproducibility"].decode("utf-8"))
+        record = versioned_object(
+            strict_json_loads(contents["reproducibility"].decode("utf-8")),
+            record="the record",
+            version=REPRODUCIBILITY_SCHEMA_VERSION,
+        )
     except ValueError as exc:
         raise fail(f"reproducibility artifact cannot be read ({exc})") from exc
     recorded_identity = (record.get("experiment"), record.get("generation_id"))

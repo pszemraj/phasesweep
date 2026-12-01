@@ -25,10 +25,10 @@ from phasesweep.runtime.files import (
 from phasesweep.runtime.json import (
     JsonObject,
     json_map,
-    json_object,
     json_path,
     json_required,
     strict_json_loads,
+    versioned_object,
 )
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE, recorded_process_check
 from phasesweep.runtime.shutdown import servicing_shutdown_signal
@@ -310,10 +310,11 @@ def read_record(path: Path, *, schema_version: int = MLFLOW_RECORD_SCHEMA_VERSIO
     :raises ValueError: The record does not use the current format.
     :return JsonObject: Decoded current-format record.
     """
-    data: object = strict_json_loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != schema_version:
-        raise ValueError(f"Unsupported MLflow tracking record format at {path}.")
-    return json_object(data)
+    return versioned_object(
+        strict_json_loads(path.read_text(encoding="utf-8")),
+        record=f"MLflow tracking record {path}",
+        version=schema_version,
+    )
 
 
 def read_binding(directory: Path, name: str = BINDING_FILE) -> RunBinding:

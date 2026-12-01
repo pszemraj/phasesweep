@@ -70,6 +70,7 @@ from phasesweep.runtime.json import (
     json_path,
     json_required,
     strict_json_loads,
+    versioned_object,
 )
 from phasesweep.runtime.time import utc_now_iso
 
@@ -654,14 +655,14 @@ def _extract_json_envelope(
         raw = _evidence_file(ctx, path, stale_check=False).read_bytes()
         data = strict_json_loads(raw.decode("utf-8"))
 
-    if not isinstance(data, dict):
-        raise ExtractorError(f"JSON envelope at {target} must be an object.")
-    version = data.get("schema_version")
-    if type(version) is not int or version != OBJECTIVE_ENVELOPE_SCHEMA_VERSION:
-        raise ExtractorError(
-            f"JSON envelope at {target} must use schema_version "
-            f"{OBJECTIVE_ENVELOPE_SCHEMA_VERSION}."
+    try:
+        data = versioned_object(
+            data,
+            record=f"JSON envelope at {target}",
+            version=OBJECTIVE_ENVELOPE_SCHEMA_VERSION,
         )
+    except ValueError as exc:
+        raise ExtractorError(f"{exc}.") from exc
     if data.get("status") != "complete":
         raise ExtractorError(f"JSON envelope at {target} must report status='complete'.")
     # An earlier attempt of the trial that trained in its directory wrote the trial's result.

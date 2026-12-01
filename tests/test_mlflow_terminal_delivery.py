@@ -1170,7 +1170,7 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     source = tracking_root(experiment) / session.SOURCE_FILE
     recorded = read_record(source, schema_version=SOURCE_SCHEMA_VERSION)
     write_record(source, {**recorded, "schema_version": 1})
-    with pytest.raises(ValueError, match="Unsupported MLflow tracking record format"):
+    with pytest.raises(ValueError, match="uses format 1; this PhaseSweep reads format"):
         publication.sync_tracking(reopened, "newer")
 
 
