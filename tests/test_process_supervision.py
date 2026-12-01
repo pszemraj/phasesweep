@@ -1756,7 +1756,7 @@ def test_process_group_alive_refreshes_when_cached_members_are_gone(
     assert _process_group_alive_with_members(1234, member_pids) is True
     assert member_pids == {22}
     assert scans == [1234]
-    assert member_sets == [{11}, {22}]
+    assert member_sets == [{11}]
 
 
 @pytest.mark.parametrize(
@@ -1790,7 +1790,6 @@ def test_process_group_absence_requires_complete_terminal_evidence(
     monkeypatch.setattr("phasesweep.runtime.reaper._PROC", tmp_path)
     monkeypatch.setattr("phasesweep.runtime.reaper._process_group_exists", lambda pgid: True)
     monkeypatch.setattr("phasesweep.runtime.reaper._group_member_pids", lambda pgid: scan)
-    monkeypatch.setattr("phasesweep.runtime.reaper._member_pids_alive", lambda pgid, pids: False)
 
     assert _process_group_alive_with_members(1234, None) is expected_alive
 

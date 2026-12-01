@@ -992,8 +992,6 @@ def _process_group_alive_with_members(pgid: int, member_pids: set[int] | None) -
     if member_pids is not None:
         member_pids.clear()
         member_pids.update(scan.pids)
-    if _member_pids_alive(pgid, scan.pids if member_pids is None else member_pids):
-        return True
     if not scan.complete:
         return True
     if scan.all_members_terminal:
