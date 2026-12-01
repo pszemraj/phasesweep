@@ -25,6 +25,7 @@ from phasesweep.runtime.terminal import (
     break_path,
     directory_lines,
     display_path,
+    fit_lines,
     hang,
     objective_text,
     pack,
@@ -34,7 +35,6 @@ from phasesweep.runtime.terminal import (
     plural,
     significant,
     wrap,
-    wrap_labeled,
 )
 
 report = logging.getLogger(REPORT_LOGGER)
@@ -108,7 +108,7 @@ class ProgressLine(ReportBlock):
         """
         lead = f"{self.phase:<{self.label_width}}{GAP}"
         if not self.head and self.note:
-            return hang(lead, wrap_labeled(self.note_label, self.note, width - len(lead)))
+            return hang(lead, fit_lines(self.note, width - len(lead), label=self.note_label))
         lines = _lay_out(
             self.phase, self.label_width, self.head, self.tail, width, separator=self.separator
         )
@@ -116,7 +116,7 @@ class ProgressLine(ReportBlock):
             word, style = self.marked
             lines[0] = paint_word(lines[0], word, style, start=len(lead), color=color)
         if self.note:
-            lines.extend(wrap_labeled(self.note_label, self.note, width, indent=" " * len(lead)))
+            lines.extend(fit_lines(self.note, width, label=self.note_label, indent=" " * len(lead)))
         return lines
 
     def __str__(self) -> str:
@@ -578,7 +578,7 @@ class Summary:
             :param Style style: How the console styles the label.
             :return list[str]: The note's lines.
             """
-            drawn = wrap_labeled(label, text, width - len(notes))
+            drawn = fit_lines(text, width - len(notes), label=label)
             drawn[0] = paint_word(drawn[0], label, style, color=color)
             return [notes + line for line in drawn]
 

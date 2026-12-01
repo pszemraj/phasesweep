@@ -123,40 +123,32 @@ def wrap(text: str, width: int, *, indent: str = "", subsequent_indent: str = ""
     )
 
 
-def wrap_labeled(label: str, text: str, width: int, *, indent: str = "") -> list[str]:
-    """Wrap ``text`` after ``label``, every later line hanging under the text.
-
-    :param str label: Leading text of the first line, such as ``fix:``.
-    :param str text: Prose that follows the label.
-    :param int width: Maximum visible width of each line, indent included.
-    :param str indent: Prefix of every line.
-    :return list[str]: The lines; the indent and label alone when ``text`` has no words.
-    """
-    hanging = indent + " " * (len(label) + 1)
-    paragraphs = text.splitlines() or [""]
-    first = wrap(paragraphs[0], width, indent=f"{indent}{label} ", subsequent_indent=hanging)
-    lines = first or [indent + label]
-    for paragraph in paragraphs[1:]:
-        lines.extend(wrap(paragraph, width, indent=hanging, subsequent_indent=hanging) or [""])
-    return lines
-
-
-def fit_lines(message: str, width: int, *, hanging: str = "") -> list[str]:
+def fit_lines(
+    text: str, width: int, *, label: str = "", indent: str = "", hanging: str = ""
+) -> list[str]:
     """Draw a message's own lines, wrapping each flush-left one that is wider than ``width``.
 
     A line that starts with whitespace holds text to copy, such as a command, so it stays whole.
 
-    :param str message: The text, one logical line per line break.
-    :param int width: Columns available to each line, ``hanging`` included.
-    :param str hanging: Prefix of every wrapped line after the first, defaults to none.
+    :param str text: The text, one logical line per line break.
+    :param int width: Columns available to each line, every prefix included.
+    :param str label: Leading text of the first line, such as ``fix:``; later lines hang under
+        the text after it, defaults to none.
+    :param str indent: Prefix of every line, defaults to none.
+    :param str hanging: Extra prefix of a wrapped line's continuations, defaults to none.
     :return list[str]: The lines to print, at least one.
     """
+    lead = f"{indent}{label} " if label else indent
+    under = indent + " " * len(lead.removeprefix(indent))
     lines: list[str] = []
-    for line in message.splitlines() or [""]:
-        if len(line) <= width or line[0].isspace():
-            lines.append(line)
+    for number, line in enumerate(text.splitlines() or [""]):
+        first = lead if number == 0 else under
+        if not line.strip():
+            lines.append(first.rstrip() if number == 0 else "")
+        elif line[0].isspace() or len(first + line) <= width:
+            lines.append(first + line)
         else:
-            lines.extend(wrap(line, width, subsequent_indent=hanging))
+            lines.extend(wrap(line, width, indent=first, subsequent_indent=under + hanging))
     return lines
 
 

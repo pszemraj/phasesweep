@@ -26,11 +26,11 @@ from phasesweep.run_report import Summary, nothing_to_run, summary
 from phasesweep.runtime.terminal import (
     command_line,
     display_path,
+    fit_lines,
     path_word,
     plural,
     terminal_width,
     wrap,
-    wrap_labeled,
 )
 
 
@@ -73,8 +73,10 @@ def refusal_lines(
         prose = [*f"{label}{' ' if label else ''}{refusal}".splitlines(), f"fix: {step}"]
     else:
         room = width - len(indent)
-        diagnosis = wrap_labeled(label, str(refusal), room) if label else wrap(str(refusal), room)
-        prose = [*diagnosis, *wrap_labeled("fix:", step, room)]
+        prose = [
+            *fit_lines(str(refusal), room, label=label),
+            *fit_lines(step, room, label="fix:"),
+        ]
     return [indent + line for line in (*prose, *commands)]
 
 

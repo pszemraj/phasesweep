@@ -141,7 +141,6 @@ from phasesweep.runtime.terminal import (
     terminal_width,
     use_color,
     wrap,
-    wrap_labeled,
 )
 from phasesweep.trial_table import render_trial_tables, unsettled_running_comment
 
@@ -793,7 +792,7 @@ def _render_experiment_phases(experiment: Experiment) -> None:
             prefix += "    "
         for warning, line in lines:
             if warning:
-                shown = wrap_labeled("warning:", str(line), width, indent=prefix)
+                shown = fit_lines(str(line), width, label="warning:", indent=prefix)
             else:
                 room = width - len(prefix)
                 parts = (

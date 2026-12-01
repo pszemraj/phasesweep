@@ -16,6 +16,7 @@ from phasesweep.runtime.terminal import (
     command_line,
     directory_lines,
     display_path,
+    fit_lines,
     hang,
     paint,
     paint_word,
@@ -23,7 +24,6 @@ from phasesweep.runtime.terminal import (
     terminal_width,
     use_color,
     wrap,
-    wrap_labeled,
 )
 
 
@@ -153,10 +153,10 @@ def test_wrap_never_cuts_a_word_at_a_hyphen_or_a_slash() -> None:
     ]
 
 
-def test_wrap_labeled_hangs_every_later_line_and_paragraph_under_the_text() -> None:
+def test_fit_lines_hangs_every_later_line_and_paragraph_under_the_label() -> None:
     """The label leads the first line only, and a path wider than the line stays whole."""
     path = "/data/" + "x" * 40
-    lines = wrap_labeled("fix:", f"Open {path} and rerun the failed trial.\nThen check it.", 30)
+    lines = fit_lines(f"Open {path} and rerun the failed trial.\nThen check it.", 30, label="fix:")
 
     assert lines == [
         "fix: Open",
@@ -165,13 +165,13 @@ def test_wrap_labeled_hangs_every_later_line_and_paragraph_under_the_text() -> N
         "     trial.",
         "     Then check it.",
     ]
-    assert wrap_labeled("fix:", "", 30) == ["fix:"]
+    assert fit_lines("", 30, label="fix:") == ["fix:"]
 
 
-def test_wrap_labeled_indents_the_label_and_every_later_line_alike() -> None:
+def test_fit_lines_indents_the_label_and_every_later_line_alike() -> None:
     """An indent precedes the label and the text it hangs under, and counts toward the width."""
-    lines = wrap_labeled(
-        "reason:", "exited with code 3 before the metric file was written", 34, indent="    "
+    lines = fit_lines(
+        "exited with code 3 before the metric file was written", 34, label="reason:", indent="    "
     )
 
     assert lines == [
@@ -179,7 +179,40 @@ def test_wrap_labeled_indents_the_label_and_every_later_line_alike() -> None:
         "            before the metric file",
         "            was written",
     ]
-    assert wrap_labeled("reason:", "", 34, indent="    ") == ["    reason:"]
+    assert fit_lines("", 34, label="reason:", indent="    ") == ["    reason:"]
+
+
+def test_fit_lines_keeps_an_indented_command_whole_under_a_label() -> None:
+    """A command line indented in the message is never wrapped, labelled or not."""
+    command = "  phasesweep run ./sweep.yaml --set storage=null --from-phase depth"
+    message = f"The run stopped before its first trial. Rerun it:\n{command}"
+
+    assert fit_lines(message, 40) == [
+        "The run stopped before its first trial.",
+        "Rerun it:",
+        command,
+    ]
+    assert fit_lines(message, 40, label="warning:") == [
+        "warning: The run stopped before its",
+        "         first trial. Rerun it:",
+        f"         {command}",
+    ]
+
+
+def test_a_refusal_without_a_label_keeps_its_own_line_breaks() -> None:
+    """An unlabelled refusal lays out its lines as a labelled one does, not as one paragraph."""
+    from phasesweep.errors import PhaseSweepError
+    from phasesweep.next_steps import refusal_lines
+
+    refusal = PhaseSweepError(
+        "Phase 'a' waits.\n  phasesweep status --trials", remediation="Rerun."
+    )
+
+    assert refusal_lines(refusal, 80, indent="  ") == [
+        "  Phase 'a' waits.",
+        "    phasesweep status --trials",
+        "  fix: Rerun.",
+    ]
 
 
 def test_directory_lines_name_a_shared_parent_once_and_fit_or_keep_whole() -> None:

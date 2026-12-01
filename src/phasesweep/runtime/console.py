@@ -16,7 +16,6 @@ from phasesweep.runtime.terminal import (
     paint_word,
     terminal_width,
     use_color,
-    wrap_labeled,
 )
 
 _PACKAGE_LOGGER = "phasesweep"
@@ -65,7 +64,7 @@ class ConsoleHandler(logging.Handler):
             else:
                 # A diagnostic: its styled label, then its message under a hanging indent.
                 style: Style = "error" if record.levelno >= logging.ERROR else "warning"
-                body = wrap_labeled(f"{style}:", record.getMessage(), room)
+                body = fit_lines(record.getMessage(), room, label=f"{style}:")
                 body[0] = paint_word(body[0], f"{style}:", style, color=color)
             stream.write("\n".join(line.rstrip() for line in hang(stamp, body)) + "\n")
             stream.flush()

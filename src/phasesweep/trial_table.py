@@ -29,12 +29,12 @@ from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
     display_path,
+    fit_lines,
     objective_text,
     paint,
     param_text,
     plural,
     wrap,
-    wrap_labeled,
 )
 
 #: The word that marks a winning row, and so the width of the leading marker column.
@@ -178,7 +178,7 @@ def _table_lines(
             lines.append(f"{INDENT}{blank}{body}")
         reason = reasons[index] if reasons else None
         if reason:
-            lines.extend(wrap_labeled("reason:", reason, width, indent=reason_indent))
+            lines.extend(fit_lines(reason, width, label="reason:", indent=reason_indent))
     return lines
 
 
