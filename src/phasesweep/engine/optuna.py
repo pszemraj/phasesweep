@@ -1,8 +1,4 @@
-"""Optuna sampler, trial-identity, and study-name helpers.
-
-Storage construction lives in :mod:`phasesweep.engine.ledger`, the single
-chokepoint; nothing here opens a ledger.
-"""
+"""Optuna samplers, trial classification and counts, and study names; ledger I/O is in ``ledger``."""
 
 from __future__ import annotations
 
@@ -63,15 +59,11 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class _TrialRef:
-    """Identity of one trial recorded in a publication or storage snapshot.
+    """A trial's number, generation and attempt; only those three compare.
 
-    Reconciles a row against published evidence or external cleanup evidence:
-    which trial it is, and which generation/attempt claimed it.
-    Values are ``None`` for an allocation interrupted before its identity
-    attributes were written. Published references additionally
-    carry their selecting study and finished and measured count boundary, and a RUNNING row the
-    state stale recovery will record for it. Those fields are not part of a
-    trial-row identity comparison.
+    Identity values are ``None`` for an allocation interrupted before they were written. A
+    published reference also carries its study and count boundary, and a RUNNING row the state
+    stale recovery will record.
     """
 
     trial_number: int
@@ -85,19 +77,12 @@ class _TrialRef:
 
 @dataclass(frozen=True)
 class _PhaseTrialStats:
-    """One read-only storage snapshot for phase counts.
+    """A phase's counts and trials, all read from one storage snapshot.
 
-    ``running_attempts`` is part of the *same* snapshot as ``counts``, not a
-    second read: it lists the RUNNING trials those counts describe, and is
-    ``None`` exactly when ``available`` is ``False`` (the counts are unknown).
-    A confirmed absent addressed study has zero progress and an empty attempt list.
-    ``generation_counts`` counts producing rows from every study, without counting their copies.
-    ``published_trial_available`` says whether the same snapshot holds the requested published
-    trial identity, in whichever of the phase's studies it was selected from, with that study's
-    recorded count boundary met; false also covers unreadable or absent storage.
-    ``studies`` holds every study of the phase in that snapshot, oldest first, so a status
-    read can tell from the same capture whether the addressed one waits to be filled from
-    another (:func:`phasesweep.engine.reread.pending_reread`).
+    ``running_attempts`` is ``None`` exactly when ``available`` is false. ``generation_counts``
+    counts producing rows of every study, not their copies. ``published_trial_available`` is true
+    when the snapshot holds the published trial with its study's count boundary met. ``studies``
+    lists the phase's studies, oldest first.
     """
 
     counts: dict[str, int]
@@ -113,10 +98,6 @@ class _PhaseTrialStats:
 def _trial_run_state(trial: optuna.trial.FrozenTrial) -> TrialStateName:
     """Return the state a run left a trial in, before any bound is applied.
 
-    An interrupted trial (:func:`~phasesweep.engine.state._trial_interrupted`) reads
-    ``INTERRUPTED``, so it is never counted as finished anywhere. A trial that measured its
-    values reads ``COMPLETE`` whatever the bounds say; :func:`_trial_count_state` judges it.
-
     :param optuna.trial.FrozenTrial trial: Trial to classify.
     :return TrialStateName: ``INTERRUPTED`` for an interrupted trial, otherwise the Optuna
         state name; never ``INFEASIBLE``.
@@ -131,11 +112,7 @@ def _trial_run_state(trial: optuna.trial.FrozenTrial) -> TrialStateName:
 
 
 def _trial_count_state(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> TrialStateName:
-    """Return the state a trial is counted and reported under.
-
-    The one classifier behind every state-keyed count, run log line and trial table. A
-    measured trial whose recorded values violate a current bound
-    (:func:`~phasesweep.engine.bounds.trial_bound_violations`) reads ``INFEASIBLE``.
+    """Return the state every count, run log line and trial table reports a trial under.
 
     :param optuna.trial.FrozenTrial trial: Trial to classify.
     :param Experiment experiment: Config supplying the current metric and constraint bounds.
@@ -149,10 +126,7 @@ def _trial_count_state(trial: optuna.trial.FrozenTrial, experiment: Experiment) 
 
 
 def _finished_trial_count(trials: Iterable[optuna.trial.FrozenTrial]) -> int:
-    """Return the number of trials that count toward ``n_trials``.
-
-    A trial counts once it is finished: an interrupted trial reruns instead, so it
-    never consumes the trial target. No bound changes the count.
+    """Return the number of finished trials, which count toward ``n_trials`` whatever the bounds.
 
     :param Iterable[optuna.trial.FrozenTrial] trials: Trials whose states should be counted.
     :return int: Number of trials in a state of :data:`~phasesweep.engine.state.FINISHED_TRIAL_STATES`.
@@ -161,10 +135,7 @@ def _finished_trial_count(trials: Iterable[optuna.trial.FrozenTrial]) -> int:
 
 
 def _measured_trial_count(trials: Iterable[optuna.trial.FrozenTrial]) -> int:
-    """Return the Optuna COMPLETE trial count of ``trials``, infeasible ones included.
-
-    No bound changes it, so a publication and an accepted partial decision record it as
-    ``measured_trials`` and later reads compare a recount with that record.
+    """Return the bound-independent COMPLETE count recorded as ``measured_trials``.
 
     :param Iterable[optuna.trial.FrozenTrial] trials: Trials whose states should be counted.
     :return int: Number of trials in :attr:`optuna.trial.TrialState.COMPLETE`.
@@ -295,14 +266,7 @@ def published_history_issue(
 
 
 def _draw_positions(trials: Iterable[optuna.trial.FrozenTrial]) -> dict[int, int]:
-    """Map each trial number to its draw position.
-
-    Walking trials in number order, a trial that is not a rerun takes the next
-    position and a rerun (one carrying :data:`~phasesweep.engine.state.RERUN_OF_ATTR`)
-    takes its source's. Optuna numbers trials in creation order and the marker
-    is part of a trial's creation record, so a position never changes once its
-    trial exists, and the trials that are not reruns hold exactly positions
-    ``0..M-1`` however many interruptions came between them.
+    """Map each trial number to its draw position: the next one, or a rerun's source's.
 
     :param Iterable[optuna.trial.FrozenTrial] trials: Every trial of one study.
     :raises ValueError: A rerun names a source that is not an earlier trial.
@@ -359,12 +323,7 @@ def _distribution_at(
     param_name: str,
     current: optuna.distributions.BaseDistribution,
 ) -> optuna.distributions.BaseDistribution:
-    """Return the distribution a configuration starting at ``position`` draws ``param_name`` from.
-
-    A configuration belongs to the search space that was in effect at its first position, so a
-    repeats slot drawn partly before its range widened draws its remaining members from the
-    range its first members drew from. Every other new draw is at or past the newest space's
-    first position and draws from ``current``.
+    """Return the distribution in effect at a configuration's first draw position.
 
     :param optuna.Study study: The active study, whose identity record holds its search spaces.
     :param int position: The configuration's first draw position.
@@ -388,15 +347,10 @@ class _PositionRandomSampler(optuna.samplers.RandomSampler):
     """Seeded random sampler whose every draw is a function of the trial's draw position."""
 
     def __init__(self, *, seed: int, repeats: Repeats | None = None) -> None:
-        """Store the caller's seed without handing it to the base sampler.
+        """Keep the seed for per-position draws; the base sampler's own stream is never used.
 
-        The base ``RandomSampler`` gets no seed because this sampler never draws
-        through its stream: each draw seeds a fresh one from the draw position,
-        so a restarted process draws exactly what the first one would have.
-
-        :param int seed: Base seed supplied by the phase's sampler config.
-        :param Repeats | None repeats: The phase's repeat axis, whose values cycle
-            through each configuration slot of ``len(values)`` consecutive positions.
+        :param int seed: Base seed from the phase's sampler config.
+        :param Repeats | None repeats: The phase's repeat axis.
         """
         super().__init__(seed=None)
         self._base_seed = seed
@@ -409,22 +363,13 @@ class _PositionRandomSampler(optuna.samplers.RandomSampler):
         param_name: str,
         param_distribution: optuna.distributions.BaseDistribution,
     ) -> object:
-        """Draw one parameter from the stream its draw position owns.
-
-        The position is :func:`_draw_position`, or under repeats the
-        configuration slot ``position // len(values)``, so every trial of a slot
-        draws one configuration and its repeat value is
-        ``values[position % len(values)]``. A rerun has its source's position and
-        therefore draws its source's values.
+        """Draw one parameter from the stream its draw position, or repeats slot, owns.
 
         :param optuna.Study study: The active study; its name is part of the seed.
         :param optuna.trial.FrozenTrial trial: The trial being sampled for.
         :param str param_name: Name of the parameter being sampled.
-        :param optuna.distributions.BaseDistribution param_distribution: The
-            parameter's distribution.
-        :return object: The repeat value for the repeat key, otherwise the value a
-            fresh ``RandomSampler`` seeded by :func:`_derived_seed` draws from the search space
-            in effect at the configuration's first position (:func:`_distribution_at`).
+        :param optuna.distributions.BaseDistribution param_distribution: Its distribution.
+        :return object: The repeat value for the repeat key, otherwise the seeded draw.
         """
         position = _draw_position(study, trial)
         first = position
@@ -445,11 +390,7 @@ class _PositionRandomSampler(optuna.samplers.RandomSampler):
 class _PositionGridSampler(optuna.samplers.BaseSampler):
     """Grid sampler that gives each trial the cell at its draw position and never stops a study.
 
-    The cell order comes from the study's search-space history
-    (:func:`~phasesweep.engine.grid_order.grid_cell_order`), so a grown grid keeps every drawn
-    position's cell and runs only cells it has not drawn. A study with no recorded identity,
-    such as a dry run's in-memory sample, orders the sampler's own search space alone.
-    The trial target bounds execution so a grid can retry its interrupted positions.
+    A study with no recorded identity, such as a dry run's sample, orders the sampler's own space.
     """
 
     def __init__(
@@ -497,16 +438,11 @@ class _PositionGridSampler(optuna.samplers.BaseSampler):
         return self._orders[key]
 
     def before_trial(self, study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
-        """Assign the cell at the trial's draw position, unless the trial already has one.
-
-        The ``grid_id`` is the draw position itself, an index into the study's cell order. A
-        rerun copies its source's ``grid_id``. New draws take positions ``0..M-1``, so no two
-        trials that are not reruns share a cell under any ``n_jobs``.
+        """Set ``grid_id`` to the trial's draw position, unless a rerun copied its source's.
 
         :param optuna.Study study: The active study.
         :param optuna.trial.FrozenTrial trial: The trial about to run.
-        :raises RuntimeError: The position lies past the grid, which target
-            validation and queued failed-cell retries rule out.
+        :raises RuntimeError: The position lies past the grid.
         """
         if "grid_id" in trial.system_attrs:
             return
@@ -557,10 +493,8 @@ class _PositionGridSampler(optuna.samplers.BaseSampler):
         :param optuna.Study study: The active study.
         :param optuna.trial.FrozenTrial trial: The trial being sampled for.
         :param str param_name: Name of the axis being sampled.
-        :param optuna.distributions.BaseDistribution param_distribution: The axis's
-            distribution, which the cell's value lies in.
-        :raises RuntimeError: The trial has no ``grid_id``, which :meth:`before_trial` or its
-            rerun source always assigns.
+        :param optuna.distributions.BaseDistribution param_distribution: The axis's distribution.
+        :raises RuntimeError: The trial has no ``grid_id``.
         :return object: The cell's value for the axis.
         """
         grid_id = trial.system_attrs.get("grid_id")
@@ -586,13 +520,7 @@ class _ThreadRandomState(threading.local):
 
 
 class _PositionTPESampler(optuna.samplers.TPESampler):
-    """Seeded TPE whose every random choice is a function of the trial's draw position.
-
-    Startup draws use :class:`_PositionRandomSampler`; candidate draws use
-    thread-local streams seeded by position. At ``n_jobs: 1``, resume and top-up
-    reproduce an uninterrupted run given the same trial values. Distinct draws
-    can sample the same configuration.
-    """
+    """Seeded TPE whose every random choice is a function of the trial's draw position."""
 
     def __init__(self, *, seed: int, n_startup_trials: int, constant_liar: bool) -> None:
         """Build the stock sampler, then key its two random sources by draw position.
@@ -651,15 +579,7 @@ class _PositionTPESampler(optuna.samplers.TPESampler):
 
 
 class _PositionCmaEsSampler(optuna.samplers.CmaEsSampler):
-    """Seeded CMA-ES whose every random choice is a function of the trial's draw position.
-
-    The optimizer itself already lives in storage. Stock CMA-ES seeds each ask
-    from a process-local stream plus the trial number, so a resumed study
-    searches differently from an uninterrupted one. Here each ask is seeded
-    from the trial's draw position, the independent draws come from
-    :class:`_PositionRandomSampler`, and the optimizer is restored from the
-    newest generation's snapshot.
-    """
+    """Seeded CMA-ES whose every random choice is a function of the trial's draw position."""
 
     def __init__(self, *, seed: int) -> None:
         """Build the stock sampler with a position-keyed independent sampler and ask stream.
@@ -698,10 +618,6 @@ class _PositionCmaEsSampler(optuna.samplers.CmaEsSampler):
     ) -> dict[str, object]:
         """Sample as CMA-ES does, with the ask seeded by the draw position instead of the trial number.
 
-        The trial handed on is a copy numbered by position; its trial id is the
-        real one, so every storage write lands on the real trial. The current direction and
-        search space reach :meth:`_restore_optimizer`, which refits batches no snapshot covers.
-
         :param optuna.Study study: The active study; its name is part of the seed.
         :param optuna.trial.FrozenTrial trial: The trial being sampled for.
         :param dict[str, optuna.distributions.BaseDistribution] search_space: The
@@ -724,24 +640,13 @@ class _PositionCmaEsSampler(optuna.samplers.CmaEsSampler):
     def _restore_optimizer(
         self, completed_trials: list[optuna.trial.FrozenTrial]
     ) -> CmaClass | None:
-        """Restore the optimizer from the completed trial holding the newest generation's snapshot.
+        """Restore the optimizer from the newest generation's snapshot, then replay later batches.
 
-        Stock CMA-ES restores from the highest-numbered snapshot. A rerun of the
-        trial that told a generation copies that trial's snapshot, so under
-        ``n_jobs > 1`` it can hold an older snapshot under a higher number than
-        a generation told meanwhile; the newest generation wins, ties to the
-        highest number.
+        A rerun copies an older snapshot under a higher trial number, so the newest generation
+        wins rather than the highest number. Adopted rows carry no snapshot, so every complete
+        batch after it but the last, which Optuna tells itself, is told here.
 
-        Adopted rows carry no snapshot (:func:`_sampling_trial_for_reread`), so a study can hold
-        several complete batches after its newest one. Replay all but the last consecutive
-        complete batch, which Optuna tells and saves as part of the ask, using this study's own
-        values and direction. When an observation is missing, the first incomplete batch
-        receives new draws before any later batch can affect the optimizer. In a study whose
-        every row it asked itself the replay tells nothing: each complete generation after the
-        newest completed snapshot was asked by trials that each saved one.
-
-        :param list[optuna.trial.FrozenTrial] completed_trials: The study's
-            completed trials.
+        :param list[optuna.trial.FrozenTrial] completed_trials: The study's completed trials.
         :return CmaClass | None: Optimizer immediately before Optuna's next ask, or None
             outside a draw, when no snapshot is restored.
         """
@@ -787,11 +692,9 @@ class _PositionCmaEsSampler(optuna.samplers.CmaEsSampler):
 def _sampling_trial_for_reread(
     trial: optuna.trial.FrozenTrial, sampler: optuna.samplers.BaseSampler
 ) -> optuna.trial.FrozenTrial:
-    """Keep measured draw positions without importing a fitted optimizer.
+    """Copy a trial into a reading study without its CMA-ES optimizer snapshot.
 
-    CMA-ES's generation identifies the draw batch. Its optimizer snapshot stores the
-    updates learned from scores and direction; later asks reconstruct updates from the
-    new study's batches and values. TPE fits directly from the new study's history.
+    The snapshot was fitted on the old study's scores; the reading study refits from its own.
 
     :param optuna.trial.FrozenTrial trial: The trial the new reading study will add.
     :param optuna.samplers.BaseSampler sampler: The new reading study's sampler.
@@ -822,14 +725,10 @@ def _build_sampler(
         (:func:`phasesweep.config.search.sampler_search_space`).
     :param int n_jobs: Phase parallelism; enables TPE's ``constant_liar`` heuristic when
         ``n_jobs > 1``.
-    :param Repeats | None repeats: The phase's repeats block; grid and seeded random run
-        one configuration per slot of ``len(values)`` consecutive positions.
+    :param Repeats | None repeats: The phase's repeats block.
     :raises ValueError: The validated grid search space cannot be enumerated.
-    :return optuna.samplers.BaseSampler: A configured sampler instance. A seeded stochastic
-        sampler draws by draw position, so a study resumes and grows without repeating a
-        draw; an unseeded one is Optuna's own, which only in-memory storage allows. A fixed
-        configuration, whose search space is empty, gets a plain random sampler that is never
-        consulted.
+    :return optuna.samplers.BaseSampler: A position-seeded sampler when seeded, Optuna's own
+        when not, and a never-consulted random sampler for an empty search space.
     """
     if not search_space:
         return optuna.samplers.RandomSampler(seed=cfg.seed)
@@ -885,12 +784,7 @@ GridAxisKind = Literal["int", "float", "categorical"]
 
 
 def _grid_axis_kind(param: SearchParam) -> GridAxisKind:
-    """Say how a grid axis registers with Optuna: as an int or float range, or as choices.
-
-    Optuna requires a categorical parameter's choices to be identical across a study's trials
-    but lets an int or float range change its bounds, so a numeric axis registered as a range
-    can gain values in place. Booleans are not numbers here, and an int past Optuna's exact
-    float range stays a choice.
+    """Say how a grid axis registers with Optuna: as an int or float range, which can grow, or as choices.
 
     :param SearchParam param: A grid axis.
     :return GridAxisKind: An int or float range's own type; for choices, ``int`` when every
@@ -908,12 +802,7 @@ def _grid_axis_kind(param: SearchParam) -> GridAxisKind:
 
 
 def _suggest_all(trial: optuna.Trial, phase: Phase) -> JsonObject:
-    """Suggest every sampler axis of a phase, the one path a trial's params are drawn through.
-
-    A grid's numeric choices register as an int or float range spanning them
-    (:func:`_grid_axis_kind`); the grid sampler returns the cell's value, so the trial records
-    the configured value with its type. A param the trial already holds, as a rerun holds its
-    source's, is returned as recorded.
+    """Suggest every sampler axis of a phase, keeping a param the trial already holds.
 
     :param optuna.Trial trial: The active Optuna trial.
     :param Phase phase: Phase whose ``search_space`` and repeat axis are drawn.
@@ -954,12 +843,7 @@ def study_named(studies: Sequence[optuna.Study], study_name: str | None) -> optu
 
 
 def _phase_namespace(experiment_name: str, phase_name: str) -> str:
-    """Return the name every study of one phase starts with.
-
-    Each study of the phase appends ``::`` and a digest of the values it inherits and of its
-    reading settings (:func:`phasesweep.engine.fingerprints.phase_study_name`); the namespace
-    alone seeds the phase's draws, so every study of a phase draws alike. Experiment and phase
-    names are safe names, so they hold no ``:``.
+    """Return the name every study of one phase starts with, which alone seeds its draws.
 
     :param str experiment_name: The experiment's name.
     :param str phase_name: The phase's name, configured or historical.
@@ -970,8 +854,6 @@ def _phase_namespace(experiment_name: str, phase_name: str) -> str:
 
 def _study_phase(study_name: str) -> tuple[str, str] | None:
     """Read the experiment and phase a phase study's name addresses.
-
-    The inverse of :func:`_phase_namespace` plus the address digest a phase study appends.
 
     :param str study_name: A study name read from storage.
     :return tuple[str, str] | None: ``(experiment, phase)``, or ``None`` when the name carries
