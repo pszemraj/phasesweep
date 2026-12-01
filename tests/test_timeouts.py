@@ -1129,16 +1129,19 @@ def test_a_per_trial_timeout_abort_advises_the_raised_timeout_that_continues_the
     tmp_path: Path,
 ) -> None:
     """The supervisor's recorded timeout leads the abort advice, and following it continues the study with its trials kept."""
+    release = tmp_path / "release"
     trainer = write_trainer(
         tmp_path,
-        """
+        f"""
         import argparse, json, time
+        from pathlib import Path
         ap = argparse.ArgumentParser()
         ap.add_argument("--out", required=True)
         args, _ = ap.parse_known_args()
-        time.sleep(1.5)
+        if not Path({str(release)!r}).exists():
+            time.sleep(30.0)
         with open(args.out, "w") as f:
-            json.dump({"x": 1.0}, f)
+            json.dump({{"x": 1.0}}, f)
         print("x=1.0")
         """,
     )
@@ -1163,6 +1166,8 @@ def test_a_per_trial_timeout_abort_advises_the_raised_timeout_that_continues_the
     ) in message
     assert "new `name`" not in message
 
+    # The trainer now fits the raised timeout.
+    release.touch()
     raised = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(4, 5.0)])
     run_experiment(raised)
     assert [trial.state.name for trial in phase_trials(raised, "p")] == [
