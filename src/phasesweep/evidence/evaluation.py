@@ -1314,8 +1314,8 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
         access, lacked its SDK, timed out, or the reader's outcome is unknown.
     :raises MlflowObjectiveMissingError: A finished managed first attempt lacks the objective metric.
     :raises NothingToScoreError: A retry in a reused directory omitted the objective and either
-        logged other trainer metrics or has no earlier selected point, or, trainer-owned, logged
-        nothing (or bound no run) and has no FINISHED earlier run to score it.
+        logged other trainer metrics or has no earlier selected point, or bound no run while no
+        earlier attempt bound one.
     :raises ExtractorError: Binding or remote evidence cannot be accepted.
     """
     from phasesweep.evidence.mlflow import validate_capture

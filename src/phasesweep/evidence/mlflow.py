@@ -206,7 +206,11 @@ def validate_capture(capture: Mapping[str, object]) -> MlflowCapture:
     tags = json_text_map(capture.get("tags"))
     if tags is None:
         raise ValueError("Invalid MLflow metadata subset.")
-    if capture.get("kind") != "mlflow" or not readable_run_state(status, binding["run_mode"], tags):
+    # A trainer-owned rerun that bound no run is captured from its newest earlier run, which is
+    # read whatever its status; winner verification checks which run the capture names.
+    if capture.get("kind") != "mlflow" or not readable_run_state(
+        status, binding["run_mode"], tags, borrowed=True
+    ):
         raise ValueError("MLflow capture must name a finished run.")
     raw_earlier = capture.get("earlier_bindings")
     if not isinstance(raw_earlier, list):

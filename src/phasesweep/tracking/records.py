@@ -14,7 +14,7 @@ from phasesweep.runtime.json import JsonObject
 RunMode: TypeAlias = Literal["managed", "trainer"]
 """Whether PhaseSweep creates the attempt's MLflow run or the trainer does."""
 IdentityText: TypeAlias = Annotated[str, Field(min_length=1)]
-CaptureRunState: TypeAlias = Literal["FINISHED", "FAILED", "KILLED"]
+CaptureRunState: TypeAlias = Literal["RUNNING", "FINISHED", "FAILED", "KILLED"]
 STATUS_BEFORE_DELIVERY = "phasesweep.status_before_delivery"
 # The terminal status PhaseSweep delivered to a run whose attempt or generation it did not accept.
 OUTCOME_TAG = "phasesweep.outcome"
@@ -24,20 +24,27 @@ WINNER_GENERATION_TAG_PREFIX = "phasesweep.winner_generation."
 
 
 def readable_run_state(
-    status: object, mode: RunMode, tags: Mapping[str, str]
+    status: object, mode: RunMode, tags: Mapping[str, str], *, borrowed: bool = False
 ) -> TypeGuard[CaptureRunState]:
     """Recognize a finished trainer's native status or the outcome PhaseSweep applied to it.
 
     :param object status: MLflow status at capture.
     :param RunMode mode: Owner of the bound run.
     :param Mapping[str, str] tags: Native tags at capture, or their retained subset.
+    :param bool borrowed: The run may be a trainer-owned rerun's earlier run, read whatever its
+        status because the rerun's exit 0 says the trial's training is complete, defaults to
+        False.
     :return bool: Whether MLflow permits reading evidence after successful local training.
     """
-    return status == "FINISHED" or (
-        mode == "managed"
-        and status in ("FAILED", "KILLED")
-        and tags.get(OUTCOME_TAG) == status
-        and tags.get(STATUS_BEFORE_DELIVERY) in ("RUNNING", "FINISHED")
+    return (
+        status == "FINISHED"
+        or (borrowed and mode == "trainer" and status in ("RUNNING", "FAILED", "KILLED"))
+        or (
+            mode == "managed"
+            and status in ("FAILED", "KILLED")
+            and tags.get(OUTCOME_TAG) == status
+            and tags.get(STATUS_BEFORE_DELIVERY) in ("RUNNING", "FINISHED")
+        )
     )
 
 

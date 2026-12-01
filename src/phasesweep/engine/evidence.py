@@ -751,8 +751,8 @@ def _verify_trial_evidence_dir(
                     overrides_sha256=trainer_input["sha256"],
                 )
             else:
-                # A trainer-owned rerun that bound no run is scored from its trial's newest
-                # earlier run, which must still be the one that attempt bound.
+                # A trainer-owned rerun that bound no run is scored from one of its trial's
+                # earlier runs, which must still be the one that attempt bound.
                 if not isinstance(capture, Mapping):
                     raise ValueError("it bound no run and has no MLflow capture")
                 binding = validate_binding(capture["binding"])

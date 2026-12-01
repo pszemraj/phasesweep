@@ -33,11 +33,13 @@ def _rerun(
     gate: MlflowRequiredGate | None = None,
     own_metrics: dict[str, float] | None = None,
     earlier_status: str = "FINISHED",
+    empty_newer: bool = False,
 ) -> tuple[dict[str, str | int], TrialContext]:
     """Bind a rerun in a reused directory whose own run logged ``own_metrics``, over one earlier run.
 
     The earlier run logged ``eval/loss`` at ``earlier_steps``, ``n_params``, the param ``lr``
-    and the tag ``dataset``; the fake MLflow serves both runs to an in-process worker.
+    and the tag ``dataset``; the fake MLflow serves the runs to an in-process worker. With
+    ``empty_newer``, a newer earlier attempt bound run ``empty``, which logged nothing.
 
     :param Path tmp_path: The attempt directory.
     :param pytest.MonkeyPatch monkeypatch: Replaces the MLflow client and worker launch.
@@ -47,6 +49,8 @@ def _rerun(
     :param dict[str, float] | None own_metrics: What the rerun's own run logged, defaults to
         nothing.
     :param str earlier_status: The earlier run's MLflow status, defaults to ``FINISHED``.
+    :param bool empty_newer: Add a newer earlier attempt whose run logged nothing, defaults to
+        False.
     :return tuple[dict[str, str | int], TrialContext]: The earlier binding and the rerun's context.
     """
     import mlflow
@@ -63,6 +67,14 @@ def _rerun(
     session.write_record(
         session.attempt_tracking_dir(tmp_path, "d" * 32, "e" * 32) / session.BINDING_FILE, prior
     )
+    attempts = [("d" * 32, "e" * 32)]
+    newer = {**binding, "run_id": "empty", "generation_id": "f" * 32, "attempt_id": "a" * 32}
+    if empty_newer:
+        attempts.append(("f" * 32, "a" * 32))
+        session.write_record(
+            session.attempt_tracking_dir(tmp_path, "f" * 32, "a" * 32) / session.BINDING_FILE,
+            newer,
+        )
     selections = [_OBJECTIVE]
     if gate is not None:
         selections += [
@@ -71,7 +83,7 @@ def _rerun(
     ctx = dataclasses.replace(
         ctx,
         baseline=EvidenceBaseline(True, {}, 1.0),
-        earlier_attempts=(("d" * 32, "e" * 32),),
+        earlier_attempts=tuple(attempts),
         mlflow_query={
             "revision": 1,
             "objective": _OBJECTIVE.model_dump(),
@@ -89,13 +101,16 @@ def _rerun(
     earlier.data.tags = {**earlier.data.tags, "dataset": "v2"}
     histories = {
         ("native-id", "eval/loss"): [],
+        ("empty", "eval/loss"): [],
         ("stopped", "eval/loss"): [
             SimpleNamespace(value=v, step=s, timestamp=s) for s, v in earlier_steps
         ],
         ("stopped", "n_params"): [SimpleNamespace(value=42.0, step=0, timestamp=1)],
     }
+    empty = mlflow_run(newer)
+    empty.data.metrics = {}
     client = SimpleNamespace(
-        get_run={"native-id": own, "stopped": earlier}.__getitem__,
+        get_run={"native-id": own, "stopped": earlier, "empty": empty}.__getitem__,
         get_metric_history=lambda run_id, key: histories[run_id, key],
     )
     monkeypatch.setattr(mlflow, "MlflowClient", lambda tracking_uri: client)
@@ -185,11 +200,18 @@ def test_a_trainer_owned_rerun_without_the_point_anywhere_leaves_nothing_to_scor
     assert type(raised.value) is ExtractorError
 
 
-def test_a_trainer_owned_rerun_that_never_bound_a_run_is_scored_from_its_finished_earlier_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("empty_newer", [False, True], ids=["one_run", "newer_empty_run"])
+def test_a_trainer_owned_rerun_that_never_bound_a_run_is_scored_from_its_earlier_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_newer: bool
 ) -> None:
-    """A trainer-owned rerun in its trial's directory that exits without binding a run is scored from its trial's newest earlier run, which the capture names as its binding and the objective's source; outside a reused directory it fails."""
-    prior, ctx = _rerun(tmp_path, monkeypatch, earlier_steps=[(100, 0.25)], run_mode="trainer")
+    """A trainer-owned rerun in its trial's directory that exits without binding a run is scored from its trial's newest earlier run its trainer logged to, passing over a newer run that logged nothing, and the capture names that run as its binding and the objective's source; outside a reused directory it fails."""
+    prior, ctx = _rerun(
+        tmp_path,
+        monkeypatch,
+        earlier_steps=[(100, 0.25)],
+        run_mode="trainer",
+        empty_newer=empty_newer,
+    )
     directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
     (directory / session.BINDING_FILE).unlink()
     fresh = dataclasses.replace(
@@ -199,7 +221,8 @@ def test_a_trainer_owned_rerun_that_never_bound_a_run_is_scored_from_its_finishe
     assert run_extractor(ctx, _OBJECTIVE, provenance=provenance) == 0.25
     capture = provenance["remote_capture"]
     assert isinstance(capture, dict)
-    assert (capture["binding"], capture["earlier_bindings"]) == (prior, [])
+    assert capture["binding"] == prior
+    assert [b["run_id"] for b in capture["earlier_bindings"]] == (["empty"] if empty_newer else [])
     assert ctx.earlier_files == ["mlflow:stopped"]
     with pytest.raises(ExtractorError, match="never bound") as raised:
         run_extractor(fresh, _OBJECTIVE)
@@ -207,10 +230,10 @@ def test_a_trainer_owned_rerun_that_never_bound_a_run_is_scored_from_its_finishe
 
 
 @pytest.mark.parametrize("bound", [True, False], ids=["empty_run", "no_run"])
-def test_a_trainer_owned_rerun_is_not_scored_from_an_earlier_run_its_trainer_did_not_end(
+def test_a_trainer_owned_rerun_is_scored_from_an_earlier_run_its_trainer_never_ended(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: bool
 ) -> None:
-    """A trainer-owned rerun that logged nothing, or bound no run, is not scored from an earlier run its interruption left RUNNING, since that run may lack the end of its training: it leaves nothing to score."""
+    """A trainer-owned rerun that logged nothing, or bound no run, is scored from the selected point an earlier run its interruption left RUNNING holds: the rerun's exit 0 says the training is complete, and the run's MLflow status is not consulted."""
     _, ctx = _rerun(
         tmp_path,
         monkeypatch,
@@ -221,6 +244,9 @@ def test_a_trainer_owned_rerun_is_not_scored_from_an_earlier_run_its_trainer_did
     if not bound:
         directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
         (directory / session.BINDING_FILE).unlink()
-    with pytest.raises(NothingToScoreError, match="is RUNNING, so it did not reach the end"):
-        run_extractor(ctx, _OBJECTIVE)
-    assert ctx.earlier_files == []
+    provenance: JsonObject = {}
+    assert run_extractor(ctx, _OBJECTIVE, provenance=provenance) == 0.25
+    assert ctx.earlier_files == ["mlflow:stopped"]
+    capture = provenance["remote_capture"]
+    assert isinstance(capture, dict)
+    assert capture["binding"]["run_id"] == ("native-id" if bound else "stopped")
