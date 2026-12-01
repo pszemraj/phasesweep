@@ -20,12 +20,9 @@ text, so ``1`` and ``1.0``, or ``true`` and ``1``, are a removal plus an additio
 from __future__ import annotations
 
 import itertools
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-
-from pydantic import TypeAdapter
 
 from phasesweep.config.search import (
     CategoricalParam,
@@ -35,11 +32,10 @@ from phasesweep.config.search import (
     SearchParam,
     grid_search_space,
 )
+from phasesweep.engine.grid_order import _SEARCH_PARAM, _json_text
 from phasesweep.engine.optuna import _grid_axis_kind
 from phasesweep.engine.state import PhaseIdentityRecord
 from phasesweep.runtime.json import JsonObject
-
-_SEARCH_PARAM: TypeAdapter[SearchParam] = TypeAdapter(SearchParam)
 
 #: What a phase that retrains nothing and loads carries: an inheriting phase may not search a key
 #: the phase it inherits sampled, so it takes no ``inherits`` and sets the other values itself.
@@ -78,15 +74,6 @@ class _GrowthVerdict:
         return not self.dropped and self.refusal is None
 
 
-def _text(value: object) -> str:
-    """Render a value as the JSON text it compares by.
-
-    :param object value: A configured value.
-    :return str: Its compact JSON text.
-    """
-    return json.dumps(value, separators=(",", ":"))
-
-
 def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     """Judge a grid axis by its enumerated values.
 
@@ -94,8 +81,8 @@ def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     :param SearchParam new: The configured axis.
     :return _GrowthVerdict: The verdict.
     """
-    old_values = [_text(value) for value in grid_search_space({"axis": old})["axis"]]
-    new_values = [_text(value) for value in grid_search_space({"axis": new})["axis"]]
+    old_values = [_json_text(value) for value in grid_search_space({"axis": old})["axis"]]
+    new_values = [_json_text(value) for value in grid_search_space({"axis": new})["axis"]]
     dropped = tuple(value for value in old_values if value not in new_values)
     if dropped:
         return _GrowthVerdict(dropped=dropped)
@@ -127,8 +114,8 @@ def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     :return _GrowthVerdict: The verdict.
     """
     if isinstance(old, CategoricalParam) and isinstance(new, CategoricalParam):
-        new_choices = [_text(choice) for choice in new.choices]
-        removed = tuple(text for c in old.choices if (text := _text(c)) not in new_choices)
+        new_choices = [_json_text(choice) for choice in new.choices]
+        removed = tuple(text for c in old.choices if (text := _json_text(c)) not in new_choices)
         if removed:
             return _GrowthVerdict(dropped=removed)
         return _GrowthVerdict(
@@ -140,24 +127,24 @@ def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
         return _GrowthVerdict(refusal="changes its type or log scale")
     dropped: list[str] = []
     if new.low > old.low:
-        dropped.append(f"low {_text(old.low)}")
+        dropped.append(f"low {_json_text(old.low)}")
     if new.high < old.high:
-        dropped.append(f"high {_text(old.high)}")
+        dropped.append(f"high {_json_text(old.high)}")
     if new.step is not None:
         aligned = _on_lattice(old.low, new.low, new.step)
         if old.low == old.high:
             if not dropped and not aligned:
-                dropped.append(_text(old.low))
+                dropped.append(_json_text(old.low))
         elif old.step is None:
             dropped.append("its continuous values")
         elif not aligned or not _on_lattice(old.step, 0, new.step):
-            dropped.append(f"step {_text(old.step)} lattice")
+            dropped.append(f"step {_json_text(old.step)} lattice")
     if dropped:
         return _GrowthVerdict(dropped=tuple(dropped))
-    step = "" if old.step == new.step else f" step {_text(old.step)} -> {_text(new.step)}"
+    step = "" if old.step == new.step else f" step {_json_text(old.step)} -> {_json_text(new.step)}"
     return _GrowthVerdict(
         gained=(
-            f"{_text(old.low)}..{_text(old.high)} -> {_text(new.low)}..{_text(new.high)}{step}",
+            f"{_json_text(old.low)}..{_json_text(old.high)} -> {_json_text(new.low)}..{_json_text(new.high)}{step}",
         )
     )
 

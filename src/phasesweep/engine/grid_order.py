@@ -58,13 +58,13 @@ def grid_axis_names(space: Sequence[str], repeats: Repeats | None) -> list[str]:
     return sorted([*space, *([] if repeats is None else [repeats.key])])
 
 
-def _cell_key(cell: GridCell) -> str:
-    """Key a cell by the JSON text of its values, so ``1`` and ``1.0`` are different cells.
+def _json_text(value: object) -> str:
+    """Render a value as compact JSON text, which keeps ``1``, ``1.0`` and ``true`` apart.
 
-    :param GridCell cell: A grid point.
-    :return str: Its canonical JSON text.
+    :param object value: A configured value or a grid cell.
+    :return str: Its JSON text.
     """
-    return json.dumps(list(cell), separators=(",", ":"))
+    return json.dumps(value, separators=(",", ":"))
 
 
 def _grid_cells(space: JsonObject, repeats: Repeats | None, phase_name: str) -> list[GridCell]:
@@ -113,7 +113,7 @@ def _configurations(cells: Sequence[GridCell], repeat_index: int) -> list[GridCe
     seen: dict[str, GridCell] = {}
     for cell in cells:
         configuration = cell[:repeat_index] + cell[repeat_index + 1 :]
-        seen.setdefault(_cell_key(configuration), configuration)
+        seen.setdefault(_json_text(configuration), configuration)
     return list(seen.values())
 
 
@@ -174,20 +174,20 @@ def grid_cell_order(
         cells = _grid_cells(entry["search_space"], repeats, phase_name)
         shuffle_seed = (seed or 0) if layer == 0 else _derived_seed(seed, layer)
         if repeats is None or repeat_index is None:
-            drawn = {_cell_key(cell) for cell in kept}
-            fresh = [cell for cell in cells if _cell_key(cell) not in drawn]
+            drawn = {_json_text(cell) for cell in kept}
+            fresh = [cell for cell in cells if _json_text(cell) not in drawn]
             order = kept + _shuffled(fresh, shuffle_seed)
             continue
         if layer == 0:
             # Optuna shuffles whole cells; configurations follow their first appearance.
             configurations = _configurations(_shuffled(cells, shuffle_seed), repeat_index)
         else:
-            drawn = {_cell_key(item) for item in _configurations(kept, repeat_index)}
+            drawn = {_json_text(item) for item in _configurations(kept, repeat_index)}
             configurations = _shuffled(
                 [
                     item
                     for item in _configurations(cells, repeat_index)
-                    if _cell_key(item) not in drawn
+                    if _json_text(item) not in drawn
                 ],
                 shuffle_seed,
             )
