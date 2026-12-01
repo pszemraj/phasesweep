@@ -287,7 +287,7 @@ _CLEANUP_SETTLED_REMEDIATION = (
 )
 
 
-def _stop_for_recovery(run_id: str, *, outside_sandbox: bool = False) -> str:
+def stop_for_recovery(run_id: str, *, outside_sandbox: bool = False) -> str:
     """Tell the agent to stop and relay the operator's recover-run step for one run.
 
     :param str run_id: Run the operator recovers.
@@ -353,14 +353,14 @@ def response_failure(
                 "cleanup_uncertain",
                 "cleanup",
                 "The server saved this run's launch but never recorded whether its runner "
-                f"started. {_stop_for_recovery(handle.run_id)}",
+                f"started. {stop_for_recovery(handle.run_id)}",
             )
         if observation.snapshot_recovery_required and not observation.cleanup_recovery_required:
             snapshot_unfinished = failure_payload(
                 "result_snapshot_unavailable",
                 "cleanup",
                 "The runner stopped before it finished recording this run's result snapshot. "
-                f"{_stop_for_recovery(handle.run_id)}",
+                f"{stop_for_recovery(handle.run_id)}",
             )
             return _with_cause(snapshot_unfinished, diagnosis.recorded)
         return _with_cause(cleanup_uncertain_payload([], run_id=handle.run_id), diagnosis.recorded)
@@ -451,12 +451,12 @@ def diagnose(
         elif observation.runner_heartbeat_stale:
             remedy = (
                 "The runner is in another PID namespace and its heartbeat is stale; it may "
-                f"have stopped. {_stop_for_recovery(handle.run_id, outside_sandbox=True)}"
+                f"have stopped. {stop_for_recovery(handle.run_id, outside_sandbox=True)}"
             )
         else:
             remedy = (
                 "The runner exited without writing a final status; its trial processes may "
-                f"still be alive. {_stop_for_recovery(handle.run_id)}"
+                f"still be alive. {stop_for_recovery(handle.run_id)}"
                 if recovery_required
                 else "The runner exited without writing a final status, and operator recovery "
                 f"settled its process cleanup. This run recorded no results; {NEW_RUN_RESUMES}."

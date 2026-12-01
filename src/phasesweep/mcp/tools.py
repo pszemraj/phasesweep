@@ -75,6 +75,7 @@ from phasesweep.mcp.failures import (
     diagnose,
     failure_payload,
     response_failure,
+    stop_for_recovery,
 )
 from phasesweep.mcp.redaction import (
     ResultSource,
@@ -1506,7 +1507,7 @@ class PhaseSweepMCP:
             failure = response_failure(self._runs, handle, view=view, observation=observation)
             if failure is not None:
                 return str(failure["remediation"])
-            return f"Its runner has exited; ask the operator to {recover_run_step(handle.run_id)}."
+            return f"Its runner has exited. {stop_for_recovery(handle.run_id)}"
         if view.visibility == "observable":
             return runner_stop_step(handle.run_id, handle.pid)
         if observation.recovery_required:
