@@ -48,11 +48,8 @@ def _required_trial_environment(name: str) -> str:
 def _json_number(value: object) -> int | float | None:
     """Convert a Python or NumPy real scalar to the JSON number it reports.
 
-    NumPy scalars register as :class:`numbers.Integral` or :class:`numbers.Real`,
-    so an ``np.int64`` token count or ``np.float32`` loss reports like a Python
-    number. Bools and tensors are not numbers here.
-
-    :param object value: Candidate number.
+    :param object value: Candidate number; NumPy scalars register as :class:`numbers.Real`, and
+        bools and tensors are not numbers here.
     :return int | float | None: The ``int`` or ``float``, or ``None`` if
         ``value`` is not a real number or a float overflows.
     """
@@ -104,11 +101,7 @@ def report_objective(
     progress: Mapping[str, int | float] | None = None,
     extra: Mapping[str, object] | None = None,
 ) -> Path:
-    """Atomically publish this attempt's objective as a result envelope.
-
-    The managed trial environment supplies destination and attempt identity.
-    Extra JSON fields may serve constraints, observations, or gates but cannot
-    replace envelope fields. Missing destination parent directories are created.
+    """Atomically publish this attempt's objective as a result envelope where the trial says.
 
     :param float value: Finite objective value produced by the evaluation. Here
         and in ``step`` and ``progress``, NumPy scalars count as numbers;
@@ -123,13 +116,15 @@ def report_objective(
         training-progress axes at this evaluation, such as ``{"tokens": n}``. An
         extractor whose ``evaluation_axis`` names one of them compares trials on
         it instead of ``step``.
-    :param Mapping[str, object] | None extra: Optional additional top-level JSON fields.
+    :param Mapping[str, object] | None extra: Optional additional top-level JSON fields, for
+        constraints, observations or gates; they cannot replace envelope fields.
     :raises RuntimeError: If called outside a compatible PhaseSweep trial.
     :raises ValueError: If objective metadata is invalid or ``extra`` replaces a
         reserved envelope field.
     :raises TypeError: If ``extra`` cannot be encoded as JSON.
     :raises OSError: If the completed envelope cannot be written atomically.
-    :return Path: Configured objective path replaced by the completed envelope.
+    :return Path: The trial environment's objective path, its parents created, now holding
+        the completed envelope.
     """
     number = _json_number(value)
     if number is None:
