@@ -423,7 +423,9 @@ def _represented_winners(
         the read-time advice reads the phases' trials through :func:`with_winner_advisories`.
     :param Mapping[str, Sequence[optuna.Study]] | None captured: Studies already captured for this read's trial counts or rows.
     :param bool fallback_published: Fill missing latest phase winners from the publication.
-    :param Experiment | None comparison_experiment: Current config for drift comparisons.
+    :param Experiment | None comparison_experiment: Current config for drift comparisons. When
+        given, ``experiment`` is the config that produced the represented generation, and the
+        represented winners' advice is computed under it whatever the drift.
     :return list[PhaseWinnerView]: One view per named phase that has a usable winner.
     """
     if represented_generation_id is None:
@@ -488,15 +490,24 @@ def _represented_winners(
                     _experiment_semantic_fingerprint(producing),
                     phase_count=len(producing.phases),
                 )
+            # The advice reads ``experiment``'s phase. A separate comparison config means
+            # ``experiment`` produced the represented generation, which is how the run's frozen
+            # snapshot advises too; drift from the comparison config then leaves advice alone.
+            advice_matches = (
+                True
+                if comparison_experiment is not None
+                and view_generation == represented_generation_id
+                else config_matches
+            )
             view = with_winner_advisories(
                 experiment,
                 view,
-                config_matches=config_matches is True,
+                config_matches=advice_matches is True,
                 ledger=ledger,
                 captured=captured,
             )
             cost_status = view.cost_advisory_status
-            if config_matches is not True and cost_status == "not_configured":
+            if advice_matches is not True and cost_status == "not_configured":
                 producing = _load_generation_experiment(
                     _experiment_dir(experiment), view_generation
                 )
@@ -866,7 +877,9 @@ def read_result(
 
     :param Experiment experiment: Parsed experiment config whose phases are inspected.
     :param str | None generation_id: Optional generation to represent.
-    :param Experiment | None comparison_experiment: Current config for drift comparison.
+    :param Experiment | None comparison_experiment: Current config for drift comparison. When
+        given, ``experiment`` must be the config that produced ``generation_id`` (an MCP run's
+        own snapshot), whose winners' advice is then computed under it whatever the drift.
     :param Sequence[str] | None phase_names: Safe phase names in output order;
         an empty sequence selects none.
     :param ValidatedLedger | None ledger: Handle the caller already validated for ``experiment``,

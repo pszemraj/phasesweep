@@ -782,6 +782,21 @@ def test_config_agreement_uses_the_producing_phase_prefix(tmp_path: Path, change
     )
 
 
+def test_catalog_drift_leaves_advice_equal_to_the_frozen_snapshot(tmp_path: Path) -> None:
+    """A live read against an edited catalog advises from the run's own config, as frozen."""
+    from phasesweep.mcp.snapshots import capture_result_snapshot
+
+    published = _published(tmp_path)
+    drifted = _edited(published, fixed_overrides={"changed": True})
+
+    _status, (live,) = read_result(published, comparison_experiment=drifted)
+    (frozen,) = capture_result_snapshot(published)["winners"]
+
+    assert live.config_matches_current is False
+    assert live.edge_advisory_status == frozen["edge_advisory_status"] == "not_at_edge"
+    assert live.cost_advisory_status == frozen["cost_advisory_status"]
+
+
 def test_read_status_without_any_publication_uses_current_config(tmp_path: Path) -> None:
     """With nothing published there is no historical context to render."""
     status = read_status(_experiment(tmp_path))
