@@ -22,7 +22,6 @@ from phasesweep.engine.paths import (
     _trials_csv_path,
 )
 from phasesweep.engine.run import TerminalReport
-from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING
 from phasesweep.run_report import Summary, nothing_to_run, summary
 from phasesweep.runtime.terminal import (
     command_line,
@@ -34,51 +33,31 @@ from phasesweep.runtime.terminal import (
 )
 
 
-def config_arguments(config_path: Path, settings: tuple[str, ...]) -> list[str]:
-    """List the arguments that name an experiment's config on a command line, as typed.
+def config_command(
+    subcommand: str, config_path: Path, settings: tuple[str, ...], *options: str
+) -> str:
+    """Build a shell-quoted command that names the config and ``--set`` assignments as typed.
 
+    :param str subcommand: The ``phasesweep`` subcommand.
     :param Path config_path: The config path as typed.
     :param tuple[str, ...] settings: The ``--set`` assignments as typed.
-    :return list[str]: The path, with ``./`` before one that starts with ``-``, then each ``--set``
-        and its assignment, ready for :func:`command_line`.
+    :param str options: Arguments after the assignments.
+    :return str: The command on one line.
     """
-    return [path_word(config_path), *(part for item in settings for part in ("--set", item))]
+    assignments = (part for item in settings for part in ("--set", item))
+    return command_line(subcommand, path_word(config_path), *assignments, *options)
 
 
-def rerun_command(config_path: Path, settings: tuple[str, ...], from_phase: str | None) -> str:
-    """Build the shell-quoted ``phasesweep run`` command that repeats an invocation.
+def stopped_text(command: str, *, step: str, done: str = "") -> str:
+    """Say that a command was stopped by a signal and that rerunning it does ``step``.
 
-    Only what decides which trials run is repeated; ``--verbose`` changes the log alone.
-
-    :param Path config_path: The config path as typed.
-    :param tuple[str, ...] settings: The ``--set`` assignments as typed.
-    :param str | None from_phase: The ``--from-phase`` value, if given.
-    :return str: The command, quoted so it can be pasted into a shell.
+    :param str command: The shell-quoted command that repeats the stopped one.
+    :param str step: What rerunning it does, such as ``resume``.
+    :param str done: What the stop left, appended to ``stopped``, defaults to nothing.
+    :return str: The sentence wrapped to stderr's width, then the command whole on its own line.
     """
-    return command_line(
-        "run",
-        *config_arguments(config_path, settings),
-        *(() if from_phase is None else ("--from-phase", from_phase)),
-    )
-
-
-def resume_hint(config: Experiment, *, command: str, width: int) -> str:
-    """Name the next step after a run was stopped by SIGINT, SIGHUP or SIGTERM.
-
-    :param Experiment config: The config the stopped run was started with.
-    :param str command: The shell-quoted command that repeats the run.
-    :param int width: Terminal columns the sentence wraps to; the command stays on one line.
-    :return str: The sentence, then the command on a line of its own, printed last so the
-        cleanup log above it is not the final word.
-    """
-    if config.persistent:
-        sentence = "phasesweep: stopped. Rerun the same command to resume."
-    else:
-        sentence = (
-            "phasesweep: stopped. Rerun the same command to start over: "
-            f"{STORAGE_NULL_KEEPS_NOTHING}."
-        )
-    return "\n".join([*wrap(sentence, width), command])
+    sentence = f"phasesweep: stopped{done}. Rerun the same command to {step}:"
+    return "\n".join([*wrap(sentence, terminal_width(sys.stderr)), command])
 
 
 #: A file's inode, size, modification time and change time, which a rewrite changes.
@@ -136,7 +115,7 @@ def closing_block(
     :param str | None from_phase: The ``--from-phase`` value, if given.
     :return Summary: The block to print.
     """
-    next_command = command_line("status", *config_arguments(config_path, settings), "--trials")
+    next_command = config_command("status", config_path, settings, "--trials")
     if outcome.replayed_generation_id is not None:
         return nothing_to_run(
             elapsed=elapsed,
@@ -165,7 +144,7 @@ def closing_block(
         written_root=display_path(root),
         written=written,
         next_command=next_command,
-        show_winners_command=command_line("show-winners", *config_arguments(config_path, settings)),
+        show_winners_command=config_command("show-winners", config_path, settings),
         launch_free_generation_id=(
             outcome.generation_id if outcome.published_without_launch else None
         ),
@@ -192,7 +171,7 @@ def echo_sync_step(config: Experiment, config_path: Path, settings: tuple[str, .
     except (OSError, ValueError):
         return
     if pending:
-        command = command_line("sync-tracking", *config_arguments(config_path, settings))
+        command = config_command("sync-tracking", config_path, settings)
         click.echo(f"MLflow: to send what is pending without training, run:\n{command}", err=True)
 
 
@@ -214,7 +193,7 @@ def unsaved_tracking_comment(
     if not count:
         return None
     its = "its" if count == 1 else "their"
-    command = command_line("sync-tracking", *config_arguments(config_path, settings))
+    command = config_command("sync-tracking", config_path, settings)
     return (
         f"# MLflow: {plural(count, 'ended run')} saved none of {its} outcomes, so {its} runs "
         f"may still show RUNNING. Save and send them:\n# {command}"
@@ -235,12 +214,9 @@ def sync_stopped_text(config: Experiment, generation_id: str | None, command: st
     try:
         counts = delivery_counts(config, generation_id, shared=True)
     except (OSError, ValueError) as exc:
-        stopped = f"phasesweep: stopped; what stays pending could not be counted ({exc})."
+        done = f"; pending records could not be counted ({str(exc).rstrip('.')})"
     else:
         if not counts.pending:
             return "phasesweep: stopped with nothing pending."
-        stopped = (
-            f"phasesweep: stopped with {count_text(counts.records, counts.creations)} pending."
-        )
-    sentence = f"{stopped} Rerun the same command to send what is left:"
-    return "\n".join([*wrap(sentence, terminal_width(sys.stderr)), command])
+        done = f" with {count_text(counts.records, counts.creations)} pending"
+    return stopped_text(command, step="send what is left", done=done)

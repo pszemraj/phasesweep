@@ -39,6 +39,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
 )
+from phasesweep.next_steps import sync_stopped_text
 from phasesweep.runtime import shutdown
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.shutdown import (
@@ -54,7 +55,12 @@ from phasesweep.tracking.mlflow import (
     OperationUnavailableError,
 )
 from phasesweep.tracking.session import SYNC_TRACKING_STEP, read_record, tracking_root
-from tests.conftest import addressed_phase_study, invoke_cli_boundary, write_experiment_config
+from tests.conftest import (
+    addressed_phase_study,
+    invoke_cli_boundary,
+    make_experiment,
+    write_experiment_config,
+)
 from tests.tracking_helpers import (
     RunnerKilled,
     _sent,
@@ -1122,6 +1128,24 @@ def test_a_ctrl_c_during_sync_tracking_says_what_stays_pending_and_exits_130(
     assert publication.delivery_status(sweep.experiment) == {"pending": 2, "delivered": 0}
     for blame in ("did not answer", "is not ready", "is pending ("):
         assert blame not in error
+
+
+def test_a_stopped_sync_that_cannot_count_its_records_still_names_the_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable record leaves the count out, in the words the run's closing line uses."""
+
+    def unreadable(*_args: object, **_kwargs: object) -> None:
+        raise OSError("record unreadable.")
+
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(publication, "delivery_counts", unreadable)
+
+    assert sync_stopped_text(make_experiment(), None, "CMD").splitlines() == [
+        "phasesweep: stopped; pending records could not be counted (record unreadable). "
+        "Rerun the same command to send what is left:",
+        "CMD",
+    ]
 
 
 @pytest.mark.integration

@@ -469,10 +469,10 @@ def test_a_stopped_run_ends_with_the_next_step_once(
 
     assert harness.spawned[-1].returncode == 128 + sig
     expected = (
-        "phasesweep: stopped. Rerun the same command to resume."
+        "phasesweep: stopped. Rerun the same command to resume:"
         if persistent
-        else "phasesweep: stopped. Rerun the same command to start over: storage: null keeps "
-        "no completed trials between runs."
+        else "phasesweep: stopped. Rerun the same command to start over (storage: null keeps "
+        "no completed trials between runs):"
     )
     lines = harness.log.read_text().splitlines()
     assert lines[-3] == expected

@@ -32,9 +32,9 @@ from phasesweep.engine.state import (
     InterruptedReruns,
     Winner,
 )
-from phasesweep.errors import UnsafeProcessCleanupError, operator_step
+from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING, UnsafeProcessCleanupError, operator_step
 from phasesweep.evidence.models import RequiredFileGate, WandbExtractor, WandbSummaryRequiredGate
-from phasesweep.next_steps import rerun_command, resume_hint
+from phasesweep.next_steps import config_command, stopped_text
 from phasesweep.run_report import (
     LogLine,
     banner,
@@ -1093,11 +1093,11 @@ def test_the_log_path_comes_last_after_an_operational_error(
 
 
 _RESUME_HINT_AT = {
-    500: ["phasesweep: stopped. Rerun the same command to resume."],
-    80: ["phasesweep: stopped. Rerun the same command to resume."],
+    500: ["phasesweep: stopped. Rerun the same command to resume:"],
+    80: ["phasesweep: stopped. Rerun the same command to resume:"],
     40: [
         "phasesweep: stopped. Rerun the same",
-        "command to resume.",
+        "command to resume:",
     ],
 }
 
@@ -1179,44 +1179,47 @@ def test_the_stop_hint_repeats_the_command_quoted_with_its_settings(
     ]
 
 
+_START_OVER = f"start over ({STORAGE_NULL_KEEPS_NOTHING})"
+
+
 @pytest.mark.parametrize(
-    ("persistent", "width", "expected"),
+    ("step", "width", "expected"),
     [
         pytest.param(
-            True,
+            "resume",
             80,
             [
-                "phasesweep: stopped. Rerun the same command to resume.",
+                "phasesweep: stopped. Rerun the same command to resume:",
                 "phasesweep run sweep.yaml --set optimizer.lr=0.01",
             ],
             id="persistent-80",
         ),
         pytest.param(
-            True,
+            "resume",
             40,
             [
                 "phasesweep: stopped. Rerun the same",
-                "command to resume.",
+                "command to resume:",
                 "phasesweep run sweep.yaml --set optimizer.lr=0.01",
             ],
             id="persistent-40",
         ),
         pytest.param(
-            False,
+            _START_OVER,
             80,
             [
-                "phasesweep: stopped. Rerun the same command to start over: storage: null keeps",
-                "no completed trials between runs.",
+                "phasesweep: stopped. Rerun the same command to start over (storage: null keeps",
+                "no completed trials between runs):",
                 "phasesweep run sweep.yaml --set optimizer.lr=0.01",
             ],
             id="in-memory-80",
         ),
         pytest.param(
-            False,
+            _START_OVER,
             60,
             [
-                "phasesweep: stopped. Rerun the same command to start over:",
-                "storage: null keeps no completed trials between runs.",
+                "phasesweep: stopped. Rerun the same command to start over",
+                "(storage: null keeps no completed trials between runs):",
                 "phasesweep run sweep.yaml --set optimizer.lr=0.01",
             ],
             id="in-memory-60",
@@ -1224,23 +1227,24 @@ def test_the_stop_hint_repeats_the_command_quoted_with_its_settings(
     ],
 )
 def test_the_stop_hint_wraps_its_sentence_and_keeps_the_command_on_one_line(
-    tmp_path: Path, persistent: bool, width: int, expected: list[str]
+    monkeypatch: pytest.MonkeyPatch, step: str, width: int, expected: list[str]
 ) -> None:
     """Both forms wrap the prose to the terminal, and the command line below it is never broken."""
-    config = make_experiment(persistent=tmp_path if persistent else None)
-    command = rerun_command(Path("sweep.yaml"), ("optimizer.lr=0.01",), None)
+    monkeypatch.setenv("COLUMNS", str(width))
+    command = config_command("run", Path("sweep.yaml"), ("optimizer.lr=0.01",))
 
-    assert resume_hint(config, command=command, width=width).splitlines() == expected
+    assert stopped_text(command, step=step).splitlines() == expected
 
 
-def test_the_stop_hint_never_breaks_a_command_wider_than_the_terminal(tmp_path: Path) -> None:
+def test_the_stop_hint_never_breaks_a_command_wider_than_the_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A long config path stays whole on its line at 60 columns, so the line can be pasted."""
+    monkeypatch.setenv("COLUMNS", "60")
     long_path = Path("experiments/a-long-project-name/phasesweep_starter/sweeps/sweep.yaml")
-    command = rerun_command(long_path, (), "depth")
+    command = config_command("run", long_path, (), "--from-phase", "depth")
 
-    lines = resume_hint(
-        make_experiment(persistent=tmp_path), command=command, width=60
-    ).splitlines()
+    lines = stopped_text(command, step="resume").splitlines()
 
     assert lines[-1] == f"phasesweep run {long_path} --from-phase depth"
     assert len(lines[-1]) > 60

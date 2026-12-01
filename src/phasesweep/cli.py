@@ -86,6 +86,7 @@ from phasesweep.engine.status_refusals import (
 )
 from phasesweep.engine.study_policy import _require_launch_target
 from phasesweep.errors import (
+    STORAGE_NULL_KEEPS_NOTHING,
     OperatorAction,
     PhaseSweepError,
     operator_step,
@@ -103,11 +104,10 @@ from phasesweep.mcp.scaffold import scaffold_catalog_text
 from phasesweep.mcp.tool_names import TOOL_NAMES
 from phasesweep.next_steps import (
     closing_block,
-    config_arguments,
+    config_command,
     echo_sync_step,
     output_stamps,
-    rerun_command,
-    resume_hint,
+    stopped_text,
     sync_stopped_text,
     unsaved_tracking_comment,
 )
@@ -742,14 +742,16 @@ def run(
             if exc.published_result_committed:
                 click.echo("phasesweep: stopped after the result was published.", err=True)
             elif not dry_run:
-                click.echo(
-                    resume_hint(
-                        config,
-                        command=rerun_command(config_path, settings, from_phase),
-                        width=terminal_width(sys.stderr),
-                    ),
-                    err=True,
+                command = config_command(
+                    "run",
+                    config_path,
+                    settings,
+                    *(("--from-phase", from_phase) if from_phase else ()),
                 )
+                step = (
+                    "resume" if config.persistent else f"start over ({STORAGE_NULL_KEEPS_NOTHING})"
+                )
+                click.echo(stopped_text(command, step=step), err=True)
             raise
         else:
             if not dry_run and finished:
@@ -855,7 +857,7 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
         "Checked the config alone. A dry run also compares it with the recorded study and "
         "its trials' environment, and checks the trial program on PATH:"
     )
-    dry_run = command_line("run", *config_arguments(config_path, settings), "--dry-run")
+    dry_run = config_command("run", config_path, settings, "--dry-run")
     click.echo("\n".join([*wrap(sentence, terminal_width(sys.stdout)), dry_run]))
 
 
@@ -1315,7 +1317,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     """
     config = _command_config(config_path, settings=settings)
     require_study(config)
-    run_command = rerun_command(config_path, settings, None)
+    run_command = config_command("run", config_path, settings)
     active = _status_run_is_active(config)
     # A live run's own summary run has no record until its closeout, so only an idle read asks.
     unsaved = unsaved_tracking_comment(config, config_path, settings) if active is False else None
@@ -1430,7 +1432,7 @@ def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
     prune_command(
         config,
         str(config_path),
-        command=command_line("prune", *config_arguments(config_path, settings), "--confirm"),
+        command=config_command("prune", config_path, settings, "--confirm"),
         busy=None if confirm else _status_run_is_active(config),
         confirm=confirm,
     )
@@ -1474,9 +1476,10 @@ def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[
         refused_text,
     )
 
-    command = command_line(
+    command = config_command(
         "sync-tracking",
-        *config_arguments(config_path, settings),
+        config_path,
+        settings,
         *(() if generation_id is None else ("--generation", generation_id)),
     )
     tally = DeliveryTally()
@@ -1629,8 +1632,7 @@ def mcp_recover_run(state_dir: Path, run_id: str, confirm: bool) -> None:
             command = command_line(
                 "mcp", "recover-run", "--state-dir", str(state_dir), "--run-id", run_id, "--confirm"
             )
-            sentence = "phasesweep: stopped. Rerun the same command to finish the recovery:"
-            click.echo("\n".join([*wrap(sentence, terminal_width(sys.stderr)), command]), err=True)
+            click.echo(stopped_text(command, step="finish the recovery"), err=True)
             raise
 
 
