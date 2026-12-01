@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 from pathlib import Path
 from typing import Annotated, TypeAlias, TypeGuard
@@ -122,17 +121,6 @@ class _Frozen(BaseModel):
         hide_input_in_errors=True,
         revalidate_instances="always",
     )
-
-
-def _require_finite(label: str, value: float) -> None:
-    """Refuse NaN and infinity.
-
-    :param str label: Name of the value in the error.
-    :param float value: Number to check.
-    :raises ValueError: The value is NaN or infinite.
-    """
-    if not math.isfinite(value):
-        raise ValueError(f"{label} must be finite; got {value!r}.")
 
 
 def check_bounds(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import posixpath
 import re
 from collections.abc import Mapping, Sequence
@@ -25,7 +26,6 @@ from phasesweep.config.common import (
     StrictJsonScalar,
     _Frozen,
     _normalize_http_endpoint,
-    _require_finite,
     check_bounds,
 )
 
@@ -376,8 +376,8 @@ class JsonEqualsGate(_Frozen):
                 f"null); got {type(value).__name__}. Quote YAML dates ('2024-01-01') "
                 "to compare against a JSON string."
             )
-        if isinstance(value, float):
-            _require_finite("json_equals gate value", value)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"json_equals gate value must be finite; got {value!r}.")
         return value
 
 
