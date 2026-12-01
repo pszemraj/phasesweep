@@ -1126,33 +1126,48 @@ class _FinishedTraining(NamedTuple):
     baseline: EvidenceBaseline
 
 
-def _stale_trial_settlement(
-    trial: optuna.trial.FrozenTrial, outcome: _ParsedTrialOutcome | None
-) -> tuple[RecoveredTrialState, _FinishedTraining | None]:
-    """Decide how recovery settles a stale RUNNING trial whose processes are gone.
+class _StaleSettlement(NamedTuple):
+    """How a trial whose processes are gone settles."""
 
-    :param optuna.trial.FrozenTrial trial: The trial, with the attributes its launch recorded.
+    state: RecoveredTrialState
+    finished: _FinishedTraining | None
+    failure: str | None
+
+
+def _stale_trial_settlement(
+    trial: optuna.trial.FrozenTrial | optuna.Trial, outcome: _ParsedTrialOutcome | None
+) -> _StaleSettlement:
+    """Decide how a RUNNING trial whose processes are gone settles, in recovery or a live shutdown.
+
+    :param optuna.trial.FrozenTrial | optuna.Trial trial: The trial, with the attributes its
+        launch recorded.
     :param _ParsedTrialOutcome | None outcome: Its unique committed outcome, if any.
-    :return tuple[RecoveredTrialState, _FinishedTraining | None]: The state, and the finished
-        training recovery extracts when the trial recorded no outcome.
+    :return _StaleSettlement: The state; the finished training to extract and the trainer's
+        failure reason, when the trial recorded no outcome.
     """
     from phasesweep.engine.trial import _trainer_failure_reason
     from phasesweep.evidence.baseline import read_evidence_baseline
 
     if outcome is not None:
         if outcome.metric is not None:
-            return "EVIDENCE_PENDING", None
-        return ("INTERRUPTED" if outcome.outcome == "interrupted" else "FAIL"), None
+            return _StaleSettlement("EVIDENCE_PENDING", None, None)
+        state: RecoveredTrialState = "INTERRUPTED" if outcome.outcome == "interrupted" else "FAIL"
+        return _StaleSettlement(state, None, None)
+    interrupted = _StaleSettlement("INTERRUPTED", None, None)
+    try:
+        attempt_dir = _trial_attempt_dir(trial)
+    except ValueError:
+        return interrupted
+    if attempt_dir is None:
+        return interrupted
     try:
         lifecycle = _trial_lifecycle(trial)
     except ValueError:
-        return "INTERRUPTED", None
-    attempt_dir = _trial_attempt_dir(trial)
-    if attempt_dir is None:
-        return "INTERRUPTED", None
+        # The ledger's exit attributes, when the trial recorded them, still decide.
+        lifecycle = None
     trial_dir = _recorded_trial_dir(trial)
     generation_id = trial.user_attrs.get(GENERATION_ID_ATTR)
-    trainer_duration = None if lifecycle is None else _completed_trainer_duration(trial, lifecycle)
+    trainer_duration = _completed_trainer_duration(trial, lifecycle)
     if (
         trainer_duration is not None
         and trial_dir is not None
@@ -1167,10 +1182,9 @@ def _stale_trial_settlement(
             log.warning("Attempt %s cannot be recovered as finished: %s", attempt_dir.name, exc)
         else:
             finished = _FinishedTraining(generation_id, trial_dir, trainer_duration, baseline)
-            return "EVIDENCE_PENDING", finished
-    if _trainer_failure_reason(trial, lifecycle, attempt_dir) is not None:
-        return "FAIL", None
-    return "INTERRUPTED", None
+            return _StaleSettlement("EVIDENCE_PENDING", finished, None)
+    failure = _trainer_failure_reason(trial, lifecycle, attempt_dir)
+    return interrupted if failure is None else _StaleSettlement("FAIL", None, failure)
 
 
 def _recover_completed_trial(
@@ -1401,7 +1415,7 @@ def _fail_stale_running_trial(
         raise
     except Exception as exc:
         raise _settlement_error(study, trial, "read its recorded outcome", exc) from exc
-    state, finished = _stale_trial_settlement(trial, outcome)
+    state, finished, _ = _stale_trial_settlement(trial, outcome)
     if outcome is not None and outcome.metric is not None:
         from phasesweep.engine.evidence import _EvidenceVerification
 

@@ -9,12 +9,14 @@ import subprocess
 import time
 from pathlib import Path
 
+import optuna
 import pytest
 from optuna.trial import FrozenTrial
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.engine import phase as phase_module
+from phasesweep.engine.attempts import _stale_trial_settlement
 from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.paths import _run_log_path
@@ -23,18 +25,23 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     DURATION_ATTR,
     TRIAL_OUTCOME_ATTR,
+    RecoveredTrialState,
     _parsed_trial_outcome,
     _trial_attempt_dir,
 )
 from phasesweep.engine.study_policy import _load_phase_policy_state, _record_reruns
+from phasesweep.engine.trial import TrialExecutionError
 from phasesweep.errors import PhaseSweepError
+from phasesweep.evidence.baseline import EVIDENCE_BASELINE_FILE
 from phasesweep.runtime.process import (
+    ATTEMPT_LIFECYCLE_FILE,
     AttemptEnd,
     read_attempt_lifecycle,
     run_supervised,
     write_attempt_lifecycle,
 )
 from phasesweep.runtime.reaper import read_proc_starttime
+from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from tests.conftest import (
     make_experiment,
     phase_study,
@@ -160,6 +167,103 @@ def test_a_shutdown_interrupts_only_a_trainer_phasesweep_stopped(
         run_experiment(experiment)
     (trial,) = phase_trials(experiment)
     assert _outcome(trial) == (state, cause)
+
+
+_FINISHED = """
+import sys
+open(sys.argv[-1], "w").close()
+print("x=0.5")
+"""
+_FAILED = """
+import sys
+open(sys.argv[-1], "w").close()
+sys.exit(1)
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "damaged", "verdict"),
+    [
+        pytest.param(_FINISHED, None, "EVIDENCE_PENDING", id="finished-with-baseline"),
+        pytest.param(
+            _FINISHED, EVIDENCE_BASELINE_FILE, "INTERRUPTED", id="finished-without-baseline"
+        ),
+        pytest.param(
+            _FINISHED,
+            ATTEMPT_LIFECYCLE_FILE,
+            "EVIDENCE_PENDING",
+            id="finished-with-an-unreadable-lifecycle",
+        ),
+        pytest.param(_FAILED, None, "FAIL", id="failed"),
+        pytest.param(_FAILED, ATTEMPT_LIFECYCLE_FILE, "FAIL", id="failed-unreadable-lifecycle"),
+        pytest.param(
+            """
+            import os, signal, sys, time
+            open(sys.argv[-1], "w").close()
+            os.kill(os.getppid(), signal.SIGTERM)
+            time.sleep(30)
+            """,
+            None,
+            "INTERRUPTED",
+            id="killed-by-its-guardian",
+        ),
+        pytest.param(
+            """
+            import os, signal, sys
+            open(sys.argv[-1], "w").close()
+            os.kill(os.getpid(), signal.SIGKILL)
+            """,
+            None,
+            "FAIL",
+            id="killed-by-another-sender",
+        ),
+    ],
+)
+def test_a_shutdown_after_the_trainer_exits_settles_the_trial_as_recovery_would(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    body: str,
+    damaged: str | None,
+    verdict: RecoveredTrialState,
+) -> None:
+    """The live verdict on a trial whose trainer exited during a shutdown is the stale-trial settlement of the same records: pending only with a finished trainer and its baseline, and the ledger's exit attributes decide when the lifecycle record is unreadable."""
+    started = tmp_path / "started"
+    experiment = _exec_trainer(tmp_path, body, n_trials=1, max_consecutive_failures=5)
+    experiment = experiment.model_copy(
+        update={"trial_command": f"{experiment.trial_command} {started}"}
+    )
+
+    def servicing() -> int | None:
+        if not started.exists():
+            return None
+        if damaged is not None:
+            for record in tmp_path.rglob(damaged):
+                record.write_text("{")
+        return signal.SIGINT
+
+    monkeypatch.setattr(phase_module, "servicing_shutdown_signal", servicing)
+    execute = phase_module._execute_objective
+    verdicts: list[tuple[RecoveredTrialState, RecoveredTrialState]] = []
+
+    def record_verdicts(run: phase_module._PhaseExecution, trial: optuna.Trial) -> float:
+        try:
+            return execute(run, trial)
+        except (PhaseSweepShutdown, TrialExecutionError) as exc:
+            live: RecoveredTrialState = (
+                "EVIDENCE_PENDING"
+                if isinstance(exc, PhaseSweepShutdown)
+                else "INTERRUPTED"
+                if isinstance(exc, phase_module._InterruptedTrialError)
+                else "FAIL"
+            )
+            recorded = run.study._storage.get_trial(trial._trial_id)
+            verdicts.append((live, _stale_trial_settlement(recorded, None).state))
+            raise
+
+    monkeypatch.setattr(phase_module, "_execute_objective", record_verdicts)
+    with pytest.raises((PhaseSweepShutdown, RuntimeError, PhaseSweepError)):
+        run_experiment(experiment)
+    assert verdicts == [(verdict, verdict)]
 
 
 @pytest.mark.integration

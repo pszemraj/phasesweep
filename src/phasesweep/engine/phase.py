@@ -22,6 +22,7 @@ from phasesweep.engine.attempts import (
     _cleanup_recovered_trial_numbers,
     _register_active_attempt,
     _retire_active_attempt,
+    _stale_trial_settlement,
     _trial_requires_cleanup_recovery,
 )
 from phasesweep.engine.bounds import bound_violations
@@ -879,25 +880,21 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         trial.set_user_attr(RETURN_CODE_ATTR, executed.process.return_code)
 
     def check_shutdown_after_trainer_exit() -> None:
-        """Raise for a shutdown being serviced after the trainer exited.
+        """Raise the stale-trial settlement of a trial whose trainer exited during a shutdown.
 
-        :raises PhaseSweepShutdown: Shutdown prevents extraction of a successful trainer's result.
-        :raises _InterruptedTrialError: Shutdown stopped the trainer before it finished.
+        :raises PhaseSweepShutdown: The finished training is left for recovery to extract.
+        :raises _InterruptedTrialError: The trial owes a rerun.
         :raises TrialExecutionError: The trainer failed by itself before the shutdown.
         """
         signum = servicing_shutdown_signal()
         if signum is None:
             return
-        if _completed_trainer_duration(trial, None) is not None:
+        settlement = _stale_trial_settlement(trial, None)
+        if settlement.state == "EVIDENCE_PENDING":
             raise PhaseSweepShutdown(signum, ShutdownCleanupReport(signum, True, ()))
-        try:
-            lifecycle = _trial_lifecycle(trial)
-        except ValueError:
-            lifecycle = None
-        reason = _trainer_failure_reason(trial, lifecycle, attempt_dir)
-        if reason is None:
+        if settlement.failure is None:
             raise _InterruptedTrialError(interruption_cause(signum))
-        raise TrialExecutionError(reason)
+        raise TrialExecutionError(settlement.failure)
 
     check_shutdown_after_trainer_exit()
     if not executed.process.timed_out:

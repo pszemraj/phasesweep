@@ -728,7 +728,7 @@ def phase_trial_stats(
                 trial_number=trial.number,
                 generation_id=generation_id if isinstance(generation_id, str) else None,
                 attempt_id=attempt_id if isinstance(attempt_id, str) else None,
-                recovers_as=_stale_trial_settlement(trial, outcomes.get(trial.number))[0],
+                recovers_as=_stale_trial_settlement(trial, outcomes.get(trial.number)).state,
             )
         )
     producers = producing_attempts(studies)

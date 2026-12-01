@@ -82,7 +82,7 @@ def project_stale_trials(
         outcomes = _unique_trial_outcomes(mirror.study_name, mirror.get_trials(deepcopy=False))
         for trial in mirror.get_trials(deepcopy=False, states=(_RUNNING,)):
             outcome = outcomes.get(trial.number)
-            predicted, _ = _stale_trial_settlement(trial, outcome)
+            predicted = _stale_trial_settlement(trial, outcome).state
             environment = _trial_environment(mirror, trial)
             if environment is not None and environment != trial.user_attrs.get(
                 TRAINER_ENV_DIGEST_ATTR

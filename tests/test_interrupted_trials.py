@@ -180,7 +180,7 @@ def test_stale_recovery_records_interrupted_unless_the_objective_recorded_a_fail
     _finished(study, 1, "failure")
     _finished(study, 2, "failure")
     trial = _running_trial(study, deepcopy(recorded))
-    predicted, _ = _stale_trial_settlement(trial, _parsed_trial_outcome(recorded))
+    predicted = _stale_trial_settlement(trial, _parsed_trial_outcome(recorded)).state
     expected = (
         recorded if recorded is not None else trial_outcome(3, "interrupted", cause=_STALE_CAUSE)
     )
@@ -1096,7 +1096,7 @@ else:
                 assert (
                     _stale_trial_settlement(
                         trial, _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                    )[0]
+                    ).state
                     == "EVIDENCE_PENDING"
                 )
                 with pytest.raises(
@@ -1200,7 +1200,7 @@ else:
                 assert pending.state.name == "RUNNING"
                 assert _stale_trial_settlement(
                     pending, _parsed_trial_outcome(pending.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                )[0] == ("INTERRUPTED")
+                ).state == ("INTERRUPTED")
                 assert _cause(pending) == _STALE_CAUSE
                 assert reaper._supervisor.group_alive(orphan_identity.pgid) is (
                     recovery_stage == "interrupt-intent"
@@ -1313,7 +1313,7 @@ def _assert_evidence_pending(experiment: Experiment, trial: optuna.trial.FrozenT
     assert FAILURE_REASON_ATTR not in trial.user_attrs
     assert TRIAL_OUTCOME_ATTR not in trial.user_attrs
     assert (_attempts_dir(experiment) / f"{trial.user_attrs[ATTEMPT_ID_ATTR]}.json").is_file()
-    assert _stale_trial_settlement(trial, None)[0] == "EVIDENCE_PENDING"
+    assert _stale_trial_settlement(trial, None).state == "EVIDENCE_PENDING"
 
 
 def _assert_restored_tracker_keeps_training(
