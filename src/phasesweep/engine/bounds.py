@@ -21,7 +21,7 @@ from phasesweep.engine.state import (
     _parsed_trial_outcome,
     constraint_attr,
 )
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, float_or_none
 
 
 def selection_bounds(metric: Metric, constraints: Iterable[Constraint]) -> JsonObject:
@@ -95,15 +95,12 @@ def recorded_constraints(
     :return dict[str, float]: Each configured constraint's recorded numeric value by name; a
         constraint without one, or with an integer no float can hold, is absent.
     """
-    values: dict[str, float] = {}
-    for constraint in experiment.constraints:
-        raw = trial.user_attrs.get(constraint_attr(constraint.name))
-        if isinstance(raw, int | float) and not isinstance(raw, bool):
-            try:
-                values[constraint.name] = float(raw)
-            except OverflowError:
-                continue
-    return values
+    return {
+        constraint.name: value
+        for constraint in experiment.constraints
+        if (value := float_or_none(trial.user_attrs.get(constraint_attr(constraint.name))))
+        is not None
+    }
 
 
 def trial_bound_violations(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> list[str]:
