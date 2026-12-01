@@ -82,15 +82,8 @@ if TYPE_CHECKING:
 report = logging.getLogger(REPORT_LOGGER)
 
 
-# Audit artifacts every launched attempt writes into its own trial directory
-# before the trainer starts, so their absence is proof the directory is no
-# longer the one that attempt produced.
 def _selection_candidate_identity(trial: optuna.trial.FrozenTrial) -> tuple[str, str] | None:
-    """Return execution identity for COMPLETE, finite trials with nonempty ids.
-
-    Selection additionally applies the current metric and constraint bounds. Evidence
-    preflight excludes that mutable filter, preserving evidence for trials that may become
-    eligible after a bounds edit. Ineligible trials cannot affect winner selection.
+    """Return the attempt identity of a COMPLETE trial with a finite value, ignoring bounds.
 
     :param optuna.trial.FrozenTrial trial: Persisted trial to classify.
     :return tuple[str, str] | None: ``(generation_id, attempt_id)`` for a
@@ -204,10 +197,7 @@ def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, set[_Shar
 def _preserve_shared_measurements(
     trial_dir: Path, measurements: Collection[_SharedMeasurement]
 ) -> None:
-    """Retain exact measured files before a later trainer writes in their directory.
-
-    A successful rename publishes only complete, digest-matching bytes. A file already changed
-    in the trainer directory cannot be saved as this attempt's evidence.
+    """Copy measured files that still match their digest into their attempts' retained evidence.
 
     :param Path trial_dir: Directory the trainer will reuse.
     :param Collection[_SharedMeasurement] measurements: Measurements at risk from writes here.
@@ -416,19 +406,13 @@ def _verify_objective_source_evidence(
     subject: str,
     verify_digest: bool,
 ) -> None:
-    """Verify the retained local source or the frozen remote capture.
+    """Verify an objective's recorded source file, or validate its remote capture offline.
 
-    Local records name a file found where extraction read it, through
-    :func:`phasesweep.evidence.evaluation.resolve_evidence_file`. Remote records are validated
-    without contacting the service again.
-
-    :param Path trial_dir: Structurally translated directory for the trial.
-    :param Path attempt_dir: The producing attempt's directory, holding its captured streams.
+    :param Path trial_dir: The trial directory.
+    :param Path attempt_dir: The producing attempt's directory.
     :param Mapping[str, object] | None provenance: Parsed objective provenance.
-    :param str subject: Caller-built label naming the study, phase, and trial.
-    :param bool verify_digest: Also re-hash the source and compare it against
-        the recorded ``sha256``. Reserved for the winner (see
-        :func:`_verify_winner_evidence`).
+    :param str subject: Trial label for a refusal.
+    :param bool verify_digest: Also hash the source file.
     :raises TrialEvidenceMissingError: The record is absent or malformed, or
         its file source is missing, unreadable, outside the attempt, or no longer the
         recorded bytes.
@@ -628,13 +612,9 @@ def _verify_trial_evidence_dir(
     metric_value: float,
     constraints: Mapping[str, object],
 ) -> None:
-    """Require a trial's translated directories and its recorded artifacts.
+    """Require a trial's directories, recorded artifacts and evidence to match its record.
 
-    The trainer input and objective source live in the trial directory; the lifecycle
-    record and audit artifacts in the attempt's directory beside it. MLflow metadata
-    stays in the producing generation's tracking directory. A lifecycle record must
-    belong to the attempt. Its state is not constrained: writing
-    ``exited`` is best-effort, so completed trials may retain ``launching``.
+    A lifecycle record's state is not checked: completed trials may still read ``launching``.
 
     :param Path trial_dir: Translated trial directory the attempt ran in.
     :param str subject: Caller-built label naming the study, phase, and trial.
@@ -842,14 +822,8 @@ def _selection_evidence(
 ) -> tuple[int, ...]:
     """Verify the evidence of every trial that could win a phase's selection.
 
-    Check selection eligibility through :func:`_selection_candidate_identity`. A candidate
-    whose whole trial directory is gone, by the rule a rerun uses to open a fresh one
-    (:func:`phasesweep.engine.trial_dirs._unavailable_trial_directory`), keeps its recorded
-    value and its place in the ranking: that value was verified when it was measured, and
-    deleting a finished trial's directory is how an operator frees disk. Only the trial the
-    ranking selects needs its directory, because a published winner names it and selection
-    digest-verifies it (:func:`_verify_winner_evidence`). Every other candidate's generated
-    input is content-verified and its objective source's existence and recorded size checked.
+    A candidate whose directory is gone keeps its recorded value and rank; only the trial
+    the ranking selects must still have its directory.
 
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Phase phase: The phase the study belongs to.
@@ -945,10 +919,7 @@ def _validate_selection_evidence(
     experiment: Experiment,
     studies: Mapping[str, optuna.Study],
 ) -> None:
-    """Require on-disk evidence for the trials that could win, and note pruned ones.
-
-    Each phase's candidates are judged by :func:`_selection_evidence`. A phase with
-    candidates whose directory is gone logs one line naming them.
+    """Require on-disk evidence for the trials that could win, logging pruned ones per phase.
 
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Mapping[str, optuna.Study] studies: Phase studies a run would select from, keyed by
@@ -969,9 +940,6 @@ def _verify_winner_evidence(
     winner: SelectedTrial | Winner,
 ) -> None:
     """Digest-verify a selected or carried winner against each member's own evidence.
-
-    Carried winners use their recorded source phase without loading its study.
-    Scalar winners require only their source trial; repeat winners require every member.
 
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Phase phase: Phase whose winner is selected or carried into the publication.
