@@ -56,11 +56,7 @@ def project_stale_trials(
     *,
     assume_pending_failures: bool = False,
 ) -> RecoveryProjection:
-    """Settle predictable stale rows before planning across a phase's sibling studies.
-
-    Copy the whole phase into one storage so evidence can still find a row's producing study.
-    Awaiting evidence makes the launch plan unknown. Validation alone may assume those reads
-    fail to find the highest possible retry ceiling.
+    """Settle predictable stale rows in an in-memory copy of a phase's sibling studies before planning.
 
     :param Experiment experiment: Current configuration supplying the artifact root.
     :param str phase_name: Phase whose studies a launch recovers.
@@ -123,8 +119,6 @@ def _recover_study_trials(
     recovered_attempts: dict[str, _AttemptRecord] | None = None,
 ) -> tuple[int, int]:
     """Confirm cleanup of a study's cleanup-uncertain terminal trials and settle its stale RUNNING ones.
-
-    Inspection (``confirm`` false) validates evidence without signalling or writing.
 
     :param optuna.Study study: Study being recovered.
     :param Experiment experiment: Recovery invocation supplying the artifact root.
