@@ -17,8 +17,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypedDict, get_args
 
+from optuna.trial import TrialState
+
 from phasesweep.engine.paths import _valid_trial_dir_name
-from phasesweep.engine.state import PhaseIdentityRecord, _validate_observed_block
+from phasesweep.engine.state import (
+    PhaseIdentityRecord,
+    _unreplaced_attempts,
+    _validate_observed_block,
+)
 from phasesweep.runtime.json import JsonObject, json_object, nonempty_text
 
 if TYPE_CHECKING:
@@ -371,6 +377,27 @@ def group_labels_for(trials: Sequence[FrozenTrial], axis: RepeatAxis | None) -> 
     for number, key in keyed.items():
         last[key] = max(last.get(key, number), number)
     return {number: last[key] for number, key in keyed.items()}
+
+
+def standing_repeat_attempts(trials: Sequence[FrozenTrial]) -> list[FrozenTrial]:
+    """Choose one reading's representative per draw for repeat ranking and reporting.
+
+    A measurement recovered by a re-read still stands when a later retry did not measure.
+    When several attempts measured a draw, the last measurement stands.
+
+    :param Sequence[FrozenTrial] trials: One study's trials in trial-number order.
+    :return list[FrozenTrial]: One representative per draw with a non-interrupted attempt.
+    """
+    from phasesweep.engine.optuna import _draw_positions
+
+    positions = _draw_positions(trials)
+    standing = {
+        positions[trial.number]: trial for trial in _unreplaced_attempts(trials, interrupted=False)
+    }
+    for trial in trials:
+        if trial.state == TrialState.COMPLETE:
+            standing[positions[trial.number]] = trial
+    return list(standing.values())
 
 
 def configuration_slot(

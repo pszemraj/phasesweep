@@ -15,7 +15,6 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _attempt_process_resolution
 from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_name
-from phasesweep.engine.optuna import _draw_positions
 from phasesweep.engine.paths import (
     _attempt_dir,
     _phase_dir,
@@ -35,7 +34,6 @@ from phasesweep.engine.state import (
     _recorded_trial_dir,
     _required_trial_dir,
     _trial_lifecycle,
-    _unreplaced_attempts,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import EvidenceBaseline, read_evidence_baseline
@@ -429,25 +427,6 @@ def earlier_directory_launches(
     attempts = producing_attempts(studies)
     launches = directory_launches(attempts, directory=directory)
     return directory_history(launches, directory, trials, trial, attempts).earlier
-
-
-def standing_repeat_attempts(trials: Sequence[FrozenTrial]) -> list[FrozenTrial]:
-    """Choose one reading's representative per draw for repeat ranking and reporting.
-
-    A measurement recovered by a re-read still stands when a later retry did not measure.
-    When several attempts measured a draw, the last measurement stands.
-
-    :param Sequence[FrozenTrial] trials: One study's trials in trial-number order.
-    :return list[FrozenTrial]: One representative per draw with a non-interrupted attempt.
-    """
-    positions = _draw_positions(trials)
-    standing = {
-        positions[trial.number]: trial for trial in _unreplaced_attempts(trials, interrupted=False)
-    }
-    for trial in trials:
-        if trial.state == TrialState.COMPLETE:
-            standing[positions[trial.number]] = trial
-    return list(standing.values())
 
 
 def _rerun_chain(

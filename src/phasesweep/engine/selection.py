@@ -54,6 +54,7 @@ from phasesweep.engine.repeats import (
     noise_band,
     observed_means,
     ranked_group,
+    standing_repeat_attempts,
     tie_group_comparisons,
 )
 from phasesweep.engine.state import (
@@ -84,7 +85,6 @@ from phasesweep.engine.trial_dirs import (
     directory_history,
     directory_launches,
     producing_attempts,
-    standing_repeat_attempts,
 )
 from phasesweep.errors import (
     REJUDGE_BOUNDS_STEP,

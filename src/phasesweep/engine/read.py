@@ -83,6 +83,7 @@ from phasesweep.engine.repeats import (
     group_labels_for,
     ranked_group,
     repeat_axis,
+    standing_repeat_attempts,
     tie_group_comparisons,
 )
 from phasesweep.engine.reread import PendingRereadNotice
@@ -118,7 +119,6 @@ from phasesweep.engine.status_refusals import (
 from phasesweep.engine.trial_dirs import (
     producing_attempts,
     reused_checkpoint_warnings,
-    standing_repeat_attempts,
 )
 from phasesweep.errors import (
     OperatorAction,
