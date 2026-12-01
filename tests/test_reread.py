@@ -120,7 +120,7 @@ def _stop_after_adopted_rows(rows: int) -> Callable[..., None]:
         step: reread_ops.Adopt,
         *,
         launch_follows: bool,
-        deadline: float | None,
+        deadline: reread_ops.Deadline | None,
     ) -> None:
         write(experiment, phase, study, step, launch_follows=launch_follows, deadline=deadline)
         if len(study.get_trials(deepcopy=False)) == rows:
