@@ -15,7 +15,7 @@ from phasesweep.evidence.models import (
     WandbSummaryRequiredGate,
 )
 from phasesweep.formats import MLFLOW_QUERY_REVISION
-from phasesweep.runtime.json import dump_json, json_map, json_object
+from phasesweep.runtime.json import dump_json, json_float, json_map, json_object
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
@@ -117,13 +117,11 @@ def select_observation(
         if any(record.get(k) is not None for k in ("model_id", "dataset_name", "dataset_digest")):
             raise ValueError("Model/dataset-scoped MLflow metrics are unsupported.")
         step, timestamp = history_position(record)
-        value = record.get("value")
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            raise ValueError("MLflow metric values must be numbers, not booleans.")
+        number = json_float(record.get("value"), label=spec.metric_key)
         position = (step, timestamp)
-        if position in points and points[position]["value"] != value:
+        if position in points and points[position]["value"] != number:
             raise ValueError("MLflow history has conflicting values at the same step/timestamp.")
-        points[position] = {"value": float(value), "step": step, "timestamp": timestamp}
+        points[position] = {"value": number, "step": step, "timestamp": timestamp}
     candidates = list(points.values())
     if spec.select == "step":
         candidates = [p for p in candidates if p["step"] == spec.step]

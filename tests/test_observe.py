@@ -256,10 +256,10 @@ def test_winner_without_observations_publishes_an_empty_map(tmp_path: Path) -> N
         pytest.param(None, "observed must be a mapping", id="absent"),
         pytest.param([1.0], "observed must be a mapping", id="not-a-mapping"),
         pytest.param({"": 1.0}, "must be a nonempty string", id="blank-name"),
-        pytest.param({"peak": "7"}, "must be a number", id="not-a-number"),
-        pytest.param({"peak": True}, "must be a number", id="boolean"),
-        pytest.param({"peak": float("nan")}, "must be finite", id="not-finite"),
-        pytest.param({"peak": 10**400}, "must be finite", id="overflow"),
+        pytest.param({"peak": "7"}, "'peak' is not a finite number", id="not-a-number"),
+        pytest.param({"peak": True}, "'peak' is not a finite number", id="boolean"),
+        pytest.param({"peak": float("nan")}, "'peak' is not a finite number", id="not-finite"),
+        pytest.param({"peak": 10**400}, "'peak' is not a finite number", id="overflow"),
     ],
 )
 def test_manifest_rejects_a_malformed_observed_block(

@@ -115,6 +115,20 @@ def float_or_none(value: object) -> float | None:
         return None
 
 
+def finite_number(value: object, *, label: str) -> float:
+    """Require a non-boolean number that is finite as a float.
+
+    :param object value: Candidate number.
+    :param str label: What the value is, for the message.
+    :raises ValueError: ``value`` is a boolean, not a number, non-finite or too large for a float.
+    :return float: The value as a float.
+    """
+    number = float_or_none(value)
+    if number is None or not math.isfinite(number):
+        raise ValueError(f"{label} is not a finite number")
+    return number
+
+
 def json_float(value: object, *, label: str) -> float:
     """Require what :func:`float_or_none` reads as a number.
 
@@ -214,14 +228,10 @@ def json_map(value: object, *kinds: type[T]) -> dict[str, T] | None:
     :param type[T] kinds: Accepted value types.
     :return dict[str, T] | None: The copy, or None for another shape.
     """
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
         return None
-    narrowed: dict[str, T] = {}
-    for key, item in value.items():
-        if not isinstance(key, str) or isinstance(item, bool) or not isinstance(item, kinds):
-            return None
-        narrowed[key] = item
-    return narrowed
+    items = json_list(list(value.values()), *kinds)
+    return None if items is None else dict(zip(value, items, strict=True))
 
 
 def json_list(value: object, *kinds: type[T]) -> list[T] | None:

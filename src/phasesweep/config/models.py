@@ -71,7 +71,7 @@ from phasesweep.runtime.files import (
     journal_file_path,
     local_storage_url,
 )
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, float_or_none
 from phasesweep.runtime.terminal import ReportFields
 from phasesweep.tracking.models import MlflowSettings
 
@@ -706,10 +706,7 @@ class Phase(_Frozen):
         parameter = self.search_space.get(self.cost_key)
         if parameter is None or (
             isinstance(parameter, CategoricalParam)
-            and not all(
-                isinstance(value, int | float) and not isinstance(value, bool)
-                for value in parameter.choices
-            )
+            and not all(float_or_none(value) is not None for value in parameter.choices)
         ):
             raise ValueError(
                 f"cost_key {self.cost_key!r} must name a numeric search_space parameter "

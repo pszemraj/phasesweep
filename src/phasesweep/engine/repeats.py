@@ -18,7 +18,7 @@ from phasesweep.engine.state import (
     _unreplaced_attempts,
     _validate_observed_block,
 )
-from phasesweep.runtime.json import JsonObject, float_or_none, json_object, nonempty_text
+from phasesweep.runtime.json import JsonObject, finite_number, json_object, nonempty_text
 
 if TYPE_CHECKING:
     from optuna.trial import FrozenTrial
@@ -514,20 +514,6 @@ def observed_means(members: Sequence[Mapping[str, float]]) -> dict[str, float]:
     }
 
 
-def _finite_number(value: object, *, label: str) -> float:
-    """Validate a finite JSON number.
-
-    :param object value: Parsed value.
-    :param str label: Field name for the diagnostic.
-    :raises ValueError: The value is not representable as a finite float.
-    :return float: The value as a float.
-    """
-    number = float_or_none(value)
-    if number is None or not math.isfinite(number):
-        raise ValueError(f"repeats {label} is not a finite number")
-    return number
-
-
 def _validate_member(data: object) -> RepeatMember:
     """Validate one member record of a ``repeats`` block.
 
@@ -559,15 +545,15 @@ def _validate_member(data: object) -> RepeatMember:
     return {
         "trial_number": number,
         "repeat": repeat,
-        "metric": _finite_number(data["metric"], label="member metric"),
+        "metric": finite_number(data["metric"], label="repeats member metric"),
         "generation_id": nonempty_text(data["generation_id"], label="repeats member generation_id"),
         "attempt_id": nonempty_text(data["attempt_id"], label="repeats member attempt_id"),
         "trial_dir": _parse_trial_dir_name(data["trial_dir"], label="repeats member trial_dir")[0],
         "objective_provenance": provenance,
         "trainer_input": trainer_input,
         "constraints": {
-            nonempty_text(name, label="repeats member constraint name"): _finite_number(
-                value, label="member constraint value"
+            nonempty_text(name, label="repeats member constraint name"): finite_number(
+                value, label="repeats member constraint value"
             )
             for name, value in constraints.items()
         },

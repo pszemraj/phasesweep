@@ -17,7 +17,13 @@ from phasesweep.formats import (
     STUDY_SCHEMA_VERSION,
     TRIAL_OUTCOME_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, finite_nonnegative, float_or_none, json_object
+from phasesweep.runtime.json import (
+    JsonObject,
+    finite_nonnegative,
+    finite_number,
+    float_or_none,
+    json_object,
+)
 
 if TYPE_CHECKING:
     from optuna import Study
@@ -403,12 +409,7 @@ def _validate_observed_block(value: object) -> dict[str, float]:
     for name, number in value.items():
         if not isinstance(name, str) or not name:
             raise ValueError(f"observed name {name!r} must be a nonempty string")
-        if isinstance(number, bool) or not isinstance(number, int | float):
-            raise ValueError(f"observed value for {name!r} must be a number")
-        finite = float_or_none(number)
-        if finite is None or not math.isfinite(finite):
-            raise ValueError(f"observed value for {name!r} must be finite")
-        observed[name] = finite
+        observed[name] = finite_number(number, label=f"observed value for {name!r}")
     return observed
 
 

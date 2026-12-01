@@ -555,6 +555,20 @@ def test_cost_advisory_uses_the_pooled_standard_error_and_keeps_the_winner(
         )
 
 
+@pytest.mark.parametrize("choice", [True, "8", 10**400], ids=["boolean", "text", "overflow"])
+def test_cost_key_refuses_a_choice_the_advisory_cannot_compare(choice: object) -> None:
+    """Every choice of a categorical cost_key must be a number a float can hold."""
+    with pytest.raises(ValueError, match="must name a numeric search_space parameter"):
+        Phase(
+            name="epochs",
+            n_trials=4,
+            repeats=Repeats(key="seed", values=[1, 2]),
+            cost_key="epochs",
+            sampler=Sampler(type="grid"),
+            search_space={"epochs": CategoricalParam(type="categorical", choices=[8, choice])},
+        )
+
+
 @pytest.mark.parametrize("maximize", [False, True])
 def test_cost_advisory_breaks_cost_ties_by_objective_then_trial_order(maximize: bool) -> None:
     """Equally cheap alternatives prefer better objectives before their trial numbers."""

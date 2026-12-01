@@ -95,6 +95,7 @@ def test_tie_earliest_position(selection):
         [{"value": float("nan"), "step": 0, "timestamp": 1}],
         [{"value": 1, "step": 0, "timestamp": 1}, {"value": 2, "step": 0, "timestamp": 1}],
         [{"value": 1, "step": -1, "timestamp": 1}],
+        [{"value": 10**400, "step": 0, "timestamp": 1}],
     ],
 )
 def test_invalid_history(history):

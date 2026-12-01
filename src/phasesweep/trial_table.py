@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeGuard
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, sampler_search_space
@@ -24,7 +23,13 @@ from phasesweep.engine.read import (
 from phasesweep.engine.state import OBSERVED_PREFIX
 from phasesweep.next_steps import refusal_lines
 from phasesweep.run_report import INTERRUPTED_LABEL, duration_text, interrupted_clause
-from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_required
+from phasesweep.runtime.json import (
+    JsonObject,
+    JsonValue,
+    float_or_none,
+    json_object,
+    json_required,
+)
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -50,24 +55,14 @@ class _Column:
     numeric: bool
 
 
-def _is_number(value: JsonValue) -> TypeGuard[int | float]:
-    """Say whether a JSON value is an int or a float, booleans excluded.
-
-    :param JsonValue value: Value to test.
-    :return TypeGuard[int | float]: ``True`` for an int or float.
-    """
-    return isinstance(value, int | float) and not isinstance(value, bool)
-
-
 def _number_text(value: JsonValue) -> str:
     """Format a measured value to six significant digits, ``-`` when there is none.
 
     :param JsonValue value: The row's value, ``None`` when no number was recorded.
     :return str: Terminal text for the cell.
     """
-    if not _is_number(value):
-        return "-"
-    return objective_text(float(value))
+    number = float_or_none(value)
+    return "-" if number is None else objective_text(number)
 
 
 def _optional_text(value: JsonValue) -> str:
@@ -116,8 +111,8 @@ def _by_params(
             elif isinstance(param, CategoricalParam):
                 choice = next((i for i, item in enumerate(param.choices) if item == value), None)
                 ordered.append((1, 0.0, "") if choice is None else (0, float(choice), ""))
-            elif _is_number(value):
-                ordered.append((0, float(value), ""))
+            elif (number := float_or_none(value)) is not None:
+                ordered.append((0, number, ""))
             else:
                 ordered.append((0, 0.0, str(value)))
         return ordered, numbers[index]
@@ -127,7 +122,7 @@ def _by_params(
     for key in keys:
         present = [params[index][key] for index in order if key in params[index]]
         cells = (param_text(params[i][key]) if key in params[i] else "-" for i in order)
-        numeric = bool(present) and all(_is_number(value) for value in present)
+        numeric = bool(present) and all(float_or_none(value) is not None for value in present)
         columns.append(_Column(key, tuple(cells), numeric))
     return order, columns
 
@@ -212,8 +207,8 @@ def _trial_lines(
         if name.startswith(OBSERVED_PREFIX)
     )
     columns.append(_Column("state", tuple(str(row["state"]) for row in rows), numeric=False))
-    times = [row["duration_s"] for row in rows]
-    cells = tuple(duration_text(float(time)) if _is_number(time) else "-" for time in times)
+    times = [float_or_none(row["duration_s"]) for row in rows]
+    cells = tuple("-" if time is None else duration_text(time) for time in times)
     columns.append(_Column("time", cells, numeric=True))
     if _RERUN_OF_COLUMN in table.columns:
         cells = tuple(_optional_text(row[_RERUN_OF_COLUMN]) for row in rows)
