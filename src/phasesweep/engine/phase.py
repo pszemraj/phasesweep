@@ -1254,18 +1254,11 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     finished_after = _finished_trial_count(trials_after)
     measured_after = _measured_trial_count(trials_after)
     # An expired budget with unfinished slots takes precedence over a failure-streak abort.
-    scheduler_deadline_exhausted = (
-        run.optimize_deadline is not None
-        and finished_after < phase.n_trials
-        and time.monotonic() >= run.optimize_deadline
-    )
-    if scheduler_deadline_exhausted:
-        run.deadline_exhausted = True
-    timeout_observed = run.deadline_exhausted
-    timed_out_incomplete = timeout_observed and finished_after < phase.n_trials
-    accepted_partial_timeout = (
-        phase.allow_incomplete_on_timeout and timeout_observed and finished_after < phase.n_trials
-    )
+    incomplete = finished_after < phase.n_trials
+    if incomplete and run.optimize_deadline is not None:
+        run.deadline_exhausted |= time.monotonic() >= run.optimize_deadline
+    timed_out_incomplete = run.deadline_exhausted and incomplete
+    accepted_partial_timeout = phase.allow_incomplete_on_timeout and timed_out_incomplete
     if run.aborted and not timed_out_incomplete:
         aborted_state = _load_phase_policy_state(study, experiment)
         abort = aborted_state.abort
@@ -1292,11 +1285,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             ),
             remediation=advice,
         )
-    if (
-        finished_after < phase.n_trials
-        and not accepted_partial_timeout
-        and not timed_out_incomplete
-    ):
+    if incomplete and not timed_out_incomplete:
         interrupted = _pending_rerun_count(study, None)
         if interrupted:
             # A pass whose every trial PhaseSweep stopped finished none, so the run stops
