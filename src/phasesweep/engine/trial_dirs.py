@@ -51,13 +51,7 @@ class ProducingAttempt(NamedTuple):
 
 
 def producing_attempts(studies: Sequence[Study]) -> dict[str, ProducingAttempt]:
-    """Resolve physical attempts by identity across all studies of a phase.
-
-    An attempt belongs to the study that launched it. A study that adopts another's attempt
-    keeps its attempt ID but never copies its allocation context, so a row whose generation is
-    not among its own study's allocation contexts is a copy. Where those contexts cannot tell,
-    the frozen generation's study address does. Trial numbers never identify copies, since
-    studies of a phase number their rows independently.
+    """Resolve physical attempts by ID across all studies of a phase, each owned by the study that launched it.
 
     :param Sequence[Study] studies: Studies of the phase from one ledger or live run.
     :return dict[str, ProducingAttempt]: Unambiguous producing rows by attempt ID.
@@ -86,6 +80,7 @@ def producing_attempts(studies: Sequence[Study]) -> dict[str, ProducingAttempt]:
     for study in studies:
         for attempt_id, trial in rows[study.study_name].items():
             generation = trial.user_attrs.get(GENERATION_ID_ATTR)
+            # An adopting study keeps the attempt ID but never copies its allocation context.
             if (
                 have_allocations
                 and isinstance(generation, str)
@@ -95,6 +90,7 @@ def producing_attempts(studies: Sequence[Study]) -> dict[str, ProducingAttempt]:
             owners[attempt_id].append(ProducingAttempt(study, trial, numbered[study.study_name]))
     for attempt_id, matches in owners.items():
         if len(matches) > 1:
+            # Where contexts cannot tell, the frozen generation's study address does.
             launched = [
                 item for item in matches if _generation_addresses(item.study, item.trial, snapshots)
             ]
@@ -164,10 +160,7 @@ class DirectoryLaunch(NamedTuple):
 def directory_launches(
     attempts: Mapping[str, ProducingAttempt], *, directory: Path | None = None
 ) -> dict[str, list[DirectoryLaunch]]:
-    """Index the physical launches sharing each training directory.
-
-    The opener always sorts first. The launch baseline provides the epoch of each reuse.
-    An attempt that never started can belong to the rerun's ancestry without writing evidence.
+    """Index the physical launches sharing each training directory, opener first.
 
     :param Mapping[str, ProducingAttempt] attempts: Producing rows across the phase's studies.
     :param Path | None directory: When supplied, inspect only this directory's launches.
@@ -234,10 +227,7 @@ def started_launches(launches: Iterable[DirectoryLaunch]) -> list[DirectoryLaunc
 def overwritable_results(
     launches: Sequence[DirectoryLaunch], standing: Container[str], *, launching: bool
 ) -> list[DirectoryLaunch]:
-    """Pick the standing results in a directory that a later launch can overwrite.
-
-    A trainer owns its checkpoints, so only a finished attempt whose result a study can still
-    publish is disclosed; an interrupted or failed attempt holds nothing to lose.
+    """Pick the finished results a study can still publish that a later launch in their directory can overwrite.
 
     :param Sequence[DirectoryLaunch] launches: One directory's physical launch records.
     :param Container[str] standing: IDs of attempts whose result a study can still publish.
@@ -279,8 +269,6 @@ def rerun_directory_reuse(
 ) -> tuple[list[tuple[int, str]], list[int]]:
     """Find the reruns that launch where an earlier attempt trained, and those that can overwrite a finished model.
 
-    A rerun whose directory cannot be resolved is left to its launch, which refuses it.
-
     :param Sequence[Study] studies: Every study of the phase that can share a directory.
     :param Mapping[int, FrozenTrial] trials: The rerunning study's trials by number.
     :param Sequence[int] reruns: Trial numbers of reruns about to launch.
@@ -303,6 +291,7 @@ def rerun_directory_reuse(
             sources = list(_rerun_directory_sources(trials, trials[number], attempts=attempts))
             name = _expected_trial_dir_name(trials, trials[number], attempts=attempts)
         except PhaseSweepError:
+            # Its launch refuses the unresolved directory.
             continue
         if sources:
             continuing.append(number)
@@ -324,10 +313,7 @@ def directory_history(
     attempt_id: str | None = None,
     baseline: EvidenceBaseline | None = None,
 ) -> DirectoryHistory:
-    """Resolve earlier attempts and the next reuse of a shared trainer directory.
-
-    An explicit ancestor is known to be earlier, even if it stopped before launch. An
-    unrelated attempt can affect shared evidence only if it may have started.
+    """Resolve earlier attempts, ancestors or ones that may have started, and the next reuse of a trainer directory.
 
     :param Mapping[str, Sequence[DirectoryLaunch]] launches: Physical launches by directory name.
     :param Path directory: Trainer directory whose history is being read.
@@ -441,10 +427,7 @@ def _rerun_directory_sources(
     *,
     attempts: Mapping[str, ProducingAttempt] | None = None,
 ) -> Iterator[FrozenTrial]:
-    """Yield earlier attempts in the same directory, through its physical opener.
-
-    A source whose trainer left nothing to score in the directory it continued ends the walk
-    before it, so its rerun opens a fresh directory instead of meeting the same verdict.
+    """Yield earlier attempts in the same directory back to its opener, stopping at one that left nothing to score.
 
     :param Mapping[int, FrozenTrial] trials: The study's trials by number.
     :param FrozenTrial trial: A trial about to launch or one that recorded its directory.
@@ -533,17 +516,7 @@ def _trial_dir_for_attempt(
     recovered: frozenset[int] = frozenset(),
     studies: Sequence[Study] = (),
 ) -> TrialDirectory:
-    """Reuse an available training directory after cleanup, or open a fresh one.
-
-    A trial that continues another's directory may start only once that directory's last
-    attempt is provably gone, so two live processes never write one directory: recovery's own
-    rule, :func:`phasesweep.engine.attempts._attempt_process_resolution`, settles it without a
-    signal (``exited`` with cleanup confirmed, ``allocated``, or ``launching`` with no process
-    identity, whose payload never crossed), or recovery recorded its cleanup in this study. The
-    lifecycle decides for an attempt another study launched, as a changed reading's adopted
-    rows are, since its cleanup record lives in that study. ``launching`` with no identity is
-    safe only under the experiment lock; the only caller is a run's trial launch, which holds
-    it, and the dry run never resolves a directory.
+    """Under the experiment lock, reuse an available training directory once its last attempt is provably gone, or open a fresh one.
 
     :param Experiment experiment: Configuration naming the phase directory.
     :param str phase_name: Phase the attempt runs in.
@@ -574,6 +547,8 @@ def _trial_dir_for_attempt(
     phase_dir = _phase_dir(experiment, phase_name)
     source = sources[0]
     source_attempt = source.user_attrs.get(ATTEMPT_ID_ATTR)
+    # Without this study's cleanup record, as for an attempt another study launched, the
+    # lifecycle decides, so two live processes never write one directory.
     if source.number not in recovered:
         lifecycle = None
         if isinstance(source_attempt, str) and source_attempt:
