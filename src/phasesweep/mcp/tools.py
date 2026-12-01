@@ -134,9 +134,6 @@ AWAIT_MAX_TIMEOUT_SECONDS = 600
 AWAIT_RECHECK_SECONDS = 5
 
 
-_RUNNER_READY_TIMEOUT_SECONDS = 10.0
-
-
 class _SpawnBookkeepingError(Exception):
     """Carry cleanup evidence for a failure after a runner process was created."""
 
@@ -149,28 +146,6 @@ class _SpawnBookkeepingError(Exception):
         super().__init__("runner bookkeeping failed after process creation")
         self.original_error = original_error
         self.cleanup_confirmed = cleanup_confirmed
-
-
-_PRE_IMPORT_CODE_ENV_VARS = (
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONSTARTUP",
-    "PYTHONEXECUTABLE",
-)
-
-
-def _runner_env() -> dict[str, str]:
-    """Remove interpreter startup hooks while preserving other operator environment variables.
-
-    It sets no ``PYTHONNOUSERSITE``, so a runner finds a PhaseSweep this server imported from
-    the user site, and trainers inherit the same site setting as from a shell.
-
-    :return dict[str, str]: Copy of this server's environment with the pre-import code hooks
-        removed.
-    """
-    return {
-        name: value for name, value in os.environ.items() if name not in _PRE_IMPORT_CODE_ENV_VARS
-    }
 
 
 def _runner_protocol_argv(
@@ -1393,7 +1368,7 @@ class PhaseSweepMCP:
         handle: RunHandle,
         original_error: BaseException,
         *,
-        acknowledged: bool = False,
+        acknowledged: bool,
     ) -> bool:
         """Terminate a spawned runner whose durable bookkeeping failed.
 
@@ -1527,32 +1502,37 @@ class PhaseSweepMCP:
                     stderr=subprocess.STDOUT,
                     start_new_session=True,  # own session/pgid; survives restart; signal as a group
                     cwd=str(spawn_cwd),
-                    env=_runner_env(),
+                    # Drop only the interpreter's pre-import code hooks; the user site stays
+                    # as this server has it, so trainers see the same site as from a shell.
+                    env={
+                        name: value
+                        for name, value in os.environ.items()
+                        if name
+                        not in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONEXECUTABLE")
+                    },
                     pass_fds=(ready_write, ack_read, preparation.lease_fd),
                 )
                 os.close(ready_write)
                 ready_write = -1
                 os.close(ack_read)
                 ack_read = -1
-                # Record PID/PGID before any fallible enrichment; the child leads its session.
+                pid_starttime = read_proc_starttime(proc.pid)
+                boot_id = read_boot_id()
+                # The child leads its own session, so its PID is its group id.
                 handle = replace(
                     pending,
                     pid=proc.pid,
                     pgid=proc.pid,
-                    pid_starttime=None,
+                    pid_starttime=pid_starttime,
                     launch_state="spawned",
-                    boot_id=None,
+                    boot_id=boot_id,
                     pid_namespace=pid_namespace,
                 )
-                pid_starttime = read_proc_starttime(proc.pid)
-                handle = replace(handle, pid_starttime=pid_starttime)
-                boot_id = read_boot_id()
-                handle = replace(handle, boot_id=boot_id)
-                if handle.pid_starttime is None:
+                if pid_starttime is None:
                     raise RuntimeError("spawned runner has no process start time; launch refused")
-                if handle.boot_id is None:
+                if boot_id is None:
                     raise RuntimeError("spawned runner has no boot id; launch refused")
-                readable = fd_ready(ready_read, timeout=_RUNNER_READY_TIMEOUT_SECONDS)
+                readable = fd_ready(ready_read, timeout=10.0)
                 ready = os.read(ready_read, 1) if readable else b""
                 if ready == b"" and readable:
                     # End of file before the ready byte: the runner is exiting without a receipt.
@@ -1593,10 +1573,7 @@ class PhaseSweepMCP:
             cleanup_confirmed = self._terminate_failed_spawn(
                 cleanup_handle, exc, acknowledged=runner_acknowledged
             )
-            raise _SpawnBookkeepingError(
-                exc,
-                cleanup_confirmed=cleanup_confirmed,
-            ) from exc
+            raise _SpawnBookkeepingError(exc, cleanup_confirmed=cleanup_confirmed) from exc
         finally:
             for fd in (ready_read, ready_write, ack_read, ack_write):
                 if fd >= 0:
