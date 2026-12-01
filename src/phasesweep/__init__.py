@@ -52,13 +52,11 @@ def __dir__() -> list[str]:
     return sorted({*globals(), *__all__})
 
 
+# Static checkers see the names through the TYPE_CHECKING imports, so a misspelt one stays an error.
 if not TYPE_CHECKING:
 
     def __getattr__(name: str) -> object:
         """Import a public name from its defining module and bind it here.
-
-        Static checkers see the names through the ``TYPE_CHECKING`` imports instead, so a
-        misspelt name stays an error for them.
 
         :param str name: Attribute looked up on the package and not yet bound.
         :raises AttributeError: If ``name`` is not a public name.
