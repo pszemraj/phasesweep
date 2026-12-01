@@ -257,7 +257,7 @@ def test_code_revision_never_flags_one_generation_or_an_identical_clean_commit()
     one = _generation_trials("g1")
     assert _assess(one, one)["checks"]["code_revision"] == {
         "verdict": "n/a",
-        "reason": "only one trial was ranked",
+        "reason": "only one configuration was ranked",
     }
 
 

@@ -1157,7 +1157,7 @@ def single_trial_confound(trial_number: int) -> ConfoundBlock:
         "ranked_trials": [trial_number],
         "ranked_groups": None,
         "checks": {
-            "evaluation_point": {"verdict": "n/a", "reason": "only one trial was ranked"},
+            "evaluation_point": {"verdict": "n/a", "reason": "only one configuration was ranked"},
             "survivorship": {
                 "verdict": "ok",
                 "detail": {
@@ -1168,7 +1168,7 @@ def single_trial_confound(trial_number: int) -> ConfoundBlock:
                 },
             },
             "tie": {"verdict": "n/a", "reason": "only one configuration was ranked"},
-            "code_revision": {"verdict": "n/a", "reason": "only one trial was ranked"},
+            "code_revision": {"verdict": "n/a", "reason": "only one configuration was ranked"},
         },
     }
 

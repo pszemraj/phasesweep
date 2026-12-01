@@ -152,6 +152,8 @@ class CodeRevisionNotChecked(NotChecked):
 
 CodeRevisionCheck: TypeAlias = CodeRevisionChecked | CodeRevisionNotChecked
 
+_ONE_RANKED = "only one configuration was ranked"
+
 RevisionRead: TypeAlias = CodeRevision | Literal["unknown", "unreadable"]
 """What selection read of one generation's recorded trainer revision."""
 
@@ -260,7 +262,7 @@ def _evaluation_point(
     :return EvaluationCheck: The check record.
     """
     if len(ranked) < 2:
-        return _not_checked("only one trial was ranked")
+        return _not_checked(_ONE_RANKED)
     if best_value_select is not None:
         return _not_checked(best_value_position_reason(best_value_select))
     unreadable = [str(trial.number) for trial in ranked if trial.number not in provenance]
@@ -393,7 +395,7 @@ def _tie(
     )
     params, value = units[winner.number]
     if all(other == params for other, _ in units.values()):
-        return _not_checked("only one configuration was ranked")
+        return _not_checked(_ONE_RANKED)
     tied = sorted(n for n, (other, score) in units.items() if other != params and score == value)
     band = None if groups is None else noise_band(groups)
     if groups is None or band is None:
@@ -438,7 +440,7 @@ def _code_revision_check(
     :return CodeRevisionCheck: The check record.
     """
     if len(ranked) < 2:
-        return {"verdict": "n/a", "reason": "only one trial was ranked"}
+        return {"verdict": "n/a", "reason": _ONE_RANKED}
     members: dict[str, list[int]] = {}
     for trial in ranked:
         earlier = sources.get(trial.number, ())
