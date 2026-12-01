@@ -226,6 +226,7 @@ def write_launched_stale_trial(
     assert isinstance(exp, Experiment)
     phase = exp.phases[0]
     study = new_phase_study(exp, phase.name)
+    stamp_artifact_root(study, exp)
     trial = study.ask()
     attempt_id = f"stale-attempt-{trial.number}"
     trial_dir, attempt_dir = make_stale_trial_dirs(exp, phase.name, trial.number, attempt_id)

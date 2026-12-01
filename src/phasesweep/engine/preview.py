@@ -20,8 +20,8 @@ from phasesweep.config.search import (
     retry_target_ceiling,
 )
 from phasesweep.engine.artifact_roots import (
-    _artifact_root_claim_needed,
     _check_published_phase_studies,
+    _check_study_artifact_root,
 )
 from phasesweep.engine.cleanup import project_stale_trials
 from phasesweep.engine.errors import (
@@ -376,7 +376,7 @@ def _refuse_as_a_launch_would(
     }
     _check_published_phase_studies(experiment, studies, from_phase=from_phase)
     for bound_study in (study for every in studies.values() for study in every):
-        _artifact_root_claim_needed(bound_study, experiment)
+        _check_study_artifact_root(bound_study, experiment)
     resume_ops._preflight_missing_reached_phase_environments(
         experiment, studies, from_phase=from_phase
     )

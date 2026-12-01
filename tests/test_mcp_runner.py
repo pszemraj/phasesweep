@@ -24,7 +24,7 @@ import phasesweep.engine.generation as generation_ops
 import phasesweep.engine.ledger as engine_ledger
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
-from phasesweep.engine.artifact_roots import _bind_study_artifact_root
+from phasesweep.engine.artifact_roots import _claim_study_artifact_root
 from phasesweep.engine.attempts import _register_active_attempt
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
@@ -39,6 +39,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
+    _artifact_root_identity,
     _experiment_dir,
     _generation_path,
     _generation_record_path,
@@ -1171,7 +1172,7 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     assert isinstance(experiment, Experiment)
     phase = experiment.phases[0]
     study = new_phase_study(experiment, phase.name)
-    _bind_study_artifact_root(study, experiment)
+    _claim_study_artifact_root(study, _artifact_root_identity(experiment))
     trial = study.ask()
     attempt_id = "terminal-identity-attempt"
     generation_id = "earlier-generation"

@@ -80,7 +80,7 @@ The tree binding must name this ledger and every existing phase study must name 
 
 Config disclosure, auto storage and engine artifact paths derive the same root by resolving the workdir before appending the experiment name. Ownership and lock identities also resolve the experiment leaf, so symlink aliases share one namespace.
 
-**Held by:** `runtime.files.artifact_root_path`, used by `config.models.experiment_disclosures`, `config.models.Experiment.resolved_storage` and `engine.paths._experiment_dir`; `engine.paths._artifact_root_identity` for ownership and lock identity; `engine.artifact_roots._check_artifact_root_binding` in `validate_ledger`, then `engine.artifact_roots._artifact_root_claim_needed` for every loaded study and a re-check of the binding in `claim_ledger`
+**Held by:** `runtime.files.artifact_root_path`, used by `config.models.experiment_disclosures`, `config.models.Experiment.resolved_storage` and `engine.paths._experiment_dir`; `engine.paths._artifact_root_identity` for ownership and lock identity; `engine.artifact_roots._check_artifact_root_binding` in `validate_ledger`, then `engine.artifact_roots._check_study_artifact_root` for every loaded study and a re-check of the binding in `claim_ledger`
 
 **Tests:** `tests/test_fingerprint.py::test_second_workdir_is_rejected_and_leaves_the_bound_root_untouched`, `tests/test_fingerprint.py::test_refused_multi_phase_binding_claims_nothing`, `tests/test_config_paths.py::test_auto_storage_follows_anchored_workdir`, `tests/test_cli.py::test_validate_and_dry_run_disclose_the_trainer_cwd`, `tests/test_locking.py::test_output_lock_resolves_symlinked_experiment_leaf`
 

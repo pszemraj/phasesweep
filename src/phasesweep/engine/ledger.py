@@ -36,10 +36,9 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import sampler_search_space
 from phasesweep.engine.artifact_roots import (
     BindingState,
-    _artifact_root_claim_needed,
-    _bind_study_artifact_root,
     _check_artifact_root_binding,
     _check_published_phase_studies,
+    _check_study_artifact_root,
     _claim_study_artifact_root,
     _write_artifact_root_binding,
 )
@@ -1169,7 +1168,7 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
         study
         for studies in loaded.values()
         for study in studies
-        if _artifact_root_claim_needed(study, experiment)
+        if _check_study_artifact_root(study, experiment)
     ]
     offered = _artifact_root_identity(experiment)
     binding_state = _check_artifact_root_binding(experiment)
@@ -1233,7 +1232,8 @@ def open_phase_study(ledger: ClaimedLedger, phase: Phase, study_name: str) -> op
         assert ledger.storage_url is not None
         storage = _resolve_storage(ledger.storage_url)
     study = _build_phase_study(experiment, phase, storage, study_name)
-    _bind_study_artifact_root(study, experiment)
+    if ledger.memory_storage is None and _check_study_artifact_root(study, experiment):
+        _claim_study_artifact_root(study, ledger.artifact_root)
     return study
 
 

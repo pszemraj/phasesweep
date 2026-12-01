@@ -274,7 +274,7 @@ def _write_artifact_root_binding(experiment: Experiment) -> None:
 def _claim_study_artifact_root(study: optuna.Study, offered: str) -> None:
     """Record the artifact root an already-checked study is allowed to claim.
 
-    :param optuna.Study study: Phase study that :func:`_artifact_root_claim_needed`
+    :param optuna.Study study: Phase study that :func:`_check_study_artifact_root`
         just reported as claimable.
     :param str offered: Resolved artifact root this config publishes into.
     """
@@ -282,19 +282,15 @@ def _claim_study_artifact_root(study: optuna.Study, offered: str) -> None:
     log.info("Bound study %s to artifact root %s", study.study_name, offered)
 
 
-def _artifact_root_claim_needed(study: optuna.Study, experiment: Experiment) -> bool:
-    """Check whether an empty study may claim the offered root, without writing.
+def _check_study_artifact_root(study: optuna.Study, experiment: Experiment) -> bool:
+    """Refuse a study bound to another artifact root, or holding trials but recording none.
 
-    Multi-phase callers inspect every declared study before claiming any.
-
-    :param optuna.Study study: Phase study whose recorded binding is inspected.
-    :param Experiment experiment: Parsed experiment supplying the artifact root.
-    :return bool: ``True`` when the study records no binding and holds no
-        trials, so claiming the offered root is safe; ``False`` when it already
-        records exactly that root.
-    :raises ArtifactRootConflictError: The study is already bound to a different
-        artifact root, carries a binding that is not a string, or holds trials
-        without recording any root.
+    :param optuna.Study study: Phase study whose recorded root is checked.
+    :param Experiment experiment: Config supplying the artifact root.
+    :return bool: ``True`` when the study records no root yet and holds no trials, so it may
+        claim this config's root; ``False`` when it records exactly that root.
+    :raises ArtifactRootConflictError: The study records another root, or holds trials but
+        records no root.
     """
     if ARTIFACT_ROOT_ATTR not in study.user_attrs:
         trial_count = len(study.get_trials(deepcopy=False))
@@ -304,27 +300,10 @@ def _artifact_root_claim_needed(study: optuna.Study, experiment: Experiment) -> 
                 "artifact root, which is unsupported PhaseSweep state.",
             )
         return True
-    _check_study_artifact_root(study, experiment)
-    return False
-
-
-def _check_study_artifact_root(study: optuna.Study, experiment: Experiment) -> None:
-    """Refuse an existing study bound to another root, without claiming it.
-
-    An unbound study passes; claimability is checked separately. Recovery callers
-    apply this ownership check before using a live study.
-
-    :param optuna.Study study: Phase study whose recorded binding is inspected.
-    :param Experiment experiment: Parsed experiment supplying the artifact root.
-    :raises ArtifactRootConflictError: The study is bound to a different
-        artifact root, or carries a binding that is not a string.
-    """
-    if ARTIFACT_ROOT_ATTR not in study.user_attrs:
-        return
     offered = _artifact_root_identity(experiment)
     bound = study.user_attrs[ARTIFACT_ROOT_ATTR]
     if bound == offered:
-        return
+        return False
     raise ArtifactRootConflictError(
         f"Study {study.study_name!r} publishes into artifact root {bound!r}, but this "
         f"config offers {offered!r}.",
@@ -333,25 +312,6 @@ def _check_study_artifact_root(study: optuna.Study, experiment: Experiment) -> N
             "the `workdir` and `experiment` that give the recorded artifact root"
         ),
     )
-
-
-def _bind_study_artifact_root(study: optuna.Study, experiment: Experiment) -> None:
-    """Claim, or re-confirm, the one artifact root a single phase study publishes into.
-
-    The shared :func:`_artifact_root_claim_needed` check permits first contact
-    only for an empty study.
-
-    :param optuna.Study study: Phase study to bind.
-    :param Experiment experiment: Parsed experiment supplying the artifact root.
-    :raises ArtifactRootConflictError: The study is already bound to a different
-        artifact root, or carries a binding that is not a string.
-    """
-    # Only a persistent ledger records the artifact root that owns it across invocations.
-    if not experiment.persistent:
-        return
-    if not _artifact_root_claim_needed(study, experiment):
-        return
-    _claim_study_artifact_root(study, _artifact_root_identity(experiment))
 
 
 def _check_published_phase_studies(

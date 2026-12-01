@@ -372,6 +372,19 @@ def test_a_study_bound_to_another_root_gets_a_step_that_fits(tmp_path: Path) -> 
     )
 
 
+def test_a_study_holding_trials_without_a_root_is_refused_and_an_empty_one_is_claimable(
+    tmp_path: Path,
+) -> None:
+    """Claims, previews and recovery refuse a populated study that records no root alike."""
+    experiment = make_experiment(workdir=tmp_path / "runs")
+    study = optuna.create_study(study_name="t::p")
+
+    assert _check_study_artifact_root(study, experiment) is True
+    study.ask()
+    with pytest.raises(ArtifactRootConflictError, match="holds 1 trial but records no"):
+        _check_study_artifact_root(study, experiment)
+
+
 def test_a_renamed_parent_that_supplies_the_same_values_keeps_the_childs_study() -> None:
     """A child's identity holds the values its trainer inherits, not which parent supplied them, so a renamed or replaced parent with the same winner continues the child's study."""
 
