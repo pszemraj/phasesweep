@@ -141,8 +141,7 @@ def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> st
     """Render one ``location: message`` line per error, without inputs or library URLs.
 
     :param ValidationError exc: Model validation failure.
-    :param bool hints: Append ``see: phasesweep explain KEY`` for the first three distinct
-        documented config keys; only an :class:`Experiment` failure has such keys.
+    :param bool hints: Append ``see: phasesweep explain KEY`` for the first three distinct documented config keys; only an :class:`Experiment` failure has such keys.
     :return str: The error lines, then any hint lines.
     """
     lines: list[str] = []
@@ -164,8 +163,7 @@ def load_experiment_bytes(
 
     :param bytes data: Exact configuration bytes.
     :param str | Path source: Source label included in errors.
-    :param Path | None config_dir: Absolute source directory for resolving relative
-        workdir, storage, and execution.cwd paths; None keeps working-directory semantics.
+    :param Path | None config_dir: Absolute source directory for resolving relative workdir, storage, and execution.cwd paths; None keeps working-directory semantics.
     :raises ValueError: The supplied config directory is relative.
     :raises ConfigError: Invalid UTF-8, malformed YAML, duplicate keys, or a non-mapping root.
     :raises pydantic.ValidationError: Experiment model or cross-phase validation fails.
@@ -183,10 +181,7 @@ def load_experiment_bytes(
 
 
 def load_experiment(path: str | Path) -> Experiment:
-    """Read and validate experiment YAML, rejecting duplicate keys.
-
-    Relative workdir, journal storage, and execution.cwd paths resolve against
-    the source file's directory after symlink resolution.
+    """Read and validate experiment YAML, rejecting duplicate keys; relative paths resolve against the symlink-resolved file's directory.
 
     :param str | Path path: Experiment YAML file.
     :raises OSError: The file cannot be read.
