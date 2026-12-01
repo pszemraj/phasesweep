@@ -345,8 +345,9 @@ def _validate_publishable_summary(
 ) -> tuple[dict[str, object], bytes]:
     """Read a generation's summary before committing its last-success pointer.
 
-    Require a mapping naming the expected experiment and generation, and return it
-    for manifest validation without rereading. No terminal lifecycle record exists yet.
+    Read it as the pointer's readers do, refusing a symlink below the generations directory,
+    and require a mapping naming the expected experiment and generation. Return it for
+    manifest validation without rereading. No terminal lifecycle record exists yet.
 
     :param Path summary_path: Immutable summary YAML path to read back.
     :param str experiment_name: Expected owning experiment name the summary must carry.
@@ -356,18 +357,18 @@ def _validate_publishable_summary(
     :return tuple[dict[str, object], bytes]: Parsed summary and the exact bytes validated.
     """
     try:
-        summary_bytes = summary_path.read_bytes()
-        summary = yaml.safe_load(summary_bytes)
+        summary_bytes = validation_ops._read_unlinked_bytes(
+            summary_path, root=summary_path.parent.parent
+        )
+        summary = validation_ops._identified_summary(
+            summary_bytes, experiment_name=experiment_name, generation_id=generation_id
+        )
     except (OSError, yaml.YAMLError) as exc:
         raise PublicationCommitError(
             f"Generation {generation_id!r} summary could not be read back; "
             "refusing to advance the last-success pointer."
         ) from exc
-    if (
-        not isinstance(summary, dict)
-        or summary.get("experiment") != experiment_name
-        or summary.get("generation_id") != generation_id
-    ):
+    if summary is None:
         raise PublicationCommitError(
             f"Generation {generation_id!r} summary failed publication validation; "
             "refusing to advance the last-success pointer."

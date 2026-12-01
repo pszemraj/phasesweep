@@ -693,13 +693,33 @@ def _read_pointer_target_summary(
             "Generation summary digest does not match the last-success pointer."
         )
     try:
-        summary = yaml.safe_load(content)
+        return _identified_summary(
+            content, experiment_name=experiment_name, generation_id=target.generation_id
+        )
     except yaml.YAMLError:
         return None
+
+
+def _identified_summary(
+    content: bytes, *, experiment_name: str, generation_id: str
+) -> dict[str, object] | None:
+    """Parse generation summary bytes and require them to name their experiment and generation.
+
+    The pre-commit check and the pointer reader both apply it, so a run never commits a
+    pointer to a summary that every reader then refuses.
+
+    :param bytes content: The summary's exact bytes.
+    :param str experiment_name: Experiment the summary must name.
+    :param str generation_id: Generation the summary must name.
+    :raises yaml.YAMLError: The bytes are not YAML.
+    :return dict[str, object] | None: The summary, or ``None`` when it is not a mapping naming
+        both.
+    """
+    summary = yaml.safe_load(content)
     if (
         isinstance(summary, dict)
         and summary.get("experiment") == experiment_name
-        and summary.get("generation_id") == target.generation_id
+        and summary.get("generation_id") == generation_id
     ):
         return summary
     return None

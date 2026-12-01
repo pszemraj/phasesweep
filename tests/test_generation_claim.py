@@ -263,6 +263,22 @@ def test_a_replay_publishes_a_generation_when_nothing_is_published(
     assert generation_ops._publication_holds(experiment, winners) == replayed
 
 
+def test_a_symlinked_summary_is_refused_before_the_pointer_commits(tmp_path: Path) -> None:
+    """The pre-commit check refuses a summary linked from elsewhere, which every pointer reader refuses."""
+    elsewhere = tmp_path / "elsewhere.yaml"
+    elsewhere.write_text("experiment: expected\ngeneration_id: generation-test\n")
+    summary_path = tmp_path / "generation-test" / "summary.yaml"
+    summary_path.parent.mkdir()
+    summary_path.symlink_to(elsewhere)
+
+    with pytest.raises(PublicationCommitError, match="could not be read back"):
+        generation_ops._validate_publishable_summary(
+            summary_path=summary_path,
+            experiment_name="expected",
+            generation_id="generation-test",
+        )
+
+
 @pytest.mark.parametrize(
     ("change", "error"),
     [
