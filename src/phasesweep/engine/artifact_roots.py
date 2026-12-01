@@ -73,14 +73,11 @@ def _artifact_root_binding_payload(experiment: Experiment) -> JsonObject:
 
 
 def _root_durable_state_entry(experiment: Experiment) -> str | None:
-    """Return the first known PhaseSweep state entry in an unbound root.
-
-    Unrelated operator files do not establish ownership or require a format refusal.
+    """Return the first PhaseSweep state entry in an unbound root, ignoring operator files.
 
     :param Experiment experiment: Experiment whose artifact root is inspected.
     :raises ArtifactRootConflictError: The artifact root cannot be enumerated.
-    :return str | None: Known durable entry name, or ``None`` when no known
-        PhaseSweep state entry is present.
+    :return str | None: The entry name, or ``None``.
     """
     root = _experiment_dir(experiment)
     if not root.is_dir():
@@ -126,10 +123,7 @@ _MOVED_TREE_STEP = f"Use the tree at the recorded path, or {FRESH_STUDY}."
 def _binding_mismatch(
     path: Path, raw: object, expected: Mapping[str, object], experiment: Experiment
 ) -> ArtifactRootConflictError:
-    """Name which recorded field of an artifact root's binding differs from this config's.
-
-    A tree moved or copied to another path differs in its root, which also changes the
-    ledger identity under ``storage: auto``, so the root is reported first and alone.
+    """Name which recorded field of an artifact root's binding differs, the root first and alone.
 
     :param Path path: Binding file that was read.
     :param object raw: The parsed binding.
@@ -201,15 +195,11 @@ def _artifact_path_mode(path: Path) -> int:
 def _check_artifact_root_binding(experiment: Experiment) -> BindingState:
     """Classify a tree's experiment and ledger ownership without reading the ledger.
 
-    The tree-to-ledger record complements each study's tree binding. Refuse foreign
-    ownership and unmarked PhaseSweep state; do not write or scan storage here.
-
     :param Experiment experiment: Config whose root and storage must agree.
-    :return BindingState: ``"bound"`` when the tree already records exactly
-        this experiment and ledger; ``"unbound"`` when it records nothing yet.
-    :raises ArtifactRootConflictError: The binding cannot be validated as the
-        current user, is malformed or names another owner, or the root holds
-        unmarked PhaseSweep state.
+    :return BindingState: ``"bound"`` when the tree records exactly this experiment and ledger,
+        ``"unbound"`` when it records nothing yet.
+    :raises ArtifactRootConflictError: The binding is unreadable, malformed or names another
+        owner, or the root holds unmarked PhaseSweep state.
     """
     path = _artifact_root_binding_path(experiment)
     expected = _artifact_root_binding_payload(experiment)
@@ -310,21 +300,12 @@ def _check_published_phase_studies(
     *,
     from_phase: str | None = None,
 ) -> None:
-    """Refuse an unusable publication, then require published history for phases that would execute.
-
-    The refusal applies to every storage backend, so a launch never publishes past
-    a publication that needs operator attention. Only persistent storage carries
-    published trials to require; an in-memory ledger starts empty on every launch.
-
-    The winner records the study that selected it. A sibling study can contain the same
-    attempt identity after re-reading its results.
+    """Refuse an unusable publication, then require the published history of phases that would run.
 
     :param Experiment experiment: Experiment whose current publication is checked.
-    :param Mapping[str, Sequence[optuna.Study]] loaded: Already-inspected persistent studies,
-        every study of each phase.
+    :param Mapping[str, Sequence[optuna.Study]] loaded: Every persistent study of each phase.
     :param str | None from_phase: Resume point; earlier phases only load winners.
-    :raises PublishedStudyMissingError: A reached published trial is absent,
-        replaced, or its recorded history boundary is missing.
+    :raises PublishedStudyMissingError: A reached published trial or its history is missing.
     :raises PublicationAccessError: The last publication cannot be read.
     :raises PublicationIntegrityError: The last publication no longer validates.
     :raises StudyStorageUnavailableError: A published study's trials cannot be read.
