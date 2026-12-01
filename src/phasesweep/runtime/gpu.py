@@ -464,15 +464,13 @@ class GpuPool:
             including a CUDA-disable sentinel that must reach the trainer.
         """
         self._devices = devices
-        self._whole_node = whole_node
-        self._whole_node_in_use = False
-        self._available: list[GpuDevice] = []
+        # Free local slots: one per device, or one holding every device for a whole-node pool.
+        self._available: list[tuple[GpuDevice, ...]] = (
+            [tuple(devices)] if whole_node and devices else [(device,) for device in devices]
+        )
         self._condition = threading.Condition()
         self._cancelled = threading.Event()
         self._pinned_visible_devices = pinned_visible_devices
-
-        if devices:
-            self._available = list(devices)
         _live_pools.add(self)
 
     @classmethod
@@ -699,11 +697,11 @@ class GpuPool:
         with self._condition:
             self._condition.notify_all()
 
-    def _acquire_single(self, *, deadline: float | None = None) -> _GpuAcquisition | None:
-        """Block until a local slot and host-wide GPU lease are available.
+    def _acquire(self, *, deadline: float | None = None) -> _GpuAcquisition | None:
+        """Block until a local slot is free and every device in it holds its host lease.
 
         :param float | None deadline: Optional monotonic deadline for slot and lock waits.
-        :return _GpuAcquisition | None: One-device acquisition, or None for an inactive pool.
+        :return _GpuAcquisition | None: The slot's assignment, or None for an inactive pool.
         :raises GpuLeaseTimeoutError: The deadline expired before acquisition.
         :raises GpuLeaseCancelledError: The owning phase cancelled queued waits.
         """
@@ -721,122 +719,54 @@ class GpuPool:
                 candidates = list(self._available)
                 self._available.clear()
 
-            # Return all candidates on failure so later acquires cannot lose pool capacity.
-            acquired: _GpuAcquisition | None = None
+            # Give back every slot not leased, even on a lock-layer failure, and release a
+            # slot's partial leases, so no failure loses pool capacity or holds a GPU.
+            leased: tuple[GpuDevice, ...] | None = None
+            leases: list[IO[str]] = []
             try:
-                for device in candidates:
-                    lease = _try_host_gpu_lease(device)
-                    if lease is not None:
-                        log.debug("GPU %s host lease acquired", device.visible_token)
-                        acquired = _GpuAcquisition(
-                            devices=[device],
-                            leases=[lease],
-                            visible_devices=(
-                                None if device.visible_token == "mps" else device.visible_token
-                            ),
-                        )
+                for slot in candidates:
+                    leases = []
+                    try:
+                        for device in slot:
+                            lease = _try_host_gpu_lease(device)
+                            if lease is None:
+                                break
+                            leases.append(lease)
+                    finally:
+                        if len(leases) != len(slot):
+                            for lease in leases:
+                                _release_host_gpu_lease(lease)
+                    if len(leases) == len(slot):
+                        leased = slot
                         break
             finally:
-                leased = None if acquired is None else acquired.devices[0]
-                give_back = [device for device in candidates if device is not leased]
                 with self._condition:
-                    self._available.extend(give_back)
+                    self._available.extend(slot for slot in candidates if slot is not leased)
                     self._condition.notify_all()
-            if acquired is not None:
-                return acquired
+            if leased is not None:
+                visible = ",".join(device.visible_token for device in leased)
+                log.debug("GPU host leases acquired: %s", visible)
+                return _GpuAcquisition(
+                    devices=list(leased),
+                    leases=leases,
+                    visible_devices=None if visible == "mps" else visible,
+                )
             if not waiting_logged:
                 report.info(_HOST_LOCK_WAIT)
                 waiting_logged = True
             self._wait_for_retry(deadline)
 
-    def _acquire_whole_node(self, *, deadline: float | None = None) -> _GpuAcquisition | None:
-        """Acquire every configured device token as one assignment.
-
-        :param float | None deadline: Optional ``time.monotonic()`` deadline for waiting.
-        :raises TimeoutError: If the deadline expires before all devices can be leased.
-        :return _GpuAcquisition | None: Whole-node assignment, or ``None`` if inactive.
-        """
-        if not self._devices:
-            return None
-        waiting_logged = False
-        while True:
-            with self._condition:
-                while self._whole_node_in_use:
-                    wait_seconds = self._remaining_seconds(deadline)
-                    if not waiting_logged:
-                        log.info("Waiting for GPU lease: local GPU slots are in use.")
-                        waiting_logged = True
-                    self._condition.wait(timeout=wait_seconds)
-                self._whole_node_in_use = True
-
-            # ``_whole_node_in_use`` is already claimed: a lock-layer failure
-            # that left it set (or leaked partial leases) would deadlock every
-            # later acquisition, so failures must roll both back.
-            leases: list[IO[str]] = []
-            all_leased = False
-            try:
-                for device in self._devices:
-                    lease = _try_host_gpu_lease(device)
-                    if lease is None:
-                        break
-                    leases.append(lease)
-                else:
-                    all_leased = True
-            finally:
-                if not all_leased:
-                    for lease in leases:
-                        _release_host_gpu_lease(lease)
-                    with self._condition:
-                        self._whole_node_in_use = False
-                        self._condition.notify_all()
-            if not all_leased:
-                if not waiting_logged:
-                    report.info(_HOST_LOCK_WAIT)
-                    waiting_logged = True
-                self._wait_for_retry(deadline)
-                continue
-
-            visible_devices = (
-                None
-                if self._devices[0].visible_token == "mps"
-                else ",".join(device.visible_token for device in self._devices)
-            )
-            log.debug("Whole-node GPU host leases acquired: %s", visible_devices)
-            return _GpuAcquisition(
-                devices=list(self._devices),
-                leases=leases,
-                visible_devices=visible_devices,
-            )
-
-    def _acquire(self, *, deadline: float | None = None) -> _GpuAcquisition | None:
-        """Acquire a GPU assignment according to the configured policy.
-
-        :param float | None deadline: Optional ``time.monotonic()`` deadline for waiting.
-        :raises TimeoutError: If the deadline expires before an assignment can be leased.
-        :return _GpuAcquisition | None: GPU assignment, or ``None`` if the pool is inactive.
-        """
-        if self._whole_node:
-            return self._acquire_whole_node(deadline=deadline)
-        return self._acquire_single(deadline=deadline)
-
     def _release(self, acquired: _GpuAcquisition | None) -> None:
-        """Return a previously-acquired CUDA device token to the pool.
+        """Release an assignment's host leases and return its slot to the pool.
 
-        :param _GpuAcquisition | None acquired: Assignment returned by :meth:`_acquire`.
-            ``None`` is a no-op (inactive pool).
+        :param _GpuAcquisition | None acquired: What :meth:`_acquire` returned; None does nothing.
         """
         if acquired is None:
             return
         for lease in acquired.leases:
             _release_host_gpu_lease(lease)
-        if self._whole_node:
-            with self._condition:
-                self._whole_node_in_use = False
-                self._condition.notify_all()
-            return
-        device = acquired.devices[0]
         with self._condition:
-            self._available.append(device)
+            self._available.append(tuple(acquired.devices))
             self._condition.notify()
 
     @contextmanager

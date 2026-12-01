@@ -65,7 +65,7 @@ def test_mps_phase_configuration_uses_discovered_pool(policy: GpuPolicy) -> None
     )
     pool = GpuPool.for_phase(phase)
     assert [device.visible_token for device in pool._devices] == ["mps"]
-    assert pool._whole_node is (policy == "whole_node")
+    assert pool._available == [(pool._devices[0],)]
     if policy == "whole_node":
         assert _semantic_phase_dump(phase)["whole_node_device_count"] == 1
 

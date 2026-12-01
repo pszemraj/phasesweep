@@ -187,7 +187,7 @@ def test_whole_node_policy_cancels_while_waiting_for_host_lock(tmp_path, monkeyp
     assert not worker.is_alive()
     assert len(result) == 1
     assert isinstance(result[0], GpuLeaseCancelledError)
-    assert pool._whole_node_in_use is False
+    assert pool._available == [tuple(pool._devices)]
 
     competitor = GpuPool.create(n_jobs=1, explicit_ids=[0])
     with competitor.acquire(deadline=time.monotonic() + 1.0) as assignment:
@@ -1027,10 +1027,9 @@ def test_lock_layer_failure_rolls_back_gpu_pool(
     with pytest.raises(OSError, match="lock layer failure"), pool.acquire():
         pass
 
-    if policy == "single_per_trial":
-        assert [device.visible_token for device in pool._available] == [expected_visible]
-    else:
-        assert pool._whole_node_in_use is False
+    assert [",".join(d.visible_token for d in slot) for slot in pool._available] == [
+        expected_visible
+    ]
     with pool.acquire(deadline=time.monotonic() + 2.0) as gid:
         assert gid.visible_devices == expected_visible
 
