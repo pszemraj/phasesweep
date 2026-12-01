@@ -337,7 +337,7 @@ def _survivorship(
     """Account for every configuration the phase tried, and flag any left without a result.
 
     A configuration is a trial's params, or with repeats its repeat group, each repeat value
-    a slot (:func:`phasesweep.engine.repeats.configuration_slot`). It is ranked when selection
+    a slot (:func:`phasesweep.engine.repeats.configuration_slots`). It is ranked when selection
     ranked one of its trials; infeasible when a slot was measured outside a bound or
     constraint; failed when a slot's attempts all failed, with nothing measured and no rerun
     pending for it. Every other configuration is still waiting for an attempt, which only a

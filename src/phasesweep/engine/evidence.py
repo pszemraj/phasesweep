@@ -888,7 +888,7 @@ def _selection_evidence(
             study,
             experiment,
             phase_name=phase.name,
-            repeats=repeat_axis(phase),
+            repeats=repeat_axis(phase.repeats, phase.sampler.type),
             emit_advisories=False,
         )
     except NoFeasibleTrialError:

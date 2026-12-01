@@ -743,10 +743,11 @@ def _rank_groups(
     members: dict[int, list[optuna.trial.FrozenTrial]] = {}
     for found in by_key.values():
         ordered = sorted(found, key=lambda t: t.number)
-        positions = {axis.index_of(t.params[axis.key]) for t in ordered}
+        # Repeat values are distinct, so one member per value is as many members as values,
+        # each value matched.
         if (
             len(ordered) == len(axis.values)
-            and positions == set(range(len(axis.values)))
+            and all(any(t.params[axis.key] == value for t in ordered) for value in axis.values)
             and all(_eligible(t, experiment) for t in ordered)
         ):
             group = ranked_group(

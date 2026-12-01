@@ -1565,7 +1565,7 @@ def _trial_table(
         ``trials``, defaults to none.
     :return TrialTable: The rows and the columns they carry.
     """
-    axis = repeat_axis(phase)
+    axis = repeat_axis(phase.repeats, phase.sampler.type)
     groups = group_labels_for(trials, axis)
     observed = sorted(
         {name for t in trials for name in t.user_attrs if name.startswith(OBSERVED_PREFIX)}
@@ -1643,7 +1643,7 @@ def _repeat_group_views(
     :param Sequence[JsonObject] rows: Member rows carrying group and published-winner labels.
     :return tuple[RepeatGroupView, ...]: Groups in ascending label order, empty without repeats.
     """
-    axis = repeat_axis(phase)
+    axis = repeat_axis(phase.repeats, phase.sampler.type)
     if axis is None:
         return ()
     labels = group_labels_for(trials, axis)

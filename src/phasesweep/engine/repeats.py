@@ -30,7 +30,6 @@ from phasesweep.runtime.json import JsonObject, float_or_none, json_object, none
 if TYPE_CHECKING:
     from optuna.trial import FrozenTrial
 
-    from phasesweep.config.models import Phase
     from phasesweep.config.search import Repeats
 
 ReduceName = Literal["mean", "median"]
@@ -79,7 +78,6 @@ _T_CRITICAL = (
 _NORMAL_CRITICAL = 1.959964
 
 _REPEATS_KEYS = frozenset({"key", "reduce", "spread", "members"})
-_SPREAD_KEYS = ("n", "mean", "sd", "min", "max")
 _MEMBER_KEYS = (
     "trial_number",
     "repeat",
@@ -153,14 +151,6 @@ class RepeatAxis:
     values: tuple[RepeatValue, ...]
     reduce: ReduceName
     slot_size: int | None
-
-    def index_of(self, value: object) -> int | None:
-        """Return the position of a recorded repeat value on the axis.
-
-        :param object value: The repeat param a trial recorded.
-        :return int | None: Its index in ``values``, or ``None`` when it is not one of them.
-        """
-        return next((index for index, item in enumerate(self.values) if item == value), None)
 
 
 @dataclass(frozen=True)
@@ -291,19 +281,8 @@ class EvidenceSource(Protocol):
         ...
 
 
-def repeat_axis(phase: Phase) -> RepeatAxis | None:
-    """Return a phase's repeat axis, or ``None`` for a phase without repeats.
-
-    :return RepeatAxis | None: The axis, slotted by repeat count under seeded random.
-    """
-    return _axis(phase.repeats, phase.sampler.type)
-
-
 def recorded_repeat_axis(record: PhaseIdentityRecord) -> RepeatAxis | None:
     """Return the repeat axis a study recorded, whatever the config's phase says now.
-
-    A renamed or changed phase no longer supplies the grouping its study's trials ran under,
-    so a projection of those trials reads it from the study's identity record.
 
     :param PhaseIdentityRecord record: The study's identity record.
     :raises pydantic.ValidationError: The record holds an invalid sampler or repeats block.
@@ -315,11 +294,11 @@ def recorded_repeat_axis(record: PhaseIdentityRecord) -> RepeatAxis | None:
     if not isinstance(phase, dict) or phase.get("repeats") is None:
         return None
     sampler = Sampler.model_validate(phase.get("sampler"))
-    return _axis(Repeats.model_validate(phase["repeats"]), sampler.type)
+    return repeat_axis(Repeats.model_validate(phase["repeats"]), sampler.type)
 
 
-def _axis(repeats: Repeats | None, sampler_type: str) -> RepeatAxis | None:
-    """Build a repeat axis from a repeats block and the sampler that draws it.
+def repeat_axis(repeats: Repeats | None, sampler_type: str) -> RepeatAxis | None:
+    """Build a phase's repeat axis from its repeats block and the sampler that draws it.
 
     :param Repeats | None repeats: The repeats block, or ``None`` without repeats.
     :param str sampler_type: The phase's sampler type.
@@ -400,49 +379,30 @@ def standing_repeat_attempts(trials: Sequence[FrozenTrial]) -> list[FrozenTrial]
     return list(standing.values())
 
 
-def configuration_slot(
-    position: int, params: Mapping[str, object], axis: RepeatAxis | None
-) -> tuple[str, str] | None:
-    """Key params by the configuration they measure and the slot they fill in it.
-
-    Without a repeat axis a configuration is its params, with one slot: every attempt at
-    those params, a retried grid cell or a fixed configuration's next attempt, measures the
-    same thing. With one, the configuration is the repeat group (:func:`group_key`) and each
-    repeat value is a slot.
-
-    :param int position: The trial's draw position; a grid cell's is ignored, because only
-        seeded random keys its groups by position.
-    :param Mapping[str, object] params: Recorded params, or a grid cell.
-    :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
-    :return tuple[str, str] | None: ``(configuration, slot)``, or ``None`` for params that
-        never recorded the repeat key.
-    """
-    if axis is None:
-        key = json.dumps(dict(params), sort_keys=True)
-        return key, key
-    if axis.key not in params:
-        return None
-    return group_key(position, params, axis), json.dumps(params[axis.key])
-
-
 def configuration_slots(
     trials: Sequence[FrozenTrial], axis: RepeatAxis | None
 ) -> dict[int, tuple[str, str]]:
     """Key each trial by the configuration it measures and the slot it fills in it.
 
+    Without a repeat axis a configuration is its params, with one slot. With one, the
+    configuration is the repeat group (:func:`group_key`) and each repeat value is a slot.
+
     :param Sequence[FrozenTrial] trials: Every trial of one phase study.
     :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
-    :return dict[int, tuple[str, str]]: :func:`configuration_slot` keys by trial number,
-        leaving out trials that never recorded the repeat key.
+    :return dict[int, tuple[str, str]]: ``(configuration, slot)`` by trial number, leaving out
+        trials that never recorded the repeat key.
     """
     from phasesweep.engine.optuna import _draw_positions
 
     positions = _draw_positions(trials)
     slots: dict[int, tuple[str, str]] = {}
     for trial in trials:
-        keys = configuration_slot(positions[trial.number], trial.params, axis)
-        if keys is not None:
-            slots[trial.number] = keys
+        if axis is None:
+            key = json.dumps(dict(trial.params), sort_keys=True)
+            slots[trial.number] = key, key
+        elif axis.key in trial.params:
+            configuration = group_key(positions[trial.number], trial.params, axis)
+            slots[trial.number] = configuration, json.dumps(trial.params[axis.key])
     return slots
 
 
@@ -560,9 +520,6 @@ def tie_group_comparisons(
 ) -> list[TieGroupComparison]:
     """Describe the other configurations that tie the winner: within its noise band, or exactly.
 
-    The selection advisory, the persisted confound tie check and the reads all take the tie set
-    from here, so a recorded ``within_noise`` always names groups this returns.
-
     :param RankedGroup winner: Selected repeat group.
     :param Sequence[RankedGroup] groups: Every group of the same ranked population, which the
         band pools (:func:`noise_band`).
@@ -571,28 +528,17 @@ def tie_group_comparisons(
         group whose median equals the winner's, without the two band fields.
     """
     band = noise_band(groups)
-    if band is None:
-        return [
-            {
-                "trial_number": group.representative,
-                "params": json_object(group.params),
-                "gap": 0.0,
-                "combined_se": None,
-                "threshold": None,
-            }
-            for group in groups
-            if dict(group.params) != dict(winner.params) and group.aggregate == winner.aggregate
-        ]
     return [
         {
             "trial_number": group.representative,
             "params": json_object(group.params),
             "gap": abs(group.aggregate - winner.aggregate),
-            "combined_se": band.standard_error(winner, group),
-            "threshold": band.threshold(winner, group),
+            "combined_se": None if band is None else band.standard_error(winner, group),
+            "threshold": None if band is None else band.threshold(winner, group),
         }
         for group in groups
-        if dict(group.params) != dict(winner.params) and band.within(winner, group)
+        if dict(group.params) != dict(winner.params)
+        and (group.aggregate == winner.aggregate if band is None else band.within(winner, group))
     ]
 
 
@@ -623,20 +569,6 @@ def _finite_number(value: object, *, label: str) -> float:
     return number
 
 
-def _repeat_value(value: object) -> RepeatValue:
-    """Validate one recorded repeat value.
-
-    :param object value: Parsed value.
-    :raises ValueError: The value is not a JSON scalar, or is a non-finite float.
-    :return RepeatValue: The value.
-    """
-    if value is None or isinstance(value, str | bool | int):
-        return value
-    if isinstance(value, float) and math.isfinite(value):
-        return value
-    raise ValueError("repeats member repeat value is not a finite JSON scalar")
-
-
 def _validate_member(data: object) -> RepeatMember:
     """Validate one member record of a ``repeats`` block.
 
@@ -652,6 +584,13 @@ def _validate_member(data: object) -> RepeatMember:
     constraints = data["constraints"]
     if not isinstance(constraints, Mapping):
         raise ValueError("repeats member constraints is not a mapping")
+    repeat = data["repeat"]
+    if not (
+        repeat is None
+        or isinstance(repeat, str | bool | int)
+        or (isinstance(repeat, float) and math.isfinite(repeat))
+    ):
+        raise ValueError("repeats member repeat value is not a finite JSON scalar")
     try:
         provenance = json_object(data["objective_provenance"])
         trainer_input = json_object(data["trainer_input"])
@@ -660,7 +599,7 @@ def _validate_member(data: object) -> RepeatMember:
         raise ValueError(f"repeats member {number} is malformed: {exc}") from exc
     return {
         "trial_number": number,
-        "repeat": _repeat_value(data["repeat"]),
+        "repeat": repeat,
         "metric": _finite_number(data["metric"], label="member metric"),
         "generation_id": nonempty_text(data["generation_id"], label="repeats member generation_id"),
         "attempt_id": nonempty_text(data["attempt_id"], label="repeats member attempt_id"),
@@ -674,44 +613,6 @@ def _validate_member(data: object) -> RepeatMember:
             for name, value in constraints.items()
         },
         "observed": observed,
-    }
-
-
-def _representative_fields(member: RepeatMember) -> dict[str, object]:
-    """Return the scalar winner fields that describe a group's highest-numbered member.
-
-    :param RepeatMember member: The group's last member.
-    :return dict[str, object]: Winner field name to the value the member requires.
-    """
-    return {
-        "trial_number": member["trial_number"],
-        "generation_id": member["generation_id"],
-        "attempt_id": member["attempt_id"],
-        "trial_dir": member["trial_dir"],
-        "objective_provenance": member["objective_provenance"],
-        "trainer_input": member["trainer_input"],
-        "constraints": member["constraints"],
-    }
-
-
-def _validate_spread(data: object) -> RepeatSpread:
-    """Validate a recorded ``spread`` mapping.
-
-    :param object data: Parsed spread.
-    :raises ValueError: A key is missing or extra, or a value is malformed.
-    :return RepeatSpread: The spread, rebuilt from plain values.
-    """
-    if not isinstance(data, Mapping) or set(data) != set(_SPREAD_KEYS):
-        raise ValueError(f"repeats spread must have exactly {', '.join(_SPREAD_KEYS)}")
-    count = data["n"]
-    if type(count) is not int:
-        raise ValueError("repeats spread n is not an integer")
-    return {
-        "n": count,
-        "mean": _finite_number(data["mean"], label="spread mean"),
-        "sd": _finite_number(data["sd"], label="spread sd"),
-        "min": _finite_number(data["min"], label="spread min"),
-        "max": _finite_number(data["max"], label="spread max"),
     }
 
 
@@ -764,14 +665,15 @@ def _validate_repeats_block(
     for index, member in enumerate(members):
         if any(member["repeat"] == earlier["repeat"] for earlier in members[:index]):
             raise ValueError("repeats members repeat a repeat value")
-    for field, value in _representative_fields(members[-1]).items():
-        if payload.get(field) != value:
+    last: Mapping[str, object] = members[-1]
+    for field in _MEMBER_KEYS:
+        if field not in ("repeat", "metric", "observed") and payload.get(field) != last[field]:
             raise ValueError(f"repeats last member disagrees with the winner's {field}")
     values = [member["metric"] for member in members]
     if reduce_values(values, reduce) != metric_value:
         raise ValueError(f"repeats {reduce} of the member metrics differs from the winner's metric")
     recomputed = spread(values)
-    if _validate_spread(data["spread"]) != recomputed:
+    if data["spread"] != recomputed:
         raise ValueError("repeats spread differs from what its members recompute to")
     if payload.get("observed") != observed_means([member["observed"] for member in members]):
         raise ValueError("repeats observed means differ from the winner's observed values")

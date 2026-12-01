@@ -244,7 +244,7 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
         directory.
     """
     found = _PhaseRows(producing_attempts(studies))
-    axis = repeat_axis(phase)
+    axis = repeat_axis(phase.repeats, phase.sampler.type)
     for study in studies:
         trials = study.get_trials(deepcopy=False)
         numbered = {trial.number: trial for trial in trials}

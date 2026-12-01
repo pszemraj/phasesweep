@@ -128,7 +128,12 @@ def _edge_warnings(
             )
         )
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
-        select_winner(study, experiment, phase_name="p", repeats=repeat_axis(phase))
+        select_winner(
+            study,
+            experiment,
+            phase_name="p",
+            repeats=repeat_axis(phase.repeats, phase.sampler.type),
+        )
     return [record.getMessage() for record in caplog.records if "no trial ran" in record.message]
 
 
@@ -733,7 +738,7 @@ def test_repeat_advisories_keep_the_selected_population_after_failed_top_up(tmp_
         for trial in trials[6:]
         if trial.state == optuna.trial.TrialState.COMPLETE
     ] == [1, 1, 1]
-    axis = repeat_axis(phase)
+    axis = repeat_axis(phase.repeats, phase.sampler.type)
     assert axis is not None
     live_groups = _rank_groups(trials, extended, axis).groups
     represented = next(group for group in live_groups if dict(group.params) == {"width": 3})

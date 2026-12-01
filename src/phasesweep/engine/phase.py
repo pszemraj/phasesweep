@@ -1089,7 +1089,7 @@ def _after_trial(
                         study,
                         _trials_csv_path(experiment, phase.name),
                         experiment,
-                        repeats=repeat_axis(phase),
+                        repeats=repeat_axis(phase.repeats, phase.sampler.type),
                     )
                     run.csv_throttle.mark_written(finished, now)
         complete = trial.state == optuna.trial.TrialState.COMPLETE
@@ -1290,7 +1290,7 @@ def _run_phase(
                 study,
                 _trials_csv_path(experiment, phase.name),
                 experiment,
-                repeats=repeat_axis(phase),
+                repeats=repeat_axis(phase.repeats, phase.sampler.type),
             )
     if isinstance(resumed, Winner):
         return resumed
@@ -1456,7 +1456,7 @@ def _run_phase(
                     study,
                     _trials_csv_path(experiment, phase.name),
                     experiment,
-                    repeats=repeat_axis(phase),
+                    repeats=repeat_axis(phase.repeats, phase.sampler.type),
                 )
 
         run.raise_if_fatal()
@@ -1557,7 +1557,7 @@ def _select_phase_winner(
             study,
             experiment,
             phase_name=phase.name,
-            repeats=repeat_axis(phase),
+            repeats=repeat_axis(phase.repeats, phase.sampler.type),
             emit_advisories=emit_advisories,
         )
     except NoFeasibleTrialError as exc:

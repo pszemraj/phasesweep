@@ -112,8 +112,6 @@ def test_group_key_keeps_seeded_random_slots_apart_and_ignores_the_repeat_key() 
     assert group_key(0, params, random_axis) == group_key(1, {"lr": 0.1, "seed": 1}, random_axis)
     assert group_key(1, params, random_axis) != group_key(2, params, random_axis)
     assert group_key(1, params, grid_axis) == group_key(6, {"seed": 1, "lr": 0.1}, grid_axis)
-    assert random_axis.index_of(1) == 1
-    assert random_axis.index_of(7) is None
 
 
 def test_group_labels_name_each_grid_configuration_by_its_last_member() -> None:

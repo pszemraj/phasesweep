@@ -223,7 +223,7 @@ def unpublished_winner_step(
         trials = study.get_trials(deepcopy=False)
         if _finished_trial_count(trials) < phase.n_trials:
             continue
-        axis = repeat_axis(phase)
+        axis = repeat_axis(phase.repeats, phase.sampler.type)
         eligible = (
             any(_eligible(trial, experiment) for trial in trials)
             if axis is None

@@ -352,8 +352,14 @@ def test_malformed_observed_value_names_the_trial_it_came_from(
     trials[0].user_attrs[observed_attr("mem")] = "3.0"
     study = optuna.create_study(direction="minimize")
     study.add_trials(trials)
+    phase = experiment.phases[0]
 
     with pytest.raises(TrialEvidenceMissingError) as raised:
-        select_winner(study, experiment, phase_name="p", repeats=repeat_axis(experiment.phases[0]))
+        select_winner(
+            study,
+            experiment,
+            phase_name="p",
+            repeats=repeat_axis(phase.repeats, phase.sampler.type),
+        )
 
     assert str(raised.value).startswith(f"{subject} has a malformed 'observed:' value")

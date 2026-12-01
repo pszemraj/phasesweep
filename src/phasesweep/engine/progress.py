@@ -100,7 +100,7 @@ def _repeat_split(
     :return tuple[dict[str, object], tuple[str, object] | None]: The parameters without the
         repeat key, and that key and value when the phase repeats.
     """
-    axis = repeat_axis(phase)
+    axis = repeat_axis(phase.repeats, phase.sampler.type)
     repeat = None
     if axis is not None and axis.key in params:
         repeat = (axis.key, params[axis.key])
