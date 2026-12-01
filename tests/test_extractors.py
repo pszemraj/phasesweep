@@ -35,7 +35,7 @@ from phasesweep.evidence.models import (
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
-from tests.conftest import make_trial_context
+from tests.conftest import await_later_tick, make_trial_context
 from tests.tracking_helpers import ManualClock, attach_wandb_transport
 
 
@@ -60,7 +60,7 @@ def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_pat
     ctx = make_trial_context(tmp_path)
     earlier = ctx.trial_dir / "earlier.txt"
     earlier.write_bytes(b"checkpoint")
-    time.sleep(0.01)
+    await_later_tick(ctx.trial_dir)
     with_later_contents = ctx.trial_dir / "checkpoints"
     with_later_contents.mkdir()
     file = with_later_contents / "new.pt"

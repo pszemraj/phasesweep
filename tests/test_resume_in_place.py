@@ -68,6 +68,7 @@ from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lif
 from phasesweep.tracking import mlflow as mlflow_worker
 from phasesweep.tracking import publication, session
 from tests.conftest import (
+    await_later_tick,
     make_experiment,
     make_trial_context,
     phase_trials,
@@ -85,7 +86,9 @@ _JSON_METRIC = Metric(extractor=JsonExtractor(type="json", path="r.json", key="l
 
 
 def _age(path: Path) -> None:
-    """Date a file an hour back, as an earlier attempt's write would be.
+    """Date a file's modification time an hour back, as an earlier attempt's write would be.
+
+    Its change time becomes the time of this call, which no call can set back.
 
     :param Path path: File to backdate.
     """
@@ -110,6 +113,7 @@ def _resumed_context(
     for path in trial_dir.rglob("*"):
         if path.is_file() and not path.is_symlink():
             _age(path)
+    await_later_tick(trial_dir)
     write_evidence_baseline(experiment, experiment.phases[0], trial_dir, attempt_dir, reused=True)
     return trial_dir, dataclasses.replace(
         make_trial_context(tmp_path),

@@ -1225,6 +1225,28 @@ def write_flag_gated_trainer(tmp_path: Path, flag: Path) -> Path:
     )
 
 
+def await_later_tick(directory: Path) -> None:
+    """Return once a new change is stamped later than every change under a directory.
+
+    A filesystem whose clock advances in ticks (one second on some) gives writes within one
+    tick the same time, so a test that orders writes by their stamps lets a tick pass between
+    them, as the hours between real attempts do. At least 5 ms pass on a fine-grained clock,
+    so a time between the two stamps survives rounding to a float of seconds.
+
+    :param Path directory: Directory holding the earlier writes; it briefly holds a probe file.
+    """
+    newest = max(path.lstat().st_ctime_ns for path in (directory, *directory.rglob("*")))
+    probe = directory / ".clock-probe"
+    deadline = time.monotonic() + 5
+    while True:
+        time.sleep(0.005)
+        probe.touch()
+        if probe.stat().st_ctime_ns > newest:
+            break
+        assert time.monotonic() < deadline, "the filesystem clock did not advance in 5 s"
+    probe.unlink()
+
+
 def make_trial_context(
     tmp_path: Path,
     *,
