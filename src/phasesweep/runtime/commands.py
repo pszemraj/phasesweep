@@ -296,37 +296,25 @@ def flatten_trainer_config(mapping: Mapping[str, JsonValue]) -> dict[str, JsonVa
     :return dict[str, JsonValue]: Dotted key to leaf value, in traversal order.
     """
     flat: dict[str, JsonValue] = {}
-    _flatten_into(flat, mapping, "")
-    return flat
-
-
-def _flatten_into(
-    flat: dict[str, JsonValue], mapping: Mapping[str, JsonValue], prefix: str
-) -> None:
-    """Add the leaves of ``mapping`` to ``flat`` under dotted keys.
-
-    :param dict[str, JsonValue] flat: Accumulator of dotted key to leaf value.
-    :param Mapping[str, JsonValue] mapping: Subtree to walk.
-    :param str prefix: Dotted path of ``mapping``; empty at the root.
-    :raises TypeError: A mapping key is not a string.
-    :raises ValueError: A dotted key is produced twice.
-    """
     for key, value in mapping.items():
         if not isinstance(key, str):
             raise TypeError(
                 f"trainer_config has non-string mapping key {key!r} "
                 f"({type(key).__name__}). Trainer config keys must be strings."
             )
-        path = f"{prefix}.{key}" if prefix else key
-        if isinstance(value, dict) and value:
-            _flatten_into(flat, value, path)
-        elif path in flat:
-            raise ValueError(
-                f"trainer_config produces the dotted key {path!r} twice; a literal key "
-                "containing a dot collides with the nested mapping of the same path."
-            )
-        else:
-            flat[path] = value
+        leaves = (
+            {f"{key}.{sub}": leaf for sub, leaf in flatten_trainer_config(value).items()}
+            if isinstance(value, dict) and value
+            else {key: value}
+        )
+        for path, leaf in leaves.items():
+            if path in flat:
+                raise ValueError(
+                    f"trainer_config produces the dotted key {path!r} twice; a literal key "
+                    "containing a dot collides with the nested mapping of the same path."
+                )
+            flat[path] = leaf
+    return flat
 
 
 def compose_trainer_input(
