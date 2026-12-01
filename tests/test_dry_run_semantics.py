@@ -5,11 +5,20 @@ from pathlib import Path
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import ExecutionContext, Metric, Phase
+from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, Sampler
-from phasesweep.engine.errors import ResumeWinnerMissingError, StudyFingerprintMismatchError
-from phasesweep.evidence.models import LogRegexExtractor
-from tests.conftest import make_experiment
+from phasesweep.engine.errors import (
+    ResumeWinnerMissingError,
+    StudyFingerprintMismatchError,
+    TrialTargetRefusedError,
+)
+from phasesweep.evidence.models import JsonExtractor, LogRegexExtractor
+from tests.conftest import (
+    invoke_cli_boundary,
+    make_experiment,
+    write_experiment_config,
+    write_trainer,
+)
 from tests.ledger_fixtures import tree_snapshot
 
 
@@ -107,3 +116,50 @@ def test_dry_run_refuses_missing_inherited_winner(tmp_path: Path, phases: list[P
         run_experiment(experiment, from_phase=phases[1].name, dry_run=True)
 
     assert not (tmp_path / "runs").exists()
+
+
+def test_dry_run_exits_nonzero_when_both_outcomes_of_its_one_re_read_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One re-read either measures or fails, so refusals of both outcomes refuse the dry run."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        args, _ = ap.parse_known_args()
+        Path(args.out).write_text(json.dumps({"loss": 1.0, "acc": 2.0}))
+        """,
+    )
+
+    def fixed(key: str, n_trials: int) -> Experiment:
+        return make_experiment(
+            persistent=tmp_path,
+            trial_command=f"{trainer} --out {{trial_dir}}/r.json {{overrides}}",
+            metric=Metric(extractor=JsonExtractor(type="json", path="r.json", key=key)),
+            phases=[
+                Phase(
+                    name="p",
+                    n_trials=n_trials,
+                    gpu_policy="none",
+                    fixed_overrides={"x": 1},
+                    max_consecutive_failures=1,
+                )
+            ],
+        )
+
+    run_experiment(fixed("acc", 1))
+    reread = fixed("loss", 2)
+    config = write_experiment_config(tmp_path / "reread.yaml", reread)
+    before = tree_snapshot(tmp_path / "runs")
+
+    assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 1
+    err = capsys.readouterr().err
+    assert "is refused whichever way its re-read ends. If it measures:" in err
+    assert "If it fails:" in err
+    assert "\nfix: " in err
+    assert tree_snapshot(tmp_path / "runs") == before
+    with pytest.raises(TrialTargetRefusedError):
+        run_experiment(reread)

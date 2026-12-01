@@ -68,7 +68,7 @@ from phasesweep.engine.phase import (
 from phasesweep.engine.progress import _log_phase_header
 from phasesweep.engine.reread import AdoptionPlan, plan_adoption
 from phasesweep.engine.selection import PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError
-from phasesweep.engine.state import Winner
+from phasesweep.engine.state import ATTEMPT_ID_ATTR, Winner
 from phasesweep.engine.study_policy import (
     ReachedStudy,
     _accepted_trial_target,
@@ -81,7 +81,7 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
     _validate_study_schema,
 )
-from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.run_report import rerun_clause
 from phasesweep.runtime.commands import render_command
 from phasesweep.runtime.gpu import GpuPool
@@ -576,20 +576,50 @@ def _preview_phase(
     return _preview_launches(experiment, phase, inherited_winners, remaining, reruns)
 
 
-def _refusal_over_both_verdicts(
-    phase: Phase, plan: AdoptionPlan, refusal: PhaseSweepError
-) -> PhaseSweepError:
-    """Name both retry ceilings when every verdict of the re-reads refuses the target.
+def _projections_cover_every_outcome(plan: AdoptionPlan) -> bool:
+    """Say whether the two projections are the only ways the run's re-reads can end.
 
-    Which kept attempts measure decides how many retries a fixed configuration or grid has
-    left, so the run's ceiling lies between the two projections'.
+    A re-read measures or fails, so one re-read has exactly the two outcomes the projections
+    assume, unless its failure lets the run adopt further kept attempts (a retry slot a kept
+    retry fills) whose own re-reads could mix verdicts neither projection holds.
+
+    :param AdoptionPlan plan: The projections.
+    :return bool: Whether at most one attempt is re-read and both projections hold the same
+        attempts.
+    """
+    attempts = [
+        {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in projected.get_trials(deepcopy=False)}
+        for projected in (plan.complete, plan.failed)
+    ]
+    return plan.adoption.rereads <= 1 and attempts[0] == attempts[1]
+
+
+def _refusal_over_both_verdicts(
+    phase: Phase, plan: AdoptionPlan, refusals: Sequence[PhaseSweepError]
+) -> PhaseSweepError:
+    """Combine the refusals of both projections when every outcome of the re-reads is refused.
+
+    Refusals of different kinds name both, since the run meets whichever its re-read leads to.
+    For one kind, which kept attempts measure decides how many retries a fixed configuration or
+    grid has left, so the run's ceiling lies between the two projections'.
 
     :param Phase phase: The phase.
     :param AdoptionPlan plan: The projections.
-    :param PhaseSweepError refusal: The refusal when every re-read measures.
-    :return PhaseSweepError: A refusal naming both ceilings, or ``refusal`` when they agree or
-        it is not a ceiling refusal.
+    :param Sequence[PhaseSweepError] refusals: The refusal when every re-read measures, then
+        the one when every re-read fails.
+    :return PhaseSweepError: A refusal naming both refusals or both ceilings, or the first
+        refusal when they agree or it is not a ceiling refusal.
     """
+    refusal, other = refusals
+    if type(refusal) is not type(other):
+        actions = {refusal.action, other.action}
+        return PhaseSweepError(
+            f"Phase {phase.name!r} is refused whichever way its re-read ends. If it measures: "
+            f"{refusal} If it fails: {other}",
+            action=actions.pop() if len(actions) == 1 else OperatorAction.INSPECT_LOGS,
+            remediation=f"If it measures: {operator_step(refusal)} If it fails: "
+            f"{operator_step(other)}",
+        )
     ceilings = [
         retry_target_ceiling(
             phase,
@@ -686,10 +716,13 @@ def _preview_adoption(
             except PhaseSweepError as exc:
                 verdicts.append(exc)
         refusals = [verdict for verdict in verdicts if isinstance(verdict, PhaseSweepError)]
-        # Refusals of one kind bracket every mix of re-read outcomes; a ceiling refusal one way
-        # and a streak abort the other leave a mix that meets neither, as the run may find.
-        if len(refusals) == len(verdicts) and type(refusals[0]) is type(refusals[1]):
-            raise _refusal_over_both_verdicts(phase, plan, refusals[0])
+        # Refusals of one kind bracket every mix of re-read outcomes, and a lone re-read has no
+        # mix. Otherwise a ceiling refusal one way and a streak abort the other leave a mix
+        # that meets neither, as the run may find.
+        if len(refusals) == len(verdicts) and (
+            type(refusals[0]) is type(refusals[1]) or _projections_cover_every_outcome(plan)
+        ):
+            raise _refusal_over_both_verdicts(phase, plan, refusals)
         if len(refusals) == len(verdicts):
             low, high_or_unknown = 0, None
         elif refusals:
