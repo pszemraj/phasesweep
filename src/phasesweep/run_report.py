@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from phasesweep.config.models import Experiment, Phase, _wandb_query
 from phasesweep.config.search import phase_draws
@@ -96,8 +96,9 @@ class ProgressLine(ReportBlock):
     label_width: int
     head: tuple[str, ...]
     tail: tuple[str, ...] = ()
-    #: Label and text of a note under the facts, or on the name's line when there are none.
-    note: tuple[str, str] | None = None
+    #: A labelled note under the facts, or on the name's line when there are none.
+    note: str | None = None
+    note_label: str = "reason:"
     #: A word of the first line and the style the console gives it.
     marked: tuple[str, Style] | None = None
     separator: str = GAP
@@ -110,16 +111,16 @@ class ProgressLine(ReportBlock):
         :return list[str]: The lines of the block.
         """
         lead = f"{self.phase:<{self.label_width}}{GAP}"
-        if not self.head and self.note is not None:
-            return hang(lead, wrap_labeled(*self.note, width - len(lead)))
+        if not self.head and self.note:
+            return hang(lead, wrap_labeled(self.note_label, self.note, width - len(lead)))
         lines = _lay_out(
             self.phase, self.label_width, self.head, self.tail, width, separator=self.separator
         )
         if self.marked is not None:
             word, style = self.marked
             lines[0] = paint_word(lines[0], word, style, start=len(lead), color=color)
-        if self.note is not None:
-            lines.extend(wrap_labeled(*self.note, width, indent=" " * len(lead)))
+        if self.note:
+            lines.extend(wrap_labeled(self.note_label, self.note, width, indent=" " * len(lead)))
         return lines
 
     def __str__(self) -> str:
@@ -128,17 +129,18 @@ class ProgressLine(ReportBlock):
         :return str: The one-line text.
         """
         facts = self.separator.join([*self.head, *self.tail])
-        note = () if self.note is None else (" ".join(self.note),)
+        note = [f"{self.note_label} {self.note}"] if self.note else []
         return GAP.join([self.phase, *([facts] if facts else []), *note])
 
 
-def _line(
+def progress_line(
     experiment: Experiment,
     phase: Phase,
     head: Sequence[str],
     tail: Sequence[str] = (),
     *,
-    reason: str | None = None,
+    note: str | None = None,
+    note_label: str = "reason:",
     marked: tuple[str, Style] | None = None,
     separator: str = GAP,
 ) -> ProgressLine:
@@ -148,19 +150,15 @@ def _line(
     :param Phase phase: The phase the line names.
     :param Sequence[str] head: Facts packed first.
     :param Sequence[str] tail: Facts that may start a line of their own.
-    :param str | None reason: First line of a recorded cause, if any.
+    :param str | None note: A note such as the first line of a recorded cause, if any.
+    :param str note_label: The note's label, defaults to ``reason:``.
     :param tuple[str, Style] | None marked: Word to style and its style, if any.
     :param str separator: Text between two facts, defaults to two spaces.
     :return ProgressLine: The block to log.
     """
+    width = max(len(item.name) for item in experiment.phases)
     return ProgressLine(
-        phase.name,
-        max(len(item.name) for item in experiment.phases),
-        tuple(head),
-        tuple(tail),
-        ("reason:", reason) if reason else None,
-        marked,
-        separator,
+        phase.name, width, tuple(head), tuple(tail), note, note_label, marked, separator
     )
 
 
@@ -219,7 +217,7 @@ def phase_start(
         clauses.append(f"{phase.n_jobs} at a time")
         if finished:
             clauses.append(f"{finished} already finished")
-    return _line(experiment, phase, clauses, separator=", ")
+    return progress_line(experiment, phase, clauses, separator=", ")
 
 
 def _configuration_tail(params: dict[str, object], repeat: tuple[str, object] | None) -> list[str]:
@@ -279,12 +277,12 @@ def trial_line(
     if recovered:
         tail.append("recovered")
     style = _STATE_STYLES.get(state)
-    return _line(
+    return progress_line(
         experiment,
         phase,
         [fact for fact in facts if fact is not None],
         tail,
-        reason=reason,
+        note=reason,
         marked=None if style is None else (state, style),
     )
 
@@ -314,35 +312,8 @@ def trial_start_line(
     tail = _configuration_tail(params, repeat)
     if resumes is not None:
         tail.append(f"resumes trial {resumes}")
-    return _line(
-        experiment, phase, [f"trial {number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])], tail
-    )
-
-
-def rerun_line(
-    experiment: Experiment, phase: Phase, *, number: int, source: int, reason: str | None
-) -> ProgressLine:
-    """Build the line for a trial scheduled again.
-
-    :param Experiment experiment: The experiment, for the label width.
-    :param Phase phase: The rerun's phase.
-    :param int number: Trial number of the rerun.
-    :param int source: Trial number it repeats.
-    :param str | None reason: First line of the source's recorded cause, if any.
-    :return ProgressLine: The block to log.
-    """
-    return _line(experiment, phase, [f"trial {number}", f"RERUN of trial {source}"], reason=reason)
-
-
-def skipped_line(experiment: Experiment, phase: Phase, why: str) -> ProgressLine:
-    """Build the line for a phase a resumed run does not execute.
-
-    :param Experiment experiment: The experiment, for the label width.
-    :param Phase phase: The skipped phase.
-    :param str why: Where its winner comes from, or that it has none.
-    :return ProgressLine: The block to log.
-    """
-    return replace(_line(experiment, phase, ()), note=("skipped:", why))
+    head = [f"trial {number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])]
+    return progress_line(experiment, phase, head, tail)
 
 
 def winner_line(experiment: Experiment, phase: Phase, winner: Winner) -> ProgressLine:
@@ -354,13 +325,8 @@ def winner_line(experiment: Experiment, phase: Phase, winner: Winner) -> Progres
     :return ProgressLine: The block to log.
     """
     head, tail = winner_facts(winner, experiment.metric.name)
-    return _line(
-        experiment,
-        phase,
-        [f"{_WINNER_WORD}: {head[0]}", *head[1:]],
-        tail,
-        marked=(_WINNER_WORD, "winner"),
-    )
+    head = [f"{_WINNER_WORD}: {head[0]}", *head[1:]]
+    return progress_line(experiment, phase, head, tail, marked=(_WINNER_WORD, "winner"))
 
 
 #: Width of the label column in the banner, after its two-column indent.
@@ -376,31 +342,35 @@ class BannerRow:
     is_path: bool = False
 
 
-def _value_lines(row: BannerRow, room: int, *, color: bool) -> list[str]:
-    """Fit a row's value to ``room`` columns: a path dim and broken at slashes, prose wrapped.
-
-    :param BannerRow row: The row.
-    :param int room: Columns left after the label column.
-    :param bool color: Whether to style a path.
-    :return list[str]: The value's lines, without the label column.
-    """
-    if len(row.text) <= room:
-        lines = [row.text]
-    else:
-        lines = break_path(row.text, room) if row.is_path else wrap(row.text, room)
-    return [paint(line, "path", color=color) for line in lines] if row.is_path else lines
-
-
-def _labelled(label: str, lines: list[str], *, indent: str, column: int, color: bool) -> list[str]:
-    """Hang ``lines`` beside a styled label padded to ``column``.
+def _labelled(
+    label: str,
+    value: str | list[str],
+    *,
+    is_path: bool = False,
+    indent: str,
+    column: int,
+    width: int,
+    color: bool,
+) -> list[str]:
+    """Hang a value beside a styled label padded to ``column``.
 
     :param str label: The label text.
-    :param list[str] lines: The value's lines.
+    :param str | list[str] value: Text to fit, or lines already drawn.
+    :param bool is_path: Whether the text is a path, dim and broken only at slashes.
     :param str indent: Prefix before the label.
     :param int column: Columns the indent and padded label take.
-    :param bool color: Whether to style the label.
+    :param int width: Columns available to each line.
+    :param bool color: Whether to style the label and a path.
     :return list[str]: The lines, the label on the first only.
     """
+    lines = value
+    room = max(width - column, MIN_TEXT_WIDTH)
+    if isinstance(value, str) and len(value) > room:
+        lines = break_path(value, room) if is_path else wrap(value, room)
+    elif isinstance(value, str):
+        lines = [value]
+    if is_path:
+        lines = [paint(line, "path", color=color) for line in lines]
     lead = indent + paint(label, "label", color=color) + " " * (column - len(indent) - len(label))
     return hang(lead, lines, visible=column)
 
@@ -430,10 +400,21 @@ class Banner:
             for name, facts in self.phases
             for line in _lay_out(name, name_width, facts[:1], facts[1:], room)
         ]
-        rows = [(row.label, _value_lines(row, room, color=color)) for row in self.rows]
+        phases = BannerRow("phases", "")
         lines = [f"{paint('phasesweep run', 'label', color=color)}{GAP}{self.experiment}", ""]
-        for label, drawn in [rows[0], ("phases", plans), *rows[1:]]:
-            lines.extend(_labelled(label, drawn, indent=INDENT, column=column, color=color))
+        for row in [self.rows[0], phases, *self.rows[1:]]:
+            value = plans if row is phases else row.text
+            lines.extend(
+                _labelled(
+                    row.label,
+                    value,
+                    is_path=row.is_path,
+                    indent=INDENT,
+                    column=column,
+                    width=width,
+                    color=color,
+                )
+            )
         return [*lines, ""]
 
 
@@ -661,10 +642,15 @@ class LogLine:
         :param bool color: Whether to style the label and the path.
         :return list[str]: The lines of the log line.
         """
-        column = len("log: ")
-        row = BannerRow("log:", self.path, is_path=True)
-        lines = _value_lines(row, max(width - column, MIN_TEXT_WIDTH), color=color)
-        return _labelled(row.label, lines, indent="", column=column, color=color)
+        return _labelled(
+            "log:",
+            self.path,
+            is_path=True,
+            indent="",
+            column=len("log: "),
+            width=width,
+            color=color,
+        )
 
 
 def summary(

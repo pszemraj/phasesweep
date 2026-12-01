@@ -18,7 +18,7 @@ from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, RERUN_OF_ATTR
 from phasesweep.evidence.models import is_extremum_key
-from phasesweep.run_report import report, rerun_line, trial_line, trial_start_line
+from phasesweep.run_report import progress_line, report, trial_line, trial_start_line
 
 # Warnings keep the phase channel that run.log readers match on.
 log = logging.getLogger("phasesweep.engine.phase")
@@ -211,12 +211,11 @@ def _log_reruns(
     trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
     for source, rerun in reruns:
         report.info(
-            rerun_line(
+            progress_line(
                 experiment,
                 phase,
-                number=rerun,
-                source=source,
-                reason=_first_cause_line(trials[source], experiment),
+                [f"trial {rerun}", f"RERUN of trial {source}"],
+                note=_first_cause_line(trials[source], experiment),
             )
         )
     # The trial-directory rules import this module, so they load on first use.

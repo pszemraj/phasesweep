@@ -40,8 +40,7 @@ from phasesweep.run_report import (
     banner,
     interrupted_clause,
     phase_start,
-    rerun_line,
-    skipped_line,
+    progress_line,
     trial_line,
     trial_start_line,
     winner_line,
@@ -398,9 +397,13 @@ def test_a_launching_trial_names_its_gpu_and_the_trial_it_resumes(
 def test_rerun_and_skipped_lines(experiment: Experiment) -> None:
     """A rerun names its source and that trial's cause; a skipped phase says where its winner is."""
     depth = experiment.phases[0]
-    rerun = rerun_line(
-        experiment, depth, number=4, source=2, reason="orchestrator interrupted by SIGINT"
-    )
+
+    def rerun_line(number: int, source: int, reason: str | None) -> ReportBlock:
+        """Build a rerun's line as the engine logs it."""
+        head = [f"trial {number}", f"RERUN of trial {source}"]
+        return progress_line(experiment, depth, head, note=reason)
+
+    rerun = rerun_line(4, 2, "orchestrator interrupted by SIGINT")
     assert console(rerun) == [
         "12:00:00  depth          trial 4  RERUN of trial 2",
         "                         reason: orchestrator interrupted by SIGINT",
@@ -408,10 +411,8 @@ def test_rerun_and_skipped_lines(experiment: Experiment) -> None:
     assert (
         str(rerun) == "depth  trial 4  RERUN of trial 2  reason: orchestrator interrupted by SIGINT"
     )
-    assert console(rerun_line(experiment, depth, number=5, source=3, reason=None)) == [
-        "12:00:00  depth          trial 5  RERUN of trial 3"
-    ]
-    assert console(rerun_line(experiment, depth, number=4, source=2, reason=OOM), 60) == [
+    assert console(rerun_line(5, 3, None)) == ["12:00:00  depth          trial 5  RERUN of trial 3"]
+    assert console(rerun_line(4, 2, OOM), 60) == [
         "12:00:00  depth          trial 4  RERUN of trial 2",
         "                         reason: non-zero exit code 1;",
         "                                 stderr:",
@@ -420,7 +421,8 @@ def test_rerun_and_skipped_lines(experiment: Experiment) -> None:
         "                                 to allocate 2.00 GiB",
     ]
 
-    skipped = skipped_line(experiment, depth, "no published or required winner")
+    why = "no published or required winner"
+    skipped = progress_line(experiment, depth, (), note=why, note_label="skipped:")
     assert console(skipped) == ["12:00:00  depth          skipped: no published or required winner"]
     assert console(skipped, 60) == [
         "12:00:00  depth          skipped: no published or required",

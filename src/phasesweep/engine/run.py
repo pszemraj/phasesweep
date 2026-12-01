@@ -67,7 +67,7 @@ from phasesweep.errors import (
     operator_step,
 )
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
-from phasesweep.run_report import duration_text, report, run_totals, skipped_line, winner_line
+from phasesweep.run_report import duration_text, progress_line, report, run_totals, winner_line
 from phasesweep.runtime.files import ensure_artifact_dir, require_supported_runtime
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
@@ -622,7 +622,8 @@ def _run_experiment_inner(
             and preloaded_winners is not None
             and phase.name not in preloaded_winners
         ):
-            report.info(skipped_line(experiment, phase, "no published or required winner"))
+            why = "no published or required winner"
+            report.info(progress_line(experiment, phase, (), note=why, note_label="skipped:"))
             continue
         inherited = {p: winners[p] for p in phase.inherits}
 
@@ -631,7 +632,8 @@ def _run_experiment_inner(
             winners[phase.name] = preloaded_winners[phase.name]
             if generation is not None:
                 generation.save_winner(phase.name, winners[phase.name])
-            report.info(skipped_line(experiment, phase, "using its validated earlier winner"))
+            why = "using its validated earlier winner"
+            report.info(progress_line(experiment, phase, (), note=why, note_label="skipped:"))
             continue
         skip_until = False
 
