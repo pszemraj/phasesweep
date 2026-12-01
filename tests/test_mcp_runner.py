@@ -115,7 +115,6 @@ from tests.mcp_helpers import (
 from tests.recovery_helpers import make_stale_trial_dirs, recover_run_cli
 
 
-@pytest.mark.integration
 def test_in_process_runner_helper_restores_host_signal_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

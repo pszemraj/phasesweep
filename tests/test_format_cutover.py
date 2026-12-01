@@ -1200,7 +1200,6 @@ def test_journal_kernel_lock_is_released_when_its_owner_dies(tmp_path: Path) -> 
     _assert_journal_unlocked(journal)
 
 
-@pytest.mark.integration
 @pytest.mark.signals_own_pid
 @pytest.mark.parametrize("stage", ["acquire", "release"])
 def test_journal_lock_shutdown_closes_the_acquired_inode(

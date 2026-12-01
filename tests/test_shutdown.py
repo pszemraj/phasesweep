@@ -676,7 +676,6 @@ def test_public_run_experiment_enters_signal_handler_scope(
     assert installed["called"] is True
 
 
-@pytest.mark.integration
 def test_dry_run_does_not_enter_signal_handler_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -688,7 +687,6 @@ def test_dry_run_does_not_enter_signal_handler_scope(
     assert installed["called"] is False
 
 
-@pytest.mark.integration
 def test_defer_shutdown_signals_blocks_and_restores() -> None:
     """The context manager must add SIGTERM/SIGINT to the thread mask on entry
     and restore the original mask on exit."""
@@ -820,7 +818,6 @@ print("post-context", flush=True)
     assert proc.returncode == 128 + signal.SIGTERM
 
 
-@pytest.mark.integration
 def test_deferred_shutdown_services_at_outermost_window_exit() -> None:
     """A shutdown recorded mid-window fires only when the outermost window exits."""
     inner_exited = False
