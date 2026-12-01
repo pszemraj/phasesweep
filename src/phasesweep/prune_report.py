@@ -38,7 +38,7 @@ from phasesweep.runtime.terminal import (
 _ACTION_WIDTH = len("delete")
 
 
-def size_text(size: int) -> str:
+def _size_text(size: int) -> str:
     """Format a byte count in binary units, to one decimal place above bytes.
 
     :param int size: Bytes.
@@ -139,7 +139,7 @@ def _phase_lines(
             _row(
                 "finish",
                 "",
-                size_text(size),
+                _size_text(size),
                 f"left in {PRUNING_DIR}/ by a stopped prune",
                 widths=widths,
                 width=width,
@@ -153,7 +153,7 @@ def _phase_lines(
             _row(
                 action,
                 f"trial {entry.trial}",
-                size_text(entry.size),
+                _size_text(entry.size),
                 _label(entry),
                 widths=widths,
                 width=width,
@@ -172,8 +172,8 @@ def _widths(phases: Sequence[PhasePrune]) -> tuple[int, int]:
     :return tuple[int, int]: The two widths.
     """
     trials = [f"trial {entry.trial}" for phase in phases for entry in phase.entries]
-    sizes = [size_text(entry.size) for phase in phases for entry in phase.entries]
-    sizes += [size_text(size) for phase in phases for _, size in phase.leftovers]
+    sizes = [_size_text(entry.size) for phase in phases for entry in phase.entries]
+    sizes += [_size_text(size) for phase in phases for _, size in phase.leftovers]
     return max(map(len, trials), default=0), max(map(len, sizes), default=0)
 
 
@@ -185,7 +185,7 @@ _KEEPS = (
 )
 
 
-def render_prune_plan(
+def _render_prune_plan(
     plan: PrunePlan,
     config: str,
     *,
@@ -228,7 +228,7 @@ def render_prune_plan(
     lines.extend(
         wrap(
             "Deleted trainer files cannot be restored: a run that would select a deleted trial "
-            f"refuses and names it. Deleting these frees {size_text(plan.freed)}. {_KEEPS}",
+            f"refuses and names it. Deleting these frees {_size_text(plan.freed)}. {_KEEPS}",
             width,
         )
     )
@@ -243,7 +243,7 @@ def render_prune_plan(
     return "\n".join(lines)
 
 
-def deleted_line(path: Path, size: int, *, color: bool) -> str:
+def _deleted_line(path: Path, size: int, *, color: bool) -> str:
     """Report one removed directory as it goes.
 
     :param Path path: The directory's path before it was moved aside, or a leftover.
@@ -251,10 +251,10 @@ def deleted_line(path: Path, size: int, *, color: bool) -> str:
     :param bool color: Whether to dim the path.
     :return str: ``deleted  <size>  <path>``.
     """
-    return f"deleted{GAP}{size_text(size)}{GAP}" + paint(display_path(path), "path", color=color)
+    return f"deleted{GAP}{_size_text(size)}{GAP}" + paint(display_path(path), "path", color=color)
 
 
-def freed_text(plan: PrunePlan, *, width: int) -> str:
+def _freed_text(plan: PrunePlan, *, width: int) -> str:
     """Close a confirmed prune with what it freed.
 
     :param PrunePlan plan: The plan carried out.
@@ -264,7 +264,7 @@ def freed_text(plan: PrunePlan, *, width: int) -> str:
     count = len(plan.deletions) + sum(len(phase.leftovers) for phase in plan.phases)
     if not count:
         return ""
-    return "\n".join(wrap(f"Freed {size_text(plan.freed)} from {_directories(count)}.", width))
+    return "\n".join(wrap(f"Freed {_size_text(plan.freed)} from {_directories(count)}.", width))
 
 
 def prune_command(
@@ -286,7 +286,7 @@ def prune_command(
 
         :param PrunePlan plan: The plan.
         """
-        text = render_prune_plan(
+        text = _render_prune_plan(
             plan, config, command=command, confirm=confirm, busy=busy, width=width, color=color
         )
         click.echo(text)
@@ -297,7 +297,7 @@ def prune_command(
     plan = prune_trial_directories(
         experiment,
         planned=show,
-        deleted=lambda path, size: click.echo(deleted_line(path, size, color=color)),
+        deleted=lambda path, size: click.echo(_deleted_line(path, size, color=color)),
     )
-    if closing := freed_text(plan, width=width):
+    if closing := _freed_text(plan, width=width):
         click.echo(closing)

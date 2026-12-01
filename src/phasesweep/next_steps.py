@@ -3,7 +3,7 @@
 A run's closing block names ``status`` and ``show-winners``; a stopped run, a stopped
 ``sync-tracking`` and pending MLflow work name the command that continues; an idle ``status``
 names ``sync-tracking`` for ended runs that saved none of their outcomes. Every command carries the
-config path and ``--set`` assignments from :func:`_config_arguments`, so it pastes as is.
+config path and ``--set`` assignments from :func:`config_arguments`, so it pastes as is.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from phasesweep.runtime.terminal import (
 )
 
 
-def _config_arguments(config_path: Path, settings: tuple[str, ...]) -> list[str]:
+def config_arguments(config_path: Path, settings: tuple[str, ...]) -> list[str]:
     """List the arguments that name an experiment's config on a command line, as typed.
 
     :param Path config_path: The config path as typed.
@@ -45,7 +45,7 @@ def _config_arguments(config_path: Path, settings: tuple[str, ...]) -> list[str]
     return [path_word(config_path), *(part for item in settings for part in ("--set", item))]
 
 
-def _rerun_command(config_path: Path, settings: tuple[str, ...], from_phase: str | None) -> str:
+def rerun_command(config_path: Path, settings: tuple[str, ...], from_phase: str | None) -> str:
     """Build the shell-quoted ``phasesweep run`` command that repeats an invocation.
 
     Only what decides which trials run is repeated; ``--verbose`` changes the log alone.
@@ -57,12 +57,12 @@ def _rerun_command(config_path: Path, settings: tuple[str, ...], from_phase: str
     """
     return command_line(
         "run",
-        *_config_arguments(config_path, settings),
+        *config_arguments(config_path, settings),
         *(() if from_phase is None else ("--from-phase", from_phase)),
     )
 
 
-def _resume_hint(config: Experiment, *, command: str, width: int) -> str:
+def resume_hint(config: Experiment, *, command: str, width: int) -> str:
     """Name the next step after a run was stopped by SIGINT, SIGHUP or SIGTERM.
 
     :param Experiment config: The config the stopped run was started with.
@@ -114,7 +114,7 @@ def output_stamps(config: Experiment) -> dict[Path, OutputStamp | None]:
     return {path: _output_stamp(path) for path in paths}
 
 
-def _closing_block(
+def closing_block(
     config: Experiment,
     outcome: TerminalReport,
     *,
@@ -136,7 +136,7 @@ def _closing_block(
     :param str | None from_phase: The ``--from-phase`` value, if given.
     :return Summary | NothingToRun: The block to print.
     """
-    next_command = command_line("status", *_config_arguments(config_path, settings), "--trials")
+    next_command = command_line("status", *config_arguments(config_path, settings), "--trials")
     if outcome.replayed_generation_id is not None:
         return nothing_to_run(
             elapsed=elapsed,
@@ -165,16 +165,14 @@ def _closing_block(
         written_root=display_path(root),
         written=written,
         next_command=next_command,
-        show_winners_command=command_line(
-            "show-winners", *_config_arguments(config_path, settings)
-        ),
+        show_winners_command=command_line("show-winners", *config_arguments(config_path, settings)),
         launch_free_generation_id=(
             outcome.generation_id if outcome.published_without_launch else None
         ),
     )
 
 
-def _echo_sync_step(config: Experiment, config_path: Path, settings: tuple[str, ...]) -> None:
+def echo_sync_step(config: Experiment, config_path: Path, settings: tuple[str, ...]) -> None:
     """Print the ``sync-tracking`` command as typed when a run leaves MLflow work pending.
 
     The engine's closing warning says in words what that command needs, as it also goes to
@@ -194,11 +192,11 @@ def _echo_sync_step(config: Experiment, config_path: Path, settings: tuple[str, 
     except (OSError, ValueError):
         return
     if pending:
-        command = command_line("sync-tracking", *_config_arguments(config_path, settings))
+        command = command_line("sync-tracking", *config_arguments(config_path, settings))
         click.echo(f"MLflow: to send what is pending without training, run:\n{command}", err=True)
 
 
-def _unsaved_tracking_comment(
+def unsaved_tracking_comment(
     config: Experiment, config_path: Path, settings: tuple[str, ...]
 ) -> str | None:
     """Say, for an idle status, that ended runs saved none of their MLflow outcomes.
@@ -216,14 +214,14 @@ def _unsaved_tracking_comment(
     if not count:
         return None
     its = "its" if count == 1 else "their"
-    command = command_line("sync-tracking", *_config_arguments(config_path, settings))
+    command = command_line("sync-tracking", *config_arguments(config_path, settings))
     return (
         f"# MLflow: {plural(count, 'ended run')} saved none of {its} outcomes, so {its} runs "
         f"may still show RUNNING. Save and send them:\n# {command}"
     )
 
 
-def _sync_stopped_text(config: Experiment, generation_id: str | None, command: str) -> str:
+def sync_stopped_text(config: Experiment, generation_id: str | None, command: str) -> str:
     """Say what a shutdown left pending in sync-tracking's scope, and how to send it.
 
     :param Experiment config: The config sync-tracking ran with.

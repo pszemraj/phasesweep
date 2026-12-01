@@ -14,7 +14,7 @@ from phasesweep.engine.paths import _trials_csv_path
 from phasesweep.engine.repeats import RepeatsRecord, spread
 from phasesweep.engine.run import TerminalReport
 from phasesweep.engine.state import PhaseCounts, Winner
-from phasesweep.next_steps import _closing_block, output_stamps
+from phasesweep.next_steps import closing_block, output_stamps
 from phasesweep.run_report import Summary, nothing_to_run, run_totals, summary
 from tests.conftest import (
     ATTEMPT_TRIAL_NAME,
@@ -569,7 +569,7 @@ def test_banner_and_summary_style_only_labels_paths_and_the_winner_mark() -> Non
     assert "\x1b[1mNext:\x1b[0m" in text
 
 
-def test_the_closing_block_lists_a_rewrite_whose_stamp_predates_the_run(tmp_path: Path) -> None:
+def test_theclosing_block_lists_a_rewrite_whose_stamp_predates_the_run(tmp_path: Path) -> None:
     """A trials.csv the run replaced is listed even when its stamp is earlier than the run's start, as a filesystem with one-second timestamps dates a write in the run's first second, and an untouched one is not."""
     phases = [Phase(name=name, n_trials=1, gpu_policy="none") for name in ("p", "q")]
     experiment = make_experiment(persistent=tmp_path, phases=phases)
@@ -594,7 +594,7 @@ def test_the_closing_block_lists_a_rewrite_whose_stamp_predates_the_run(tmp_path
         uncertain_attempt_ids=frozenset(),
         winners={},
     )
-    block = _closing_block(
+    block = closing_block(
         experiment,
         outcome,
         elapsed=1.0,

@@ -103,16 +103,16 @@ from phasesweep.mcp.registry import (
 from phasesweep.mcp.scaffold import scaffold_catalog_text
 from phasesweep.mcp.tool_names import TOOL_NAMES
 from phasesweep.next_steps import (
-    _closing_block,
-    _config_arguments,
-    _echo_sync_step,
-    _rerun_command,
-    _resume_hint,
-    _sync_stopped_text,
-    _unsaved_tracking_comment,
+    closing_block,
+    config_arguments,
+    echo_sync_step,
     output_stamps,
+    rerun_command,
+    resume_hint,
+    sync_stopped_text,
+    unsaved_tracking_comment,
 )
-from phasesweep.reporting import _progress_values, report_objective
+from phasesweep.reporting import progress_values, report_objective
 from phasesweep.run_report import (
     INTERRUPTED_LABEL,
     Banner,
@@ -628,7 +628,7 @@ def report_objective_cmd(
                     f"{item!r} does not end in a number.", param_hint="'--progress'"
                 ) from None
     try:
-        _progress_values(progress)
+        progress_values(progress)
     except ValueError as exc:
         raise click.BadParameter(str(exc), param_hint="'--progress'") from exc
     try:
@@ -745,9 +745,9 @@ def run(
                 click.echo("phasesweep: stopped after the result was published.", err=True)
             elif not dry_run:
                 click.echo(
-                    _resume_hint(
+                    resume_hint(
                         config,
-                        command=_rerun_command(config_path, settings, from_phase),
+                        command=rerun_command(config_path, settings, from_phase),
                         width=terminal_width(sys.stderr),
                     ),
                     err=True,
@@ -756,7 +756,7 @@ def run(
         else:
             if not dry_run and finished:
                 _print_block(
-                    _closing_block(
+                    closing_block(
                         config,
                         finished[-1],
                         elapsed=time.monotonic() - started,
@@ -771,7 +771,7 @@ def run(
             # stays pending, however the run ended; a run refused before that, as by a live
             # run's lock, gets no step to send records it may not own.
             if not dry_run and finished:
-                _echo_sync_step(config, config_path, settings)
+                echo_sync_step(config, config_path, settings)
 
 
 def _print_block(block: Banner | Summary | NothingToRun | LogLine) -> None:
@@ -857,7 +857,7 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
         "Checked the config alone. A dry run also compares it with the recorded study and "
         "its trials' environment, and checks the trial program on PATH:"
     )
-    dry_run = command_line("run", *_config_arguments(config_path, settings), "--dry-run")
+    dry_run = command_line("run", *config_arguments(config_path, settings), "--dry-run")
     click.echo("\n".join([*wrap(sentence, terminal_width(sys.stdout)), dry_run]))
 
 
@@ -1315,10 +1315,10 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     """
     config = _command_config(config_path, settings=settings)
     require_study(config)
-    rerun_command = _rerun_command(config_path, settings, None)
+    run_command = rerun_command(config_path, settings, None)
     active = _status_run_is_active(config)
     # A live run's own summary run has no record until its closeout, so only an idle read asks.
-    unsaved = _unsaved_tracking_comment(config, config_path, settings) if active is False else None
+    unsaved = unsaved_tracking_comment(config, config_path, settings) if active is False else None
     if show_trials:
         tables = read_trial_tables(config, latest=True)
         width = terminal_width(sys.stdout)
@@ -1333,7 +1333,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
                 ),
             )
         elif running and active is False:
-            click.echo(unsettled_running_comment(running, rerun_command, width))
+            click.echo(unsettled_running_comment(running, run_command, width))
         if unsaved:
             click.echo(unsaved)
         click.echo(
@@ -1343,7 +1343,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
                 csv_root=None if config.persistent else _experiment_dir(config),
                 width=width,
                 color=use_color(sys.stdout),
-                rerun_command=rerun_command,
+                rerun_command=run_command,
             )
         )
         raise_for_unusable_publication(
@@ -1370,7 +1370,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     if active:
         click.echo(_RUN_ACTIVE_COMMENT)
     elif running and suggest_resume:
-        click.echo(unsettled_running_comment(running, rerun_command))
+        click.echo(unsettled_running_comment(running, run_command))
     if unsaved:
         click.echo(unsaved)
     # A recorded refusal needs no idle probe: it holds whether or not a run is active, unless
@@ -1384,7 +1384,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
         for line in _operational_error_text(refusal).splitlines():
             click.echo(f"# {line}")
         if isinstance(refusal, PendingRereadNotice):
-            _render_phase_comment(rerun_command, prefix="# ")
+            _render_phase_comment(run_command, prefix="# ")
     for phase_name, pruned in inspection.pruned.items():
         click.echo(f"# {phase_name}: {pruned_trials_note(pruned)}")
     trial_data_available = not config.persistent or all(
@@ -1430,7 +1430,7 @@ def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
     prune_command(
         config,
         str(config_path),
-        command=command_line("prune", *_config_arguments(config_path, settings), "--confirm"),
+        command=command_line("prune", *config_arguments(config_path, settings), "--confirm"),
         busy=None if confirm else _status_run_is_active(config),
         confirm=confirm,
     )
@@ -1476,7 +1476,7 @@ def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[
 
     command = command_line(
         "sync-tracking",
-        *_config_arguments(config_path, settings),
+        *config_arguments(config_path, settings),
         *(() if generation_id is None else ("--generation", generation_id)),
     )
     tally = DeliveryTally()
@@ -1490,7 +1490,7 @@ def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
         except PhaseSweepShutdown:
-            click.echo(_sync_stopped_text(config, generation_id, command), err=True)
+            click.echo(sync_stopped_text(config, generation_id, command), err=True)
             raise
     click.echo(yaml.safe_dump(counts, sort_keys=False).rstrip())
     if not counts["pending"]:

@@ -65,7 +65,7 @@ def _json_number(value: object) -> int | float | None:
         return None
 
 
-def _progress_values(progress: Mapping[str, object]) -> dict[str, int | float]:
+def progress_values(progress: Mapping[str, object]) -> dict[str, int | float]:
     """Validate named training-progress counters reported beside the step.
 
     :param Mapping[str, object] progress: Axis name to position, such as
@@ -148,7 +148,7 @@ def report_objective(
         "step": step_number,
     }
     if progress is not None:
-        evaluation["progress"] = _progress_values(progress)
+        evaluation["progress"] = progress_values(progress)
 
     destination = Path(_required_trial_environment("PHASESWEEP_OBJECTIVE_PATH"))
     identity = {key: _required_trial_environment(key) for key in _IDENTITY_ENV}

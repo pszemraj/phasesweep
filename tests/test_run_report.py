@@ -34,7 +34,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.errors import UnsafeProcessCleanupError, operator_step
 from phasesweep.evidence.models import RequiredFileGate, WandbExtractor, WandbSummaryRequiredGate
-from phasesweep.next_steps import _rerun_command, _resume_hint
+from phasesweep.next_steps import rerun_command, resume_hint
 from phasesweep.run_report import (
     LogLine,
     banner,
@@ -1228,17 +1228,17 @@ def test_the_stop_hint_wraps_its_sentence_and_keeps_the_command_on_one_line(
 ) -> None:
     """Both forms wrap the prose to the terminal, and the command line below it is never broken."""
     config = make_experiment(persistent=tmp_path if persistent else None)
-    command = _rerun_command(Path("sweep.yaml"), ("optimizer.lr=0.01",), None)
+    command = rerun_command(Path("sweep.yaml"), ("optimizer.lr=0.01",), None)
 
-    assert _resume_hint(config, command=command, width=width).splitlines() == expected
+    assert resume_hint(config, command=command, width=width).splitlines() == expected
 
 
 def test_the_stop_hint_never_breaks_a_command_wider_than_the_terminal(tmp_path: Path) -> None:
     """A long config path stays whole on its line at 60 columns, so the line can be pasted."""
     long_path = Path("experiments/a-long-project-name/phasesweep_starter/sweeps/sweep.yaml")
-    command = _rerun_command(long_path, (), "depth")
+    command = rerun_command(long_path, (), "depth")
 
-    lines = _resume_hint(
+    lines = resume_hint(
         make_experiment(persistent=tmp_path), command=command, width=60
     ).splitlines()
 
