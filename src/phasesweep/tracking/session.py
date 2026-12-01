@@ -531,59 +531,55 @@ def _create_bound(
         return read_binding(path.parent, path.name)
     pending = path.with_suffix(_PENDING_SUFFIX)
     stop = operation_deadline(experiment, deadline)
-
-    def reconcile(cause: BaseException | None = None) -> RunBinding | None:
-        """Settle the intent of a sent creation request before the shared deadline; never create.
-
-        :param BaseException | None cause: The failure that left this call's request unconfirmed.
-        :raises RuntimeError: No run carries the identity and the request may still create it.
-        :return RunBinding | None: The run that request created, or ``None`` once an expired
-            intent with no run is retired.
-        """
-        binding = None
-        if time.monotonic() < stop:
-            binding = _settle_pending_creation(
+    # Set once this call's own request is unconfirmed; from then on the call only searches.
+    cause: BaseException | None = None
+    while True:
+        if cause is not None or pending.exists():
+            found = None
+            if time.monotonic() < stop:
+                found = _settle_pending_creation(
+                    experiment,
+                    pending,
+                    identity,
+                    environment,
+                    timeout_at=stop,
+                    deadline=stop,
+                    worker_generation=worker_generation,
+                )
+            if found is not None:
+                return found
+            if cause is not None or pending.exists():
+                raise RuntimeError(
+                    f"MLflow run creation for attempt {identity['attempt_id']} of generation "
+                    f"{identity['generation_id']} is unresolved: an earlier request may still "
+                    f"create the run. Run {SYNC_TRACKING_STEP} to reconcile it."
+                ) from cause
+        record: PendingCreation = {
+            "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
+            "identity": identity,
+            "run_name": run_name,
+        }
+        write_record(pending, record)
+        request: CreateAction = {"action": "create", "binding": identity, "run_name": run_name}
+        try:
+            created = call_tracking(
                 experiment,
-                pending,
-                identity,
+                worker_generation or identity["generation_id"],
+                request,
                 environment,
-                timeout_at=stop,
-                deadline=stop,
-                worker_generation=worker_generation,
+                stop,
             )
-        if binding is None and (cause is not None or pending.exists()):
-            raise RuntimeError(
-                f"MLflow run creation for attempt {identity['attempt_id']} of generation "
-                f"{identity['generation_id']} is unresolved: an earlier request may still create "
-                f"the run. Run {SYNC_TRACKING_STEP} to reconcile it."
-            ) from cause
-        return binding
-
-    if pending.exists() and (settled := reconcile()) is not None:
-        return settled
-    record: PendingCreation = {
-        "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
-        "identity": identity,
-        "run_name": run_name,
-    }
-    write_record(pending, record)
-    request: CreateAction = {"action": "create", "binding": identity, "run_name": run_name}
-    try:
-        created = call_tracking(
-            experiment, worker_generation or identity["generation_id"], request, environment, stop
-        )
-    except OperationRejectedError:
-        # A refused or unsent request created nothing, so a later call may send it afresh.
+        except OperationRejectedError:
+            # A refused or unsent request created nothing, so a later call may send it afresh.
+            _retire_creation(pending)
+            raise
+        except (OperationOutcomeUnknownError, TimeoutError) as exc:
+            cause = exc
+            continue
+        binding = validate_binding(created)
+        write_record(path, binding)
         _retire_creation(pending)
-        raise
-    except (OperationOutcomeUnknownError, TimeoutError) as exc:
-        found = reconcile(exc)
-        assert found is not None
-        return found
-    binding = validate_binding(created)
-    write_record(path, binding)
-    _retire_creation(pending)
-    return binding
+        return binding
 
 
 def _settle_pending_creation(
