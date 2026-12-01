@@ -948,9 +948,26 @@ class PhaseSweepMCP:
                         recovery_required_run_ids=recovery_required_run_ids,
                         unobservable_run_ids=unobservable_run_ids,
                     )
-                config_bytes = self._current_config_bytes(reg)
+                config_bytes = self._current_config_bytes(reg, refusal)
                 for _ in range(10):
-                    pending = self._pending_handle(reg, self._runs.new_run_id(reg.id))
+                    # Persisted before the spawn, with no process identity yet.
+                    pending = RunHandle(
+                        run_id=self._runs.new_run_id(reg.id),
+                        experiment_id=reg.id,
+                        config_sha256=reg.config_sha256,
+                        config_path=str(reg.config_path),
+                        pid=None,
+                        pgid=None,
+                        pid_starttime=None,
+                        started_at=utc_now_iso(),
+                        launch_state="launching",
+                        allow_cancel=reg.allow_cancel,
+                        visible_params_at_launch=(
+                            list(reg.visible_params)
+                            if isinstance(reg.visible_params, list)
+                            else reg.visible_params
+                        ),
+                    )
                     with contextlib.suppress(FileExistsError):
                         preparation = self._runs.prepare_launch(pending, config_bytes)
                         break
@@ -1019,7 +1036,17 @@ class PhaseSweepMCP:
             self._refresh_registry()
             handle = self._require_run_handle(run_id)
             resolved = {"experiment_id": handle.experiment_id, "run_id": run_id}
-            if not self._cancel_allowed(handle):
+            # A decataloged run keeps its launch-time permission; an entry that failed to load
+            # grants it only while every entry with that id declares allow.cancel.
+            allowed = handle.allow_cancel
+            if allowed:
+                try:
+                    allowed = self._registry.get(handle.experiment_id).allow_cancel
+                except CatalogEntryInvalidError:
+                    allowed = self._registry.failed_entry_allows_cancel(handle.experiment_id)
+                except UnknownExperimentError:
+                    pass
+            if not allowed:
                 raise PermissionDeniedError(
                     "cancel", handle.experiment_id, stop_step=self._runner_stop_step(handle)
                 )
@@ -1189,7 +1216,7 @@ class PhaseSweepMCP:
 
     @staticmethod
     def _current_config_bytes(
-        reg: RegisteredExperiment, refusal: _CatalogReloadRefusal | None = None
+        reg: RegisteredExperiment, refusal: _CatalogReloadRefusal | None
     ) -> bytes:
         """Read a cataloged config, refusing when it no longer holds the bytes the registry loaded.
 
@@ -1209,31 +1236,6 @@ class PhaseSweepMCP:
                 raise refusal.error()
             raise ConfigChangedError(reg.id)
         return data
-
-    def _pending_handle(self, reg: RegisteredExperiment, run_id: str) -> RunHandle:
-        """Build the handle a launch persists before it spawns the runner.
-
-        :param RegisteredExperiment reg: Catalog entry being launched.
-        :param str run_id: Minted run id.
-        :return RunHandle: A ``launching`` handle with no process identity.
-        """
-        return RunHandle(
-            run_id=run_id,
-            experiment_id=reg.id,
-            config_sha256=reg.config_sha256,
-            config_path=str(reg.config_path),
-            pid=None,
-            pgid=None,
-            pid_starttime=None,
-            started_at=utc_now_iso(),
-            launch_state="launching",
-            allow_cancel=reg.allow_cancel,
-            visible_params_at_launch=(
-                list(reg.visible_params)
-                if isinstance(reg.visible_params, list)
-                else reg.visible_params
-            ),
-        )
 
     def _record_launch_failure(
         self,
@@ -1509,21 +1511,3 @@ class PhaseSweepMCP:
             if failure is not None:
                 return str(failure["remediation"])
         return runner_stop_step(handle.run_id, None)
-
-    def _cancel_allowed(self, handle: RunHandle) -> bool:
-        """Return whether the run allowed cancel at launch and its catalog entry still does.
-
-        A decataloged run keeps its launch-time permission; an entry that failed to load
-        grants it only while every entry with that id declares ``allow.cancel``.
-
-        :param RunHandle handle: The run.
-        :return bool: Whether cancellation is allowed.
-        """
-        if not handle.allow_cancel:
-            return False
-        try:
-            return self._registry.get(handle.experiment_id).allow_cancel
-        except CatalogEntryInvalidError:
-            return self._registry.failed_entry_allows_cancel(handle.experiment_id)
-        except UnknownExperimentError:
-            return True
