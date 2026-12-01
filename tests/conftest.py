@@ -64,7 +64,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import _recorded_outcome_sequence
 from phasesweep.engine.trial import EnvironmentIdentity, ExecutedTrial
 from phasesweep.evidence.evaluation import TrialContext
-from phasesweep.evidence.models import JsonEnvelopeExtractor, LogRegexExtractor
+from phasesweep.evidence.models import JsonEnvelopeExtractor, JsonExtractor, LogRegexExtractor
 from phasesweep.formats import (
     CONFOUND_SCHEMA_VERSION,
     EVIDENCE_PROVENANCE_SCHEMA_VERSION,
@@ -894,6 +894,75 @@ def grid_experiment(name: str = "phasesweep_starter") -> Experiment:
             )
             for phase in ("depth", "learning_rate")
         ],
+    )
+
+
+def count_launches(path: Path) -> int:
+    """Count the trainer's launches so far.
+
+    :param Path path: The file the trainer appends one line to per launch.
+    :return int: The number of lines, or 0 before the first launch.
+    """
+    return len(path.read_text().splitlines()) if path.exists() else 0
+
+
+def json_key_metric(key: str, goal: str = "minimize") -> Metric:
+    """Read ``key`` from the trainer's ``r.json``.
+
+    :param str key: The JSON key that holds the objective.
+    :param str goal: The optimization direction, defaults to "minimize".
+    :return Metric: The metric.
+    """
+    return Metric(
+        name="loss", goal=goal, extractor=JsonExtractor(type="json", path="r.json", key=key)
+    )
+
+
+def three_cell_grid(*, child: bool = False) -> list[Phase]:
+    """A three-cell grid over x, and optionally a child that inherits it and searches y.
+
+    :param bool child: Whether to add the child phase "c", defaults to False.
+    :return list[Phase]: The phases.
+    """
+    phases = [
+        Phase(
+            name="p",
+            n_trials=3,
+            gpu_policy="none",
+            max_consecutive_failures=5,
+            sampler=Sampler(type="grid"),
+            search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 4])},
+        )
+    ]
+    if child:
+        phases.append(
+            Phase(
+                name="c",
+                inherits=["p"],
+                n_trials=2,
+                gpu_policy="none",
+                max_consecutive_failures=5,
+                sampler=Sampler(type="grid"),
+                search_space={"y": CategoricalParam(type="categorical", choices=[0, 1])},
+            )
+        )
+    return phases
+
+
+def reading_experiment(
+    tmp_path: Path, trainer: Path, metric: Metric, **extra: object
+) -> Experiment:
+    """The experiment under ``tmp_path`` with the given reading settings.
+
+    :param Path tmp_path: The persistent root.
+    :param Path trainer: The trainer script.
+    :param Metric metric: How the objective is read.
+    :param object extra: Further ``make_experiment`` fields; ``phases`` defaults to the grid.
+    :return Experiment: The experiment.
+    """
+    phases = extra.pop("phases", None) or three_cell_grid()
+    return make_experiment(
+        persistent=tmp_path, trainer=trainer, metric=metric, phases=phases, **extra
     )
 
 
