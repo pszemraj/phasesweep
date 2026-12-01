@@ -145,6 +145,19 @@ def test_corrupt_winner_evidence_attrs_fail_closed(attr: str, value: str) -> Non
         select_winner(study, exp)
 
 
+@pytest.mark.parametrize("value", ["{not-json", json.dumps([{"type": "required_file"}]), "[1]"])
+def test_unparseable_and_misshapen_gates_get_one_refusal(value: str) -> None:
+    """Gates that do not parse and gates without a boolean ``passed`` are refused in one wording."""
+    exp = _make_exp()
+    study = _make_study()
+    _add_trial(study, 0.1, extra_user_attrs={GATES_ATTR: value})
+
+    with pytest.raises(TrialEvidenceMissingError) as refused:
+        select_winner(study, exp)
+
+    assert str(refused.value) == f"Winning trial 0 has malformed {GATES_ATTR!r} evidence."
+
+
 @pytest.mark.parametrize(
     ("goal", "first_metric", "second_metric", "expected_x"),
     [
