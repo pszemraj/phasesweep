@@ -328,6 +328,20 @@ class PhaseIdentityRecord(TypedDict):
     search_spaces: list[SearchSpaceEntry]
 
 
+def _malformed_record(study: Study, attr: str, detail: object) -> StudySchemaMismatchError:
+    """Build the refusal of a study's malformed durable record.
+
+    :param Study study: Study holding the record.
+    :param str attr: Name of the attr holding the record.
+    :param object detail: The stored value, or a sentence saying what is wrong with it.
+    :return StudySchemaMismatchError: The refusal.
+    """
+    shown = detail if isinstance(detail, str) else repr(detail)
+    return StudySchemaMismatchError(
+        f"Study {study.study_name!r} has a malformed {attr!r} record: {shown}."
+    )
+
+
 def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
     """Read the identity a phase's study was bound to.
 
@@ -371,9 +385,7 @@ def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
             "search_spaces": parsed,
         }
     except (KeyError, ValueError) as exc:
-        raise StudySchemaMismatchError(
-            f"Study {study.study_name!r} has a malformed {PHASE_IDENTITY_ATTR!r} record: {exc}."
-        ) from exc
+        raise _malformed_record(study, PHASE_IDENTITY_ATTR, str(exc)) from exc
 
 
 def constraint_attr(name: str) -> str:

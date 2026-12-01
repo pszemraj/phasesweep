@@ -60,6 +60,7 @@ from phasesweep.engine.state import (
     TRIAL_TARGET_ATTR,
     _failure_reason_starts,
     _finished_trials,
+    _malformed_record,
     _ParsedTrialOutcome,
     _recorded_identity,
     _unique_trial_outcomes,
@@ -300,20 +301,6 @@ class _AllocationRecord(TypedDict):
     generation_id: str
     first_trial_number: int
     trainer_environment: str
-
-
-def _malformed_record(study: optuna.Study, attr: str, detail: object) -> StudySchemaMismatchError:
-    """Build the refusal of a study's malformed durable record.
-
-    :param optuna.Study study: Study holding the record.
-    :param str attr: Name of the attr holding the record.
-    :param object detail: The stored value, or a sentence saying what is wrong with it.
-    :return StudySchemaMismatchError: The refusal.
-    """
-    shown = detail if isinstance(detail, str) else repr(detail)
-    return StudySchemaMismatchError(
-        f"Study {study.study_name!r} has a malformed {attr!r} record: {shown}."
-    )
 
 
 def _load_accepted_partial_decision(
