@@ -1,14 +1,7 @@
-"""Toy training script used by phasesweep examples and tests.
+"""Toy training script behind the ``phasesweep-fake-train`` console script that the packaged templates and examples run.
 
-Installing phasesweep provides it as the ``phasesweep-fake-train`` console script, the command
-the packaged templates and examples run.
-
-The loss is a deterministic formula of the model, optimizer and regularization values. An
-optional integer ``seed`` (a top-level ``seed`` in the config YAML, or a ``seed=N`` /
-``--seed=N`` token) adds a Gaussian term of scale ``SEED_NOISE_SCALE``, drawn deterministically
-from that seed and the trial's hyperparameters, so one seed gives different configurations
-different noise: neighboring learning rates scatter around the trend, and repeats over seeds
-spread, the way a noisy objective does. Without a seed there is no noise.
+The loss is a deterministic formula of the hyperparameters. An optional integer ``seed`` (top-level ``seed`` in the config YAML, or a ``seed=N`` / ``--seed=N`` token) adds Gaussian noise of scale ``SEED_NOISE_SCALE``, drawn from that seed and the trial's hyperparameters.
+One seed gives different configurations different noise, so neighboring learning rates scatter around the trend as in a noisy objective; without a seed there is none.
 """
 
 from __future__ import annotations
