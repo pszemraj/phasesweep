@@ -1001,19 +1001,14 @@ class PhaseSweepMCP:
                         unobservable_run_ids=unobservable_run_ids,
                     )
                 config_bytes = self._current_config_bytes(reg)
-                preparation: PreparedRun | None = None
                 for _ in range(10):
-                    run_id = self._runs.new_run_id(reg.id)
-                    pending = self._pending_handle(reg, run_id)
-                    try:
+                    pending = self._pending_handle(reg, self._runs.new_run_id(reg.id))
+                    with contextlib.suppress(FileExistsError):
                         preparation = self._runs.prepare_launch(pending, config_bytes)
-                    except FileExistsError:
-                        continue
-                    break
+                        break
                 else:
                     raise RuntimeError("failed to mint an unused MCP run id")
-                assert preparation is not None
-                resolved["run_id"] = run_id
+                resolved["run_id"] = pending.run_id
                 handle: RunHandle | None = None
                 try:
                     handle = self._spawn(reg, from_phase, preparation)
@@ -1441,9 +1436,6 @@ class PhaseSweepMCP:
         pid_namespace = read_pid_namespace()
         if pid_namespace is None:
             raise RuntimeError("cannot read this process's PID namespace; launch refused")
-        config_snapshot_path = preparation.config_snapshot_path
-        log_path = self._runs.log_path(run_id)
-        status_path = self._runs.status_path(run_id)
         ready_read, ready_write = os.pipe()
         ack_read, ack_write = os.pipe()
         cmd = [
@@ -1456,9 +1448,9 @@ class PhaseSweepMCP:
             str(RUNNER_SCRIPT_PATH),
             *_runner_protocol_argv(
                 run_id=run_id,
-                config_snapshot_path=config_snapshot_path,
+                config_snapshot_path=preparation.config_snapshot_path,
                 config_sha256=reg.config_sha256,
-                status_path=status_path,
+                status_path=self._runs.status_path(run_id),
                 state_dir=self._state_dir,
                 experiment_id=reg.id,
                 started_at=pending.started_at,
@@ -1473,23 +1465,21 @@ class PhaseSweepMCP:
             cmd.append("--allow-cancel")
         if from_phase is not None:
             cmd += ["--from-phase", from_phase]
-        spawn_cwd = self._state_dir
-        ensure_private_dir(spawn_cwd)
+        ensure_private_dir(self._state_dir)
         # Once Popen returns, interrupts also require cleanup of the owned child.
         proc: subprocess.Popen[bytes] | None = None
-        handle: RunHandle | None = None
         pid_starttime: int | None = None
         boot_id: str | None = None
         runner_acknowledged = False
         try:
-            with open_private_text(log_path, "w") as log_file:
+            with open_private_text(self._runs.log_path(run_id), "w") as log_file:
                 proc = subprocess.Popen(  # argv list, no shell, server-controlled
                     cmd,
                     stdin=subprocess.DEVNULL,
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,  # own session/pgid; survives restart; signal as a group
-                    cwd=str(spawn_cwd),
+                    cwd=str(self._state_dir),
                     # Drop only the interpreter's pre-import code hooks; the user site stays
                     # as this server has it, so trainers see the same site as from a shell.
                     env={
@@ -1545,6 +1535,7 @@ class PhaseSweepMCP:
             ack_write = -1
             with contextlib.suppress(OSError):
                 os.close(acknowledged_fd)
+            return handle
         except BaseException as exc:
             if proc is None:
                 # Opening the log or Popen itself failed: no child exists.
@@ -1567,8 +1558,6 @@ class PhaseSweepMCP:
                 if fd >= 0:
                     with contextlib.suppress(OSError):
                         os.close(fd)
-        assert handle is not None
-        return handle
 
     def _runner_stop_step(self, handle: RunHandle) -> str | None:
         """Name the operator's route to stop a running run that cancel_run refuses.
