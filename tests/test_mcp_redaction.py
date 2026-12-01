@@ -26,6 +26,7 @@ from phasesweep.mcp.redaction import (
     status_payload,
     winners_payload,
 )
+from phasesweep.mcp.registry import VisibleParamsPolicy
 from phasesweep.mcp.snapshots import (
     MetricSnapshot,
     ObjectiveEvidenceSnapshot,
@@ -72,7 +73,7 @@ def _winners_payload(
     experiment_id: str,
     views: list[PhaseWinnerView],
     *,
-    visible_params: object = "none",
+    visible_params: VisibleParamsPolicy = "none",
 ) -> dict[str, object]:
     return winners_payload(
         experiment_id,
@@ -82,7 +83,7 @@ def _winners_payload(
         result_source="current_shared_study",
         publication_integrity="ok",
         current_generation_id=None,
-        visible_params=visible_params,  # type: ignore[arg-type]
+        visible_params=visible_params,
     )
 
 
@@ -260,7 +261,7 @@ def test_assert_no_sensitive_actually_catches_a_leak() -> None:
 )
 def test_winners_payload_applies_visible_params_policy(
     params: dict[str, object],
-    policy: object,
+    policy: VisibleParamsPolicy,
     expected: dict[str, object],
     redacted: bool,
 ) -> None:
@@ -315,11 +316,11 @@ def test_winners_payload_applies_visible_params_policy(
     ],
 )
 def test_visible_params_intersection_never_broadens_either_policy(
-    launch_policy: object,
-    current_policy: object,
-    expected: object,
+    launch_policy: VisibleParamsPolicy,
+    current_policy: VisibleParamsPolicy,
+    expected: VisibleParamsPolicy,
 ) -> None:
-    assert intersect_visible_params(launch_policy, current_policy) == expected  # type: ignore[arg-type]
+    assert intersect_visible_params(launch_policy, current_policy) == expected
 
 
 def test_winners_payload_computes_phase_completeness_and_provenance() -> None:

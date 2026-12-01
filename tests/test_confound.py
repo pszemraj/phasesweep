@@ -6,8 +6,8 @@ import copy
 import json
 import logging
 import math
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import optuna
 import pytest
@@ -21,6 +21,8 @@ from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.confound import (
     CONFOUND_CHECKS,
     CONFOUND_VERDICTS,
+    ConfoundBlock,
+    PositionGroup,
     RevisionRead,
     _assess_population,
     _confound_summary,
@@ -73,13 +75,13 @@ _RUNNING = optuna.trial.TrialState.RUNNING
 
 def _envelope(
     checkpoint: str = "final.pt", step: int = 1000, *, tokens: int | None = None
-) -> dict[str, Any]:
+) -> JsonObject:
     """Return a current-format ``json_envelope`` objective provenance record.
 
     With ``tokens``, the extractor declared ``evaluation_axis: tokens`` and the
     trainer reported that position beside its step.
     """
-    progress = (
+    progress: JsonObject = (
         {"axis": "step", "value": step} if tokens is None else {"axis": "tokens", "value": tokens}
     )
     return {
@@ -122,9 +124,9 @@ def test_envelope_provenance_requires_an_evaluation_axis_position(progress):
         _validate_objective_provenance(record, subject="Trial 0")
 
 
-def _wandb(value: float | None = 1000, axis: str = "eval/step") -> dict[str, Any]:
+def _wandb(value: float | None = 1000, axis: str = "eval/step") -> JsonObject:
     """Return a current-format ``wandb`` objective provenance record."""
-    located = {"axis": axis, "value": value}
+    located: JsonObject = {"axis": axis, "value": value}
     return {
         "schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION,
         "extractor": {"kind": "wandb", "config_sha256": "0" * 64},
@@ -184,12 +186,12 @@ def _trials(
 
 
 def _assess(
-    trials: list[Any],
-    ranked: list[Any],
+    trials: list[optuna.trial.FrozenTrial],
+    ranked: list[optuna.trial.FrozenTrial],
     *,
-    provenance: dict[int, dict[str, Any]] | None = None,
+    provenance: Mapping[int, JsonObject] | None = None,
     revisions: dict[str, RevisionRead] | None = None,
-) -> dict[str, Any]:
+) -> ConfoundBlock:
     """Assess ``ranked`` with the lowest value winning, as minimize selection does."""
     winner = min(ranked, key=lambda trial: (trial.value, trial.number))
     records = provenance or {trial.number: log_regex_provenance() for trial in ranked}
@@ -431,7 +433,7 @@ def test_fixed_token_budget_reached_within_a_batch_is_one_point() -> None:
     ],
 )
 def test_evaluation_point_disagreement_is_heterogeneous(
-    records: dict[int, dict[str, Any]], axis: str, groups: list[dict[str, Any]]
+    records: dict[int, JsonObject], axis: str, groups: list[PositionGroup]
 ) -> None:
     trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.4, 2), (_COMPLETE, 0.3, 3))
     block = _assess(trials, trials, provenance=records)
@@ -467,7 +469,7 @@ def test_evaluation_point_disagreement_is_heterogeneous(
     ],
 )
 def test_evaluation_point_is_not_checked_without_every_position(
-    records: dict[int, dict[str, Any]] | None, reason: str
+    records: dict[int, JsonObject] | None, reason: str
 ) -> None:
     trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.4, 2), (_COMPLETE, 0.3, 3))
     block = _assess(trials, trials, provenance=records)
@@ -1056,15 +1058,17 @@ def test_assessed_block_survives_yaml_and_validation_unchanged() -> None:
 
 
 def _mutated(
-    path: tuple[Any, ...], value: Any, block: dict[str, Any] | None = None
-) -> dict[str, Any]:
+    path: tuple[str, ...], value: object, block: ConfoundBlock | None = None
+) -> Mapping[str, object]:
     """Return a valid block with the value at ``path`` replaced, or deleted for ``...``."""
     if block is None:
         trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.4, 2))
         block = _assess(trials, trials)
-    target = block
+    target: object = block
     for key in path[:-1]:
+        assert isinstance(target, dict)
         target = target[key]
+    assert isinstance(target, dict)
     if value is ...:
         del target[path[-1]]
     else:
@@ -1123,19 +1127,19 @@ def _mutated(
         ),
     ],
 )
-def test_validator_rejects_malformed_blocks(path: tuple[Any, ...], value: Any) -> None:
+def test_validator_rejects_malformed_blocks(path: tuple[str, ...], value: object) -> None:
     with pytest.raises(ValueError, match="confound"):
         # Trial 1, at 0.4, won the default block.
         _validate_confound_block(_mutated(path, value), winner_trial=1)
 
 
-def _all_checked() -> dict[str, Any]:
+def _all_checked() -> ConfoundBlock:
     """Assess two ranked trials that tie on distinct params beside one failure."""
     trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.5, 2), (_FAIL, None, 3))
     return _assess(trials, trials[:2], provenance={0: _envelope(), 1: _envelope()})
 
 
-def _evaluation(verdict: str, *groups: tuple[int, list[int]]) -> dict[str, Any]:
+def _evaluation(verdict: str, *groups: tuple[int, list[int]]) -> dict[str, object]:
     values = [{"value": value, "trials": trials} for value, trials in groups]
     return {"verdict": verdict, "detail": {"axis": "step", "values": values}}
 
@@ -1406,7 +1410,7 @@ def test_confound_block_never_moves_a_downstream_fingerprint() -> None:
     assert len(fingerprints) == 1
 
 
-def _candidate_attrs(number: int, provenance: dict[str, Any]) -> dict[str, Any]:
+def _candidate_attrs(number: int, provenance: JsonObject) -> JsonObject:
     """Return the user attrs a selection candidate carries."""
     return {
         GENERATION_ID_ATTR: "generation-test",

@@ -131,7 +131,7 @@ def _schema_inventory() -> dict[str, str]:
                 suffix = " = " + json.dumps(default)
             kind = _type_signature(value)
             if name == "CategoricalParam" and key == "choices":
-                # The schema uses Any; its validator narrows the scalar domain.
+                # The reference spells this scalar domain null-first, unlike the schema's order.
                 kind = "list[null | bool | int | float | string]"
             path = f"{prefix}.{key}" if prefix else key
             inventory[path] = kind + suffix

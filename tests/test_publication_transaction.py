@@ -22,7 +22,6 @@ import signal
 import stat
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -986,9 +985,11 @@ def test_published_reads_consume_the_bytes_validation_read(
     swapped["metric"][experiment.metric.name] = validated_metric + 1.0
     original_validate = validation_ops._validate_generation_manifest
 
-    def validate_then_swap(*args: Any, **kwargs: Any) -> validation_ops.ValidatedPublication:
+    def validate_then_swap(
+        generation_dir: Path, generation_id: str, summary: Mapping[str, object]
+    ) -> validation_ops.ValidatedPublication:
         winner_path.write_bytes(validated_bytes)
-        validated = original_validate(*args, **kwargs)
+        validated = original_validate(generation_dir, generation_id, summary)
         winner_path.write_text(yaml.safe_dump(swapped, sort_keys=False))
         return validated
 

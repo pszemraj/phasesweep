@@ -13,7 +13,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import IO
 from unittest.mock import Mock
 
 import pytest
@@ -68,6 +68,7 @@ from tests.conftest import (
 from tests.ledger_fixtures import republish_as_incomplete
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
+    PopenCapture,
     drift_experiment,
     live_runs,
     make_dead_run_handle,
@@ -107,7 +108,7 @@ def _fail_popen(*args: object, **kwargs: object) -> None:
 def _launch_with_poison_project(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[dict[str, Any], Path, Path, dict[str, str]]:
+) -> tuple[PopenCapture, Path, Path, dict[str, str]]:
     """Launch against a project dir seeded with import-time code and capture the spawn.
 
     The project directory holds every hook that runs before the runner's first
@@ -122,7 +123,7 @@ def _launch_with_poison_project(
 
     :param Path tmp_path: Test-scoped directory.
     :param pytest.MonkeyPatch monkeypatch: Patcher for env and ``Popen``.
-    :return tuple[dict[str, Any], Path, Path, dict[str, str]]: Captured spawn,
+    :return tuple[PopenCapture, Path, Path, dict[str, str]]: Captured spawn,
         project dir, marker dir, and the poisoned parent environment.
     """
     config = write_srv_config(tmp_path)
@@ -783,19 +784,35 @@ def test_launch_terminates_real_runner_when_log_context_exit_fails(
     config, app, _registry, store = side_effect_app(tmp_path)
     real_popen = subprocess.Popen
     real_open_private_text = mcp_tools.open_private_text
-    spawned: list[subprocess.Popen[Any]] = []
+    spawned: list[subprocess.Popen[bytes]] = []
 
     @contextlib.contextmanager
-    def fail_log_close(path: Path, mode: str) -> Iterator[Any]:
+    def fail_log_close(path: Path, mode: str) -> Iterator[IO[str]]:
         with real_open_private_text(path, mode) as handle:
             yield handle
         if path.suffix == ".log":
             raise OSError("injected log context exit failure")
 
-    def sleeping_popen(cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+    def sleeping_popen(
+        cmd: list[str],
+        *,
+        stdin: int,
+        stdout: IO[str],
+        stderr: int,
+        start_new_session: bool,
+        cwd: str,
+        env: dict[str, str],
+        pass_fds: tuple[int, ...],
+    ) -> subprocess.Popen[bytes]:
         proc = real_popen(
             [sys.executable, "-c", "import time; time.sleep(60)"],
-            **kwargs,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=start_new_session,
+            cwd=cwd,
+            env=env,
+            pass_fds=pass_fds,
         )
         run_id = cmd[cmd.index("--run-id") + 1]
         pending = store.get(run_id)

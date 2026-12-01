@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
@@ -47,6 +47,9 @@ from tests.ledger_fixtures import (
     tree_snapshot,
 )
 from tests.mcp_helpers import stage_dead_run
+
+if TYPE_CHECKING:
+    from _pytest.mark.structures import ParameterSet
 
 pytestmark = pytest.mark.contract
 
@@ -157,10 +160,10 @@ def _recover_inspect(materialized: Materialized, tmp_path: Path) -> tuple[str, d
     return verdict, tree_changes(state_before, tree_snapshot(state_dir))
 
 
-def _mode_cells() -> list[Any]:
+def _mode_cells() -> list[ParameterSet]:
     """Build the fixture x mode half of the matrix.
 
-    :return list[Any]: One parameter set per readable fixture/mode pair.
+    :return list[ParameterSet]: One parameter set per readable fixture/mode pair.
     """
     return [
         pytest.param(fixture.name, mode, id=f"{fixture.name}-{mode}")

@@ -886,10 +886,10 @@ def _fd_listing_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make listing a directory by descriptor fail, as the private registry scan lists it."""
     real_listdir = os.listdir
 
-    def listdir(path: object = ".") -> list[str]:
+    def listdir(path: str | Path | int = ".") -> list[str]:
         if isinstance(path, int):
             raise OSError(errno.EIO, "Input/output error")
-        return real_listdir(path)  # type: ignore[call-overload]
+        return real_listdir(path)
 
     monkeypatch.setattr(os, "listdir", listdir)
 

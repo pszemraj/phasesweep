@@ -299,12 +299,21 @@ def test_init_catalog_losing_publish_race_preserves_other_writer(
     def lose_publish_race(
         source: str | Path,
         destination: str | Path,
-        **_kwargs: object,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+        follow_symlinks: bool = True,
     ) -> None:
         if Path(destination) == output:
             output.write_text("other process\n")
             raise FileExistsError(destination)
-        original_link(source, destination, **_kwargs)  # type: ignore[arg-type]
+        original_link(
+            source,
+            destination,
+            src_dir_fd=src_dir_fd,
+            dst_dir_fd=dst_dir_fd,
+            follow_symlinks=follow_symlinks,
+        )
 
     monkeypatch.setattr("phasesweep.runtime.files.os.link", lose_publish_race)
 

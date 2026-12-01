@@ -6,7 +6,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import optuna
 import pytest
@@ -768,8 +767,12 @@ def test_interrupted_recovery_keeps_the_raised_target_authorization(
 
     real_after_trial = phase_module._after_trial
 
-    def stop_after_first_outcome(*args: Any, **kwargs: Any) -> None:
-        real_after_trial(*args, **kwargs)
+    def stop_after_first_outcome(
+        run: phase_module._PhaseExecution,
+        study: optuna.Study,
+        trial: optuna.trial.FrozenTrial,
+    ) -> None:
+        real_after_trial(run, study, trial)
         raise RuntimeError("simulated orchestrator stop")
 
     with monkeypatch.context() as ctx:
@@ -779,7 +782,7 @@ def test_interrupted_recovery_keeps_the_raised_target_authorization(
 
     real_set_user_attr = optuna.Study.set_user_attr
 
-    def fail_write(study: optuna.Study, key: str, value: Any) -> None:
+    def fail_write(study: optuna.Study, key: str, value: object) -> None:
         if key == failing_attr:
             raise RuntimeError("simulated storage failure")
         real_set_user_attr(study, key, value)

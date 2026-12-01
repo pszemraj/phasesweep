@@ -12,7 +12,6 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
-from typing import Any
 
 import yaml
 
@@ -30,7 +29,7 @@ def _resolve_repo_path(path: str | Path) -> Path:
     return (REPO_ROOT / candidate).resolve()
 
 
-def _read_yaml_mapping(path: Path) -> tuple[dict[str, Any], str]:
+def _read_yaml_mapping(path: Path) -> tuple[dict[str, object], str]:
     """Read a complete trainer YAML and hash the exact PhaseSweep bytes."""
     raw = path.read_bytes()
     data = yaml.safe_load(raw)
@@ -119,9 +118,12 @@ def _evaluate_final_checkpoint(
 
     use_autocast = bool(config.get("use_autocast", True))
 
-    def autocast_context() -> Any:
+    def autocast_context() -> contextlib.AbstractContextManager[None]:
         if use_autocast:
-            return torch.autocast(device_type=device_type, dtype=amp_dtype)
+            autocast = torch.autocast(device_type=device_type, dtype=amp_dtype)
+            if not isinstance(autocast, contextlib.AbstractContextManager):
+                raise TypeError(f"torch.autocast returned {type(autocast).__name__}")
+            return autocast
         return contextlib.nullcontext()
 
     val_loss_sum = 0.0
@@ -158,7 +160,7 @@ def _evaluate_final_checkpoint(
 
 def _validate_final_evaluation(
     config_sha256: str,
-    metric_record: Mapping[str, Any],
+    metric_record: Mapping[str, object],
 ) -> None:
     """Reject a final evaluation that is malformed or from another attempt's config."""
     val_loss = metric_record.get("val_loss")
@@ -185,15 +187,23 @@ def _validate_final_evaluation(
         raise ValueError("Trainer config does not match this PhaseSweep attempt")
 
 
-def _write_result(metric_record: Mapping[str, Any]) -> None:
-    """Write an attempt-scoped final-checkpoint result artifact."""
+def _write_result(metric_record: Mapping[str, object]) -> None:
+    """Write an attempt-scoped final-checkpoint result artifact.
+
+    :param Mapping[str, object] metric_record: Evaluation that ``_validate_final_evaluation`` accepted.
+    :raises ValueError: The record skipped that validation.
+    """
+    val_loss = metric_record["val_loss"]
+    step = metric_record["step"]
+    if not isinstance(val_loss, int | float) or not isinstance(step, int):
+        raise ValueError(f"Final evaluation was not validated: {metric_record!r}")
     report_objective(
-        float(metric_record["val_loss"]),
+        float(val_loss),
         name="val_loss",
         split="validation",
         policy="final_checkpoint",
         checkpoint="final.pt",
-        step=metric_record["step"],
+        step=step,
         extra={
             "runtime": {
                 "device_type": metric_record["device_type"],

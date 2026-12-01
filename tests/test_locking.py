@@ -947,10 +947,12 @@ def test_open_directory_fd_defers_midwalk_shutdown_and_leaks_no_descriptor(
     real_open = os.open
     fired = False
 
-    def open_then_sigterm(*args: object, **kwargs: object) -> int:
+    def open_then_sigterm(
+        path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
         nonlocal fired
-        fd = real_open(*args, **kwargs)  # type: ignore[arg-type]
-        if not fired and kwargs.get("dir_fd") is not None:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if not fired and dir_fd is not None:
             fired = True
             os.kill(os.getpid(), signal.SIGTERM)
         return fd

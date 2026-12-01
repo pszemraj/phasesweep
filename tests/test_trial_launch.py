@@ -18,7 +18,7 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import IO, TypedDict
 
 import pytest
 import yaml
@@ -48,8 +48,9 @@ from phasesweep.engine.trial import (
     prepare_trainer_input,
 )
 from phasesweep.evidence.evaluation import MlflowObjectiveMissingError
-from phasesweep.evidence.models import JsonEnvelopeExtractor, WandbSummaryRequiredGate
+from phasesweep.evidence.models import Gate, JsonEnvelopeExtractor, WandbSummaryRequiredGate
 from phasesweep.runtime import supervisor
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import ProcessResult, fd_ready, read_attempt_lifecycle
 from phasesweep.tracking.session import attempt_tracking_dir, write_record
 from tests.conftest import make_experiment, make_trial_context, phase_study, write_trainer
@@ -84,6 +85,16 @@ def _launch_attempt_dir(tmp_path: Path) -> Path:
     return _attempt_dir(tmp_path, "attempt-test")
 
 
+class _ExperimentFields(TypedDict, total=False):
+    """Experiment and default-phase fields ``_capture_launch_env`` forwards to ``make_experiment``."""
+
+    trial_command: str
+    override_format: str
+    trainer_config: JsonObject
+    fixed_overrides: dict[str, object]
+    gates: list[Gate]
+
+
 def _capture_launch_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -93,19 +104,19 @@ def _capture_launch_env(
     metric: Metric | None = None,
     gpu_id: int | str | None = 2,
     gpu_lease_fds: tuple[int, ...] = (),
-    experiment_kwargs: dict[str, Any] | None = None,
-    overrides: dict[str, Any] | None = None,
+    experiment_kwargs: _ExperimentFields | None = None,
+    overrides: JsonObject | None = None,
     environment_identity: EnvironmentIdentity | None = None,
     experiment: Experiment | None = None,
-) -> dict[str, Any]:
-    captured: dict[str, Any] = {}
+) -> dict[str, object]:
+    captured: dict[str, object] = {}
 
     def fake_run_supervised(
         _cmd: str,
         *,
         env: dict[str, str],
-        stdout: Any,
-        stderr: Any,
+        stdout: IO[str],
+        stderr: IO[str],
         timeout: float | None,
         attempt_dir: Path,
         attempt_id: str,

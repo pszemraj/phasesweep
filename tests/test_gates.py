@@ -344,10 +344,8 @@ def test_gate_results_mark_expired_local_gate(tmp_path: Path, deadline: float) -
     assert ordinary.deadline_exhausted is False
 
 
-class _UnregisteredGate:
-    """Stand-in for an unsupported gate kind."""
-
-    type = "unregistered"
+class _UnregisteredGate(JsonEqualsGate):
+    """Stand-in for an unsupported gate kind: dispatch matches exact gate classes only."""
 
     def __repr__(self) -> str:
         return "_UnregisteredGate()"
@@ -359,10 +357,12 @@ def test_unregistered_gate_type_fails_instead_of_raising(
 ) -> None:
     """An unhandled gate type fails without aborting the remaining evaluations."""
     ctx = make_trial_context(tmp_path)
-    resolved = time.monotonic() + 5.0 if deadline == "future" else deadline
+    resolved = time.monotonic() + 5.0 if isinstance(deadline, str) else deadline
     known = JsonEqualsGate(type="json_equals", path="result.json", key="ok", value=True)
 
-    results = evaluate_gates(ctx, [_UnregisteredGate(), known], deadline=resolved)  # type: ignore[list-item]
+    unregistered = _UnregisteredGate(type="json_equals", path="result.json", key="ok", value=True)
+
+    results = evaluate_gates(ctx, [unregistered, known], deadline=resolved)
 
     assert len(results) == 2
     assert results[0].passed is False

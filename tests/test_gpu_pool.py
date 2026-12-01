@@ -1128,7 +1128,7 @@ def test_real_nvidia_smi_resolves_index_zero_to_a_uuid(monkeypatch) -> None:
 def test_phase_rejects_invalid_gpu_config(gpu_kwargs: dict[str, object], match: str) -> None:
     """Each invalid GPU declaration is rejected at config validation, not at run time."""
     with pytest.raises(ValueError, match=match):
-        Phase(  # type: ignore[arg-type]
+        Phase(
             name="p",
             n_trials=1,
             search_space={"x": IntParam(type="int", low=0, high=1)},
@@ -1138,7 +1138,7 @@ def test_phase_rejects_invalid_gpu_config(gpu_kwargs: dict[str, object], match: 
 
 def test_gpu_policy_none_parallel_requires_explicit_no_isolation_opt_in() -> None:
     with pytest.raises(ValueError, match="gpu_policy='none'.*allow_no_gpu_isolation"):
-        Phase(  # type: ignore[arg-type]
+        Phase(
             name="p",
             n_trials=1,
             n_jobs=2,
@@ -1146,7 +1146,7 @@ def test_gpu_policy_none_parallel_requires_explicit_no_isolation_opt_in() -> Non
             search_space={"x": IntParam(type="int", low=0, high=1)},
         )
 
-    Phase(  # type: ignore[arg-type]
+    Phase(
         name="p",
         n_trials=1,
         n_jobs=2,
@@ -1157,7 +1157,7 @@ def test_gpu_policy_none_parallel_requires_explicit_no_isolation_opt_in() -> Non
 
 
 def test_gpu_policy_whole_node_accepts_distinct_gpu_ids() -> None:
-    phase = Phase(  # type: ignore[arg-type]
+    phase = Phase(
         name="p",
         n_trials=1,
         gpu_policy="whole_node",
@@ -1170,7 +1170,7 @@ def test_gpu_policy_whole_node_accepts_distinct_gpu_ids() -> None:
 
 def test_single_per_trial_still_accepts_duplicate_device_tokens() -> None:
     """Dedup stays supported pool behavior: only whole_node's count is semantic."""
-    phase = Phase(  # type: ignore[arg-type]
+    phase = Phase(
         name="p",
         n_trials=1,
         gpu_ids=[0, 0, 1],

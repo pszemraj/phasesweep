@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Literal, TypedDict
 
 import optuna
 import pytest
@@ -19,8 +19,15 @@ import yaml
 
 from phasesweep import run_experiment
 from phasesweep.cli import _operational_error_text
+from phasesweep.config.common import StrictJsonScalar
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
+from phasesweep.config.search import (
+    CategoricalParam,
+    FloatParam,
+    IntParam,
+    Sampler,
+    SearchParam,
+)
 from phasesweep.engine import phase as phase_module
 from phasesweep.engine.attempts import _fail_stale_running_trial
 from phasesweep.engine.errors import StudyStorageUnavailableError
@@ -94,6 +101,8 @@ from phasesweep.evidence.models import (
 from phasesweep.formats import STUDY_SCHEMA_VERSION, TRIAL_OUTCOME_SCHEMA_VERSION
 from phasesweep.runtime import process as process_module
 from phasesweep.runtime import remote_worker
+from phasesweep.runtime.gpu import GpuPool
+from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.process import (
     ProcessResult,
     read_attempt_lifecycle,
@@ -963,6 +972,14 @@ def test_parallel_abort_stamps_environment_before_stopping_a_queued_trial(tmp_pa
     ]
 
 
+class _ParallelPhaseFields(TypedDict, total=False):
+    """Phase keywords that run trials in parallel without GPU isolation."""
+
+    n_jobs: int
+    gpu_policy: Literal["none"]
+    allow_no_gpu_isolation: bool
+
+
 def _outcome_write_experiment(
     tmp_path: Path,
     *,
@@ -972,7 +989,7 @@ def _outcome_write_experiment(
 ) -> Experiment:
     """Build the two-trial experiment the outcome-write-failure tests share."""
     trainer = write_trainer(tmp_path / "trainer.py", trainer_body)
-    extra: dict[str, Any] = {}
+    extra: _ParallelPhaseFields = {}
     if n_jobs > 1:
         extra = {"n_jobs": n_jobs, "gpu_policy": "none", "allow_no_gpu_isolation": True}
     return make_experiment(
@@ -1533,11 +1550,11 @@ def test_live_outcome_transition_agrees_with_durable_replay(outcomes: list[str])
         inherited_winners={},
         generation_id="generation",
         environment_identity=_environment_identity(experiment, phase.name),
-        gpu_pool=None,  # type: ignore[arg-type]  # outcome transitions never launch
+        gpu_pool=GpuPool(devices=[]),  # outcome transitions never launch
         optimize_deadline=None,
         timeout_source=None,
     )
-    first_abort: dict[str, Any] | None = None
+    first_abort: JsonObject | None = None
     streak: list[int] = []
     abort_streak: tuple[int, ...] = ()
     for outcome in outcomes:
@@ -1659,7 +1676,7 @@ def test_gpu_unavailability_preserves_accepted_target_and_old_config(
 
 # A pairwise-unequal mixed-type choice set: `True` equals none of the others, so
 # config validation accepts it and each sampled value keeps its own index.
-_FIDELITY_CHOICES: list[Any] = [0, 1.5, "one", True]
+_FIDELITY_CHOICES: list[StrictJsonScalar] = [0, 1.5, "one", True]
 
 # Trainer losses keyed by the rendered argparse token for each choice, chosen so
 # the bool wins. A bool is the value most likely to be silently downgraded to
@@ -1667,14 +1684,14 @@ _FIDELITY_CHOICES: list[Any] = [0, 1.5, "one", True]
 _FIDELITY_LOSSES = {"0": 3.0, "1.5": 2.0, "one": 1.0, "true": 0.0}
 
 
-def _assert_identical_scalar(actual: Any, expected: Any, *, surface: str) -> None:
+def _assert_identical_scalar(actual: object, expected: object, *, surface: str) -> None:
     """Assert two scalars match in both value and concrete type.
 
     Equality alone cannot distinguish ``1`` from ``True``; both value and
     concrete type must match.
 
-    :param Any actual: Value read back from the surface under test.
-    :param Any expected: Value the engine actually sampled.
+    :param object actual: Value read back from the surface under test.
+    :param object expected: Value the engine actually sampled.
     :param str surface: Human-readable name of the surface, for the failure message.
     """
     assert type(actual) is type(expected) and actual == expected, (
@@ -1683,16 +1700,16 @@ def _assert_identical_scalar(actual: Any, expected: Any, *, surface: str) -> Non
     )
 
 
-def _resolved_overrides_by_trial(phase_dir: Path) -> dict[int, dict[str, Any]]:
+def _resolved_overrides_by_trial(phase_dir: Path) -> dict[int, JsonObject]:
     """Read every ``overrides_resolved.json`` under a phase dir, keyed by trial number.
 
     :param Path phase_dir: ``<workdir>/<experiment>/<phase>``.
-    :return dict[int, dict[str, Any]]: Trial number -> resolved override payload.
+    :return dict[int, JsonObject]: Trial number -> resolved override payload.
     """
-    resolved: dict[int, dict[str, Any]] = {}
+    resolved: dict[int, JsonObject] = {}
     for path in sorted(phase_dir.glob("trial_*/overrides_resolved.json")):
         number = int(path.parent.name.split("__")[0].removeprefix("trial_"))
-        resolved[number] = json.loads(path.read_text())
+        resolved[number] = json_object(json.loads(path.read_text()))
     return resolved
 
 
@@ -1747,10 +1764,10 @@ def test_categorical_value_keeps_its_type_across_every_persisted_surface(
     )
 
     # (a) The live value handed to _composed_overrides, i.e. the trainer input.
-    live: dict[int, Any] = {}
+    live: dict[int, StrictJsonScalar] = {}
     real_suggest = _suggest
 
-    def recording_suggest(trial: optuna.Trial, name: str, param: Any) -> Any:
+    def recording_suggest(trial: optuna.Trial, name: str, param: SearchParam) -> StrictJsonScalar:
         value = real_suggest(trial, name, param)
         live[trial.number] = value
         return value
@@ -1825,7 +1842,7 @@ def test_categorical_suggestion_round_trips_through_storage_for_every_sampler(
     param = CategoricalParam(type="categorical", choices=list(_FIDELITY_CHOICES))
     storage_url = _resolve_storage(f"journal:///{tmp_path / 'round-trip.journal'}")
     study_name = f"round-trip::{sampler.type}"
-    live: dict[int, Any] = {}
+    live: dict[int, StrictJsonScalar] = {}
 
     def objective(trial: optuna.Trial) -> float:
         live[trial.number] = _suggest(trial, "x", param)

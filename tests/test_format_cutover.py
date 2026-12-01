@@ -12,7 +12,7 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import IO
 
 import optuna
@@ -422,10 +422,12 @@ def test_unwritable_ledger_directory_fails_before_the_tree_is_bound(
     experiment = _experiment(tmp_path, storage=f"journal:///{missing / 'study.journal'}")
     real_mkdir = Path.mkdir
 
-    def refuse_ledger_directory(path: Path, *args: object, **kwargs: object) -> None:
+    def refuse_ledger_directory(
+        path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
         if path == missing:
             raise PermissionError(13, "Permission denied", str(path))
-        real_mkdir(path, *args, **kwargs)  # type: ignore[arg-type]
+        real_mkdir(path, mode, parents, exist_ok)
 
     if denial == "permissions":
         parent.mkdir()
@@ -497,8 +499,8 @@ def test_claim_ledger_binds_tree_then_returns_bound_handle(tmp_path: Path) -> No
     assert study.user_attrs[ARTIFACT_ROOT_ATTR] == claimed.artifact_root
     reclaimed = claim_ledger(validate_ledger(experiment))
     assert list(reclaimed.studies) == [experiment.phases[0].name]
-    with pytest.raises(TypeError):
-        reclaimed.studies["other"] = study  # type: ignore[index]
+    # A read-only view: item assignment on it raises TypeError.
+    assert isinstance(reclaimed.studies, MappingProxyType)
 
 
 def test_reopening_phase_studies_appends_no_journal_records(tmp_path: Path) -> None:

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import optuna
 import pytest
@@ -28,11 +28,18 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.preview import _read_recorded_phases
 from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.read import experiment_status, read_result, read_status, read_trial_tables
+from phasesweep.engine.read import (
+    EngineStatus,
+    experiment_status,
+    read_result,
+    read_status,
+    read_trial_tables,
+)
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import DURATION_ATTR, TRIAL_OUTCOME_ATTR, observed_attr
 from phasesweep.errors import OperatorAction
 from phasesweep.evidence.models import JsonExtractor, LogRegexExtractor
+from phasesweep.runtime.json import JsonObject, json_object
 from tests.conftest import (
     make_experiment,
     mark_current_format,
@@ -167,7 +174,7 @@ def _journal_experiment(tmp_path: Path, *, published: bool) -> tuple[Experiment,
     return experiment, ledger, _experiment_dir(experiment)
 
 
-def _status_phases(experiment: Experiment, status: dict[str, Any]) -> list[dict[str, Any]]:
+def _status_phases(experiment: Experiment, status: EngineStatus) -> list[JsonObject]:
     """Return the first phase of every status surface a journal read feeds."""
     from phasesweep.mcp.redaction import status_payload
     from phasesweep.mcp.snapshots import status_snapshot
@@ -180,7 +187,13 @@ def _status_phases(experiment: Experiment, status: dict[str, Any]) -> list[dict[
         result_source="current_shared_study",
         elapsed_seconds=None,
     )
-    return [payload["phases"][0] for payload in (status, experiment_status(experiment), mcp_status)]
+    payloads: tuple[Mapping[str, object], ...] = (status, experiment_status(experiment), mcp_status)
+    first_phases: list[JsonObject] = []
+    for payload in payloads:
+        phases = payload["phases"]
+        assert isinstance(phases, list)
+        first_phases.append(json_object(phases[0]))
+    return first_phases
 
 
 @pytest.mark.parametrize("published", [False, True], ids=["unpublished", "published"])

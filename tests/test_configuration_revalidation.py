@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 
 import pytest
 from pydantic import ValidationError
@@ -11,14 +11,39 @@ from pydantic import ValidationError
 from phasesweep import NoFeasibleTrialError, run_experiment
 from phasesweep.config.models import Constraint, Experiment, Phase
 from phasesweep.config.search import Sampler
-from phasesweep.evidence.models import LogRegexExtractor, RequiredFileGate
+from phasesweep.evidence.models import Gate, LogRegexExtractor, RequiredFileGate
+from phasesweep.runtime.json import JsonValue
 from tests.conftest import make_experiment
 
 _ECHO_METRIC_COMMAND = "echo x=1 {overrides}"
 
 
+class _GatesField(TypedDict, total=False):
+    """An explicitly set, possibly empty ``gates`` field."""
+
+    gates: list[Gate]
+
+
+class _ConstraintsField(TypedDict, total=False):
+    """An explicitly set, possibly empty ``constraints`` field."""
+
+    constraints: list[Constraint]
+
+
+class _FixedOverridesField(TypedDict, total=False):
+    """An explicitly set, possibly empty ``fixed_overrides`` field."""
+
+    fixed_overrides: dict[str, JsonValue]
+
+
+class _EnvField(TypedDict, total=False):
+    """An explicitly set, possibly empty ``env`` field."""
+
+    env: dict[str, str]
+
+
 def _phase(*, explicitly_empty: bool = False) -> Phase:
-    options: dict[str, Any] = {"gates": []} if explicitly_empty else {}
+    options: _GatesField = {"gates": []} if explicitly_empty else {}
     return Phase(
         name="p",
         n_trials=1,
@@ -72,7 +97,7 @@ def test_revalidation_preserves_attached_constraint(
     explicitly_empty: bool,
 ) -> None:
     """An added resource bound remains operative at the execution boundary."""
-    options: dict[str, Any] = {"constraints": []} if explicitly_empty else {}
+    options: _ConstraintsField = {"constraints": []} if explicitly_empty else {}
     experiment = _experiment(tmp_path / "runs", _phase(), **options)
     experiment.constraints.append(
         Constraint(
@@ -95,7 +120,7 @@ def test_revalidation_preserves_attached_fixed_override(
     explicitly_empty: bool,
 ) -> None:
     """An added override survives execution, publication, and downstream inheritance."""
-    options: dict[str, Any] = {"fixed_overrides": {}} if explicitly_empty else {}
+    options: _FixedOverridesField = {"fixed_overrides": {}} if explicitly_empty else {}
     phase = Phase(
         name="p",
         n_trials=1,
@@ -129,7 +154,7 @@ def test_revalidation_preserves_attached_environment(
 ) -> None:
     """An added environment value reaches the trainer instead of being discarded."""
     monkeypatch.delenv("PHASESWEEP_REVALIDATION_VALUE", raising=False)
-    options: dict[str, Any] = {"env": {}} if explicitly_empty else {}
+    options: _EnvField = {"env": {}} if explicitly_empty else {}
     experiment = _experiment(
         tmp_path / "runs",
         _phase(),

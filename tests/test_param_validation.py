@@ -577,7 +577,7 @@ def test_rejects_dotted_prefix_collisions() -> None:
         (
             "local",
             [
-                Phase(  # type: ignore[arg-type]
+                Phase(
                     name="p",
                     n_trials=1,
                     fixed_overrides={"model": "llama"},
@@ -588,13 +588,13 @@ def test_rejects_dotted_prefix_collisions() -> None:
         (
             "inherited_parent_scalar_child_subkey",
             [
-                Phase(  # type: ignore[arg-type]
+                Phase(
                     name="parent",
                     n_trials=1,
                     fixed_overrides={"optimizer": "adamw"},
                     search_space={"x": IntParam(type="int", low=0, high=1)},
                 ),
-                Phase(  # type: ignore[arg-type]
+                Phase(
                     name="child",
                     n_trials=1,
                     inherits=["parent"],
@@ -605,13 +605,13 @@ def test_rejects_dotted_prefix_collisions() -> None:
         (
             "inherited_parent_subkey_child_scalar",
             [
-                Phase(  # type: ignore[arg-type]
+                Phase(
                     name="parent",
                     n_trials=1,
                     fixed_overrides={"optimizer.lr": 0.001},
                     search_space={"x": IntParam(type="int", low=0, high=1)},
                 ),
-                Phase(  # type: ignore[arg-type]
+                Phase(
                     name="child",
                     n_trials=1,
                     inherits=["parent"],
@@ -808,7 +808,7 @@ def test_override_keys_reject_malformed_and_shell_unsafe_values() -> None:
             else:
                 kwargs["fixed_overrides"] = {bad_key: 1}
             with pytest.raises(ValidationError, match=match):
-                Phase(**kwargs)  # type: ignore[arg-type]
+                Phase.model_validate(kwargs)
 
 
 def test_search_space_accepts_well_formed_keys() -> None:

@@ -15,7 +15,7 @@ import typing
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Required, TypedDict, Unpack
+from typing import Required, TypedDict, Unpack
 
 import pytest
 import yaml
@@ -278,11 +278,11 @@ def cancel_mcp_run_quietly(app: PhaseSweepMCP, run_id: str) -> None:
         app.cancel(run_id)
 
 
-def assert_no_sensitive(payload: Any, sensitive: Iterable[str]) -> None:
+def assert_no_sensitive(payload: object, sensitive: Iterable[str]) -> None:
     """Raise ``AssertionError`` if any string leaf contains a sensitive value."""
     needles = [s for s in sensitive if s]
 
-    def walk(node: Any) -> None:
+    def walk(node: object) -> None:
         if isinstance(node, str):
             for needle in needles:
                 assert needle not in node, f"sensitive value leaked into payload: {needle!r}"
@@ -691,8 +691,16 @@ def write_unsafe_cleanup_status(store: RunStore, run_id: str, **extra: object) -
     )
 
 
-def patch_popen_capture(monkeypatch: Any) -> dict[str, Any]:
-    captured: dict[str, Any] = {}
+class PopenCapture(TypedDict, total=False):
+    """The runner spawn ``patch_popen_capture`` records: argv, working directory and environment."""
+
+    cmd: list[str]
+    cwd: str
+    env: dict[str, str]
+
+
+def patch_popen_capture(monkeypatch: pytest.MonkeyPatch) -> PopenCapture:
+    captured: PopenCapture = {}
 
     class DummyProc:
         pid = os.getppid()
@@ -736,9 +744,12 @@ def patch_popen_capture(monkeypatch: Any) -> dict[str, Any]:
                 os.close(ack_reader)
 
         threading.Thread(target=consume_ack, daemon=True).start()
+        cwd = kwargs.get("cwd")
+        env = kwargs.get("env")
+        assert isinstance(cwd, str) and isinstance(env, dict)
         captured["cmd"] = cmd
-        captured["cwd"] = kwargs.get("cwd")
-        captured["env"] = kwargs.get("env")
+        captured["cwd"] = cwd
+        captured["env"] = env
         return DummyProc()
 
     monkeypatch.setattr("phasesweep.mcp.tools.subprocess.Popen", fake_popen)

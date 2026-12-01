@@ -158,7 +158,7 @@ def test_corrupt_winner_evidence_attrs_fail_closed(attr: str, value: str) -> Non
 def test_metric_ordering_preserves_representable_differences(
     goal: str, first_metric: float, second_metric: float, expected_x: int
 ) -> None:
-    """Any representable metric difference decides the winner, never the trial number.
+    """Every representable metric difference decides the winner, never the trial number.
 
     1e-13 and 3e-13 are 2e-13 apart, which an absolute 1e-12 tie epsilon would
     swallow — the lower draw position would win regardless of which result was

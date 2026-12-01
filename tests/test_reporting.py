@@ -186,11 +186,12 @@ def test_report_objective_rejects_invalid_progress(
 )
 def test_report_objective_rejects_non_json_or_nonfinite_values(
     reporting_environment: Path,
-    value: object,
+    value: float,
 ) -> None:
+    """The API declares float; untyped trainer code can still pass a string or Decimal, so it checks."""
     with pytest.raises(ValueError, match="value must be"):
         report_objective(
-            value,  # type: ignore[arg-type]
+            value,
             name="loss",
             split="validation",
             policy="final_checkpoint",

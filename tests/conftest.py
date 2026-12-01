@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Literal, NoReturn, ParamSpec, TypeVar
 
 import optuna
 import pytest
@@ -79,6 +79,7 @@ from phasesweep.runtime.process import ProcessResult
 from phasesweep.runtime.reaper import _read_proc_stat
 
 if TYPE_CHECKING:
+    from phasesweep.engine.confound import ConfoundBlock
     from tests.recovery_helpers import RerunHarness
 
 # Repository root, derived from the conftest location. Tests that copy/edit
@@ -227,11 +228,11 @@ def patch_rejected_trial_user_attr(
     monkeypatch: pytest.MonkeyPatch,
     rejected_key: str,
     message: str,
-) -> Callable[[optuna.Trial, str, Any], None]:
+) -> Callable[[optuna.Trial, str, object], None]:
     """Make one Optuna trial-user-attribute key fail to persist."""
     real_set_user_attr = optuna.Trial.set_user_attr
 
-    def reject_key(trial: optuna.Trial, key: str, value: Any) -> None:
+    def reject_key(trial: optuna.Trial, key: str, value: object) -> None:
         if key == rejected_key:
             raise RuntimeError(message)
         real_set_user_attr(trial, key, value)
@@ -790,7 +791,7 @@ def make_experiment(
     trainer: Path | None = None,
     trial_command: str | None = None,
     override_format: str = "argparse",
-    trainer_config: dict[str, Any] | None = None,
+    trainer_config: JsonObject | None = None,
     metric: Metric | None = None,
     constraints: list[Constraint] | None = None,
     observe: list[Observation] | None = None,
@@ -798,7 +799,7 @@ def make_experiment(
     env: dict[str, str] | None = None,
     execution: ExecutionContext | None = None,
     provenance: dict[str, str] | None = None,
-    **phase_overrides: Any,
+    **phase_overrides: object,
 ) -> Experiment:
     """Build a minimal valid Experiment for testing.
 
@@ -836,7 +837,7 @@ def make_experiment(
             else _RUNNABLE_TRIAL_COMMAND.format(trainer=trainer)
         )
     if phases is None:
-        base: dict[str, Any] = dict(
+        base: dict[str, object] = dict(
             name="p",
             n_trials=2,
             search_space={"x": IntParam(type="int", low=0, high=10)},
@@ -846,9 +847,9 @@ def make_experiment(
             # Persistent storage rejects an unseeded stochastic sampler, so the
             # default unseeded tpe sampler cannot be the fixture default here.
             base["sampler"] = Sampler(type="random", seed=0)
-        phases = [Phase(**base)]  # type: ignore[arg-type]
+        phases = [Phase.model_validate(base)]
 
-    kwargs: dict[str, Any] = dict(
+    kwargs: dict[str, object] = dict(
         experiment=experiment,
         trial_command=trial_command,
         override_format=override_format,
@@ -873,7 +874,7 @@ def make_experiment(
     if execution is not None:
         kwargs["execution"] = execution
 
-    return Experiment(**kwargs)
+    return Experiment.model_validate(kwargs)
 
 
 def grid_experiment(name: str = "phasesweep_starter") -> Experiment:
@@ -1071,7 +1072,7 @@ def log_regex_provenance() -> JsonObject:
     }
 
 
-def single_trial_confound(trial_number: int) -> dict[str, Any]:
+def single_trial_confound(trial_number: int) -> ConfoundBlock:
     """Return the confound block selection records for a one-trial population."""
     return {
         "schema_version": CONFOUND_SCHEMA_VERSION,

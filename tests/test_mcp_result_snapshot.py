@@ -10,6 +10,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import optuna
@@ -53,6 +54,7 @@ from phasesweep.mcp.snapshots import (
     capture_result_snapshot,
 )
 from phasesweep.mcp.tools import PhaseSweepMCP
+from phasesweep.runtime.json import JsonObject, json_object, json_path
 from tests.conftest import (
     addressed_phase_study,
     fail_pointer_commit,
@@ -92,6 +94,13 @@ def test_snapshot_requires_its_record_schema_version(tmp_path: Path) -> None:
     payload.pop("schema_version")
     with pytest.raises(ValidationError, match="schema_version"):
         RunResultSnapshot.model_validate(payload)
+
+
+def _snapshot_phases(snapshot: Mapping[str, object]) -> list[JsonObject]:
+    """Return the ``status.phases`` records of a captured result snapshot."""
+    phases = json_path(snapshot, "status", "phases")
+    assert isinstance(phases, list)
+    return [json_object(phase) for phase in phases]
 
 
 def _frozen_result_payload(snapshot: RunResultSnapshot) -> dict[str, object]:
@@ -253,7 +262,7 @@ def test_terminal_snapshot_is_captured_before_experiment_lock_release(tmp_path: 
     )
     run_experiment(top_up)
 
-    captured_phase = captured["status"]["phases"][0]  # type: ignore[index]
+    captured_phase = _snapshot_phases(captured)[0]
     assert captured_phase["n_trials"] == 1
     assert captured_phase["trials"] == {"COMPLETE": 1}
     assert captured_phase["generation_trials"] == {"COMPLETE": 1}
@@ -306,10 +315,12 @@ def test_terminal_snapshot_reads_partial_winners_from_failed_generation(tmp_path
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(experiment, terminal_callback=capture_failed)
 
-    phases = captured["status"]["phases"]  # type: ignore[index]
+    phases = _snapshot_phases(captured)
     assert phases[0]["winner_present"] is True
     assert phases[1]["winner_present"] is False
-    (winner,) = captured["winners"]  # type: ignore[index]
+    winners = captured["winners"]
+    assert isinstance(winners, list)
+    (winner,) = [json_object(item) for item in winners]
     assert winner["phase"] == "a"
     assert winner["source"] == {
         "kind": "phase_trial",

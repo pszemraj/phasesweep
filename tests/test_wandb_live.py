@@ -78,7 +78,7 @@ def _grid_phase(name: str, key: str, choices: list[float], **kwargs: object) -> 
     :param object kwargs: Extra phase fields, such as ``inherits``.
     :return Phase: The phase.
     """
-    return Phase(  # type: ignore[arg-type]
+    return Phase(
         name=name,
         n_trials=2,
         gpu_policy="none",

@@ -143,7 +143,7 @@ def test_is_same_live_process_fails_closed_when_proc_entry_is_unreadable(
     def deny_proc_reads(self: Path, *args: object, **kwargs: object) -> bytes:
         if str(self).startswith("/proc/"):
             raise PermissionError(f"{self} is unreadable")
-        return real_read_bytes(self, *args, **kwargs)  # type: ignore[arg-type]
+        return real_read_bytes(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_bytes", deny_proc_reads)
 

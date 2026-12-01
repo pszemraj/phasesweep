@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Unpack
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -60,6 +61,7 @@ from tests.conftest import (
     make_experiment,
     raise_after_first_successful_call,
 )
+from tests.process_helpers import PopenKwargs
 
 pytestmark = pytest.mark.integration
 
@@ -296,10 +298,9 @@ def test_spawn_interrupt_after_popen_preserves_cleanup_evidence(
     real_popen = subprocess.Popen
     spawned: list[subprocess.Popen] = []
 
-    def capture_popen(argv: list[str], **kwargs: object) -> subprocess.Popen:
-        proc = real_popen(argv, **kwargs)  # type: ignore[arg-type]
-        spawned.append(proc)
-        return proc
+    def capture_popen(argv: list[str], **kwargs: Unpack[PopenKwargs]) -> subprocess.Popen[bytes]:
+        spawned.append(real_popen(argv, **kwargs))
+        return spawned[-1]
 
     def interrupt_read(_fd: int, _size: int, *, deadline: float) -> bytes:
         del deadline
@@ -415,8 +416,8 @@ def test_identity_write_failure_marks_launch_before_popen(
 
     real_abort_launch = process._abort_launch
 
-    def abort_but_report_uncertain(proc: object, pgid: int | None) -> bool:
-        real_abort_launch(proc, pgid)  # type: ignore[arg-type]
+    def abort_but_report_uncertain(proc: subprocess.Popen[bytes], pgid: int | None) -> bool:
+        real_abort_launch(proc, pgid)
         return False
 
     _patch_process_identity_write_failure(monkeypatch)
@@ -741,10 +742,9 @@ def test_spawn_blocked_supervisor_launch_argv_and_env(
     captured: dict[str, object] = {}
     real_popen = subprocess.Popen
 
-    def spy_popen(argv: list[str], **kwargs: object) -> subprocess.Popen:
-        captured["argv"] = list(argv)
-        captured["env"] = dict(kwargs.get("env") or {})  # type: ignore[arg-type]
-        return real_popen(argv, **kwargs)  # type: ignore[arg-type]
+    def spy_popen(argv: list[str], **kwargs: Unpack[PopenKwargs]) -> subprocess.Popen[bytes]:
+        captured.update(argv=list(argv), env=dict(kwargs.get("env") or {}))
+        return real_popen(argv, **kwargs)
 
     monkeypatch.setattr(process.subprocess, "Popen", spy_popen)
 
