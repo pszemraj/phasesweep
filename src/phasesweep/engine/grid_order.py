@@ -117,23 +117,6 @@ def _configurations(cells: Sequence[GridCell], repeat_index: int) -> list[GridCe
     return list(seen.values())
 
 
-def _expanded(
-    configurations: Sequence[GridCell], repeat_index: int, repeats: Repeats
-) -> list[GridCell]:
-    """Expand configurations into cells, each configuration's repeat values consecutive.
-
-    :param Sequence[GridCell] configurations: Configurations without their repeat value.
-    :param int repeat_index: Position of the repeat value in a cell.
-    :param Repeats repeats: The phase's repeat axis, in configured value order.
-    :return list[GridCell]: The cells.
-    """
-    return [
-        configuration[:repeat_index] + (value,) + configuration[repeat_index:]
-        for configuration in configurations
-        for value in repeats.values
-    ]
-
-
 def grid_cell_order(
     search_spaces: Sequence[SearchSpaceEntry],
     *,
@@ -191,5 +174,9 @@ def grid_cell_order(
                 ],
                 shuffle_seed,
             )
-        order = kept + _expanded(configurations, repeat_index, repeats)
+        order = kept + [
+            configuration[:repeat_index] + (value,) + configuration[repeat_index:]
+            for configuration in configurations
+            for value in repeats.values
+        ]
     return order
