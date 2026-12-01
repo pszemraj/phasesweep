@@ -207,6 +207,43 @@ PublishedConfigMatchesCurrent = Annotated[
         )
     ),
 ]
+ResultSourceField = Annotated[
+    ResultSource,
+    Field(
+        description=(
+            "Where these facts came from: current_shared_study is the live shared study while "
+            "the run runs; frozen_run_snapshot is the run's immutable terminal snapshot; "
+            "terminal_snapshot_unavailable is a placeholder whose counts and winners are unknown."
+        )
+    ),
+]
+RepresentedGenerationId = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Generation supplying this payload's winners and summary: the queried run's own "
+            "generation, named by its run ID, or the published generation a run that launched "
+            "nothing replayed. Null for a run refused before it wrote a generation, and for an "
+            "unavailable placeholder."
+        )
+    ),
+]
+RunWroteGeneration = Annotated[
+    bool | None,
+    Field(
+        description=(
+            "Whether the queried run has written its own generation, which it does when it "
+            "launches a trial or publishes. False for a run that replayed the published winners "
+            "or was refused before its first trial; null for an unavailable placeholder."
+        )
+    ),
+]
+Failure = Annotated[
+    FailurePayload | None,
+    Field(
+        description="What failed, who acts on it and the next step; null when nothing needs action."
+    ),
+]
 MaybePhaseName = Annotated[
     str | None,
     Field(
@@ -413,13 +450,7 @@ class RunPayload(_ToolPayload):
             "cancellation are unavailable."
         )
     )
-    failure: FailurePayload | None = Field(
-        default=None,
-        description=(
-            "Safe actionable failure category and next action; null when no actionable "
-            "failure is attached."
-        ),
-    )
+    failure: Failure = None
 
 
 class GetLatestRunResult(_ToolPayload):
@@ -544,12 +575,7 @@ class GetRunStatusResult(_ToolPayload):
 
     experiment_id: ExperimentId
     catalog_status: CatalogStatusPayload
-    result_source: ResultSource = Field(
-        description=(
-            "Result source: mutable shared study, immutable terminal snapshot, or unavailable "
-            "terminal-snapshot placeholder with untrusted counts."
-        )
-    )
+    result_source: ResultSourceField
     current_generation_id: str | None = Field(
         description=(
             "Current pointer at the live read or frozen snapshot capture, according to "
@@ -562,27 +588,14 @@ class GetRunStatusResult(_ToolPayload):
             "according to result_source; null before the first success."
         )
     )
-    represented_generation_id: str | None = Field(
-        description=(
-            "Generation supplying this payload's winners and summary: the queried run's own "
-            "generation, named by its run ID, or the published generation a run that launched "
-            "nothing replayed. Null for a run refused before it wrote a generation, and for an "
-            "unavailable placeholder."
-        )
-    )
+    represented_generation_id: RepresentedGenerationId
     is_published: bool = Field(
         description=(
             "True iff the non-null represented_generation_id equals published_generation_id; "
             "a run can still expose its own winners when this is false."
         )
     )
-    run_wrote_generation: bool | None = Field(
-        description=(
-            "Whether the queried run has written its own generation, which it does when it "
-            "launches a trial or publishes. False for a run that replayed the published "
-            "winners or was refused before its first trial; null for an unavailable placeholder."
-        )
-    )
+    run_wrote_generation: RunWroteGeneration
     publication_integrity: PublicationIntegrity
     result_context: ResultContext
     published_config_matches_current: PublishedConfigMatchesCurrent
@@ -733,26 +746,9 @@ class GetRunResultsResult(_ToolPayload):
     experiment_id: ExperimentId
     catalog_status: CatalogStatusPayload
     run_id: RunId
-    result_source: ResultSource = Field(
-        description=(
-            "Where the result facts came from: the mutable shared study for a live/current "
-            "read, an immutable terminal run snapshot, or an unavailable terminal-snapshot "
-            "placeholder whose counts are explicitly untrusted."
-        )
-    )
-    represented_generation_id: str | None = Field(
-        description=(
-            "Generation whose winners and completeness this payload represents. This is the "
-            "in-flight run generation during a live run; null when there is no represented "
-            "generation."
-        )
-    )
-    run_wrote_generation: bool | None = Field(
-        description=(
-            "Whether this run wrote its own generation. When false, the run launched no trials "
-            "and its winners are an earlier generation's; null for an unavailable placeholder."
-        )
-    )
+    result_source: ResultSourceField
+    represented_generation_id: RepresentedGenerationId
+    run_wrote_generation: RunWroteGeneration
     publication_integrity: PublicationIntegrity
     result_context: ResultContext
     published_config_matches_current: PublishedConfigMatchesCurrent
@@ -766,7 +762,7 @@ class GetRunResultsResult(_ToolPayload):
     )
     all_phases_have_winners: bool
     phases: list[WinnerPhasePayload]
-    failure: FailurePayload | None = None
+    failure: Failure = None
 
 
 class LaunchRunResult(_ToolPayload):
@@ -791,10 +787,7 @@ class CancelRunResult(_ToolPayload):
     recovery_required: bool = Field(
         description="Whether successful cancellation still needs operator result repair."
     )
-    failure: FailurePayload | None = Field(
-        default=None,
-        description="The operator's recovery step when recovery_required is true; otherwise null.",
-    )
+    failure: Failure = None
 
 
 P = ParamSpec("P")
