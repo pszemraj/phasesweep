@@ -153,6 +153,14 @@ def _trainer_seconds(trial: optuna.trial.FrozenTrial) -> float | None:
     return _completed_trainer_duration(trial, None, rechecking_evidence=True)
 
 
+class Deadline(NamedTuple):
+    """A ``time.monotonic()`` deadline and the budget that set it."""
+
+    at: float
+    #: ``"run"`` or ``"phase"``.
+    scope: str | None
+
+
 def _reread_trial(
     experiment: Experiment,
     phase: Phase,
@@ -162,7 +170,7 @@ def _reread_trial(
     attempts: Mapping[str, ProducingAttempt],
     launches: Mapping[str, Sequence[DirectoryLaunch]],
     *,
-    deadline: float | None,
+    deadline: Deadline | None,
     reader_generation_id: str,
 ) -> optuna.trial.FrozenTrial | None:
     """Read one finished attempt again under the current settings.
@@ -175,9 +183,9 @@ def _reread_trial(
         generation, filled as they are loaded.
     :param Mapping[str, ProducingAttempt] attempts: Producing rows by physical attempt ID.
     :param Mapping[str, Sequence[DirectoryLaunch]] launches: Physical launches by directory.
-    :param float | None deadline: Absolute invocation deadline.
+    :param Deadline | None deadline: The deadline the read stops at.
     :param str reader_generation_id: Generation running the reader.
-    :raises PhaseTimeoutError: The invocation deadline stopped a read.
+    :raises PhaseTimeoutError: The deadline stopped a read.
     :raises TrackingTargetUnavailableError: The tracker gave no answer; the verdict waits.
     :return optuna.trial.FrozenTrial | None: The re-read row, or ``None`` without a finished trainer.
     """
@@ -226,12 +234,12 @@ def _reread_trial(
             current=experiment,
             trainer_duration=seconds,
             baseline=baseline,
-            deadline=deadline,
+            deadline=None if deadline is None else deadline.at,
             reader_generation_id=reader_generation_id,
         )
     except ValueError as exc:
         result = _failed_trial(rc=0, duration=seconds, failure_reason=str(exc))
-    _require_reread_time(experiment, phase, None, exhausted=result.deadline_exhausted)
+    _require_reread_time(experiment, phase, deadline, exhausted=result.deadline_exhausted)
     if result.evidence_unreadable and result.failure_reason is not None:
         raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
     sheet = _AttrSheet(dict(trial.user_attrs))
@@ -266,21 +274,21 @@ def _reread_trial(
 
 
 def _require_reread_time(
-    experiment: Experiment, phase: Phase, deadline: float | None, *, exhausted: bool = False
+    experiment: Experiment, phase: Phase, deadline: Deadline | None, *, exhausted: bool = False
 ) -> None:
     """Refuse to start or commit a re-read after the invocation's deadline.
 
     :param Experiment experiment: Current configuration for recovery instructions.
     :param Phase phase: Phase re-reading evidence.
-    :param float | None deadline: Absolute invocation deadline.
+    :param Deadline | None deadline: The deadline the re-read stops at.
     :param bool exhausted: Whether a read already stopped at the deadline, defaults to False.
-    :raises PhaseTimeoutError: The invocation deadline has passed.
+    :raises PhaseTimeoutError: The deadline has passed.
     """
-    if exhausted or (deadline is not None and time.monotonic() >= deadline):
+    if deadline is not None and (exhausted or time.monotonic() >= deadline.at):
         raise phase_timeout(
-            f"Phase {phase.name!r} hit its run deadline while re-reading kept evidence. "
-            "The study keeps the rows already re-read.",
-            scope="run",
+            f"Phase {phase.name!r} hit its {deadline.scope} deadline while re-reading kept "
+            "evidence. The study keeps the rows already re-read.",
+            scope=deadline.scope,
             experiment=experiment,
         )
 
@@ -1025,7 +1033,7 @@ def _evidence_reader(
     phase: Phase,
     study: optuna.Study,
     others: Sequence[optuna.Study],
-    deadline: float | None,
+    deadline: Deadline | None,
     reader_generation_id: str,
 ) -> Reader:
     """Read each taken attempt from its kept evidence, or copy what has no trainer result to read.
@@ -1034,7 +1042,7 @@ def _evidence_reader(
     :param Phase phase: The phase.
     :param optuna.Study study: The adopting study.
     :param Sequence[optuna.Study] others: The phase's other studies.
-    :param float | None deadline: Absolute invocation deadline.
+    :param Deadline | None deadline: The deadline a re-read stops at.
     :param str reader_generation_id: Generation that owns any supervised tracker work.
     :return Reader: The reader.
     """
@@ -1161,7 +1169,7 @@ def _write_adopted(
     step: Adopt,
     *,
     launch_follows: bool,
-    deadline: float | None,
+    deadline: Deadline | None,
 ) -> None:
     """Append one adopted row to the live study, after settling the queued rerun it fills.
 
@@ -1173,7 +1181,7 @@ def _write_adopted(
     :param optuna.Study study: The live study.
     :param Adopt step: The row.
     :param bool launch_follows: Whether the slot after this row needs a launch.
-    :param float | None deadline: Absolute invocation deadline.
+    :param Deadline | None deadline: The deadline a re-read stops at.
     :raises PhaseTimeoutError: The deadline passed before the row was written.
     """
     _require_reread_time(experiment, phase, deadline)
@@ -1365,7 +1373,7 @@ def adopt_kept_attempts(
     phase: Phase,
     study: optuna.Study,
     others: Sequence[optuna.Study],
-    deadline: float | None,
+    deadline: Deadline | None,
     reader_generation_id: str,
     *,
     before_launch: bool,
@@ -1380,7 +1388,7 @@ def adopt_kept_attempts(
     :param Phase phase: Phase whose target and failure policy apply.
     :param optuna.Study study: The live study, with a recorded identity.
     :param Sequence[optuna.Study] others: The phase's other studies.
-    :param float | None deadline: Absolute invocation deadline.
+    :param Deadline | None deadline: The deadline a re-read stops at.
     :param str reader_generation_id: Generation that owns any tracker reader.
     :param bool before_launch: Whether the run has accepted no target yet.
     :raises PhaseTimeoutError: The deadline stopped a read before its row was committed.

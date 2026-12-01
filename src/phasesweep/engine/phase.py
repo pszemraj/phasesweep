@@ -28,7 +28,6 @@ from phasesweep.engine.bounds import bound_violations
 from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
-    PhaseTimeoutError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
     phase_timeout,
@@ -64,6 +63,7 @@ from phasesweep.engine.progress import (
 )
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.reread import (
+    Deadline,
     adopt_kept_attempts,
     launch_batch,
     stamp_adoption_identity,
@@ -1269,7 +1269,7 @@ def _run_phase(
         phase,
         study,
         others,
-        run_deadline,
+        None if run_deadline is None else Deadline(run_deadline, "run"),
         generation.generation_id,
         before_launch=True,
     )
@@ -1407,24 +1407,17 @@ def _run_phase(
                         if timeout <= 0:
                             break
                     if bounded:
-                        try:
-                            between = adopt_kept_attempts(
-                                experiment,
-                                phase,
-                                study,
-                                others,
-                                budget.deadline,
-                                generation_id,
-                                before_launch=False,
-                            )
-                        except PhaseTimeoutError:
-                            raise phase_timeout(
-                                f"Phase {phase.name!r} hit its {budget.source} deadline while "
-                                "re-reading kept evidence between launches. "
-                                "The study keeps the rows already recorded.",
-                                scope=budget.source,
-                                experiment=experiment,
-                            ) from None
+                        between = adopt_kept_attempts(
+                            experiment,
+                            phase,
+                            study,
+                            others,
+                            None
+                            if budget.deadline is None
+                            else Deadline(budget.deadline, budget.source),
+                            generation_id,
+                            before_launch=False,
+                        )
                         if between.total:
                             _validate_selection_evidence(experiment, {phase.name: study})
                             state = _load_phase_policy_state(study, experiment)

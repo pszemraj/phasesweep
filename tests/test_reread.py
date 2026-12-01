@@ -1471,6 +1471,18 @@ def test_reread_keeps_rows_committed_before_its_run_deadline(
     assert _launches(launches) == 3
 
 
+def test_a_reread_past_a_phase_deadline_names_the_phase_budget(tmp_path: Path) -> None:
+    """A re-read stopped by the phase deadline names that deadline and its budget key."""
+    trainer, _ = _counting_trainer(tmp_path)
+    experiment = _experiment(tmp_path, trainer, _metric("loss"))
+    expired = reread_ops.Deadline(time.monotonic() - 1.0, "phase")
+
+    with pytest.raises(PhaseTimeoutError, match="hit its phase deadline while re-reading") as exc:
+        reread_ops._require_reread_time(experiment, experiment.phases[0], expired)
+
+    assert "timeout_seconds_per_phase" in str(exc.value.remediation)
+
+
 def test_preview_checks_the_executable_before_launching_after_a_reread(tmp_path: Path) -> None:
     """A pending root fill with a certain top-up checks its trainer executable."""
     trainer, _ = _counting_trainer(tmp_path)

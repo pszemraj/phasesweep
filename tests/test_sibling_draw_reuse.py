@@ -41,6 +41,7 @@ from phasesweep.engine.state import (
     TRIAL_TARGET_ATTR,
 )
 from phasesweep.engine.study_policy import _allocation_contexts, _record_reruns
+from phasesweep.engine.trial import _failed_trial
 from phasesweep.engine.trial_dirs import producing_attempts
 from phasesweep.evidence.models import JsonExtractor, LogRegexExtractor
 from tests.conftest import (
@@ -575,7 +576,12 @@ def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(
         patch.object(
             reread_ops,
             "read_finished_attempt",
-            side_effect=phase_timeout("re-read stopped", scope="run", experiment=target),
+            return_value=(
+                _failed_trial(
+                    rc=0, duration=1.0, failure_reason="deadline", deadline_exhausted=True
+                ),
+                None,
+            ),
         ) as read,
         pytest.raises(PhaseTimeoutError, match=scope + " deadline") as exc,
     ):
