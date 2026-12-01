@@ -119,12 +119,9 @@ def trial_bound_violations(trial: optuna.trial.FrozenTrial, experiment: Experime
 
 
 def trial_reason(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str | None:
-    """Give a trial's recorded execution failure or outcome cause, or explain its measured result.
+    """Give a trial's recorded failure, else its outcome cause, else notes on its measured result.
 
-    The trial table and ``run.log`` both name a trial's reason through this one function. The
-    execution failure comes first: a stale recovery can record a generic interruption cause on a
-    trial that already holds a specific failure. For a measured trial, explain violations of the
-    current bounds and whether an earlier attempt wrote its result.
+    The failure comes first because stale recovery can record a generic cause over a specific one.
 
     :param optuna.trial.FrozenTrial trial: Trial to describe.
     :param Experiment experiment: Config supplying the current bounds.
