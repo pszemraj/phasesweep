@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from phasesweep.config.models import Phase
+from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.evaluation import (
     DeadlineExceededError,
     EvidenceUnreadableError,
@@ -35,7 +37,7 @@ from phasesweep.evidence.models import (
     WandbSummaryRequiredGate,
 )
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
-from tests.conftest import await_later_tick, make_trial_context
+from tests.conftest import make_experiment, make_trial_context
 from tests.tracking_helpers import ManualClock, attach_wandb_transport
 
 
@@ -56,16 +58,13 @@ def _wandb_poll(**kwargs):
 
 
 def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_path):
-    """A shared file, directory or digest from a later retry cannot pass an earlier gate."""
-    ctx = make_trial_context(tmp_path)
-    earlier = ctx.trial_dir / "earlier.txt"
-    earlier.write_bytes(b"checkpoint")
-    await_later_tick(ctx.trial_dir)
-    with_later_contents = ctx.trial_dir / "checkpoints"
-    with_later_contents.mkdir()
-    file = with_later_contents / "new.pt"
-    file.write_bytes(b"checkpoint")
-    cutoff = (earlier.stat().st_ctime_ns + file.stat().st_ctime_ns) / 2e9
+    """A shared file, directory or digest a later retry changed cannot pass an earlier attempt's gate, judged against the stamps the retry's launch recorded, while an untouched one still passes."""
+    trial_dir, attempt_dir = tmp_path / "trial", tmp_path / "attempt"
+    (trial_dir / "checkpoints").mkdir(parents=True)
+    attempt_dir.mkdir()
+    (trial_dir / "earlier.txt").write_bytes(b"checkpoint")
+    (trial_dir / "checkpoints" / "old.pt").write_bytes(b"checkpoint")
+    ctx = replace(make_trial_context(tmp_path), trial_dir=trial_dir, attempt_dir=attempt_dir)
     gates = [
         RequiredFileGate(type="required_file", path="earlier.txt"),
         RequiredFileGate(type="required_file", path="checkpoints/new.pt"),
@@ -79,10 +78,22 @@ def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_pat
         ),
         ArtifactSizeGate(type="artifact_size", source="directory", path="checkpoints", min_bytes=1),
     ]
+    phase = Phase(name="p", n_trials=1, gpu_policy="none", gates=gates)
+    experiment = make_experiment(persistent=tmp_path, phases=[phase])
+    later = write_evidence_baseline(experiment, phase, trial_dir, attempt_dir, reused=True)
+    (trial_dir / "checkpoints" / "new.pt").write_bytes(b"checkpoint")
     assert all(gate.passed for gate in evaluate_gates(ctx, gates))
-    old, *new = evaluate_gates(replace(ctx, evidence_before=cutoff), gates)
+    old, *new = evaluate_gates(replace(ctx, next_launch=later), gates)
     assert old.passed
     assert all(not gate.passed and "another attempt reused" in gate.detail for gate in new), new
+    # A path the later launch's reading settings did not read has no stamp to attribute it by.
+    (trial_dir / "old.txt").write_bytes(b"checkpoint")
+    (unrecorded,) = evaluate_gates(
+        replace(ctx, next_launch=later), [RequiredFileGate(type="required_file", path="old.txt")]
+    )
+    assert not unrecorded.passed
+    assert "`old.txt` cannot be attributed" in unrecorded.detail
+    assert "reading settings that do not read it" in unrecorded.detail
 
 
 def test_json_float_overflow_is_invalid_evidence(tmp_path):
@@ -888,7 +899,6 @@ def test_a_definite_gate_failure_outranks_an_unreadable_one(tmp_path, monkeypatc
     from phasesweep.evidence.models import RequiredFileGate
     from phasesweep.evidence.wandb import WandbSetupError
     from phasesweep.runtime.process import ProcessResult
-    from tests.conftest import make_experiment
 
     def denied(**kwargs):
         raise WandbSetupError("attempt-test", "HTTPError (HTTP 401)")

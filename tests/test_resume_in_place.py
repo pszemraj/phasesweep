@@ -20,7 +20,7 @@ from click.testing import CliRunner
 
 from phasesweep import run_experiment
 from phasesweep.cli import cli
-from phasesweep.config.models import Experiment, Metric, Observation
+from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import _verify_winner_evidence
 from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trial_dir_for
@@ -28,6 +28,7 @@ from phasesweep.engine.selection import NoFeasibleTrialError, _ranked_revision_s
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     EARLIER_ATTEMPT_RESULT_ATTR,
+    FAILURE_REASON_ATTR,
     GENERATION_ID_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
@@ -68,6 +69,7 @@ from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lif
 from phasesweep.tracking import mlflow as mlflow_worker
 from phasesweep.tracking import publication, session
 from tests.conftest import (
+    addressed_phase_study,
     await_later_tick,
     make_experiment,
     make_trial_context,
@@ -302,6 +304,47 @@ def test_a_retargeted_link_uses_change_time_when_modification_time_is_inconclusi
     os.utime(baseline_path, ns=(copied.st_ctime_ns, copied.st_ctime_ns))
     assert copied.st_mtime_ns < baseline_path.stat().st_mtime_ns == copied.st_ctime_ns
     assert _read(ctx, extractor) == (0.75, False)
+
+
+def test_a_reread_refuses_a_file_a_retry_rewrote_in_its_launch_second(tmp_path: Path) -> None:
+    """An earlier attempt's re-read refuses the file a retry rewrote even when the file's stamp predates the retry's recorded launch time, as on a filesystem with one-second timestamps; the retry scores it.
+
+    :param Path tmp_path: Scratch directory for the experiment and trainer.
+    """
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import json, os
+        from pathlib import Path
+        result = Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json"
+        result.write_text(json.dumps({"loss": 2 if result.exists() else 1}))
+        """,
+    )
+    first = Phase(name="p", n_trials=1, gpu_policy="none")
+    retried = first.model_copy(update={"n_trials": 2})
+    typo = Metric(extractor=JsonExtractor(type="json", path="r.json", key="typo"))
+    for phase in (first, retried):
+        misread = make_experiment(persistent=tmp_path, trainer=trainer, metric=typo, phases=[phase])
+        with pytest.raises(NoFeasibleTrialError):
+            run_experiment(misread)
+    _, retry = addressed_phase_study(misread).get_trials()
+    trial_dir = Path(retry.user_attrs[TRIAL_DIR_ATTR])
+    record = (
+        _attempt_dir(trial_dir.parent, retry.user_attrs[ATTEMPT_ID_ATTR]) / EVIDENCE_BASELINE_FILE
+    )
+    baseline = json.loads(record.read_text(encoding="utf-8"))
+    # A one-second filesystem stamps a write in the retry's launch second before its launch time.
+    baseline["launched_at"] = (trial_dir / "r.json").stat().st_ctime_ns / 1e9 + 0.5
+    record.write_text(json.dumps(baseline), encoding="utf-8")
+
+    corrected = make_experiment(
+        persistent=tmp_path, trainer=trainer, metric=_JSON_METRIC, phases=[retried]
+    )
+    assert run_experiment(corrected)["p"].metric == 2
+    older, rerun = addressed_phase_study(corrected).get_trials()
+    assert older.value is None
+    assert "changed after this attempt finished" in older.user_attrs[FAILURE_REASON_ATTR]
+    assert rerun.value == 2
 
 
 def _interrupt_first_attempt(

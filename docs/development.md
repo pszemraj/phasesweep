@@ -148,7 +148,7 @@ Versions already uploaded to PyPI cannot be replaced; duplicate uploads fail vis
 
 - `phasesweep.config`: Pydantic Experiment models, strict YAML loading, and shared config `--set` path edits (`run_overrides`).
 - `phasesweep.engine`: phase orchestration, fingerprints, local persistence, immutable generation publication, and read-only status.
-- `phasesweep.evidence`: JSON, envelope, log, W&B, and MLflow extraction and gates, and the baseline (`evidence/baseline.py`) of each value file's metadata before an attempt runs, which lets a rerun in its trial's directory check for fresh results.
+- `phasesweep.evidence`: JSON, envelope, log, W&B, and MLflow extraction and gates, and the baseline (`evidence/baseline.py`) of the stamps of every path the readers and gates read before an attempt runs, which lets a rerun in its trial's directory tell its own results from earlier ones, and a re-read tell an earlier attempt's files from a later one's.
 - `phasesweep.reporting`: trainer-side JSON-envelope objective writer.
 - `phasesweep.tracking`: MLflow run bindings, supervised controller operations, result delivery, and upload retries.
 - `phasesweep.runtime`: subprocess supervision, GPU leases, locks, local storage URLs, override rendering, and the terminal primitives of human-readable output (`runtime/terminal.py`: the colour decision, terminal width, prose wrapping, display paths). Keep `runtime/supervisor.py` stdlib-only; see the [launch ordering](invariants.md#9-nothing-runs-before-its-process-identity-is-durable).
@@ -185,7 +185,7 @@ Within `phasesweep.engine`, responsibilities map to modules as follows:
 | Locks and stale-attempt cleanup | `locking`, `attempts`, `cleanup` |
 | Root ownership and retained evidence checks | `artifact_roots`, `evidence` |
 | Paths, state records, and fingerprints | `paths`, `state`, `fingerprints` |
-| Trial directory reuse, physical attempt lineage and the shared-evidence cutoff | `trial_dirs` |
+| Trial directory reuse, physical attempt lineage and the next launch that attributes shared evidence | `trial_dirs` |
 | Re-reading the kept attempts of other reading studies into the addressed study | `reread` |
 | Growing a search space in place, and the grid cell order across its recorded spaces | `growth`, `grid_order` |
 | Advisory confound verdicts on the ranked population, frozen at selection | `confound` |

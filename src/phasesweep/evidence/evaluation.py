@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
 import stat
 import time
@@ -20,9 +19,11 @@ from phasesweep.config.common import TRACKER_READ_CONTROLS, is_sha256_hex
 from phasesweep.errors import UnsafeProcessCleanupError
 from phasesweep.evidence.baseline import (
     EVIDENCE_BASELINE_FILE,
+    DirectoryStamp,
     EvidenceBaseline,
     FileStamp,
     read_evidence_baseline,
+    walk_directory,
 )
 from phasesweep.evidence.models import (
     ArtifactSizeGate,
@@ -56,7 +57,7 @@ from phasesweep.evidence.wandb import (
     poll_wandb_summary,
 )
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION, RETAINED_EVIDENCE_SCHEMA_VERSION
-from phasesweep.runtime.files import broken_symlink_detail, file_sha256, resolved_file_change_ns
+from phasesweep.runtime.files import broken_symlink_detail, file_sha256
 from phasesweep.runtime.json import (
     NonFiniteJsonConstantError,
     finite_nonnegative,
@@ -279,37 +280,61 @@ def unusable_link(
 
 
 def _require_before_next_launch(
-    trial_dir: Path, relative: str, target: Path, evidence_before: float | str | None
+    ctx: TrialContext, relative: str, target: Path, *, tree_sha256: str | None = None
 ) -> None:
-    """Refuse a shared artifact whose state cannot be attributed to the earlier attempt.
+    """Refuse a shared file or tree that is no longer as this attempt left it.
 
-    :param Path trial_dir: Directory shared by a trial's attempts.
-    :param str relative: Configured trial-relative artifact path.
+    The first later launch in the trial's directory stamped every path its readers and gates
+    read before its trainer started. A path that still resolves where it did then, to a file
+    with the same stamp or a tree with the same digest, holds what this attempt left. Identity
+    decides, not time: a filesystem with one-second timestamps dates a change made within the
+    later launch's second before that launch. A path that launch did not stamp, because its
+    reading settings did not read it, cannot be attributed and is refused.
+
+    :param TrialContext ctx: Attempt being read, with the next launch's baseline.
+    :param str relative: Configured trial-relative path.
     :param Path target: Location already resolved by the evidence reader.
-    :param float | str | None evidence_before: Next launch time, an attribution failure, or None.
-    :raises StaleEvidenceError: The artifact can no longer be attributed to this attempt.
-    :raises OSError: The artifact or a link to it could not be inspected.
+    :param str | None tree_sha256: Digest of the tree a directory size gate measured, from
+        :func:`walk_directory`, defaults to None for a file.
+    :raises StaleEvidenceError: The path can no longer be attributed to this attempt.
+    :raises OSError: The file could not be inspected.
     """
-    if evidence_before is None or is_captured_stream(relative):
+    later = ctx.next_launch
+    if later is None or is_captured_stream(relative):
         return
-    if isinstance(evidence_before, str):
+    if isinstance(later, str):
+        raise StaleEvidenceError(f"`{target}` cannot be attributed to this attempt: {later}.")
+    if relative not in later.files:
         raise StaleEvidenceError(
-            f"`{target}` cannot be attributed to this attempt: {evidence_before}."
+            f"`{relative}` cannot be attributed to this attempt: the later attempt that reused "
+            "its directory launched with reading settings that do not read it, so nothing "
+            "records how this attempt left it."
         )
-    if resolved_file_change_ns(trial_dir, target) >= round(evidence_before * 1e9):
+    recorded = later.files[relative]
+    if recorded is None:
+        raise StaleEvidenceError(
+            f"`{relative}` cannot be attributed to this attempt: it could not be inspected when "
+            "a later attempt reused its directory."
+        )
+    trial_root = ctx.trial_dir.resolve()
+    resolved = target.resolve()
+    current = (
+        resolved.relative_to(trial_root).as_posix() if resolved.is_relative_to(trial_root) else None
+    )
+    if isinstance(recorded, FileStamp):
+        same = recorded.path == current and recorded.unchanged(target.stat())
+    elif isinstance(recorded, DirectoryStamp):
+        same = recorded.path == current and recorded.tree_sha256 == tree_sha256
+    else:
+        same = False
+    if not same:
         raise StaleEvidenceError(
             f"`{target}` changed after this attempt finished and another attempt reused its "
             "directory. The earlier value cannot be recovered from this path."
         )
 
 
-def _written_before_launch(
-    ctx: TrialContext,
-    relative: str,
-    target: Path,
-    *,
-    evidence_before: float | str | None = None,
-) -> bool:
+def _written_before_launch(ctx: TrialContext, relative: str, target: Path) -> bool:
     """Say whether a value file an attempt reads was written by an earlier attempt of its trial.
 
     Only the trial's own attempts write in its directory, so a value file there is the trial's
@@ -327,15 +352,11 @@ def _written_before_launch(
     :param TrialContext ctx: Attempt whose launch baseline identifies earlier writes.
     :param str relative: Configured trial-relative path.
     :param Path target: Current location of evidence after containment checks.
-    :param float | str | None evidence_before: Unix time the shared value file must predate,
-        or the reason it cannot be attributed to the attempt, defaults to None.
-    :raises StaleEvidenceError: The file changed after a later launch in its directory.
     :raises OSError: The current file or the baseline record could not be inspected.
     :return bool: Whether the file predates this attempt in a directory an earlier one used.
     """
     if is_captured_stream(relative):
         return False
-    _require_before_next_launch(ctx.trial_dir, relative, target, evidence_before)
     baseline = ctx.baseline
     if baseline is None or not baseline.reused:
         return False
@@ -360,7 +381,7 @@ def load_json_value(
 ) -> JsonValue:
     """Load a dotted JSON value and record whether an earlier attempt wrote the file.
 
-    :param TrialContext ctx: Attempt being read, including its baseline and next launch cutoff.
+    :param TrialContext ctx: Attempt being read, with its baseline and the next launch's.
     :param str relative_path: Configured trial-relative JSON file path.
     :param str key: Dot-separated key path to read from the JSON object.
     :param JsonObject | None digest: Optional sink for the digest and size of the bytes parsed.
@@ -378,10 +399,10 @@ def load_json_value(
     target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, relative_path)
     if not target.is_file():
         raise FileNotFoundError(target)
-    if not retained and _written_before_launch(
-        ctx, relative_path, target, evidence_before=ctx.evidence_before
-    ):
-        ctx.earlier_files.append(relative_path)
+    if not retained:
+        _require_before_next_launch(ctx, relative_path, target)
+        if _written_before_launch(ctx, relative_path, target):
+            ctx.earlier_files.append(relative_path)
     raw = target.read_bytes()
     if digest is not None:
         digest.update(_file_digest(raw))
@@ -636,8 +657,9 @@ class TrialContext:
     # Configured value paths read so far from a file an earlier attempt of the trial wrote, and
     # ``wandb:<run id>`` once an earlier attempt's W&B run scored the capture.
     earlier_files: list[str] = field(default_factory=list, compare=False)
-    # End of the attributable period for mutable evidence in a directory another attempt reused.
-    evidence_before: float | str | None = None
+    # The baseline of the first later launch in a directory another attempt reused, whose stamps
+    # say which shared files are still as this attempt left them, or why there is none to read.
+    next_launch: EvidenceBaseline | str | None = field(default=None, compare=False)
     managed_envelope_path: str | None = None
     # (generation ID, attempt ID) of the earlier attempts that trained in trial_dir, oldest
     # first, whose tracker histories are the start of this trial's.
@@ -899,10 +921,10 @@ def _extract_log_regex(
     count = 0
     first_unparseable: str | None = None
     try:
-        if not retained and _written_before_launch(
-            ctx, cfg.file, target, evidence_before=ctx.evidence_before
-        ):
-            ctx.earlier_files.append(cfg.file)
+        if not retained:
+            _require_before_next_launch(ctx, cfg.file, target)
+            if _written_before_launch(ctx, cfg.file, target):
+                ctx.earlier_files.append(cfg.file)
         with target.open("r", encoding="utf-8", errors="surrogateescape", newline="") as fh:
             for line_no, raw_text in enumerate(fh, 1):
                 raw_line = raw_text.encode("utf-8", errors="surrogateescape")
@@ -1533,7 +1555,7 @@ def _required_file(ctx: TrialContext, gate: RequiredFileGate) -> GateResult:
     path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path, checked=False)
     if path.is_file():
         try:
-            _require_before_next_launch(ctx.trial_dir, gate.path, path, ctx.evidence_before)
+            _require_before_next_launch(ctx, gate.path, path)
         except (OSError, StaleEvidenceError) as exc:
             return GateResult(gate.type, False, str(exc))
         return GateResult(gate.type, True, f"{gate.path} exists")
@@ -1608,7 +1630,7 @@ def _artifact_size(ctx: TrialContext, gate: ArtifactSizeGate) -> GateResult:
                 if not path.exists():
                     return _missing_file(ctx, gate, f"{gate.path} is not a file")
                 return GateResult(gate.type, False, f"{gate.path} is not a file")
-            _require_before_next_launch(ctx.trial_dir, gate.path, path, ctx.evidence_before)
+            _require_before_next_launch(ctx, gate.path, path)
             size = path.stat().st_size
         except StaleEvidenceError as exc:
             return GateResult(gate.type, False, str(exc))
@@ -1624,40 +1646,14 @@ def _artifact_size(ctx: TrialContext, gate: ArtifactSizeGate) -> GateResult:
             return GateResult(gate.type, False, f"could not inspect {gate.path}: {path}: {exc}")
         if not stat.S_ISDIR(root.st_mode):
             return GateResult(gate.type, False, f"{gate.path} is not a directory")
-        directories = [path]
-        size = 0
-        while directories:
-            directory = directories.pop()
-            try:
-                _require_before_next_launch(
-                    ctx.trial_dir, gate.path, directory, ctx.evidence_before
-                )
-                with os.scandir(directory) as entries:
-                    for entry in entries:
-                        entry_path = Path(entry.path)
-                        try:
-                            if entry.is_dir(follow_symlinks=False):
-                                directories.append(entry_path)
-                            # Count file-symlink targets without traversing directory symlinks.
-                            elif entry.is_file():
-                                _require_before_next_launch(
-                                    ctx.trial_dir, gate.path, entry_path, ctx.evidence_before
-                                )
-                                size += entry_path.stat().st_size
-                        except OSError as exc:
-                            return GateResult(
-                                gate.type,
-                                False,
-                                f"could not inspect {gate.path}: {entry_path}: {exc}",
-                            )
-            except StaleEvidenceError as exc:
-                return GateResult(gate.type, False, str(exc))
-            except OSError as exc:
-                return GateResult(
-                    gate.type,
-                    False,
-                    f"could not inspect {gate.path}: {directory}: {exc}",
-                )
+        try:
+            walk = walk_directory(path)
+            _require_before_next_launch(ctx, gate.path, path, tree_sha256=walk.sha256)
+        except StaleEvidenceError as exc:
+            return GateResult(gate.type, False, str(exc))
+        except OSError as exc:
+            return GateResult(gate.type, False, f"could not inspect {gate.path}: {exc}")
+        size = walk.size
         label = f"{gate.path} directory size"
     else:
         assert gate.key is not None
@@ -1689,7 +1685,7 @@ def _sha256(ctx: TrialContext, gate: Sha256Gate) -> GateResult:
         path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path)
         if not path.is_file():
             return _missing_file(ctx, gate, f"{gate.path} is missing")
-        _require_before_next_launch(ctx.trial_dir, gate.path, path, ctx.evidence_before)
+        _require_before_next_launch(ctx, gate.path, path)
         digest = file_sha256(path)
     except (TrialPathError, StaleEvidenceError) as exc:
         return GateResult(gate.type, False, str(exc))

@@ -1217,7 +1217,7 @@ def read_finished_attempt(
     come from ``producing``; the extractors, constraints and gates come from ``reading``; the
     attempt's own evidence baseline says which value files are its own.
 
-    :param DirectoryHistory history: Physical launches and later evidence cutoff for the
+    :param DirectoryHistory history: Physical launches, and the next launch's baseline, of the
         directory the attempt trained in.
     :param optuna.trial.FrozenTrial trial: The trial whose attempt finished.
     :param _AttemptRecord record: Its attempt, with a trial directory and generation.
@@ -1285,7 +1285,7 @@ def read_finished_attempt(
         wandb_environment=environment,
         mlflow_environment=environment,
         baseline=baseline,
-        evidence_before=history.evidence_before,
+        next_launch=history.next_launch,
         managed_envelope_path=(
             producing_extractor.path
             if isinstance(producing_extractor, JsonEnvelopeExtractor)

@@ -62,7 +62,7 @@ from phasesweep.engine.trial_dirs import (
     producing_attempts,
 )
 from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING, OperatorAction, PhaseSweepError
-from phasesweep.evidence.baseline import _value_paths
+from phasesweep.evidence.baseline import read_paths
 from phasesweep.evidence.evaluation import (
     TrialPathError,
     retained_evidence_dir,
@@ -472,7 +472,9 @@ def _retain_results(experiment: Experiment, phase: Phase, entry: PruneEntry) -> 
     if entry.last_measured is None:
         return
     attempt_dir = _attempt_dir(entry.path.parent, entry.last_measured)
-    for relative in sorted(_value_paths(experiment, phase, envelope=True)):
+    # Gates that test artifacts without reading a value from them stay with the directory.
+    values = {path.relative for path in read_paths(experiment, phase) if path.kind == "value"}
+    for relative in sorted(values):
         try:
             source = trial_file(entry.path, attempt_dir, relative)
         except TrialPathError:

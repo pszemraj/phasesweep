@@ -146,10 +146,11 @@ def _generation_addresses(
 
 
 class DirectoryHistory(NamedTuple):
-    """Identity of earlier launches and the cutoff for evidence shared with later ones."""
+    """Identity of earlier launches, and what the next launch recorded of the shared files."""
 
     earlier: tuple[tuple[str, str], ...] = ()
-    evidence_before: float | str | None = None
+    # The first later launch's baseline, or why the shared files cannot be attributed.
+    next_launch: EvidenceBaseline | str | None = None
 
 
 class DirectoryLaunch(NamedTuple):
@@ -160,6 +161,8 @@ class DirectoryLaunch(NamedTuple):
     epoch: float | None
     order: float
     may_have_started: bool
+    # The launch's evidence baseline; None for the opener or an unreadable record.
+    baseline: EvidenceBaseline | None = None
 
 
 def directory_launches(
@@ -202,14 +205,22 @@ def directory_launches(
             )
             continue
         try:
-            epoch = read_evidence_baseline(_attempt_dir(path.parent, identity)).launched_at
+            baseline: EvidenceBaseline | None = read_evidence_baseline(
+                _attempt_dir(path.parent, identity)
+            )
         except ValueError:
-            epoch = None
+            baseline = None
+        epoch = None if baseline is None else baseline.launched_at
         start = row.datetime_start
         fallback = 0.0 if start is None else start.timestamp()
         launches[path.name].append(
             DirectoryLaunch(
-                identity, gen, epoch, fallback if epoch is None else epoch, may_have_started
+                identity,
+                gen,
+                epoch,
+                fallback if epoch is None else epoch,
+                may_have_started,
+                baseline,
             )
         )
     return launches
@@ -337,7 +348,8 @@ def directory_history(
     :param str | None attempt_id: Existing attempt to attribute, or None before a new launch.
     :param EvidenceBaseline | None baseline: The existing attempt's baseline, if already read.
     :raises ProcessCleanupUncertainError: A rerun source or its recorded directory is invalid.
-    :return DirectoryHistory: Earlier launches in order and cutoff for other shared evidence.
+    :return DirectoryHistory: Earlier launches in order, and the baseline the next launch
+        recorded of the shared files.
     """
     candidates = launches.get(directory.name, ())
     launched_at = (
@@ -352,7 +364,7 @@ def directory_history(
         and isinstance(identity := source.user_attrs.get(ATTEMPT_ID_ATTR), str)
     }
     earlier: list[DirectoryLaunch] = []
-    later: list[float] = []
+    later: list[DirectoryLaunch] = []
     undated: list[str] = []
     for launch in candidates:
         identity, epoch = launch.attempt_id, launch.epoch
@@ -374,18 +386,21 @@ def directory_history(
         ):
             earlier.append(launch)
         else:
-            later.append(epoch)
-    before: float | str | None = min(later, default=None)
+            later.append(launch)
+    first_later = min(later, key=lambda launch: launch.order, default=None)
+    next_launch: EvidenceBaseline | str | None = (
+        None if first_later is None else first_later.baseline
+    )
     if undated:
-        before = (
-            f"the launch time of attempt {min(undated)!r} in its shared directory is unavailable"
+        next_launch = (
+            f"the launch record of attempt {min(undated)!r} in its shared directory is unavailable"
         )
     return DirectoryHistory(
         tuple(
             (launch.generation, launch.attempt_id)
             for launch in sorted(earlier, key=lambda launch: launch.order)
         ),
-        before,
+        next_launch,
     )
 
 

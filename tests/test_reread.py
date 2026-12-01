@@ -1094,7 +1094,7 @@ def test_reread_refuses_undated_reuse_only_for_shared_evidence(tmp_path: Path) -
     opener, _ = addressed_phase_study(shared).get_trials()
     reason = opener.user_attrs[FAILURE_REASON_ATTR]
     assert "cannot be attributed to this attempt" in reason
-    assert f"launch time of attempt {retry.user_attrs[ATTEMPT_ID_ATTR]!r}" in reason
+    assert f"launch record of attempt {retry.user_attrs[ATTEMPT_ID_ATTR]!r}" in reason
 
     log = Metric(extractor=LogRegexExtractor(type="log_regex", pattern=r"loss=(?P<value>[0-9.]+)"))
     with pytest.raises(TrialTargetRefusedError, match="would run the same configuration again"):
