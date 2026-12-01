@@ -494,21 +494,15 @@ def _scan_ledger_format(storage_url: str) -> None:
     snapshot = _journal_snapshot(storage_url)
     if snapshot is None:
         return
-    try:
-        studies = [
-            (
-                study.study_name,
-                study.user_attrs.get(STUDY_SCHEMA_ATTR),
-                bool(snapshot.get_all_trials(study._study_id, deepcopy=False)),
-            )
-            for study in snapshot.get_all_studies()
-            if "::" in study.study_name
-        ]
-    except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"Journal storage {journal_file_path(storage_url)} could not be replayed."
-        ) from exc
-    _refuse_unsupported_schemas(studies)
+    _refuse_unsupported_schemas(
+        (
+            study.study_name,
+            study.user_attrs.get(STUDY_SCHEMA_ATTR),
+            bool(snapshot.get_all_trials(study._study_id, deepcopy=False)),
+        )
+        for study in snapshot.get_all_studies()
+        if "::" in study.study_name
+    )
 
 
 def _load_snapshot_study(
