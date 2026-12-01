@@ -1,11 +1,4 @@
-"""Repeat groups: how a repeats phase groups, reduces, and records its trials.
-
-A phase with ``repeats`` runs every configuration once per repeat value, and
-selection ranks only complete groups by a reducer over their members. This
-module holds the pure parts of that contract: the group key, the statistics,
-the winner's ``repeats`` record and its validator, and the evidence members a
-winner stands on.
-"""
+"""Repeat groups: how a repeats phase groups, reduces, and records its trials."""
 
 from __future__ import annotations
 
@@ -141,11 +134,7 @@ class RepeatsSummary(TypedDict):
 
 @dataclass(frozen=True)
 class RepeatAxis:
-    """The repeat axis of one phase, as selection and the trial CSV read it.
-
-    ``slot_size`` is the repeat count for seeded random, whose draws are keyed
-    by configuration slot, and ``None`` for grid, whose cells are unique.
-    """
+    """The repeat axis of one phase, with ``slot_size`` the repeat count for seeded random only."""
 
     key: str
     values: tuple[RepeatValue, ...]
@@ -174,17 +163,7 @@ class RankedGroup:
 
 @dataclass(frozen=True)
 class NoiseBand:
-    """Run-to-run spread pooled over the configurations one selection ranked, for comparing means.
-
-    ``pooled_sd`` is the square root of the configurations' sample variances weighted by each
-    configuration's ``n - 1``, and ``df``, the sum of those weights, is its degrees of freedom.
-    Pooling assumes run-to-run noise is about the same size at every configuration in the phase;
-    it then gives one estimate on ``df`` degrees of freedom instead of one per group of two or
-    three seeds. A configuration that several seeded-random slots drew ran each seed once per
-    slot, and those are readings of one configuration-seed pair, not further seeds: its variance
-    is the mean of its slots' and it adds ``n - 1`` once, so a deterministic trainer's identical
-    repeat leaves the band unchanged and a nondeterministic one's never adds degrees of freedom.
-    """
+    """Run-to-run spread pooled across ranked configurations, assuming similar noise at each."""
 
     pooled_sd: float
     df: int
@@ -286,7 +265,7 @@ def recorded_repeat_axis(record: PhaseIdentityRecord) -> RepeatAxis | None:
 
     :param PhaseIdentityRecord record: The study's identity record.
     :raises pydantic.ValidationError: The record holds an invalid sampler or repeats block.
-    :return RepeatAxis | None: The recorded axis, or ``None`` for a phase without repeats.
+    :return RepeatAxis | None: The recorded axis, or ``None`` without repeats.
     """
     from phasesweep.config.search import Repeats, Sampler
 
@@ -317,11 +296,8 @@ def repeat_axis(repeats: Repeats | None, sampler_type: str) -> RepeatAxis | None
 def group_key(position: int, params: Mapping[str, object], axis: RepeatAxis) -> str:
     """Return the key that groups a trial with the other repeats of its configuration.
 
-    The key is the params without the repeat key, plus the configuration slot
-    for seeded random, so two slots that drew the same params stay separate
-    groups and a complete group never gains a member. The slot comes from the
-    trial's draw position (:func:`phasesweep.engine.optuna._draw_positions`),
-    so a rerun lands in its source's slot.
+    Seeded random adds the configuration slot to the key so two slots that drew the same params
+    stay separate groups.
 
     :param int position: The trial's draw position.
     :param Mapping[str, object] params: The trial's recorded params.
@@ -335,8 +311,6 @@ def group_key(position: int, params: Mapping[str, object], axis: RepeatAxis) -> 
 
 def group_labels_for(trials: Sequence[FrozenTrial], axis: RepeatAxis | None) -> dict[int, int]:
     """Label repeat groups by their highest trial number, keeping reruns in their source slots.
-
-    Trials without a sampled repeat key have no group label.
 
     :param Sequence[FrozenTrial] trials: Trials from one phase study.
     :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
@@ -359,10 +333,9 @@ def group_labels_for(trials: Sequence[FrozenTrial], axis: RepeatAxis | None) -> 
 
 
 def standing_repeat_attempts(trials: Sequence[FrozenTrial]) -> list[FrozenTrial]:
-    """Choose one reading's representative per draw for repeat ranking and reporting.
+    """Choose one representative attempt per draw for repeat ranking and reporting.
 
-    A measurement recovered by a re-read still stands when a later retry did not measure.
-    When several attempts measured a draw, the last measurement stands.
+    A measurement recovered by a re-read stands over a later retry that did not measure.
 
     :param Sequence[FrozenTrial] trials: One study's trials in trial-number order.
     :return list[FrozenTrial]: One representative per draw with a non-interrupted attempt.
@@ -384,13 +357,9 @@ def configuration_slots(
 ) -> dict[int, tuple[str, str]]:
     """Key each trial by the configuration it measures and the slot it fills in it.
 
-    Without a repeat axis a configuration is its params, with one slot. With one, the
-    configuration is the repeat group (:func:`group_key`) and each repeat value is a slot.
-
     :param Sequence[FrozenTrial] trials: Every trial of one phase study.
     :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
-    :return dict[int, tuple[str, str]]: ``(configuration, slot)`` by trial number, leaving out
-        trials that never recorded the repeat key.
+    :return dict[int, tuple[str, str]]: ``(configuration, slot)`` by trial number.
     """
     from phasesweep.engine.optuna import _draw_positions
 
@@ -460,9 +429,8 @@ def t_critical(df: int) -> float:
     """Return the two-sided 5% critical value of Student's t.
 
     :param int df: Degrees of freedom, at least 1.
-    :raises ValueError: ``df`` is below 1, which no ranked group of two or more members gives.
-    :return float: The tabulated value for 1 to 30 degrees of freedom; above, the normal value
-        ``z`` plus the first correction, ``z + (z**3 + z) / (4 * df)``, which tends to ``z``.
+    :raises ValueError: ``df`` is below 1.
+    :return float: The tabulated value up to 30 degrees of freedom, a normal approximation above.
     """
     if df < 1:
         raise ValueError(f"Student's t needs at least one degree of freedom, not {df}")
@@ -475,10 +443,7 @@ def t_critical(df: int) -> float:
 def noise_band(groups: Sequence[RankedGroup]) -> NoiseBand | None:
     """Pool the run-to-run spread of every configuration one selection ranked.
 
-    The band compares group means: a median's sampling spread depends on the distribution
-    of the member metrics, which two or three seeds cannot show, so groups ranked by their
-    median get no band. Groups with equal params are slots of one configuration and count
-    its seeds once (:class:`NoiseBand`); every complete group holds one member per repeat value.
+    Groups ranked by median get no band, since a median's spread needs more seeds than a group has.
 
     :param Sequence[RankedGroup] groups: Every complete group of the ranked population.
     :raises ValueError: ``groups`` is empty.
@@ -502,11 +467,7 @@ def noise_band(groups: Sequence[RankedGroup]) -> NoiseBand | None:
 
 
 class TieGroupComparison(TypedDict):
-    """One configuration compared with the selected repeat group.
-
-    ``combined_se`` and ``threshold`` are ``None`` for groups ranked by median, which have no
-    noise band and tie only exactly, at ``gap`` 0.
-    """
+    """One configuration compared with the selected repeat group, without a band for medians."""
 
     trial_number: int
     params: JsonObject
@@ -521,11 +482,9 @@ def tie_group_comparisons(
     """Describe the other configurations that tie the winner: within its noise band, or exactly.
 
     :param RankedGroup winner: Selected repeat group.
-    :param Sequence[RankedGroup] groups: Every group of the same ranked population, which the
-        band pools (:func:`noise_band`).
-    :return list[TieGroupComparison]: Parameters, objective gap, standard error of the difference
-        and threshold for each overlap; for groups ranked by median, which have no band, each
-        group whose median equals the winner's, without the two band fields.
+    :param Sequence[RankedGroup] groups: Every group of the same ranked population.
+    :return list[TieGroupComparison]: One comparison per tied group; band fields are ``None``
+        for groups ranked by median.
     """
     band = noise_band(groups)
     return [
@@ -624,21 +583,11 @@ def _validate_repeats_block(
 ) -> RepeatsRecord | None:
     """Validate a repeat-group record against its winner and ranked confound population.
 
-    Scalar identity fields must match the highest-numbered member. Recompute the
-    aggregate metric, spread, and observations, and require membership in the
-    confound block's ranked groups.
-
     :param Mapping[str, object] payload: Decoded winner payload holding ``repeats``.
     :param float metric_value: The winner's published metric value.
-    :param Sequence[Sequence[int]] | None ranked_groups: ``ranked_groups`` of the
-        winner's validated confound block.
-    :raises ValueError: The block is absent or malformed, its members are not
-        ascending with distinct repeat values, the last member disagrees with
-        the scalar winner fields, a recomputed value differs from the recorded
-        one, the repeat key appears in the winner's params or overrides, or the
-        block and the confound block disagree on whether and which group ranked.
-    :return RepeatsRecord | None: The validated block, or ``None`` for a phase
-        without repeats.
+    :param Sequence[Sequence[int]] | None ranked_groups: The confound block's ``ranked_groups``.
+    :raises ValueError: The block is missing, malformed, or inconsistent with the winner.
+    :return RepeatsRecord | None: The validated block, or ``None`` without repeats.
     """
     if "repeats" not in payload:
         raise ValueError("repeats block is missing")
@@ -696,13 +645,9 @@ def _scalar_identity(value: RepeatValue) -> tuple[type, RepeatValue]:
 def _check_repeats_axis(record: RepeatsRecord | None, configured: Repeats | None) -> None:
     """Match a validated group to its configured repeat key, reducer, and values.
 
-    Require every configured repeat value exactly once.
-
-    :param RepeatsRecord | None record: The block :func:`_validate_repeats_block` returned.
-    :param Repeats | None configured: The phase's configured ``repeats``, or ``None``.
-    :raises ValueError: The winner has a block and the phase configures none, or the
-        reverse, or the block's key, reducer, member count or repeat values differ
-        from the configured ones.
+    :param RepeatsRecord | None record: The validated block.
+    :param Repeats | None configured: The phase's configured ``repeats``.
+    :raises ValueError: The record and the configuration disagree on repeats.
     """
     if record is None and configured is None:
         return
@@ -732,8 +677,7 @@ def _check_repeats_axis(record: RepeatsRecord | None, configured: Repeats | None
 def _repeats_summary(record: RepeatsRecord) -> RepeatsSummary:
     """Project a validated block onto the enums and numbers agents may see.
 
-    The repeat key and its values are config-authored, so the projection keeps
-    only the reducer, the spread, and the member trial numbers.
+    The repeat key and its values are config-authored, so they stay out of the projection.
 
     :param RepeatsRecord record: A validated ``repeats`` block.
     :return RepeatsSummary: The string-free summary.
@@ -748,13 +692,9 @@ def _repeats_summary(record: RepeatsRecord) -> RepeatsSummary:
 def evidence_members(source: EvidenceSource) -> list[EvidenceMember]:
     """List the trials whose evidence backs a winner's published result.
 
-    One path for every winner: a phase without repeats yields its single
-    scalar source trial, and a repeats phase yields every member of the group.
-
     :param EvidenceSource source: A selected trial or a winner.
-    :raises ValueError: A winner without repeats carries no execution identity
-        or provenance, which only the never-persisted dry-run placeholder lacks.
-    :return list[EvidenceMember]: The members in ascending trial-number order.
+    :raises ValueError: A winner without repeats lacks execution identity or provenance.
+    :return list[EvidenceMember]: The members, in ascending trial-number order.
     """
     record = source.repeats
     if record is not None:
