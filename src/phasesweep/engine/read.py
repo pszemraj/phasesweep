@@ -1351,7 +1351,9 @@ class StatusInspection:
     unsettled_trials: int
 
 
-def inspect_status(experiment: Experiment, ledger: ValidatedLedger) -> StatusInspection:
+def inspect_status(
+    experiment: Experiment, ledger: ValidatedLedger, *, run_active: bool = False
+) -> StatusInspection:
     """Read :func:`experiment_status` and the refusal a run would meet at each phase, at once.
 
     The refusals judge the studies the latest winners the payload shows address, from the same
@@ -1360,6 +1362,8 @@ def inspect_status(experiment: Experiment, ledger: ValidatedLedger) -> StatusIns
 
     :param Experiment experiment: Parsed experiment config to inspect.
     :param ValidatedLedger ledger: Handle the caller validated for ``experiment``.
+    :param bool run_active: A run may hold the experiment's locks, so the current generation is
+        live and its summary run owes MLflow nothing yet, defaults to False.
     :raises StudyStorageUnavailableError: No study has started at the configured root.
     :raises ArtifactRootConflictError: The root belongs to another ledger or experiment.
     :raises StudySchemaMismatchError: The stored study format is unsupported.
@@ -1368,7 +1372,7 @@ def inspect_status(experiment: Experiment, ledger: ValidatedLedger) -> StatusIns
         phase was read from, and the trials whose directory is gone.
     """
     payload, studies, pending, unsettled = _experiment_status(
-        experiment, generation_id=None, ledger=ledger
+        experiment, generation_id=None, ledger=ledger, run_active=run_active
     )
     refusals, pruned = (
         _phase_refusals(experiment, studies, pending) if experiment.persistent else ({}, {})
@@ -1377,13 +1381,19 @@ def inspect_status(experiment: Experiment, ledger: ValidatedLedger) -> StatusIns
 
 
 def _experiment_status(
-    experiment: Experiment, *, generation_id: str | None, ledger: ValidatedLedger | None
+    experiment: Experiment,
+    *,
+    generation_id: str | None,
+    ledger: ValidatedLedger | None,
+    run_active: bool = False,
 ) -> tuple[JsonObject, dict[str, optuna.Study], dict[str, PhaseRefusal], int]:
     """Build the :func:`experiment_status` payload and keep the studies it counted.
 
     :param Experiment experiment: Parsed experiment config to inspect.
     :param str | None generation_id: Optional generation pin, disabling published fallback.
     :param ValidatedLedger | None ledger: Handle the caller already validated, or ``None``.
+    :param bool run_active: The current generation may be live, as :func:`inspect_status` takes
+        it, defaults to False.
     :return tuple[JsonObject, dict[str, optuna.Study], dict[str, PhaseRefusal], int]: The payload, the study
         each phase's counts were read from, by phase name, from the same pointer resolution,
         the phases waiting to re-read kept attempts (:func:`_pending_study_notices`), and
@@ -1425,7 +1435,8 @@ def _experiment_status(
     if experiment.mlflow is not None:
         from phasesweep.tracking.publication import delivery_status
 
-        payload["tracking_delivery"] = delivery_status(experiment)
+        live = status["current_generation_id"] if run_active else None
+        payload["tracking_delivery"] = delivery_status(experiment, live=live)
     return json_object(payload), studies, pending, _unsettled_trial_count(every.values())
 
 

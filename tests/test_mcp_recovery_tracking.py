@@ -282,6 +282,24 @@ def test_recover_run_finishes_the_mlflow_run_of_each_trial_it_settles(
     assert journal.read_bytes() == before
 
 
+@pytest.mark.parametrize("in_flight", [True, False], ids=["in-flight", "between-trials"])
+def test_mcp_status_counts_a_killed_runs_unsaved_outcomes_until_recover_run_sends_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_flight: bool
+) -> None:
+    """A run killed outright saved no MLflow outcome, so its status counts its summary run pending.
+
+    Its failure remediation names recover-run, which saves and sends them, after which nothing
+    is pending.
+    """
+    run = _killed_run(tmp_path, monkeypatch, in_flight=in_flight)
+    status = run.app.status(_RUN_ID)
+    assert status["run"]["recovery_required"] is True
+    assert "recover-run" in status["run"]["failure"]["remediation"]
+    assert status["tracking_delivery"]["pending"] == 1
+    assert run.recover().exit_code == 0
+    assert run.app.status(_RUN_ID)["tracking_delivery"]["pending"] == 0
+
+
 @pytest.mark.integration
 def test_recover_run_ends_the_summary_run_of_a_run_killed_between_trials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

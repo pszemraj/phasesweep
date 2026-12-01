@@ -1804,13 +1804,21 @@ class DeliveryCounts(NamedTuple):
 
 
 def delivery_counts(
-    experiment: Experiment, generation_id: str | None = None, *, shared: bool = False
+    experiment: Experiment,
+    generation_id: str | None = None,
+    *,
+    shared: bool = False,
+    live: str | None = None,
 ) -> DeliveryCounts:
     """Count pending run creations and delivery records without importing the tracking SDK.
+
+    An ended run that saved none of its outcomes, as one killed outright leaves, counts as one
+    record, its summary run's, since the records of its attempts are only built when saved.
 
     :param Experiment experiment: Local namespace.
     :param str | None generation_id: Optional generation filter.
     :param bool shared: Count the earlier uploads that a scoped sync also retries.
+    :param str | None live: A run known to be live, whose summary run is saved at its closeout.
     :raises OSError: A record cannot be read.
     :raises ValueError: A record is malformed.
     :return DeliveryCounts: Pending records and creations, and delivered records.
@@ -1822,24 +1830,30 @@ def delivery_counts(
         else sum(not _read_delivery(path).delivered for path in paths)
     )
     # A published generation's summary run still to be created counts as an unconfirmed creation.
-    _unsaved, unbound = owed_summaries(experiment, generation_id)
+    unsaved, unbound = owed_summaries(experiment, generation_id)
     creations = len(pending_creation_records(experiment, generation_id)) + len(unbound)
-    return DeliveryCounts(records, creations, len(paths) - records)
+    owed = records + sum(generation != live for generation in unsaved)
+    return DeliveryCounts(owed, creations, len(paths) - records)
 
 
 def delivery_status(
-    experiment: Experiment, generation_id: str | None = None, *, shared: bool = False
+    experiment: Experiment,
+    generation_id: str | None = None,
+    *,
+    shared: bool = False,
+    live: str | None = None,
 ) -> dict[str, int]:
     """Count what is pending and delivered, for the status surfaces that report both.
 
     :param Experiment experiment: Local namespace.
     :param str | None generation_id: Optional generation filter.
     :param bool shared: Count the earlier uploads that a scoped sync also retries.
+    :param str | None live: A run known to be live, as :func:`delivery_counts` takes it.
     :raises OSError: A record cannot be read.
     :raises ValueError: A record is malformed.
     :return dict[str, int]: Path-free pending and delivered counts.
     """
-    counts = delivery_counts(experiment, generation_id, shared=shared)
+    counts = delivery_counts(experiment, generation_id, shared=shared, live=live)
     return {"pending": counts.pending, "delivered": counts.delivered}
 
 

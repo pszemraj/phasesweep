@@ -822,7 +822,7 @@ class PhaseSweepMCP:
             force_snapshot_unavailable=result_source == "terminal_snapshot_unavailable",
             publication_integrity=status.publication_integrity,
         )
-        delivery = self._tracking_delivery(handle, experiment)
+        delivery = self._tracking_delivery(handle, experiment, run)
         return target_id, status, run, handle, result_source, delivery
 
     def _require_run_handle(self, run_id: str) -> RunHandle:
@@ -884,7 +884,7 @@ class PhaseSweepMCP:
         return target_id, experiment, status, winners, handle, view, result_source
 
     def _tracking_delivery(
-        self, handle: RunHandle, experiment: Experiment | None
+        self, handle: RunHandle, experiment: Experiment | None, run: JsonObject
     ) -> dict[str, int] | None:
         """Count this run's MLflow creations and records, and an older pending upload it shares.
 
@@ -894,6 +894,7 @@ class PhaseSweepMCP:
 
         :param RunHandle handle: Run whose generation owns the records.
         :param Experiment | None experiment: Launch config, when already loaded.
+        :param JsonObject run: The run's state; a live run saves its own summary run's record.
         :return dict[str, int] | None: Pending records, unconfirmed creations and delivered
             counts, or ``None`` when the run uses no MLflow or its config is unavailable.
         """
@@ -906,7 +907,8 @@ class PhaseSweepMCP:
             return None
         from phasesweep.tracking.publication import delivery_counts
 
-        return delivery_counts(experiment, handle.run_id, shared=True)._asdict()
+        live = handle.run_id if run["state"] == "running" and not run["recovery_required"] else None
+        return delivery_counts(experiment, handle.run_id, shared=True, live=live)._asdict()
 
     def _catalog_comparison_experiment(self, experiment_id: str) -> Experiment | None:
         """Return the config a future catalog launch would execute, if available.

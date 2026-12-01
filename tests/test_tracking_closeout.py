@@ -690,7 +690,8 @@ def test_an_unconfirmed_worker_of_the_early_pass_still_ends_the_run_with_its_cou
     """A worker the pass after the target check leaves unconfirmed stops the run, which still counts.
 
     Nothing more is requested once cleanup is uncertain, but the closing count is a local read,
-    so it names what stays pending, the earlier run's records included.
+    so it names what stays pending, the earlier run's records included, and the run's own
+    summary run, whose record its uncertain cleanup kept it from saving.
     """
     sweep = _interrupted_sweep(tmp_path, monkeypatch, persistent=True)
     leaked = leak_tracking_worker(monkeypatch, action="publish")
@@ -700,7 +701,7 @@ def test_an_unconfirmed_worker_of_the_early_pass_still_ends_the_run_with_its_cou
         run_experiment(sweep.experiment)
 
     assert leaked and sweep.uploads == []
-    assert f"MLflow: 2 records pending (2 from earlier runs); {_PENDING_STEP}" in caplog.text
+    assert f"MLflow: 3 records pending (2 from earlier runs); {_PENDING_STEP}" in caplog.text
 
 
 @pytest.mark.integration

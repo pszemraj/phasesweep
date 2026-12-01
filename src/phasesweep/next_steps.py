@@ -2,7 +2,7 @@
 
 A run's closing block names ``status`` and ``show-winners``; a stopped run, a stopped
 ``sync-tracking`` and pending MLflow work name the command that continues; an idle ``status``
-names ``sync-tracking`` for outcomes no delivery count includes. Every command carries the
+names ``sync-tracking`` for ended runs that saved none of their outcomes. Every command carries the
 config path and ``--set`` assignments from :func:`_config_arguments`, so it pastes as is.
 """
 

@@ -183,7 +183,9 @@ def test_managed_creation_before_launch_recovers_the_unlaunched_draw(
         attempt_dir, expected_attempt_id=created["attempt_id"]
     )
     assert lifecycle is not None and lifecycle.state == "allocated"
-    assert experiment_status(experiment)["tracking_delivery"]["pending"] == 1
+    # The creation is unconfirmed; an uncertain cleanup also left the summary run's record unsaved.
+    expected = 2 if outcome == "uncertain" else 1
+    assert experiment_status(experiment)["tracking_delivery"]["pending"] == expected
 
     reports = []
     run_experiment(experiment, terminal_callback=reports.append)
@@ -760,14 +762,18 @@ def test_failure_projection_outage_preserves_error_and_retries(tmp_path, monkeyp
 
 
 def test_uncertain_cleanup_never_enqueues_terminal_projection(tmp_path, monkeypatch):
-    """Even a later successful reconciliation cannot erase original cleanup uncertainty."""
+    """Even a later successful reconciliation cannot erase original cleanup uncertainty.
+
+    Nothing is saved or sent, and the summary run still owed its record is counted pending.
+    """
     error = ProcessCleanupUncertainError("trainer still unresolved")
     experiment = _fail_engine(tmp_path, monkeypatch, error)
     monkeypatch.setattr(publication, "call_tracking", lambda *args: pytest.fail("No upload"))
     with pytest.raises(ProcessCleanupUncertainError) as caught:
         run_experiment(experiment)
     assert caught.value is error
-    assert publication.delivery_status(experiment) == {"pending": 0, "delivered": 0}
+    assert not list(tracking_root(experiment).glob("*/delivery/*.json"))
+    assert publication.delivery_status(experiment) == {"pending": 1, "delivered": 0}
 
 
 def test_failure_publisher_cleanup_uncertainty_remains_actionable(tmp_path, monkeypatch):
@@ -888,7 +894,8 @@ def test_failure_publisher_preserves_historical_generation_outcome(
     )
     if recorded_state == "published":
         assert requests == []
-        assert publication.delivery_status(experiment, generation) == {"pending": 0, "delivered": 0}
+        # Its bound summary run still lacks the record a delivery pass saves from its reading.
+        assert publication.delivery_status(experiment, generation) == {"pending": 1, "delivered": 0}
     else:
         (request,) = requests
         assert request["finish"] == "FAILED"
@@ -963,7 +970,8 @@ def test_mirror_failure_after_publication_keeps_the_result(tmp_path, monkeypatch
     assert (
         publication.delivery_status(experiment, generation)
         == {
-            "intent": {"pending": 0, "delivered": 4},
+            # The failed write left the summary run's record unsaved.
+            "intent": {"pending": 1, "delivered": 4},
             "acknowledgement": {"pending": 1, "delivered": 6},
             "worker": {"pending": 3, "delivered": 4},
             "shutdown": {"pending": 3, "delivered": 4},
@@ -1505,7 +1513,7 @@ def test_a_killed_in_memory_sweeps_attempt_runs_end_with_its_summary_run(
 
 
 def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_path, monkeypatch):
-    """Idle status says a run killed outright saved no MLflow outcomes, which no count includes."""
+    """Idle status counts and names a run killed outright that saved no MLflow outcomes."""
     from click.testing import CliRunner
 
     from phasesweep.cli import cli
@@ -1516,7 +1524,7 @@ def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_p
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
     shown = CliRunner().invoke(cli, ["status", str(config)])
     assert shown.exit_code == 0, shown.output
-    assert "tracking_delivery:\n  pending: 0\n" in shown.output
+    assert "tracking_delivery:\n  pending: 1\n" in shown.output
     assert (
         "# MLflow: 1 ended run saved none of its outcomes, so its runs may still show RUNNING. "
         f"Save and send them:\n# phasesweep sync-tracking {config}\n"

@@ -1354,7 +1354,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
         )
         return
     ledger = validate_ledger(config)
-    inspection = inspect_status(config, ledger)
+    inspection = inspect_status(config, ledger, run_active=active is not False)
     payload = inspection.payload
     phases = payload.get("phases")
     phase_payloads = (

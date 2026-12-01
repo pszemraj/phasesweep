@@ -1461,7 +1461,7 @@ def test_delivery_counts_are_scoped_to_their_reader(tmp_path, terminal):
 
     from phasesweep.engine.read import experiment_status, read_status
     from phasesweep.mcp.snapshots import capture_pre_generation_result_snapshot
-    from phasesweep.tracking.session import tracking_root, write_record
+    from phasesweep.tracking.session import summary_binding_path, tracking_root, write_record
     from tests.conftest import mark_current_format
     from tests.mcp_helpers import make_mcp_app, make_run_handle, stage_dead_run, write_run_status
 
@@ -1507,16 +1507,18 @@ def test_delivery_counts_are_scoped_to_their_reader(tmp_path, terminal):
             tracking_root(experiment) / generation / "delivery" / f"{name}.json",
             delivery_record(generation),
         )
+    # A summary run with no record is owed by an ended run, never yet by a live one.
+    write_record(summary_binding_path(experiment, run_id), mlflow_binding())
 
     delivery = app.status(run_id)["tracking_delivery"]
-    assert (delivery["pending"], delivery["delivered"]) == (1, 0)
+    assert (delivery["pending"], delivery["delivered"]) == (2 if terminal else 1, 0)
     # While the run holds the experiment lock, a retry cannot run; once it has ended, the
     # operator's retry step arrives with the counts.
     if terminal:
         assert f"`phasesweep sync-tracking CONFIG --generation {run_id}`" in delivery["remedy"]
     else:
         assert delivery["remedy"] is None
-    assert experiment_status(experiment)["tracking_delivery"] == {"pending": 3, "delivered": 0}
+    assert experiment_status(experiment)["tracking_delivery"] == {"pending": 4, "delivered": 0}
     assert "tracking_delivery" not in read_status(experiment)
     (tracking_root(experiment) / run_id / "delivery" / "own.json").write_text("{")
     assert app.winners(run_id)["run_id"] == run_id
