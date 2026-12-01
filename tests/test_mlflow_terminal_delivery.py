@@ -73,6 +73,7 @@ from tests.conftest import (
     patch_path_method_failure,
     study_name,
     trial_outcome,
+    write_experiment_config,
 )
 from tests.tracking_helpers import (
     FakeWorkerProcess,
@@ -1589,6 +1590,29 @@ def test_a_killed_in_memory_sweeps_attempt_runs_end_with_its_summary_run(
     publication.sync_tracking(experiment)
     assert _sent(uploads, attempts) == []
     assert [entry for entry in _summaries(uploads) if entry[0] == killed] == []
+
+
+def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_path, monkeypatch):
+    """Idle status says a run killed outright saved no MLflow outcomes, which no count includes."""
+    from click.testing import CliRunner
+
+    from phasesweep.cli import cli
+
+    experiment, _uploads, _attempts = killed_sweep(
+        tmp_path, monkeypatch, n_jobs=2, persistent=False
+    )
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    shown = CliRunner().invoke(cli, ["status", str(config)])
+    assert shown.exit_code == 0, shown.output
+    assert "tracking_delivery:\n  pending: 0\n" in shown.output
+    assert (
+        "# MLflow: 1 ended run saved none of its outcomes, so no pending count includes them and "
+        "MLflow can still show its runs RUNNING. sync-tracking saves and sends them, as the next "
+        "run does:\n"
+        f"# phasesweep sync-tracking {config}\n"
+    ) in shown.output
+    publication.sync_tracking(experiment)
+    assert "# MLflow:" not in CliRunner().invoke(cli, ["status", str(config)]).output
 
 
 @pytest.mark.parametrize(

@@ -1586,6 +1586,24 @@ def _owed(experiment: Experiment, skip: str | None) -> bool:
     )
 
 
+def unsaved_generations(experiment: Experiment) -> list[str]:
+    """Name the generations whose summary run is bound but has no record, without the lock.
+
+    A run binds its summary run before its first trial and saves that run's record at closeout,
+    so while no run holds the experiment's locks, a bound summary run without its record is one
+    a run killed outright left, or one a damaged record keeps from being saved. Its outcomes are
+    in no delivery count until a run, ``recover-run`` or sync-tracking saves them.
+
+    :param Experiment experiment: MLflow-backed experiment.
+    :return list[str]: Generation IDs, sorted.
+    """
+    return sorted(
+        path.parent.name
+        for path in tracking_root(experiment).glob(f"*/{GENERATION_BINDING_FILE}")
+        if not delivery_record_path(experiment, path.parent.name, SUMMARY_RECORD).exists()
+    )
+
+
 def deliver_ended_generations(
     experiment: Experiment,
     ledger: ValidatedLedger,

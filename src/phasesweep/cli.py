@@ -862,6 +862,32 @@ def _echo_sync_step(config: Experiment, config_path: Path, settings: tuple[str, 
         click.echo(f"MLflow: to send what is pending without training, run:\n{command}", err=True)
 
 
+def _unsaved_tracking_comment(
+    config: Experiment, config_path: Path, settings: tuple[str, ...]
+) -> str | None:
+    """Say, for an idle status, that ended runs left MLflow outcomes no delivery count includes.
+
+    :param Experiment config: The config status reads.
+    :param Path config_path: The config path as typed.
+    :param tuple[str, ...] settings: The ``--set`` assignments as typed.
+    :return str | None: The comment and its command, or ``None`` when every ended run saved them.
+    """
+    if config.mlflow is None:
+        return None
+    from phasesweep.tracking.publication import unsaved_generations
+
+    count = len(unsaved_generations(config))
+    if not count:
+        return None
+    its = "its" if count == 1 else "their"
+    command = command_line("sync-tracking", *_config_arguments(config_path, settings))
+    return (
+        f"# MLflow: {plural(count, 'ended run')} saved none of {its} outcomes, so no pending "
+        f"count includes them and MLflow can still show {its} runs RUNNING. "
+        f"sync-tracking saves and sends them, as the next run does:\n# {command}"
+    )
+
+
 def _config_arguments(config_path: Path, settings: tuple[str, ...]) -> list[str]:
     """List the arguments that name an experiment's config on a command line, as typed.
 
@@ -1442,6 +1468,8 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     require_study(config)
     rerun_command = _rerun_command(config_path, settings, None)
     active = _status_run_is_active(config)
+    # A live run's own summary run has no record until its closeout, so only an idle read asks.
+    unsaved = _unsaved_tracking_comment(config, config_path, settings) if active is False else None
     if show_trials:
         tables = read_trial_tables(config, latest=True)
         width = terminal_width(sys.stdout)
@@ -1457,6 +1485,8 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
             )
         elif running and active is False:
             click.echo(unsettled_running_comment(running, rerun_command, width))
+        if unsaved:
+            click.echo(unsaved)
         click.echo(
             render_trial_tables(
                 tables,
@@ -1492,6 +1522,8 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
         click.echo(_RUN_ACTIVE_COMMENT)
     elif running and suggest_resume:
         click.echo(unsettled_running_comment(running, rerun_command))
+    if unsaved:
+        click.echo(unsaved)
     # A recorded refusal needs no idle probe: it holds whether or not a run is active, unless
     # it only asks for the run that is active.
     refusals = {
