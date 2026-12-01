@@ -12,7 +12,7 @@ import os
 import stat
 import time
 from collections.abc import Iterator, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import MISSING, asdict, dataclass, fields
 from datetime import datetime
 from pathlib import Path
 from typing import IO, Annotated, Literal, NotRequired, TypeAlias, TypeGuard
@@ -36,6 +36,7 @@ from phasesweep.runtime.files import (
     unlock_file,
     validate_private_dir,
 )
+from phasesweep.runtime.json import json_text_list
 from phasesweep.runtime.reaper import (
     foreign_pid_namespace_reason,
     guardian_exit_timeout,
@@ -287,6 +288,12 @@ class RunHandle:
         )
 
 
+_RUN_HANDLE_KEYS = frozenset(item.name for item in fields(RunHandle))
+_RUN_HANDLE_REQUIRED_KEYS = frozenset(
+    item.name for item in fields(RunHandle) if item.default is MISSING
+)
+
+
 @dataclass
 class PreparedRun:
     """Owned pre-spawn launch preparation and its inherited kernel lease."""
@@ -472,7 +479,7 @@ class RunStore:
         """Return whether an unmarked namespace contains run-store evidence.
 
         Empty run/log directories and the scaffold's root ``origin`` record remain fresh.
-        Any run/log entry, including interrupted writes or unknown records, counts as evidence.
+        Every run/log entry, including interrupted writes or unknown records, counts as evidence.
 
         :return bool: Whether durable unmarked run-store evidence is present.
         :raises UnsafePrivatePathError: A present run-store directory is unsafe.
@@ -960,62 +967,70 @@ class RunStore:
         if not SAFE_NAME_PATTERN.fullmatch(expected_run_id):
             return None
         payload = _read_json_object(path)
-        if payload is None:
+        # The keys name every field without a default and nothing else.
+        if payload is None or not _RUN_HANDLE_REQUIRED_KEYS <= payload.keys() <= _RUN_HANDLE_KEYS:
             return None
-        try:
-            handle = RunHandle(**payload)  # type: ignore[arg-type]
-        except TypeError:
+        experiment_id, config_sha256 = payload["experiment_id"], payload["config_sha256"]
+        config_path, started_at = payload["config_path"], payload["started_at"]
+        allow_cancel = payload.get("allow_cancel", False)
+        if payload["run_id"] != expected_run_id:
             return None
-        if handle.run_id != expected_run_id:
+        if not isinstance(experiment_id, str) or not SAFE_NAME_PATTERN.fullmatch(experiment_id):
             return None
-        if not isinstance(handle.experiment_id, str) or not SAFE_NAME_PATTERN.fullmatch(
-            handle.experiment_id
+        if not is_sha256_hex(config_sha256) or not _valid_config_path(config_path):
+            return None
+        if type(allow_cancel) is not bool:
+            return None
+        raw_visible = payload["visible_params_at_launch"]
+        visible_params: Literal["none", "all"] | list[str]
+        if raw_visible == "none" or raw_visible == "all":
+            visible_params = "none" if raw_visible == "none" else "all"
+        else:
+            keys = json_text_list(raw_visible)
+            if keys is None or not all(key and key == key.strip() for key in keys):
+                return None
+            if len(set(keys)) != len(keys):
+                return None
+            visible_params = keys
+        raw_state = payload.get("launch_state", "spawned")
+        if raw_state != "launching" and raw_state != "spawned":
+            return None
+        launch_state: RunLaunchState = "launching" if raw_state == "launching" else "spawned"
+        if not isinstance(started_at, str) or parse_utc_iso(started_at) is None:
+            return None
+        boot_id, pid_namespace = payload.get("boot_id"), payload.get("pid_namespace")
+        if not _valid_optional_boot_id(boot_id):
+            return None
+        if not (pid_namespace is None or is_pid_namespace(pid_namespace)):
+            return None
+        pid, pgid, pid_starttime = payload["pid"], payload["pgid"], payload["pid_starttime"]
+        if not (
+            _valid_positive_optional_int(pid)
+            and _valid_positive_optional_int(pgid)
+            and _valid_positive_optional_int(pid_starttime)
         ):
             return None
-        if not is_sha256_hex(handle.config_sha256):
+        # A launching handle has no process identity yet; a spawned one has all of it.
+        identity = (pid, pgid, pid_starttime, boot_id, pid_namespace)
+        if launch_state == "launching" and any(value is not None for value in identity):
             return None
-        if not _valid_config_path(handle.config_path):
+        if launch_state == "spawned" and any(value is None for value in identity):
             return None
-        if type(handle.allow_cancel) is not bool:
-            return None
-        visible_params = handle.visible_params_at_launch
-        if isinstance(visible_params, str):
-            if visible_params not in {"none", "all"}:
-                return None
-        elif isinstance(visible_params, list):
-            if not all(
-                type(key) is str and key and key == key.strip() for key in visible_params
-            ) or len(set(visible_params)) != len(visible_params):
-                return None
-        else:
-            return None
-        if handle.launch_state not in {"launching", "spawned"}:
-            return None
-        if parse_utc_iso(handle.started_at) is None:
-            return None
-        if not _valid_optional_boot_id(handle.boot_id):
-            return None
-        if handle.pid_namespace is not None and not is_pid_namespace(handle.pid_namespace):
-            return None
-        if handle.launch_state == "launching":
-            if (
-                handle.pid is not None
-                or handle.pgid is not None
-                or handle.pid_starttime is not None
-                or handle.boot_id is not None
-                or handle.pid_namespace is not None
-            ):
-                return None
-        else:
-            if type(handle.pid) is not int or handle.pid <= 0:
-                return None
-            if type(handle.pgid) is not int or handle.pgid <= 0:
-                return None
-            if type(handle.pid_starttime) is not int or handle.pid_starttime <= 0:
-                return None
-            if handle.boot_id is None or handle.pid_namespace is None:
-                return None
-        return handle
+        return RunHandle(
+            run_id=expected_run_id,
+            experiment_id=experiment_id,
+            config_sha256=config_sha256,
+            config_path=config_path,
+            pid=pid,
+            pgid=pgid,
+            pid_starttime=pid_starttime,
+            started_at=started_at,
+            visible_params_at_launch=visible_params,
+            launch_state=launch_state,
+            allow_cancel=allow_cancel,
+            boot_id=boot_id,
+            pid_namespace=pid_namespace,
+        )
 
     def observe(self, handle: RunHandle, *, view: RunnerView | None = None) -> RunObservation:
         """Read and classify one run without mutating its persisted evidence.
