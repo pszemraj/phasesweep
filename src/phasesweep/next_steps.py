@@ -188,10 +188,10 @@ def echo_sync_step(config: Experiment, config_path: Path, settings: tuple[str, .
     """
     if config.mlflow is None:
         return
-    from phasesweep.tracking.publication import delivery_status
+    from phasesweep.tracking.publication import delivery_counts
 
     try:
-        pending = delivery_status(config)["pending"]
+        pending = delivery_counts(config).pending
     except (OSError, ValueError):
         # The engine's closing lines already report a count that failed.
         return

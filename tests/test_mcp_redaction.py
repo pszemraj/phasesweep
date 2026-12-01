@@ -35,6 +35,7 @@ from phasesweep.mcp.snapshots import (
     run_result_snapshot,
 )
 from phasesweep.runtime.json import json_object
+from phasesweep.tracking.publication import DeliveryCounts
 from tests.conftest import (
     make_experiment,
     single_trial_confound,
@@ -562,7 +563,7 @@ def test_the_delivery_remedy_counts_records_and_run_creations_apart(tmp_path: Pa
         read_status(make_experiment(persistent=tmp_path)), [], represented_config_fingerprint=None
     ).status
 
-    def delivery(counts: dict[str, int], state: str) -> dict[str, object]:
+    def delivery(counts: DeliveryCounts, state: str) -> dict[str, object]:
         payload = status_payload(
             "srv",
             status,
@@ -574,9 +575,9 @@ def test_the_delivery_remedy_counts_records_and_run_creations_apart(tmp_path: Pa
         assert isinstance(payload, dict)
         return payload
 
-    both = delivery({"records": 2, "creations": 1, "delivered": 3}, "stopped")
-    creations = delivery({"records": 0, "creations": 1, "delivered": 0}, "stopped")
-    running = delivery({"records": 2, "creations": 1, "delivered": 3}, "running")
+    both = delivery(DeliveryCounts(records=2, creations=1, delivered=3), "stopped")
+    creations = delivery(DeliveryCounts(records=0, creations=1, delivered=0), "stopped")
+    running = delivery(DeliveryCounts(records=2, creations=1, delivered=3), "running")
 
     assert (both["pending"], both["delivered"]) == (3, 3)
     assert isinstance(both["remedy"], str) and both["remedy"].startswith(

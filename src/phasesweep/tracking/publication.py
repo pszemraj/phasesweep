@@ -1505,27 +1505,6 @@ def delivery_counts(
     return DeliveryCounts(owed, creations, len(paths) - records)
 
 
-def delivery_status(
-    experiment: Experiment,
-    generation_id: str | None = None,
-    *,
-    shared: bool = False,
-    live: str | None = None,
-) -> dict[str, int]:
-    """Count what is pending and delivered, for the status surfaces that report both.
-
-    :param Experiment experiment: Local namespace.
-    :param str | None generation_id: Optional generation filter.
-    :param bool shared: Count the earlier uploads that a scoped sync also retries.
-    :param str | None live: A run known to be live, as :func:`delivery_counts` takes it.
-    :raises OSError: A record cannot be read.
-    :raises ValueError: A record is malformed.
-    :return dict[str, int]: Path-free pending and delivered counts.
-    """
-    counts = delivery_counts(experiment, generation_id, shared=shared, live=live)
-    return {"pending": counts.pending, "delivered": counts.delivered}
-
-
 def sync_tracking(
     experiment: Experiment,
     generation_id: str | None = None,
@@ -1605,10 +1584,10 @@ def sync_tracking(
                     "experiment has saved an MLflow record yet."
                 ),
             )
-        counts = delivery_status(experiment, generation_id, shared=True)
+        counts = delivery_counts(experiment, generation_id, shared=True)
         if errors:
             detail = "\n".join(str(error) for error in errors)
             raise TrackingSyncRefusedError.rewrap(
-                errors[0], f"{detail}\nDelivered records in scope: {counts['delivered']}."
+                errors[0], f"{detail}\nDelivered records in scope: {counts.delivered}."
             ) from errors[0]
-        return counts
+        return {"pending": counts.pending, "delivered": counts.delivered}

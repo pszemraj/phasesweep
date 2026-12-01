@@ -26,7 +26,7 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.read import read_result, read_status
 from phasesweep.engine.run import run_experiment
-from phasesweep.tracking.publication import delivery_status, sync_tracking
+from phasesweep.tracking.publication import delivery_counts, sync_tracking
 from tests.conftest import console_script
 
 pytestmark = pytest.mark.integration
@@ -396,7 +396,8 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
     generation_id = status["published_generation_id"]
     # Closeout retries the upload the outage left pending, so nothing is left for sync-tracking.
     assert uploads.count("publish") == 8
-    assert delivery_status(experiment, generation_id) == {"pending": 0, "delivered": 7}
+    counts = delivery_counts(experiment, generation_id)
+    assert (counts.pending, counts.delivered) == (0, 7)
     assert sync_tracking(experiment, generation_id) == {"pending": 0, "delivered": 7}
     assert uploads.count("publish") == 8
     runs = client.search_runs(
@@ -427,7 +428,8 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
         experiment, validate_ledger(experiment), generation_id, error=RuntimeError("late error")
     )
     assert client.get_run(summary[0].info.run_id).info.status == "FINISHED"
-    assert delivery_status(experiment, generation_id) == {"pending": 0, "delivered": 7}
+    counts = delivery_counts(experiment, generation_id)
+    assert (counts.pending, counts.delivered) == (0, 7)
     assert [a.path for a in client.list_artifacts(summary[0].info.run_id, "phasesweep")] == [
         "phasesweep/generation.json"
     ]
@@ -667,7 +669,7 @@ with mlflow.start_run() as run:
     assert WINNER_TAG not in client.get_run(second_run).data.tags
     attempts = client.search_runs([experiment_id], filter_string="tags.`phasesweep.phase` = 'p'")
     assert {run.info.run_id for run in attempts} == {first_run, second_run}
-    assert delivery_status(original)["pending"] == 0
+    assert delivery_counts(original).pending == 0
 
 
 @pytest.mark.parametrize(

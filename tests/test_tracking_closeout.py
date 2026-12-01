@@ -113,10 +113,8 @@ def test_pending_mlflow_uploads_get_final_closeout_without_failing_publication(
     assert set(winners) == {"depth", "rate"}
     assert report.primary_error is None
     assert read_status(experiment)["published_generation_id"] == report.generation_id
-    assert publication.delivery_status(experiment, report.generation_id) == {
-        "pending": 7,
-        "delivered": 0,
-    }
+    counts = publication.delivery_counts(experiment, report.generation_id)
+    assert (counts.pending, counts.delivered) == (7, 0)
 
     records = [record for record in caplog.records if record.name == publication.__name__]
     final = records[-1]
@@ -250,7 +248,8 @@ def test_the_next_run_delivers_an_interrupted_runs_pending_records(
     experiment = sweep.experiment
     summary = read_record(sweep.summary)
     assert (summary["state"], summary["finish"]) == ("pending", "KILLED")
-    assert publication.delivery_status(experiment) == {"pending": 2, "delivered": 0}
+    counts = publication.delivery_counts(experiment)
+    assert (counts.pending, counts.delivered) == (2, 0)
     tree = _listing(tracking_root(experiment))
 
     run_experiment(experiment, dry_run=True)
@@ -283,7 +282,7 @@ def test_the_next_run_delivers_an_interrupted_runs_pending_records(
         if r.name == REPORT_LOGGER and r.getMessage().startswith("MLflow: ")
     ]
     assert len(blocks) == 3 and all(isinstance(block, ReportBlock) for block in blocks)
-    assert publication.delivery_status(experiment)["pending"] == 0
+    assert publication.delivery_counts(experiment).pending == 0
     sweep.uploads.clear()
     caplog.clear()
     publication.sync_tracking(experiment)
@@ -429,11 +428,11 @@ def test_a_shutdown_requests_nothing_more_and_still_counts_what_stays_pending(
             run_experiment(sweep.experiment, terminal_callback=reports.append)
         assert (closing, after) == ([True], [])
         earlier = {"target-check": 2, "early-pass": 1, "closeout": 0}[moment]
-        pending = publication.delivery_status(sweep.experiment)["pending"]
-        own = publication.delivery_status(sweep.experiment, reports[0].generation_id)
-        assert pending == earlier + own["pending"]
+        pending = publication.delivery_counts(sweep.experiment).pending
+        own = publication.delivery_counts(sweep.experiment, reports[0].generation_id).pending
+        assert pending == earlier + own
         # Only a run whose target check bound its summary run saves its own records.
-        assert (own["pending"] > 0) is (moment != "target-check")
+        assert (own > 0) is (moment != "target-check")
         delivered = {
             "target-check": None,
             "early-pass": "MLflow: delivered 1 record left pending by earlier runs.",
@@ -483,7 +482,8 @@ def test_a_ctrl_c_while_trials_upload_stops_delivery_without_blaming_mlflow(
     assert f"Interrupted (SIGINT): no trial is running; stopping {stopping}." in caplog.text
     assert sorted(requests) == sorted({name for name in requests if name.startswith("attempt-")})
     assert (len(requests), uploads) == (n_jobs, [])
-    assert publication.delivery_status(experiment) == {"pending": n_jobs + 1, "delivered": 0}
+    counts = publication.delivery_counts(experiment)
+    assert (counts.pending, counts.delivered) == (n_jobs + 1, 0)
     for blame in ("did not answer", "is not ready", "launch refused", "is pending ("):
         assert blame not in caplog.text
     assert f"MLflow: {n_jobs + 1} records pending; {_PENDING_STEP}" in caplog.text
@@ -594,7 +594,7 @@ def test_each_delivery_pass_sends_earlier_records_first_and_stops_at_the_first_u
         assert reports[0].primary_error is None
         assert read_status(sweep.experiment)["published_generation_id"] == reports[0].generation_id
     own = reports[0].generation_id
-    own_pending = publication.delivery_status(sweep.experiment, own)["pending"]
+    own_pending = publication.delivery_counts(sweep.experiment, own).pending
     assert closing == [True]
     assert len(intents) == creation
     assert all(intent.exists() for intent in intents)
@@ -686,7 +686,7 @@ def test_the_closing_lines_account_for_every_creation_and_record_the_sending_lin
     ]
     assert killed_summaries == ["KILLED"]
     assert sweep.summaries() == ["KILLED"]
-    assert publication.delivery_status(sweep.experiment)["pending"] == 0
+    assert publication.delivery_counts(sweep.experiment).pending == 0
     assert "pending;" not in caplog.text
 
 
@@ -818,7 +818,7 @@ def test_a_pass_whose_target_resolve_gets_no_answer_never_says_it_is_sending(
     assert not tally.sending
     assert [r.getMessage() for r in caplog.records if r.name == REPORT_LOGGER] == []
     assert "did not answer within timeout_seconds" in caplog.text
-    assert publication.delivery_status(sweep.experiment)["pending"] == 2
+    assert publication.delivery_counts(sweep.experiment).pending == 2
 
 
 @pytest.mark.integration
@@ -912,7 +912,7 @@ def test_what_mlflow_refuses_once_and_accepts_later_in_a_run_is_not_counted_refu
     run_experiment(sweep.experiment)
 
     assert len(refusals) == 1
-    assert publication.delivery_status(sweep.experiment)["pending"] == 1
+    assert publication.delivery_counts(sweep.experiment).pending == 1
     assert caplog.text.count("MLflow refused") == 1
     assert "MLflow refused 1 record; its cause is in its warning above" in caplog.text
 
@@ -1125,7 +1125,8 @@ def test_a_ctrl_c_during_sync_tracking_says_what_stays_pending_and_exits_130(
     assert " ".join(lines[stopped:-1]) == (
         "phasesweep: stopped with 2 records pending. Rerun the same command to send what is left:"
     )
-    assert publication.delivery_status(sweep.experiment) == {"pending": 2, "delivered": 0}
+    counts = publication.delivery_counts(sweep.experiment)
+    assert (counts.pending, counts.delivered) == (2, 0)
     for blame in ("did not answer", "is not ready", "is pending ("):
         assert blame not in error
 

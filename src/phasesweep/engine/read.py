@@ -1189,10 +1189,11 @@ def _experiment_status(
         ),
     }
     if experiment.mlflow is not None:
-        from phasesweep.tracking.publication import delivery_status
+        from phasesweep.tracking.publication import delivery_counts
 
         live = status["current_generation_id"] if run_active else None
-        payload["tracking_delivery"] = delivery_status(experiment, live=live)
+        counts = delivery_counts(experiment, live=live)
+        payload["tracking_delivery"] = {"pending": counts.pending, "delivered": counts.delivered}
     return json_object(payload), studies, pending, _unsettled_trial_count(every.values())
 
 

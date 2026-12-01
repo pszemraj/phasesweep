@@ -1427,7 +1427,8 @@ def test_pending_sync_uses_retained_projection(tmp_path, monkeypatch):
     tally = DeliveryTally()
     publication._send(experiment, [path], {}, worker_generation=None, tally=tally)
     assert tally.sending
-    assert publication.delivery_status(experiment) == {"pending": 1, "delivered": 0}
+    counts = publication.delivery_counts(experiment)
+    assert (counts.pending, counts.delivered) == (1, 0)
     requests = []
 
     def deliver(experiment, generation_id, request, environment, deadline=None):

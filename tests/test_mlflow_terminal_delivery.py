@@ -201,7 +201,7 @@ def test_managed_creation_before_launch_recovers_the_unlaunched_draw(
     )
     assert session.read_binding(tracking_dir) == created
     assert _sent(uploads, [created["attempt_id"]]) == ["KILLED"]
-    assert publication.delivery_status(experiment)["pending"] == 0
+    assert publication.delivery_counts(experiment).pending == 0
 
 
 @pytest.mark.integration
@@ -786,7 +786,8 @@ def test_uncertain_cleanup_never_enqueues_terminal_projection(tmp_path, monkeypa
         run_experiment(experiment)
     assert caught.value is error
     assert not list(tracking_root(experiment).glob("*/delivery/*.json"))
-    assert publication.delivery_status(experiment) == {"pending": 1, "delivered": 0}
+    counts = publication.delivery_counts(experiment)
+    assert (counts.pending, counts.delivered) == (1, 0)
 
 
 def test_failure_publisher_cleanup_uncertainty_remains_actionable(tmp_path, monkeypatch):
@@ -804,7 +805,8 @@ def test_failure_publisher_cleanup_uncertainty_remains_actionable(tmp_path, monk
     assert caught.value.__cause__ is error
     assert reports[0].primary_error is error
     assert not reports[0].cleanup_confirmed
-    assert publication.delivery_status(experiment) == {"pending": 1, "delivered": 0}
+    counts = publication.delivery_counts(experiment)
+    assert (counts.pending, counts.delivered) == (1, 0)
 
 
 def test_failure_persistence_error_cannot_replace_primary(tmp_path, monkeypatch):
@@ -860,7 +862,8 @@ def test_missing_binding_never_creates_or_discovers_a_summary(tmp_path, monkeypa
     publication.deliver_closeout(
         experiment, validate_ledger(experiment), "a" * 32, error=RuntimeError("create unresolved")
     )
-    assert publication.delivery_status(experiment) == {"pending": 0, "delivered": 0}
+    counts = publication.delivery_counts(experiment)
+    assert (counts.pending, counts.delivered) == (0, 0)
 
 
 @pytest.mark.parametrize("recorded_state", ["published", "failed"])
@@ -908,7 +911,8 @@ def test_failure_publisher_preserves_historical_generation_outcome(
     if recorded_state == "published":
         assert requests == []
         # Its bound summary run still lacks the record a delivery pass saves from its reading.
-        assert publication.delivery_status(experiment, generation) == {"pending": 1, "delivered": 0}
+        counts = publication.delivery_counts(experiment, generation)
+        assert (counts.pending, counts.delivered) == (1, 0)
     else:
         (request,) = requests
         assert request["finish"] == "FAILED"
@@ -917,7 +921,8 @@ def test_failure_publisher_preserves_historical_generation_outcome(
             "status": "FAILED",
             "error_class": "RuntimeError",
         }
-        assert publication.delivery_status(experiment, generation) == {"pending": 0, "delivered": 1}
+        counts = publication.delivery_counts(experiment, generation)
+        assert (counts.pending, counts.delivered) == (0, 1)
 
 
 def _fail_mirror(monkeypatch, failure):
@@ -981,16 +986,14 @@ def test_mirror_failure_after_publication_keeps_the_result(tmp_path, monkeypatch
     assert _recorded_generation(_generation_record_path(experiment, generation)).state == (
         "published"
     )
-    assert (
-        publication.delivery_status(experiment, generation)
-        == {
-            # The failed write left the summary run's record unsaved.
-            "intent": {"pending": 1, "delivered": 4},
-            "acknowledgement": {"pending": 1, "delivered": 6},
-            "worker": {"pending": 3, "delivered": 4},
-            "shutdown": {"pending": 3, "delivered": 4},
-        }[failure]
-    )
+    counts = publication.delivery_counts(experiment, generation)
+    assert (counts.pending, counts.delivered) == {
+        # The failed write left the summary run's record unsaved.
+        "intent": (1, 4),
+        "acknowledgement": (1, 6),
+        "worker": (3, 4),
+        "shutdown": (3, 4),
+    }[failure]
     monkeypatch.setattr(publication, "write_record", session.write_record)
     monkeypatch.setattr(publication, "call_tracking", session.call_tracking)
     assert publication.sync_tracking(experiment, generation) == {"pending": 0, "delivered": 7}
@@ -1148,7 +1151,8 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     orphan.mkdir()
     pending = orphan / session.PENDING_ATTEMPT_BINDING_FILE
     pending.write_text("{}", encoding="utf-8")
-    assert publication.delivery_status(reopened, "newer") == {"pending": 1, "delivered": 3}
+    counts = publication.delivery_counts(reopened, "newer")
+    assert (counts.pending, counts.delivered) == (1, 3)
     with pytest.raises(
         TrackingSyncRefusedError, match="Could not reconcile local MLflow creation record"
     ) as refused:
@@ -1442,7 +1446,7 @@ def test_an_in_memory_published_generations_late_created_run_is_finished_failed(
     )
     assert session.read_binding(attempt)["run_id"] == "late-run"
     assert [r["finish"] for r in uploads if r["binding"]["run_id"] == "late-run"] == ["FAILED"]
-    assert publication.delivery_status(experiment, generation)["pending"] == 0
+    assert publication.delivery_counts(experiment, generation).pending == 0
 
 
 @pytest.mark.integration
@@ -1491,7 +1495,7 @@ def test_a_killed_runs_summary_run_is_finished_by_recovery_never_by_itself(
                 experiment, ledger, generation, tally, recovering=True
             )
             assert tally.delivered == 1
-            assert publication.delivery_status(experiment)["pending"] == 0
+            assert publication.delivery_counts(experiment).pending == 0
         else:
             # A finished attempt's accepted outcome was delivered before the kill.
             delivered = 1 if in_flight else 2
@@ -1650,7 +1654,7 @@ def test_unusable_generation_record_leaves_mlflow_outcomes_unresolved(
             assert run_experiment(experiment, generation_id=healthy)["depth"].metric == 1.0
         assert f"{lifecycle} is {problem}" in caplog.text
         assert not delivery.exists()
-        assert publication.delivery_status(experiment, healthy)["pending"] > 0
+        assert publication.delivery_counts(experiment, healthy).pending > 0
         with pytest.raises(TrackingSyncRefusedError, match=f"generation record .* is {problem}"):
             publication.sync_tracking(experiment, generation)
         assert not delivery.exists()
@@ -1658,7 +1662,7 @@ def test_unusable_generation_record_leaves_mlflow_outcomes_unresolved(
         with pytest.raises(TrackingSyncRefusedError, match=f"generation record .* is {problem}"):
             publication.sync_tracking(experiment)
         assert _summaries(uploads) == [(healthy, "FINISHED")]
-        assert publication.delivery_status(experiment, healthy)["pending"] == 0
+        assert publication.delivery_counts(experiment, healthy).pending == 0
         assert not delivery.exists()
 
     lifecycle.write_bytes(original)
@@ -1694,8 +1698,8 @@ def test_sync_refuses_a_tree_of_another_format_as_run_does_and_writes_nothing(
 
     monkeypatch.setattr(publication, "call_tracking", offline)
     run_experiment(experiment)
-    pending = publication.delivery_status(experiment)
-    assert pending["pending"] == 7 and pending["delivered"] == 0
+    counts = publication.delivery_counts(experiment)
+    assert (counts.pending, counts.delivered) == (7, 0)
     binding_path = _artifact_root_binding_path(experiment)
     current = binding_path.read_text()
     binding = json.loads(current)

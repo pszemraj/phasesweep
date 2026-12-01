@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from phasesweep.engine.state import FINISHED_TRIAL_STATES, TRIAL_STATE_NAMES
 from phasesweep.mcp.registry import VisibleParamsPolicy
 from phasesweep.mcp.snapshots import StatusSnapshot, WinnerSnapshot
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object
+
+if TYPE_CHECKING:
+    from phasesweep.tracking.publication import DeliveryCounts
 
 ResultSource: TypeAlias = Literal[
     "current_shared_study",
@@ -192,7 +195,7 @@ def status_payload(
     status: StatusSnapshot,
     run: JsonObject,
     *,
-    tracking_delivery: Mapping[str, int] | None,
+    tracking_delivery: DeliveryCounts | None,
     result_source: ResultSource,
     elapsed_seconds: int | None,
 ) -> JsonObject:
@@ -205,7 +208,7 @@ def status_payload(
     :param StatusSnapshot status: Live status projected by
         :func:`phasesweep.mcp.snapshots.run_result_snapshot`, or the frozen one.
     :param JsonObject run: Path-free detached-run state.
-    :param Mapping[str, int] | None tracking_delivery: This run's MLflow delivery counts,
+    :param DeliveryCounts | None tracking_delivery: This run's MLflow delivery counts,
         or ``None`` when it uses no MLflow or its config is unavailable.
     :param ResultSource result_source: Whether status came from current shared
         state or a frozen terminal run snapshot.
@@ -263,19 +266,19 @@ def status_payload(
     if tracking_delivery is not None:
         from phasesweep.tracking.session import count_text, sync_tracking_command
 
-        records, creations = tracking_delivery["records"], tracking_delivery["creations"]
-        pending = records + creations
+        pending = tracking_delivery.pending
         remedy = None
         if pending and run["state"] != "running":
             remedy = (
-                f"MLflow: {count_text(records, creations)} pending for this run; its scores "
-                "and winners are unaffected. The operator can send "
+                "MLflow: "
+                f"{count_text(tracking_delivery.records, tracking_delivery.creations)} pending "
+                "for this run; its scores and winners are unaffected. The operator can send "
                 f"{'it' if pending == 1 else 'them'} with "
                 f"`{sync_tracking_command(str(run_id))}` (the config this run launched with)."
             )
         delivery["tracking_delivery"] = {
             "pending": pending,
-            "delivered": tracking_delivery["delivered"],
+            "delivered": tracking_delivery.delivered,
             "remedy": remedy,
         }
     return {

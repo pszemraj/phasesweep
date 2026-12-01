@@ -14,7 +14,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from phasesweep.config.models import Experiment
 from phasesweep.config.reference import (
@@ -121,6 +121,9 @@ from phasesweep.runtime.reaper import (
 )
 from phasesweep.runtime.terminal import command_line
 from phasesweep.runtime.time import parse_utc_iso, utc_now_iso
+
+if TYPE_CHECKING:
+    from phasesweep.tracking.publication import DeliveryCounts
 
 log = logging.getLogger("phasesweep.mcp.server")
 
@@ -529,7 +532,7 @@ class PhaseSweepMCP:
                 experiment = self._load_run_experiment(handle)
             except RunSnapshotUnavailableError:
                 experiment = None
-        delivery: dict[str, int] | None = None
+        delivery: DeliveryCounts | None = None
         if experiment is not None and experiment.mlflow is not None:
             from phasesweep.tracking.publication import delivery_counts
 
@@ -538,7 +541,7 @@ class PhaseSweepMCP:
                 if run["state"] == "running" and not run["recovery_required"]
                 else None
             )
-            delivery = delivery_counts(experiment, handle.run_id, shared=True, live=live)._asdict()
+            delivery = delivery_counts(experiment, handle.run_id, shared=True, live=live)
         result = status_payload(
             handle.experiment_id,
             read.status,
