@@ -1,9 +1,4 @@
-"""Read-only dry-run planning from captured ledger studies.
-
-Apply launch checks in launch order using snapshots and in-memory sample studies.
-Preview reports replay, refusal, rerun, and remaining-trial decisions without
-launching trainers or changing the configured ledger or artifact tree.
-"""
+"""Read-only dry-run planning from captured ledger studies."""
 
 from __future__ import annotations
 
@@ -85,12 +80,11 @@ from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural, shell_word
 
-# Every line of a preview is for the person reading the dry run, so all of it is report.
 log = logging.getLogger(REPORT_LOGGER)
 
 
 def warn_dry_run(message: str, *args: object) -> None:
-    """Log a dry-run warning under the one label that readers and tests scan for.
+    """Log a dry-run warning with the ``DRY RUN warning`` label.
 
     :param str message: Logging format string, without the label.
     :param object args: Values substituted into the format string.
@@ -100,7 +94,7 @@ def warn_dry_run(message: str, *args: object) -> None:
 
 @dataclass(frozen=True, slots=True)
 class RecordedPhase:
-    """What a ledger already holds for one phase, counted as a launch would count it."""
+    """What a ledger already holds for one phase."""
 
     #: Attempts that count toward ``n_trials`` after projected recovery.
     finished: int
@@ -108,7 +102,7 @@ class RecordedPhase:
     running: int
     #: The phase's study as a read-only snapshot, or ``None`` when the ledger holds none.
     study: optuna.Study | None
-    #: The adoption projection, when available from preflight or after study selection.
+    #: The adoption projection, when one exists.
     plan: AdoptionPlan | None = None
 
 
@@ -118,19 +112,18 @@ class PhasePreview:
 
     #: The winner the phase hands its children: a replayed one, or a placeholder.
     winner: Winner
-    #: Trials a launch would run, or None while an inheritance or re-read verdict is pending.
+    #: Trials a launch would run, or None while the count is unresolved.
     launches: int | None
     #: How many of those launches rerun an interrupted trial or retry a failed grid cell.
     reruns: int
-    #: Whether the phase would replay a result already read under the current settings.
+    #: Whether the phase would replay an existing result.
     replays: bool = False
 
 
 def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
-    """Total the launch counts the phase lines establish and report how many remain open.
+    """Total the launch counts of the previewed phases.
 
-    :param Sequence[PhasePreview] previews: The previewed phases, in order. A phase that
-        ``--from-phase`` skips is not previewed and so is not counted.
+    :param Sequence[PhasePreview] previews: The previewed phases, in order.
     :return str: The line, without the ``DRY RUN`` prefix.
     """
     trials = sum(preview.launches for preview in previews if preview.launches is not None)
@@ -158,19 +151,12 @@ RecordedStudies = Mapping[str, Sequence[RecordedPhase]]
 def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedStudies | None:
     """Read every study of every phase from one write-free ledger capture.
 
-    A phase that inherits has a study for each set of values it inherited; the preview picks
-    the one its parents' winners address as it reaches the phase. An unreadable ledger leaves
-    phases unknown; preview warns and uses fresh in-memory studies. A finished trainer whose
-    result is unread leaves the count unknown until a run reads it: the active operation is
-    normally reading it now, so the refusal then asks to retry rather than to start a run.
-
     :param Experiment experiment: Parsed experiment being previewed.
     :param bool active: Whether another operation held the experiment lock when probed.
     :raises ArtifactRootConflictError: The tree is bound to a different owner.
     :raises StudySchemaMismatchError: A ledger study uses an unsupported schema.
     :raises PhaseSweepError: A RUNNING attempt's completed trainer evidence awaits recovery.
-    :return RecordedStudies | None: Each phase's studies, a phase without one mapping to an
-        empty list; ``None`` when the ledger could not be read.
+    :return RecordedStudies | None: Each phase's studies, or ``None`` when the ledger is unreadable.
     """
     try:
         studies = read_every_phase_study(
@@ -222,20 +208,18 @@ def _addressed_record(
     inherited_winners: dict[str, Winner],
     recorded: Sequence[RecordedPhase],
 ) -> tuple[str | None, RecordedPhase | None]:
-    """Pick what the ledger holds for the study a phase addresses under its parents' winners.
+    """Pick the recorded study a phase addresses under its parents' winners.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners, or stand-ins for them.
     :param Sequence[RecordedPhase] recorded: Every study the phase has.
-    :return tuple[str | None, RecordedPhase | None]: The study name, or ``None`` while a parent's
-        winner is a stand-in, and its record. The record is ``None`` when a stand-in prevents
-        picking among recorded studies, or empty when the phase is known to have no study.
+    :return tuple[str | None, RecordedPhase | None]: The study name and its record; either is
+        ``None`` when a stand-in prevents choosing.
     """
     fresh = RecordedPhase(finished=0, running=0, study=None)
     stand_ins = _inherited_placeholder_keys(phase, inherited_winners)
     if stand_ins and not any(record.study is not None for record in recorded):
-        # Nothing recorded to reuse, so the study it reaches is new whatever the winner.
         return None, fresh
     if stand_ins:
         groups = "; ".join(f"{parent!r} ({', '.join(keys)})" for parent, keys in stand_ins.items())
@@ -254,8 +238,6 @@ def _addressed_record(
     if addressed is not None and addressed.study is not None:
         _validate_study_direction(addressed.study, experiment.metric.goal)
     record = fresh if addressed is None else addressed
-    # Preflight already planned adoption for an existing root study. A new address or one
-    # selected by parent winners gets its first projection here.
     plan = record.plan
     if record.study is None or phase.inherits:
         plan = plan_adoption(
@@ -285,20 +267,6 @@ def _addressed_record(
 
 def validate_trial_targets(experiment: Experiment) -> None:
     """Refuse a fixed-configuration or grid target that ``run`` refuses over the recorded attempts.
-
-    Only a target above what a fresh study allows (one attempt for a fixed configuration,
-    the matrix size for a grid) needs the ledger, since only recorded failures can justify it.
-    The attempts are counted as a launch counts them after its recovery: a RUNNING attempt
-    that recovery settles as failed counts as finished. One whose completed trainer evidence
-    awaits recovery also counts as a failure, the verdict that allows the most retries,
-    because validation recovers nothing and a launch's extraction may still record one. The
-    kept attempts a run would adopt before its first launch count too (:func:`plan_adoption`),
-    each re-read as a failure for this check. A launch enforces the real ceiling once it has
-    read the evidence.
-
-    A phase that inherits is judged here only when it has no study at all: which of its
-    studies a launch addresses depends on winners its parents have yet to select, and the
-    launch judges that one when it reaches the phase.
 
     :param Experiment experiment: Config whose targets may retry recorded failures.
     :raises TrialTargetRefusedError: A fixed configuration or grid requests more attempts
@@ -338,19 +306,13 @@ def validate_trial_targets(experiment: Experiment) -> None:
 def _preview_ledger(
     experiment: Experiment, *, from_phase: str | None, active: bool
 ) -> RecordedStudies | None:
-    """Read what the ledger holds and refuse what a launch would refuse over it, in launch order.
-
-    The reached studies get the checks of
-    :func:`phasesweep.engine.study_policy._reached_study_refusals`, which a launch runs after its
-    recovery. An unreadable ledger is not refused here: the preview warns and previews every
-    phase as fresh.
+    """Read the ledger and refuse what a launch would refuse over it.
 
     :param Experiment experiment: Parsed experiment being previewed.
     :param str | None from_phase: Optional first phase a launch would execute.
     :param bool active: Whether another operation held the experiment lock when probed.
     :raises PhaseSweepError: A launch would refuse the recorded studies.
-    :return RecordedStudies | None: Every study of each phase with its checked adoption
-        projection, or ``None`` when the ledger could not be read.
+    :return RecordedStudies | None: Each phase's studies and plans, or ``None`` if unreadable.
     """
     recorded = _read_recorded_phases(experiment, active=active)
     if recorded is None:
@@ -411,23 +373,12 @@ def _preview_phase(
 ) -> PhasePreview:
     """Log and return the phase's predicted replay or trial work.
 
-    The phase previews the study its parents' winners address, as a run would open it. A
-    replay supplies its recorded winner to children. Remaining work supplies a
-    sampled placeholder. A phase with recorded studies that still needs its inherited
-    values, or whose retry capacity depends on a reread, shows an example command
-    and leaves its launch count unresolved.
-
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
-    :param dict[str, Winner] inherited_winners: Winners, or stand-ins for them,
-        for phases earlier in the chain.
-    :param Sequence[RecordedPhase] | None recorded_studies: Every study the ledger holds for
-        the phase, or ``None`` when that could not be read and the phase previews as fresh.
-    :raises PhaseSweepError: A launch would refuse the phase's recorded state, or, for a phase
-        previewed fresh from an unreadable ledger, its launch preflight
-        (:func:`phasesweep.engine.study_policy._launch_preflight`) refuses.
-    :return PhasePreview: The winner a replay would publish or a placeholder, the
-        trials a launch would run, and whether the phase replays.
+    :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
+    :param Sequence[RecordedPhase] | None recorded_studies: The phase's studies, or ``None``.
+    :raises PhaseSweepError: A launch would refuse the phase's recorded state or launch preflight.
+    :return PhasePreview: The winner or placeholder, the trials a launch would run, and replay.
     """
     recorded: RecordedPhase | None = None
     study_name = _phase_namespace(experiment.experiment, phase.name)
@@ -452,7 +403,6 @@ def _preview_phase(
         and recorded.study is not None
         and recorded.study.get_trials(deepcopy=False)
     ):
-        # Judged only: the preview reads a snapshot and records nothing.
         verdict = _judge_identity(
             recorded.study,
             experiment,
@@ -470,7 +420,6 @@ def _preview_phase(
     if recorded is not None and recorded.study is not None:
         study = recorded.study
         reruns = _pending_rerun_count(study, phase)
-        # Empty snapshots need no fingerprint stamp or comparison.
         resumed = _judge_recorded_phase(
             experiment,
             phase,
@@ -483,7 +432,6 @@ def _preview_phase(
         if phase.inherits:
             _validate_selection_evidence(experiment, {phase.name: study})
         if isinstance(resumed, Winner):
-            # A run replays an accepted partial result before it logs a header.
             log.info(
                 "DRY RUN phase=%s accepted a partial result at %d of %d trials: would "
                 "replay it and launch no trials",
@@ -529,10 +477,6 @@ def _preview_phase(
             )
         return _replayed_phase_preview(phase, inherited_winners, winner)
     if recorded is None or phase.inherits:
-        # A readable ledger had the launch of every reached phase whose study is known before
-        # any phase runs preflighted before any phase previewed (_preview_ledger).
-        # One previewed fresh from an unreadable ledger, or one whose study its parents'
-        # winners pick, gets it here, as a run's does when it reaches the phase.
         _launch_preflight(experiment, phase.name, None if recorded is None else recorded.study)
     GpuPool.for_phase(phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"))
     return _preview_launches(experiment, phase, inherited_winners, remaining, reruns)
@@ -541,18 +485,12 @@ def _preview_phase(
 def _refusal_over_both_verdicts(
     phase: Phase, plan: AdoptionPlan, refusals: Sequence[PhaseSweepError]
 ) -> PhaseSweepError:
-    """Combine the refusals of both projections when every outcome of the re-reads is refused.
-
-    Refusals of different kinds name both, since the run meets whichever its re-read leads to.
-    For one kind, which kept attempts measure decides how many retries a fixed configuration or
-    grid has left, so the run's ceiling lies between the two projections'.
+    """Combine the refusals of both projections when every re-read outcome is refused.
 
     :param Phase phase: The phase.
     :param AdoptionPlan plan: The projections.
-    :param Sequence[PhaseSweepError] refusals: The refusal when every re-read measures, then
-        the one when every re-read fails.
-    :return PhaseSweepError: A refusal naming both refusals or both ceilings, or the first
-        refusal when they agree or it is not a ceiling refusal.
+    :param Sequence[PhaseSweepError] refusals: The refusal when every re-read measures, then fails.
+    :return PhaseSweepError: A refusal naming both outcomes or ceilings, else the first refusal.
     """
     refusal, other = refusals
     if type(refusal) is not type(other):
@@ -595,21 +533,14 @@ def _preview_adoption(
     recorded: RecordedPhase,
     study_name: str,
 ) -> PhasePreview:
-    """Preview a phase whose study would take kept attempts from the phase's other studies.
-
-    The run judges the study once adoption has written its rows, so the preview judges the
-    projection at its first launch. A re-read's verdict is unknown before the run reads it: a
-    projection whose re-reads are all assumed to measure and one whose re-reads all fail bound
-    the launches, a refusal is certain only when both meet one of the same kind, and a winner
-    selected over re-read rows is a placeholder.
+    """Preview a phase whose study would adopt kept attempts from the phase's other studies.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
     :param RecordedPhase recorded: The addressed study's record, with its plan.
     :param str study_name: The addressed study's name.
-    :raises PhaseSweepError: A launch would refuse the projected study, or its launch preflight
-        (:func:`phasesweep.engine.study_policy._launch_preflight`) refuses.
+    :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
     plan = recorded.plan
@@ -626,7 +557,6 @@ def _preview_adoption(
     high_or_unknown: int | None = high
     placeholder = plan.adoption.rereads > 0
     if not plan.partial:
-        # A refusal only one verdict of the re-reads would meet is not one the run is sure to.
         verdicts: list[_PhaseResume | Winner | PhaseSweepError] = []
         for projected in (plan.complete, plan.failed):
             try:
@@ -643,7 +573,6 @@ def _preview_adoption(
                 if isinstance(verdict, _PhaseResume) and _finished_trial_count(trials) >= (
                     phase.n_trials
                 ):
-                    # The run selects from adopted rows that meet the target, as it would here.
                     _replay_met_target(
                         experiment,
                         phase,
@@ -656,9 +585,6 @@ def _preview_adoption(
             except PhaseSweepError as exc:
                 verdicts.append(exc)
         refusals = [verdict for verdict in verdicts if isinstance(verdict, PhaseSweepError)]
-        # Refusals of one kind bracket every mix of re-read outcomes, and a lone re-read whose
-        # failure adopts nothing further has no mix. Otherwise a ceiling refusal one way and a
-        # streak abort the other leave a mix that meets neither, as the run may find.
         attempts = [
             {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in projected.get_trials(deepcopy=False)}
             for projected in (plan.complete, plan.failed)
@@ -671,15 +597,11 @@ def _preview_adoption(
         if len(refusals) == len(verdicts):
             low, high_or_unknown = 0, None
         elif refusals:
-            # Mixed verdicts land between the projections. All failing reads give the most
-            # launches, all measuring ones the fewest; a failure adds retries only to a fixed
-            # configuration or a grid, so elsewhere the measured count is the run's.
             kept = 1 if isinstance(verdicts[0], PhaseSweepError) else 0
             study = (plan.complete, plan.failed)[kept]
             if kept:
                 low, high_or_unknown = 0, plan.by_verdict[1]
             elif isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
-                # The failing reads met the target before selection refused, so both counts hold.
                 low, high_or_unknown = plan.launches
             else:
                 low = plan.by_verdict[0]
@@ -687,7 +609,6 @@ def _preview_adoption(
                 high_or_unknown = None if retries else low
         for outcome, judged in zip(("measures", "fails"), verdicts, strict=True):
             if isinstance(judged, ReplayWithoutFeasibleTrialError) and len(refusals) == 1:
-                # Every changed reading of a finished phase has this outcome if no read measures.
                 continue
             if isinstance(judged, PhaseAbortRefusedError):
                 warn_dry_run(
@@ -702,8 +623,6 @@ def _preview_adoption(
                 )
     finished = _finished_trial_count(study.get_trials(deepcopy=False))
     if plan.adoption.carried:
-        # Every re-read and launch fails in this projection, so its only candidates are the rows
-        # copied as recorded, which the run checks once it has adopted them.
         try:
             _validate_selection_evidence(experiment, {phase.name: plan.failed})
         except TrialEvidenceMissingError as exc:
@@ -759,16 +678,13 @@ def replay_study_names(
     every: Mapping[str, Sequence[optuna.Study]],
     latest: Mapping[str, CarriesOverrides],
 ) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
-    """Resolve phases whose parents can already replay under the inspected config.
-
-    Just as a dry run would, select from the captured trials before using a winner's inherited
-    values to address a child. If a parent needs more work, callers use the latest winner's
-    address for counts and can still describe a conditional re-read.
+    """Resolve the study each phase addresses when its parents can already replay.
 
     :param Experiment experiment: Config the next run would use.
     :param Mapping[str, Sequence[optuna.Study]] every: Phase studies from one journal capture.
     :param Mapping[str, CarriesOverrides] latest: Parent values from the captured winner files.
-    :return tuple[dict[str, str], dict[str, tuple[str, ...]]]: Addressable studies, including historical forecasts, and the parents whose next choices could change those forecasts.
+    :return tuple[dict[str, str], dict[str, tuple[str, ...]]]: Study names by phase, and the
+        parents whose next choices could change them.
     """
     needed = {parent for phase in experiment.phases for parent in phase.inherits}
     winners: dict[str, Winner] = {}
@@ -792,7 +708,6 @@ def replay_study_names(
             missing[phase.name] = missing_values | (phase.search_space.keys() - observed.keys())
         if stand_ins:
             unresolved[phase.name] = tuple(stand_ins)
-        # A display can forecast from the latest measured values. Fabricated defaults have no study.
         if missing_values:
             continue
         inherited = _inherited_override_payload(phase, inherited_winners)
@@ -824,7 +739,6 @@ def replay_study_names(
                     experiment, phase, inherited_winners, study, resumed, verify_evidence=False
                 )
         except PhaseSweepError:
-            # Normal status diagnostics handle the refusal using this study's captured rows.
             continue
     return names, unresolved
 
@@ -836,7 +750,7 @@ def _preview_launches(
     launches: int,
     reruns: int,
 ) -> PhasePreview:
-    """Use the same exact counts in the phase message and the run total.
+    """Log the phase's launch count and an example command.
 
     :param Experiment experiment: Configuration whose command is being previewed.
     :param Phase phase: Phase that needs the launches.
@@ -855,12 +769,11 @@ def _inherited_placeholder_keys(
     phase: Phase,
     inherited_winners: dict[str, Winner],
 ) -> dict[str, list[str]]:
-    """Name stand-ins among the values the current phase actually inherits.
+    """Name the stand-in keys among the values the phase inherits.
 
     :param Phase phase: The phase whose inheritance order decides which parent supplies a key.
     :param dict[str, Winner] inherited_winners: Parent-phase winners, or stand-ins for them.
-    :return dict[str, list[str]]: Sorted stand-in keys per parent, in inheritance order, without
-        the parents that supply none.
+    :return dict[str, list[str]]: Sorted stand-in keys per supplying parent, in inheritance order.
     """
     suppliers = _inherited_override_suppliers(phase, inherited_winners)
     inherited = suppliers.keys() - _local_keys(phase)
@@ -880,7 +793,7 @@ def _inherited_placeholder_keys(
 def _replayed_phase_preview(
     phase: Phase, inherited_winners: dict[str, Winner], winner: Winner
 ) -> PhasePreview:
-    """Carry unresolved inherited values through a replay to later phases.
+    """Preview a replayed phase, carrying inherited stand-in values forward.
 
     :param Phase phase: Replayed phase.
     :param dict[str, Winner] inherited_winners: Parent winners, including any stand-ins.
@@ -900,14 +813,11 @@ def _placeholder_winner(
     *,
     sampled_params: JsonObject | None = None,
 ) -> Winner:
-    """Build a dry-run winner from preview samples or deterministic parameter defaults.
-
-    Carry inherited overrides, omit the repeat key, and mark searched or inherited
-    stand-in keys unless fixed overrides replace them.
+    """Build a dry-run winner from preview samples or parameter defaults.
 
     :param Phase phase: Phase needing a placeholder.
     :param dict[str, Winner] inherited_winners: Winners from earlier phases.
-    :param JsonObject | None sampled_params: Preview samples, or None for low bounds and first choices.
+    :param JsonObject | None sampled_params: Preview samples, or None for the defaults.
     :return Winner: Placeholder with trial number -1 and a NaN metric.
     """
     placeholder_params = (
@@ -942,14 +852,10 @@ def _preview_trial_command(
 ) -> Winner:
     """Render and log one example trial command for the phase without launching anything.
 
-    The log line names, by parent, the inherited keys whose values are stand-ins
-    until that parent publishes a winner.
-
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners loaded for phases earlier in the chain.
-    :return Winner: A placeholder built from the previewed sample, with the repeat key
-        omitted, so downstream dry-run previews see consistent inherited context.
+    :return Winner: A placeholder built from the previewed sample.
     """
     sample_trial = open_preview_study(experiment, phase).ask()
     sampled = _suggest_all(sample_trial, phase)
