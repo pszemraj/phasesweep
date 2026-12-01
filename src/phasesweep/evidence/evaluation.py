@@ -13,7 +13,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS, is_sha256_hex
 from phasesweep.errors import UnsafeProcessCleanupError
@@ -61,6 +61,10 @@ from phasesweep.runtime.files import broken_symlink_detail, file_sha256
 from phasesweep.runtime.json import (
     NonFiniteJsonConstantError,
     finite_nonnegative,
+    json_number,
+    json_object,
+    json_path,
+    json_text,
     strict_json_loads,
 )
 from phasesweep.runtime.time import utc_now_iso
@@ -97,11 +101,11 @@ def extractor_config_fingerprint(cfg: ObjectiveExtractor) -> str:
     return hashlib.sha256(dumped.encode("utf-8")).hexdigest()
 
 
-def _file_digest(raw: bytes) -> dict[str, Any]:
+def _file_digest(raw: bytes) -> JsonObject:
     """Return the digest fields shared by every file-based evidence source.
 
     :param bytes raw: Exact evidence bytes as read for extraction.
-    :return dict[str, Any]: ``sha256`` and ``size_bytes`` of those bytes.
+    :return JsonObject: ``sha256`` and ``size_bytes`` of those bytes.
     """
     return {"sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)}
 
@@ -343,7 +347,7 @@ def _written_before_launch(ctx: TrialContext, relative: str, target: Path) -> bo
     A recorded file is this attempt's when its size or modification time changes, or when its
     change time changes while its hard-link count stays the same. This compares the file to
     its own earlier stamp and covers copies that preserve modification time.
-    A file at a target that held none at launch was created during the attempt. Any other
+    A file at a target that held none at launch was created during the attempt. Every other
     target, such as one reached through a retargeted link or one the baseline could not
     inspect, is this attempt's when its modification time is after the baseline write, or its
     change time is at or after that write. A write can share the baseline's clock tick. This
@@ -475,10 +479,10 @@ def _json_noun(value: object) -> str:
     return "a list"
 
 
-def json_float(value: Any, *, label: str) -> float:
+def json_float(value: object, *, label: str) -> float:
     """Require a JSON number and convert it to float with a keyed error message.
 
-    :param Any value: JSON scalar value to coerce.
+    :param object value: JSON scalar value to coerce.
     :param str label: Human-readable key or metric label for errors.
     :raises ValueError: If ``value`` is not an integer or float, excluding booleans.
     :return float: Coerced numeric value.
@@ -645,7 +649,7 @@ class TrialContext:
     duration_seconds: float
     wandb_environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
     wandb_query: WandbQuery | None = None
-    wandb_capture: dict[str, Any] = field(default_factory=dict, compare=False)
+    wandb_capture: JsonObject = field(default_factory=dict, compare=False)
     # Holds at most one failed capture.
     wandb_capture_failure: list[ExtractorError] = field(default_factory=list, compare=False)
     mlflow_settings: MlflowTarget | None = None
@@ -679,14 +683,14 @@ class TrialContext:
 def _extract_json(
     ctx: TrialContext,
     cfg: JsonExtractor,
-    provenance: dict[str, Any] | None = None,
+    provenance: JsonObject | None = None,
 ) -> float:
     """Read a trial-relative JSON file and extract its numeric value.
 
     :param TrialContext ctx: Trial identity; the file is read from its ``trial_dir``, or its
         ``attempt_dir`` for a captured stream.
     :param JsonExtractor cfg: Relative file path and dotted numeric key.
-    :param dict | None provenance: Optional source-evidence sink.
+    :param JsonObject | None provenance: Optional source-evidence sink.
     :raises ExtractorError: The file or key is missing, the file resolves outside the attempt,
         JSON is invalid, or the value is nonnumeric.
     :return float: Configured numeric value.
@@ -734,7 +738,7 @@ def _it_reports(value: object) -> str:
 def _extract_json_envelope(
     ctx: TrialContext,
     cfg: JsonEnvelopeExtractor,
-    provenance: dict[str, Any] | None = None,
+    provenance: JsonObject | None = None,
 ) -> float:
     """Validate and extract an attempt-bound JSON result envelope.
 
@@ -746,7 +750,7 @@ def _extract_json_envelope(
 
     :param TrialContext ctx: Current trial identity and resolved-overrides digest.
     :param JsonEnvelopeExtractor cfg: Expected objective and evaluation policy.
-    :param dict[str, Any] | None provenance: Optional sink that receives the
+    :param JsonObject | None provenance: Optional sink that receives the
         frozen evidence ``source`` payload — envelope digest plus the
         validated evaluation metadata — on success.
     :raises ExtractorError: If the envelope is missing, resolves outside the attempt
@@ -878,7 +882,7 @@ def _extract_json_envelope(
 def _extract_log_regex(
     ctx: TrialContext,
     cfg: LogRegexExtractor,
-    provenance: dict[str, Any] | None = None,
+    provenance: JsonObject | None = None,
 ) -> float:
     """Select a numeric regex match and digest the complete log file.
 
@@ -891,7 +895,7 @@ def _extract_log_regex(
     :param TrialContext ctx: Trial identity; the log is read from its ``trial_dir``, or its
         ``attempt_dir`` for a captured stream.
     :param LogRegexExtractor cfg: Log path, named value group, and first/last/min/max selector.
-    :param dict | None provenance: Optional source-evidence sink.
+    :param JsonObject | None provenance: Optional source-evidence sink.
     :raises ExtractorError: The log is missing, outside the attempt, unreadable, changed after
         a later launch, has no numeric match, has a non-finite match under ``min`` or ``max``,
         or a line eligible for matching is invalid UTF-8; a :class:`NothingToScoreError` for a
@@ -1043,7 +1047,7 @@ def _earlier_wandb_runs(ctx: TrialContext) -> list[WandbRunAddress]:
 
 def _capture_wandb(
     ctx: TrialContext, cfg: _WandbSummarySource, *, deadline: float | None = None
-) -> dict[str, Any]:
+) -> JsonObject:
     """Share one W&B capture or capture failure between the attempt's consumers.
 
     The attempt's own run is the capture's identity. A rerun's capture is assembled from that
@@ -1063,7 +1067,7 @@ def _capture_wandb(
         :class:`NothingToScoreError` when at the deadline a rerun's run and its trial's earlier
         runs leave no result to score.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
-    :return dict: Finished run identity, numeric values, present keys, and retrieval time.
+    :return JsonObject: Finished run identity, numeric values, present keys, and retrieval time.
     """
     if ctx.wandb_capture:
         return ctx.wandb_capture
@@ -1204,7 +1208,7 @@ def _capture_wandb(
 def _extract_wandb(
     ctx: TrialContext,
     cfg: WandbExtractor,
-    provenance: dict[str, Any] | None = None,
+    provenance: JsonObject | None = None,
     *,
     deadline: float | None = None,
 ) -> float:
@@ -1215,14 +1219,14 @@ def _extract_wandb(
 
     :param TrialContext ctx: Attempt whose shared capture supplies the value.
     :param WandbExtractor cfg: Remote target and exact summary key.
-    :param dict | None provenance: Optional objective-evidence sink.
+    :param JsonObject | None provenance: Optional objective-evidence sink.
     :param float | None deadline: Absolute monotonic deadline for capture.
     :raises ExtractorError: Capture fails or the selected key is not finite numeric evidence.
     :return float: Selected metric value.
     """
     capture = _capture_wandb(ctx, cfg, deadline=deadline)
     try:
-        value = json_float(capture["values"][cfg.metric_key], label=cfg.metric_key)
+        value = json_float(json_path(capture, "values", cfg.metric_key), label=cfg.metric_key)
     except (ValueError, KeyError) as exc:
         raise ExtractorError(f"W&B key {cfg.metric_key!r} has no valid numeric evidence.") from exc
     if not math.isfinite(value):
@@ -1244,7 +1248,7 @@ def _extract_wandb(
 def locate_objective_position(
     ctx: TrialContext,
     cfg: ObjectiveExtractor,
-    provenance: dict[str, Any],
+    provenance: JsonObject,
     *,
     deadline: float | None = None,
 ) -> None:
@@ -1256,25 +1260,30 @@ def locate_objective_position(
 
     :param TrialContext ctx: Accepted attempt.
     :param ObjectiveExtractor cfg: Objective extractor.
-    :param dict provenance: Objective evidence updated in place.
+    :param JsonObject provenance: Objective evidence updated in place.
     :param float | None deadline: Remaining absolute monotonic execution deadline.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
     """
     if not isinstance(cfg, WandbExtractor):
         return
-    progress = provenance["source"]["evaluation"]["progress"]
+    progress = json_path(provenance, "source", "evaluation", "progress")
     capture = provenance["remote_capture"]
     # The position is read in the run whose summary supplied the objective.
-    source_run = provenance["source"]["run_id"]
-    location = next(
+    source_run = json_path(provenance, "source", "run_id")
+    # _extract_wandb wrote these records when it accepted the objective.
+    if not isinstance(progress, dict) or not isinstance(capture, dict):
+        raise TypeError("W&B objective provenance has no progress record or capture")
+    if not isinstance(source_run, str):
+        raise TypeError("W&B objective provenance names no source run")
+    location: Mapping[str, object] = next(
         (run for run in _earlier_wandb_runs(ctx) if run["run_id"] == source_run),
         capture,
     )
     worker_id, worker_dir = ctx.process_slot
     progress["value"] = locate_wandb_position(
-        base_url=location["base_url"],
-        entity=location["entity"],
-        project=location["project"],
+        base_url=json_text(location, "base_url"),
+        entity=json_text(location, "entity"),
+        project=json_text(location, "project"),
         run_id=source_run,
         attempt_id=worker_id,
         attempt_dir=worker_dir,
@@ -1282,7 +1291,7 @@ def locate_objective_position(
         timeout_seconds=cfg.timeout_seconds,
         metric_key=cfg.metric_key,
         axis=cfg.evaluation_axis,
-        value=capture["values"][cfg.metric_key],
+        value=json_number(json_object(capture["values"]), cfg.metric_key),
         environment=ctx.wandb_environment,
         deadline=deadline,
     )
@@ -1467,7 +1476,7 @@ def run_extractor(
     cfg: ObjectiveExtractor,
     *,
     deadline: float | None = None,
-    provenance: dict[str, Any] | None = None,
+    provenance: JsonObject | None = None,
 ) -> float:
     """Extract a trial value and optionally retain its exact source evidence.
 
@@ -1477,7 +1486,7 @@ def run_extractor(
     :param TrialContext ctx: Trial identity, outputs, and shared remote captures.
     :param ObjectiveExtractor cfg: Configured extractor.
     :param float | None deadline: Absolute monotonic phase/run deadline.
-    :param dict | None provenance: Optional sink for the evidence schema,
+    :param JsonObject | None provenance: Optional sink for the evidence schema,
         extractor kind/fingerprint, file digest or remote capture, and capture timestamp.
     :raises ExtractorError: The kind is unregistered or extraction fails.
     :return float: Extracted numeric value.
@@ -1746,7 +1755,10 @@ def _wandb_summary_required(
             evidence_unreadable=isinstance(exc, EvidenceUnreadableError),
             nothing_to_score=isinstance(exc, NothingToScoreError),
         )
-    missing = sorted(set(gate.keys) - set(capture["present_keys"]))
+    present = capture["present_keys"]
+    if not isinstance(present, list):
+        raise TypeError("W&B capture lists no present keys")
+    missing = sorted(set(gate.keys) - set(present))
     return GateResult(
         gate.type,
         not missing,

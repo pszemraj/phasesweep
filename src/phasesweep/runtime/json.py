@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, NoReturn, TypeAlias
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from pydantic import BaseModel
 
 JsonValue: TypeAlias = "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
-"""Any value the JSON data model can carry, for payloads whose keys are open."""
+"""Every value the JSON data model can carry, for payloads whose keys are open."""
 
 JsonObject: TypeAlias = dict[str, JsonValue]
 """A JSON object: string keys over :data:`JsonValue`."""
@@ -162,6 +161,22 @@ def dump_json(model: BaseModel) -> JsonObject:
     """
     dumped: object = model.model_dump(mode="json")
     return json_object(dumped)
+
+
+def json_path(value: object, *keys: str) -> object:
+    """Follow member names through nested objects, as chained subscripts do.
+
+    :param object value: Decoded object at the start of the path.
+    :param str keys: Member names, outermost first.
+    :raises KeyError: A member on the path is absent.
+    :raises TypeError: A value on the path is not an object.
+    :return object: The value at the end of the path, unchanged and uncopied.
+    """
+    for key in keys:
+        if not isinstance(value, Mapping):
+            raise TypeError(f"{type(value).__name__!r} object is not subscriptable by {key!r}")
+        value = value[key]
+    return value
 
 
 def json_text(record: Mapping[str, object], key: str) -> str:

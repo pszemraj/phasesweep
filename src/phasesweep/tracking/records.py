@@ -9,7 +9,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from phasesweep.config.common import is_sha256_hex
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, json_path
 
 RunMode: TypeAlias = Literal["managed", "trainer"]
 """Whether PhaseSweep creates the attempt's MLflow run or the trainer does."""
@@ -300,9 +300,4 @@ def provenance_binding(provenance: object) -> RunBinding:
     :raises ValueError: The binding lacks a valid identity.
     :return RunBinding: The narrowed binding.
     """
-    node = provenance
-    for key in ("remote_capture", "binding"):
-        if not isinstance(node, Mapping):
-            raise TypeError(f"{type(node).__name__!r} object is not subscriptable")
-        node = node[key]
-    return validate_binding(node)
+    return validate_binding(json_path(provenance, "remote_capture", "binding"))

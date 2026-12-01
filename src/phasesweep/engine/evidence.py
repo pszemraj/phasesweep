@@ -11,7 +11,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Any, NoReturn, TypeGuard
+from typing import TYPE_CHECKING, NoReturn, TypeGuard
 
 import optuna
 
@@ -72,7 +72,7 @@ from phasesweep.runtime.files import (
     file_sha256,
     fsync_directory,
 )
-from phasesweep.runtime.json import finite_nonnegative
+from phasesweep.runtime.json import JsonObject, finite_nonnegative
 from phasesweep.runtime.process import (
     read_attempt_lifecycle,
 )
@@ -111,11 +111,11 @@ def _selection_candidate_identity(trial: optuna.trial.FrozenTrial) -> tuple[str,
     return generation_id, attempt_id
 
 
-def _trial_objective_provenance(trial: optuna.trial.FrozenTrial) -> dict[str, Any]:
+def _trial_objective_provenance(trial: optuna.trial.FrozenTrial) -> JsonObject:
     """Decode a trial's frozen objective-evidence provenance record.
 
     :param optuna.trial.FrozenTrial trial: Trial whose provenance attr is read.
-    :return dict[str, Any]: The parsed record.
+    :return JsonObject: The parsed record.
     :raises TrialEvidenceMissingError: The record is absent, corrupt, or has an
         unsupported shape.
     """
@@ -188,9 +188,13 @@ def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, set[_Shar
                 provenance = _trial_objective_provenance(trial)
             except (TrialEvidenceMissingError, ValueError):
                 continue
-            sources = list(provenance.get("local_constraint_files", ()))
-            if provenance["source"]["kind"] == "file":
-                sources.append(provenance["source"])
+            files = provenance.get("local_constraint_files", [])
+            objective = provenance["source"]
+            # _trial_objective_provenance validated both shapes.
+            assert isinstance(files, list) and isinstance(objective, dict)
+            sources = [item for item in files if isinstance(item, dict)]
+            if objective["kind"] == "file":
+                sources.append(objective)
             for source in sources:
                 path, digest, size = _file_evidence_fields(source)
                 if not is_captured_stream(path):
@@ -252,10 +256,10 @@ def _preserve_shared_measurements(
                     staged.unlink(missing_ok=True)
 
 
-def _validate_objective_provenance(provenance: Mapping[str, Any], *, subject: str) -> None:
+def _validate_objective_provenance(provenance: Mapping[str, object], *, subject: str) -> None:
     """Require a present objective record to retain its source binding.
 
-    :param Mapping[str, Any] provenance: Parsed trial or winner provenance.
+    :param Mapping[str, object] provenance: Parsed trial or winner provenance.
     :param str subject: Trial or winner label for the diagnostic.
     :raises TrialEvidenceMissingError: The record is incomplete or malformed.
     """
@@ -389,13 +393,13 @@ def _validate_objective_provenance(provenance: Mapping[str, Any], *, subject: st
             fail("envelope objective has no evaluation-axis position")
 
 
-def _valid_progress_record(record: object, *, nullable: bool) -> TypeGuard[Mapping[str, Any]]:
+def _valid_progress_record(record: object, *, nullable: bool) -> TypeGuard[Mapping[str, object]]:
     """Check a recorded evaluation-axis position: ``{axis, value}``.
 
     :param object record: Parsed ``source.evaluation.progress`` record.
     :param bool nullable: Whether ``value`` may be ``None``, meaning the
         source could not say where the objective was measured.
-    :return TypeGuard[Mapping[str, Any]]: Whether the record names an axis
+    :return TypeGuard[Mapping[str, object]]: Whether the record names an axis
         and a valid position.
     """
     if not isinstance(record, Mapping) or set(record) != {"axis", "value"}:
@@ -410,7 +414,7 @@ def _valid_progress_record(record: object, *, nullable: bool) -> TypeGuard[Mappi
 def _verify_objective_source_evidence(
     trial_dir: Path,
     attempt_dir: Path,
-    provenance: Mapping[str, Any] | None,
+    provenance: Mapping[str, object] | None,
     *,
     subject: str,
     verify_digest: bool,
@@ -423,7 +427,7 @@ def _verify_objective_source_evidence(
 
     :param Path trial_dir: Structurally translated directory for the trial.
     :param Path attempt_dir: The producing attempt's directory, holding its captured streams.
-    :param Mapping[str, Any] | None provenance: Parsed objective provenance.
+    :param Mapping[str, object] | None provenance: Parsed objective provenance.
     :param str subject: Caller-built label naming the study, phase, and trial.
     :param bool verify_digest: Also re-hash the source and compare it against
         the recorded ``sha256``. Reserved for the winner (see
@@ -483,7 +487,7 @@ def _verify_objective_source_evidence(
 
 def _verify_trainer_input_evidence(
     trial_dir: Path,
-    record: Any,
+    record: object,
     *,
     subject: str,
 ) -> None:
@@ -493,7 +497,7 @@ def _verify_trainer_input_evidence(
     resolves inside the attempt directory.
 
     :param Path trial_dir: Structurally translated trial evidence directory.
-    :param Any record: Raw ``TRAINER_INPUT_ATTR`` Optuna user attribute.
+    :param object record: Raw ``TRAINER_INPUT_ATTR`` Optuna user attribute.
     :param str subject: Caller-built trial label for diagnostics.
     :raises TrialEvidenceMissingError: The record is absent or malformed, or
         its exact file bytes are missing, outside the attempt, or changed.
@@ -628,12 +632,12 @@ def _verify_trial_evidence_dir(
     subject: str,
     generation_id: str,
     attempt_id: str,
-    provenance: Mapping[str, Any] | None,
-    trainer_input: Any,
+    provenance: Mapping[str, object] | None,
+    trainer_input: object,
     verify_objective_digest: bool,
     verification: _EvidenceVerification,
     metric_value: float,
-    constraints: Mapping[str, Any],
+    constraints: Mapping[str, object],
 ) -> None:
     """Require a trial's translated directories and its recorded artifacts.
 
@@ -647,12 +651,12 @@ def _verify_trial_evidence_dir(
     :param str subject: Caller-built label naming the study, phase, and trial.
     :param str generation_id: Producing generation that owns the attempt.
     :param str attempt_id: Attempt identity the lifecycle record must belong to.
-    :param Mapping[str, Any] | None provenance: Parsed objective provenance.
-    :param Any trainer_input: Versioned historical generated-input record.
+    :param Mapping[str, object] | None provenance: Parsed objective provenance.
+    :param object trainer_input: Versioned historical generated-input record.
     :param bool verify_objective_digest: Re-hash the objective source as well.
     :param _EvidenceVerification verification: Phase evidence bindings.
     :param float metric_value: Selected scalar recorded by the study or winner.
-    :param Mapping[str, Any] constraints: Saved constraint measurements.
+    :param Mapping[str, object] constraints: Saved constraint measurements.
     :raises TrialEvidenceMissingError: The directory, an audit artifact, the
         generated trainer input, or recorded objective source is missing,
         foreign, or altered.
@@ -692,6 +696,12 @@ def _verify_trial_evidence_dir(
     )
     assert provenance is not None
     recorded_extractor = provenance["extractor"]
+    source = provenance["source"]
+    capture = provenance.get("remote_capture")
+    # The two verifications above refused every other shape of these records.
+    assert isinstance(trainer_input, Mapping)
+    assert isinstance(recorded_extractor, Mapping) and isinstance(source, Mapping)
+    assert capture is None or isinstance(capture, Mapping)
     if recorded_extractor["kind"] != verification.extractor.type or recorded_extractor[
         "config_sha256"
     ] != extractor_config_fingerprint(verification.extractor):
@@ -700,7 +710,6 @@ def _verify_trial_evidence_dir(
             action=OperatorAction.FRESH_NAMESPACE,
             remediation=NEW_STUDY_STEP,
         )
-    capture = provenance.get("remote_capture")
     # A capture's identity is the attempt's own run, also when an earlier run supplied it.
     if capture is not None and capture.get("kind") == "wandb" and capture["run_id"] != attempt_id:
         raise TrialEvidenceMissingError(f"{subject} W&B capture belongs to another attempt.")
@@ -795,8 +804,8 @@ def _verify_trial_evidence_dir(
             identity = observation_id(spec)
             if (
                 capture["observations"][identity]["value"] != metric_value
-                or provenance["source"].get("selection") != identity
-                or provenance["source"].get("metric_key") != spec.metric_key
+                or source.get("selection") != identity
+                or source.get("metric_key") != spec.metric_key
             ):
                 raise ValueError("objective selection differs")
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -805,20 +814,18 @@ def _verify_trial_evidence_dir(
             ) from exc
     elif capture is not None:
         raise TrialEvidenceMissingError(f"{subject} has undeclared remote evidence.")
-    if isinstance(verification.extractor, WandbExtractor):
-        source = provenance["source"]
-        if (
-            capture is None
-            or source.get("metric_key") != verification.extractor.metric_key
-            or source["evaluation"]["progress"]["axis"] != verification.extractor.evaluation_axis
-            or capture["values"].get(verification.extractor.metric_key) != metric_value
-        ):
-            raise TrialEvidenceMissingError(
-                f"{subject} W&B evidence disagrees with its configured source or selected scalar."
-            )
+    if isinstance(verification.extractor, WandbExtractor) and (
+        capture is None
+        or source.get("metric_key") != verification.extractor.metric_key
+        or source["evaluation"]["progress"]["axis"] != verification.extractor.evaluation_axis
+        or capture["values"].get(verification.extractor.metric_key) != metric_value
+    ):
+        raise TrialEvidenceMissingError(
+            f"{subject} W&B evidence disagrees with its configured source or selected scalar."
+        )
     if isinstance(verification.extractor, JsonExtractor) and (
-        provenance["source"].get("path") != verification.extractor.path
-        or provenance["source"].get("key") != verification.extractor.key
+        source.get("path") != verification.extractor.path
+        or source.get("key") != verification.extractor.key
     ):
         raise TrialEvidenceMissingError(
             f"{subject} JSON evidence disagrees with its configured path/key."
