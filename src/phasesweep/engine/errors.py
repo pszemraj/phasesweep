@@ -1,4 +1,4 @@
-"""Typed engine failures used for safe orchestration decisions."""
+"""Engine failure classes, each with the operator action it routes to."""
 
 from __future__ import annotations
 
@@ -17,122 +17,101 @@ if TYPE_CHECKING:
 
 
 class StudyFingerprintMismatchError(PhaseSweepError):
-    """Raised when stored study or winner semantics do not match the current config."""
+    """A recorded study or winner was produced under a different config."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
 
 
 class ResumeBoundsChangedError(StudyFingerprintMismatchError):
-    """Raised when skipping a phase would reuse a winner selected under different bounds."""
+    """A resume would skip a phase whose winner was selected under different bounds."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
 
 class StudySchemaMismatchError(PhaseSweepError):
-    """Raised when populated storage uses an unsupported PhaseSweep schema."""
+    """Populated storage uses a PhaseSweep format this version does not read."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
 
 
 class ArtifactRootConflictError(PhaseSweepError):
-    """Raised when a study or artifact tree names a different publication owner."""
+    """A study or artifact tree names a different owner or format."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
 
 
 class LaunchEnvironmentError(PhaseSweepError):
-    """Raised when no trial could start in the configured environment, before one is allocated.
-
-    ``execution.cwd`` is not a directory, the trial command's program cannot be found, or the
-    trainer environment cannot be composed. The configuration or the environment it runs in
-    holds the fix, so every raise routes to ``FIX_CONFIG``.
-    """
+    """No trial could start in the configured environment."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
 
 class PublicationIntegrityError(PhaseSweepError):
-    """Raised when a recorded publication exists but fails validation.
-
-    This is distinct from an absent publication.
-    """
+    """A recorded publication exists but fails validation."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_TREE
 
 
 class PublicationAccessError(PhaseSweepError):
-    """Raised when the current user cannot validate a publication.
-
-    Permission denial does not establish corruption; no published result is exposed.
-    """
+    """The current user cannot read a publication to validate it."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_TREE
 
 
 class PublicationCommitError(PhaseSweepError):
-    """Raised when a completed generation fails its pre-commit publication validation."""
+    """A completed generation failed its validation before the pointer moved."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
 
 
 class WinnerIntegrityError(PhaseSweepError):
-    """Raised when a saved result is unreadable, malformed, or cannot be reused.
-
-    Includes ambiguous source identity and disallowed partial-result replay.
-    Fingerprint drift uses :class:`StudyFingerprintMismatchError`.
-    """
+    """A saved winner is unreadable, malformed, or cannot be reused."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_TREE
 
 
 class ResumeWinnerMissingError(PhaseSweepError):
-    """Raised when a resume skips a phase whose winner the publication does not hold."""
+    """A resume skips a phase whose winner the publication does not hold."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
 
 class RunRequestError(PhaseSweepError):
-    """Raised when a caller requests an unsupported or conflicting run identity."""
+    """A caller requested an unsupported or conflicting run identity."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
 
 class TrialEvidenceMissingError(PhaseSweepError):
-    """Raised to refuse selection of a trial whose recorded evidence is missing."""
+    """A trial cannot be selected because its recorded evidence is missing."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_TREE
 
 
 class StudyStorageUnavailableError(PhaseSweepError):
-    """Raised when required persistent study state cannot be inspected or persisted."""
+    """Persistent study state could not be read or written."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_LEDGER
 
 
 class IncompleteJournalRecordError(StudyStorageUnavailableError):
-    """Raised when a partial final journal record cannot be repaired before writing.
-
-    Causes include lock timeout or replacement, backup or truncation failure,
-    and journal changes during repair. Intact records remain;
-    a lock still held after the repair's wait, lock replacement or concurrent changes carry
-    ``OperatorAction.RETRY``.
-    """
+    """A journal's incomplete final record could not be repaired before a write."""
 
 
 class PublishedStudyMissingError(PhaseSweepError):
-    """Raised before launch when a published phase's local trial is absent or replaced."""
+    """A published phase's trial is absent from its study, or replaced."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_LEDGER
 
 
 class ActiveAttemptPersistenceError(PhaseSweepError):
-    """Raised when required recovery state cannot persist before launch or GPU acquisition."""
+    """Recovery state could not be written before a launch or GPU lease."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_TREE
 
 
 class ExperimentLockBusyError(PhaseSweepError):
-    """Raised when another orchestrator owns an experiment consistency lock."""
+    """Another process holds an experiment lock."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.RETRY
 
@@ -144,39 +123,26 @@ class PhaseTimeoutError(PhaseSweepError, TimeoutError):
 
 
 def phase_timeout(message: str, *, scope: str | None, experiment: Experiment) -> PhaseTimeoutError:
-    """Attach the budget edit and the storage-appropriate rerun behavior.
+    """Build a timeout refusal whose step names the budget key and what a rerun keeps.
 
-    :param str message: Diagnostic describing where the deadline stopped work.
-    :param str | None scope: ``run`` for the run guard, otherwise the phase guard.
-    :param Experiment experiment: Experiment whose storage decides whether completed trials
-        persist for the next invocation.
-    :return PhaseTimeoutError: Routed timeout shared by CLI, run logs, and MCP failures.
+    :param str message: Where the deadline stopped work.
+    :param str | None scope: ``run`` for the run budget, otherwise the phase budget.
+    :param Experiment experiment: Config whose storage decides what a rerun keeps.
+    :return PhaseTimeoutError: The refusal.
     """
     key = "timeout_seconds_per_run" if scope == "run" else "timeout_seconds_per_phase"
-    # The step names neither the config nor `--set`: an MCP launch has no `--set`, and a CLI
-    # rerun carries the override that set the key.
     kept = PERSISTENT_STUDY_KEEPS_TRIALS if experiment.persistent else STORAGE_NULL_KEEPS_NOTHING
     return PhaseTimeoutError(message, remediation=f"Raise {key} and rerun; {kept}.")
 
 
 class TrialTargetRefusedError(PhaseSweepError):
-    """Raised when a phase target contradicts its durable study state.
-
-    ``n_trials`` cannot fall below the accepted target. A fixed configuration may
-    retry failures only until one attempt completes, feasible or not. A grid
-    applies that limit per cell when its target exceeds the matrix size.
-    """
+    """A phase's ``n_trials`` contradicts its recorded study."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
 
 class TrackingTargetUnavailableError(PhaseSweepError):
-    """Raised when a tracker gives no answer that new work or completed training needs.
-
-    Before a phase allocates trials, its MLflow target must resolve. In a persistent
-    study, a trial that finished training while its tracker could not be read stays
-    RUNNING, its training kept, and the run stops until the tracker answers.
-    """
+    """A tracker gave no answer that new work or finished training needs."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
@@ -188,12 +154,10 @@ TRACKER_UNREADABLE_STEP = (
 
 
 def tracker_unreadable(message: str) -> TrackingTargetUnavailableError:
-    """Attach the step that fixes the tracker read to a stop that keeps finished training pending.
+    """Build the retryable refusal for finished training whose tracker could not be read.
 
-    The stop is a retry: the tracker answering again is all the same command needs.
-
-    :param str message: Diagnostic naming the pending trials and the tracker's failure.
-    :return TrackingTargetUnavailableError: Refusal shared by the live run and recovery.
+    :param str message: The pending trials and the tracker's failure.
+    :return TrackingTargetUnavailableError: The refusal.
     """
     return TrackingTargetUnavailableError(
         message, action=OperatorAction.RETRY, remediation=TRACKER_UNREADABLE_STEP
@@ -201,6 +165,6 @@ def tracker_unreadable(message: str) -> TrackingTargetUnavailableError:
 
 
 class TrackingSyncRefusedError(PhaseSweepError):
-    """Raised when ``sync-tracking`` has no matching MLflow deliveries it may retry."""
+    """``sync-tracking`` found no MLflow delivery it may retry."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
