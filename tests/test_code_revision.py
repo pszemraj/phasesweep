@@ -22,6 +22,7 @@ from phasesweep import run_experiment
 from phasesweep.cli import cli
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, Sampler
+from phasesweep.engine.confound import RevisionRead, _code_revision_check
 from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.paths import (
     _experiment_dir,
@@ -410,6 +411,22 @@ def test_a_ranked_generation_without_a_readable_record_reads_as_unreadable(
     experiment = make_experiment(persistent=tmp_path, trainer=tmp_path / "trainer.py")
 
     assert _read_code_revision(_experiment_dir(experiment), "missing") == "unreadable"
+
+
+def test_a_single_ranked_trial_reads_no_revision() -> None:
+    """With one ranked trial the check is ``n/a`` before it reads any generation's revision."""
+
+    def refuse_to_read(generation_id: str) -> RevisionRead:
+        raise AssertionError(f"read the revision of {generation_id}")
+
+    trial = optuna.trial.create_trial(
+        value=0.5, params={}, distributions={}, user_attrs={GENERATION_ID_ATTR: "g1"}
+    )
+
+    assert _code_revision_check([trial], refuse_to_read, sources={trial.number: ["g0"]}) == {
+        "verdict": "n/a",
+        "reason": "only one configuration was ranked",
+    }
 
 
 @pytest.mark.parametrize(
