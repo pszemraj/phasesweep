@@ -662,7 +662,7 @@ def _validate_confound_block(data: object, *, winner_trial: int) -> ConfoundBloc
     if not isinstance(checks, Mapping) or set(checks) != set(CONFOUND_CHECKS):
         raise ValueError(f"confound checks must be exactly {', '.join(CONFOUND_CHECKS)}")
     survivorship = _checked_record("survivorship", checks["survivorship"])
-    if survivorship is None:
+    if isinstance(survivorship, str):
         raise ValueError("confound check 'survivorship' always runs and cannot be n/a")
     evaluation = _checked_record("evaluation_point", checks["evaluation_point"])
     tie = _checked_record("tie", checks["tie"])
@@ -672,8 +672,8 @@ def _validate_confound_block(data: object, *, winner_trial: int) -> ConfoundBloc
         "ranked_groups": _validate_ranked_groups(data["ranked_groups"]),
         "checks": {
             "evaluation_point": (
-                _not_checked(_reason(checks["evaluation_point"]))
-                if evaluation is None
+                _not_checked(evaluation)
+                if isinstance(evaluation, str)
                 else {
                     "verdict": evaluation[0],
                     "detail": _validate_evaluation_detail(evaluation[1]),
@@ -684,8 +684,8 @@ def _validate_confound_block(data: object, *, winner_trial: int) -> ConfoundBloc
                 "detail": _validate_survivorship_detail(survivorship[1]),
             },
             "tie": (
-                _not_checked(_reason(checks["tie"]))
-                if tie is None
+                _not_checked(tie)
+                if isinstance(tie, str)
                 else {"verdict": tie[0], "detail": _validate_tie_detail(tie[1])}
             ),
             "code_revision": _validate_code_revision_check(checks["code_revision"]),
@@ -715,8 +715,8 @@ def _validate_code_revision_check(check: object) -> CodeRevisionCheck:
             )
         return {"verdict": "n/a", "reason": reason, "detail": detail}
     revision = _checked_record("code_revision", check)
-    if revision is None:
-        return {"verdict": "n/a", "reason": _reason(check)}
+    if isinstance(revision, str):
+        return {"verdict": "n/a", "reason": revision}
     return {"verdict": revision[0], "detail": _validate_code_revision_detail(revision[1])}
 
 
@@ -738,41 +738,27 @@ def _validate_ranked_groups(value: object) -> list[list[int]] | None:
     return groups
 
 
-def _checked_record(name: ConfoundCheck, check: object) -> tuple[CheckedVerdict, object] | None:
+def _checked_record(name: ConfoundCheck, check: object) -> tuple[CheckedVerdict, object] | str:
     """Validate one check record's verdict and split a checked one into verdict and evidence.
 
     :param ConfoundCheck name: Check the record belongs to.
     :param object check: Parsed record.
-    :raises ValueError: The verdict is unknown, an ``n/a`` record has no reason, or a
-        checked record carries no evidence.
-    :return tuple[CheckedVerdict, object] | None: The verdict and the unvalidated evidence,
-        or ``None`` for an ``n/a`` record with its reason.
+    :raises ValueError: The verdict is unknown, an ``n/a`` record has keys besides its verdict
+        and a nonempty reason, or a checked record carries no evidence.
+    :return tuple[CheckedVerdict, object] | str: The verdict and the unvalidated evidence, or
+        the reason of an ``n/a`` record.
     """
     verdict = check.get("verdict") if isinstance(check, Mapping) else None
     if not isinstance(check, Mapping) or verdict not in CONFOUND_VERDICTS:
         raise ValueError(f"confound check {name!r} has no valid verdict")
     if verdict == "n/a":
-        _reason(check, name=name)
-        return None
+        reason = check.get("reason")
+        if set(check) != {"verdict", "reason"} or not isinstance(reason, str) or not reason:
+            raise ValueError(f"confound check {name!r} is n/a without a reason")
+        return reason
     if set(check) != {"verdict", "detail"}:
         raise ValueError(f"confound check {name!r} has no evidence")
     return ("ok" if verdict == "ok" else "heterogeneous"), check["detail"]
-
-
-def _reason(check: object, *, name: str = "") -> str:
-    """Return an ``n/a`` record's reason.
-
-    :param object check: An ``n/a`` record whose verdict was validated.
-    :param str name: Check name for the diagnostic, defaults to empty.
-    :raises ValueError: The record has keys besides its verdict and a nonempty reason.
-    :return str: The reason.
-    """
-    reason = check.get("reason") if isinstance(check, Mapping) else None
-    if not isinstance(check, Mapping) or set(check) != {"verdict", "reason"}:
-        raise ValueError(f"confound check {name!r} is n/a without a reason")
-    if not isinstance(reason, str) or not reason:
-        raise ValueError(f"confound check {name!r} is n/a without a reason")
-    return reason
 
 
 def _validate_evaluation_detail(detail: object) -> EvaluationDetail:
