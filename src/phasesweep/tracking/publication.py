@@ -228,7 +228,7 @@ def _send(
             )
         except ProcessCleanupUncertainError:
             raise
-        except (OSError, ValueError, RuntimeError) as exc:  # every NO_ANSWER error included
+        except (OSError, ValueError, RuntimeError) as exc:  # every gave_no_answer error included
             later = len(paths) - index - 1
             waiting = f"{plural(later, 'later record')} must wait" if later else ""
             if tally.warn_failure(experiment, path, exc, waiting=waiting):

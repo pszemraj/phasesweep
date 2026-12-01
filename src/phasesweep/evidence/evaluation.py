@@ -1254,7 +1254,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
         if identity["run_mode"] != "managed":
             raise ExtractorError(str(exc)) from exc
         raise MlflowObjectiveMissingError(str(exc)) from exc
-    except (OSError, ValueError, RuntimeError) as exc:  # every NO_ANSWER error included
+    except (OSError, ValueError, RuntimeError) as exc:  # every gave_no_answer error included
         if isinstance(exc, UnsafeProcessCleanupError):
             raise
         if not gave_no_answer(exc):
