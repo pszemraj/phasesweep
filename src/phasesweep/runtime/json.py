@@ -86,7 +86,7 @@ def strict_json_loads(text: str) -> JsonValue:
 def finite_nonnegative(value: object) -> int | float | None:
     """Return a finite, nonnegative JSON number or None, excluding booleans.
 
-    Integers stay exact, which evaluation-axis grouping relies on.
+    Integers stay exact because evaluation-axis grouping relies on it.
 
     :param object value: Candidate number, such as an evaluation position or a duration.
     :return int | float | None: The number unchanged, or None for an unsupported value.
@@ -102,13 +102,8 @@ def finite_nonnegative(value: object) -> int | float | None:
 def float_or_none(value: object) -> float | None:
     """Return a non-boolean number as a float, or None when it is not one.
 
-    The trial tables read user attrs and the edge advisory reads params and configured choices
-    through it, so an integer too large for a float, such as ``10**400``, reads as no number
-    in each of them.
-
     :param object value: A recorded param, a configured choice or a trial user attr.
-    :return float | None: The value as a float, or None for booleans, nonnumbers and an
-        integer that overflows a float.
+    :return float | None: The value as a float, or None for a non-number or an overflowing int.
     """
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
@@ -243,9 +238,7 @@ def json_integer(record: Mapping[str, object], key: str) -> int:
 
 
 def json_number(record: Mapping[str, object], key: str) -> float:
-    """Read a numeric member unchanged, rejecting booleans; absence raises KeyError.
-
-    Wrong types raise ValueError. Integers remain exact; finiteness is not checked.
+    """Read a numeric member unchanged, rejecting booleans; finiteness is not checked.
 
     :param Mapping[str, object] record: Object containing the member.
     :param str key: Member name to read.
@@ -288,12 +281,10 @@ def json_text_list(value: object) -> list[str] | None:
 
 
 def json_number_map(value: object) -> dict[str, float] | None:
-    """Copy a string-to-number object unchanged, or return None for other shapes.
-
-    Booleans are excluded; integers remain exact and finiteness is not checked.
+    """Copy a string-to-number object, excluding booleans, or return None for other shapes.
 
     :param object value: Candidate object to narrow.
-    :return dict[str, float] | None: A copy with string keys and numeric values, or None for other shapes.
+    :return dict[str, float] | None: A copy with string keys and numeric values, or None.
     """
     if not isinstance(value, dict):
         return None
