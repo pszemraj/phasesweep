@@ -1406,6 +1406,37 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
 
 
 @cli.command(
+    context_settings=CONTEXT_SETTINGS,
+    help=(
+        "Report the trial directories no later run continues in or selects, with their sizes; "
+        "--confirm deletes them. Each deleted trial keeps its recorded value and rank."
+    ),
+    short_help="Delete trial directories no later run needs.",
+)
+@click.argument("config_path", metavar="CONFIG", type=CONFIG_PATH)
+@CONFIG_OVERRIDES
+@click.option("--confirm", is_flag=True, help="Delete them, holding the experiment's lock.")
+def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
+    """Report, or with ``confirm`` delete, the trial directories no later run needs.
+
+    :param Path config_path: Experiment YAML file.
+    :param tuple[str, ...] settings: The same config overrides used by the run.
+    :param bool confirm: Delete the directories instead of only reporting them.
+    """
+    from phasesweep.prune_report import prune_command  # keeps this command one block
+
+    config = _command_config(config_path, settings=settings)
+    require_study(config)
+    prune_command(
+        config,
+        str(config_path),
+        command=command_line("prune", *_config_arguments(config_path, settings), "--confirm"),
+        busy=None if confirm else _status_run_is_active(config),
+        confirm=confirm,
+    )
+
+
+@cli.command(
     "sync-tracking",
     context_settings=CONTEXT_SETTINGS,
     help="Reconcile MLflow run creations and retry uploads without training or selecting winners.",

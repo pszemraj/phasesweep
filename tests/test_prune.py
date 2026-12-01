@@ -1,0 +1,356 @@
+"""``phasesweep prune`` deletes only directories no later run, rerun, retry or selection needs."""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import uuid
+from pathlib import Path
+
+import optuna
+import pytest
+
+import phasesweep.engine.prune as prune_ops
+from phasesweep import run_experiment
+from phasesweep.config.models import Experiment, Metric
+from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.engine.ledger import validate_ledger
+from phasesweep.engine.locking import _experiment_lock
+from phasesweep.engine.paths import _experiment_dir, _phase_dir
+from phasesweep.engine.read import inspect_status
+from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
+    FAILURE_REASON_ATTR,
+    RERUN_OF_ATTR,
+    TRIAL_DIR_ATTR,
+    TRIAL_OUTCOME_ATTR,
+)
+from phasesweep.evidence.models import JsonExtractor, RequiredFileGate
+from tests.conftest import (
+    addressed_phase_study,
+    invoke_cli_boundary,
+    make_experiment,
+    trial_outcome,
+    write_experiment_config,
+    write_trainer,
+)
+from tests.ledger_fixtures import tree_changes, tree_snapshot
+
+pytestmark = pytest.mark.integration
+
+
+def _experiment(tmp_path: Path, *, key: str = "loss", **phase: object) -> Experiment:
+    """Build a four-trial random phase whose trainer writes ``r.json`` and a checkpoint.
+
+    Each trial's loss is its ``x``, so the lowest draw wins; ``aux.double`` holds twice it.
+    """
+    trainer = tmp_path / "trainer.py"
+    if not trainer.exists():
+        write_trainer(
+            trainer,
+            """
+            import argparse, json
+            from pathlib import Path
+            ap = argparse.ArgumentParser()
+            ap.add_argument("--out", required=True)
+            ap.add_argument("--x", type=int, default=0)
+            args, _ = ap.parse_known_args()
+            out = Path(args.out)
+            out.write_text(json.dumps({"loss": float(args.x), "aux": {"double": 2.0 * args.x}}))
+            (out.parent / "ckpt.bin").write_bytes(b"w" * 8192)
+            print(f"x={args.x}")
+            """,
+        )
+    return make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        metric=Metric(extractor=JsonExtractor(type="json", path="r.json", key=key)),
+        n_trials=4,
+        **phase,
+    )
+
+
+def _rows(experiment: Experiment) -> list[optuna.trial.FrozenTrial]:
+    """Read the rows of phase ``p``'s study under the experiment's reading settings.
+
+    :param Experiment experiment: The experiment.
+    :return list[optuna.trial.FrozenTrial]: Its rows, by trial number.
+    """
+    return addressed_phase_study(experiment).get_trials(deepcopy=False)
+
+
+def _losers(experiment: Experiment) -> list[optuna.trial.FrozenTrial]:
+    """Return the finished trials that do not win, by trial number.
+
+    :param Experiment experiment: The experiment whose phase ``p`` ran.
+    :return list[optuna.trial.FrozenTrial]: Every COMPLETE trial but the winner.
+    """
+    winner = run_experiment(experiment)["p"].trial_number
+    return [trial for trial in _rows(experiment) if trial.number != winner]
+
+
+def _directory(trial: optuna.trial.FrozenTrial) -> Path:
+    """Return the directory a trial recorded.
+
+    :param optuna.trial.FrozenTrial trial: A launched trial.
+    :return Path: Its directory.
+    """
+    return Path(str(trial.user_attrs[TRIAL_DIR_ATTR]))
+
+
+def _prune(experiment: Experiment) -> prune_ops.PrunePlan:
+    """Carry out a confirmed prune and return its plan.
+
+    :param Experiment experiment: The experiment to prune.
+    :return prune_ops.PrunePlan: The plan carried out.
+    """
+    return prune_ops.prune_trial_directories(
+        experiment, planned=lambda plan: None, deleted=lambda path, size: None
+    )
+
+
+def test_report_only_changes_nothing_and_prints_the_confirm_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without --confirm prune deletes nothing and ends with the command that deletes."""
+    experiment = _experiment(tmp_path)
+    losers = _losers(experiment)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    before = tree_snapshot(tmp_path / "runs")
+    capsys.readouterr()
+
+    assert invoke_cli_boundary(["prune", str(config)], monkeypatch) == 0
+
+    out = capsys.readouterr().out
+    assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
+    assert f"p: delete {len(losers)} of 4 trial directories" in out
+    assert "current winner" in out
+    assert out.rstrip().endswith(f"phasesweep prune {config} --confirm")
+
+
+def _added(
+    study: optuna.Study,
+    template: optuna.trial.FrozenTrial,
+    state: optuna.trial.TrialState,
+    *,
+    outcome: str | None = None,
+    rerun_of: int | None = None,
+    directory: Path | None = None,
+    value: float | None = None,
+    adopted: bool = False,
+) -> optuna.trial.FrozenTrial:
+    """Add a row shaped like a launched attempt, opening its directory unless it continues one.
+
+    :param optuna.Study study: Study to add to.
+    :param optuna.trial.FrozenTrial template: A real row whose attributes the new one copies.
+    :param optuna.trial.TrialState state: The new row's state.
+    :param str | None outcome: The recorded outcome label, if any.
+    :param int | None rerun_of: The trial it reruns, if any.
+    :param Path | None directory: The directory it continues; ``None`` opens its own, and a
+        ``WAITING`` row records none.
+    :param float | None value: Its value, for a ``COMPLETE`` row.
+    :param bool adopted: Keep the template's attempt, as another reading study's copy does.
+    :return optuna.trial.FrozenTrial: The added row.
+    """
+    number = len(study.get_trials(deepcopy=False))
+    attempt = str(template.user_attrs[ATTEMPT_ID_ATTR]) if adopted else uuid.uuid4().hex
+    attrs = copy.deepcopy(dict(template.user_attrs))
+    attrs[ATTEMPT_ID_ATTR] = attempt
+    attrs.pop(RERUN_OF_ATTR, None)
+    attrs.pop(TRIAL_OUTCOME_ATTR, None)
+    if rerun_of is not None:
+        attrs[RERUN_OF_ATTR] = rerun_of
+    if outcome is not None:
+        attrs[TRIAL_OUTCOME_ATTR] = trial_outcome(number + 100, outcome)
+    if state == optuna.trial.TrialState.WAITING:
+        attrs.pop(TRIAL_DIR_ATTR)
+    else:
+        own = _directory(template).parent / f"trial_{number:05d}__{attempt}"
+        path = own if directory is None else directory
+        path.mkdir(exist_ok=True)
+        (path / "ckpt.bin").write_bytes(b"w" * 8192)
+        attrs[TRIAL_DIR_ATTR] = str(path)
+    study.add_trial(
+        optuna.trial.create_trial(
+            state=state,
+            value=value,
+            params=template.params,
+            distributions=template.distributions,
+            user_attrs=attrs,
+        )
+    )
+    return study.get_trials(deepcopy=False)[-1]
+
+
+def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
+    """Each protected case keeps its directory with its reason; only finished losers go.
+
+    Kept: the current winner, a directory a winner record of another generation names, a
+    RUNNING row, an interrupted row owed a rerun, an interrupted row a queued rerun continues,
+    an unreplaced failure, a loser a sibling reading study holds as a failure, a symlink and a
+    directory no row names. Deleted: a finished loser, and a failure whose rerun finished.
+    """
+    experiment = _experiment(tmp_path)
+    winner = run_experiment(experiment)["p"].trial_number
+    real = {trial.number: trial for trial in _rows(experiment)}
+    loser, sibling_failed, recorded_winner = (
+        trial for number, trial in sorted(real.items()) if number != winner
+    )
+    study = optuna.create_study(direction="minimize")
+    for trial in real.values():
+        study.add_trial(trial)
+    running = _added(study, loser, optuna.trial.TrialState.RUNNING)
+    owed = _added(study, loser, optuna.trial.TrialState.FAIL, outcome="interrupted")
+    queued_source = _added(study, loser, optuna.trial.TrialState.FAIL, outcome="interrupted")
+    _added(study, loser, optuna.trial.TrialState.WAITING, rerun_of=queued_source.number)
+    failed = _added(study, loser, optuna.trial.TrialState.FAIL, outcome="failure")
+    retried = _added(study, loser, optuna.trial.TrialState.FAIL, outcome="failure")
+    _added(
+        study,
+        loser,
+        optuna.trial.TrialState.COMPLETE,
+        outcome="success",
+        rerun_of=retried.number,
+        directory=_directory(retried),
+        value=float(loser.value or 0) + 100,
+    )
+    sibling = optuna.create_study(study_name="t::p::sibling-reading", direction="minimize")
+    _added(
+        sibling,
+        sibling_failed,
+        optuna.trial.TrialState.FAIL,
+        outcome="failure",
+        directory=_directory(sibling_failed),
+        adopted=True,
+    )
+    phase_dir = _phase_dir(experiment, "p")
+    (phase_dir / "trial_00098__orphan").mkdir()
+    (phase_dir / "trial_00099__link").symlink_to(tmp_path, target_is_directory=True)
+    record = _experiment_dir(experiment) / "generations" / "older" / "phases" / "p" / "winner.yaml"
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"trial_dir": _directory(recorded_winner).name}))
+
+    plan = prune_ops._phase_plan(
+        experiment,
+        experiment.phases[0],
+        [study, sibling],
+        prune_ops._recorded_winner_directories(experiment),
+    )
+
+    kept = {entry.path.name: entry.kept for entry in plan.entries}
+    assert {name for name, reason in kept.items() if reason is None} == {
+        _directory(loser).name,
+        _directory(retried).name,
+    }
+    assert kept[_directory(real[winner]).name] == "current winner"
+    assert kept[_directory(recorded_winner).name] == "winner in generation older"
+    assert kept[_directory(running).name] is not None
+    assert kept[_directory(running).name].startswith("RUNNING")
+    assert kept[_directory(owed).name] == "INTERRUPTED: owed a rerun, which resumes there"
+    assert kept[_directory(queued_source).name] == "WAITING: a queued rerun continues it"
+    assert kept[_directory(failed).name] == "FAIL: a retry or a corrected reading continues there"
+    assert kept[_directory(sibling_failed).name] == (
+        "FAIL: a retry or a corrected reading continues there"
+    )
+    assert kept["trial_00098__orphan"] == "no trial in the ledger names it"
+    assert kept["trial_00099__link"] == "a symlink, which prune never follows"
+
+
+def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Path) -> None:
+    """After a prune the replay launches nothing and later readings use the copied files.
+
+    A changed JSON key scores the pruned trials from their copies with no launch, a
+    ``required_file`` gate fails them with the reader's reason, and a bound that selects one
+    refuses with its path.
+    """
+    experiment = _experiment(tmp_path)
+    losers = _losers(experiment)
+    winner = run_experiment(experiment)["p"].trial_number
+
+    plan = _prune(experiment)
+
+    assert {entry.path for entry in plan.deletions} == {_directory(trial) for trial in losers}
+    assert not any(_directory(trial).exists() for trial in losers)
+    assert not (_phase_dir(experiment, "p") / prune_ops.PRUNING_DIR).exists()
+    assert run_experiment(experiment)["p"].trial_number == winner
+    assert len(_rows(experiment)) == 4
+
+    rekeyed = _experiment(tmp_path, key="aux.double")
+    assert run_experiment(rekeyed)["p"].trial_number == winner
+    assert {trial.number: trial.value for trial in _rows(rekeyed)} == {
+        trial.number: 2 * float(trial.value or 0) for trial in _rows(experiment)
+    }
+
+    gated = _experiment(tmp_path, gates=[RequiredFileGate(type="required_file", path="ckpt.bin")])
+    run_experiment(gated)
+    failed = {
+        trial.number: trial.user_attrs[FAILURE_REASON_ATTR]
+        for trial in _rows(gated)
+        if trial.state == optuna.trial.TrialState.FAIL
+    }
+    assert set(failed) == {trial.number for trial in losers}
+    assert all("ckpt.bin is missing" in reason for reason in failed.values())
+
+    loser = min(losers, key=lambda trial: float(trial.value or 0))
+    bounded = experiment.model_copy(
+        update={"metric": experiment.metric.model_copy(update={"min": float(loser.value or 0)})}
+    )
+    expected = (
+        f"would select trial {loser.number}, whose directory {str(_directory(loser))!r} is gone"
+    )
+    with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)):
+        run_experiment(bounded)
+
+
+def test_confirm_refuses_while_another_holder_has_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--confirm exits 75 and deletes nothing while a run holds the lock; the report says so."""
+    experiment = _experiment(tmp_path)
+    _losers(experiment)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    before = tree_snapshot(tmp_path / "runs")
+    capsys.readouterr()
+
+    with _experiment_lock(experiment):
+        assert invoke_cli_boundary(["prune", str(config), "--confirm"], monkeypatch) == 75
+        refusal = capsys.readouterr().err
+        assert invoke_cli_boundary(["prune", str(config)], monkeypatch) == 0
+        report = capsys.readouterr().out
+
+    assert "Another phasesweep process holds the lock" in refusal
+    assert "--confirm is refused until it stops" in " ".join(report.split())
+    assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
+
+
+def test_a_prune_stopped_after_its_rename_reads_as_pruned_and_the_next_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rename is the commit point: every reader sees the trial pruned, and the next prune
+    removes what the stopped one left in ``.pruning/``."""
+    experiment = _experiment(tmp_path)
+    loser = _losers(experiment)[0]
+
+    def stopped(path: Path) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(prune_ops, "_remove_tree", stopped)
+        with pytest.raises(KeyboardInterrupt):
+            _prune(experiment)
+
+    leftover = _phase_dir(experiment, "p") / prune_ops.PRUNING_DIR / _directory(loser).name
+    assert leftover.is_dir() and not _directory(loser).exists()
+    assert inspect_status(experiment, validate_ledger(experiment)).pruned == {"p": (loser.number,)}
+    (phase,) = prune_ops.plan_prune(experiment).phases
+    assert [path for path, _ in phase.leftovers] == [leftover]
+    assert len(_rows(experiment)) == 4
+
+    plan = _prune(experiment)
+
+    assert not leftover.parent.exists()
+    assert _directory(loser) not in {entry.path for entry in plan.deletions}
+    assert inspect_status(experiment, validate_ledger(experiment)).pruned == {
+        "p": tuple(sorted(trial.number for trial in _losers(experiment)))
+    }

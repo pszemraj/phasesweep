@@ -77,21 +77,24 @@ class EvidenceBaseline(NamedTuple):
     wandb_destination: WandbDestination | None = None
 
 
-def _extractor_value_path(extractor: ObjectiveExtractor) -> str | None:
+def _extractor_value_path(extractor: ObjectiveExtractor, *, envelope: bool) -> str | None:
     """Return the trial-relative file an extractor reads its value from, if it reads one.
 
     Every extractor type is named, so a new one is a type error here until it says whether
-    it reads a file in the trial directory. ``json_envelope`` is left out: the envelope
-    names the attempt that wrote it.
+    it reads a file in the trial directory. A launch baseline leaves ``json_envelope`` out,
+    since the envelope names the attempt that wrote it; ``prune`` keeps a copy of it.
 
     :param ObjectiveExtractor extractor: A metric, constraint or observation extractor.
+    :param bool envelope: Whether a ``json_envelope`` extractor's file counts.
     :return str | None: The path, or ``None`` when the value comes from no trial file.
     """
     if isinstance(extractor, JsonExtractor):
         return extractor.path
     if isinstance(extractor, LogRegexExtractor):
         return extractor.file
-    if isinstance(extractor, JsonEnvelopeExtractor | WandbExtractor | MlflowExtractor):
+    if isinstance(extractor, JsonEnvelopeExtractor):
+        return extractor.path if envelope else None
+    if isinstance(extractor, WandbExtractor | MlflowExtractor):
         return None
     assert_never(extractor)
 
@@ -118,7 +121,7 @@ def _gate_value_path(gate: Gate) -> str | None:
     assert_never(gate)
 
 
-def _value_paths(experiment: Experiment, phase: Phase) -> set[str]:
+def _value_paths(experiment: Experiment, phase: Phase, *, envelope: bool = False) -> set[str]:
     """Collect every trial-directory path a value is read from.
 
     A captured stream is left out whichever extractor or gate reads it: it is the attempt's
@@ -126,12 +129,16 @@ def _value_paths(experiment: Experiment, phase: Phase) -> set[str]:
 
     :param Experiment experiment: Metric, constraints and observations.
     :param Phase phase: Gates of the phase the attempt runs in.
+    :param bool envelope: Whether a ``json_envelope`` extractor's file counts, defaults to False.
     :return set[str]: The distinct paths.
     """
+    extractors = [
+        experiment.metric.extractor,
+        *(constraint.extractor for constraint in experiment.constraints),
+        *(observation.extractor for observation in experiment.observe),
+    ]
     paths = [
-        _extractor_value_path(experiment.metric.extractor),
-        *(_extractor_value_path(constraint.extractor) for constraint in experiment.constraints),
-        *(_extractor_value_path(observation.extractor) for observation in experiment.observe),
+        *(_extractor_value_path(extractor, envelope=envelope) for extractor in extractors),
         *(_gate_value_path(gate) for gate in phase.gates),
     ]
     return {path for path in paths if path is not None and not is_captured_stream(path)}
