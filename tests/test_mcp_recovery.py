@@ -32,7 +32,8 @@ from phasesweep.engine.attempts import (
 )
 from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import TrackingSyncRefusedError
-from phasesweep.engine.guards import _reconcile_existing_studies
+from phasesweep.engine.guards import _preflight_existing_studies
+from phasesweep.engine.ledger import claim_ledger, validate_ledger
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _attempt_dir,
@@ -939,7 +940,7 @@ def test_operator_recovery_accepts_a_resolved_tracking_operation_as_evidence(
             run.experiment, _PreflightCleanupReport(), confirm=True, tracking_only=True
         )
     elif consumer == "run_preflight":
-        _reconcile_existing_studies(run.experiment, cleanup_report=_PreflightCleanupReport())
+        _preflight_existing_studies(claim_ledger(validate_ledger(run.experiment)), after_run=True)
     assert run.entry_path.exists() == (consumer == "nobody")
     assert run.receipt_path(run.handle.run_id).is_file() == (consumer != "nobody")
 

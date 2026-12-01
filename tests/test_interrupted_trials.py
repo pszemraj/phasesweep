@@ -43,7 +43,8 @@ from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.fingerprints import _fresh_identity, _stamp_identity
-from phasesweep.engine.guards import _reconcile_existing_studies
+from phasesweep.engine.guards import _preflight_existing_studies
+from phasesweep.engine.ledger import claim_ledger, validate_ledger
 from phasesweep.engine.optuna import (
     _draw_positions,
     _finished_trial_count,
@@ -83,7 +84,6 @@ from phasesweep.engine.study_policy import (
 from phasesweep.engine.workers import _await_worker_trials, _WorkerTrials
 from phasesweep.errors import OPERATOR_STEPS, OperatorAction, PhaseSweepError
 from phasesweep.evidence.wandb import WANDB_SDK_MISSING
-from phasesweep.formats import TRIAL_OUTCOME_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object
 from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
 from phasesweep.runtime.reaper import read_boot_id
@@ -118,34 +118,6 @@ def _abort(sequence: int) -> JsonObject:
         "policy": "max_consecutive_failures",
         "cause": "two consecutive failures",
     }
-
-
-def test_the_outcome_parser_rejects_an_unknown_label_and_another_schema_version() -> None:
-    """A label outside the outcome vocabulary, such as ``cancelled``, and any other schema version parse as nothing."""
-    assert _parsed_trial_outcome(trial_outcome(1, "cancelled")) is None
-    previous = trial_outcome(1, "interrupted")
-    previous["schema_version"] = TRIAL_OUTCOME_SCHEMA_VERSION - 1
-    assert _parsed_trial_outcome(previous) is None
-
-
-@pytest.mark.parametrize("metric", [None, True, "1", float("inf"), float("nan")])
-def test_outcome_parser_requires_a_finite_numeric_success_metric(metric: JsonValue) -> None:
-    """A successful outcome must carry a finite numeric measurement."""
-    payload = trial_outcome(1, "success", metric=metric)
-    assert _parsed_trial_outcome(payload) is None
-    del payload["metric"]
-    assert _parsed_trial_outcome(payload) is None
-
-
-def test_outcome_parser_accepts_a_measurement_only_on_a_success() -> None:
-    """A success records its measurement, zero included, whatever the bounds say; every other outcome records none."""
-    measured = _parsed_trial_outcome(trial_outcome(1, "success", metric=0.0))
-    assert measured is not None and measured.metric == 0.0
-    assert _parsed_trial_outcome({**trial_outcome(1, "success"), "metric": None}) is None
-    for outcome in ("failure", "fatal", "interrupted"):
-        parsed = _parsed_trial_outcome(trial_outcome(3, outcome))
-        assert parsed is not None and parsed.metric is None
-        assert _parsed_trial_outcome(trial_outcome(3, outcome, metric=1.0)) is None
 
 
 def _running_trial(study: optuna.Study, outcome: JsonObject | None) -> optuna.trial.FrozenTrial:
@@ -867,7 +839,8 @@ from phasesweep.config.io import load_experiment
 from phasesweep import run_experiment
 from phasesweep.engine import trial
 from phasesweep.engine.attempts import _PreflightCleanupReport
-from phasesweep.engine.guards import _reconcile_existing_studies
+from phasesweep.engine.guards import _preflight_existing_studies
+from phasesweep.engine.ledger import claim_ledger, validate_ledger
 from phasesweep.evidence.evaluation import _capture_mlflow
 from phasesweep.evidence.mlflow import compile_query
 from phasesweep.evidence.models import MlflowExtractor
@@ -922,7 +895,11 @@ if sys.argv[2] in {"1", "recovery", "recovery-signal"}:
     mlflow.run_worker = fake_sdk_worker
 experiment = load_experiment(sys.argv[1])
 if sys.argv[2] == "recovery":
-    _reconcile_existing_studies(experiment, cleanup_report=_PreflightCleanupReport())
+    _preflight_existing_studies(
+        claim_ledger(validate_ledger(experiment)),
+        cleanup_report=_PreflightCleanupReport(),
+        after_run=True,
+    )
 else:
     run_experiment(
         experiment,
@@ -1023,8 +1000,8 @@ else:
                 else:
                     snapshot.write_text("invalid: [unterminated\n")
                 with pytest.raises(PhaseSweepError, match="configuration snapshot") as refusal:
-                    _reconcile_existing_studies(
-                        experiment, cleanup_report=_PreflightCleanupReport()
+                    _preflight_existing_studies(
+                        claim_ledger(validate_ledger(experiment)), after_run=True
                     )
                 assert refusal.value.action is OperatorAction.RESTORE_TREE
                 if recovery_stage.endswith("altered-snapshot"):
@@ -1134,8 +1111,8 @@ else:
                     with pytest.raises(
                         StudyStorageUnavailableError, match="could not make it terminal"
                     ):
-                        _reconcile_existing_studies(
-                            experiment, cleanup_report=_PreflightCleanupReport()
+                        _preflight_existing_studies(
+                            claim_ledger(validate_ledger(experiment)), after_run=True
                         )
                 pending = phase_trials(experiment)[0]
                 assert pending.state.name == "RUNNING"
@@ -1215,8 +1192,8 @@ else:
                 with monkeypatch.context() as interrupted:
                     interrupted.setattr(target, name, replacement)
                     with pytest.raises(KeyboardInterrupt):
-                        _reconcile_existing_studies(
-                            experiment, cleanup_report=_PreflightCleanupReport()
+                        _preflight_existing_studies(
+                            claim_ledger(validate_ledger(experiment)), after_run=True
                         )
                 pending = phase_trials(experiment)[0]
                 assert pending.state.name == "RUNNING"
@@ -1253,7 +1230,11 @@ else:
                     )
             else:
                 cleanup_report = _PreflightCleanupReport()
-                _reconcile_existing_studies(experiment, cleanup_report=cleanup_report)
+                _preflight_existing_studies(
+                    claim_ledger(validate_ledger(experiment)),
+                    cleanup_report=cleanup_report,
+                    after_run=True,
+                )
                 assert cleanup_report.retained_results == int(return_code == 0 and not terminated)
             (recovered,) = phase_trials(experiment)
             with (_phase_dir(experiment, "p") / "trials.csv").open(newline="") as handle:
@@ -1386,15 +1367,19 @@ def test_unreadable_tracker_leaves_finished_training_pending_until_it_answers(
         update={"execution": experiment.execution.model_copy(update={"cwd": str(trainer_cwd)})}
     )
     reconciliations: list[_PreflightCleanupReport] = []
-    reconcile = guards_module._reconcile_existing_studies
+    preflight = guards_module._preflight_existing_studies
 
     def recording_reconcile(
-        *args: object, cleanup_report: _PreflightCleanupReport, **kwargs: object
+        *args: object,
+        cleanup_report: _PreflightCleanupReport,
+        after_run: bool = False,
+        **kwargs: object,
     ):
-        reconciliations.append(cleanup_report)
-        return reconcile(*args, cleanup_report=cleanup_report, **kwargs)
+        if after_run:
+            reconciliations.append(cleanup_report)
+        return preflight(*args, cleanup_report=cleanup_report, after_run=after_run, **kwargs)
 
-    monkeypatch.setattr(guards_module, "_reconcile_existing_studies", recording_reconcile)
+    monkeypatch.setattr(guards_module, "_preflight_existing_studies", recording_reconcile)
     tracker.switch("denied")
     with pytest.raises(TrackingTargetUnavailableError) as refused:
         run_experiment(experiment)

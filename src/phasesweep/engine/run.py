@@ -332,11 +332,11 @@ def run_experiment(
                 if isinstance(exc, (TrackingTargetUnavailableError, PhaseTimeoutError)):
                     reconciliation.unreadable_tracker = str(exc)
                 try:
-                    guard_ops._reconcile_existing_studies(
-                        experiment,
+                    guard_ops._preflight_existing_studies(
+                        claimed,
                         cleanup_report=reconciliation,
                         from_phase=from_phase,
-                        run_ledger=claimed,
+                        after_run=True,
                     )
                 except (KeyboardInterrupt, SystemExit, GeneratorExit) as cleanup_exc:
                     control_error = cleanup_exc

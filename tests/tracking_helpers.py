@@ -510,7 +510,14 @@ def killed_sweep(
             patch.setattr(phase_module, "_record_outcome", lambda *args, **kwargs: None)
         else:
             patch.setattr(generation_module, "_publish_generation", dies_unpublished)
-        patch.setattr(guards_module, "_reconcile_existing_studies", lambda *args, **kwargs: None)
+        preflight = guards_module._preflight_existing_studies
+        patch.setattr(
+            guards_module,
+            "_preflight_existing_studies",
+            lambda *args, after_run=False, **kwargs: (
+                None if after_run else preflight(*args, **kwargs)
+            ),
+        )
         patch.setattr(generation_module.InvocationGeneration, "record_failure", lambda *args: None)
         patch.setattr(publication, "deliver_closeout", lambda *args, **kwargs: None)
         with pytest.raises(RunnerKilled):

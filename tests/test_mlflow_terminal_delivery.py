@@ -171,7 +171,14 @@ def test_managed_creation_before_launch_recovers_the_unlaunched_draw(
 
     monkeypatch.setattr(session, "request_operation", create_before_trainer)
     with monkeypatch.context() as stopped:
-        stopped.setattr(guards, "_reconcile_existing_studies", lambda *args, **kwargs: None)
+        preflight = guards._preflight_existing_studies
+        stopped.setattr(
+            guards,
+            "_preflight_existing_studies",
+            lambda *args, after_run=False, **kwargs: (
+                None if after_run else preflight(*args, **kwargs)
+            ),
+        )
         if outcome == "completed":
             stopped.setattr(phase_module, "_record_outcome", lambda *args, **kwargs: None)
         with pytest.raises(RunnerKilled if outcome == "completed" else UnsafeProcessCleanupError):

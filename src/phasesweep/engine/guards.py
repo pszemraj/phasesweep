@@ -66,69 +66,29 @@ def _validate_known_study_direction(
         _validate_study_direction(study, goal)
 
 
-def _reconcile_existing_studies(
-    experiment: Experiment,
-    *,
-    cleanup_report: _PreflightCleanupReport,
-    from_phase: str | None = None,
-    run_ledger: ClaimedLedger | None = None,
-) -> dict[str, tuple[optuna.Study, ...]]:
-    """Claim a fresh ledger after a run and reconcile every study in it, in-memory ones from the run's ledger.
-
-    :param Experiment experiment: Parsed experiment whose declared phases are inspected.
-    :param _PreflightCleanupReport cleanup_report: Report the reconciliation's
-        cleanup evidence accumulates into.
-    :param str | None from_phase: Optional resume point, as for
-        :func:`_preflight_existing_studies`.
-    :param ClaimedLedger | None run_ledger: The ending run's ledger, whose in-memory studies
-        are reconciled in place, defaults to None.
-    :return dict[str, tuple[optuna.Study, ...]]: Every existing study of each phase, by phase
-        name.
-    :raises ArtifactRootConflictError: The tree or a phase's persistent study
-        is bound to a different owner; raised before any reaping.
-    :raises StudyStorageUnavailableError: A phase's persistent storage could not
-        be inspected; raised before any reaping or registry recovery.
-    :raises PublishedStudyMissingError: A reached phase has a published winner
-        but its persistent study is absent or empty.
-    :raises PhaseSweepError: Preflight over the discovered studies refused, as
-        documented on :func:`_preflight_existing_studies`.
-    """
-    try:
-        claimed = claim_ledger(validate_ledger(experiment), from_phase=from_phase)
-    except Exception as exc:
-        # Every discovery failure (including unreadable or conflicting roots)
-        # aborts before the attempt registry can be inspected, so cleanup
-        # cannot be reported as confirmed. Post-reap validation is separate.
-        cleanup_report.mark_uncertain(exc)
-        raise
-    if run_ledger is not None and run_ledger.memory_storage is not None:
-        found = read_every_phase_study(run_ledger, [phase.name for phase in experiment.phases])
-        claimed = replace(
-            claimed,
-            studies={name: tuple(studies) for name, studies in found.items() if studies},
-            memory_storage=run_ledger.memory_storage,
-        )
-    return _preflight_existing_studies(
-        claimed, cleanup_report=cleanup_report, from_phase=from_phase
-    )
-
-
 def _preflight_existing_studies(
     ledger: ClaimedLedger,
     *,
     cleanup_report: _PreflightCleanupReport | None = None,
     from_phase: str | None = None,
+    after_run: bool = False,
 ) -> dict[str, tuple[optuna.Study, ...]]:
-    """Validate and reap every existing study of every declared phase before launch, whichever the config addresses.
+    """Validate and reap every existing study of every declared phase, whichever the config addresses.
 
     :param ClaimedLedger ledger: Handle from :func:`phasesweep.engine.ledger.claim_ledger`;
-        its ``studies`` are the only studies inspected.
+        its ``studies`` are the only studies inspected unless ``after_run``.
     :param _PreflightCleanupReport | None cleanup_report: Optional shared report to
         accumulate cleanup evidence into; a fresh one is created if omitted.
     :param str | None from_phase: Optional resume point. Recovery and schema checks
         still cover every phase; trial-target validation starts at this reached phase.
+    :param bool after_run: Claim the ledger afresh first, keeping ``ledger``'s in-memory
+        studies, to reconcile what the ending run left, defaults to False.
     :return dict[str, tuple[optuna.Study, ...]]: Every checked study of each phase, oldest
         first, by phase name (phases with no durable study yet are omitted).
+    :raises ArtifactRootConflictError: With ``after_run``, the tree or a persistent study is
+        bound to a different owner; raised before any reaping.
+    :raises PublishedStudyMissingError: With ``after_run``, a reached phase has a published
+        winner but its persistent study is absent or empty.
     :raises StudyStorageUnavailableError: A phase's persistent storage could not
         be read while its stale trials were recovered.
     :raises StudySchemaMismatchError: A phase's study uses an incompatible
@@ -149,8 +109,25 @@ def _preflight_existing_studies(
     :raises RuntimeError: Multiple studies failed and at least one error is an
         unexpected implementation failure that must retain traceback reporting.
     """
-    experiment = ledger.experiment
     report = cleanup_report or _PreflightCleanupReport()
+    if after_run:
+        try:
+            fresh = claim_ledger(validate_ledger(ledger.experiment), from_phase=from_phase)
+        except Exception as exc:
+            # A discovery failure aborts before the attempt registry is inspected, so cleanup
+            # cannot be reported as confirmed.
+            report.mark_uncertain(exc)
+            raise
+        if ledger.memory_storage is not None:
+            names = [phase.name for phase in ledger.experiment.phases]
+            found = read_every_phase_study(ledger, names)
+            fresh = replace(
+                fresh,
+                studies={name: tuple(studies) for name, studies in found.items() if studies},
+                memory_storage=ledger.memory_storage,
+            )
+        ledger = fresh
+    experiment = ledger.experiment
     loaded = ledger.studies
     studies: dict[str, tuple[optuna.Study, ...]] = {}
     errors: list[Exception] = []

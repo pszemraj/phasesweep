@@ -37,7 +37,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import _fresh_identity, _stamp_identity
 from phasesweep.engine.generation import InvocationGeneration
-from phasesweep.engine.guards import _preflight_existing_studies, _reconcile_existing_studies
+from phasesweep.engine.guards import _preflight_existing_studies
 from phasesweep.engine.paths import _attempts_dir, _experiment_dir
 from phasesweep.engine.phase import _run_phase
 from phasesweep.engine.run import run_experiment
@@ -420,7 +420,9 @@ def test_recovery_preflight_preserves_shutdown_control_flow(
 
     cleanup = _PreflightCleanupReport()
     with pytest.raises(PhaseSweepShutdown) as exc_info:
-        _reconcile_existing_studies(experiment, cleanup_report=cleanup)
+        _preflight_existing_studies(
+            _claimed_over(experiment, {}), cleanup_report=cleanup, after_run=True
+        )
 
     assert exc_info.value is shutdown
     assert cleanup.cleanup_confirmed is True
