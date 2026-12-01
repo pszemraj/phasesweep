@@ -287,18 +287,6 @@ def _is_search_path(name: str) -> bool:
     return name.endswith("PATH")
 
 
-def _without_repeated_entries(value: str) -> str:
-    """Drop each later repeat of an entry in a search-path list, keeping order.
-
-    A lookup stops at the first entry that has the program or module, so a later repeat of an
-    entry never changes what resolves. Order and empty entries are kept: both can.
-
-    :param str value: Search-path value, entries joined by ``os.pathsep``.
-    :return str: The value with each entry at its first occurrence only.
-    """
-    return os.pathsep.join(dict.fromkeys(value.split(os.pathsep)))
-
-
 def _environment_identity(
     experiment: Experiment,
     phase_name: str,
@@ -368,8 +356,12 @@ def _environment_identity(
             env.pop("MLFLOW_EXPERIMENT_ID", None)
             env["MLFLOW_EXPERIMENT_NAME"] = str(experiment.mlflow.experiment_name)
     passthrough = frozenset(experiment.execution.effective_passthrough_env()) - set(experiment.env)
+    # A lookup stops at an entry's first occurrence, so a later repeat never changes what
+    # resolves; order and empty entries can, so both are kept.
     tracked = {
-        name: _without_repeated_entries(value) if _is_search_path(name) else value
+        name: os.pathsep.join(dict.fromkeys(value.split(os.pathsep)))
+        if _is_search_path(name)
+        else value
         for name, value in sorted(env.items())
         if name in cohort_names and name not in passthrough
     }
@@ -415,58 +407,6 @@ def _record_trainer_environment(
     )
 
 
-def _warn_dropped_cuda_visibility(
-    *,
-    experiment: Experiment,
-    phase_name: str,
-    env: dict[str, str],
-    gpu_id: int | str | None,
-    gpu_lease_fds: tuple[int, ...],
-) -> None:
-    """Warn once per phase when an unleased trainer loses the parent's GPU restriction.
-
-    Narrowed inheritance omits ambient CUDA_VISIBLE_DEVICES. With gpu_policy: none
-    and no explicit binding, the trainer may see GPUs the parent hid.
-
-    :param Experiment experiment: Experiment supplying the inheritance contract.
-    :param str phase_name: Phase used for the warning identity.
-    :param dict[str, str] env: Trainer environment after GPU assignment.
-    :param int | str | None gpu_id: Assigned CUDA visibility token, or None for unbound visibility.
-    :param tuple[int, ...] gpu_lease_fds: Host-lock descriptors, including MPS leases without CUDA visibility.
-    """
-    if gpu_id is not None or gpu_lease_fds or "CUDA_VISIBLE_DEVICES" in env:
-        return
-    ambient = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if ambient is None:
-        return
-    _warn_once(
-        log,
-        ("dropped-cuda-visibility", experiment.experiment, phase_name, ambient),
-        "[%s] ambient CUDA_VISIBLE_DEVICES=%r is dropped by execution.inherit_env=%r and "
-        "this phase leases no device, so trials see every host GPU. Set a top-level "
-        "env.CUDA_VISIBLE_DEVICES to bind them.",
-        phase_name,
-        ambient,
-        experiment.execution.inherit_env,
-    )
-
-
-def _printable_line(raw: str) -> str:
-    """Reduce one line of trainer output to plain single-line text.
-
-    :param str raw: One line, without its terminator.
-    :return str: The line without terminal escape sequences, control characters or
-        decoding replacements, with every whitespace run collapsed to one space.
-    """
-    text = _ANSI_SEQUENCE.sub("", raw)
-    kept = (
-        " " if ch.isspace() else ch
-        for ch in text
-        if ch.isspace() or (ch.isprintable() and ch != "\N{REPLACEMENT CHARACTER}")
-    )
-    return " ".join("".join(kept).split())
-
-
 def _stderr_last_line(attempt_dir: Path) -> str | None:
     """Return the last non-empty line of an attempt's ``stderr.log``, ready to quote.
 
@@ -488,7 +428,14 @@ def _stderr_last_line(attempt_dir: Path) -> str | None:
     except OSError:
         return None
     for raw in reversed(tail.decode("utf-8", errors="replace").splitlines()):
-        line = _printable_line(raw)
+        # Drop escape sequences, control characters and decoding replacements; collapse spaces.
+        line = " ".join(
+            "".join(
+                ch
+                for ch in _ANSI_SEQUENCE.sub("", raw)
+                if ch.isspace() or (ch.isprintable() and ch != "\N{REPLACEMENT CHARACTER}")
+            ).split()
+        )
         if not line:
             continue
         if len(line) > _STDERR_QUOTE_CHARS:
@@ -604,65 +551,6 @@ def _with_stderr(reason: str, stderr_line: str | None) -> str:
     :return str: The reason, followed by ``; stderr: <line>`` when there is a line.
     """
     return reason if stderr_line is None else f"{reason}; stderr: {stderr_line}"
-
-
-def _warn_narrowed_environment_exit(
-    *,
-    experiment: Experiment,
-    phase_name: str,
-    trial_id: int,
-    return_code: int,
-    stderr_line: str | None,
-) -> None:
-    """Suggest widening a narrowed environment on its first unexplained trainer failure.
-
-    Skip hints when stderr identifies another cause; absent stderr still permits a hint.
-
-    :param Experiment experiment: Experiment supplying the inheritance contract.
-    :param str phase_name: Phase used for the warning identity.
-    :param int trial_id: Failed trial number.
-    :param int return_code: Trainer exit code.
-    :param str | None stderr_line: Last nonempty stderr line, if available.
-    """
-    admitted = experiment.execution.inherited_env_names()
-    if admitted is None:
-        return
-    if stderr_line is not None and _MISSING_ENVIRONMENT_STDERR.search(stderr_line) is None:
-        return
-    _warn_once(
-        log,
-        ("narrowed-environment-exit", experiment.experiment, phase_name),
-        "[%s/trial_%d] the trainer exited with code %d under execution.inherit_env=%r, "
-        "so it received only %s plus env and passthrough_env values.%s If it needs another "
-        "ambient variable, name it in execution.inherit_env: [NAME]; see `phasesweep "
-        "explain execution.inherit_env`.",
-        phase_name,
-        trial_id,
-        return_code,
-        experiment.execution.inherit_env,
-        ", ".join(admitted),
-        "" if stderr_line is None else f' Last stderr line: "{stderr_line}".',
-    )
-
-
-def _warn_managed_objective_missing(
-    *, experiment: Experiment, phase_name: str, trial_id: int
-) -> None:
-    """Explain the managed one-run contract on a phase's first trial that lacks its objective.
-
-    :param Experiment experiment: Experiment used for the warning identity.
-    :param str phase_name: Phase used for the warning identity.
-    :param int trial_id: Trial whose managed run finished without the objective metric.
-    """
-    _warn_once(
-        log,
-        ("mlflow-objective-missing", experiment.experiment, phase_name),
-        "[%s/trial_%d] the managed MLflow run finished without the objective metric. Log the "
-        "configured metric key into the run PhaseSweep supplies (MLFLOW_RUN_ID); see "
-        "`phasesweep explain mlflow.run_mode`.",
-        phase_name,
-        trial_id,
-    )
 
 
 class TrialExecutionError(RuntimeError):
@@ -940,13 +828,24 @@ def launch_trial(
             env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
         log.debug("[%s/trial_%d] GPU assigned: %s", phase_name, trial_id, gpu_id)
 
-    _warn_dropped_cuda_visibility(
-        experiment=experiment,
-        phase_name=phase_name,
-        env=env,
-        gpu_id=gpu_id,
-        gpu_lease_fds=gpu_lease_fds,
-    )
+    ambient_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if (
+        gpu_id is None
+        and not gpu_lease_fds
+        and "CUDA_VISIBLE_DEVICES" not in env
+        and ambient_devices is not None
+    ):
+        # Narrowed inheritance dropped the parent's restriction and no lease or binding replaces it.
+        _warn_once(
+            log,
+            ("dropped-cuda-visibility", experiment.experiment, phase_name, ambient_devices),
+            "[%s] ambient CUDA_VISIBLE_DEVICES=%r is dropped by execution.inherit_env=%r and "
+            "this phase leases no device, so trials see every host GPU. Set a top-level "
+            "env.CUDA_VISIBLE_DEVICES to bind them.",
+            phase_name,
+            ambient_devices,
+            experiment.execution.inherit_env,
+        )
     _record_trainer_environment(experiment, environment_identity, env, attempt_dir)
     # Before the trainer starts: what an earlier attempt left in this directory is refused.
     baseline = write_evidence_baseline(
@@ -1059,13 +958,27 @@ def extract_trial_result(
         failure_reason = _with_stderr(_nonzero_exit_reason(rc), stderr_line)
         # A signal death is not a missing-environment failure: the trainer never chose
         # to exit, so the inheritance hint would send the operator the wrong way.
-        if rc > 0 and _shell_reported_signal(rc) is None:
-            _warn_narrowed_environment_exit(
-                experiment=experiment,
-                phase_name=executed.ctx.phase,
-                trial_id=executed.ctx.trial_id,
-                return_code=rc,
-                stderr_line=stderr_line,
+        # A stderr line naming another cause rules the hint out; no line still permits it.
+        admitted = experiment.execution.inherited_env_names()
+        if (
+            rc > 0
+            and _shell_reported_signal(rc) is None
+            and admitted is not None
+            and (stderr_line is None or _MISSING_ENVIRONMENT_STDERR.search(stderr_line))
+        ):
+            _warn_once(
+                log,
+                ("narrowed-environment-exit", experiment.experiment, executed.ctx.phase),
+                "[%s/trial_%d] the trainer exited with code %d under execution.inherit_env=%r, "
+                "so it received only %s plus env and passthrough_env values.%s If it needs "
+                "another ambient variable, name it in execution.inherit_env: [NAME]; see "
+                "`phasesweep explain execution.inherit_env`.",
+                executed.ctx.phase,
+                executed.ctx.trial_id,
+                rc,
+                experiment.execution.inherit_env,
+                ", ".join(admitted),
+                "" if stderr_line is None else f' Last stderr line: "{stderr_line}".',
             )
 
     if failure_reason is not None:
@@ -1121,10 +1034,14 @@ def extract_trial_result(
                 exc,
             )
             if isinstance(exc, MlflowObjectiveMissingError):
-                _warn_managed_objective_missing(
-                    experiment=experiment,
-                    phase_name=executed.ctx.phase,
-                    trial_id=executed.ctx.trial_id,
+                _warn_once(
+                    log,
+                    ("mlflow-objective-missing", experiment.experiment, executed.ctx.phase),
+                    "[%s/trial_%d] the managed MLflow run finished without the objective "
+                    "metric. Log the configured metric key into the run PhaseSweep supplies "
+                    "(MLFLOW_RUN_ID); see `phasesweep explain mlflow.run_mode`.",
+                    executed.ctx.phase,
+                    executed.ctx.trial_id,
                 )
             # Gates run only on a result that has its objective. A trial left pending by an
             # unreadable tracker meets them when a later read answers, with the same verdict.
