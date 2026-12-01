@@ -35,9 +35,7 @@ from phasesweep.runtime.json import JsonObject, json_object, json_text, strict_j
 _GIT_COMMAND_TIMEOUT_SECONDS = 10
 # SHA-1 repositories name commits with 40 hex digits and SHA-256 repositories with 64.
 _GIT_COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-# Repository-local variables (``git rev-parse --local-env-vars``). A git hook exports
-# them for its own repository, so an inherited one would make the read describe that
-# repository instead of the trainer's cwd.
+# ``git rev-parse --local-env-vars``: a git hook exports these for its own repository.
 _GIT_REPOSITORY_ENV = frozenset(
     {
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -60,12 +58,7 @@ _GIT_REPOSITORY_ENV = frozenset(
 
 
 class CodeRevision(TypedDict):
-    """Git revision of the trainer's working directory, as recorded per generation.
-
-    ``tree`` and ``dirty`` leave out the sweep config the run was launched from: its
-    semantics are bound by the fingerprints, and growing ``n_trials`` or a grid in place
-    changes no trainer code. ``commit`` is HEAD as it was, for a reader to check out.
-    """
+    """Git revision of the trainer's working directory, as recorded per generation."""
 
     commit: str
     tree: str
@@ -73,19 +66,13 @@ class CodeRevision(TypedDict):
 
 
 def _git_stdout(cwd: Path, *args: str) -> str | None:
-    """Run one read-only git command and return its standard output.
+    """Run one read-only git command in ``cwd`` and return its standard output.
 
-    Inherited repository-local variables are dropped so ``cwd`` alone selects the
-    repository. ``GIT_OPTIONAL_LOCKS=0`` keeps ``git status`` from refreshing the index,
-    so a read never takes the index lock away from the operator's own git commands. Standard
-    input is closed because the caller may be a stdio server whose input is a protocol
-    channel.
+    Standard input is closed because the caller may be a stdio server whose input is a protocol.
 
     :param Path cwd: Directory to run git in.
     :param str args: Git subcommand and its arguments.
-    :return str | None: Standard output on exit status 0; ``None`` when git is not
-        installed, cannot start, times out, or exits nonzero (including ``cwd`` being
-        missing or outside a work tree).
+    :return str | None: Standard output, or ``None`` when git fails, times out or exits nonzero.
     """
     try:
         completed = subprocess.run(
@@ -108,20 +95,11 @@ def _git_stdout(cwd: Path, *args: str) -> str | None:
 
 
 def _code_revision(cwd: Path, config_file: Path | None = None) -> CodeRevision | None:
-    """Read the git commit checked out in ``cwd``, its files, and whether tracked files differ.
-
-    The sweep config is left out of ``tree`` and ``dirty`` when it lies in the work tree:
-    a commit or an edit that changes only the config changes no trainer code. The phase
-    ``trainer_config`` is not this file and stays in. The record is provenance only: it
-    enters no fingerprint, environment cohort, or resume check.
+    """Read HEAD in ``cwd``, a digest of its file listing, and whether tracked files differ.
 
     :param Path cwd: Effective trainer working directory.
-    :param Path | None config_file: The sweep config the run was launched from, or ``None``
-        for an experiment built in memory, which leaves nothing out.
-    :return CodeRevision | None: ``commit`` is HEAD's full hex id, ``tree`` the SHA-256 of
-        HEAD's recursive file listing without the config, and ``dirty`` is true when another
-        tracked file differs from HEAD (untracked files are ignored); ``None`` when ``cwd``
-        is not inside a git work tree with a commit, or git failed.
+    :param Path | None config_file: Sweep config left out of ``tree`` and ``dirty``, or ``None``.
+    :return CodeRevision | None: The revision, or ``None`` outside a work tree or when git fails.
     """
     head = _git_stdout(cwd, "rev-parse", "HEAD")
     if head is None:
@@ -151,9 +129,8 @@ def _work_tree_path(cwd: Path, config_file: Path | None) -> str | None:
     """Return the sweep config's path relative to the top of ``cwd``'s git work tree.
 
     :param Path cwd: Effective trainer working directory, inside a work tree.
-    :param Path | None config_file: The sweep config, or ``None`` when there is none.
-    :return str | None: The POSIX path git names the file by, or ``None`` when there is no
-        config or it lies outside the work tree.
+    :param Path | None config_file: The sweep config, or ``None``.
+    :return str | None: The POSIX path, or ``None`` when there is none or it is outside the tree.
     """
     if config_file is None:
         return None
@@ -169,13 +146,9 @@ def _work_tree_path(cwd: Path, config_file: Path | None) -> str | None:
 def _parse_reproducibility_record(text: str) -> JsonObject:
     """Decode a generation's ``reproducibility.json`` in the format this PhaseSweep writes.
 
-    Every reader parses through here, so none accepts a record another reader calls
-    unreadable. It takes text because publication validation parses the bytes it hashed.
-
     :param str text: The record's contents.
-    :raises ValueError: The text is not strict JSON (a duplicate key, NaN or an infinity), is
-        not an object, or holds another format's record.
-    :return JsonObject: The record; each reader checks the members it uses.
+    :raises ValueError: The text is not a strict JSON object of this record format.
+    :return JsonObject: The record.
     """
     record = json_object(strict_json_loads(text))
     version = record.get("schema_version")
@@ -185,14 +158,10 @@ def _parse_reproducibility_record(text: str) -> JsonObject:
 
 
 def _parse_code_revision(record: Mapping[str, object]) -> CodeRevision | None:
-    """Validate the ``code_revision`` member of a published reproducibility record.
-
-    The member is mandatory: ``null`` is a recorded "unreadable", never a stand-in for
-    absence.
+    """Validate the mandatory ``code_revision`` member of a reproducibility record.
 
     :param Mapping[str, object] record: The decoded ``reproducibility.json``.
-    :raises ValueError: The member is absent, or is neither ``null`` nor an object holding
-        exactly a full lowercase hex ``commit``, a SHA-256 hex ``tree`` and a boolean ``dirty``.
+    :raises ValueError: The member is absent, or neither ``null`` nor a valid revision.
     :return CodeRevision | None: The recorded revision, or ``None`` when none was readable.
     """
     if "code_revision" not in record:
@@ -209,13 +178,12 @@ def _parse_code_revision(record: Mapping[str, object]) -> CodeRevision | None:
 
 
 def _checked_code_revision(commit: object, tree: object, dirty: object) -> CodeRevision:
-    """Validate the fields of a recorded trainer revision, wherever a record repeats them.
+    """Validate the fields of a recorded trainer revision.
 
     :param object commit: The recorded commit.
     :param object tree: The recorded tree digest.
     :param object dirty: The recorded dirty flag.
-    :raises ValueError: ``commit`` is not a full lowercase hex git commit id, ``tree`` is not a
-        lowercase hex SHA-256 digest, or ``dirty`` is not a boolean.
+    :raises ValueError: A field has the wrong form.
     :return CodeRevision: The revision.
     """
     if not isinstance(commit, str) or _GIT_COMMIT_PATTERN.fullmatch(commit) is None:
@@ -228,12 +196,12 @@ def _checked_code_revision(commit: object, tree: object, dirty: object) -> CodeR
 
 
 def _load_generation_experiment(artifact_root: Path, generation_id: str) -> Experiment:
-    """Verify the producing configuration against its frozen reproducibility anchor.
+    """Load a generation's configuration snapshot, checked against its reproducibility record.
 
-    :param Path artifact_root: Experiment artifact directory containing the generation.
-    :param str generation_id: Generation whose frozen launch configuration is required.
-    :raises WinnerIntegrityError: Snapshot evidence is absent, unreadable, invalid, or mismatched.
-    :return Experiment: Validated producing configuration.
+    :param Path artifact_root: Experiment artifact directory.
+    :param str generation_id: Generation to load.
+    :raises WinnerIntegrityError: The snapshot or record is absent, unreadable or mismatched.
+    :return Experiment: The producing configuration.
     """
     path = path_ops._generation_config_snapshot_path(artifact_root, generation_id)
     record_path = path_ops._generation_reproducibility_path(artifact_root, generation_id)
@@ -255,15 +223,11 @@ def _load_generation_experiment(artifact_root: Path, generation_id: str) -> Expe
 
 
 def _load_generation_code_revision(artifact_root: Path, generation_id: str) -> CodeRevision | None:
-    """Read the trainer code revision one generation recorded in its reproducibility record.
+    """Read the trainer code revision a generation recorded in its reproducibility record.
 
-    The record is taken as its directory names it. Only a record copied by hand from another
-    generation could differ, and the revision feeds one ``show-winners`` line; publication
-    validation checks the identity of the records a publication depends on.
-
-    :param Path artifact_root: Experiment artifact directory containing the generation.
-    :param str generation_id: Generation whose recorded revision is required.
-    :raises WinnerIntegrityError: The record is absent, unreadable, or holds a malformed revision.
+    :param Path artifact_root: Experiment artifact directory.
+    :param str generation_id: Generation to read.
+    :raises WinnerIntegrityError: The record is absent, unreadable, or malformed.
     :return CodeRevision | None: The recorded revision, or ``None`` when none was readable then.
     """
     record_path = path_ops._generation_reproducibility_path(artifact_root, generation_id)
@@ -283,32 +247,17 @@ def _write_generation_provenance(
     caller_owned_id: bool,
     config_file: Path | None,
 ) -> None:
-    """Freeze configuration and provenance immediately after generation claim.
+    """Write a claimed generation's config snapshot and reproducibility record.
 
-    ``config.snapshot.yaml`` materializes defaults, normalizes key order, and freezes
-    an omitted execution cwd as the resolved invocation directory. Its configured
-    environment may contain secrets, so it is owner-only (0600).
-
-    ``reproducibility.json`` uses ordinary umask permissions and contains versions,
-    semantic fingerprints, public configured provenance, the snapshot's SHA-256,
-    ``generation_id_source`` (``caller`` or ``engine``), and ``code_revision`` from
-    :func:`_code_revision`. It exposes no environment or snapshot values. The source
-    field preserves external launch provenance if launcher state is lost; it does
-    not grant authority to a reader.
-
-    Both files are required and hash-covered by the generation manifest.
+    The snapshot is owner-only (0600) because its configured environment may hold secrets.
 
     :param Experiment experiment: Experiment whose configuration is frozen.
-    :param str generation_id: Freshly claimed generation namespace to write into.
-    :param bool caller_owned_id: Whether ``generation_id`` was supplied by the
-        caller rather than minted by the engine.
-    :param Path | None config_file: The sweep config the run was launched from, which
-        ``code_revision`` leaves out, or ``None`` for an experiment built in memory.
-    :raises OSError: Either file could not be written; the claim must fail
-        rather than run a generation whose configuration is unrecorded.
-    :raises phasesweep.runtime.files.UnsafePrivatePathError: Something already
-        occupies the snapshot path and is not a private, unshared regular file.
-    :raises yaml.YAMLError: The canonicalized config could not be serialized.
+    :param str generation_id: Freshly claimed generation to write into.
+    :param bool caller_owned_id: Whether the caller supplied ``generation_id``.
+    :param Path | None config_file: Sweep config the run was launched from, or ``None``.
+    :raises OSError: Either file could not be written.
+    :raises phasesweep.runtime.files.UnsafePrivatePathError: The snapshot path is unsafe.
+    :raises yaml.YAMLError: The config could not be serialized.
     """
     artifact_root = path_ops._experiment_dir(experiment)
     snapshot_path = path_ops._generation_config_snapshot_path(artifact_root, generation_id)
