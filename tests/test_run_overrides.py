@@ -538,6 +538,7 @@ def test_show_winners_reads_unpublished_phase_results(
     assert not missing_locks.exists()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("streak_abort", [False, True], ids=["no-feasible", "streak-abort"])
 def test_unpublished_status_prints_the_recorded_failure_remedy_once(
     tmp_path: Path, streak_abort: bool
@@ -675,6 +676,7 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
     assert ledger.read_bytes() == original
 
 
+@pytest.mark.integration
 def test_in_memory_unpublished_status_describes_a_full_restart(tmp_path: Path) -> None:
     """An in-memory failure's status describes the full restart its rerun performs."""
     launches = tmp_path / "launches"

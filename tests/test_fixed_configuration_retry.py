@@ -150,6 +150,7 @@ def test_failed_fixed_configuration_is_retried_by_raising_n_trials(
     assert _call_count(calls) == 2
 
 
+@pytest.mark.integration
 def test_fixed_configuration_retry_counts_every_failed_attempt(tmp_path: Path) -> None:
     """After F failures the target may reach F + 1, and a retry that fails again counts too."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=2)
@@ -181,6 +182,7 @@ def _assert_advises_next_target(message: str, from_target: int) -> None:
     assert "max_consecutive_failures above" not in message
 
 
+@pytest.mark.integration
 def test_aborted_fixed_configuration_names_the_next_target(tmp_path: Path) -> None:
     """Each abort and the rerun refusing it quote the one-more-attempt target."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=2)

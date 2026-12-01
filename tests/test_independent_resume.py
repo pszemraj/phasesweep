@@ -308,6 +308,7 @@ def test_cli_from_phase_into_a_workdir_without_results_names_the_fix(
     assert not (tmp_path / "alt").exists()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("has_publication", [False, True])
 def test_from_phase_refusal_explains_an_inspectable_unpublished_predecessor(
     tmp_path: Path, has_publication: bool

@@ -76,6 +76,7 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [message for message in caplog.messages if _MARKER in message]
 
 
+@pytest.mark.integration
 def test_reruns_over_finished_models_warn_once_with_the_count(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -126,6 +127,7 @@ def test_a_sibling_reading_that_completed_the_attempt_makes_its_model_finished(
     assert line.startswith("[p/trial_1] Reruns in ")
 
 
+@pytest.mark.integration
 def test_a_retried_failed_trial_has_no_finished_model_to_overwrite(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

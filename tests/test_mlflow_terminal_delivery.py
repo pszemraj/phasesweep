@@ -119,6 +119,7 @@ def test_trainer_owned_run_is_never_terminated():
         _publish(client, {"binding": binding, "projection": {}, "finish": "FAILED"})
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("outcome", ["completed", "uncertain"])
 def test_managed_creation_before_launch_recovers_the_unlaunched_draw(
     tmp_path, monkeypatch, outcome
@@ -203,6 +204,7 @@ def test_managed_creation_before_launch_recovers_the_unlaunched_draw(
     assert publication.delivery_status(experiment)["pending"] == 0
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("appears_late", [True, False], ids=["late-run", "abandoned"])
 def test_interrupted_summary_creation_is_reconciled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, appears_late: bool
@@ -536,6 +538,7 @@ def test_interrupted_attempt_finishes_its_managed_run_killed(tmp_path, monkeypat
     assert read_record(delivery / f"attempt-{'2' * 32}.json")["finish"] == "FAILED"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("storage", ["memory", "journal"])
 def test_unsaved_accepted_attempt_keeps_its_accepted_projection(tmp_path, monkeypatch, storage):
     """A record write that fails after Optuna accepts a trial never turns it into a failure."""
@@ -572,6 +575,7 @@ def test_unsaved_accepted_attempt_keeps_its_accepted_projection(tmp_path, monkey
         assert read_record(path) == record
 
 
+@pytest.mark.integration
 def test_sync_rebuilds_accepted_attempt_records_from_the_ledger(tmp_path, monkeypatch):
     """A published generation's lost attempt records are rebuilt from its ledger rows.
 
@@ -656,6 +660,7 @@ def test_each_generation_delivers_its_own_reading_of_a_reread_attempt(tmp_path, 
     assert [(u["name"], u["historical"]) for u in uploads] == [(record.stem, True)]
 
 
+@pytest.mark.integration
 def test_the_run_that_confirms_an_attempts_cleanup_finishes_its_managed_run(tmp_path, monkeypatch):
     """Recovery never rewrites the failed trial; the study's ledger settles its attempt, and the run that confirmed it sends the outcome once."""
     config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
@@ -942,6 +947,7 @@ def _fail_mirror(monkeypatch, failure):
     return error
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("failure", ["intent", "acknowledgement", "worker", "shutdown"])
 def test_mirror_failure_after_publication_keeps_the_result(tmp_path, monkeypatch, failure):
     """Publication, returned winners, and the terminal report agree; sync finishes the mirror."""
@@ -990,6 +996,7 @@ def test_mirror_failure_after_publication_keeps_the_result(tmp_path, monkeypatch
         assert resent == [latest["winner-depth"]] * 2
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("edit", ["append", "rewire"])
 def test_rebuilt_winner_references_keep_the_generation_graph(tmp_path, monkeypatch, edit):
     """Sync rebuilds an older generation from its own phase plan and lineage, not today's."""
@@ -1302,6 +1309,7 @@ def test_sync_leaves_superseded_publication_unresolved_when_its_record_cannot_be
     assert read_record(summary)["finish"] == "FINISHED"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "reply,unreadable",
     [(None, False), ("unknown", False), ("unknown", True), ("ok", False), ("ok", True)],
@@ -1389,6 +1397,7 @@ def test_sync_binds_and_finishes_a_run_created_after_its_attempt_gave_up(
     )
 
 
+@pytest.mark.integration
 def test_an_in_memory_published_generations_late_created_run_is_finished_failed(
     tmp_path, monkeypatch
 ):
@@ -1428,6 +1437,7 @@ def test_an_in_memory_published_generations_late_created_run_is_finished_failed(
     assert publication.delivery_status(experiment, generation)["pending"] == 0
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("in_flight", [True, False], ids=["in-flight", "between-trials"])
 @pytest.mark.parametrize("caller", ["own-run", "next-run", "recover-run", "sync-tracking"])
 def test_a_killed_runs_summary_run_is_finished_by_recovery_never_by_itself(
@@ -1483,6 +1493,7 @@ def test_a_killed_runs_summary_run_is_finished_by_recovery_never_by_itself(
     assert read_record(record)["projection"]["summary"]["error_class"] is None
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("caller", ["next-run", "sync-tracking"])
 def test_a_killed_in_memory_sweeps_attempt_runs_end_with_its_summary_run(
     tmp_path, monkeypatch, caller
@@ -1654,6 +1665,7 @@ def _tree_listing(root):
     }
 
 
+@pytest.mark.integration
 def test_sync_refuses_a_tree_of_another_format_as_run_does_and_writes_nothing(
     tmp_path, monkeypatch
 ):

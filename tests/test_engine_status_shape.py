@@ -173,6 +173,7 @@ def test_inspection_uses_one_current_pointer_capture(
     assert pinned["represented_generation_id"] == generation
 
 
+@pytest.mark.integration
 def test_status_counts_a_child_in_the_study_its_parents_latest_winner_addresses(
     tmp_path: Path,
 ) -> None:
@@ -397,6 +398,7 @@ def test_status_combines_a_replayed_parent_with_a_parent_still_training(tmp_path
     assert run_experiment(current)["child"].attempt_id == original.attempt_id
 
 
+@pytest.mark.integration
 def test_reordered_parents_keep_the_published_result_matching_the_config(tmp_path: Path) -> None:
     """Reordering a child's ``inherits`` changes no value it receives, so ``status``, ``status --trials`` and a rerun all treat the published generation as the current config's result, and nothing launches."""
     calls = tmp_path / "calls.log"
@@ -448,6 +450,7 @@ def test_reordered_parents_keep_the_published_result_matching_the_config(tmp_pat
     assert calls.read_text() == launched
 
 
+@pytest.mark.integration
 def test_status_names_an_active_run_instead_of_a_command_that_would_start_another(
     tmp_path: Path,
 ) -> None:
@@ -487,6 +490,7 @@ def test_status_names_an_active_run_instead_of_a_command_that_would_start_anothe
         assert "fix:" not in live.output
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("child_needs_reread", [False, True])
 def test_a_child_behind_a_refused_parent_is_given_the_parents_fix(
     tmp_path: Path, child_needs_reread: bool
@@ -780,6 +784,7 @@ def test_in_memory_trial_table_keeps_parent_forecast(tmp_path: Path) -> None:
     assert notice in " ".join(table.output.split())
 
 
+@pytest.mark.integration
 def test_trial_table_prints_float_params_of_10000_or_more_in_full(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

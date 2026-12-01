@@ -217,6 +217,7 @@ def test_trial_write_error_reports_cause_and_storage_specific_recovery(
         assert winner.value == pytest.approx(0.5)
 
 
+@pytest.mark.integration
 def test_run_log_records_one_line_per_finished_trial(tmp_path: Path) -> None:
     """A feasible, a failed and an infeasible trial each get one line with their numbers."""
     experiment = make_experiment(
@@ -296,6 +297,7 @@ def test_infeasible_reason_names_measured_value_and_violated_bound(
     assert str(limit) in cause
 
 
+@pytest.mark.integration
 def test_run_log_names_the_configuration_and_repeat_value_of_each_trial(tmp_path: Path) -> None:
     """A repeats phase identifies the configuration and seed every trial ran."""
     experiment = make_experiment(
@@ -361,6 +363,7 @@ def _stderr_cause_trainer(tmp_path: Path) -> Path:
     )
 
 
+@pytest.mark.integration
 def test_failed_trials_carry_their_stderr_cause_and_the_hint_only_for_the_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

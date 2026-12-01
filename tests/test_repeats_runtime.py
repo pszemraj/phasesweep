@@ -115,6 +115,7 @@ def test_seeded_random_repeats_share_draws_per_slot_across_batches_and_workers(
     assert expected == sampled(tmp_path / "parallel.journal", [6], n_jobs=3)
 
 
+@pytest.mark.integration
 def test_repeats_phase_runs_children_without_the_repeat_key(tmp_path: Path) -> None:
     experiment = make_experiment(
         persistent=tmp_path,
@@ -166,6 +167,7 @@ def test_repeats_phase_runs_children_without_the_repeat_key(tmp_path: Path) -> N
     assert read_status(experiment)["publication_integrity"] == "ok"
 
 
+@pytest.mark.integration
 def test_child_repeats_a_key_its_parent_searched(tmp_path: Path) -> None:
     """A repeat value replaces the inherited value of a key an ancestor sampled, and is not exported."""
     experiment = make_experiment(
@@ -262,6 +264,7 @@ def _members(winner: JsonObject) -> list[JsonObject]:
     return [m for m in members if isinstance(m, dict)]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("tamper", "reason"),
     [
@@ -388,6 +391,7 @@ _AXIS_MISMATCHES = [
 ]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(("tamper", "reason"), _AXIS_MISMATCHES)
 def test_manifest_binds_the_repeats_block_to_the_snapshot_axis(
     tmp_path: Path, tamper: str, reason: str
@@ -411,6 +415,7 @@ def test_manifest_binds_the_repeats_block_to_the_snapshot_axis(
     assert read_result(experiment, phase_names=["p"])[1] == []
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(("tamper", "reason"), _AXIS_MISMATCHES)
 def test_load_winner_binds_the_repeats_block_to_the_configured_axis(
     tmp_path: Path, tamper: str, reason: str
@@ -496,6 +501,7 @@ def test_trial_tables_label_repeat_groups_and_star_every_winning_member(
         ]
 
 
+@pytest.mark.integration
 def test_carried_repeat_winner_reads_without_older_publication(tmp_path: Path) -> None:
     """A carried repeat group's current result embeds every member's identity."""
     published, source_generation = _repeats_publication(tmp_path)

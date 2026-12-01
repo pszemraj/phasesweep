@@ -1540,6 +1540,7 @@ def test_a_replay_says_nothing_ran_and_lists_no_written_files(
     assert err.splitlines()[-1].startswith("log: ")
 
 
+@pytest.mark.integration
 def test_a_resumed_run_counts_the_trials_a_previous_run_recorded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

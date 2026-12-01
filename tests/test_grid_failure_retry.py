@@ -66,6 +66,7 @@ def _grid(
     return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase], metric=metric)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("repeats", [False, True], ids=["grid", "repeat-grid"])
 def test_fully_failed_grid_recovers_only_the_raised_target(tmp_path: Path, repeats: bool) -> None:
     """A recorded abort stays refused until a raised target buys failed-cell retries."""
@@ -103,6 +104,7 @@ def test_fully_failed_grid_recovers_only_the_raised_target(tmp_path: Path, repea
     assert len(calls.read_text().splitlines()) == 4
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("repeats", [False, True], ids=["grid", "repeat-grid"])
 def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats: bool) -> None:
     """A successful cell closes even when another cell needs an extra attempt."""
@@ -138,6 +140,7 @@ def test_fresh_grid_refuses_retry_slots_without_failed_cells(tmp_path: Path) -> 
     assert not calls.exists()
 
 
+@pytest.mark.integration
 def test_failed_grid_retry_consumes_the_explicit_extra_attempt(tmp_path: Path) -> None:
     """Another failed retry stays spent until the operator raises the target again."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=3)
@@ -155,6 +158,7 @@ def test_failed_grid_retry_consumes_the_explicit_extra_attempt(tmp_path: Path) -
     assert len(calls.read_text().splitlines()) == 4
 
 
+@pytest.mark.integration
 def test_grid_retry_queue_recovers_after_target_was_accepted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -176,6 +180,7 @@ def test_grid_retry_queue_recovers_after_target_was_accepted(
     assert len(calls.read_text().splitlines()) == 3
 
 
+@pytest.mark.integration
 def test_grid_seed_audit_retries_only_its_failed_repeat(tmp_path: Path) -> None:
     """A grid with no search keys can recover one failed repeat member."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=1)
@@ -217,6 +222,7 @@ def _assert_no_recovery(message: str) -> None:
     _assert_rejudge_remedy(message)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("repeats", [False, True], ids=["grid", "repeat-grid"])
 def test_failed_grid_names_the_target_that_retries_every_failed_cell(
     tmp_path: Path, repeats: bool
@@ -258,6 +264,7 @@ def test_failed_grid_names_the_target_that_retries_every_failed_cell(
     }
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("target", "launch", "started"),
     [
@@ -302,6 +309,7 @@ def test_phase_header_counts_the_failed_cells_a_raised_target_retries(
     assert rerun_lines == ["p  trial 2  RERUN of trial 0", "p  trial 3  RERUN of trial 1"][:retried]
 
 
+@pytest.mark.integration
 def test_aborted_grid_names_the_cells_it_never_reached(tmp_path: Path) -> None:
     """An abort that left cells untried names the target that retries the failed ones and runs the rest."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=2)
@@ -401,6 +409,7 @@ def _untried_cells_config(tmp_path: Path, trainer: Path, *, limit: int) -> Path:
     )
 
 
+@pytest.mark.integration
 def test_raised_failure_limit_runs_only_the_cells_an_infeasible_streak_left_unrun(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -594,6 +603,7 @@ def _survivorship_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     ]
 
 
+@pytest.mark.integration
 def test_winner_from_a_partly_failed_grid_names_the_cell_that_never_succeeded(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -619,6 +629,7 @@ def test_winner_from_a_partly_failed_grid_names_the_cell_that_never_succeeded(
     assert _survivorship_warnings(caplog) == []
 
 
+@pytest.mark.integration
 def test_a_raised_grid_target_draws_every_unvisited_cell_before_a_retry(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -648,6 +659,7 @@ def test_a_raised_grid_target_draws_every_unvisited_cell_before_a_retry(
     assert _survivorship_warnings(caplog) == []
 
 
+@pytest.mark.integration
 def test_repeat_grid_winner_names_the_group_its_failed_member_left_without_a_result(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -672,6 +684,7 @@ def test_repeat_grid_winner_names_the_group_its_failed_member_left_without_a_res
     ) in warning
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("target", [2, 4], ids=["fresh-success", "every-failure-retried"])
 def test_grid_winner_with_a_successful_trial_in_every_cell_stays_quiet(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, target: int
@@ -686,6 +699,7 @@ def test_grid_winner_with_a_successful_trial_in_every_cell_stays_quiet(
     assert _survivorship_warnings(caplog) == []
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("failures", "target"),
     [

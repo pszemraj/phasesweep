@@ -458,6 +458,7 @@ def test_ranked_revision_sources_read_every_generation_in_the_rerun_chain(tmp_pa
     assert _ranked_revision_sources(study, trials, trials[3:]) == {3: ["opener", "rerun"]}
 
 
+@pytest.mark.integration
 def test_ranked_revision_sources_include_sibling_checkpoint_writers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

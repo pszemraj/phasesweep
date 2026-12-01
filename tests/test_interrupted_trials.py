@@ -331,6 +331,7 @@ def test_an_interrupted_rerun_gets_its_own_rerun_and_its_source_is_not_reschedul
     assert _draw_positions(study.get_trials(deepcopy=False)) == {0: 0, 1: 0, 2: 0}
 
 
+@pytest.mark.integration
 def test_a_stale_trial_reruns_its_own_draw_before_any_new_one(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -486,6 +486,7 @@ def _with_limit(experiment: Experiment, limit: int) -> Experiment:
     return experiment.model_copy(update={"phases": [phase]})
 
 
+@pytest.mark.integration
 def test_raised_failure_limit_retires_a_streak_abort_while_trials_remain(tmp_path: Path) -> None:
     """A limit above the recorded streak recovers the abort and runs the trials the target left, though the fix line offers the raised target."""
     flag = tmp_path / "resume_enabled"
@@ -690,6 +691,7 @@ def test_fatal_abort_of_a_grid_advises_the_retry_target_without_a_failure_count(
     assert "failure count" not in message
 
 
+@pytest.mark.integration
 def test_raised_failure_limit_does_not_retire_a_fatal_abort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

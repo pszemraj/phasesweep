@@ -61,6 +61,7 @@ def _trial_dir(experiment: Experiment, x: int) -> Path:
     return Path(trial.user_attrs[TRIAL_DIR_ATTR])
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("moved", [3, 1])
 def test_a_flipped_goal_ranks_recorded_scores_whose_directories_are_gone(
     tmp_path: Path, moved: int
@@ -92,6 +93,7 @@ def test_a_flipped_goal_ranks_recorded_scores_whose_directories_are_gone(
     assert sorted((row.params["x"], row.value) for row in rows) == [(1, 1.0), (2, 2.0), (3, 3.0)]
 
 
+@pytest.mark.integration
 def test_a_flipped_goal_refuses_an_edited_score_file_as_a_replay_does(tmp_path: Path) -> None:
     """A score file edited after it was measured is refused, never published, under either goal."""
     trainer, _ = _trainer(tmp_path)
@@ -105,6 +107,7 @@ def test_a_flipped_goal_refuses_an_edited_score_file_as_a_replay_does(tmp_path: 
             run_experiment(_config(tmp_path, trainer, goal))
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("damage", ["moved", "edited"])
 def test_a_flipped_goal_dry_run_refuses_as_the_run_does(tmp_path: Path, damage: str) -> None:
     """The dry run checks the carried rows' evidence and refuses with the run's own error.

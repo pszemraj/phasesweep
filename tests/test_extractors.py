@@ -1156,6 +1156,7 @@ def test_wandb_worker_crash_preserves_private_stderr(wandb_worker_sdk, tmp_path)
     assert "worker-diagnostic-marker" not in str(exc_info.value)
 
 
+@pytest.mark.integration
 def test_wandb_missing_summary_key_reports_available_names_after_polling(
     wandb_worker_sdk, tmp_path
 ):

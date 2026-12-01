@@ -16,6 +16,7 @@ from phasesweep.tracking import session
 from tests.tracking_helpers import remote_mlflow_example
 
 
+@pytest.mark.integration
 def test_no_work_mlflow_replay_creates_no_empty_tracking_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

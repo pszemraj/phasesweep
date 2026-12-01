@@ -48,6 +48,7 @@ from tests.tracking_helpers import (
 _KEY = "eval/loss.min"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("delayed_run", ["opener", "retry"])
 def test_sibling_retry_replaces_tracker_history_before_recovery_and_reread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delayed_run: str

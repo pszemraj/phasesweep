@@ -695,6 +695,7 @@ def test_a_reruns_winner_verifies_in_its_owners_directory(tmp_path: Path) -> Non
         _verify_winner_evidence(experiment, phase, winner)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("directory_missing", [False, True])
 def test_each_attempt_delivers_its_own_mlflow_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory_missing: bool

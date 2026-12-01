@@ -1256,6 +1256,7 @@ def test_a_silent_search_names_a_creation_record_whatever_its_generation_id_hold
     )
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "answer,upload",
     [
@@ -1451,6 +1452,7 @@ def test_recovery_sends_nothing_to_a_tracker_that_is_down(tmp_path, monkeypatch)
     assert uploads == []
 
 
+@pytest.mark.integration
 def test_a_reachable_tracker_receives_recovered_outcomes_after_its_check(tmp_path, monkeypatch):
     """A run that reaches MLflow sends each outcome its recovery committed once, after the target check.
 
@@ -1509,6 +1511,7 @@ def test_an_upload_workers_unconfirmed_cleanup_is_not_charged_to_the_recovered_a
     assert recovered.state == TrialState.FAIL
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("stage", ["before-saving", "before-sending"])
 def test_a_run_killed_before_delivering_a_recovered_outcome_leaves_it_for_sync(
     tmp_path, monkeypatch, stage

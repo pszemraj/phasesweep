@@ -70,6 +70,7 @@ def _launches(tmp_path: Path) -> int:
     return len((tmp_path / "launches").read_text().splitlines())
 
 
+@pytest.mark.integration
 def test_restoring_bounds_reselects_the_published_generation_after_a_failed_child(tmp_path) -> None:
     """A replay after a claimed child failure restores the published view without training."""
     loose = _experiment(tmp_path)
@@ -94,6 +95,7 @@ def test_restoring_bounds_reselects_the_published_generation_after_a_failed_chil
     assert set(generations.iterdir()) == before
 
 
+@pytest.mark.integration
 def test_loosening_a_bound_publishes_from_the_recorded_trials_and_clears_the_streak_abort(
     tmp_path: Path,
 ) -> None:
@@ -124,6 +126,7 @@ def test_loosening_a_bound_publishes_from_the_recorded_trials_and_clears_the_str
     )
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("bound", ["metric", "constraint"])
 def test_tightening_a_bound_replaces_a_winner_it_rules_out_without_retraining(
     tmp_path: Path, bound: str
@@ -152,6 +155,7 @@ def test_tightening_a_bound_replaces_a_winner_it_rules_out_without_retraining(
     assert [trial.number for trial in phase_trials(tightened)] == [0, 1, 2]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("bound", ["metric", "constraint"])
 @pytest.mark.parametrize("tighten", [True, False], ids=["tighten", "loosen"])
 def test_from_phase_requires_reselection_when_bounds_change(

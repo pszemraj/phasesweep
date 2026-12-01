@@ -1865,6 +1865,7 @@ def test_categorical_suggestion_round_trips_through_storage_for_every_sampler(
         )
 
 
+@pytest.mark.integration
 def test_metric_outside_bounds_is_complete_and_infeasible(tmp_path: Path) -> None:
     """A metric outside min/max completes with its real value, cannot win, and counts as a failure."""
     trainer = write_trainer(
