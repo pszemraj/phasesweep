@@ -183,7 +183,7 @@ def directory_launches(
         gen = row.user_attrs.get(GENERATION_ID_ATTR)
         try:
             path = _recorded_trial_dir(row)
-            opener = None if path is None else _trial_dir_opener(path)
+            opener = None if path is None else _trial_dir_opener(path.name)[1]
         except ValueError:
             continue
         if path is None or not isinstance(gen, str) or (directory and path.name != directory.name):

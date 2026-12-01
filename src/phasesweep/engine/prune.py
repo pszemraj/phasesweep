@@ -44,7 +44,7 @@ from phasesweep.engine.paths import (
     _experiment_dir,
     _phase_dir,
     _recorded_winner_paths,
-    _valid_trial_dir_name,
+    _trial_dir_opener,
 )
 from phasesweep.engine.repeats import evidence_members, repeat_axis
 from phasesweep.engine.selection import NoFeasibleTrialError, _rank_groups, select_winner
@@ -322,11 +322,12 @@ def _last_measured_attempt(
     return None
 
 
-def _trial_directories(phase_dir: Path) -> Iterator[Path]:
+def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
     """List the entries of a phase directory that a trial's attempt could have opened.
 
     :param Path phase_dir: The phase directory.
-    :return Iterator[Path]: Entries whose name a trial directory has, in name order.
+    :return Iterator[tuple[Path, int]]: Entries whose name a trial directory has, in name
+        order, with the number of the trial their name says opened them.
     """
     try:
         entries = sorted(phase_dir.iterdir())
@@ -334,10 +335,10 @@ def _trial_directories(phase_dir: Path) -> Iterator[Path]:
         return
     for path in entries:
         try:
-            _valid_trial_dir_name(path.name, label="trial directory")
+            opener, _ = _trial_dir_opener(path.name)
         except ValueError:
             continue
-        yield path
+        yield path, opener
 
 
 def _phase_plan(
@@ -359,7 +360,7 @@ def _phase_plan(
     attempts = producing_attempts(studies)
     measurements = _shared_measurements(studies)
     entries: list[PruneEntry] = []
-    for path in _trial_directories(phase_dir):
+    for path, opener in _trial_directories(phase_dir):
         name = path.name
         try:
             mode = path.lstat().st_mode
@@ -367,7 +368,6 @@ def _phase_plan(
             # This reading holds no lock, so a confirmed prune may remove an entry it listed.
             continue
         size = _tree_size(path)
-        opener = int(name.removeprefix("trial_").partition("__")[0])
         rows = found.rows.get(name, [])
         if S_ISLNK(mode):
             kept: str | None = "a symlink, which prune never follows"

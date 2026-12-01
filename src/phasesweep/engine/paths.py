@@ -63,7 +63,7 @@ def _trial_dir_name(trial_number: int, attempt_id: str) -> str:
     return f"trial_{trial_number:05d}__{attempt_id}"
 
 
-_TRIAL_DIR_NAME = re.compile(r"trial_\d{5,}__[A-Za-z0-9][A-Za-z0-9_.-]*")
+_TRIAL_DIR_NAME = re.compile(r"trial_(\d{5,})__([A-Za-z0-9][A-Za-z0-9_.-]*)")
 
 
 def _valid_trial_dir_name(value: object, *, label: str) -> str:
@@ -79,15 +79,17 @@ def _valid_trial_dir_name(value: object, *, label: str) -> str:
     return value
 
 
-def _trial_dir_opener(trial_dir: Path) -> str:
-    """Return the attempt that opened a trial directory.
+def _trial_dir_opener(name: str) -> tuple[int, str]:
+    """Return the trial and attempt that opened a trial directory, from its name.
 
-    :param Path trial_dir: A trial directory :func:`_trial_dir_for` built.
-    :raises ValueError: Its name is not one :func:`_trial_dir_name` builds.
-    :return str: The attempt ID after the name's ``__``.
+    :param str name: A trial directory's name.
+    :raises ValueError: The name is not one :func:`_trial_dir_name` builds.
+    :return tuple[int, str]: The opening trial's number and attempt ID.
     """
-    name = _valid_trial_dir_name(trial_dir.name, label="trial directory")
-    return name.partition("__")[2]
+    match = _TRIAL_DIR_NAME.fullmatch(name)
+    if match is None:
+        raise ValueError(f"invalid trial directory {name!r}")
+    return int(match[1]), match[2]
 
 
 def _trial_dir_for(

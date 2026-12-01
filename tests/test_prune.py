@@ -433,7 +433,9 @@ def test_a_pruning_entry_that_is_a_link_refuses_and_a_vanished_listing_is_skippe
     phase_dir = _phase_dir(experiment, "p")
     listed = prune_ops._trial_directories
     gone = phase_dir / f"trial_99999__{_directory(loser).name.partition('__')[2]}"
-    monkeypatch.setattr(prune_ops, "_trial_directories", lambda root: [*listed(root), gone])
+    monkeypatch.setattr(
+        prune_ops, "_trial_directories", lambda root: [*listed(root), (gone, 99999)]
+    )
     (phase,) = prune_ops.plan_prune(experiment).phases
     assert gone not in {entry.path for entry in phase.entries}
 
