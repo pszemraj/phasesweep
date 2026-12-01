@@ -156,6 +156,28 @@ def _release_host_gpu_lease(lease: IO[str] | None) -> None:
         lease.close()
 
 
+def _nvidia_smi(*args: str) -> str | None:
+    """Run ``nvidia-smi`` with ``args`` and return its output when it succeeds.
+
+    :param str args: Arguments passed to ``nvidia-smi``.
+    :return str | None: Standard output on exit code 0; ``None`` when the binary is missing
+        or not runnable, exits nonzero, or does not finish within 5 seconds.
+    """
+    # nvidia-smi is the inventory the refusals and docs name; NVML through ctypes would be
+    # more code than these two probes.
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
 def _detect_gpu_inventory() -> tuple[list[int], dict[str, str]]:
     """Probe ``nvidia-smi`` once for visible indices and usable device UUIDs.
 
@@ -164,21 +186,12 @@ def _detect_gpu_inventory() -> tuple[list[int], dict[str, str]]:
         usable ``nvidia-smi``: the binary is missing or not runnable, it exits nonzero, or it
         times out. Callers turn an empty inventory into their own refusal.
     """
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return [], {}
-    if out.returncode != 0:
+    stdout = _nvidia_smi("--query-gpu=index,uuid", "--format=csv,noheader")
+    if stdout is None:
         return [], {}
     ids: list[int] = []
     uuid_map: dict[str, str] = {}
-    for line in out.stdout.strip().splitlines():
+    for line in stdout.strip().splitlines():
         index, _, uuid = line.partition(",")
         index, uuid = index.strip(), uuid.strip()
         if index.isdigit():
@@ -195,19 +208,10 @@ def _detect_mig_uuid_set() -> set[str]:
     :return set[str]: Canonical ``MIG-...`` identities, empty when the probe
         is unavailable or reports none.
     """
-    try:
-        out = subprocess.run(
-            ["nvidia-smi", "-L"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+    stdout = _nvidia_smi("-L")
+    if stdout is None:
         return set()
-    if out.returncode != 0:
-        return set()
-    return {match.group(1) for match in _MIG_UUID_INVENTORY.finditer(out.stdout)}
+    return {match.group(1) for match in _MIG_UUID_INVENTORY.finditer(stdout)}
 
 
 def _nvidia_driver_reports_gpus() -> bool:
