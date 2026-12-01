@@ -316,6 +316,29 @@ def _written_before_launch(ctx: TrialContext, relative: str, target: Path) -> bo
     return not (info.st_mtime_ns > launch_stamp or info.st_ctime_ns >= launch_stamp)
 
 
+def _evidence_file(ctx: TrialContext, relative: str, *, stale_check: bool = True) -> Path:
+    """Locate a value file and note in ``ctx.earlier_files`` when an earlier attempt wrote it.
+
+    :param TrialContext ctx: Attempt being read, with its baseline and the next launch's.
+    :param str relative: Configured trial-relative path.
+    :param bool stale_check: Refuse a file a later launch in the directory may have changed.
+    :raises TrialPathError: The path has an unusable link or resolves outside its directory.
+    :raises StaleEvidenceError: The file changed after a later launch in its directory.
+    :raises FileNotFoundError: The path is not a regular file.
+    :raises OSError: The file could not be inspected.
+    :return Path: The retained copy or the file itself.
+    """
+    target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, relative)
+    if not target.is_file():
+        raise FileNotFoundError(target)
+    if not retained:
+        if stale_check:
+            _require_before_next_launch(ctx, relative, target)
+        if _written_before_launch(ctx, relative, target):
+            ctx.earlier_files.append(relative)
+    return target
+
+
 def load_json_value(
     ctx: TrialContext,
     relative_path: str,
@@ -340,14 +363,7 @@ def load_json_value(
         duplicate object keys, or a rejected JSON constant).
     :return JsonValue: The value at the requested key.
     """
-    target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, relative_path)
-    if not target.is_file():
-        raise FileNotFoundError(target)
-    if not retained:
-        _require_before_next_launch(ctx, relative_path, target)
-        if _written_before_launch(ctx, relative_path, target):
-            ctx.earlier_files.append(relative_path)
-    raw = target.read_bytes()
+    raw = _evidence_file(ctx, relative_path).read_bytes()
     if digest is not None:
         digest.update(_file_digest(raw))
     cur = strict_json_loads(raw.decode("utf-8"))
@@ -668,11 +684,9 @@ def _extract_json_envelope(
             f"0 only; it writes `{path}` under PHASESWEEP_TRIAL_DIR"
         ),
     ):
-        source, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, path)
-        # Bytes that do not parse name no attempt, so the file's stamps say whose they are.
-        if not retained and _written_before_launch(ctx, path, source):
-            ctx.earlier_files.append(path)
-        raw = source.read_bytes()
+        # The envelope names the attempt that wrote it, so a later launch's rewrite is refused
+        # by its identity rather than by the directory's stamps.
+        raw = _evidence_file(ctx, path, stale_check=False).read_bytes()
         data = strict_json_loads(raw.decode("utf-8"))
 
     if not isinstance(data, dict):
@@ -758,8 +772,6 @@ def _extract_json_envelope(
         value = json_float(objective.get("value"), label="objective.value")
     except ValueError as exc:
         raise ExtractorError(str(exc)) from exc
-    if not math.isfinite(value):
-        raise ExtractorError(f"JSON envelope at {target} has a non-finite objective value.")
     if provenance is not None:
         provenance["source"] = {
             "kind": "file",
@@ -806,16 +818,16 @@ def _extract_log_regex(
     :return float: Selected match value.
     """
     try:
-        target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, cfg.file)
-        if not target.is_file():
-            raise _read_failure(ctx, cfg.file, FileNotFoundError(target))(
-                f"Log file not found: {target} (the trainer must write `{cfg.file}` under "
-                "PHASESWEEP_TRIAL_DIR; `stdout.log` and `stderr.log` are written automatically)"
-            )
-    except TrialPathError as exc:
+        target = _evidence_file(ctx, cfg.file)
+    except (TrialPathError, StaleEvidenceError) as exc:
         raise ExtractorError(str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise _read_failure(ctx, cfg.file, exc)(
+            f"Log file not found: {exc.args[0]} (the trainer must write `{cfg.file}` under "
+            "PHASESWEEP_TRIAL_DIR; `stdout.log` and `stderr.log` are written automatically)"
+        ) from exc
     except OSError as exc:
-        raise ExtractorError(f"Could not inspect log file {cfg.file!r}: {exc}") from exc
+        raise ExtractorError(f"Could not read log file {cfg.file!r}: {exc}") from exc
 
     pattern = re.compile(cfg.pattern)
 
@@ -828,10 +840,6 @@ def _extract_log_regex(
     count = 0
     first_unparseable: str | None = None
     try:
-        if not retained:
-            _require_before_next_launch(ctx, cfg.file, target)
-            if _written_before_launch(ctx, cfg.file, target):
-                ctx.earlier_files.append(cfg.file)
         with target.open("r", encoding="utf-8", errors="surrogateescape", newline="") as fh:
             for line_no, raw_text in enumerate(fh, 1):
                 raw_line = raw_text.encode("utf-8", errors="surrogateescape")
@@ -878,8 +886,6 @@ def _extract_log_regex(
                         break
     except UnicodeError as exc:
         raise ExtractorError(f"Log file is not valid UTF-8 at {target}: {exc}") from exc
-    except StaleEvidenceError as exc:
-        raise ExtractorError(str(exc)) from exc
     except OSError as exc:
         raise ExtractorError(f"Could not read log file at {target}: {exc}") from exc
 
@@ -1123,8 +1129,6 @@ def _extract_wandb(
         value = json_float(json_path(capture, "values", cfg.metric_key), label=cfg.metric_key)
     except (ValueError, KeyError) as exc:
         raise ExtractorError(f"W&B key {cfg.metric_key!r} has no valid numeric evidence.") from exc
-    if not math.isfinite(value):
-        raise ExtractorError(f"W&B key {cfg.metric_key!r} is non-finite.")
     if provenance is not None:
         # Only the objective records provenance; the run that supplied it is the attempt's own
         # unless an earlier attempt's run scored the capture.
