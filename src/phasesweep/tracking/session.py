@@ -109,16 +109,10 @@ ORIGINAL_TARGET_STEP = (
 
 @dataclass
 class DeliveryTally:
-    """What one MLflow delivery has met: a run's, recover-run's or sync-tracking's.
-
-    A run keeps one for the pass after its first target check and its closeout, so its closing
-    lines count both. Within a pass, once ``sending`` is False the later steps only save their
-    records: a later request would meet the same silent tracker, or a shutdown, which refuses
-    every worker launch. A closeout sends again whatever the earlier pass met.
-    """
+    """What one MLflow delivery has met: a run's two passes, recover-run's or sync-tracking's."""
 
     sending: bool = True
-    """Whether requests may still be made."""
+    """Whether requests may still be made; once False, later steps only save."""
     unanswered: str | None = None
     """Why MLflow gave no answer, once a request got none; sync-tracking's error states it."""
     delivered: int = 0
@@ -126,11 +120,7 @@ class DeliveryTally:
     settled: int = 0
     """Unconfirmed run creations settled: bound to the run a search found, or retired."""
     refused: set[Path] = field(default_factory=set)
-    """Records and creations MLflow last answered with a refusal, such as for a deleted run.
-
-    They stay pending. A record is warned about and counted once however many passes refuse it,
-    and leaves the set once a later request delivers or settles it.
-    """
+    """Records and creations MLflow last refused, each warned about once; they stay pending."""
 
     def warn_failure(
         self,
@@ -428,10 +418,7 @@ def operation_deadline(experiment: Experiment, deadline: float | None = None) ->
 
 @contextmanager
 def tracking_operation(experiment: Experiment, generation_id: str) -> Iterator[tuple[str, Path]]:
-    """Register a tracking worker and retain ownership until its cleanup is confirmed.
-
-    Unreadable lifecycle records retain the registry entry. Entries are retired
-    when the worker never launched or cleanup is confirmed.
+    """Register a tracking worker, retiring the entry only once it never launched or exited clean.
 
     :param Experiment experiment: Registry owner.
     :param str generation_id: Producing generation.
@@ -523,13 +510,10 @@ def _create_bound(
     deadline: float | None,
     worker_generation: str | None = None,
 ) -> RunBinding:
-    """Bind or create an identity's run, persisting intent before sending creation.
+    """Bind or create an identity's run, saving the creation intent before the request is sent.
 
-    A confirmed rejection removes pending intent. Unknown outcomes, timeouts,
-    and other failures retain it; subsequent calls search rather than create.
-    Only recovery can retire an intent after an empty search. The creation and the
-    search for the run it may have made share one ``timeout_seconds``, so an outage
-    holds the attempt for one timeout, not two.
+    Only a confirmed rejection removes the intent; any other failure keeps it, so a later call
+    searches instead of creating again.
 
     :param Experiment experiment: Configured experiment.
     :param RunIdentity identity: Exact creation identity.
@@ -670,9 +654,6 @@ def pending_creation_records(
 def creation_window_end(experiment: Experiment, pending: Path) -> float:
     """Say when the lost request of a pending creation can no longer create its run.
 
-    Until then a search that finds no run leaves the intent pending; one started after it
-    retires the intent.
-
     :param Experiment experiment: MLflow-backed experiment, whose ``timeout_seconds`` bounds
         the request.
     :param Path pending: Pending creation intent, written as the request was sent.
@@ -806,10 +787,6 @@ def _read_source(experiment: Experiment) -> JsonObject | None:
 def target_recorded(experiment: Experiment) -> bool:
     """Report whether the configured MLflow target is the one the tree's bound runs live in.
 
-    Searched runs and rebuilt records take the configured target, so a config naming another
-    one would stamp an earlier sweep's records with a target its runs are not in. A tree
-    without ``source.json`` has bound no run.
-
     :param Experiment experiment: MLflow-backed experiment.
     :raises OSError: ``source.json`` cannot be read.
     :raises ValueError: ``source.json`` does not use the current format.
@@ -941,8 +918,7 @@ def require_tracking_target(
 def unready_target_text(experiment: Experiment, exc: BaseException) -> str:
     """Say that the configured MLflow target gave no usable answer, and why.
 
-    A run's target check and a delivery MLflow stopped answering word the target alike. The
-    tracking URI carries no credentials, which config load refuses, so it is printed as is.
+    Config load refuses credentials in the tracking URI, so it is printed as is.
 
     :param Experiment experiment: MLflow-backed experiment.
     :param BaseException exc: The failed request's error; a timeout is worded as the
