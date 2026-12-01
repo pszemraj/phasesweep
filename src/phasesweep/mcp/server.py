@@ -167,12 +167,10 @@ RunWroteGeneration = Annotated[
         )
     ),
 ]
-Failure = Annotated[
-    FailurePayload | None,
-    Field(
-        description="What failed, who acts on it and the next step; null when nothing needs action."
-    ),
-]
+_FAILURE_DESCRIPTION = (
+    "What failed, who acts on it and the next step; null when nothing needs action."
+)
+Failure = Annotated[FailurePayload | None, Field(description=_FAILURE_DESCRIPTION)]
 MaybePhaseName = Annotated[
     str | None,
     Field(
@@ -710,7 +708,10 @@ class CancelRunResult(_ToolPayload):
     recovery_required: bool = Field(
         description="Whether successful cancellation still needs operator result repair."
     )
-    failure: Failure = None
+    failure: Failure = Field(
+        default=None,
+        description=f"{_FAILURE_DESCRIPTION} Set only when recovery_required is true.",
+    )
 
 
 P = ParamSpec("P")

@@ -398,6 +398,10 @@ def test_fastmcp_registers_its_tools(tmp_path: Path) -> None:
     assert "recovery_required" in output_schemas[TOOL_AWAIT_RUN]["properties"]["reason"]["enum"]
     assert "experiments" in output_schemas[TOOL_LIST_EXPERIMENTS]["properties"]
     assert "next_cursor" in output_schemas[TOOL_LIST_EXPERIMENTS]["properties"]
+    # cancel_run reports a failure only for a cancellation that still needs recovery.
+    cancel_failure = output_schemas[TOOL_CANCEL_RUN]["properties"]["failure"]["description"]
+    assert cancel_failure.startswith("What failed, who acts on it and the next step")
+    assert cancel_failure.endswith("Set only when recovery_required is true.")
     assert "total_count" in output_schemas[TOOL_LIST_EXPERIMENTS]["properties"]
     assert "found" in output_schemas[TOOL_GET_LATEST_RUN]["properties"]
     assert "run" in output_schemas[TOOL_GET_LATEST_RUN]["properties"]
