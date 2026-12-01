@@ -94,9 +94,7 @@ class IntParam(_RangeParam):
 
 
 def _check_choices(choices: list[StrictJsonScalar]) -> list[StrictJsonScalar]:
-    """Require Optuna-storable scalars that stay distinct once Optuna stores them.
-
-    Optuna keeps the first of equal choices, so ``1``, ``1.0`` and ``true`` cannot coexist.
+    """Require Optuna-storable scalars that stay distinct once stored (Optuna keeps the first of equal choices, so ``1``, ``1.0`` and ``true`` cannot coexist).
 
     :param list[StrictJsonScalar] choices: Choices in configured order.
     :raises ValueError: A choice is not a scalar, is not finite, or equals an earlier one.
@@ -211,8 +209,7 @@ def sampler_capability_line(phase: Phase, *, persistent: bool) -> str:
 
     :param Phase phase: Phase whose sampler is described.
     :param bool persistent: Whether the experiment's trials outlive the run.
-    :return str: One line naming the phase and its sampler, seed, capability and repeat axis,
-        or that it is a fixed configuration.
+    :return str: One line naming the phase and its sampler, seed, capability and repeat axis, or that it is a fixed configuration.
     """
     resume = "resumable" if persistent else "not resumable: in-memory storage"
     if not phase_draws(phase):
@@ -302,8 +299,7 @@ def _numeric_spellings(text: str) -> str:
     """Spell a numeric string as the YAML 1.1 numbers that mean it.
 
     :param str text: A string for which :func:`_is_numeric_string` holds.
-    :return str: The decimal-point-and-signed-exponent form, with a short plain decimal
-        when one exists, or the number unquoted.
+    :return str: The decimal-point-and-signed-exponent form, with a short plain decimal when one exists, or the number unquoted.
     """
     stripped = text.strip()
     match = _EXPONENT_LITERAL.fullmatch(stripped.lower())
@@ -323,10 +319,7 @@ def _numeric_spellings(text: str) -> str:
 
 
 def search_space_warnings(phase: Phase) -> list[str]:
-    """Warn about categorical choices that are strings Python reads as numbers.
-
-    PyYAML's YAML 1.1 typing loads an exponent without a decimal point and sign, such as
-    ``1e-4``, as text.
+    """Warn about categorical choices that are numeric-looking strings (PyYAML's YAML 1.1 loads ``1e-4`` as text).
 
     :param Phase phase: Phase whose categorical choices are checked.
     :return list[str]: One sentence per categorical key with such choices.
@@ -351,10 +344,7 @@ def search_space_warnings(phase: Phase) -> list[str]:
 
 
 def retry_target_ceiling(phase: Phase, *, finished: int, measured: int) -> int | None:
-    """Return the largest ``n_trials`` a fixed configuration or grid may be raised to.
-
-    A fixed configuration allows one attempt beyond its failures until it has a COMPLETE
-    result; a grid allows that per cell. Other sampled phases have no ceiling.
+    """Return the largest ``n_trials`` a fixed configuration (one retry until COMPLETE) or grid (one per cell) may be raised to.
 
     :param Phase phase: Phase whose ceiling is computed.
     :param int finished: Finished attempts its study holds, interrupted ones left out.
@@ -523,14 +513,11 @@ def grid_search_space(
     *,
     phase_name: str = "<direct>",
 ) -> dict[str, list[StrictJsonScalar]]:
-    """Enumerate Optuna ``GridSampler`` values after checking the grid can be built.
-
-    Axes are counted before any is enumerated, so an oversized grid is refused cheaply.
+    """Enumerate Optuna ``GridSampler`` values, counting axes first so an oversized grid is refused cheaply.
 
     :param Mapping[str, SearchParam] search_space: Search space to enumerate.
     :param str phase_name: Phase named in errors.
-    :raises ValueError: An axis cannot be enumerated faithfully, or the grid exceeds the
-        supported size.
+    :raises ValueError: An axis cannot be enumerated faithfully, or the grid exceeds the supported size.
     :return dict[str, list[StrictJsonScalar]]: Grid values keyed by parameter name.
     """
     counts: dict[str, int] = {}
