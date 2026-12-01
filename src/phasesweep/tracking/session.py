@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -901,19 +902,28 @@ def _resolve_source(
             experiment, generation_id, {"action": "resolve"}, environment, deadline
         )
         experiment_id = json_text(resolved, "experiment_id")
-        source_path = tracking_root(experiment) / SOURCE_FILE
         source = {
             "schema_version": SOURCE_SCHEMA_VERSION,
             "source": experiment.mlflow.evidence_identity(),
             "experiment_id": experiment_id,
         }
-        if (
-            source_path.exists()
-            and read_record(source_path, schema_version=SOURCE_SCHEMA_VERSION) != source
-        ):
+        recorded = _read_source(experiment)
+        if recorded is not None and recorded != source:
             raise ValueError("MLflow experiment resolution changed within this scientific cohort.")
-        write_record(source_path, source)
+        write_record(tracking_root(experiment) / SOURCE_FILE, source)
         return experiment_id
+
+
+def _read_source(experiment: Experiment) -> JsonObject | None:
+    """Read ``source.json``, which holds the target and experiment the cohort first resolved.
+
+    :param Experiment experiment: MLflow-backed experiment.
+    :raises OSError: ``source.json`` cannot be read.
+    :raises ValueError: ``source.json`` does not use the current format.
+    :return JsonObject | None: The record, or ``None`` before the first resolution wrote it.
+    """
+    path = tracking_root(experiment) / SOURCE_FILE
+    return read_record(path, schema_version=SOURCE_SCHEMA_VERSION) if path.exists() else None
 
 
 def resolved_source(experiment: Experiment) -> str:
@@ -927,10 +937,34 @@ def resolved_source(experiment: Experiment) -> str:
     :raises ValueError: The source record is malformed.
     :return str: The resolved experiment ID.
     """
-    record = read_record(
-        tracking_root(experiment) / SOURCE_FILE, schema_version=SOURCE_SCHEMA_VERSION
-    )
+    record = _read_source(experiment)
+    if record is None:
+        path = tracking_root(experiment) / SOURCE_FILE
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
     return json_text(record, "experiment_id")
+
+
+def target_recorded(experiment: Experiment) -> bool:
+    """Report whether the configured MLflow target is the one the tree's bound runs live in.
+
+    Searched runs and rebuilt records take the configured target, so a config naming another
+    one would stamp an earlier sweep's records with a target its runs are not in. A tree
+    without ``source.json`` has bound no run.
+
+    :param Experiment experiment: MLflow-backed experiment.
+    :raises OSError: ``source.json`` cannot be read.
+    :raises ValueError: ``source.json`` does not use the current format.
+    :return bool: Whether ``source.json`` is absent or records the configured target.
+    """
+    assert experiment.mlflow is not None
+    record = _read_source(experiment)
+    if record is None:
+        return True
+    recorded = record.get("source")
+    if not isinstance(recorded, dict):
+        path = tracking_root(experiment) / SOURCE_FILE
+        raise ValueError(f"MLflow tracking record {path} has no 'source' object.")
+    return recorded == experiment.mlflow.evidence_identity()
 
 
 def prepare_generation(

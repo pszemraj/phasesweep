@@ -20,7 +20,6 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     operator_step,
 )
-from phasesweep.formats import SOURCE_SCHEMA_VERSION
 from phasesweep.runtime.json import (
     JsonObject,
     json_object,
@@ -64,6 +63,7 @@ from phasesweep.tracking.session import (
     resolved_source,
     send_pending_text,
     summary_binding_path,
+    target_recorded,
     tracking_root,
     write_record,
 )
@@ -1284,28 +1284,6 @@ def _save_ended_summaries(
             _save_failure_summary(experiment, generation_id, *ended)
 
 
-def _target_recorded(experiment: Experiment) -> bool:
-    """Report whether the configured MLflow target is the one the tree's bound runs live in.
-
-    Searched runs and rebuilt records take the configured target, so a config naming another
-    one would stamp an earlier sweep's records with a target its runs are not in. A tree
-    without ``source.json`` has bound no run.
-
-    :param Experiment experiment: MLflow-backed experiment.
-    :raises OSError: ``source.json`` cannot be read.
-    :raises ValueError: ``source.json`` does not use the current format.
-    :return bool: Whether ``source.json`` is absent or records the configured target.
-    """
-    assert experiment.mlflow is not None
-    source = tracking_root(experiment) / SOURCE_FILE
-    if not source.exists():
-        return True
-    recorded = read_record(source, schema_version=SOURCE_SCHEMA_VERSION).get("source")
-    if not isinstance(recorded, dict):
-        raise ValueError(f"MLflow tracking record {source} has no 'source' object.")
-    return recorded == experiment.mlflow.evidence_identity()
-
-
 def _delivery_generations(experiment: Experiment, scope: str | None, skip: str | None) -> list[str]:
     """Name the generations in scope that may owe MLflow records, sorted by generation ID.
 
@@ -1464,7 +1442,7 @@ def _deliver_outstanding(
 
     assert experiment.mlflow is not None
     different = "Tracking delivery belongs to a different target or generation."
-    if not _target_recorded(experiment):
+    if not target_recorded(experiment):
         raise TrackingSyncRefusedError(different, remediation=ORIGINAL_TARGET_STEP)
     unresolved: dict[str, TrackingSyncRefusedError] = {}
     try:
@@ -1673,7 +1651,7 @@ def deliver_ended_generations(
     checked = not recovering and summary_binding_path(experiment, generation_id).is_file()
     errors: list[TrackingSyncRefusedError] = []
     try:
-        if not _target_recorded(experiment):
+        if not target_recorded(experiment):
             if _owed(experiment, skip):
                 log.warning(
                     "MLflow: records of earlier runs were neither saved nor sent: this config's "
