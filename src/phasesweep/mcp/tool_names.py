@@ -1,8 +1,4 @@
-"""MCP tool names: the identifiers agents call and the audit log records.
-
-The FastMCP adapter registers each tool under one of these names, and the
-launch and cancel implementations record the same name in their audit events.
-"""
+"""MCP tool names, as agents call them and the audit log records them."""
 
 from __future__ import annotations
 

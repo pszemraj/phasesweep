@@ -662,11 +662,9 @@ class WinnerPhasePayload(_ToolPayload):
 class GetRunResultsResult(_ToolPayload):
     """Structured output for get_run_results.
 
-    Every result-scoped field describes the represented generation under the
-    config that produced it: ``metric``, ``declared_phase_count``,
-    ``missing_phases``, and ``all_phases_have_winners`` are measured against
-    the historical phase plan, not the current one. ``result_context`` and
-    ``published_config_matches_current`` disclose which config that was.
+    metric, declared_phase_count, missing_phases and all_phases_have_winners follow the
+    phase plan of the config that produced the result, which result_context and
+    published_config_matches_current identify.
     """
 
     experiment_id: ExperimentId
