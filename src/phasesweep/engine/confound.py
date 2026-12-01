@@ -13,7 +13,7 @@ block selection, publication, or top-ups.
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Literal, NotRequired, TypeAlias, TypedDict, get_args
 
 import optuna
@@ -35,7 +35,7 @@ from phasesweep.evidence.models import (
     no_position_reason,
 )
 from phasesweep.formats import CONFOUND_SCHEMA_VERSION
-from phasesweep.runtime.json import finite_nonnegative
+from phasesweep.runtime.json import finite_nonnegative, json_path
 from phasesweep.runtime.terminal import objective_text, param_text, plural
 
 ConfoundVerdict = Literal["ok", "heterogeneous", "n/a"]
@@ -297,76 +297,36 @@ def _evaluation_point(
         return _not_checked(
             f"trial(s) {', '.join(unreadable)} have unreadable objective provenance"
         )
-    records = [(trial.number, provenance[trial.number]) for trial in ranked]
-    kinds = sorted({_extractor_kind(record) for _, record in records})
+    kinds = sorted({str(json_path(provenance[t.number], "extractor", "kind")) for t in ranked})
     if len(kinds) != 1 or kinds[0] not in POSITIONED_EXTRACTOR_KINDS:
-        # docs/runtime.md ("Confound verdicts") says which extractors record a position.
         return _not_checked(no_position_reason(kinds))
-    positions = [(number, _recorded_position(record)) for number, record in records]
-    axes = sorted({axis for _, (axis, _) in positions})
+    progress = {
+        trial.number: json_path(provenance[trial.number], "source", "evaluation", "progress")
+        for trial in ranked
+    }
+    axes = sorted({str(json_path(record, "axis")) for record in progress.values()})
     if len(axes) != 1:
         return _not_checked(f"ranked objectives declare different axes ({', '.join(axes)})")
-    located: list[tuple[int, int | float]] = []
+    by_value: dict[int | float, list[int]] = {}
     unknown: list[str] = []
-    for number, (_, value) in positions:
+    for number, record in progress.items():
+        value = finite_nonnegative(json_path(record, "value"))
         if value is None:
             unknown.append(str(number))
         else:
-            located.append((number, value))
+            by_value.setdefault(value, []).append(number)
     if unknown:
         return _not_checked(
             f"trial(s) {', '.join(unknown)} recorded no {axes[0]} position for their objective"
         )
-    values = _position_groups(located)
+    values: list[PositionGroup] = [
+        {"value": value, "trials": by_value[value]} for value in sorted(by_value)
+    ]
     flagged = values[0]["value"] < (1 - _POSITION_TOLERANCE) * values[-1]["value"]
     return {
         "verdict": "heterogeneous" if flagged else "ok",
         "detail": {"axis": axes[0], "values": values},
     }
-
-
-def _extractor_kind(record: Mapping[str, object]) -> str:
-    """Return the extractor kind a validated objective provenance record names.
-
-    :param Mapping[str, object] record: Validated objective provenance.
-    :raises ValueError: The record names no extractor kind, which validation rules out.
-    :return str: The kind.
-    """
-    extractor = record.get("extractor")
-    kind = extractor.get("kind") if isinstance(extractor, Mapping) else None
-    if not isinstance(kind, str):
-        raise ValueError("objective provenance names no extractor kind")
-    return kind
-
-
-def _recorded_position(record: Mapping[str, object]) -> tuple[str, int | float | None]:
-    """Return the evaluation axis and position a positioned objective recorded.
-
-    :param Mapping[str, object] record: Validated provenance of a positioned extractor kind.
-    :raises ValueError: The record has no evaluation axis, which validation rules out.
-    :return tuple[str, int | float | None]: The axis, and the position or ``None`` when the
-        reader could not locate one.
-    """
-    source = record.get("source")
-    evaluation = source.get("evaluation") if isinstance(source, Mapping) else None
-    progress = evaluation.get("progress") if isinstance(evaluation, Mapping) else None
-    axis = progress.get("axis") if isinstance(progress, Mapping) else None
-    if not isinstance(progress, Mapping) or not isinstance(axis, str):
-        raise ValueError("positioned objective provenance records no evaluation axis")
-    return axis, finite_nonnegative(progress.get("value"))
-
-
-def _position_groups(pairs: Iterable[tuple[int, int | float]]) -> list[PositionGroup]:
-    """Group trial numbers by the position each recorded, ordered by position.
-
-    :param Iterable[tuple[int, int | float]] pairs: ``(trial_number, position)`` pairs in
-        trial-number order.
-    :return list[PositionGroup]: ``[{"value": ..., "trials": [...]}, ...]``.
-    """
-    by_value: dict[int | float, list[int]] = {}
-    for number, value in pairs:
-        by_value.setdefault(value, []).append(number)
-    return [{"value": value, "trials": by_value[value]} for value in sorted(by_value)]
 
 
 def _survivorship(
