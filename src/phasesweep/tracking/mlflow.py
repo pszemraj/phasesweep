@@ -618,6 +618,11 @@ def _find(client: _SdkClient, request: FindRequest) -> FindResult:
         time.sleep(min(request["settings"]["poll_seconds"], max(0, stop - time.monotonic())))
 
 
+#: How a capture error opens: for the attempt's own run, and for a rerun read from an earlier one.
+_RUN_FINISHED = "MLflow run finished"
+_NO_RUN_BOUND = "The rerun bound no MLflow run"
+
+
 def _finished_without(
     data: _SdkRunData,
     *,
@@ -625,6 +630,7 @@ def _finished_without(
     params: Iterable[str],
     tags: Iterable[str],
     earlier: tuple[Iterable[str], Iterable[str], Iterable[str]],
+    borrowed: bool = False,
 ) -> str | None:
     """Name the required metrics, params and tags a finished run lacks, and the keys it has.
 
@@ -634,6 +640,8 @@ def _finished_without(
     :param Iterable[str] tags: Required tag names.
     :param tuple[Iterable[str], Iterable[str], Iterable[str]] earlier: Metric, param and tag
         keys the trial's earlier runs logged, which count as present.
+    :param bool borrowed: Whether ``data`` is an earlier run standing in for a rerun that bound
+        none, defaults to False.
     :return str | None: The failure text, or ``None`` when the run has everything required.
     """
     lacking: list[str] = []
@@ -649,7 +657,8 @@ def _finished_without(
             available.append(f"{kind} keys: {sorted(present)!r}")
     if not lacking:
         return None
-    return f"MLflow run finished without {', '.join(lacking)}; available {'; '.join(available)}."
+    subject = f"{_NO_RUN_BOUND}, and its trial's earlier runs are" if borrowed else _RUN_FINISHED
+    return f"{subject} without {', '.join(lacking)}; available {'; '.join(available)}."
 
 
 def _trainer_metrics(data: _SdkRunData) -> list[str]:
@@ -773,6 +782,7 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 params=gate_params,
                 tags=gate_tags,
                 earlier=(earlier_metrics, params, tags),
+                borrowed=borrowed,
             )
             if lacking is not None:
                 if objective_key not in earlier_metrics.union(run.data.metrics):
@@ -783,9 +793,14 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 # A trainer that logged metrics ran and did not report the objective, so an
                 # earlier run's point is not its result; only a run that logged nothing
                 # skipped finished training.
+                subject = (
+                    f"{_NO_RUN_BOUND}, and its trial's newest earlier run is"
+                    if borrowed
+                    else _RUN_FINISHED
+                )
                 raise ObjectiveMissingError(
-                    f"MLflow run finished without metric {objective_key!r} though its trainer "
-                    f"logged {', '.join(logged)}, so its trial's earlier runs do not score it."
+                    f"{subject} without metric {objective_key!r} though its trainer logged "
+                    f"{', '.join(logged)}, so its trial's earlier runs do not score it."
                 )
             observations: dict[str, Observation] = {}
             for key in keys:
@@ -816,9 +831,9 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                         )
                         if (borrowed or not history) and missing:
                             rerun = (
-                                "The rerun bound no MLflow run"
+                                _NO_RUN_BOUND
                                 if borrowed
-                                else f"MLflow run finished without metric {key!r}"
+                                else f"{_RUN_FINISHED} without metric {key!r}"
                             )
                             raise ObjectiveMissingError(
                                 f"{rerun}, and its trial's earlier runs lack the selected "

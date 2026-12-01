@@ -200,6 +200,23 @@ def test_a_trainer_owned_rerun_without_the_point_anywhere_leaves_nothing_to_scor
     assert type(raised.value) is ExtractorError
 
 
+def test_a_rerun_that_bound_no_run_says_so_when_its_earlier_runs_lack_a_required_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A trainer-owned rerun that bound no run, read from an earlier run without a gate's metric, fails naming the rerun and its earlier runs, not a finished run of its own."""
+    gate = MlflowRequiredGate(type="mlflow_required", metrics=["absent"])
+    _, ctx = _rerun(
+        tmp_path, monkeypatch, earlier_steps=[(100, 0.25)], run_mode="trainer", gate=gate
+    )
+    directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
+    (directory / session.BINDING_FILE).unlink()
+    expected = (
+        "The rerun bound no MLflow run, and its trial's earlier runs are without metric 'absent'"
+    )
+    with pytest.raises(ExtractorError, match=expected):
+        run_extractor(ctx, _OBJECTIVE)
+
+
 @pytest.mark.parametrize("empty_newer", [False, True], ids=["one_run", "newer_empty_run"])
 def test_a_trainer_owned_rerun_that_never_bound_a_run_is_scored_from_its_earlier_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_newer: bool
