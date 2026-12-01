@@ -18,7 +18,6 @@ import pytest
 import yaml
 
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.common import StrictJsonScalar
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import (
@@ -115,6 +114,7 @@ from tests.conftest import (
     FAKE_TRAIN_METRIC,
     addressed_phase_study,
     bounded_metric,
+    cli_refusal_text,
     copy_fake_train,
     make_experiment,
     make_trial_context,
@@ -1387,7 +1387,7 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     # A preview cannot confirm cleanup, so it names the recovery that retires the abort.
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as previewed:
         run_experiment(_exp(2), dry_run=True)
-    message = _operational_error_text(previewed.value)
+    message = cli_refusal_text(previewed.value)
     assert "cleanup could not be confirmed" in message
     assert "First confirm the cleanup:" in message
     assert "phasesweep run" in message and "phasesweep mcp recover-run" in message
@@ -1396,7 +1396,7 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     # and asks only for the cleanup that target still waits on.
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as raised:
         run_experiment(_exp(3), dry_run=True)
-    message = _operational_error_text(raised.value)
+    message = cli_refusal_text(raised.value)
     assert "First confirm the cleanup:" in message
     assert "phasesweep mcp recover-run" in message
     assert "Then n_trials=3 retires the abort." in message
@@ -1419,8 +1419,8 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     # Once the preflight has confirmed cleanup, only the target is left to raise.
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as confirmed:
         run_experiment(_exp(2))
-    assert "phases[p].n_trials above 2" in _operational_error_text(confirmed.value)
-    assert "mcp recover-run" not in _operational_error_text(confirmed.value)
+    assert "phases[p].n_trials above 2" in cli_refusal_text(confirmed.value)
+    assert "mcp recover-run" not in cli_refusal_text(confirmed.value)
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(_exp(3))
 

@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Constraint, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
@@ -17,7 +16,7 @@ from phasesweep.engine.read import _read_generation_selection, read_result
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.errors import OperatorAction
 from phasesweep.evidence.models import LogRegexExtractor, RequiredFileGate
-from tests.conftest import after_banner, invoke_cli_boundary, make_experiment
+from tests.conftest import after_banner, cli_refusal_text, invoke_cli_boundary, make_experiment
 from tests.experiments import phase_payload, write_experiment
 
 
@@ -97,7 +96,7 @@ def test_from_phase_into_a_workdir_without_results_refuses_before_creating_it(
     with pytest.raises(ResumeWinnerMissingError) as refused:
         run_experiment(_chained_experiment(workdir), from_phase="child")
 
-    message = _operational_error_text(refused.value)
+    message = cli_refusal_text(refused.value)
     assert "Winner file missing for phase 'parent'" in message
     assert "no generation has been published" in message
     assert message.endswith("fix: Run without --from-phase so the earlier phases run first.")
@@ -115,7 +114,7 @@ def test_from_phase_without_publication_in_memory_does_not_promise_reused_trials
     with pytest.raises(ResumeWinnerMissingError) as refused:
         run_experiment(experiment, from_phase="child")
 
-    message = _operational_error_text(refused.value)
+    message = cli_refusal_text(refused.value)
     assert "Winner file missing for phase 'parent'" in message
     assert "earlier phases run first" not in message
     assert message.endswith("fix: Run without --from-phase to start every phase again.")
@@ -136,7 +135,7 @@ def test_from_phase_after_a_changed_parent_names_the_step_its_storage_allows(
     with pytest.raises(StudyFingerprintMismatchError) as refused:
         run_experiment(changed, from_phase="child")
 
-    message = _operational_error_text(refused.value)
+    message = cli_refusal_text(refused.value)
     assert "was produced by a different config" in message
     assert "Re-run phase" not in message
     assert refused.value.action is OperatorAction.FIX_CONFIG
@@ -170,7 +169,7 @@ def test_from_phase_names_the_skipped_phase_to_reread(
     for dry_run in (True, False):
         with pytest.raises(StudyFingerprintMismatchError) as refused:
             run_experiment(changed, from_phase="child", dry_run=dry_run)
-        message = _operational_error_text(refused.value)
+        message = cli_refusal_text(refused.value)
         if training_changed:
             assert "was produced by a different config" in message
             assert "Restore the config that produced the winner" in message
@@ -205,7 +204,7 @@ def test_from_phase_restores_every_reading_setting_before_naming_a_reread(
     for dry_run in (True, False):
         with pytest.raises(StudyFingerprintMismatchError) as refused:
             run_experiment(changed, from_phase="child", dry_run=dry_run)
-        message = _operational_error_text(refused.value)
+        message = cli_refusal_text(refused.value)
         assert "Skipped phase 'parent' was selected under different reading settings." in message
         assert "Run with `--from-phase parent` to re-read the phase's kept trials." in message
 
@@ -221,7 +220,7 @@ def test_from_phase_names_the_phase_a_published_generation_lacks(tmp_path: Path)
     with pytest.raises(ResumeWinnerMissingError) as refused:
         run_experiment(_chained_experiment(workdir), from_phase="child")
 
-    message = _operational_error_text(refused.value)
+    message = cli_refusal_text(refused.value)
     assert "Winner file missing for phase 'parent'" in message
     assert "holds no winner for it" in message
     assert "Run without --from-phase so the earlier phases run first" in message
@@ -334,7 +333,7 @@ def test_from_phase_refusal_explains_an_inspectable_unpublished_predecessor(
         run_experiment(experiment, from_phase="child")
 
     error = refused.value
-    message = _operational_error_text(error)
+    message = cli_refusal_text(error)
     assert "Winner file missing for phase 'parent'" in message
     if has_publication:
         assert (

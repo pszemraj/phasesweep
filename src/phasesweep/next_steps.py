@@ -21,7 +21,9 @@ from phasesweep.engine.paths import (
     _generation_summary_path,
     _trials_csv_path,
 )
+from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.run import TerminalReport
+from phasesweep.errors import PhaseSweepError, operator_step
 from phasesweep.run_report import Summary, nothing_to_run, summary
 from phasesweep.runtime.terminal import (
     command_line,
@@ -30,6 +32,7 @@ from phasesweep.runtime.terminal import (
     plural,
     terminal_width,
     wrap,
+    wrap_labeled,
 )
 
 
@@ -46,6 +49,35 @@ def config_command(
     """
     assignments = (part for item in settings for part in ("--set", item))
     return command_line(subcommand, path_word(config_path), *assignments, *options)
+
+
+def refusal_lines(
+    refusal: PhaseSweepError,
+    width: int | None,
+    *,
+    label: str = "",
+    indent: str = "",
+    rerun: str | None = None,
+) -> list[str]:
+    """Draw a refusal, its ``fix:`` step and the commands the step sets off, which stay whole.
+
+    :param PhaseSweepError refusal: The refusal or notice.
+    :param int | None width: Columns to wrap the prose to, or None for one line per sentence.
+    :param str label: Text before the diagnosis, such as ``phasesweep:``, defaults to none.
+    :param str indent: Prefix of every line, defaults to none.
+    :param str | None rerun: The run command a pending re-read asks for, defaults to None.
+    :return list[str]: The lines.
+    """
+    step, *commands = operator_step(refusal).split("\n")
+    if isinstance(refusal, PendingRereadNotice) and rerun is not None:
+        commands.append(rerun)
+    if width is None:
+        prose = [*f"{label}{' ' if label else ''}{refusal}".splitlines(), f"fix: {step}"]
+    else:
+        room = width - len(indent)
+        diagnosis = wrap_labeled(label, str(refusal), room) if label else wrap(str(refusal), room)
+        prose = [*diagnosis, *wrap_labeled("fix:", step, room)]
+    return [indent + line for line in (*prose, *commands)]
 
 
 def stopped_text(command: str, *, step: str, done: str = "") -> str:

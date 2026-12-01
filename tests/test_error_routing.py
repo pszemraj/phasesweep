@@ -23,7 +23,6 @@ import pytest
 
 import phasesweep
 import phasesweep.engine.ledger as engine_ledger
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine import fingerprints, guards, study_policy, trial
@@ -103,6 +102,7 @@ from phasesweep.runtime.reaper import (
 )
 from phasesweep.tracking.mlflow import require_mlflow_sdk
 from tests.conftest import (
+    cli_refusal_text,
     make_experiment,
     patch_published_trial_read_failure,
     phase_study,
@@ -294,7 +294,7 @@ def test_collected_refusals_carry_the_remediation_they_share():
 
     assert aggregate.remediation == step
     assert aggregate.action is OperatorAction.FIX_CONFIG
-    assert _operational_error_text(aggregate).endswith(f"\nfix: {step}")
+    assert cli_refusal_text(aggregate).endswith(f"\nfix: {step}")
 
 
 def test_collected_refusals_list_each_distinct_remediation_once_in_order():
@@ -326,7 +326,7 @@ def test_collected_refusals_without_any_remediation_keep_the_action_step():
     aggregate = _collected(TrialTargetRefusedError("phase a"), TrialTargetRefusedError("phase b"))
 
     assert aggregate.remediation is None
-    assert _operational_error_text(aggregate).endswith(
+    assert cli_refusal_text(aggregate).endswith(
         "\nfix: correct the experiment configuration or the environment it runs in."
     )
 
@@ -888,7 +888,7 @@ def test_unusable_attempt_entry_gets_the_process_check_and_the_deletion(
     ) in error.remediation
     assert error.remediation.endswith("delete the entry file.")
     assert error.remediation not in str(error)
-    assert _operational_error_text(error).endswith(f"\nfix: {error.remediation}")
+    assert cli_refusal_text(error).endswith(f"\nfix: {error.remediation}")
 
 
 def _fd_listing_fails(monkeypatch: pytest.MonkeyPatch) -> None:

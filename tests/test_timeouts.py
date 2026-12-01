@@ -13,7 +13,6 @@ import pytest
 from pydantic import ValidationError
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import WinnerIntegrityError, phase_timeout
@@ -35,6 +34,7 @@ from tests.conftest import (
     addressed_phase_study,
     announce_start,
     bounded_metric,
+    cli_refusal_text,
     cut_trial_at_phase_deadline,
     killed_while_training,
     make_experiment,
@@ -1100,7 +1100,7 @@ def test_a_per_trial_timeout_abort_advises_the_raised_timeout_that_continues_the
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(2, 0.5)])
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(short)
-    message = _operational_error_text(aborted.value)
+    message = cli_refusal_text(aborted.value)
     assert (
         "Raise phases[p].timeout_seconds_per_trial for the timed-out trials and fix any other "
         "cause, then raise phases[p].n_trials"

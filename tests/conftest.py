@@ -63,6 +63,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import _recorded_outcome_sequence
 from phasesweep.engine.trial import EnvironmentIdentity, ExecutedTrial
+from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import (
     JsonEnvelopeExtractor,
@@ -79,6 +80,7 @@ from phasesweep.formats import (
     STUDY_SCHEMA_VERSION,
     TRIAL_OUTCOME_SCHEMA_VERSION,
 )
+from phasesweep.next_steps import refusal_lines
 from phasesweep.runtime.files import file_url_path
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.process import ProcessResult
@@ -1012,6 +1014,11 @@ def assert_invalid_experiment_yaml(tmp_path: Path, body: str, match: str) -> Non
 def after_banner(console: str) -> str:
     """Return what a live ``phasesweep run`` printed after its banner, which ends at a blank line."""
     return console.split("\n\n", 2)[2]
+
+
+def cli_refusal_text(refusal: PhaseSweepError) -> str:
+    """Return a refusal as the CLI prints it redirected, without the ``phasesweep:`` label."""
+    return "\n".join(refusal_lines(refusal, None))
 
 
 def invoke_cli_boundary(argv: list[str], monkeypatch: pytest.MonkeyPatch) -> int:

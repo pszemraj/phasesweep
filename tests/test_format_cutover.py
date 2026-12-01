@@ -19,7 +19,6 @@ import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine import ledger as engine_ledger
@@ -66,6 +65,7 @@ from phasesweep.mcp.recovery import (
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_handler_scope
 from tests.conftest import (
     JOURNAL_CREATE_STUDY,
+    cli_refusal_text,
     invoke_cli_boundary,
     make_experiment,
     mark_current_format,
@@ -1094,7 +1094,7 @@ def test_repair_never_truncates_under_or_releases_a_lock_another_process_took_ov
         with pytest.raises(IncompleteJournalRecordError, match="removed or replaced") as excinfo:
             repair_incomplete_journal_record(validate_ledger(materialized.experiment))
         assert excinfo.value.action == OperatorAction.RETRY
-        rendered = _operational_error_text(excinfo.value)
+        rendered = cli_refusal_text(excinfo.value)
         assert "fix: retry once the reported blocker clears." in rendered
         assert "start a new run" not in rendered
         assert journal.read_bytes() == (damaged if taken_over == "before truncation" else complete)

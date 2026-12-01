@@ -89,7 +89,6 @@ from phasesweep.errors import (
     STORAGE_NULL_KEEPS_NOTHING,
     OperatorAction,
     PhaseSweepError,
-    operator_step,
     phase_names,
 )
 from phasesweep.mcp.errors import CatalogError
@@ -107,6 +106,7 @@ from phasesweep.next_steps import (
     config_command,
     echo_sync_step,
     output_stamps,
+    refusal_lines,
     stopped_text,
     sync_stopped_text,
     unsaved_tracking_comment,
@@ -223,49 +223,6 @@ def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[None]:
 @click.version_option(package_name="phasesweep")
 def cli() -> None:
     """Run the phasesweep command line interface."""
-
-
-def _operational_error_text(exc: PhaseSweepError) -> str:
-    """Format an operational diagnosis followed by its operator step.
-
-    :param PhaseSweepError exc: Operational failure to render.
-    :return str: Diagnostic followed by its operator step.
-    """
-    return f"{exc}\nfix: {operator_step(exc)}"
-
-
-def _refusal_exit(exc: PhaseSweepError) -> int:
-    """Choose the exit status of a refusal from its routed action.
-
-    :param PhaseSweepError exc: Operational failure being reported.
-    :return int: ``_RETRY_EXIT`` when rerunning the same command later can succeed with no
-        operator change, otherwise ``_FAILURE_EXIT``.
-    """
-    return _RETRY_EXIT if exc.action is OperatorAction.RETRY else _FAILURE_EXIT
-
-
-def _print_operational_error(exc: PhaseSweepError) -> None:
-    """Write ``phasesweep: <diagnosis>`` and its ``fix:`` step to stderr.
-
-    On a terminal each wraps at word boundaries to the width with its text hanging under the
-    label. Redirected, each stays one logical line: scripts and agents match on these sentences,
-    and a refusal may have no ``run.log`` copy to read them from. A line the step sets off after
-    its sentence is a command to paste, so it prints whole and flush left either way.
-
-    :param PhaseSweepError exc: Operational failure to report.
-    """
-    stream = sys.stderr
-    if not stream.isatty():
-        click.echo(f"phasesweep: {_operational_error_text(exc)}", err=True)
-        return
-    width = terminal_width(stream)
-    step, *commands = operator_step(exc).split("\n")
-    lines = [
-        *wrap_labeled("phasesweep:", str(exc), width),
-        *wrap_labeled("fix:", step, width),
-        *commands,
-    ]
-    click.echo("\n".join(lines), err=True)
 
 
 class _StandardStreamFile(io.FileIO):
@@ -404,8 +361,10 @@ def _error_boundary() -> None:
         click.echo(f"phasesweep: {exc}", err=True)
         sys.exit(_USAGE_EXIT)
     except PhaseSweepError as exc:
-        _print_operational_error(exc)
-        sys.exit(_refusal_exit(exc))
+        # Redirected output keeps each sentence on one line for the scripts that match on it.
+        width = terminal_width(sys.stderr) if sys.stderr.isatty() else None
+        click.echo("\n".join(refusal_lines(exc, width, label="phasesweep:")), err=True)
+        sys.exit(_RETRY_EXIT if exc.action is OperatorAction.RETRY else _FAILURE_EXIT)
     except OSError as exc:
         click.echo(f"phasesweep: operational error: {exc}", err=True)
         sys.exit(_FAILURE_EXIT)
@@ -1246,15 +1205,6 @@ _RUN_ACTIVE_COMMENT = (
 )
 
 
-def _is_settled_by_a_run(refusal: PhaseRefusal | None) -> bool:
-    """Say whether a status notice only asks for a run, which the active run is.
-
-    :param PhaseRefusal | None refusal: A phase's refusal or notice from status.
-    :return bool: Whether it is a pending parent or re-read notice.
-    """
-    return isinstance(refusal, (PendingParentNotice, PendingRereadNotice))
-
-
 @cli.command(
     context_settings=CONTEXT_SETTINGS,
     help=(
@@ -1301,29 +1251,38 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
     config = _command_config(config_path, settings=settings)
     require_study(config)
     run_command = config_command("run", config_path, settings)
+    # One probe serves every comment: flock cannot test a lock without taking it.
     active = _status_run_is_active(config)
     # A live run's own summary run has no record until its closeout, so only an idle read asks.
     unsaved = unsaved_tracking_comment(config, config_path, settings) if active is False else None
     if show_trials:
         tables = read_trial_tables(config, latest=True)
-        width = terminal_width(sys.stdout)
         running = tables.unsettled_trials
-        if active:
-            click.echo(_RUN_ACTIVE_COMMENT)
-            tables = replace(
-                tables,
-                phases=tuple(
-                    replace(table, refusal=None) if _is_settled_by_a_run(table.refusal) else table
-                    for table in tables.phases
-                ),
-            )
-        elif running and active is False:
-            click.echo(unsettled_running_comment(running, run_command, width))
-        if unsaved:
-            click.echo(unsaved)
+    else:
+        inspection = inspect_status(config, validate_ledger(config), run_active=active is not False)
+        running = inspection.unsettled_trials
+
+    def kept(refusal: PhaseRefusal | None) -> PhaseRefusal | None:
+        """Drop a notice that only asks for a run while a run is active.
+
+        :param PhaseRefusal | None refusal: A phase's refusal or notice.
+        :return PhaseRefusal | None: The refusal, or None when the active run settles it.
+        """
+        asks_for_run = isinstance(refusal, (PendingParentNotice, PendingRereadNotice))
+        return None if active and asks_for_run else refusal
+
+    width = terminal_width(sys.stdout)
+    if active:
+        click.echo(_RUN_ACTIVE_COMMENT)
+    elif running and active is False:
+        click.echo(unsettled_running_comment(running, run_command, width if show_trials else None))
+    if unsaved:
+        click.echo(unsaved)
+    if show_trials:
+        phases = tuple(replace(table, refusal=kept(table.refusal)) for table in tables.phases)
         click.echo(
             render_trial_tables(
-                tables,
+                replace(tables, phases=phases),
                 config,
                 csv_root=None if config.persistent else _experiment_dir(config),
                 width=width,
@@ -1338,44 +1297,26 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
             _experiment_dir(config),
         )
         return
-    ledger = validate_ledger(config)
-    inspection = inspect_status(config, ledger, run_active=active is not False)
     payload = inspection.payload
-    phases = payload.get("phases")
+    phases_payload = payload.get("phases")
     phase_payloads = (
-        [phase for phase in phases if isinstance(phase, dict)] if isinstance(phases, list) else []
+        [phase for phase in phases_payload if isinstance(phase, dict)]
+        if isinstance(phases_payload, list)
+        else []
     )
-    running = inspection.unsettled_trials
     retained = any(
         phase.get("winner") is not None and phase.get("winner_is_published") is False
         for phase in phase_payloads
     )
-    # One probe serves every comment: flock cannot test a lock without taking it.
-    suggest_resume = active is False
-    if active:
-        click.echo(_RUN_ACTIVE_COMMENT)
-    elif running and suggest_resume:
-        click.echo(unsettled_running_comment(running, run_command))
-    if unsaved:
-        click.echo(unsaved)
-    # A recorded refusal needs no idle probe: it holds whether or not a run is active, unless
-    # it only asks for the run that is active.
-    refusals = {
-        name: refusal
-        for name, refusal in inspection.refusals.items()
-        if not (active and _is_settled_by_a_run(refusal))
-    }
-    for refusal in refusals.values():
-        for line in _operational_error_text(refusal).splitlines():
-            click.echo(f"# {line}")
-        if isinstance(refusal, PendingRereadNotice):
-            _render_phase_comment(run_command, prefix="# ")
+    refusals = [refusal for refusal in map(kept, inspection.refusals.values()) if refusal]
+    for refusal in refusals:
+        click.echo("\n".join(refusal_lines(refusal, None, indent="# ", rerun=run_command)))
     for phase_name, pruned in inspection.pruned.items():
         click.echo(f"# {phase_name}: {pruned_trials_note(pruned)}")
     trial_data_available = not config.persistent or all(
         phase.get("trial_data_available") is True for phase in phase_payloads
     )
-    if retained and suggest_resume and not refusals and trial_data_available:
+    if retained and active is False and not refusals and trial_data_available:
         step = unpublished_winner_step(config, inspection.studies)
         click.echo(
             f"# Winner retained but not published{'.' if step.cause is None else f'; {step.cause}'}"

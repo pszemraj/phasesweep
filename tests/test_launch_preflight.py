@@ -19,7 +19,6 @@ import pytest
 from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
@@ -34,6 +33,7 @@ from phasesweep.engine.study_policy import (
 from phasesweep.engine.trial import _environment_identity, _missing_trainer_cwd
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from tests.conftest import (
+    cli_refusal_text,
     make_experiment,
     phase_trials,
     study_with_stamped_environment,
@@ -305,7 +305,7 @@ def test_resume_reports_an_experiment_wide_refusal_once_with_its_fix(tmp_path: P
         assert "multiple unsafe studies" not in str(error)
         assert error.action is OperatorAction.FIX_CONFIG
         assert error.remediation is not None
-        assert _operational_error_text(error).endswith(f"\nfix: {error.remediation}")
+        assert cli_refusal_text(error).endswith(f"\nfix: {error.remediation}")
     assert len(phase_trials(experiment, "a")) == len(phase_trials(experiment, "b")) == 1
 
 

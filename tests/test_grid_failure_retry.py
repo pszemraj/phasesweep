@@ -13,7 +13,6 @@ import pytest
 
 import phasesweep.engine.phase as phase_ops
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import TrialTargetRefusedError
@@ -29,6 +28,7 @@ from phasesweep.errors import REJUDGE_BOUNDS_STEP
 from phasesweep.evidence.models import LogRegexExtractor
 from tests.conftest import (
     assert_advises_target,
+    cli_refusal_text,
     invoke_cli_boundary,
     make_experiment,
     phase_study,
@@ -232,11 +232,11 @@ def test_failed_grid_names_the_target_that_retries_every_failed_cell(
     original = _grid(tmp_path, trainer, 2, repeats=repeats)
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(original)
-    messages = [_operational_error_text(aborted.value)]
+    messages = [cli_refusal_text(aborted.value)]
     for dry_run in (False, True):
         with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
             run_experiment(original, dry_run=dry_run)
-        messages.append(_operational_error_text(refused.value))
+        messages.append(cli_refusal_text(refused.value))
     for message in messages:
         assert_advises_target(message, 2, 4, "retry its 2 failed cells")
         # No cell is unrun, so a higher failure limit would schedule nothing.
@@ -319,7 +319,7 @@ def test_aborted_grid_names_the_cells_it_never_reached(tmp_path: Path) -> None:
     assert [trial.state.name for trial in phase_trials(original)] == ["FAIL", "FAIL"]
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
         run_experiment(original)
-    for message in (_operational_error_text(aborted.value), _operational_error_text(refused.value)):
+    for message in (cli_refusal_text(aborted.value), cli_refusal_text(refused.value)):
         assert_advises_target(
             message, 4, 6, "retry its 2 failed cells and run its 2 remaining cells"
         )
@@ -343,11 +343,11 @@ def test_fully_measured_infeasible_grid_says_nothing_can_continue(tmp_path: Path
     original = _grid(tmp_path, trainer, 2, metric=bounded)
     with pytest.raises(NoFeasibleTrialError, match="2 consecutive failed/infeasible") as aborted:
         run_experiment(original)
-    messages = [_operational_error_text(aborted.value)]
+    messages = [cli_refusal_text(aborted.value)]
     for dry_run in (False, True):
         with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
             run_experiment(original, dry_run=dry_run)
-        messages.append(_operational_error_text(refused.value))
+        messages.append(cli_refusal_text(refused.value))
     for message in messages:
         assert "Every cell was measured and none is feasible" in message
         assert "change the search space or bounds" in message
@@ -492,7 +492,7 @@ def test_failure_streak_refusal_names_the_grid_retry_target(tmp_path: Path) -> N
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(original)
     refused = _replayed_streak_refusal(original)
-    message = _operational_error_text(refused)
+    message = cli_refusal_text(refused)
     assert "has 2 consecutive failed/infeasible trials" in message
     assert "meets max_consecutive_failures=2" in message
     assert_advises_target(message, 4, 6, "retry its 2 failed cells and run its 2 remaining cells")
@@ -519,7 +519,7 @@ def test_infeasible_streak_advice_says_a_bounds_change_rejudges_the_trials(
         run_experiment(original)
     at_limit = _replayed_streak_refusal(original)
 
-    for message in map(_operational_error_text, (aborted.value, refused.value, at_limit)):
+    for message in map(cli_refusal_text, (aborted.value, refused.value, at_limit)):
         _assert_advises_limit(message, 2, 2)
         assert message.index("outside the metric bounds or constraints.") < message.index(
             REJUDGE_BOUNDS_STEP
@@ -544,7 +544,7 @@ def test_failed_streak_abort_points_at_the_logs_even_when_an_infeasible_trial_is
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(original)
     assert [trial.state.name for trial in phase_trials(original)] == ["FAIL", "COMPLETE"]
-    message = _operational_error_text(aborted.value)
+    message = cli_refusal_text(aborted.value)
     assert " for stderr logs." in message
     assert "completed outside the metric bounds" not in message
     assert "Fix the cause, then raise phases[p].n_trials from 4 to 5" in message
@@ -565,7 +565,7 @@ def test_sampling_phase_asks_for_a_higher_target_without_a_retry_rule(tmp_path: 
         run_experiment(experiment)
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
         run_experiment(experiment)
-    for message in (_operational_error_text(aborted.value), _operational_error_text(refused.value)):
+    for message in (cli_refusal_text(aborted.value), cli_refusal_text(refused.value)):
         assert "phases[p].n_trials above 2" in message
         # Both trials are spent, so a higher limit would schedule nothing.
         assert "max_consecutive_failures above" not in message
@@ -588,7 +588,7 @@ def test_infeasible_sampling_streak_offers_the_raised_target_under_unchanged_lim
     )
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(experiment)
-    message = _operational_error_text(aborted.value)
+    message = cli_refusal_text(aborted.value)
     assert "Otherwise, raise phases[p].n_trials above 2" in message
     assert "Fix the cause" not in message
     assert message.index(REJUDGE_BOUNDS_STEP) < message.index("Otherwise, raise")

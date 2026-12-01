@@ -13,7 +13,7 @@ import yaml
 from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text, cli
+from phasesweep.cli import cli
 from phasesweep.config.models import Experiment
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import StudySchemaMismatchError, TrialTargetRefusedError
@@ -40,6 +40,7 @@ from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
+    cli_refusal_text,
     invoke_cli_boundary,
     make_experiment,
     phase_study,
@@ -202,8 +203,8 @@ def test_evidence_pending_preview_routes_to_resume(
         "Run `phasesweep run` with the same config, without --dry-run, to recover the pending "
         "trial of `p`."
     )
-    assert "correct the experiment configuration" not in _operational_error_text(error)
-    assert _operational_error_text(error).count(advice) == 1
+    assert "correct the experiment configuration" not in cli_refusal_text(error)
+    assert cli_refusal_text(error).count(advice) == 1
     failure = mcp_failures.terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
@@ -501,7 +502,7 @@ def test_raised_failure_limit_retires_a_streak_abort_while_trials_remain(tmp_pat
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(initial)
     assert [trial.state.name for trial in phase_study(initial).trials] == ["FAIL", "FAIL"]
-    message = _operational_error_text(aborted.value)
+    message = cli_refusal_text(aborted.value)
     assert "phases[p].n_trials above 4" in message
     assert "max_consecutive_failures above" not in message
 
@@ -539,11 +540,11 @@ def test_raised_failure_limit_leaves_an_abort_with_no_trials_left(tmp_path: Path
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(initial)
 
-    refusals = [_operational_error_text(aborted.value)]
+    refusals = [cli_refusal_text(aborted.value)]
     for dry_run in (True, False):
         with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
             run_experiment(_with_limit(initial, 5), dry_run=dry_run)
-        refusals.append(_operational_error_text(refused.value))
+        refusals.append(cli_refusal_text(refused.value))
     for message in refusals:
         assert "phases[p].n_trials above 2" in message
         assert "max_consecutive_failures above" not in message
@@ -585,7 +586,7 @@ def test_status_prints_the_refusal_the_next_run_prints(tmp_path: Path, kind: str
         experiment = experiment.model_copy(update={"phases": [phase]})
     with pytest.raises(PhaseAbortRefusedError) as refused:
         run_experiment(experiment)
-    expected = _operational_error_text(refused.value).splitlines()
+    expected = cli_refusal_text(refused.value).splitlines()
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
 
     shown = CliRunner().invoke(cli, ["status", str(config)])
@@ -662,7 +663,7 @@ def test_aborted_phase_headline_states_the_recorded_cause_of_a_fatal_abort(
     with pytest.raises(NoFeasibleTrialError) as aborted:
         phase_module._finish_phase(run, phase_fingerprint="unused")
 
-    message = _operational_error_text(aborted.value)
+    message = cli_refusal_text(aborted.value)
     assert "Phase 'p' aborted: RuntimeError: simulated objective defect" in message
     assert "consecutive" not in message
     assert "phases[p].n_trials above 3" in message
@@ -685,7 +686,7 @@ def test_fatal_abort_of_a_grid_advises_the_retry_target_without_a_failure_count(
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
         run_experiment(experiment)
 
-    message = _operational_error_text(refused.value)
+    message = cli_refusal_text(refused.value)
     assert "phases[p].n_trials from 3 to 4" in message
     assert "retry its 1 failed cell and run its 2 remaining cells" in message
     assert "failure count" not in message
@@ -705,7 +706,7 @@ def test_raised_failure_limit_does_not_retire_a_fatal_abort(
     for dry_run in (True, False):
         with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
             run_experiment(roomy, dry_run=dry_run)
-        refusals.append(_operational_error_text(refused.value))
+        refusals.append(cli_refusal_text(refused.value))
     for message in refusals:
         assert "simulated objective defect" in message
         assert "phases[p].n_trials above 3" in message

@@ -10,7 +10,6 @@ import optuna
 import pytest
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.artifact_roots import (
@@ -38,7 +37,7 @@ from phasesweep.errors import (
     NEW_STUDY_STEP,
     OperatorAction,
 )
-from tests.conftest import fingerprint_refusal, make_experiment
+from tests.conftest import cli_refusal_text, fingerprint_refusal, make_experiment
 from tests.experiments import (
     anchored_phase,
     phase_payload,
@@ -154,7 +153,7 @@ def test_refusal_names_the_trainer_cwd_when_the_same_config_runs_from_another_di
     with pytest.raises(StudyFingerprintMismatchError, match="different config") as caught:
         run_experiment(load_experiment(config))
 
-    message = _operational_error_text(caught.value)
+    message = cli_refusal_text(caught.value)
     # No ";" before the closing quote: the invocation directory is the only change.
     assert re.search(r'Changed: execution\.cwd: [^;]*first" -> [^;]*second"\.\nfix:', message)
     assert str(caught.value) == str(caught.value).rstrip()
@@ -228,7 +227,7 @@ def test_refusal_leads_with_restoring_the_recorded_value_it_shows() -> None:
     assert 'Changed: provenance.revision: "toy-v1" -> "toy-v2".' in str(error)
     assert str(error) == str(error).rstrip()
     assert error.remediation == f"Restore the recorded value(s), or {FRESH_STUDY}."
-    assert _operational_error_text(error).endswith(error.remediation)
+    assert cli_refusal_text(error).endswith(error.remediation)
     assert error.action is OperatorAction.FRESH_NAMESPACE
 
 

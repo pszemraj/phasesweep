@@ -23,9 +23,8 @@ from phasesweep.engine.read import (
     TrialTable,
     TrialTables,
 )
-from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.state import OBSERVED_PREFIX
-from phasesweep.errors import operator_step
+from phasesweep.next_steps import refusal_lines
 from phasesweep.run_report import INTERRUPTED_LABEL, duration_text, interrupted_clause
 from phasesweep.runtime.json import JsonObject, JsonValue, json_integer, json_object
 from phasesweep.runtime.terminal import (
@@ -389,10 +388,7 @@ def _phase_lines(
         subsequent_indent=INDENT,
     )
     if table.refusal is not None:
-        lines.extend(wrap(str(table.refusal), width, indent=INDENT, subsequent_indent=INDENT))
-        lines.extend(wrap_labeled("fix:", operator_step(table.refusal), width, indent=INDENT))
-        if isinstance(table.refusal, PendingRereadNotice) and rerun_command is not None:
-            lines.append(f"{INDENT}{rerun_command}")
+        lines.extend(refusal_lines(table.refusal, width, indent=INDENT, rerun=rerun_command))
     for position, gains in table.growth:
         lines.extend(
             wrap(

@@ -17,7 +17,6 @@ import pytest
 import yaml
 
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.artifacts import _write_trials_csv
@@ -39,6 +38,7 @@ from phasesweep.evidence.models import WandbSummaryRequiredGate
 from phasesweep.tracking.models import MlflowSettings
 from tests.conftest import (
     addressed_phase_study,
+    cli_refusal_text,
     make_experiment,
     phase_study,
     stamped_environment_attrs,
@@ -633,7 +633,7 @@ def test_two_phases_refused_for_one_cohort_share_one_fix(
     refusal = caught.value
     assert str(refusal).count('TZ "Europe/Berlin" -> "Asia/Tokyo"') == 2
     assert refusal.remediation == _environment_cohort_remediation(["TZ"], [])
-    assert _operational_error_text(refusal).endswith(f"\nfix: {refusal.remediation}")
+    assert cli_refusal_text(refusal).endswith(f"\nfix: {refusal.remediation}")
 
 
 @pytest.mark.integration
@@ -650,7 +650,7 @@ def test_two_lowered_targets_carry_both_steps_in_a_run_and_a_dry_run(
     assert caught.value.remediation == (
         "Set phases[a].n_trials to at least 2. Set phases[b].n_trials to at least 2."
     )
-    assert _operational_error_text(caught.value).endswith(f"\nfix: {caught.value.remediation}")
+    assert cli_refusal_text(caught.value).endswith(f"\nfix: {caught.value.remediation}")
 
 
 @pytest.mark.integration

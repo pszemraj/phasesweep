@@ -17,7 +17,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from phasesweep.cli import _operational_error_text
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import _generation_summary_path
 from phasesweep.errors import OperatorAction, PhaseSweepError
@@ -34,7 +33,7 @@ from phasesweep.mcp.recovery import (
 from phasesweep.mcp.runs import _STATE_FORMAT_MARKER_NAME, RunHandle, RunnerView, RunStore
 from phasesweep.mcp.snapshots import capture_pre_generation_result_snapshot
 from phasesweep.runtime.files import UnsafePrivatePathError
-from tests.conftest import make_experiment, reaped_pid, requires_nonroot
+from tests.conftest import cli_refusal_text, make_experiment, reaped_pid, requires_nonroot
 from tests.error_routing_helpers import (
     RoutingCase,
     Trigger,
@@ -641,7 +640,7 @@ def test_surviving_runner_refusal_names_the_runner_and_the_host_step(
     assert ("cancel_run" in step) is runner_is_live
     assert "is still running on the host, clear what blocks SIGKILL" in step
     assert "uninterruptible I/O ignores it" in step
-    assert step in _operational_error_text(excinfo.value)
+    assert step in cli_refusal_text(excinfo.value)
 
 
 def test_runner_payload_follows_the_routed_steps() -> None:

@@ -19,7 +19,6 @@ import optuna
 import pytest
 
 import phasesweep.engine.ledger as engine_ledger
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.attempts import (
@@ -78,6 +77,7 @@ from phasesweep.runtime.reaper import (
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
     addressed_phase_study,
+    cli_refusal_text,
     make_experiment,
     mark_current_format,
     new_phase_study,
@@ -1171,7 +1171,7 @@ def test_reaper_keeps_uncertain_cleanup_actionable(
     with pytest.raises(ProcessCleanupUncertainError) as excinfo:
         _recover_study_trials(stale.study, experiment, "p", confirm=True, report=report)
 
-    text = _operational_error_text(excinfo.value)
+    text = cli_refusal_text(excinfo.value)
     assert "pid=99999 pgid=99998" in text
     assert "List the group's members with `pgrep -a -g 99998`, then retry recovery" in text
     assert text.index("`pgrep") < text.index("fix:")
@@ -1968,7 +1968,7 @@ def test_unpersistable_attempt_refuses_to_launch_its_trainer(
     monkeypatch.setattr(phase_mod, "write_attempt_lifecycle", real_write_attempt_lifecycle)
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
         run_experiment(_exp(2))
-    assert "phases[p].n_trials above 2" in _operational_error_text(refused.value)
+    assert "phases[p].n_trials above 2" in cli_refusal_text(refused.value)
     assert not launched.exists()
 
     winners = run_experiment(_exp(3))

@@ -16,14 +16,13 @@ import pytest
 
 import phasesweep.cli as cli_module
 import phasesweep.engine.ledger as engine_ledger
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _register_active_attempt
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.mcp import failures as mcp_failures
 from phasesweep.mcp.errors import run_log_reference
-from tests.conftest import invoke_cli_boundary
+from tests.conftest import cli_refusal_text, invoke_cli_boundary
 from tests.ledger_fixtures import Materialized, materialize
 
 Trigger = Callable[[Path, pytest.MonkeyPatch], object]
@@ -130,9 +129,9 @@ def assert_routes_declared_action(
     assert error.action is case.action
     if case.cause is not None:
         assert type(error.__cause__) is case.cause
-    assert case.message in _operational_error_text(error)
+    assert case.message in cli_refusal_text(error)
     if error.remediation is not None:
-        rendered = _operational_error_text(error)
+        rendered = cli_refusal_text(error)
         assert rendered.split("\nfix: ", 1)[1] == error.remediation
         assert "correct the experiment configuration" not in rendered
         assert rendered.count(error.remediation) == 1
@@ -158,7 +157,7 @@ def assert_routes_declared_action(
             assert logged.count(error.remediation) == 1
             assert logged.index(str(error)) < logged.index(f"fix: {error.remediation}")
     if case.action is OperatorAction.RETRY:
-        rendered = _operational_error_text(error)
+        rendered = cli_refusal_text(error)
         if error.remediation is None:
             assert "fix: retry once the reported blocker clears." in rendered
         else:

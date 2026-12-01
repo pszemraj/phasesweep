@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.selection import NoFeasibleTrialError
@@ -17,6 +16,7 @@ from phasesweep.evidence.evaluation import ExtractorError, run_extractor
 from phasesweep.evidence.models import JsonEnvelopeExtractor, JsonExtractor
 from tests.conftest import (
     addressed_phase_study,
+    cli_refusal_text,
     make_experiment,
     make_trial_context,
     no_winner_remedy,
@@ -121,7 +121,7 @@ def test_an_aborted_phase_with_an_unreadable_objective_gives_steps_that_work(
     wrong = experiment("t", "lossz", 4)
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(wrong)
-    message = _operational_error_text(aborted.value)
+    message = cli_refusal_text(aborted.value)
     assert message.index(_UNREADABLE) < message.index(
         "not retrained. Otherwise, fix the cause, then raise phases[p].n_trials"
     )
