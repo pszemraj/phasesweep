@@ -18,7 +18,7 @@ from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.paths import _experiment_dir, _phase_dir
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir
 from phasesweep.engine.read import inspect_status
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -27,7 +27,9 @@ from phasesweep.engine.state import (
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
+from phasesweep.evidence.evaluation import TrialPathError, retained_evidence_dir
 from phasesweep.evidence.models import JsonExtractor, RequiredFileGate
+from phasesweep.runtime.files import file_sha256
 from tests.conftest import (
     addressed_phase_study,
     announce_start,
@@ -401,6 +403,24 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Pat
     )
     with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)):
         run_experiment(bounded)
+
+
+def test_a_retained_copy_that_is_a_broken_link_refuses_and_keeps_the_directory(
+    tmp_path: Path,
+) -> None:
+    """A trial whose retained copy is a dangling link keeps its directory, the only readable copy."""
+    experiment = _experiment(tmp_path)
+    loser = _losers(experiment)[0]
+    directory = _directory(loser)
+    attempt_dir = _attempt_dir(directory.parent, str(loser.user_attrs[ATTEMPT_ID_ATTR]))
+    retained = retained_evidence_dir(attempt_dir, "r.json")
+    retained.mkdir(parents=True)
+    (retained / file_sha256(directory / "r.json")).symlink_to(tmp_path / "gone")
+
+    with pytest.raises(TrialPathError, match="has a missing target"):
+        _prune(experiment)
+
+    assert (directory / "r.json").is_file()
 
 
 def test_confirm_refuses_while_another_holder_has_the_lock(

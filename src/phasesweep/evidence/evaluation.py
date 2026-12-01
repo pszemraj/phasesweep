@@ -183,14 +183,18 @@ def retained_evidence_digests(attempt_dir: Path, relative: str) -> set[str]:
 
     :param Path attempt_dir: Producing attempt's audit directory.
     :param str relative: Configured path, relative to the trial directory.
+    :raises TrialPathError: A copy is an unusable link or resolves outside the attempt directory.
     :return set[str]: Each retained copy's name, the digest of its original bytes; empty when
         none is retained.
     """
+    directory = retained_evidence_dir(attempt_dir, relative)
     try:
-        entries = retained_evidence_dir(attempt_dir, relative).iterdir()
-        return {entry.name for entry in entries if is_sha256_hex(entry.name)}
+        held = {entry.name for entry in directory.iterdir() if is_sha256_hex(entry.name)}
     except FileNotFoundError:
         return set()
+    for name in held:
+        trial_file(attempt_dir, attempt_dir, (directory / name).relative_to(attempt_dir))
+    return held
 
 
 def resolve_evidence_file(
