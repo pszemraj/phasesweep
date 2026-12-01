@@ -38,7 +38,7 @@ from phasesweep.runtime.files import (
     unlink_durably,
     unlock_file,
 )
-from phasesweep.runtime.json import json_text_list
+from phasesweep.runtime.json import json_list
 from phasesweep.runtime.reaper import (
     foreign_pid_namespace_reason,
     guardian_exit_timeout,
@@ -913,7 +913,7 @@ class RunStore:
         if raw_visible == "none" or raw_visible == "all":
             visible_params = "none" if raw_visible == "none" else "all"
         else:
-            keys = json_text_list(raw_visible)
+            keys = json_list(raw_visible, str)
             if keys is None or not all(key and key == key.strip() for key in keys):
                 return None
             if len(set(keys)) != len(keys):

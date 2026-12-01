@@ -15,13 +15,9 @@ from typing import TYPE_CHECKING, Protocol
 from phasesweep.runtime.files import private_atomic_write_text
 from phasesweep.runtime.json import (
     JsonObject,
-    json_integer,
-    json_number,
-    json_number_map,
+    json_map,
     json_object,
-    json_optional_text,
-    json_text,
-    json_text_map,
+    json_required,
 )
 from phasesweep.runtime.remote_worker import report_reserve, run_worker
 from phasesweep.runtime.time import utc_now_iso
@@ -375,7 +371,7 @@ def request_operation(
     try:
         if status == "ok":
             return json_object(response["result"])
-        message = json_text(response, "message")
+        message = json_required(response["message"], str, label="message")
     except (KeyError, ValueError) as exc:
         raise OperationOutcomeUnknownError(
             f"MLflow worker response is malformed ({_failure_cause(exc)}); "
@@ -934,13 +930,13 @@ def _projection(value: object) -> Projection:
     :return Projection: The narrowed projection.
     """
     projection = json_object(value)
-    metrics = json_number_map(projection["metrics"])
-    params = json_text_map(projection["params"])
-    tags = json_text_map(projection["tags"])
+    metrics = json_map(projection["metrics"], int, float)
+    params = json_map(projection["params"], str)
+    tags = json_map(projection["tags"], str)
     if metrics is None or params is None or tags is None:
         raise ValueError("MLflow projection needs numeric metrics and string params and tags.")
     return {
-        "timestamp": json_integer(projection, "timestamp"),
+        "timestamp": json_required(projection["timestamp"], int, label="timestamp"),
         "metrics": metrics,
         "params": params,
         "tags": tags,
@@ -974,7 +970,7 @@ def _dispatch(request: JsonObject) -> JsonObject:
                 "action": "create",
                 "settings": settings,
                 "binding": validate_identity(request["binding"]),
-                "run_name": json_text(request, "run_name"),
+                "run_name": json_required(request["run_name"], str, label="run_name"),
             },
         )
         return json_object(created)
@@ -985,7 +981,7 @@ def _dispatch(request: JsonObject) -> JsonObject:
                 "action": "find",
                 "settings": settings,
                 "binding": validate_identity(request["binding"]),
-                "timeout_at": json_number(request, "timeout_at"),
+                "timeout_at": json_required(request["timeout_at"], int, float, label="timeout_at"),
             },
         )
         return json_object(found)
@@ -1003,7 +999,7 @@ def _dispatch(request: JsonObject) -> JsonObject:
                 ),
                 "earlier": [validate_binding(item) for item in earlier],
                 "query": parse_query(request["query"]),
-                "timeout_at": json_number(request, "timeout_at"),
+                "timeout_at": json_required(request["timeout_at"], int, float, label="timeout_at"),
             },
         )
     if action == "publish":
@@ -1013,10 +1009,10 @@ def _dispatch(request: JsonObject) -> JsonObject:
             {
                 "action": "publish",
                 "settings": settings,
-                "name": json_text(request, "name"),
+                "name": json_required(request["name"], str, label="name"),
                 "binding": validate_binding(request["binding"]),
                 "projection": _projection(request["projection"]),
-                "finish": json_optional_text(request, "finish"),
+                "finish": json_required(request["finish"], str, type(None), label="finish"),
                 "historical": request.get("historical") is True,
                 "current_winner": current_winner if isinstance(current_winner, bool) else None,
             },

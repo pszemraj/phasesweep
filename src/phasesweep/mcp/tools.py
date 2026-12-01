@@ -111,7 +111,7 @@ from phasesweep.mcp.snapshots import (
 )
 from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN, TOOL_LAUNCH_RUN, TOOL_LIST_EXPERIMENTS
 from phasesweep.runtime.files import ensure_private_dir, open_private_text
-from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_text
+from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_required
 from phasesweep.runtime.process import fd_ready
 from phasesweep.runtime.reaper import (
     kill_stale_group,
@@ -548,7 +548,9 @@ class PhaseSweepMCP:
             run,
             tracking_delivery=delivery,
             result_source=read.source,
-            elapsed_seconds=_run_elapsed_seconds(self._runs, handle, json_text(run, "state")),
+            elapsed_seconds=_run_elapsed_seconds(
+                self._runs, handle, json_required(run["state"], str, label="state")
+            ),
         )
         result["catalog_status"] = self._catalog_status()
         return result
@@ -579,7 +581,7 @@ class PhaseSweepMCP:
             run = json_object(result["run"])
             phases = result["phases"]
             won = {
-                json_text(phase, "phase")
+                json_required(phase["phase"], str, label="phase")
                 for phase in map(json_object, phases if isinstance(phases, list) else [])
                 if phase["winner_present"] is True
             }

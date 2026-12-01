@@ -30,7 +30,7 @@ from phasesweep.formats import (
     STUDY_SCHEMA_VERSION,
 )
 from phasesweep.runtime.files import atomic_text_writer, file_sha256, private_atomic_write_text
-from phasesweep.runtime.json import JsonObject, json_object, json_text, strict_json_loads
+from phasesweep.runtime.json import JsonObject, json_object, json_required, strict_json_loads
 
 _GIT_COMMAND_TIMEOUT_SECONDS = 10
 # SHA-1 repositories name commits with 40 hex digits and SHA-256 repositories with 64.
@@ -176,9 +176,7 @@ def _parse_code_revision(record: Mapping[str, object]) -> CodeRevision | None:
     revision = json_object(raw)
     if set(revision) != {"commit", "tree", "dirty"}:
         raise ValueError("it must be null or hold exactly commit, tree and dirty")
-    return _checked_code_revision(
-        json_text(revision, "commit"), revision["tree"], revision["dirty"]
-    )
+    return _checked_code_revision(revision["commit"], revision["tree"], revision["dirty"])
 
 
 def _checked_code_revision(commit: object, tree: object, dirty: object) -> CodeRevision:
@@ -212,11 +210,11 @@ def _load_generation_experiment(artifact_root: Path, generation_id: str) -> Expe
     try:
         record = _parse_reproducibility_record(record_path.read_text(encoding="utf-8"))
         snapshot = json_object(record.get("config_snapshot"))
-        if json_text(snapshot, "path") != GENERATION_CONFIG_SNAPSHOT_FILENAME:
+        if snapshot["path"] != GENERATION_CONFIG_SNAPSHOT_FILENAME:
             raise ValueError("reproducibility record does not anchor the configuration snapshot")
         return load_experiment_snapshot(
             path,
-            json_text(snapshot, "sha256"),
+            json_required(snapshot["sha256"], str, label="sha256"),
             source=str(path),
             config_dir=path.resolve().parent,
         )

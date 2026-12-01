@@ -33,7 +33,7 @@ from phasesweep.engine.publication_validation import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
 from phasesweep.engine.state import Winner, _recorded_identity
 from phasesweep.errors import OperatorAction, short_digest
-from phasesweep.runtime.json import json_number_map, json_object, json_text
+from phasesweep.runtime.json import json_map, json_object, json_required
 
 # The only way past a skipped phase's published winner when no study outlives the run.
 _WITHOUT_FROM_PHASE_IN_MEMORY = "without --from-phase to start every phase again"
@@ -241,9 +241,11 @@ def _load_winner(
         )
 
     try:
-        stored_env_digest = json_text(data, "trainer_env_digest")
+        stored_env_digest = json_required(
+            data["trainer_env_digest"], str, label="trainer_env_digest"
+        )
         _check_repeats_axis(validated.repeats, phase.repeats)
-        constraints = json_number_map(data.get("constraints") or {})
+        constraints = json_map(data.get("constraints") or {}, int, float)
         if constraints is None:
             raise TypeError("constraints must map names to numbers")
         gates = data.get("gates") or []

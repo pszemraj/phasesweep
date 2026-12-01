@@ -39,7 +39,7 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
-from phasesweep.runtime.json import JsonObject, json_object, json_text_list
+from phasesweep.runtime.json import JsonObject, json_list, json_object
 from tests.fixtures.make_ledger_fixtures import (
     FIXTURE_ENVIRONMENT,
     LEDGER_FILENAME,
@@ -153,7 +153,7 @@ class LedgerFixture:
 
         :return tuple[str, ...]: Declared modes, possibly empty.
         """
-        modes = json_text_list(self.manifest["modes"])
+        modes = json_list(self.manifest["modes"], str)
         assert modes is not None, f"{self.name} manifest modes are not a list of strings"
         return tuple(modes)
 

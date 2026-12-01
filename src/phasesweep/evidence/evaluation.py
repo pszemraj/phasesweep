@@ -66,10 +66,9 @@ from phasesweep.runtime.json import (
     NonFiniteJsonConstantError,
     finite_nonnegative,
     json_float,
-    json_number,
     json_object,
     json_path,
-    json_text,
+    json_required,
     strict_json_loads,
 )
 from phasesweep.runtime.time import utc_now_iso
@@ -1126,9 +1125,9 @@ def locate_objective_position(
     )
     worker_id, worker_dir = ctx.process_slot
     progress["value"] = locate_wandb_position(
-        base_url=json_text(location, "base_url"),
-        entity=json_text(location, "entity"),
-        project=json_text(location, "project"),
+        base_url=json_required(location["base_url"], str, label="base_url"),
+        entity=json_required(location["entity"], str, label="entity"),
+        project=json_required(location["project"], str, label="project"),
         run_id=source_run,
         attempt_id=worker_id,
         attempt_dir=worker_dir,
@@ -1136,7 +1135,9 @@ def locate_objective_position(
         timeout_seconds=cfg.timeout_seconds,
         metric_key=cfg.metric_key,
         axis=cfg.evaluation_axis,
-        value=json_number(json_object(capture["values"]), cfg.metric_key),
+        value=json_required(
+            json_object(capture["values"])[cfg.metric_key], int, float, label=cfg.metric_key
+        ),
         environment=ctx.wandb_environment,
         deadline=deadline,
     )

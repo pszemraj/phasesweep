@@ -32,7 +32,7 @@ from phasesweep.evidence.models import (
 )
 from phasesweep.formats import EVIDENCE_BASELINE_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_write_text
-from phasesweep.runtime.json import json_object, json_text, strict_json_loads
+from phasesweep.runtime.json import json_object, json_required, strict_json_loads
 
 if TYPE_CHECKING:
     from os import stat_result
@@ -318,9 +318,9 @@ def read_evidence_baseline(attempt_dir: Path) -> EvidenceBaseline:
         try:
             fields = json_object(raw_destination)
             destination = WandbDestination(
-                json_text(fields, "base_url"),
-                json_text(fields, "entity"),
-                json_text(fields, "project"),
+                json_required(fields["base_url"], str, label="base_url"),
+                json_required(fields["entity"], str, label="entity"),
+                json_required(fields["project"], str, label="project"),
             )
         except (KeyError, ValueError) as exc:
             raise ValueError(

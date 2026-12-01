@@ -7,7 +7,7 @@ import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from phasesweep.runtime.json import JsonObject, json_number, json_object
+from phasesweep.runtime.json import JsonObject, json_object, json_required
 from phasesweep.tracking.records import OUTCOME_TAG
 
 if TYPE_CHECKING:
@@ -60,7 +60,9 @@ def _accepted_projection(
     overrides = json_object(json.loads(trial.user_attrs[OVERRIDES_ATTR]))
     assert trial.value is not None
     constraints = {
-        key.removeprefix(CONSTRAINT_PREFIX): json_number(trial.user_attrs, key)
+        key.removeprefix(CONSTRAINT_PREFIX): json_required(
+            trial.user_attrs[key], int, float, label=key
+        )
         for key in sorted(trial.user_attrs)
         if key.startswith(CONSTRAINT_PREFIX) and trial.user_attrs[key] is not None
     }
@@ -69,7 +71,9 @@ def _accepted_projection(
         metrics={
             "phasesweep.objective": float(trial.value),
             "phasesweep.feasible": float(not trial_bound_violations(trial, experiment)),
-            "phasesweep.duration_seconds": json_number(trial.user_attrs, DURATION_ATTR),
+            "phasesweep.duration_seconds": json_required(
+                trial.user_attrs[DURATION_ATTR], int, float, label=DURATION_ATTR
+            ),
             **{f"phasesweep.constraint.{k}": v for k, v in constraints.items()},
             **{f"phasesweep.observed.{k}": v for k, v in observed.items()},
         },

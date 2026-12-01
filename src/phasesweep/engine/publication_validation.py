@@ -35,7 +35,7 @@ from phasesweep.engine.state import (
 from phasesweep.errors import OTHER_FORMAT_STEP, as_sentence, format_mismatch
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION, PUBLICATION_POINTER_SCHEMA_VERSION
 from phasesweep.runtime.files import file_sha256, read_bytes_below
-from phasesweep.runtime.json import JsonObject, json_object, json_text
+from phasesweep.runtime.json import JsonObject, json_object, json_required
 
 
 class PlannedPhase(NamedTuple):
@@ -308,7 +308,7 @@ def _validate_generation(
         generation_dir, generation_id, summary, listed_files
     )
     metric = provenance.metric
-    metric_name = json_text(metric, "name")
+    metric_name = json_required(metric["name"], str, label="name")
     phase_plan = _parse_phase_plan(summary.get("phase_plan"))
     if phase_plan is None:
         raise fail("summary phase plan is malformed")

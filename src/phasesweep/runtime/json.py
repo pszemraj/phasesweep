@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, NoReturn, TypeAlias
+from typing import TYPE_CHECKING, NoReturn, TypeAlias, TypeVar
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -15,6 +15,8 @@ JsonValue: TypeAlias = "str | int | float | bool | None | list[JsonValue] | dict
 
 JsonObject: TypeAlias = dict[str, JsonValue]
 """A JSON object: string keys over :data:`JsonValue`."""
+
+T = TypeVar("T", bound=str | int | float | None)
 
 
 def nonempty_text(value: object, *, label: str) -> str:
@@ -190,107 +192,50 @@ def json_path(value: object, *keys: str) -> object:
     return value
 
 
-def json_text(record: Mapping[str, object], key: str) -> str:
-    """Read a string member.
+def json_required(value: object, *kinds: type[T], label: str) -> T:
+    """Require a decoded value of one of ``kinds``, booleans excluded, and return it unchanged.
 
-    :param Mapping[str, object] record: Object containing the member.
-    :param str key: Member name to read.
-    :raises KeyError: The member is absent.
-    :raises ValueError: The member is not a string.
-    :return str: The member value, unchanged.
+    :param object value: Decoded JSON value, such as ``record[key]``.
+    :param type[T] kinds: Accepted types; ``int, float`` keeps an integer exact.
+    :param str label: Member name or path, for the message.
+    :raises ValueError: The value has another type.
+    :return T: The value.
     """
-    value = record[key]
-    if not isinstance(value, str):
-        raise ValueError(f"JSON member {key!r} must be a string, not {type(value).__name__}.")
+    if isinstance(value, bool) or not isinstance(value, kinds):
+        names = " or ".join("null" if kind is type(None) else kind.__name__ for kind in kinds)
+        raise ValueError(f"JSON member {label!r} must be {names}, not {type(value).__name__}.")
     return value
 
 
-def json_optional_text(record: Mapping[str, object], key: str) -> str | None:
-    """Read a string-or-null member.
+def json_map(value: object, *kinds: type[T]) -> dict[str, T] | None:
+    """Copy a string-keyed object whose values all have one of ``kinds``, booleans excluded.
 
-    :param Mapping[str, object] record: Object containing the member.
-    :param str key: Member name to read.
-    :raises KeyError: The member is absent.
-    :raises ValueError: The member is neither a string nor None.
-    :return str | None: The member value, unchanged.
-    """
-    value = record[key]
-    if value is not None and not isinstance(value, str):
-        raise ValueError(
-            f"JSON member {key!r} must be a string or null, not {type(value).__name__}."
-        )
-    return value
-
-
-def json_integer(record: Mapping[str, object], key: str) -> int:
-    """Read an integer member, excluding booleans.
-
-    :param Mapping[str, object] record: Object containing the member.
-    :param str key: Member name to read.
-    :raises KeyError: The member is absent.
-    :raises ValueError: The member is not an integer or is a boolean.
-    :return int: The member value, unchanged.
-    """
-    value = record[key]
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"JSON member {key!r} must be an integer, not {type(value).__name__}.")
-    return value
-
-
-def json_number(record: Mapping[str, object], key: str) -> float:
-    """Read a numeric member unchanged, rejecting booleans; finiteness is not checked.
-
-    :param Mapping[str, object] record: Object containing the member.
-    :param str key: Member name to read.
-    :raises KeyError: The member is absent.
-    :raises ValueError: The member is not numeric or is a boolean.
-    :return float: The numeric member unchanged, retaining an integer's exact value.
-    """
-    value = record[key]
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"JSON member {key!r} must be a number, not {type(value).__name__}.")
-    return value
-
-
-def json_text_map(value: object) -> dict[str, str] | None:
-    """Copy a string-to-string object, or return None for other shapes.
-
-    :param object value: Candidate object to narrow.
-    :return dict[str, str] | None: A copy when every key and value is a string, otherwise None.
+    :param object value: Candidate object.
+    :param type[T] kinds: Accepted value types.
+    :return dict[str, T] | None: The copy, or None for another shape.
     """
     if not isinstance(value, dict):
         return None
-    narrowed: dict[str, str] = {}
+    narrowed: dict[str, T] = {}
     for key, item in value.items():
-        if not isinstance(key, str) or not isinstance(item, str):
+        if not isinstance(key, str) or isinstance(item, bool) or not isinstance(item, kinds):
             return None
         narrowed[key] = item
     return narrowed
 
 
-def json_text_list(value: object) -> list[str] | None:
-    """Copy a list of strings, or return None for other shapes.
+def json_list(value: object, *kinds: type[T]) -> list[T] | None:
+    """Copy a list whose items all have one of ``kinds``, booleans excluded.
 
-    :param object value: Candidate list to narrow.
-    :return list[str] | None: A copy when every item is a string, otherwise None.
+    :param object value: Candidate list.
+    :param type[T] kinds: Accepted item types.
+    :return list[T] | None: The copy, or None for another shape.
     """
     if not isinstance(value, list):
         return None
-    items = [item for item in value if isinstance(item, str)]
-    return items if len(items) == len(value) else None
-
-
-def json_number_map(value: object) -> dict[str, float] | None:
-    """Copy a string-to-number object, excluding booleans, or return None for other shapes.
-
-    :param object value: Candidate object to narrow.
-    :return dict[str, float] | None: A copy with string keys and numeric values, or None.
-    """
-    if not isinstance(value, dict):
-        return None
-    narrowed: dict[str, float] = {}
-    for key, item in value.items():
-        if not isinstance(key, str) or isinstance(item, bool) or not isinstance(item, int | float):
+    items: list[T] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, kinds):
             return None
-        narrowed[key] = item
-    return narrowed
+        items.append(item)
+    return items

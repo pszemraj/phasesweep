@@ -87,7 +87,7 @@ from phasesweep.formats import (
     PHASE_DECISION_SCHEMA_VERSION,
     PHASE_RECOVERY_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, json_text_map
+from phasesweep.runtime.json import JsonObject, json_map
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 from phasesweep.runtime.terminal import plural
 
@@ -1183,7 +1183,7 @@ def _environment_difference(
         restore, and the added names to unset; both lists are empty without a recorded mapping.
     """
     for trial in reversed(trials):
-        recorded = json_text_map(trial.user_attrs.get(TRAINER_ENV_ATTR))
+        recorded = json_map(trial.user_attrs.get(TRAINER_ENV_ATTR), str)
         if recorded is None:
             continue
         changes = _environment_entries(recorded, current.tracked)

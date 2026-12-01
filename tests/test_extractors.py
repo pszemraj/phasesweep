@@ -96,6 +96,21 @@ def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_pat
     assert "reading settings that do not read it" in unrecorded.detail
 
 
+def test_json_required_refuses_booleans_and_names_the_accepted_types():
+    """A boolean never passes as a number, and the refusal names every accepted type."""
+    from phasesweep.runtime.json import json_list, json_map, json_required
+
+    assert json_required(None, str, type(None), label="finish") is None
+    assert json_required(3, int, float, label="timeout_at") == 3
+    with pytest.raises(ValueError, match=r"'finish' must be str or null, not int"):
+        json_required(1, str, type(None), label="finish")
+    with pytest.raises(ValueError, match=r"'timestamp' must be int, not bool"):
+        json_required(True, int, label="timestamp")
+    assert json_map({"a": 1, "b": 2.5}, int, float) == {"a": 1, "b": 2.5}
+    assert json_map({"a": True}, int, float) is None
+    assert json_list(["a", 1], str) is None
+
+
 def test_json_float_overflow_is_invalid_evidence(tmp_path):
     from phasesweep.runtime.json import json_float
 

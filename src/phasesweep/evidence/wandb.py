@@ -17,8 +17,8 @@ from phasesweep.runtime.json import (
     JsonObject,
     finite_nonnegative,
     float_or_none,
-    json_text,
-    json_text_list,
+    json_list,
+    json_required,
 )
 from phasesweep.runtime.remote_worker import report_reserve, run_worker
 
@@ -298,17 +298,17 @@ def poll_wandb_summary(
     )
     # Definite operational causes remain definite even if cleanup crossed a deadline.
     if response.get("status") == "setup_error":
-        raise WandbSetupError(run_id, json_text(response, "cause"))
+        raise WandbSetupError(run_id, json_required(response["cause"], str, label="cause"))
     if response.get("status") == "terminal_error":
-        raise WandbRunTerminalError(run_id, json_text(response, "state"))
+        raise WandbRunTerminalError(run_id, json_required(response["state"], str, label="state"))
     if response.get("status") == "run_missing":
         raise WandbRunMissingError(run_id)
     if response.get("status") == "nothing_to_score":
-        raise WandbNothingToScoreError(run_id, json_text(response, "cause"))
+        raise WandbNothingToScoreError(run_id, json_required(response["cause"], str, label="cause"))
     waited = finite_nonnegative(response.get("waited_seconds"))
     if response.get("status") == "missing_keys":
-        missing = json_text_list(response.get("missing"))
-        available = json_text_list(response.get("available"))
+        missing = json_list(response.get("missing"), str)
+        available = json_list(response.get("available"), str)
         if missing is None or available is None or waited is None:
             raise RuntimeError(
                 f"W&B evidence worker returned a malformed missing-keys report for attempt {attempt_id!r}."

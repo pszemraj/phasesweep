@@ -72,7 +72,7 @@ from phasesweep.mcp.snapshots import (
     parse_result_snapshot,
 )
 from phasesweep.runtime.files import UnsafePrivatePathError, private_atomic_write_text
-from phasesweep.runtime.json import json_optional_text
+from phasesweep.runtime.json import json_required
 from phasesweep.runtime.reaper import (
     is_same_live_process,
     kill_stale_group,
@@ -656,7 +656,9 @@ def _load_recovery_studies(
                 config,
                 loaded_studies,
                 from_phase=(
-                    json_optional_text(needs.terminal_status, "from_phase")
+                    json_required(
+                        needs.terminal_status["from_phase"], str, type(None), label="from_phase"
+                    )
                     if needs.terminal_status is not None and "from_phase" in needs.terminal_status
                     else None
                 ),

@@ -15,7 +15,7 @@ from phasesweep.evidence.models import (
     WandbSummaryRequiredGate,
 )
 from phasesweep.formats import MLFLOW_QUERY_REVISION
-from phasesweep.runtime.json import dump_json, json_object, json_text_map
+from phasesweep.runtime.json import dump_json, json_map, json_object
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
@@ -188,7 +188,7 @@ def validate_capture(capture: Mapping[str, object]) -> MlflowCapture:
 
     binding = validate_binding(capture.get("binding"))
     status = capture.get("run_state")
-    tags = json_text_map(capture.get("tags"))
+    tags = json_map(capture.get("tags"), str)
     if tags is None:
         raise ValueError("Invalid MLflow metadata subset.")
     # A trainer-owned rerun that bound no run is captured from its newest earlier run, which is
@@ -220,7 +220,7 @@ def validate_capture(capture: Mapping[str, object]) -> MlflowCapture:
     retrieved_at = capture.get("retrieved_at")
     if not isinstance(retrieved_at, str) or not retrieved_at:
         raise ValueError("Missing MLflow retrieval timestamp.")
-    params = json_text_map(capture.get("params"))
+    params = json_map(capture.get("params"), str)
     if params is None:
         raise ValueError("Invalid MLflow metadata subset.")
     for gate in (MlflowRequiredGate.model_validate(g) for g in query["gates"]):

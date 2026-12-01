@@ -72,8 +72,7 @@ from phasesweep.runtime.files import (
 from phasesweep.runtime.json import (
     JsonObject,
     finite_nonnegative,
-    json_optional_text,
-    json_text,
+    json_required,
     strict_json_loads,
 )
 from phasesweep.runtime.process import (
@@ -450,15 +449,21 @@ def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
                 isinstance(payload[k], str) and payload[k] for k in required - {"schema_version"}
             )
             # Both ids become path components of the operation's cleanup receipt.
-            and SAFE_NAME_PATTERN.fullmatch(json_text(payload, "attempt_id"))
-            and SAFE_NAME_PATTERN.fullmatch(json_text(payload, "generation_id"))
+            and SAFE_NAME_PATTERN.fullmatch(
+                json_required(payload["attempt_id"], str, label="attempt_id")
+            )
+            and SAFE_NAME_PATTERN.fullmatch(
+                json_required(payload["generation_id"], str, label="generation_id")
+            )
         ):
             return payload
         raise _unusable_entry_error(entry_path, "is malformed", kind="Tracking operation")
     if isinstance(payload, dict) and isinstance(payload.get("storage_locator"), str):
         try:
             # Recovery opens the locator, so one that names no journal file is refused here.
-            canonical_storage_identity(json_text(payload, "storage_locator"))
+            canonical_storage_identity(
+                json_required(payload["storage_locator"], str, label="storage_locator")
+            )
         except ValueError as exc:
             raise _unusable_entry_error(entry_path, _PARTIAL_SCHEMA) from exc
     if (
@@ -620,7 +625,7 @@ def _registry_attempt_fail_stale_trial(
     """
     # The entry alone identifies the attempt, so it resolves even when the producing phase has
     # left the config or its storage is unreachable.
-    attempt_dir = Path(json_text(entry, "attempt_dir"))
+    attempt_dir = Path(json_required(entry["attempt_dir"], str, label="attempt_dir"))
     if not attempt_dir.is_dir():
         raise ProcessCleanupUncertainError(
             f"Attempt registry entry {entry_path} points at a missing attempt "
@@ -632,21 +637,27 @@ def _registry_attempt_fail_stale_trial(
     trial_number = entry.get("trial_number")
     assert trial_number is None or type(trial_number) is int
     record = _AttemptRecord(
-        attempt_id=json_text(entry, "attempt_id"),
+        attempt_id=json_required(entry["attempt_id"], str, label="attempt_id"),
         attempt_dir=attempt_dir,
         trial_dir=Path(trial_dir) if isinstance(trial_dir, str) else None,
-        generation_id=json_text(entry, "generation_id"),
-        phase_name=json_text(entry, "phase"),
+        generation_id=json_required(entry["generation_id"], str, label="generation_id"),
+        phase_name=json_required(entry["phase"], str, label="phase"),
         trial_number=trial_number,
     )
     study: optuna.Study | None = None
     trial: optuna.trial.FrozenTrial | None = None
     unreachable = False
     # An in-memory study dies with its orchestrator, whose own reconciliation settles it.
-    storage_url = None if entry["kind"] != "trial" else json_optional_text(entry, "storage_locator")
+    storage_url = (
+        None
+        if entry["kind"] != "trial"
+        else json_required(entry["storage_locator"], str, type(None), label="storage_locator")
+    )
     if confirm and storage_url is not None:
         try:
-            study = open_registry_study(storage_url, json_text(entry, "study_name"))
+            study = open_registry_study(
+                storage_url, json_required(entry["study_name"], str, label="study_name")
+            )
             trials = [] if study is None else study.get_trials(deepcopy=False)
         except StudySchemaMismatchError:
             raise
@@ -773,10 +784,10 @@ def _preflight_active_attempts(
             entry = _load_attempt_entry(entry_path, directory_fd=directory_fd)
             if tracking_only and entry["kind"] != "tracking":
                 continue
-            entry_generation = json_text(entry, "generation_id")
+            entry_generation = json_required(entry["generation_id"], str, label="generation_id")
             if generation_id is not None and entry_generation != generation_id:
                 continue
-            attempt_id = json_text(entry, "attempt_id")
+            attempt_id = json_required(entry["attempt_id"], str, label="attempt_id")
             inspected[attempt_id] = entry_generation
             try:
                 outcome = _registry_attempt_fail_stale_trial(

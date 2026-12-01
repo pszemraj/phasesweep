@@ -24,7 +24,7 @@ from phasesweep.engine.read import (
 from phasesweep.engine.state import OBSERVED_PREFIX
 from phasesweep.next_steps import refusal_lines
 from phasesweep.run_report import INTERRUPTED_LABEL, duration_text, interrupted_clause
-from phasesweep.runtime.json import JsonObject, JsonValue, json_integer, json_object
+from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_required
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -195,7 +195,7 @@ def _trial_lines(
     :return list[str]: The table, with a trial's reason under its row.
     """
     params = [json_object(row["params"]) for row in table.rows]
-    numbers = [json_integer(row, "trial") for row in table.rows]
+    numbers = [json_required(row["trial"], int, label="trial") for row in table.rows]
     order, param_columns = _by_params(phase, params, numbers)
     rows = [table.rows[index] for index in order]
     columns = [
@@ -241,7 +241,7 @@ def _winner_dir_lines(rows: Sequence[JsonObject], *, width: int, color: bool) ->
     :return list[str]: One line per winning trial with a recorded directory, two when it is wide.
     """
     lines: list[str] = []
-    for row in sorted(rows, key=lambda row: json_integer(row, "trial")):
+    for row in sorted(rows, key=lambda row: json_required(row["trial"], int, label="trial")):
         directory = row["trial_dir"]
         if row["winner"] != "*" or not isinstance(directory, str):
             continue

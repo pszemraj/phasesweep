@@ -24,10 +24,10 @@ from phasesweep.runtime.files import (
 )
 from phasesweep.runtime.json import (
     JsonObject,
+    json_map,
     json_object,
     json_path,
-    json_text,
-    json_text_map,
+    json_required,
     strict_json_loads,
 )
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE, recorded_process_check
@@ -398,7 +398,7 @@ def read_inherits(directory: Path) -> dict[str, str]:
     :raises ValueError: The record is not a mapping of phase names to run IDs.
     :return dict[str, str]: Run ID by parent phase name.
     """
-    inherits = json_text_map(read_record(directory / INHERITS_FILE).get("inherits"))
+    inherits = json_map(read_record(directory / INHERITS_FILE).get("inherits"), str)
     if inherits is None:
         raise ValueError("MLflow inherited-run record is malformed.")
     return inherits
@@ -748,7 +748,7 @@ def _resolve_source(
         resolved = call_tracking(
             experiment, generation_id, {"action": "resolve"}, environment, deadline
         )
-        experiment_id = json_text(resolved, "experiment_id")
+        experiment_id = json_required(resolved["experiment_id"], str, label="experiment_id")
         source = {
             "schema_version": SOURCE_SCHEMA_VERSION,
             "source": experiment.mlflow.evidence_identity(),

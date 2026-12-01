@@ -728,7 +728,7 @@ def launch_trial(
         env["WANDB_RUN_ID"] = attempt_id
         env["WANDB_RESUME"] = "never"
     if experiment.mlflow is not None:
-        from phasesweep.runtime.json import json_text
+        from phasesweep.runtime.json import json_required
         from phasesweep.tracking.session import (
             EXPECTED_BINDING_FILE,
             attempt_tracking_dir,
@@ -739,7 +739,9 @@ def launch_trial(
         tracking_dir = attempt_tracking_dir(workdir.parent.parent, generation_id, attempt_id)
         expected = read_record(tracking_dir / EXPECTED_BINDING_FILE)
         env.pop("MLFLOW_EXPERIMENT_NAME", None)
-        env["MLFLOW_EXPERIMENT_ID"] = json_text(expected, "experiment_id")
+        env["MLFLOW_EXPERIMENT_ID"] = json_required(
+            expected["experiment_id"], str, label="experiment_id"
+        )
         if experiment.mlflow.run_mode == "managed":
             env["MLFLOW_RUN_ID"] = read_binding(tracking_dir)["run_id"]
     # The launch preflight checked this directory, but it can vanish while a phase runs.

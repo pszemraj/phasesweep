@@ -120,7 +120,13 @@ from phasesweep.errors import (
     OperatorAction,
 )
 from phasesweep.evidence.models import EXTRACTOR_KINDS
-from phasesweep.runtime.json import JsonObject, JsonValue, float_or_none, json_object, json_text
+from phasesweep.runtime.json import (
+    JsonObject,
+    JsonValue,
+    float_or_none,
+    json_object,
+    json_required,
+)
 
 log = logging.getLogger(__name__)
 
@@ -818,8 +824,8 @@ def _read_status(
         winners_present = set(validated.winners)
         result_phase_plan = [phase.name for phase in validated.phase_plan]
         metric_payload = {
-            "name": json_text(validated.metric, "name"),
-            "goal": json_text(validated.metric, "goal"),
+            "name": json_required(validated.metric["name"], str, label="name"),
+            "goal": json_required(validated.metric["goal"], str, label="goal"),
             "objective_evidence": json_object(validated.metric["objective_evidence"]),
         }
         result_context = "represented_generation"

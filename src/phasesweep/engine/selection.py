@@ -93,7 +93,7 @@ from phasesweep.errors import (
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
-from phasesweep.runtime.json import JsonObject, float_or_none, json_text_map
+from phasesweep.runtime.json import JsonObject, float_or_none, json_map
 from phasesweep.runtime.terminal import (
     display_path,
     objective_text,
@@ -382,7 +382,7 @@ def select_winner(
         # Allocation writes both before the trainer can run, so every
         # completed trial carries them.
         trainer_env_digest=str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR]),
-        trainer_env=json_text_map(best.user_attrs.get(TRAINER_ENV_ATTR)),
+        trainer_env=json_map(best.user_attrs.get(TRAINER_ENV_ATTR), str),
         trainer_input=dict(best.user_attrs[TRAINER_INPUT_ATTR]),
         confound=confound,
         observed=(
