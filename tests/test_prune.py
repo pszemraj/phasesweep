@@ -14,6 +14,7 @@ import pytest
 import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric
+from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import _experiment_lock
@@ -247,7 +248,9 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     assert kept[_directory(recorded_winner).name] == "winner in generation older"
     assert kept[_directory(running).name] is not None
     assert kept[_directory(running).name].startswith("RUNNING")
-    assert kept[_directory(owed).name] == "INTERRUPTED: owed a rerun, which resumes there"
+    assert kept[_directory(owed).name] == (
+        "INTERRUPTED: its draw is unmeasured, and a rerun resumes there"
+    )
     assert kept[_directory(queued_source).name] == "WAITING: a queued rerun continues it"
     assert kept[_directory(failed).name] == "FAIL: a retry or a corrected reading continues there"
     assert kept[_directory(sibling_failed).name] == (
@@ -255,6 +258,62 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     )
     assert kept["trial_00098__orphan"] == "no trial in the ledger names it"
     assert kept["trial_00099__link"] == "a symlink, which prune never follows"
+
+
+def test_an_accepted_partial_result_keeps_its_cut_trial_for_a_run_without_the_opt_in(
+    tmp_path: Path,
+) -> None:
+    """A phase timeout under the opt-in leaves its cut trial unscheduled but its draw unmeasured,
+    so prune keeps its directory and the run that drops the opt-in resumes there."""
+    calls = tmp_path / "calls.log"
+    release = tmp_path / "release"
+    trainer = write_trainer(
+        tmp_path / "slow.py",
+        f"""
+        import argparse, json, os, time
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        args, _ = ap.parse_known_args()
+        opener = os.environ["PHASESWEEP_TRIAL_ID"]
+        with open({str(calls)!r}, "a") as log:
+            log.write(opener + " " + os.environ["PHASESWEEP_TRIAL_DIR"] + "\\n")
+        if opener != "0" and not Path({str(release)!r}).exists():
+            time.sleep(30.0)
+        Path(args.out).write_text(json.dumps({{"x": 1.0}}))
+        print("x=1.0")
+        """,
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        n_trials=2,
+        gpu_policy="none",
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"x": IntParam(type="int", low=0, high=1)},
+        timeout_seconds_per_phase=4.0,
+        allow_incomplete_on_timeout=True,
+    )
+    assert run_experiment(experiment)["p"].completion["incomplete"] is True
+    (cut,) = [
+        trial for trial in _rows(experiment) if trial.state != optuna.trial.TrialState.COMPLETE
+    ]
+
+    plan = _prune(experiment)
+
+    (entry,) = [entry for entry in plan.phases[0].entries if entry.path == _directory(cut)]
+    assert entry.kept == "INTERRUPTED: its draw is unmeasured, and a rerun resumes there"
+    release.touch()
+    strict = experiment.model_copy(
+        update={
+            "phases": [
+                experiment.phases[0].model_copy(update={"allow_incomplete_on_timeout": False})
+            ]
+        }
+    )
+    assert run_experiment(strict)["p"].completion["finished_trials"] == 2
+    *_, interrupted, resumed = calls.read_text().splitlines()
+    assert resumed == interrupted == f"1 {_directory(cut)}"
 
 
 def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Path) -> None:

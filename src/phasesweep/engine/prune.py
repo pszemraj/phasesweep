@@ -3,9 +3,11 @@
 A trial directory holds the trainer's checkpoints and can be the largest thing a sweep writes.
 Once a trial is measured and cannot win, and no row of any study of its phase owes work in its
 directory, the directory is dead weight: the trial keeps its recorded value and rank without it
-(invariant 37). Every rule here that says a directory is still needed is the run's own: the reruns
-and retries the run schedules (:func:`phasesweep.engine.study_policy._scheduled_reruns`), the
-directory a launch continues (:func:`phasesweep.engine.trial_dirs._expected_trial_dir_name`), and
+(invariant 37). Every rule here that says a directory is still needed is the run's own, read from
+the ledger rather than from the current config's schedule, which an edit after the prune can
+change: an interrupted draw no finished row measured
+(:func:`phasesweep.engine.study_policy._rerun_sources`), a failure no rerun replaced
+(:func:`phasesweep.engine.state._unreplaced_attempts`), the directory a launch continues (:func:`phasesweep.engine.trial_dirs._expected_trial_dir_name`), and
 the trial selection picks (:func:`phasesweep.engine.selection.select_winner`).
 
 A confirmed prune holds the experiment lock, copies the files a reading reads into the scoring
@@ -52,7 +54,7 @@ from phasesweep.engine.state import (
     _recorded_trial_dir,
     _unreplaced_attempts,
 )
-from phasesweep.engine.study_policy import _scheduled_reruns
+from phasesweep.engine.study_policy import _rerun_sources
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _expected_trial_dir_name,
@@ -186,26 +188,32 @@ def _recorded_winner_directories(experiment: Experiment) -> dict[str, str]:
     return named
 
 
-def _owed_work(trial: optuna.trial.FrozenTrial, scheduled: bool, retryable: bool) -> str | None:
-    """Say what work a row still owes in its directory, by the run's own rules.
+def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bool) -> str | None:
+    """Say what work a row still owes in its directory, whatever config a later run uses.
+
+    Both facts come from the ledger alone, never from the current schedule: what a run schedules
+    turns on settings (``n_trials``, timeouts, ``allow_incomplete_on_timeout``, reading settings)
+    the user can change after a prune, and a later run continues in place whatever any of them
+    allows.
 
     :param optuna.trial.FrozenTrial trial: A row of a study of the phase.
-    :param bool scheduled: Whether the next run reruns or retries it
-        (:func:`phasesweep.engine.study_policy._scheduled_reruns`).
-    :param bool retryable: Whether no rerun replaced it. Such a failure is continued in place by
-        a raised target's or a sibling reading's retry, or read there again by a corrected
-        reading setting; a replaced one never is, since only a cell's latest failure is retried.
+    :param bool unmeasured: Whether it is interrupted and no finished row measured its draw
+        (:func:`phasesweep.engine.study_policy._rerun_sources`), so a rerun resumes there.
+    :param bool unreplaced: Whether no rerun names it. Such a failure is continued in place by a
+        raised target's or a sibling reading's retry, or read there again by a corrected reading
+        setting; a replaced one never is, since only a cell's latest failure is retried and its
+        retry continues in the same directory.
     :return str | None: The reason its directory is kept, or ``None`` when the row is finished.
     """
     state = _trial_run_state(trial)
     if state == "COMPLETE":
         return None
     if state == "INTERRUPTED":
-        return "INTERRUPTED: owed a rerun, which resumes there" if scheduled else None
+        return (
+            "INTERRUPTED: its draw is unmeasured, and a rerun resumes there" if unmeasured else None
+        )
     if state == "FAIL":
-        if scheduled:
-            return "FAIL: the next run retries it in place"
-        return "FAIL: a retry or a corrected reading continues there" if retryable else None
+        return "FAIL: a retry or a corrected reading continues there" if unreplaced else None
     if state == "RUNNING":
         return "RUNNING: its run, or the next run's recovery, settles it there"
     if state == "WAITING":
@@ -271,10 +279,10 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
         if axis is not None:
             for number in _rank_groups(trials, experiment, axis).incomplete_group:
                 found.keep(names.get(number), "member of an incomplete repeat group")
-        scheduled = {trial.number for trial in _scheduled_reruns(trials, phase)}
-        retryable = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
+        unmeasured = {trial.number for trial in _rerun_sources(trials)}
+        unreplaced = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
         for trial in trials:
-            reason = _owed_work(trial, trial.number in scheduled, trial.number in retryable)
+            reason = _owed_work(trial, trial.number in unmeasured, trial.number in unreplaced)
             if reason is None:
                 continue
             found.keep(names.get(trial.number), reason)
