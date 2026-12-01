@@ -1138,6 +1138,71 @@ def test_live_and_frozen_results_of_one_run_are_the_same_payload(tmp_path: Path)
 
 
 @pytest.mark.integration
+def test_catalog_edit_leaves_a_live_read_describing_the_run_as_frozen(tmp_path: Path) -> None:
+    """After launch, adding a phase that inherits the winner's changes no remedy, live or frozen."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse
+        import sys
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--x', type=int)
+        args, _ = parser.parse_known_args()
+        if args.x == 3:
+            sys.exit(1)
+        print(f'x={args.x}')
+        """,
+    )
+    phase = Phase(
+        name="p",
+        n_trials=3,
+        gpu_policy="none",
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 3])},
+    )
+    launched = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+    config = write_experiment_config(tmp_path / "srv.yaml", launched)
+    catalog = write_srv_catalog(tmp_path, config, visible_params="all")
+    registry = Registry.load(catalog)
+    store = RunStore(registry.state_dir)
+    run_id = "srv-edited"
+    stage_live_run(store, run_id, config, "srv", visible_params_at_launch="all")
+    run_experiment(registry.get("srv").experiment, generation_id=run_id)
+    write_experiment_config(
+        config,
+        launched.model_copy(
+            update={
+                "phases": [
+                    phase,
+                    Phase(name="q", n_trials=1, inherits=["p"], sampler=SEEDED_RANDOM),
+                ]
+            }
+        ),
+    )
+    app = PhaseSweepMCP(Registry.load(catalog), store)
+    live = app.winners(run_id)
+    write_run_status(
+        store,
+        run_id,
+        returncode=0,
+        error_class=None,
+        result_snapshot_state="complete",
+        result_snapshot=capture_result_snapshot(
+            registry.get("srv").experiment, generation_id=run_id
+        ),
+    )
+    frozen = app.winners(run_id)
+
+    assert (live["result_source"], frozen["result_source"]) == (
+        "current_shared_study",
+        "frozen_run_snapshot",
+    )
+    (live_phase,), (frozen_phase,) = live["phases"], frozen["phases"]
+    assert frozen_phase["confound"]["survivorship"]["verdict"] == "heterogeneous"
+    assert live_phase["confound"] == frozen_phase["confound"]
+
+
+@pytest.mark.integration
 def test_frozen_tie_groups_follow_a_narrowed_catalog_policy(tmp_path: Path) -> None:
     """A frozen run's tie-group params are redacted by the current catalog when it narrows visible_params."""
     _live, _frozen, catalog, config, store, run_id = _repeats_run_read_live_then_frozen(tmp_path)

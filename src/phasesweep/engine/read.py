@@ -423,17 +423,18 @@ def _represented_winners(
         the read-time advice reads the phases' trials through :func:`with_winner_advisories`.
     :param Mapping[str, Sequence[optuna.Study]] | None captured: Studies already captured for this read's trial counts or rows.
     :param bool fallback_published: Fill missing latest phase winners from the publication.
-    :param Experiment | None comparison_experiment: Current config for drift comparisons. When
-        given, ``experiment`` is the config that produced the represented generation, and the
-        represented winners' advice is computed under it whatever the drift.
+    :param Experiment | None comparison_experiment: Current config, used only for the drift
+        verdict ``config_matches_current``. When given, ``experiment`` is the config that
+        produced the represented generation.
     :return list[PhaseWinnerView]: One view per named phase that has a usable winner.
     """
     if represented_generation_id is None:
         return []
     validated = publication.validated
+    # Winners are described (remedies, advice) under ``experiment`` and judged for drift
+    # against ``comparison``: an MCP live read then describes a run as its frozen snapshot does.
     comparison = comparison_experiment or experiment
-    # The next run uses the current config's storage and inheritance graph.
-    persistent = comparison.persistent
+    persistent = experiment.persistent
     views: list[PhaseWinnerView | None]
     if validated is not None and validated.generation_id == represented_generation_id:
         views = [
@@ -441,7 +442,7 @@ def _represented_winners(
                 validated.winners[name],
                 name,
                 persistent=persistent,
-                dependents=comparison.phases_inheriting(name),
+                dependents=experiment.phases_inheriting(name),
             )
             if name in validated.winners
             else None
@@ -453,7 +454,7 @@ def _represented_winners(
                 _generation_winner_path(experiment, represented_generation_id, name),
                 name,
                 persistent=persistent,
-                dependents=comparison.phases_inheriting(name),
+                dependents=experiment.phases_inheriting(name),
             )
             for name in phase_names
         ]
@@ -470,7 +471,7 @@ def _represented_winners(
                 validated.winners[name],
                 name,
                 persistent=persistent,
-                dependents=comparison.phases_inheriting(name),
+                dependents=experiment.phases_inheriting(name),
             )
             view_generation = validated.generation_id
         if view is not None:
@@ -490,9 +491,8 @@ def _represented_winners(
                     _experiment_semantic_fingerprint(producing),
                     phase_count=len(producing.phases),
                 )
-            # The advice reads ``experiment``'s phase. A separate comparison config means
-            # ``experiment`` produced the represented generation, which is how the run's frozen
-            # snapshot advises too; drift from the comparison config then leaves advice alone.
+            # Advice needs ``experiment`` to be the winner's producing config: given by contract
+            # for the represented generation when a comparison config is passed, else checked.
             advice_matches = (
                 True
                 if comparison_experiment is not None
@@ -821,9 +821,9 @@ def read_status(
     - ``publication_integrity``: ``ok``, ``absent``, ``failed``, or ``permission_denied``.
       Failed validation exposes no published winner; denial does not imply corruption.
 
-    Progress ``phases`` use current config. Metric labels, ``result_phase_plan``, winner
+    Progress ``phases`` use ``experiment``. Metric labels, ``result_phase_plan``, winner
     and summary presence use the represented generation. Missing result semantics fall
-    back to current config; ``result_context`` names the source. Semantic fingerprints
+    back to ``experiment``; ``result_context`` names the source. Semantic fingerprints
     determine ``published_config_matches_current`` against the producing phase prefix,
     or ``None`` if no fingerprint exists. Appended phases do not change that agreement.
 
@@ -841,8 +841,8 @@ def read_status(
         leaving pointer identities unchanged.
     :param str | None trial_generation_id: Generation whose trials ``generation_trials``
         counts instead of the represented one.
-    :param Experiment | None comparison_experiment: Current config for drift comparison
-        and fallback semantics; reads still use ``experiment``.
+    :param Experiment | None comparison_experiment: Current config, used only for the drift
+        verdict; reads and result semantics use ``experiment``.
     :param ValidatedLedger | None ledger: Handle the caller already validated for ``experiment``,
         so one command validates once; validated here when omitted.
     :raises ArtifactRootConflictError: The root is unreadable or has different ownership.
@@ -877,9 +877,9 @@ def read_result(
 
     :param Experiment experiment: Parsed experiment config whose phases are inspected.
     :param str | None generation_id: Optional generation to represent.
-    :param Experiment | None comparison_experiment: Current config for drift comparison. When
-        given, ``experiment`` must be the config that produced ``generation_id`` (an MCP run's
-        own snapshot), whose winners' advice is then computed under it whatever the drift.
+    :param Experiment | None comparison_experiment: Current config, used only for the drift
+        verdicts. When given, ``experiment`` must be the config that produced ``generation_id``
+        (an MCP run's own snapshot), under which its winners' advice and remedies are described.
     :param Sequence[str] | None phase_names: Safe phase names in output order;
         an empty sequence selects none.
     :param ValidatedLedger | None ledger: Handle the caller already validated for ``experiment``,
@@ -937,8 +937,8 @@ def _read_status(
     :param str | None generation_id: Optional generation to represent.
     :param str | None trial_generation_id: Optional generation whose trials
         ``generation_trials`` counts instead of the represented one.
-    :param Experiment | None comparison_experiment: Optional current config for
-        drift comparison.
+    :param Experiment | None comparison_experiment: Optional current config, used only for
+        the drift verdicts.
     :param bool latest: Represent the captured current generation when its namespace exists.
     :param ValidatedLedger | None ledger: Handle the caller already validated for ``experiment``,
         so one command validates once; validated here when omitted.
@@ -998,9 +998,8 @@ def _read_status(
             )
     pending = _pending_study_notices(experiment, every, study_names, unresolved)
 
-    # Prefer the represented generation's recorded metric semantics; use config as fallback.
-    comparison = comparison_experiment or experiment
-    metric_payload: JsonObject = _metric_semantics_payload(comparison.metric)
+    # Prefer the represented generation's recorded metric semantics, else ``experiment``'s.
+    metric_payload: JsonObject = _metric_semantics_payload(experiment.metric)
     result_phase_plan = [phase.name for phase in experiment.phases]
     result_context: ResultContext = "current_config"
     summary_payload: Mapping[str, Any] | None
@@ -1057,8 +1056,9 @@ def _read_status(
     stored_fingerprint = (
         None if summary_payload is None else summary_payload.get("config_fingerprint")
     )
+    # The comparison config only judges drift; everything above describes ``experiment``'s result.
     published_config_matches_current = _recorded_config_matches(
-        comparison, stored_fingerprint, phase_count=len(result_phase_plan)
+        comparison_experiment or experiment, stored_fingerprint, phase_count=len(result_phase_plan)
     )
 
     publication_state: PublicationState = publication.state
