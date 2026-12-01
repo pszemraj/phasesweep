@@ -103,7 +103,8 @@ def _by_params(
         that order, ``-`` where a row lacks the key.
     """
     space = sampler_search_space(phase)
-    keys = list(dict.fromkeys(key for row in (space, *params) for key in row if key != leave_out))
+    names = [*space, *(key for row in params for key in row)]
+    keys = list(dict.fromkeys(key for key in names if key != leave_out))
 
     def sort_key(index: int) -> tuple[list[tuple[int, float, str]], int]:
         """Order one row by its parameter values, left to right, then by number.
