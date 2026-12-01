@@ -496,7 +496,7 @@ def winner_snapshot(view: PhaseWinnerView) -> WinnerSnapshot:
 class RunResultSnapshot(_SnapshotModel):
     """Terminal status and winners frozen for one MCP run id."""
 
-    schema_version: Literal[8]
+    schema_version: Literal[9]
     status: StatusSnapshot
     winners: list[WinnerSnapshot]
     represented_config_fingerprint: str | None = None

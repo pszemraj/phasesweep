@@ -16,15 +16,15 @@ completion:
   incomplete: false
   reason: null
   timeout_scope: null
-generation_id: 62eb0c2ec13f4c21992b9cebb14867fd
-attempt_id: 8398b87fb8dd4fabbb34d3178978ed87
-trial_dir: trial_00000__8398b87fb8dd4fabbb34d3178978ed87
+generation_id: ebae96c8bb5249d1bae721e6b7f42764
+attempt_id: bde634eb4d024b31a2a1516e56e880f7
+trial_dir: trial_00000__bde634eb4d024b31a2a1516e56e880f7
 winner_source:
   kind: phase_trial
   phase: p
   trial_number: 0
-  generation_id: 62eb0c2ec13f4c21992b9cebb14867fd
-  attempt_id: 8398b87fb8dd4fabbb34d3178978ed87
+  generation_id: ebae96c8bb5249d1bae721e6b7f42764
+  attempt_id: bde634eb4d024b31a2a1516e56e880f7
 trainer_input:
   schema_version: 1
   format: argparse
@@ -32,7 +32,7 @@ trainer_input:
   size_bytes: 13
   sha256: 5e36b6560513586ced65eca0e8b025fe88edbcab82ba2cb67a5fcb2d7b202383
 confound:
-  schema_version: 6
+  schema_version: 7
   ranked_trials:
   - 0
   - 1
@@ -60,7 +60,7 @@ confound:
       verdict: ok
       detail:
         generations:
-        - generation_id: 62eb0c2ec13f4c21992b9cebb14867fd
+        - generation_id: ebae96c8bb5249d1bae721e6b7f42764
           record: unknown
           commit: null
           dirty: null
@@ -76,7 +76,7 @@ objective_provenance:
   extractor:
     config_sha256: 600d03da027bd207d565a7cd606ddc0dd3c5b90ab73870b828f9de4819308def
     kind: log_regex
-  recorded_at: '2026-12-01T08:27:55+00:00'
+  recorded_at: '2026-12-01T08:28:56+00:00'
   schema_version: 9
   source:
     kind: file

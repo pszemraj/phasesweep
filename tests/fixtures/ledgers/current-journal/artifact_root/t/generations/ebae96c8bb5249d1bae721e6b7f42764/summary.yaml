@@ -1,6 +1,6 @@
 schema_version: 10
 experiment: t
-generation_id: 62eb0c2ec13f4c21992b9cebb14867fd
+generation_id: ebae96c8bb5249d1bae721e6b7f42764
 phasesweep_version: 0.3.16
 config_fingerprint: 5e3841ab81f6b9369f66641d0c806acfc732279481efd027453c58899481f811
 metric:
@@ -28,15 +28,15 @@ phases:
     incomplete: false
     reason: null
     timeout_scope: null
-  generation_id: 62eb0c2ec13f4c21992b9cebb14867fd
-  attempt_id: 8398b87fb8dd4fabbb34d3178978ed87
-  trial_dir: trial_00000__8398b87fb8dd4fabbb34d3178978ed87
+  generation_id: ebae96c8bb5249d1bae721e6b7f42764
+  attempt_id: bde634eb4d024b31a2a1516e56e880f7
+  trial_dir: trial_00000__bde634eb4d024b31a2a1516e56e880f7
   winner_source:
     kind: phase_trial
     phase: p
     trial_number: 0
-    generation_id: 62eb0c2ec13f4c21992b9cebb14867fd
-    attempt_id: 8398b87fb8dd4fabbb34d3178978ed87
+    generation_id: ebae96c8bb5249d1bae721e6b7f42764
+    attempt_id: bde634eb4d024b31a2a1516e56e880f7
   trainer_input:
     schema_version: 1
     format: argparse
@@ -44,7 +44,7 @@ phases:
     size_bytes: 13
     sha256: 5e36b6560513586ced65eca0e8b025fe88edbcab82ba2cb67a5fcb2d7b202383
   confound:
-    schema_version: 6
+    schema_version: 7
     ranked_trials:
     - 0
     - 1
@@ -72,7 +72,7 @@ phases:
         verdict: ok
         detail:
           generations:
-          - generation_id: 62eb0c2ec13f4c21992b9cebb14867fd
+          - generation_id: ebae96c8bb5249d1bae721e6b7f42764
             record: unknown
             commit: null
             dirty: null
@@ -87,8 +87,8 @@ artifacts:
   sha256: 2f44b3434ea7db0f9de42083e2d558a615b5638801d7bb35c908c71f0b9f6506
 - kind: reproducibility
   path: reproducibility.json
-  sha256: 35732b3356a71c7dc9f287f48818f3078a2e623237b98ceb93b15e16c61e2ae3
+  sha256: 10f5b638e87afd0a46be1b3d993ddf236938537b205de039b7f2e2b52210c38f
 - kind: winner
   phase: p
-  sha256: e84c3a6b851648e174b1b81a7f8fb413171b1968f5a05733cdc472af1ac4c2f4
+  sha256: b876ba9693415d007ca791bf3b9b6f2107af23c07d23f9227fe8299019828640
 trainer_config: {}
