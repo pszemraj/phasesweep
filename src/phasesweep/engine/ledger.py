@@ -54,6 +54,7 @@ from phasesweep.engine.optuna import (
     _build_sampler,
     _phase_namespace,
     _PhaseTrialStats,
+    _study_phase,
     _trial_count_state,
     _TrialRef,
     published_history_issue,
@@ -567,7 +568,7 @@ def _load_snapshot_study(
 ) -> optuna.Study | None:
     """Load and schema-check a study, returning only confirmed absence.
 
-    :param optuna.storages.BaseStorage storage: Captured or invocation-local storage.
+    :param optuna.storages.BaseStorage storage: A read's captured ledger or a live study's storage.
     :param str study_name: Named study to inspect.
     :return optuna.Study | None: Existing study, or ``None`` when its name is absent.
     :raises StudyStorageUnavailableError: The study or its trials could not be read.
@@ -581,7 +582,7 @@ def _load_snapshot_study(
         trials = study.get_trials(deepcopy=False)
     except Exception as exc:
         raise StudyStorageUnavailableError(
-            f"Snapshot storage could not be replayed while reading study {study_name!r}."
+            f"Study {study_name!r} could not be read from its storage."
         ) from exc
     _check_study_schema(study, trials)
     return study
@@ -862,9 +863,9 @@ def _phase_study_names(
     experiment_name: str,
     phase_name: str,
 ) -> list[str]:
-    """List every study of one phase in captured storage, oldest first.
+    """List every study of one phase in a storage, oldest first.
 
-    :param optuna.storages.BaseStorage storage: Captured or invocation-local storage.
+    :param optuna.storages.BaseStorage storage: A read's captured ledger or a live study's storage.
     :param str experiment_name: The experiment's name.
     :param str phase_name: The phase's name.
     :return list[str]: The phase's study names, whatever values each was addressed by.
@@ -874,8 +875,7 @@ def _phase_study_names(
         studies = sorted(storage.get_all_studies(), key=lambda study: study._study_id)
     except Exception as exc:
         raise StudyStorageUnavailableError(
-            f"Snapshot storage could not be replayed while listing the studies of phase "
-            f"{phase_name!r}."
+            f"The studies of phase {phase_name!r} could not be listed from their storage."
         ) from exc
     return [
         study.study_name
@@ -891,11 +891,11 @@ def phase_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
     :raises StudyStorageUnavailableError: The storage could not be replayed.
     :return tuple[optuna.Study, ...]: Every study of the same phase, including this study.
     """
-    experiment, _, addressed = study.study_name.partition("::")
-    phase, address_separator, _ = addressed.partition("::")
-    if not address_separator:
+    owner = _study_phase(study.study_name)
+    if owner is None:
         return (study,)
-    return _phase_studies(study._storage, experiment, phase, addressed=study)
+    experiment_name, phase_name = owner
+    return _phase_studies(study._storage, experiment_name, phase_name, addressed=study)
 
 
 def open_existing_studies(ledger: ValidatedLedger, phase_name: str) -> list[optuna.Study]:

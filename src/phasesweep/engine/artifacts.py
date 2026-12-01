@@ -14,7 +14,7 @@ import yaml
 
 import phasesweep.engine.paths as path_ops
 from phasesweep.config.models import Experiment
-from phasesweep.engine.optuna import _study_namespace, _trial_count_state, study_named
+from phasesweep.engine.optuna import _study_phase, _trial_count_state, study_named
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import (
     RepeatAxis,
@@ -216,9 +216,9 @@ def _refresh_recovered_trials_csv(
                     projected[phase.name] = study
     configured = {phase.name for phase in experiment.phases}
     for study in settled:
-        owner, _, phase_name = _study_namespace(study.study_name).partition("::")
-        if owner == experiment.experiment and phase_name not in configured:
-            projected[phase_name] = study
+        owner = _study_phase(study.study_name)
+        if owner is not None and owner[0] == experiment.experiment and owner[1] not in configured:
+            projected[owner[1]] = study
     for phase_name, study in projected.items():
         try:
             recorded = _recorded_identity(study)

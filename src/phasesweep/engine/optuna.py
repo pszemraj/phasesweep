@@ -1065,6 +1065,20 @@ def _phase_namespace(experiment_name: str, phase_name: str) -> str:
     return f"{experiment_name}::{phase_name}"
 
 
+def _study_phase(study_name: str) -> tuple[str, str] | None:
+    """Read the experiment and phase a phase study's name addresses.
+
+    The inverse of :func:`_phase_namespace` plus the address digest a phase study appends.
+
+    :param str study_name: A study name read from storage.
+    :return tuple[str, str] | None: ``(experiment, phase)``, or ``None`` when the name carries
+        no address digest after its phase, so it names no phase study.
+    """
+    experiment_name, _, addressed = study_name.partition("::")
+    phase_name, separator, _ = addressed.partition("::")
+    return (experiment_name, phase_name) if separator else None
+
+
 def _study_namespace(study_name: str) -> str:
     """Return the phase namespace a study name starts with, without its address digest.
 
