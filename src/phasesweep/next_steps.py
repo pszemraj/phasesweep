@@ -21,7 +21,7 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.run import TerminalReport
-from phasesweep.errors import PhaseSweepError, operator_step, with_fix
+from phasesweep.errors import PhaseSweepError, operator_step, uncounted_records, with_fix
 from phasesweep.run_report import Summary, nothing_to_run, summary
 from phasesweep.runtime.terminal import (
     command_line,
@@ -241,7 +241,7 @@ def sync_stopped_text(config: Experiment, generation_id: str | None, command: st
     try:
         counts = delivery_counts(config, generation_id, shared=True)
     except (OSError, ValueError) as exc:
-        done = f"; pending records could not be counted ({str(exc).rstrip('.')})"
+        done = f"; {uncounted_records(exc)}"
     else:
         if not counts.pending:
             return "phasesweep: stopped with nothing pending."

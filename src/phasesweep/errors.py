@@ -174,6 +174,15 @@ def as_sentence(text: object) -> str:
     return ended if ended.endswith((".", "!", "?")) else f"{ended}."
 
 
+def uncounted_records(cause: object) -> str:
+    """Say that pending MLflow records could not be counted, and why.
+
+    :param object cause: The failure that stopped the count.
+    :return str: A clause without a final period.
+    """
+    return f"pending records could not be counted ({str(cause).rstrip('.')})"
+
+
 def short_digest(digest: str) -> str:
     """Shorten a SHA-256 digest for a message.
 

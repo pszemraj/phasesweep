@@ -218,6 +218,15 @@ def test_rewrap_preserves_inbound_action_and_explicit_action_replaces():
     assert foreign.action is RunRecoveryError.default_action
 
 
+def test_an_uncounted_delivery_names_its_cause_without_a_doubled_period():
+    """Every surface that cannot count pending MLflow records words it once, the cause's period dropped."""
+    from phasesweep.errors import uncounted_records
+
+    clause = uncounted_records(OSError("record unreadable."))
+
+    assert clause == "pending records could not be counted (record unreadable)"
+
+
 def test_no_feasible_subclasses_rewrap_with_the_donated_action():
     inbound = PhaseTrialsFailedError("x", action=OperatorAction.FIX_CONFIG)
 

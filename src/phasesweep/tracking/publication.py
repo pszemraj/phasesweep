@@ -19,6 +19,7 @@ from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
     operator_step,
+    uncounted_records,
 )
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonObject, json_object, json_path
@@ -1417,7 +1418,7 @@ def report_delivery(experiment: Experiment, generation_id: str, tally: DeliveryT
         counts = delivery_counts(experiment)
         earlier = counts.pending - delivery_counts(experiment, generation_id).pending
     except (OSError, ValueError) as exc:
-        log.warning("MLflow: pending records could not be counted (%s).", str(exc).rstrip("."))
+        log.warning("MLflow: %s.", uncounted_records(exc))
         return
     if tally.delivered or tally.settled:
         done = count_text(tally.delivered, tally.settled, verbs=("delivered ", "settled "))
