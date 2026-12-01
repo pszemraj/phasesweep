@@ -1368,10 +1368,12 @@ def cut_trial_at_phase_deadline(
     real supervisor then kills the real, running trainer through its phase/run deadline cap.
     Its waits poll in ``_CUT_POLL_MILLISECONDS`` slices meanwhile, since one long poll would
     not see the clock move. When the launch returns, the phase clock jumps past the phase
-    deadline, so the engine's own checks agree the budget is spent. Trials before it keep the
-    whole phase budget on the real clock. A later run in the test gets a whole budget on the
-    shifted phase clock, which the supervisor sees as hours away, so its trainers end by
-    themselves.
+    deadline, so the engine's own checks agree the budget is spent. A run deadline cuts the same
+    way, since the phase turns the remaining run time into its budget on the phase clock. Trials
+    before it keep the whole phase budget on the real clock. A later run in the test gets a
+    whole phase budget on the shifted phase clock, which the supervisor sees as hours away, so
+    its trainers end by themselves; a later run with ``timeout_seconds_per_run`` would instead
+    find its run deadline, set on the real clock, already past.
 
     :param pytest.MonkeyPatch monkeypatch: Fixture that restores the phase module.
     :param int trial_id: Optuna number of the trial the deadline cuts, once.

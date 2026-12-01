@@ -63,7 +63,10 @@ from phasesweep.evidence.wandb import WandbRunMissingError
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     addressed_phase_study,
+    announce_start,
+    cut_trial_at_phase_deadline,
     invoke_cli_boundary,
+    killed_while_training,
     make_experiment,
     record_accepted_partial_timeout,
     study_name,
@@ -1602,9 +1605,10 @@ def test_preview_checks_a_failure_streak_when_no_read_can_change_it(tmp_path: Pa
 
 @pytest.mark.integration
 def test_preview_counts_an_interrupted_checkpoint_that_the_fill_will_rerun(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A known interrupted draw still counts as a rerun while another draw awaits a reread."""
+    started = tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
@@ -1612,6 +1616,7 @@ def test_preview_counts_an_interrupted_checkpoint_that_the_fill_will_rerun(
         from pathlib import Path
         launched = Path({str(tmp_path / "launched")!r})
         if launched.exists():
+            {announce_start(started)}
             time.sleep(60)
         launched.touch()
         Path(sys.argv[sys.argv.index("--out") + 1]).write_text('{{"loss": 1, "acc": 2}}')
@@ -1619,9 +1624,11 @@ def test_preview_counts_an_interrupted_checkpoint_that_the_fill_will_rerun(
     )
     phase = _phases()[0].model_copy(update={"n_trials": 2, "allow_partial_grid": True})
     original = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
-    bounded = original.model_copy(update={"timeout_seconds_per_run": 3.0})
+    bounded = original.model_copy(update={"timeout_seconds_per_run": 600.0})
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
     with pytest.raises(PhaseTimeoutError, match="timed out via run guard"):
         run_experiment(bounded)
+    assert killed_while_training(cut)
     changed = _experiment(tmp_path, trainer, _metric("acc"), phases=[phase])
 
     caplog.set_level(logging.INFO)

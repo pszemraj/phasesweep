@@ -1555,10 +1555,10 @@ def test_a_finished_sibling_retry_replays_without_the_trainer(
 
 @pytest.mark.integration
 def test_a_budgeted_sibling_retry_fills_the_retry_slot_without_a_launch(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A sibling's retry fills the paid retry slot whatever it reads; a raised target relaunches."""
-    retry = tmp_path / "retry"
+    retry, started = tmp_path / "retry", tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
@@ -1573,6 +1573,7 @@ def test_a_budgeted_sibling_retry_fills_the_retry_slot_without_a_launch(
         elif (stage := Path({str(retry)!r})).exists():
             if stage.read_text() == "pause":
                 stage.write_text("resume")
+                {announce_start(started)}
                 time.sleep(30)
             if stage.read_text() == "resume":
                 print("first=0.2")
@@ -1620,8 +1621,10 @@ def test_a_budgeted_sibling_retry_fills_the_retry_slot_without_a_launch(
     offline.rename(trainer)
     retry.write_text("pause")
     raised = config("first", 4)
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=3, started=started)
     with pytest.raises(PhaseTimeoutError, match="run guard"):
-        run_experiment(raised.model_copy(update={"timeout_seconds_per_run": 3.0}))
+        run_experiment(raised.model_copy(update={"timeout_seconds_per_run": 600.0}))
+    assert killed_while_training(cut)
     assert retry.read_text() == "resume"
     assert run_experiment(raised)["p"].metric == 0.2
 
