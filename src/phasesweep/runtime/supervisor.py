@@ -57,7 +57,9 @@ ENDED_BY_TRAINER = "trainer"
 ENDED_BY_CANCELLED = "cancelled"
 ENDED_BY_TIMED_OUT = "timed_out"
 ENDED_BY_NOT_STARTED = "not_started"
-# The one byte the launch child writes to the exec pipe when it fails before ``execve``.
+# The launch child writes ``P`` to the exec pipe once it holds the whole launch payload, and
+# ``N`` when it fails before ``execve``, so ``P`` alone means the trainer was started.
+_PAYLOAD_BYTE = b"P"
 _NOT_STARTED_BYTE = b"N"
 
 
@@ -507,6 +509,7 @@ def _run_trainer(ready_fd: int, ack_fd: int, exec_fd: int) -> int:
         os.close(ack_fd)
     if payload is None:
         return 75
+    os.write(exec_fd, _PAYLOAD_BYTE)
     cmd, env, cwd = payload
 
     if cwd is not None:
@@ -567,14 +570,18 @@ def _trainer_started(exec_read: int) -> bool:
     """Say whether the reaped launch child reached ``execve``.
 
     Every write end of the pipe is gone once the root is reaped: the guardian closed its own
-    after the fork, and the child's closed on exec or on exit. So the read cannot block, and
-    end-of-file means the exec succeeded; a setup failure left one byte first.
+    after the fork, and the child's closed on exec or on exit. So the read cannot block. The
+    trainer started when the child received its payload and reported no failure after it. A
+    child the guardian's cancellation killed while it still waited for its payload wrote
+    nothing, so the controller's abort of a launch it never delivered reads as not started
+    however that abort and the child's end-of-file are scheduled.
 
     :param int exec_read: Non-blocking read end of the exec pipe.
-    :return bool: ``False`` only when the child reported a failure before ``execve``.
+    :return bool: ``True`` when the child received its payload and reached ``execve``, or the
+        pipe cannot be read.
     """
     try:
-        return os.read(exec_read, 1) != _NOT_STARTED_BYTE
+        return os.read(exec_read, 2) == _PAYLOAD_BYTE
     except OSError:
         return True
 
@@ -622,7 +629,8 @@ def main(argv: list[str] | None = None) -> int:
         Guardian cancellation preserves SIGTERM as the result even if the trainer handles it by exiting zero.
         The lifecycle record says how the attempt ended: ``trainer`` with the root's code
         when it exited by itself, ``cancelled`` for SIGTERM, ``timed_out`` for
-        :data:`TIMEOUT_CANCEL_SIGNAL`, and ``not_started`` when the launch child failed before ``execve``.
+        :data:`TIMEOUT_CANCEL_SIGNAL`, and ``not_started`` when the launch child failed before
+        ``execve`` or never received its payload, even if a cancellation ended it.
     """
     args = sys.argv[1:] if argv is None else argv
     if len(args) not in {2, 6}:
@@ -634,8 +642,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # A cancellation request must wait until the guardian can preserve its intent.
     signal.pthread_sigmask(signal.SIG_SETMASK, cancel_signals)
-    # Both ends close on exec. The child keeps the write end open until ``execve`` and writes
-    # one byte when setup fails, so a trainer that itself exits 75 is not read as unstarted.
+    # Both ends close on exec. The child keeps the write end open until ``execve``, writes one
+    # byte when it holds its payload and another when setup fails (``_trainer_started``), so a
+    # trainer that itself exits 75 is not read as unstarted.
     exec_read, exec_write = os.pipe()
 
     child_pid = os.fork()
@@ -755,7 +764,10 @@ def main(argv: list[str] | None = None) -> int:
         if len(args) == 6:
             ended_by = cancelled_as
             return_code: int | None = None
-            if ended_by is None and not _trainer_started(exec_read):
+            # A launch the controller aborted before delivering its payload is a launch
+            # failure even when the abort's cancellation reached this guardian first: an
+            # interruption is owed a rerun, and scheduling must not decide which one it is.
+            if not _trainer_started(exec_read):
                 ended_by = ENDED_BY_NOT_STARTED
             elif ended_by is None:
                 ended_by = ENDED_BY_TRAINER

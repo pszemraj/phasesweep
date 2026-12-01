@@ -340,7 +340,7 @@ def test_spawn_interrupt_after_popen_preserves_cleanup_evidence(
         assert lifecycle.state in {"launching", "terminating", "exited"}
         if lifecycle.state == "exited":
             assert lifecycle.cleanup_confirmed is True
-            assert lifecycle.ended_by in {"cancelled", "not_started"}
+            assert lifecycle.ended_by == "not_started"
             assert lifecycle.duration_seconds is not None
         elif lifecycle.state == "terminating":
             assert lifecycle.ended_by == "cancelled"
@@ -360,15 +360,13 @@ def test_payload_delivery_interrupt_cleans_registered_trainer_group(
     import phasesweep.runtime.shutdown as shutdown
 
     real_write_all = process._write_all
+    os.mkfifo(started := tmp_path / "started")
 
     def deliver_then_interrupt(
-        fd: int,
-        data: bytes,
-        *,
-        deadline: float | None = None,
-        pid: int = -1,
+        fd: int, data: bytes, *, deadline: float | None = None, pid: int = -1
     ) -> None:
         real_write_all(fd, data, deadline=deadline, pid=pid)
+        started.read_bytes()  # Blocks until the trainer runs, so the interrupt cancels it.
         raise KeyboardInterrupt
 
     real_abort = process._abort_launch
@@ -385,7 +383,7 @@ def test_payload_delivery_interrupt_cleans_registered_trainer_group(
     with pytest.raises(expected):
         _run_supervised(
             attempt_dir,
-            "exec sleep 30",
+            f"echo > {shlex.quote(str(started))}; exec sleep 30",
             timeout=None,
             attempt_id="interrupted-payload-delivery",
         )
@@ -440,7 +438,7 @@ def test_identity_write_failure_marks_launch_before_popen(
     assert lifecycle is not None
     assert lifecycle.state == "exited"
     assert lifecycle.cleanup_confirmed is True
-    assert lifecycle.ended_by in {"cancelled", "not_started"} and lifecycle.return_code is None
+    assert (lifecycle.ended_by, lifecycle.return_code) == ("not_started", None)
     assert lifecycle.duration_seconds is not None and lifecycle.duration_seconds >= 0
     assert not _process_group_alive(result.pid)
     assert not (attempt_dir / PROCESS_IDENTITY_FILE).exists()

@@ -610,6 +610,39 @@ def _finish_guardian(guardian: subprocess.Popen[bytes], pgid: int, status_read: 
         process._unregister(pgid)
 
 
+def test_a_cancellation_before_the_payload_records_the_attempt_not_started(
+    tmp_path: Path,
+) -> None:
+    """A guardian cancelled while its trainer still waits for the payload records ``not_started``.
+
+    The controller aborts a launch whose identity or payload write failed by cancelling the
+    guardian. The cancellation can land before the trainer reads end-of-file, and the trainer
+    never ran either way, so the attempt is a launch failure, never an interruption owed a rerun.
+    Holding the payload pipe open forces that ordering.
+    """
+    process.write_attempt_lifecycle(tmp_path, attempt_id="settle", state="launching")
+    with (tmp_path / "guardian.log").open("w") as output:
+        guardian, pgid, ack_write, status_read = process._spawn_blocked_supervisor(
+            stdout=output,
+            stderr=output,
+            lifecycle_args=(str(tmp_path), "settle", str(time.monotonic())),
+            label="trial",
+        )
+    try:
+        # The ready frame has arrived, so the trainer is blocked reading the open payload pipe.
+        guardian.send_signal(signal.SIGTERM)
+        guardian.wait(timeout=10)
+    finally:
+        os.close(ack_write)
+        os.close(status_read)
+        process._unregister(pgid)
+
+    lifecycle = read_attempt_lifecycle(tmp_path, expected_attempt_id="settle")
+    assert lifecycle is not None and lifecycle.state == "exited" and lifecycle.cleanup_confirmed
+    assert (lifecycle.ended_by, lifecycle.return_code) == ("not_started", None)
+    assert not reaper._process_group_alive(pgid)
+
+
 @pytest.mark.parametrize("child", ["helper", "persistent"])
 def test_cancellation_after_root_exit_does_not_cut_the_settle_short(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child: str
