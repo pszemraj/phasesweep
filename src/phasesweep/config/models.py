@@ -237,7 +237,26 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
     :return list[str]: One sentence per warning.
     """
     warnings: list[str] = []
-    flags = _argparse_boolean_flags(experiment)
+    flags: list[str] = []
+    if experiment.override_format == "argparse":
+        flags += [
+            f"--{key} (trainer_config)"
+            for key, value in flatten_trainer_config(experiment.trainer_config).items()
+            if isinstance(value, bool)
+        ]
+        for phase in experiment.phases:
+            flags += [
+                f"--{key} (phase {phase.name!r} fixed_overrides)"
+                for key, value in phase.fixed_overrides.items()
+                if isinstance(value, bool)
+            ]
+            flags += [
+                f"--{key} (phase {phase.name!r} "
+                f"{'repeats' if phase.repeats is not None and key == phase.repeats.key else 'search_space'})"
+                for key, param in sampler_search_space(phase).items()
+                if isinstance(param, CategoricalParam)
+                and any(isinstance(choice, bool) for choice in param.choices)
+            ]
     if flags:
         warnings.append(
             "argparse renders booleans as --key=true/--key=false, which a store_true flag "
@@ -302,36 +321,6 @@ def experiment_disclosures(
                 *((True, line) for line in search_space_warnings(phase)),
             ],
         )
-
-
-def _argparse_boolean_flags(experiment: Experiment) -> list[str]:
-    """Name each flag ``override_format: argparse`` would render with a boolean value.
-
-    :param Experiment experiment: Loaded experiment.
-    :return list[str]: One ``--key (where)`` entry per boolean trainer_config leaf, fixed
-        override, categorical choice or repeat value; empty under another override format.
-    """
-    if experiment.override_format != "argparse":
-        return []
-    flags = [
-        f"--{key} (trainer_config)"
-        for key, value in flatten_trainer_config(experiment.trainer_config).items()
-        if isinstance(value, bool)
-    ]
-    for phase in experiment.phases:
-        flags.extend(
-            f"--{key} (phase {phase.name!r} fixed_overrides)"
-            for key, value in phase.fixed_overrides.items()
-            if isinstance(value, bool)
-        )
-        flags.extend(
-            f"--{key} (phase {phase.name!r} "
-            f"{'repeats' if phase.repeats is not None and key == phase.repeats.key else 'search_space'})"
-            for key, param in sampler_search_space(phase).items()
-            if isinstance(param, CategoricalParam)
-            and any(isinstance(choice, bool) for choice in param.choices)
-        )
-    return flags
 
 
 def _evaluation_point_line(metric: Metric) -> str:
