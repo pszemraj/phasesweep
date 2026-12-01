@@ -1123,12 +1123,12 @@ def _rebuild_attempt_intents(
 
     Each is built from the row that launched the attempt, which is the generation's own.
     Without persistent storage the ledger that held an ended generation's trials is gone, so
-    each managed attempt of an unpublished one ends with the status that ends its summary run.
+    each managed attempt ends with the status :func:`_ended_status` names for its generation.
 
     :param Experiment experiment: Configured experiment.
     :param ValidatedLedger ledger: The experiment's validated ledger, holding the attempts' trials.
-    :param Iterable[str] generation_ids: Ended, unpublished generations whose attempts are
-        checked; never a live invocation's.
+    :param Iterable[str] generation_ids: Ended generations whose attempts are checked, published
+        ones only without persistent storage; never a live invocation's.
     :param dict[str, TrackingSyncRefusedError] | None unresolved: Collect per-generation lifecycle
         errors when rebuilding across generations. Raise on the first such error by default.
     :param Mapping[str, _RecordedGeneration] | None recorded: Lifecycle states the caller already
@@ -1196,10 +1196,11 @@ def _ended_status(
     unresolved: dict[str, TrackingSyncRefusedError] | None = None,
     recorded: _RecordedGeneration | None = None,
 ) -> tuple[str, str | None] | None:
-    """Name the status and failure that end a generation's runs, if unpublished.
+    """Name the status and failure that end a generation's runs.
 
-    It is the status the failure in the generation's lifecycle record maps to, or KILLED
-    when no terminal record was written, as when the invocation was killed outright.
+    It is the status the failure in the generation's lifecycle record maps to, KILLED when no
+    terminal record was written, as when the invocation was killed outright, or, for a published
+    generation, FAILED: its trials ended their runs, so a run bound later never had a trainer.
 
     :param Experiment experiment: Configured experiment.
     :param str generation_id: Ended generation.
@@ -1209,7 +1210,7 @@ def _ended_status(
         reads each record once; ``None`` reads it here.
     :raises TrackingSyncRefusedError: The record cannot supply a status and no collector is set.
     :return tuple[str, str | None] | None: ``FAILED`` or ``KILLED`` and the failure class when
-        recorded. ``None`` for a published or unresolved generation.
+        recorded. ``None`` for an unresolved generation.
     """
     from phasesweep.engine.paths import _generation_record_path
 
@@ -1217,8 +1218,6 @@ def _ended_status(
         return None
     if recorded is None:
         recorded = _generation_publication_record(experiment, generation_id)
-    if recorded.state == "published":
-        return None
     if recorded.problem is not None:
         path = _generation_record_path(experiment, generation_id)
         error = TrackingSyncRefusedError(
@@ -1231,7 +1230,7 @@ def _ended_status(
             raise error
         unresolved[generation_id] = error
         return None
-    if recorded.state in {"failed", "publication_failed"}:
+    if recorded.state in {"failed", "publication_failed", "published"}:
         return _failure_status(recorded.error_class), recorded.error_class
     return "KILLED", None
 
@@ -1368,9 +1367,9 @@ def _stage_outstanding(
     A published generation's missing records are rebuilt from its own reading: attempt
     outcomes from the rows its winners were selected among, stamped as its other records are
     so a later generation's reading stays the one its runs show, and its winner and summary
-    records from its committed artifacts. An unpublished generation's attempt records are
-    rebuilt from the rows that launched its attempts, and its summary-run record from its
-    lifecycle record. Records already saved are kept as they are.
+    records from its committed artifacts. An unpublished generation's attempt records, and
+    without persistent storage a published one's, are rebuilt from the rows that launched them,
+    its summary-run record from its lifecycle record. Records already saved are kept as they are.
 
     :param Experiment experiment: Configured experiment whose target the tree recorded.
     :param ValidatedLedger ledger: The experiment's validated ledger, holding the attempts' trials.
@@ -1389,7 +1388,8 @@ def _stage_outstanding(
     }
     published = [name for name, record in recorded.items() if record.state == "published"]
     ended = [name for name in generation_ids if name not in published]
-    _rebuild_attempt_intents(experiment, ledger, ended, unresolved=unresolved, recorded=recorded)
+    rebuilt = ended if experiment.persistent else generation_ids
+    _rebuild_attempt_intents(experiment, ledger, rebuilt, unresolved=unresolved, recorded=recorded)
     _save_ended_summaries(experiment, ended, unresolved=unresolved, recorded=recorded)
     for generation_id in published:
         _save_reading(experiment, ledger, generation_id, ended=True)

@@ -1384,6 +1384,45 @@ def test_sync_binds_and_finishes_a_run_created_after_its_attempt_gave_up(
     )
 
 
+def test_an_in_memory_published_generations_late_created_run_is_finished_failed(
+    tmp_path, monkeypatch
+):
+    """A managed run whose creation an outage left unconfirmed, created after its in-memory generation published, is ended FAILED by the sync that binds it: its trainer never launched, and no ledger holds its trial."""
+    from phasesweep.tracking.mlflow import OperationOutcomeUnknownError
+
+    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
+    experiment = Experiment.model_validate(config)
+    assert not experiment.persistent
+    respond = session.request_operation
+    late: dict[str, str] = {}
+    appeared = {"late": False}
+
+    def first_attempt_creation(request, **kwargs):
+        binding = request.get("binding", {})
+        if request["action"] == "create" and binding["phase"] != "generation" and not late:
+            late.update(binding, run_id="late-run")
+            raise OperationOutcomeUnknownError("response lost")
+        if request["action"] == "find":
+            found = appeared["late"] and binding["attempt_id"] == late.get("attempt_id")
+            return {"found": True, "binding": late} if found else {"found": False}
+        return respond(request, **kwargs)
+
+    monkeypatch.setattr(session, "request_operation", first_attempt_creation)
+    reports = []
+    run_experiment(experiment, terminal_callback=reports.append)
+    generation = reports[0].generation_id
+    assert read_status(experiment)["published_generation_id"] == generation
+    appeared["late"] = True
+    uploads.clear()
+    publication.sync_tracking(experiment, generation)
+    attempt = session.attempt_tracking_dir(
+        _experiment_dir(experiment), generation, late["attempt_id"]
+    )
+    assert session.read_binding(attempt)["run_id"] == "late-run"
+    assert [r["finish"] for r in uploads if r["binding"]["run_id"] == "late-run"] == ["FAILED"]
+    assert publication.delivery_status(experiment, generation)["pending"] == 0
+
+
 @pytest.mark.parametrize(
     "answer,upload",
     [
@@ -1620,7 +1659,7 @@ def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_p
     [
         (None, None, "KILLED"),
         (None, "failed", "FAILED"),
-        (None, "published", None),
+        (None, "published", "FAILED"),
         ("journal", None, None),
     ],
     ids=["in-memory-killed", "in-memory-failed", "in-memory-published", "persistent"],
@@ -1631,8 +1670,8 @@ def test_only_an_in_memory_generation_ends_an_attempt_its_ledger_lost(
     """A bound attempt the ledger does not hold ends with its ended generation's status only without persistent storage.
 
     It ends KILLED, or with the status the generation's recorded failure maps to. A published
-    generation's attempt is left alone, and with persistent storage a missing trial stays
-    unresolved.
+    generation's attempt, bound after its trials ended their runs, never launched and ends FAILED.
+    With persistent storage a missing trial stays unresolved.
     """
     from phasesweep.engine.generation import _write_generation_state
 
