@@ -20,7 +20,13 @@ import pytest
 
 import phasesweep.mcp.runs as mcp_runs
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
-from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus, write_status_file
+from phasesweep.mcp.runs import (
+    RunHandle,
+    RunStore,
+    TerminalStatus,
+    UnreadableRecord,
+    write_status_file,
+)
 from phasesweep.runtime.files import UnsafePrivatePathError, private_atomic_write_text
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from tests.conftest import (
@@ -762,12 +768,15 @@ def test_launch_inventory_reports_malformed_and_orphaned_run_authority(tmp_path:
 
     assert [handle.run_id for handle in handles] == ["exp-valid"]
     assert unreadable_records == {
-        "run:broken",
-        "run:exp-dangling",
-        "run:exp-directory",
-        "run:exp-heartbeat",
-        "run:exp-orphan",
-        "run:exp-transition",
+        UnreadableRecord(run_id, run_id)
+        for run_id in (
+            "broken",
+            "exp-dangling",
+            "exp-directory",
+            "exp-heartbeat",
+            "exp-orphan",
+            "exp-transition",
+        )
     }
 
 
@@ -783,7 +792,7 @@ def test_dangling_handle_still_reserves_launch_authority(tmp_path: Path) -> None
     handle_path.symlink_to("missing-handle.json")
 
     assert store.get("dangling") is None
-    assert store.launch_inventory() == ([], {"run:dangling"})
+    assert store.launch_inventory() == ([], {UnreadableRecord("dangling", "dangling")})
 
 
 @pytest.mark.parametrize(
@@ -833,7 +842,10 @@ def test_run_state_json_live_symlinks_are_rejected(tmp_path: Path, record_kind: 
 
     if record_kind == "handle":
         assert store.get(handle.run_id) is None
-        assert store.launch_inventory() == ([], {f"run:{handle.run_id}"})
+        assert store.launch_inventory() == (
+            [],
+            {UnreadableRecord(handle.run_id, handle.run_id)},
+        )
     elif record_kind == "status":
         assert store.recorded_terminal_status(handle) is None
         assert store.observe(handle).state == "running"

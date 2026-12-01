@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from typing import Literal, TypeAlias
 
-from phasesweep.mcp.runs import decode_unreadable_record
+from phasesweep.mcp.runs import UnreadableRecord
 from phasesweep.runtime.reaper import in_initial_pid_namespace
 from phasesweep.runtime.terminal import command_line, plural
 
@@ -472,12 +472,11 @@ class RunCapacityUnknownError(McpToolError):
     """Raised when persisted run records cannot prove launch capacity."""
 
     def __init__(
-        self, unreadable: Collection[str], recoverable_run_ids: Sequence[str] = ()
+        self, unreadable: Collection[UnreadableRecord], recoverable_run_ids: Sequence[str] = ()
     ) -> None:
         """Create a fail-closed capacity error without exposing state paths.
 
-        :param Collection[str] unreadable: Distinct malformed or orphaned record identities,
-            ``run:<id>`` or ``handle:<file name under runs/>``.
+        :param Collection[UnreadableRecord] unreadable: Distinct malformed or orphaned records.
         :param Sequence[str] recoverable_run_ids: Safe run ids whose only
             evidence is a provably pre-spawn config snapshot.
         """
@@ -488,12 +487,10 @@ class RunCapacityUnknownError(McpToolError):
                 f" Pre-spawn orphan run id(s): {ids}. Ask the operator to "
                 f"{recover_run_step('RUN_ID')} for each of them."
             )
-        decoded = (decode_unreadable_record(identity) for identity in unreadable)
-        # Each label is a run id, or ``runs/<file name>`` for a handle file that names none.
         listed = sorted(
-            (label, run_id is None)
-            for run_id, label in decoded
-            if run_id is None or run_id not in recoverable_run_ids
+            (record.label, record.run_id is None)
+            for record in unreadable
+            if record.run_id is None or record.run_id not in recoverable_run_ids
         )
         remaining = ""
         if listed:

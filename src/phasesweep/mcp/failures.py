@@ -68,20 +68,6 @@ def _with_cause(failure: JsonObject, cause: JsonObject | None) -> JsonObject:
     return {**failure, "cause": {key: value for key, value in cause.items() if key != "cause"}}
 
 
-def _validated(failure: JsonObject | None) -> JsonObject | None:
-    """Validate a composed failure against the schema every response carries it under.
-
-    :param JsonObject | None failure: Failure to report, or ``None``.
-    :return JsonObject | None: The failure dumped through :class:`FailurePayload`.
-    :raises pydantic.ValidationError: If the composition breaks the response schema.
-    """
-    if failure is None:
-        return None
-    return json_object(
-        FailurePayload.model_validate(failure).model_dump(mode="json", exclude_none=True)
-    )
-
-
 _CLEANUP_SETTLED_REMEDIATION = (
     "Operator recovery settled this run's process cleanup. The run ended without completing; "
     f"{NEW_RUN_RESUMES}."
@@ -142,7 +128,7 @@ def response_failure(
         unavailable.
     :param McpPublicationState | None publication_integrity: The response's publication verdict,
         or ``None`` when it reports none.
-    :return JsonObject | None: The validated failure, or ``None`` when the run has none.
+    :return JsonObject | None: The failure, or ``None`` when the run has none.
     """
     if observation is None:
         observation = runs.observe(handle, view=view)
@@ -158,7 +144,7 @@ def response_failure(
         failure = _recovery_failure(handle, observation, diagnosis.recorded)
     elif failure is None and publication_integrity is not None and observation.state != "running":
         failure = _PUBLICATION_FAILURES.get(publication_integrity)
-    return _validated(failure)
+    return failure
 
 
 def _recovery_failure(
@@ -199,7 +185,7 @@ def run_failure_payload(
     observation: RunObservation,
     force_snapshot_unavailable: bool = False,
 ) -> JsonObject | None:
-    """Return a validated safe terminal failure, never the raw exception text.
+    """Return a safe terminal failure, never the raw exception text.
 
     The cancel refusal for a runner this server cannot observe composes its own remedy when
     this diagnosis has none, so it reads this rather than :func:`response_failure`.
@@ -212,11 +198,9 @@ def run_failure_payload(
         for this payload.
     :param bool force_snapshot_unavailable: The result response has already
         refused a non-finalized or missing snapshot even if run state stays live.
-    :return JsonObject | None: The run's ``failure`` payload validated
-        against :class:`FailurePayload` and dumped to JSON-safe types. A
-        terminal run with no usable result snapshot receives a generated
-        snapshot-unavailable failure; otherwise returns ``None`` when no
-        valid failure was recorded.
+    :return JsonObject | None: The run's ``failure`` payload. A terminal run with no usable
+        result snapshot receives a generated snapshot-unavailable failure; otherwise returns
+        ``None`` when no valid failure was recorded.
     """
     diagnosis = _diagnose(
         runs,
@@ -225,7 +209,7 @@ def run_failure_payload(
         observation=observation,
         force_snapshot_unavailable=force_snapshot_unavailable,
     )
-    return _validated(diagnosis.failure)
+    return diagnosis.failure
 
 
 @dataclass(frozen=True)

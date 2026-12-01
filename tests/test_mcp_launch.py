@@ -46,7 +46,7 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH
-from phasesweep.mcp.runs import RunHandle, RunnerView, RunStore
+from phasesweep.mcp.runs import RunHandle, RunnerView, RunStore, UnreadableRecord
 from phasesweep.mcp.server import (
     _safe_tool,
 )
@@ -472,10 +472,11 @@ def test_resume_gate_applies_the_run_preflight_acceptance_rule(
 def test_capacity_refusal_notes_runs_files_only_for_the_records_it_lists() -> None:
     """A handle file past the listing cap gets no note about listed runs/ files."""
     # Run ids that sort before ``runs/`` fill the listing cap ahead of the handle file.
-    many_runs = {f"run:a-{index}" for index in range(6)}
+    many_runs = {UnreadableRecord(f"a-{index}", f"a-{index}") for index in range(6)}
+    handle_file = UnreadableRecord(None, "runs/zz bad.json")
 
-    unlisted_file = str(RunCapacityUnknownError(many_runs | {"handle:zz bad.json"}))
-    listed_file = str(RunCapacityUnknownError({"run:a-0", "handle:zz bad.json"}))
+    unlisted_file = str(RunCapacityUnknownError(many_runs | {handle_file}))
+    listed_file = str(RunCapacityUnknownError({UnreadableRecord("a-0", "a-0"), handle_file}))
 
     assert "and 2 more" in unlisted_file
     assert "move a listed `runs/` file as it is" not in unlisted_file

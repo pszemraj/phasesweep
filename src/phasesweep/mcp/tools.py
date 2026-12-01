@@ -102,7 +102,7 @@ from phasesweep.mcp.runs import (
     RunnerView,
     RunState,
     RunStore,
-    decode_unreadable_record,
+    UnreadableRecord,
     write_status_file_if_absent,
 )
 from phasesweep.mcp.snapshots import (
@@ -262,14 +262,13 @@ def _cursor_offset(cursor: str | None) -> int:
     return offset
 
 
-def _unreadable_run_ids(unreadable: set[str]) -> list[str]:
+def _unreadable_run_ids(unreadable: set[UnreadableRecord]) -> list[str]:
     """Return the run ids that unreadable launch-inventory records name.
 
-    :param set[str] unreadable: Identities from :meth:`RunStore.launch_inventory`.
+    :param set[UnreadableRecord] unreadable: Records from :meth:`RunStore.launch_inventory`.
     :return list[str]: Run ids, leaving out handle files that name none.
     """
-    decoded = (decode_unreadable_record(identity)[0] for identity in unreadable)
-    return [run_id for run_id in decoded if run_id is not None]
+    return [record.run_id for record in unreadable if record.run_id is not None]
 
 
 def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int | None:

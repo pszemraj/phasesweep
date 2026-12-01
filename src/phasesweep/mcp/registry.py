@@ -47,7 +47,6 @@ from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
     RunStore,
     UnsupportedStateFormatError,
-    decode_unreadable_record,
 )
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
@@ -308,11 +307,11 @@ def _check_run_inventory(store: RunStore) -> None:
                 suggestion="Run this check again after the launch or recovery finishes.",
             )
         _, unreadable = store.launch_inventory()
-        blocking = set()
-        for identity in unreadable:
-            run_id, _ = decode_unreadable_record(identity)
-            if run_id is None or not store.is_pre_spawn_orphan(run_id):
-                blocking.add(identity)
+        blocking = {
+            record
+            for record in unreadable
+            if record.run_id is None or not store.is_pre_spawn_orphan(record.run_id)
+        }
         if blocking:
             raise CatalogError(str(RunCapacityUnknownError(blocking)))
 

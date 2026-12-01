@@ -93,11 +93,6 @@ _RUN_EVIDENCE_SUFFIXES = (
     ".transition.lock",
     ".heartbeat",
 )
-#: Prefixes of the identities :meth:`RunStore.launch_inventory` gives records it cannot
-#: read: ``run:<id>`` names a run id, and ``handle:<file name>`` a handle file under
-#: ``runs/`` whose stem is no safe run id.
-_UNREADABLE_RUN = "run:"
-_UNREADABLE_HANDLE_FILE = "handle:"
 #: The operator's step for a state directory in another format, which nothing migrates.
 FRESH_STATE_DIR_STEP = "Point the catalog's `state_dir` at a new directory."
 MCP_STATE_FORMAT_VERSION = 16
@@ -106,17 +101,14 @@ _STATE_FORMAT_MARKER_NAME = ".phasesweep-format.json"
 _STATE_FORMAT_MARKER_PAYLOAD = {"schema_version": MCP_STATE_FORMAT_VERSION}
 
 
-def decode_unreadable_record(identity: str) -> tuple[str | None, str]:
-    """Decode an unreadable-record identity from :meth:`RunStore.launch_inventory`.
+@dataclass(frozen=True)
+class UnreadableRecord:
+    """A persisted run record :meth:`RunStore.launch_inventory` cannot read."""
 
-    :param str identity: ``run:<id>`` or ``handle:<file name under runs/>``.
-    :return tuple[str | None, str]: The run id it names, or ``None`` for a handle file, and
-        how the operator finds it: the run id, or ``runs/<file name>``.
-    """
-    if identity.startswith(_UNREADABLE_RUN):
-        run_id = identity.removeprefix(_UNREADABLE_RUN)
-        return run_id, run_id
-    return None, f"runs/{identity.removeprefix(_UNREADABLE_HANDLE_FILE)}"
+    run_id: str | None
+    """The run the record belongs to, or ``None`` for a handle file whose stem is no run id."""
+    label: str
+    """How the operator finds it: the run id, or ``runs/<file name>``."""
 
 
 class UnsupportedStateFormatError(ValueError):
@@ -807,22 +799,22 @@ class RunStore:
         )
         return any(self._path_entry_exists(path) for path in paths)
 
-    def _scan_handles(self) -> tuple[list[RunHandle], set[str]]:
+    def _scan_handles(self) -> tuple[list[RunHandle], set[UnreadableRecord]]:
         """Load persisted handles and identify malformed handle records.
 
-        :return tuple: Readable handles and stable identities for malformed
-            handle files. Orphaned sibling evidence is outside
-            this scan and is added only by :meth:`launch_inventory`.
+        :return tuple[list[RunHandle], set[UnreadableRecord]]: Readable handles and the
+            malformed handle files. Orphaned sibling evidence is outside this scan and is
+            added only by :meth:`launch_inventory`.
         """
         handles: list[RunHandle] = []
-        unreadable: set[str] = set()
+        unreadable: set[UnreadableRecord] = set()
         for path in self._runs_dir.glob("*.json"):
             handle = self._load_handle(path, expected_run_id=path.stem)
             if handle is None:
                 unreadable.add(
-                    f"{_UNREADABLE_RUN}{path.stem}"
+                    UnreadableRecord(path.stem, path.stem)
                     if SAFE_NAME_PATTERN.fullmatch(path.stem)
-                    else f"{_UNREADABLE_HANDLE_FILE}{path.name}"
+                    else UnreadableRecord(None, f"runs/{path.name}")
                 )
                 continue
             handles.append(handle)
@@ -836,14 +828,14 @@ class RunStore:
         handles, _unreadable = self._scan_handles()
         return handles
 
-    def launch_inventory(self) -> tuple[list[RunHandle], set[str]]:
+    def launch_inventory(self) -> tuple[list[RunHandle], set[UnreadableRecord]]:
         """Load handles and identify unreadable records that reserve launch capacity.
 
         Read tools skip malformed handles; launch cannot assume those records are terminal.
         The caller must hold :meth:`launch_lock` across this scan and spawn.
 
-        :return tuple[list[RunHandle], set[str]]: Readable handles and stable
-            identities for malformed handles or orphan evidence.
+        :return tuple[list[RunHandle], set[UnreadableRecord]]: Readable handles and the
+            malformed handles or orphan evidence.
         """
         handles, unreadable = self._scan_handles()
         readable_ids = {handle.run_id for handle in handles}
@@ -854,7 +846,7 @@ class RunStore:
                     continue
                 run_id = path.name[: -len(suffix)]
                 if SAFE_NAME_PATTERN.fullmatch(run_id) and run_id not in readable_ids:
-                    unreadable.add(f"{_UNREADABLE_RUN}{run_id}")
+                    unreadable.add(UnreadableRecord(run_id, run_id))
                 break
         return handles, unreadable
 

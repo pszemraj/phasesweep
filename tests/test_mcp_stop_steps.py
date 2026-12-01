@@ -20,7 +20,7 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.failures import response_failure
 from phasesweep.mcp.runner import FailurePayload, _cleanup_uncertain_payload
-from phasesweep.mcp.runs import RunStore
+from phasesweep.mcp.runs import RunStore, UnreadableRecord
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import reaper
 from tests.mcp_helpers import (
@@ -181,7 +181,7 @@ def test_a_run_that_requires_recovery_names_the_operators_step(
         ExperimentBusyError("srv", RUN_ID, runner_observable=False),
         ConcurrencyLimitError(1, 1, [RUN_ID], recovery_required_run_ids=[RUN_ID]),
         ConcurrencyLimitError(1, 1, [RUN_ID], unobservable_run_ids=[RUN_ID]),
-        RunCapacityUnknownError({f"run:{RUN_ID}"}, [RUN_ID]),
+        RunCapacityUnknownError({UnreadableRecord(RUN_ID, RUN_ID)}, [RUN_ID]),
         RunNamespaceMismatchError(RUN_ID),
     ],
     ids=lambda refusal: type(refusal).__name__,
