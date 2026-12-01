@@ -53,6 +53,7 @@ from phasesweep.mcp.snapshots import (
     RunResultSnapshot,
     capture_result_snapshot,
 )
+from phasesweep.mcp.tool_names import TOOL_LIST_EXPERIMENTS
 from phasesweep.mcp.tools import PhaseSweepMCP
 from tests.conftest import (
     isolated_module_build,
@@ -1276,8 +1277,10 @@ def test_list_experiments_pages_catalog(tmp_path: Path) -> None:
 
     with pytest.raises(McpToolError, match="invalid cursor"):
         app.list_experiments(cursor="not-a-cursor")
-    with pytest.raises(McpToolError, match="limit must be between"):
-        app.list_experiments(limit=0)
+    with pytest.raises(McpToolError, match="invalid cursor"):
+        app.list_experiments(cursor="-1")
+    refused = call_mcp_tool(app, TOOL_LIST_EXPERIMENTS, {"limit": 0})
+    assert refused.isError
 
 
 def test_explain_config_returns_entries_and_closest(tmp_path: Path) -> None:

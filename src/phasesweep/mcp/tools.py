@@ -26,7 +26,6 @@ from typing import Literal, NamedTuple
 
 from phasesweep.config.models import Experiment
 from phasesweep.config.reference import (
-    ReferenceEntry,
     first_sentence,
     lookup_or_suggest,
     packaged_reference,
@@ -113,7 +112,7 @@ from phasesweep.mcp.snapshots import (
     parse_result_snapshot,
     run_result_snapshot,
 )
-from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN, TOOL_LAUNCH_RUN
+from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN, TOOL_LAUNCH_RUN, TOOL_LIST_EXPERIMENTS
 from phasesweep.runtime.files import ensure_private_dir, open_private_text
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_text
 from phasesweep.runtime.process import fd_ready
@@ -128,7 +127,6 @@ from phasesweep.runtime.time import parse_utc_iso, utc_now_iso
 log = logging.getLogger("phasesweep.mcp.server")
 
 DEFAULT_LIST_LIMIT = 50
-MAX_LIST_LIMIT = 100
 # Default wait fits within common 30-second MCP client deadlines.
 AWAIT_DEFAULT_TIMEOUT_SECONDS = 20
 AWAIT_MIN_TIMEOUT_SECONDS = 5
@@ -225,39 +223,6 @@ def _runner_protocol_argv(
     if launch_lease_fd is not None:
         argv += ["--launch-lease-fd", str(launch_lease_fd)]
     return argv
-
-
-def _config_entry_payload(entry: ReferenceEntry, description: str) -> JsonObject:
-    """Build the agent-visible record of one documented config key.
-
-    :param ReferenceEntry entry: Documented key from the packaged reference.
-    :param str description: Description text to report for the key.
-    :return JsonObject: The key's path, signature, section and description.
-    """
-    return {
-        "path": entry.path,
-        "signature": entry.signature,
-        "section": entry.section,
-        "description": description,
-    }
-
-
-def _cursor_offset(cursor: str | None) -> int:
-    """Decode a pagination cursor, the decimal offset ``next_cursor`` carries, into a list offset.
-
-    :param str | None cursor: Cursor supplied by the agent.
-    :return int: Zero-based catalog offset.
-    :raises McpToolError: If the cursor cannot be parsed as a non-negative integer offset.
-    """
-    if cursor is None:
-        return 0
-    try:
-        offset = int(cursor)
-    except ValueError:
-        raise McpToolError("invalid cursor; use next_cursor returned by list_experiments") from None
-    if offset < 0:
-        raise McpToolError("invalid cursor; use next_cursor returned by list_experiments")
-    return offset
 
 
 def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int | None:
@@ -501,11 +466,16 @@ class PhaseSweepMCP:
         :param int limit: Maximum catalog entries to return.
         :param str | None cursor: Optional pagination cursor returned by a prior call.
         :return JsonObject: Catalog page safe for the agent.
-        :raises McpToolError: If ``limit`` is outside ``1..MAX_LIST_LIMIT`` or the cursor is not a non-negative integer offset.
+        :raises McpToolError: If the cursor is not a non-negative integer offset.
         """
-        if limit < 1 or limit > MAX_LIST_LIMIT:
-            raise McpToolError(f"limit must be between 1 and {MAX_LIST_LIMIT}")
-        offset = _cursor_offset(cursor)
+        try:
+            offset = 0 if cursor is None else int(cursor)
+        except ValueError:
+            offset = -1
+        if offset < 0:
+            raise McpToolError(
+                f"invalid cursor; use next_cursor returned by {TOOL_LIST_EXPERIMENTS}"
+            )
         registry, refusal = self._refresh_registry()
         experiments = registry.summaries(launch_refused=refusal is not None)
         total_count = len(experiments)
@@ -533,34 +503,36 @@ class PhaseSweepMCP:
             the closest documented keys when it did not, and the general notes when no key was
             given.
         """
-        entries: list[JsonValue]
+        rules: list[JsonValue] = []
+        closest: list[JsonValue] = []
         if key is None or not key.strip():
-            entries = [
-                _config_entry_payload(entry, first_sentence(entry, None))
-                for entry in top_level_entries()
+            described = [(entry, first_sentence(entry, None)) for entry in top_level_entries()]
+            notes = "\n".join(reference_notes())
+        else:
+            matches, near = lookup_or_suggest(key)
+            described = [(entry, "\n".join(entry.comments)) for entry in matches]
+            rules = [
+                {"kind": group.kind, "name": group.name, "description": "\n".join(group.lines)}
+                for group in packaged_reference().rules_for(matches)
             ]
-            return {
-                "key": key,
-                "found": True,
-                "rules": [],
-                "entries": entries,
-                "closest": [],
-                "notes": "\n".join(reference_notes()),
+            closest = list(near)
+            notes = ""
+        entries: list[JsonValue] = [
+            {
+                "path": entry.path,
+                "signature": entry.signature,
+                "section": entry.section,
+                "description": description,
             }
-        matches, near = lookup_or_suggest(key)
-        rules: list[JsonValue] = [
-            {"kind": group.kind, "name": group.name, "description": "\n".join(group.lines)}
-            for group in packaged_reference().rules_for(matches)
+            for entry, description in described
         ]
-        entries = [_config_entry_payload(entry, "\n".join(entry.comments)) for entry in matches]
-        suggestions: list[JsonValue] = list(near)
         return {
             "key": key,
-            "found": bool(matches),
+            "found": bool(entries),
             "rules": rules,
             "entries": entries,
-            "closest": suggestions,
-            "notes": "",
+            "closest": closest,
+            "notes": notes,
         }
 
     def validate(self, experiment_id: str) -> JsonObject:

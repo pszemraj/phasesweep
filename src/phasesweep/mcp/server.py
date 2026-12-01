@@ -64,7 +64,6 @@ from phasesweep.mcp.tools import (
     AWAIT_MAX_TIMEOUT_SECONDS,
     AWAIT_MIN_TIMEOUT_SECONDS,
     DEFAULT_LIST_LIMIT,
-    MAX_LIST_LIMIT,
     PhaseSweepMCP,
 )
 from phasesweep.runtime.json import JsonObject, json_object
@@ -223,7 +222,7 @@ ListLimit = Annotated[
     Field(
         description="Maximum catalog entries to return. Use the next_cursor value to fetch more.",
         ge=1,
-        le=MAX_LIST_LIMIT,
+        le=100,
     ),
 ]
 MaybeCursor = Annotated[
