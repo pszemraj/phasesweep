@@ -6,6 +6,8 @@ import builtins
 import http.client
 import http.server
 import os
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -30,12 +32,52 @@ from tests.conftest import console_script
 pytestmark = pytest.mark.integration
 
 
-@contextmanager
-def _server(tmp_path):
-    """Provision explicit SQLite and proxied artifact storage outside the tree."""
+@pytest.fixture(scope="session")
+def migrated_store(tmp_path_factory):
+    """Return an empty SQLite store migrated once per test session, for each server to copy.
+
+    Migrating a new store takes about ten seconds, three times what a server takes to start on a
+    migrated one. Every xdist worker of one session shares the copy under the session's common
+    temporary root, and the first to arrive migrates it under a lock.
+    """
     pytest.importorskip("mlflow.server")
+    import fcntl
+
+    root = tmp_path_factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        root = root.parent
+    store = root / "mlflow-migrated.db"
+    with (root / "mlflow-migrated.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not store.exists():
+            partial = store.with_name(f"{store.name}.{os.getpid()}.partial")
+            subprocess.run(
+                [str(console_script("mlflow")), "db", "upgrade", f"sqlite:///{partial}"],
+                check=True,
+                capture_output=True,
+                env={**os.environ, "MLFLOW_DISABLE_AGENT_HINT": "1"},
+                timeout=120,
+            )
+            # The rename publishes the store whole, so a worker killed mid-migration leaves
+            # nothing another one would copy.
+            partial.rename(store)
+    return store
+
+
+def _die_with_parent():
+    """Ask the kernel to stop the server if the pytest process that started it dies first."""
+    import ctypes
+
+    pr_set_pdeathsig = 1
+    ctypes.CDLL(None).prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0)
+
+
+@contextmanager
+def _server(tmp_path, store):
+    """Provision explicit SQLite and proxied artifact storage outside the tree."""
     from mlflow import MlflowClient
 
+    shutil.copyfile(store, tmp_path / "mlflow.db")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -60,6 +102,9 @@ def _server(tmp_path):
             stdout=log,
             stderr=log,
             env={**os.environ, "MLFLOW_DISABLE_AGENT_HINT": "1"},
+            # The server stops its uvicorn and job-runner children on SIGTERM, so a killed
+            # xdist worker leaves none of the three behind.
+            preexec_fn=_die_with_parent,
         )
         try:
             stop = time.monotonic() + 45
@@ -76,13 +121,22 @@ def _server(tmp_path):
             yield uri, client, process
         finally:
             process.terminate()
-            process.wait(timeout=15)
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=15)
 
 
 @pytest.fixture(scope="module")
-def shared_server(tmp_path_factory):
-    """Keep one HTTP server for cases that leave its process running."""
-    with _server(tmp_path_factory.mktemp("mlflow-server")) as server:
+def shared_server(tmp_path_factory, migrated_store):
+    """Keep one HTTP server per xdist worker for cases that leave its process running.
+
+    Each case gets its own experiment on it, and its own workdir, state and cache under its
+    ``tmp_path``. Module scope frees the server's 0.7 GB once a worker moves on; a worker that
+    comes back to this module pays three seconds for a new one.
+    """
+    with _server(tmp_path_factory.mktemp("mlflow-server"), migrated_store) as server:
         yield server
 
 
@@ -94,9 +148,9 @@ def local_server(shared_server, tmp_path):
 
 
 @pytest.fixture
-def offline_server(tmp_path):
+def offline_server(tmp_path, migrated_store):
     """Give an offline replay its own server process to terminate."""
-    with _server(tmp_path) as (uri, client, process):
+    with _server(tmp_path, migrated_store) as (uri, client, process):
         yield uri, client, client.create_experiment("phasesweep-native"), process
 
 
@@ -619,8 +673,6 @@ def test_a_trainer_owned_rerun_that_binds_no_run_is_scored_from_its_earlier_run(
     local_server, harness, tmp_path: Path, stopped: str
 ) -> None:
     """A trainer-owned rerun that finds its training finished and exits 0 without a run is scored from the selected point in the earlier attempt's run, whatever MLflow status the interruption left that run in, so nothing trains twice; only an earlier run without the selected point leaves nothing to score, and the trial trains once more from step 0 in a fresh directory."""
-    import signal
-
     from phasesweep.tracking.records import OUTCOME_TAG, WINNER_TAG
 
     uri, client, experiment_id, _process = local_server
