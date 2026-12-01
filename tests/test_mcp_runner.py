@@ -1797,6 +1797,8 @@ def test_runner_persists_identity_even_when_the_project_directory_is_gone(
     ``launching`` handle that only operator recovery could retire.
     """
     store = RunStore(tmp_path / "state")
+    # The snapshot is copied at launch; the runner fails on its working directory before reading it.
+    (tmp_path / "unread.yaml").write_text("experiment: unread\n")
 
     with pytest.raises(FileNotFoundError):
         run_claimed_runner(
