@@ -16,7 +16,7 @@ from phasesweep.formats import (
     STUDY_SCHEMA_VERSION,
     TRIAL_OUTCOME_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, finite_nonnegative, json_object
+from phasesweep.runtime.json import JsonObject, finite_nonnegative, float_or_none, json_object
 
 if TYPE_CHECKING:
     from optuna import Study
@@ -447,13 +447,10 @@ def _validate_observed_block(value: object) -> dict[str, float]:
             raise ValueError(f"observed name {name!r} must be a nonempty string")
         if isinstance(number, bool) or not isinstance(number, int | float):
             raise ValueError(f"observed value for {name!r} must be a number")
-        try:
-            finite = math.isfinite(number)
-        except OverflowError:
-            finite = False
-        if not finite:
+        finite = float_or_none(number)
+        if finite is None or not math.isfinite(finite):
             raise ValueError(f"observed value for {name!r} must be finite")
-        observed[name] = float(number)
+        observed[name] = finite
     return observed
 
 
@@ -567,20 +564,17 @@ def _parsed_trial_outcome(value: object) -> _ParsedTrialOutcome | None:
         )
     ):
         return None
+    number = None if metric is None else float_or_none(metric)
+    if metric is not None and (number is None or not math.isfinite(number)):
+        return None
     try:
-        if metric is not None and (
-            isinstance(metric, bool)
-            or not isinstance(metric, int | float)
-            or not math.isfinite(metric)
-        ):
-            return None
         abort_record = None if abort is None else json_object(abort)
-    except (ValueError, OverflowError):
+    except ValueError:
         return None
     return _ParsedTrialOutcome(
         sequence=sequence,
         outcome=outcome,
-        metric=None if metric is None else float(metric),
+        metric=number,
         cause=cause,
         policy=policy,
         abort=abort_record,

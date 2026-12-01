@@ -25,7 +25,7 @@ from phasesweep.engine.state import (
     _unreplaced_attempts,
     _validate_observed_block,
 )
-from phasesweep.runtime.json import JsonObject, json_object, nonempty_text
+from phasesweep.runtime.json import JsonObject, float_or_none, json_object, nonempty_text
 
 if TYPE_CHECKING:
     from optuna.trial import FrozenTrial
@@ -617,12 +617,10 @@ def _finite_number(value: object, *, label: str) -> float:
     :raises ValueError: The value is not representable as a finite float.
     :return float: The value as a float.
     """
-    try:
-        if not isinstance(value, bool) and isinstance(value, int | float) and math.isfinite(value):
-            return float(value)
-    except OverflowError:
-        pass
-    raise ValueError(f"repeats {label} is not a finite number")
+    number = float_or_none(value)
+    if number is None or not math.isfinite(number):
+        raise ValueError(f"repeats {label} is not a finite number")
+    return number
 
 
 def _repeat_value(value: object) -> RepeatValue:
