@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 import optuna
-from click.testing import CliRunner, Result
+from click.testing import CliRunner
 
-from phasesweep.cli import cli as cli_main
+from phasesweep.cli import main as cli_boundary
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.attempts import _register_active_attempt
@@ -263,10 +263,30 @@ def load_only_recovery_needs(*, ownership_storage_unavailable: bool = False) -> 
     )
 
 
-def recover_run_cli(state_dir: Path | str, run_id: str, *, confirm: bool = False) -> Result:
-    """Return the outcome of ``phasesweep mcp recover-run`` run in-process as the operator types it."""
+class CliOutcome(NamedTuple):
+    """An in-process command's exit status and output, interleaved and as stderr alone."""
+
+    exit_code: int
+    output: str
+    stderr: str
+
+
+def recover_run_cli(state_dir: Path | str, run_id: str, *, confirm: bool = False) -> CliOutcome:
+    """Run ``phasesweep mcp recover-run`` in-process through the console-script entry point."""
     argv = ["mcp", "recover-run", "--state-dir", str(state_dir), "--run-id", run_id]
-    return CliRunner().invoke(cli_main, [*argv, "--confirm"] if confirm else argv)
+    previous = sys.argv
+    sys.argv = ["phasesweep", *argv, *(["--confirm"] if confirm else [])]
+    code: object = 0
+    try:
+        with CliRunner().isolation() as (_stdout, stderr, output):
+            try:
+                cli_boundary()
+            except SystemExit as exc:
+                code = exc.code
+            texts = output.getvalue().decode(), stderr.getvalue().decode()
+    finally:
+        sys.argv = previous
+    return CliOutcome(code if isinstance(code, int) else 0 if code is None else 1, *texts)
 
 
 _RUNNER = (

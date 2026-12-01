@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-from click.testing import Result
 
 from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers, _retire_active_attempt
@@ -36,7 +35,7 @@ from tests.mcp_helpers import (
     write_srv_catalog,
     write_unsafe_cleanup_status,
 )
-from tests.recovery_helpers import recover_run_cli
+from tests.recovery_helpers import CliOutcome, recover_run_cli
 from tests.tracking_helpers import (
     RunnerKilled,
     hang_uploads_until_killed,
@@ -90,7 +89,7 @@ class _RecoveredRun:
             )
         monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *a, **k: True)
 
-    def recover(self, *, confirm: bool = True) -> Result:
+    def recover(self, *, confirm: bool = True) -> CliOutcome:
         """Run recover-run on the run, confirmed unless ``confirm`` is False."""
         return recover_run_cli(self.state_dir, _RUN_ID, confirm=confirm)
 

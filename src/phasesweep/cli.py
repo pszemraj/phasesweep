@@ -93,7 +93,7 @@ from phasesweep.errors import (
     phase_names,
 )
 from phasesweep.mcp.errors import CatalogError
-from phasesweep.mcp.recovery import RunRecoveryError, recover_run
+from phasesweep.mcp.recovery import recover_run
 from phasesweep.mcp.registry import (
     CatalogCheckReport,
     Registry,
@@ -416,37 +416,29 @@ def _error_boundary() -> None:
     sys.exit(status if isinstance(status, int) else 0)
 
 
-def _load_cli_config(path: Path) -> Experiment:
-    """Load and fully validate a CLI config with path-aware diagnostics.
-
-    :param Path path: Config file supplied to a CLI command.
-    :return Experiment: Validated experiment configuration.
-    :raises ConfigError: The file cannot be parsed or fails model validation.
-    """
-    from pydantic import ValidationError
-
-    try:
-        return load_experiment(path)
-    except ConfigError:
-        raise
-    except ValidationError as exc:
-        raise ConfigError(f"{path}: {describe_validation_error(exc)}") from exc
-    except ValueError as exc:
-        raise ConfigError(f"{path}: {exc}") from exc
-
-
 _DEFAULT_TEMPLATE = "starter"
 _TEMPLATE_PURPOSE_PREFIX = "# phasesweep template: "
 
 
-def _refuse_init_overwrite(target: Path) -> NoReturn:
-    """Print that ``init`` will not replace ``target`` and exit with the usage status.
+def _refuse(command: str, text: str, *, status: int = _USAGE_EXIT) -> NoReturn:
+    """Print ``phasesweep COMMAND: TEXT`` on stderr and exit.
 
-    :param Path target: Destination that already exists, or appeared during publication.
-    :raises click.exceptions.Exit: Always, with code 2.
+    :param str command: The subcommand, such as ``mcp check``.
+    :param str text: What was refused, with its next step.
+    :param int status: The exit status, defaults to the usage status.
+    :raises click.exceptions.Exit: Always.
     """
-    click.echo(f"phasesweep init: refusing to overwrite existing path {target}", err=True)
-    raise click.exceptions.Exit(2)
+    click.echo(f"phasesweep {command}: {text}", err=True)
+    raise click.exceptions.Exit(status)
+
+
+def _overwrite_refusal(path: Path) -> str:
+    """Say that a command that writes a new file will not replace ``path``.
+
+    :param Path path: Destination that exists, or appeared while the file was published.
+    :return str: The refusal and its next step.
+    """
+    return f"{path} already exists; refusing to overwrite. Pass -o to choose another name."
 
 
 def _template_names() -> list[str]:
@@ -536,17 +528,14 @@ def init(template: str, list_templates: bool, output: str) -> None:
         expanded = expanded / f"{template}.yaml"
     target = expanded.absolute()
     if target.exists() or target.is_symlink():
-        _refuse_init_overwrite(target)
+        _refuse("init", _overwrite_refusal(target))
     text = _template_text(template)
     try:
-        if not atomic_create_text(target, text):
-            _refuse_init_overwrite(target)
+        written = atomic_create_text(target, text)
     except OSError as exc:
-        # `phasesweep init` is the first command a new user runs; an unwritable
-        # directory or a filesystem without hard links must report one line, not
-        # a traceback.
-        click.echo(f"phasesweep init: cannot write {target}: {exc}", err=True)
-        raise click.exceptions.Exit(1) from None
+        _refuse("init", f"cannot write {target}: {exc}", status=_FAILURE_EXIT)
+    if not written:
+        _refuse("init", _overwrite_refusal(target))
 
     # Name the expanded path, never the raw option value: shell quoting
     # suppresses "~" expansion, so a quoted raw "~/x.yaml" would name a
@@ -796,29 +785,28 @@ def _command_config(path: Path, *, settings: tuple[str, ...]) -> Experiment:
     """
     from pydantic import ValidationError
 
-    if not settings:
-        return _load_cli_config(path)
-    try:
-        payload = json_object(load_yaml_mapping(path.read_text(encoding="utf-8"), path))
-    except ConfigError:
-        raise
-    except ValueError as exc:
-        raise ConfigError(f"{path}: {exc}") from exc
     created: list[CreatedKey] = []
-    for setting in settings:
-        try:
-            new_key = apply_set(payload, setting)
-        except SetPathError as exc:
-            raise click.BadParameter(str(exc), param_hint="--set") from exc
-        if new_key is not None:
-            created.append(new_key)
     try:
+        if not settings:
+            return load_experiment(path)
+        payload = json_object(load_yaml_mapping(path.read_text(encoding="utf-8"), path))
+        for setting in settings:
+            try:
+                new_key = apply_set(payload, setting)
+            except SetPathError as exc:
+                raise click.BadParameter(str(exc), param_hint="--set") from exc
+            if new_key is not None:
+                created.append(new_key)
         return Experiment.model_validate(
             payload, context={CONFIG_DIR_CONTEXT: path.resolve().parent}
         )
+    except ConfigError:
+        raise
     except ValidationError as exc:
         detail = "\n".join([describe_validation_error(exc), *created_key_notes(exc, created)])
-        raise ConfigError(f"{path} (overrides): {detail}") from exc
+        raise ConfigError(f"{path}{' (overrides)' if settings else ''}: {detail}") from exc
+    except ValueError as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
 
 
 @cli.command(
@@ -955,16 +943,11 @@ def explain(key: str | None, notes: bool) -> None:
         return
     entries, near = lookup_or_suggest(key)
     if not entries:
-        miss = f"phasesweep explain: no config key matches {key!r}."
+        miss = f"no config key matches {key!r}."
         if near:
-            # Each suggestion is a whole command on a line of its own, so it can be pasted.
-            click.echo(
-                "\n".join([f"{miss} Closest:", *(command_line("explain", path) for path in near)]),
-                err=True,
-            )
-        else:
-            click.echo(f"{miss} Run `phasesweep explain` to list the top-level keys.", err=True)
-        raise click.exceptions.Exit(_USAGE_EXIT)
+            commands = [command_line("explain", path) for path in near]
+            _refuse("explain", "\n".join([f"{miss} Closest:", *commands]))
+        _refuse("explain", f"{miss} Run `phasesweep explain` to list the top-level keys.")
     if plain_path(key) == "phases":
         # The compact index carries only the rules over the whole phase list.
         _render_rules(entries[:1])
@@ -1617,15 +1600,12 @@ def mcp_recover_run(state_dir: Path, run_id: str, confirm: bool) -> None:
     try:
         require_supported_mcp_host()
     except CatalogError as exc:
-        raise click.ClickException(_catalog_error_text(exc)) from None
+        _refuse("mcp recover-run", _catalog_error_text(exc), status=_FAILURE_EXIT)
     # The engine's warnings, such as a record MLflow refused, print on the console as
     # sync-tracking's do; recovery writes no run.log of its own.
     with _console_logging(verbose=False):
         try:
             recover_run(state_dir, run_id, confirm=confirm, emit=click.echo)
-        except RunRecoveryError as exc:
-            _print_operational_error(exc)
-            raise click.exceptions.Exit(_refusal_exit(exc)) from None
         except PhaseSweepShutdown:
             # A stopped pass leaves the run recovery-required unless it had already cleared it,
             # and either way the same command finishes or confirms the recovery.
@@ -1728,8 +1708,7 @@ def mcp_check(ctx: click.Context, catalog: Path) -> None:
     try:
         report = check_catalog(catalog)
     except CatalogError as exc:
-        click.echo(f"phasesweep mcp check: {_catalog_error_text(exc)}", err=True)
-        ctx.exit(2)
+        _refuse("mcp check", _catalog_error_text(exc))
     _echo_catalog_report(report)
     if not report.ok:
         ctx.exit(2)
@@ -1787,66 +1766,39 @@ def _echo_catalog_report(report: CatalogCheckReport) -> None:
     show_default=True,
     help="Catalog file to write; an existing file is never overwritten.",
 )
-@click.pass_context
-def init_catalog(ctx: click.Context, from_configs: tuple[Path, ...], output: Path) -> None:
+def init_catalog(from_configs: tuple[Path, ...], output: Path) -> None:
     """Scaffold an MCP catalog for the operator without overwriting a file.
 
-    :param click.Context ctx: Active Click context used for the exit code.
     :param tuple[Path, ...] from_configs: Experiment configs to catalog.
     :param Path output: Catalog destination; must not already exist.
     """
-    if not _write_catalog_scaffold(output, from_configs):
-        ctx.exit(2)
+    if output.is_symlink() or output.exists():
+        _refuse("mcp init-catalog", _overwrite_refusal(output))
+
+    def validate_scaffold(staged: Path) -> None:
+        """Validate the staged catalog and record where it is published.
+
+        :param Path staged: The staged catalog.
+        """
+        registry = Registry.load(staged)
+        private_atomic_write_text(registry.state_dir / "origin", str(output.resolve()) + "\n")
+
+    try:
+        text = scaffold_catalog_text(output, from_configs)
+        written = atomic_create_text(output, text, validate=validate_scaffold)
+    except CatalogError as exc:
+        _refuse("mcp init-catalog", _catalog_error_text(exc))
+    except OSError as exc:
+        _refuse("mcp init-catalog", f"cannot write {output}: {exc}")
+    if not written:
+        _refuse("mcp init-catalog", _overwrite_refusal(output))
+    click.echo(f"wrote {output}")
     # Show where each trainer will start before the operator grants anything.
     _echo_catalog_report(check_catalog(output))
     click.echo(
         "next: fill in each description, decide allow/visible_params, then run "
         f"`{command_line('mcp', 'check', '--catalog', str(output.resolve()))}`"
     )
-
-
-def _refuse_catalog_overwrite(output: Path) -> bool:
-    """Print that ``init-catalog`` will not replace ``output``.
-
-    :param Path output: Catalog destination that exists, or appeared during publication.
-    :return bool: Always False, the scaffold writer's "not written" result.
-    """
-    click.echo(
-        f"phasesweep mcp init-catalog: {output} already exists; refusing to overwrite. "
-        "Pass -o to choose another name.",
-        err=True,
-    )
-    return False
-
-
-def _write_catalog_scaffold(output: Path, from_configs: tuple[Path, ...]) -> bool:
-    """Stage, validate, and exclusively publish a scaffolded catalog.
-
-    :param Path output: Catalog destination.
-    :param tuple[Path, ...] from_configs: Experiment configs to catalog.
-    :return bool: True when the catalog was written; False after printing why not.
-    """
-    if output.is_symlink() or output.exists():
-        return _refuse_catalog_overwrite(output)
-
-    try:
-        text = scaffold_catalog_text(output, from_configs)
-
-        def validate_scaffold(staged: Path) -> None:
-            """Validate the staged catalog and identify its final origin."""
-            registry = Registry.load(staged)
-            private_atomic_write_text(registry.state_dir / "origin", str(output.resolve()) + "\n")
-
-        if not atomic_create_text(output, text, validate=validate_scaffold):
-            return _refuse_catalog_overwrite(output)
-    except CatalogError as exc:
-        click.echo(f"phasesweep mcp init-catalog: {_catalog_error_text(exc)}", err=True)
-        return False
-    except OSError as exc:
-        click.echo(f"phasesweep mcp init-catalog: cannot write {output}: {exc}", err=True)
-        return False
-    click.echo(f"wrote {output}")
-    return True
 
 
 if __name__ == "__main__":

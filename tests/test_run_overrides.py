@@ -11,7 +11,7 @@ from click.testing import CliRunner
 
 import phasesweep.cli as cli_module
 import phasesweep.engine.read as read_module
-from phasesweep import run_experiment
+from phasesweep import load_experiment, run_experiment
 from phasesweep.cli import cli
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.run_overrides import SET_SYNTAX, SetPathError, apply_set
@@ -158,7 +158,7 @@ def test_study_reads_name_the_missing_directory(
     assert "fix:" in message
     assert str(tmp_path / "absent" / "t") in message
     with pytest.raises(StudyStorageUnavailableError, match="No study directory at"):
-        experiment_status(cli_module._load_cli_config(path))
+        experiment_status(load_experiment(path))
 
 
 @requires_nonroot
@@ -336,7 +336,7 @@ def test_show_winners_distinguishes_appended_phases_from_historical_results(tmp_
     assert "appended phases have not run yet" in result.output
     assert "Historical experiment result" not in result.output
     assert "=== next === (no winner yet)" in result.output
-    producing = cli_module._load_cli_config(path)
+    producing = load_experiment(path)
     result_status, (winner,) = read_result(producing)
     assert result_status["published_config_matches_current"] is True
     assert winner.config_matches_current is True
@@ -370,7 +370,7 @@ def test_unpublished_winner_discloses_semantic_config_drift(tmp_path: Path) -> N
     assert inspected.exit_code == 0, inspected.output
     status = yaml.safe_load(inspected.output)
     assert status["phases"][0]["winner_config_matches_current"] is False
-    comparison = cli_module._load_cli_config(path)
+    comparison = load_experiment(path)
     result_status, (winner,) = read_result(
         comparison, generation_id=status["represented_generation_id"]
     )

@@ -13,7 +13,6 @@ from unittest.mock import DEFAULT, Mock
 import optuna
 import pytest
 import yaml
-from click.testing import Result
 
 import phasesweep.engine.attempts as attempts_module
 import phasesweep.mcp.recovery as mcp_recovery
@@ -98,6 +97,7 @@ from tests.mcp_helpers import (
     write_unsafe_cleanup_status,
 )
 from tests.recovery_helpers import (
+    CliOutcome,
     make_stale_trial_dirs,
     recover_run_cli,
     stamp_artifact_root,
@@ -211,7 +211,7 @@ def _stage_stale_running_recovery_scaffold(
     monkeypatch: pytest.MonkeyPatch,
     allow_cancel: bool = False,
     earlier_boot: bool = False,
-) -> tuple[PhaseSweepMCP, RunStore, RunHandle, str, Callable[[], Result]]:
+) -> tuple[PhaseSweepMCP, RunStore, RunHandle, str, Callable[[], CliOutcome]]:
     """Shared scaffold for the interrupted-recovery --confirm retry tests: a
     stale RUNNING trial, a run handle, and a terminal status with a captured
     ``result_snapshot``, with ``kill_stale_group``/``cleanup_stale_trial_process``
@@ -280,7 +280,7 @@ def _stage_terminal_uncertain_run(
     *,
     run_id: str,
     mark_uncertain: bool,
-) -> tuple[RunStore, RunHandle, int, Path, Path, Callable[[], Result]]:
+) -> tuple[RunStore, RunHandle, int, Path, Path, Callable[[], CliOutcome]]:
     """Stage a run whose only cleanup evidence is one of its own
     cleanup-uncertain terminal trials (generation id == run id, matching the
     detached-runner contract). Returns ``(store, handle, trial_number,
@@ -544,7 +544,7 @@ def test_operator_recovery_refuses_unknown_boot_process_cleanup(
     for confirmed in (False, True):
         result = recover_run_cli(registry.state_dir, run_id, confirm=confirmed)
         assert result.exit_code != 0
-        assert "boot id" in f"{result.output} {result.exception}".lower()
+        assert "boot id" in result.output.lower()
 
     signal_group.assert_not_called()
     assert store.cleanup_uncertain_path(run_id).is_file()
