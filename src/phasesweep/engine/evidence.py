@@ -115,16 +115,10 @@ def _trial_objective_provenance(trial: optuna.trial.FrozenTrial) -> JsonObject:
             f"Trial {trial.number} has no {OBJECTIVE_PROVENANCE_ATTR!r} evidence."
         )
     raw = trial.user_attrs[OBJECTIVE_PROVENANCE_ATTR]
-    if not isinstance(raw, str) or not raw:
-        raise TrialEvidenceMissingError(
-            f"Trial {trial.number} has malformed {OBJECTIVE_PROVENANCE_ATTR!r} evidence."
-        )
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise TrialEvidenceMissingError(
-            f"Trial {trial.number} has corrupt {OBJECTIVE_PROVENANCE_ATTR!r} JSON evidence."
-        ) from exc
+        parsed = json.loads(raw) if isinstance(raw, str) else None
+    except json.JSONDecodeError:
+        parsed = None
     if not isinstance(parsed, dict):
         raise TrialEvidenceMissingError(
             f"Trial {trial.number} has malformed {OBJECTIVE_PROVENANCE_ATTR!r} evidence."

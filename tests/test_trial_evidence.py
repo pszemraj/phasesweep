@@ -1088,3 +1088,15 @@ def test_winner_carried_from_a_generation_that_crashed_before_publication_publis
     payload = winner_payload(recovering, published)
     assert payload["winner_source"]["generation_id"] == crashed_generation
     assert read_status(recovering)["publication_integrity"] == "ok"
+
+
+@pytest.mark.parametrize("raw", ["", "{not json", "[]", 7])
+def test_unreadable_objective_provenance_is_one_malformed_refusal(raw: object) -> None:
+    """An empty, non-JSON, non-object or non-string provenance record is refused as malformed."""
+    trial = optuna.trial.create_trial(state=optuna.trial.TrialState.COMPLETE, value=1.0)
+    trial.set_user_attr(OBJECTIVE_PROVENANCE_ATTR, raw)
+
+    with pytest.raises(
+        TrialEvidenceMissingError, match=f"has malformed '{OBJECTIVE_PROVENANCE_ATTR}'"
+    ):
+        evidence_ops._trial_objective_provenance(trial)
