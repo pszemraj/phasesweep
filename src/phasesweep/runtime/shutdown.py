@@ -30,8 +30,10 @@ console = logging.getLogger(REPORT_LOGGER)
 #: What the interrupt line calls a registered trainer; every other label names a worker.
 TRAINER_LABEL = "trial"
 
-#: The one requirement both refusals to own shutdown signals off the main thread state.
-_INSTALL_FROM_MAIN_THREAD = "install_signal_handlers() must be called from the main thread"
+_INSTALL_FROM_MAIN_THREAD = (
+    "Shutdown signals can be owned only from the main thread; "
+    "call install_signal_handlers() there at process start."
+)
 
 
 @dataclass(frozen=True)
@@ -180,15 +182,6 @@ def interruption_cause(signum: int) -> str:
     return f"orchestrator interrupted by {signal_name(signum)}"
 
 
-def launch_refusal_text(signum: int) -> str:
-    """Return the message of a trainer launch that a shutdown being serviced refused.
-
-    :param int signum: The shutdown signal being serviced.
-    :return str: The refusal message, ending in the interruption cause for that signal.
-    """
-    return f"trainer launch refused: {interruption_cause(signum)}"
-
-
 class ShutdownLaunchRefusedError(RuntimeError):
     """Raised by a launch that a shutdown being serviced refused before any process started."""
 
@@ -197,7 +190,7 @@ class ShutdownLaunchRefusedError(RuntimeError):
 
         :param int signum: The shutdown signal being serviced.
         """
-        super().__init__(launch_refusal_text(signum))
+        super().__init__(f"trainer launch refused: {interruption_cause(signum)}")
         self.signum = signum
 
 
@@ -340,45 +333,28 @@ _scope_depth = 0
 
 
 def install_signal_handlers() -> None:
-    """Take process-lifetime ownership of the shutdown signals.
+    """Take process-lifetime ownership of the shutdown signals, reinstalling replaced handlers.
 
-    Those are SIGTERM, SIGINT and SIGHUP, less a SIGHUP ignored when ownership is first
-    taken (:func:`_owned_shutdown_signals`). Main-thread only. Reinstall missing handlers
-    before unblocking shutdown signals on each call. An open temporary scope hands its
-    installation over and skips restoration; later scopes leave process-lifetime ownership
-    intact.
+    An open :func:`signal_handler_scope` hands its installation over and skips restoring the
+    host's handlers.
 
     :raises SignalOwnershipUnavailableError: Called outside the main thread.
     """
     global _process_lifetime_owner
     if threading.current_thread() is not threading.main_thread():
-        raise SignalOwnershipUnavailableError(f"{_INSTALL_FROM_MAIN_THREAD}.")
+        raise SignalOwnershipUnavailableError(_INSTALL_FROM_MAIN_THREAD)
     owned = _owned_shutdown_signals(taking_ownership=True)
-    if not all(signal.getsignal(sig) is _shutdown_handler for sig in owned):
-        for sig in owned:
-            signal.signal(sig, _shutdown_handler)
+    stale = [sig for sig in owned if signal.getsignal(sig) is not _shutdown_handler]
+    if stale and _process_lifetime_owner:
+        log.warning(
+            "Shutdown handler(s) for %s were replaced after phasesweep installed its own; "
+            "reinstalling them for child cleanup.",
+            ", ".join(signal_name(sig) for sig in stale),
+        )
+    for sig in stale:
+        signal.signal(sig, _shutdown_handler)
     _process_lifetime_owner = True
     _unblock_shutdown_signals()
-
-
-def _reassert_process_lifetime_handlers() -> None:
-    """Repair replaced handlers when process-lifetime ownership is active.
-
-    Only the main thread can repair them; worker calls leave repair to its next scope.
-    """
-    if threading.current_thread() is not threading.main_thread():
-        return
-    stale = [
-        sig for sig in _owned_shutdown_signals() if signal.getsignal(sig) is not _shutdown_handler
-    ]
-    if not stale:
-        return
-    log.warning(
-        "Shutdown handler(s) for signal(s) %s were replaced after phasesweep "
-        "took process-lifetime ownership; reinstalling them for child cleanup.",
-        ", ".join(signal_name(sig) for sig in stale),
-    )
-    install_signal_handlers()
 
 
 def _restore_host_signal_state(
@@ -438,16 +414,15 @@ def signal_handler_scope() -> Iterator[None]:
     if _scope_depth == 0:
         # A new outermost run starts with no shutdown under way.
         _servicing_signum = None
+    on_main_thread = threading.current_thread() is threading.main_thread()
     if _process_lifetime_owner:
-        _reassert_process_lifetime_handlers()
+        if on_main_thread:
+            install_signal_handlers()
         yield
         return
 
-    if threading.current_thread() is not threading.main_thread():
-        raise SignalOwnershipUnavailableError(
-            "Shutdown-signal handlers are not installed on this process and this is not the "
-            f"main thread; {_INSTALL_FROM_MAIN_THREAD} at process start."
-        )
+    if not on_main_thread:
+        raise SignalOwnershipUnavailableError(_INSTALL_FROM_MAIN_THREAD)
 
     if _scope_depth > 0:
         _scope_depth += 1
@@ -585,27 +560,22 @@ def absorb_shutdown_signals() -> Iterator[AbsorbedShutdown]:
             absorbed.signum = drained
 
 
-def _register(proc: subprocess.Popen[bytes], *, label: str, pgid: int) -> int:
-    """Add a freshly-launched subprocess to the global child registry.
+def _register(proc: subprocess.Popen[bytes], *, label: str, pgid: int) -> None:
+    """Add a launched guardian's trainer group to the registry the shutdown handler stops.
 
-    :param subprocess.Popen[bytes] proc: Newly launched guardian.
-    :param str label: What the interrupt line calls this group, counted with others of its
-        label: :data:`TRAINER_LABEL` for a trainer, a noun such as ``MLflow request`` for a worker.
-    :param int pgid: The child process group ``proc`` guards, which is not ``proc``'s own.
-    :return int: Registered process-group ID for removal and signal targeting.
+    :param subprocess.Popen[bytes] proc: The guardian.
+    :param str label: What the interrupt line calls the group: :data:`TRAINER_LABEL` for a
+        trainer, a noun such as ``MLflow request`` for a worker.
+    :param int pgid: The trainer group ``proc`` guards.
     """
     with _lock:
         _active_children[pgid] = _RegisteredGroup(proc, label)
-    return pgid
 
 
 def _unregister(pgid: int) -> None:
-    """Remove a finished process group from the global child registry.
+    """Remove a process group from the registry; an unregistered group is ignored.
 
-    Defer shutdown while holding ``_lock`` to prevent handler re-entry deadlock.
-
-    :param int pgid: The process-group ID returned by :func:`_register`. A pgid not currently
-        registered is silently ignored.
+    :param int pgid: The registered process group.
     """
     with defer_shutdown_signals(), _lock:
         _active_children.pop(pgid, None)

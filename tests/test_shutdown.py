@@ -544,7 +544,7 @@ def test_reassert_leaves_a_sighup_ignored_at_first_ownership_alone(
     with caplog.at_level(logging.WARNING, logger="phasesweep"), signal_handler_scope():
         pass
     [warning] = caplog.records
-    assert "signal(s) SIGTERM were replaced" in warning.getMessage()
+    assert "for SIGTERM were replaced" in warning.getMessage()
     assert "SIGHUP" not in warning.getMessage()
     assert signal.getsignal(signal.SIGTERM) is runtime_shutdown._shutdown_handler
     assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
@@ -963,8 +963,8 @@ def test_the_handler_counts_registered_trainers_as_trials_and_names_workers(
     registered: dict[int, object] = {}
     for offset, label in enumerate(labels):
         guardian = SimpleNamespace(pid=4321 + offset)
-        pgid = runtime_shutdown._register(guardian, label=label, pgid=1234 + offset)
-        registered[pgid] = guardian
+        runtime_shutdown._register(guardian, label=label, pgid=1234 + offset)
+        registered[1234 + offset] = guardian
 
     with caplog.at_level(logging.INFO, logger=REPORT_LOGGER), pytest.raises(PhaseSweepShutdown):
         _shutdown_handler(signal.SIGINT, None)
