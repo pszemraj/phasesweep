@@ -518,6 +518,20 @@ def record_accepted_partial_timeout(study: optuna.Study, target: int) -> None:
     )
 
 
+@pytest.fixture(autouse=True, scope="session")
+def disable_mlflow_telemetry() -> Iterator[None]:
+    """Keep every MLflow process a test starts from sending usage telemetry.
+
+    Session scope covers the tracking servers that module fixtures start before any test's own
+    fixtures. Test servers, the PhaseSweep workers and command-line runs inherit the opt-out; a
+    trainer, which inherits no other ambient variable, gets it through
+    ``execution.passthrough_env`` as a user's trainer would.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("MLFLOW_DISABLE_TELEMETRY", "true")
+        yield
+
+
 @pytest.fixture(autouse=True)
 def isolate_phasesweep_homes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep scaffold state and default caches inside test-owned directories."""

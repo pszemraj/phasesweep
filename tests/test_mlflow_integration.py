@@ -31,6 +31,11 @@ from tests.conftest import console_script
 
 pytestmark = pytest.mark.integration
 
+# The suite opts MLflow out of usage telemetry in tests/conftest.py. The server takes the opt-out
+# whichever fixture starts first; trainers inherit no other ambient variable, so it passes through.
+_SERVER_ENV = {"MLFLOW_DISABLE_AGENT_HINT": "1", "MLFLOW_DISABLE_TELEMETRY": "true"}
+_TRAINER_PASSTHROUGH = ["MLFLOW_DISABLE_TELEMETRY"]
+
 
 @pytest.fixture(scope="session")
 def migrated_store(tmp_path_factory):
@@ -55,7 +60,7 @@ def migrated_store(tmp_path_factory):
                 [str(console_script("mlflow")), "db", "upgrade", f"sqlite:///{partial}"],
                 check=True,
                 capture_output=True,
-                env={**os.environ, "MLFLOW_DISABLE_AGENT_HINT": "1"},
+                env={**os.environ, **_SERVER_ENV},
                 timeout=120,
             )
             # The rename publishes the store whole, so a worker killed mid-migration leaves
@@ -101,7 +106,7 @@ def _server(tmp_path, store):
             ],
             stdout=log,
             stderr=log,
-            env={**os.environ, "MLFLOW_DISABLE_AGENT_HINT": "1"},
+            env={**os.environ, **_SERVER_ENV},
             # The server stops its uvicorn and job-runner children on SIGTERM, so a killed
             # xdist worker leaves none of the three behind.
             preexec_fn=_die_with_parent,
@@ -348,6 +353,7 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
     config.update(
         workdir=str(tmp_path / "work"), storage=f"journal:///{tmp_path / 'study.journal'}"
     )
+    config["execution"]["passthrough_env"] = _TRAINER_PASSTHROUGH
     config["trial_command"] = (
         f"{console_script('phasesweep-mlflow-train')} --config {{config_path}}"
     )
@@ -509,6 +515,7 @@ def test_failed_trainer_http_summary_delivery_and_sync(local_server, tmp_path, m
     config.update(
         workdir=str(tmp_path / "work"), storage=f"journal:///{tmp_path / 'study.journal'}"
     )
+    config["execution"]["passthrough_env"] = _TRAINER_PASSTHROUGH
     config["trial_command"] = f"{sys.executable} {trainer} --config {{config_path}}"
     config["mlflow"].update(
         tracking_uri=uri,
@@ -581,6 +588,7 @@ def _managed_loss_experiment(
             "provenance": {"revision": "test-contract"},
             "trial_command": f"{sys.executable} {trainer} {{overrides}}",
             "override_format": "argparse",
+            "execution": {"passthrough_env": _TRAINER_PASSTHROUGH},
             "mlflow": {
                 "tracking_uri": uri,
                 "experiment_id": experiment_id,
