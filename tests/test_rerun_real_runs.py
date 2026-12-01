@@ -1,17 +1,21 @@
 """Interrupted trials rerun in real runs: a stopped ``phasesweep run`` resumes to what an uninterrupted run evaluates.
 
-Each test runs a control experiment and an interrupted copy of the same name in
-separate workdirs. The interrupted copy runs ``phasesweep run`` in a subprocess
-whose trainer holds a chosen trial in flight until the test sends SIGINT to the
-run's process group or SIGKILL to the orchestrator alone, which leaves the
-trainer for the next run's recovery to kill. Every process group a test spawns,
-and every trainer group its trials recorded, is killed on exit when still alive.
+Each test compares an interrupted experiment with an uninterrupted control of the
+same name in a separate workdir. The interrupted copy runs ``phasesweep run`` in a
+subprocess whose trainer holds a chosen trial in flight until the test sends
+SIGINT to the run's process group or SIGKILL to the orchestrator alone, which
+leaves the trainer for the next run's recovery to kill. Every process group a
+test spawns, and every trainer group its trials recorded, is killed on exit when
+still alive. A control is only read, so each distinct control phase runs once per
+module and is checked unchanged before every reuse and at module teardown.
 """
 
 from __future__ import annotations
 
 import shlex
 import signal
+from collections.abc import Iterator
+from pathlib import Path
 
 import optuna
 import pytest
@@ -37,6 +41,7 @@ from tests.conftest import (
     make_experiment,
     phase_trials,
 )
+from tests.ledger_fixtures import TreeEntry, tree_changes, tree_snapshot
 from tests.recovery_helpers import RerunHarness
 
 pytestmark = pytest.mark.integration
@@ -44,6 +49,54 @@ pytestmark = pytest.mark.integration
 _LR = FloatParam(type="float", low=1e-5, high=1e-2, log=True)
 _WEIGHT_DECAY = FloatParam(type="float", low=0.0, high=0.3)
 _DROPOUT = FloatParam(type="float", low=0.0, high=0.3)
+
+
+class _Controls:
+    """Uninterrupted controls, each distinct phase run once and only read afterwards."""
+
+    def __init__(self, root: Path) -> None:
+        """Hold the controls under ``root``.
+
+        :param Path root: Module-scoped directory each control gets its own tree in.
+        """
+        self.root = root
+        self.built: dict[str, tuple[Path, Experiment, dict[str, TreeEntry]]] = {}
+
+    def __call__(self, phase: Phase) -> Experiment:
+        """Return the finished control of ``phase``, running it on first use.
+
+        :param Phase phase: The control's one phase.
+        :return Experiment: The control, published and unchanged since its run.
+        """
+        key = phase.model_dump_json()
+        if key not in self.built:
+            root = self.root / f"control-{len(self.built)}"
+            root.mkdir()
+            experiment = RerunHarness(root).experiment("control", phase)
+            run_experiment(experiment)
+            self.built[key] = (root, experiment, tree_snapshot(root))
+        self.assert_unchanged()
+        return self.built[key][1]
+
+    def assert_unchanged(self) -> None:
+        """Require every control tree to be exactly as its run left it."""
+        for root, _, before in self.built.values():
+            assert tree_changes(before, tree_snapshot(root)) == {}, root
+
+
+@pytest.fixture(scope="module")
+def controls(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Controls]:
+    """Share each control phase's run across this module's tests, which only read it.
+
+    A control runs lazily inside the first test that asks for it, under that test's
+    isolation, so a worker that runs one test of the module runs only that test's control.
+
+    :param pytest.TempPathFactory tmp_path_factory: Source of the module's directory.
+    :return Iterator[_Controls]: The controls, checked unchanged at module teardown.
+    """
+    shared = _Controls(tmp_path_factory.mktemp("controls"))
+    yield shared
+    shared.assert_unchanged()
 
 
 def _finished_draws(trials: list[optuna.trial.FrozenTrial]) -> dict[int, dict[str, object]]:
@@ -111,7 +164,7 @@ def _sources(experiment: Experiment) -> dict[int, int]:
 
 @pytest.mark.parametrize("n_jobs", [1, 2])
 def test_grid_reruns_points_interrupted_by_sigint_and_sigkill(
-    harness: RerunHarness, n_jobs: int
+    harness: RerunHarness, controls: _Controls, n_jobs: int
 ) -> None:
     """A grid stopped by SIGINT, then by SIGKILL, covers every point once, as one uninterrupted run does."""
     phase = Phase(
@@ -126,8 +179,7 @@ def test_grid_reruns_points_interrupted_by_sigint_and_sigkill(
             "optimizer.lr": CategoricalParam(type="categorical", choices=[1e-4, 3e-4, 1e-3]),
         },
     )
-    control = harness.experiment("control", phase)
-    run_experiment(control)
+    control = controls(phase)
     experiment = harness.experiment("interrupted", phase)
     config = harness.config(experiment)
 
@@ -143,7 +195,9 @@ def test_grid_reruns_points_interrupted_by_sigint_and_sigkill(
     assert sorted(grid_ids) == list(range(6))
 
 
-def test_seeded_random_repeats_rerun_a_chain_of_interruptions(harness: RerunHarness) -> None:
+def test_seeded_random_repeats_rerun_a_chain_of_interruptions(
+    harness: RerunHarness, controls: _Controls
+) -> None:
     """A rerun interrupted again gets its own rerun, and every repeat group completes as in the control."""
     phase = Phase(
         name="p",
@@ -153,8 +207,7 @@ def test_seeded_random_repeats_rerun_a_chain_of_interruptions(harness: RerunHarn
         search_space={"optimizer.lr": _LR},
         repeats=Repeats(key="seed", values=[0, 1]),
     )
-    control = harness.experiment("control", phase)
-    run_experiment(control)
+    control = controls(phase)
     experiment = harness.experiment("interrupted", phase)
     config = harness.config(experiment)
 
@@ -192,6 +245,7 @@ def test_seeded_random_repeats_rerun_a_chain_of_interruptions(harness: RerunHarn
 )
 def test_model_samplers_resume_real_runs_exactly(
     harness: RerunHarness,
+    controls: _Controls,
     sampler: Sampler,
     space: dict[str, FloatParam],
     n_trials: int,
@@ -202,8 +256,7 @@ def test_model_samplers_resume_real_runs_exactly(
     phase = Phase(
         name="p", n_trials=n_trials, gpu_policy="none", sampler=sampler, search_space=space
     )
-    control = harness.experiment("control", phase)
-    run_experiment(control)
+    control = controls(phase)
     experiment = harness.experiment("interrupted", phase)
     config = harness.config(experiment)
 
@@ -214,11 +267,12 @@ def test_model_samplers_resume_real_runs_exactly(
     assert _assert_matches_control(experiment, control) == [first, second]
 
 
-def test_fixed_configuration_killed_mid_trial_reruns_its_one_attempt(harness: RerunHarness) -> None:
+def test_fixed_configuration_killed_mid_trial_reruns_its_one_attempt(
+    harness: RerunHarness, controls: _Controls
+) -> None:
     """A fixed configuration whose orchestrator was killed reruns at the same target and publishes."""
     phase = Phase(name="p", n_trials=1, gpu_policy="none", fixed_overrides={"model.n_layers": 8})
-    control = harness.experiment("control", phase)
-    run_experiment(control)
+    control = controls(phase)
     experiment = harness.experiment("interrupted", phase)
     config = harness.config(experiment)
 
@@ -231,7 +285,7 @@ def test_fixed_configuration_killed_mid_trial_reruns_its_one_attempt(harness: Re
 
 
 def test_phase_deadline_interrupts_a_trial_that_reruns_once_the_phase_continues(
-    harness: RerunHarness,
+    harness: RerunHarness, controls: _Controls
 ) -> None:
     """A deadline's interrupted trial leaves the phase short, then reruns first when it continues."""
     phase = Phase(
@@ -242,8 +296,7 @@ def test_phase_deadline_interrupts_a_trial_that_reruns_once_the_phase_continues(
         sampler=Sampler(type="random", seed=5),
         search_space={"optimizer.lr": _LR},
     )
-    control = harness.experiment("control", phase)
-    run_experiment(control)
+    control = controls(phase)
 
     refused = harness.experiment("refused", phase)
     (harness.gate / "hold-1").touch()
@@ -294,6 +347,7 @@ def test_phase_deadline_interrupts_a_trial_that_reruns_once_the_phase_continues(
 )
 def test_model_samplers_top_up_real_runs_exactly(
     harness: RerunHarness,
+    controls: _Controls,
     sampler: Sampler,
     space: dict[str, FloatParam],
     first: int,
@@ -301,8 +355,7 @@ def test_model_samplers_top_up_real_runs_exactly(
 ) -> None:
     """Raising a finished TPE or CMA-ES phase's target draws what one run of the larger target draws."""
     phase = Phase(name="p", n_trials=target, gpu_policy="none", sampler=sampler, search_space=space)
-    control = harness.experiment("control", phase)
-    run_experiment(control)
+    control = controls(phase)
 
     run_experiment(harness.experiment("topped", phase.model_copy(update={"n_trials": first})))
     topped = harness.experiment("topped", phase)
