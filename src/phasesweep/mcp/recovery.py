@@ -345,26 +345,9 @@ def recover_run(
                     f"{TRACKER_UNREADABLE_STEP}"
                 )
             if tally is not None:
-                from phasesweep.tracking.publication import delivery_counts
-                from phasesweep.tracking.session import count_text, send_pending_text
+                from phasesweep.tracking.publication import report_delivery
 
-                # Counted after the uploads across every generation, as delivery covered them all.
-                try:
-                    counts = delivery_counts(config)
-                except (OSError, ValueError) as exc:
-                    emit(f"MLflow: pending records could not be counted ({exc}).")
-                else:
-                    done = (
-                        count_text(tally.delivered, tally.settled, verbs=("delivered ", "settled "))
-                        if tally.delivered or tally.settled
-                        else ""
-                    )
-                    if counts.pending:
-                        pending = f"{count_text(counts.records, counts.creations)} pending"
-                        head = f"{done}; {pending}" if done else pending
-                        emit(f"MLflow: {head}. {send_pending_text(counts.pending, tally.refused)}")
-                    elif done:
-                        emit(f"MLflow: {done}; none stay pending.")
+                report_delivery(config, run_id, tally)
     except RunRecoveryError:
         raise
     except (PhaseSweepError, OSError) as exc:
