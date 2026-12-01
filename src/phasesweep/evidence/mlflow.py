@@ -100,21 +100,25 @@ def merge_histories(
 
     :param Sequence[Sequence[Mapping[str, object]]] histories: Each attempt's records,
         oldest attempt first.
-    :raises ValueError: A history record has no valid step.
+    :raises ValueError: A history record has no valid step or timestamp.
     :return list[Mapping[str, object]]: The merged records, for :func:`select_observation`.
     """
-    positioned = []
-    for history in histories:
-        points = []
-        for record in history:
-            step = record.get("step")
-            if type(step) is not int or step < 0:
-                raise ValueError(
-                    "MLflow history requires nonnegative integer steps and timestamps."
-                )
-            points.append((step, record))
-        positioned.append(points)
-    return merge_attempt_histories(positioned)
+    return merge_attempt_histories(
+        [[(_history_position(record)[0], record) for record in history] for history in histories]
+    )
+
+
+def _history_position(record: Mapping[str, object]) -> tuple[int, int]:
+    """Return a metric record's step and timestamp.
+
+    :param Mapping[str, object] record: One MLflow metric record.
+    :raises ValueError: The step or timestamp is not a nonnegative integer.
+    :return tuple[int, int]: The step and the timestamp.
+    """
+    step, timestamp = record.get("step"), record.get("timestamp")
+    if type(step) is not int or step < 0 or type(timestamp) is not int or timestamp < 0:
+        raise ValueError("MLflow history requires nonnegative integer steps and timestamps.")
+    return step, timestamp
 
 
 def select_observation(
@@ -131,9 +135,8 @@ def select_observation(
     for record in history:
         if any(record.get(k) is not None for k in ("model_id", "dataset_name", "dataset_digest")):
             raise ValueError("Model/dataset-scoped MLflow metrics are unsupported.")
-        step, timestamp, value = record.get("step"), record.get("timestamp"), record.get("value")
-        if type(step) is not int or step < 0 or type(timestamp) is not int or timestamp < 0:
-            raise ValueError("MLflow history requires nonnegative integer steps and timestamps.")
+        step, timestamp = _history_position(record)
+        value = record.get("value")
         if isinstance(value, bool) or not isinstance(value, int | float):
             raise ValueError("MLflow metric values must be numbers, not booleans.")
         position = (step, timestamp)
