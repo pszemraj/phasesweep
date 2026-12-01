@@ -14,7 +14,7 @@ import pytest
 import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric
-from phasesweep.config.search import IntParam, Sampler
+from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import _experiment_lock
@@ -42,9 +42,11 @@ pytestmark = pytest.mark.integration
 
 
 def _experiment(tmp_path: Path, *, key: str = "loss", **phase: object) -> Experiment:
-    """Build a four-trial random phase whose trainer writes ``r.json`` and a checkpoint.
+    """Build a phase, four random trials unless overridden, whose trainer writes ``r.json`` and a
+    checkpoint.
 
-    Each trial's loss is its ``x``, so the lowest draw wins; ``aux.double`` holds twice it.
+    Each trial's loss is its ``x``, so the lowest draw wins; ``aux.double`` holds twice it. The
+    trainer fails for ``x=1`` with ``seed=2``, which only a repeats phase passes.
     """
     trainer = tmp_path / "trainer.py"
     if not trainer.exists():
@@ -56,7 +58,10 @@ def _experiment(tmp_path: Path, *, key: str = "loss", **phase: object) -> Experi
             ap = argparse.ArgumentParser()
             ap.add_argument("--out", required=True)
             ap.add_argument("--x", type=int, default=0)
+            ap.add_argument("--seed", type=int, default=0)
             args, _ = ap.parse_known_args()
+            if (args.x, args.seed) == (1, 2):
+                raise SystemExit(1)
             out = Path(args.out)
             out.write_text(json.dumps({"loss": float(args.x), "aux": {"double": 2.0 * args.x}}))
             (out.parent / "ckpt.bin").write_bytes(b"w" * 8192)
@@ -67,8 +72,7 @@ def _experiment(tmp_path: Path, *, key: str = "loss", **phase: object) -> Experi
         persistent=tmp_path,
         trainer=trainer,
         metric=Metric(extractor=JsonExtractor(type="json", path="r.json", key=key)),
-        n_trials=4,
-        **phase,
+        **{"n_trials": 4, **phase},
     )
 
 
@@ -190,7 +194,9 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     Kept: the current winner, a directory a winner record of another generation names, a
     RUNNING row, an interrupted row owed a rerun, an interrupted row a queued rerun continues,
     an unreplaced failure, a loser a sibling reading study holds as a failure, a symlink and a
-    directory no row names. Deleted: a finished loser, and a failure whose rerun finished.
+    directory no row names. Deleted: a finished loser, and a failure whose rerun finished. In a
+    repeats phase, both members of the leading group and of a group a failed member leaves
+    incomplete are kept, and both of a complete losing group are deleted.
     """
     experiment = _experiment(tmp_path)
     winner = run_experiment(experiment)["p"].trial_number
@@ -258,6 +264,29 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     )
     assert kept["trial_00098__orphan"] == "no trial in the ledger names it"
     assert kept["trial_00099__link"] == "a symlink, which prune never follows"
+
+    (tmp_path / "repeats").mkdir()
+    repeated = _experiment(
+        tmp_path / "repeats",
+        n_trials=6,
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"x": IntParam(type="int", low=0, high=2)},
+        repeats=Repeats(key="seed", values=[1, 2]),
+    )
+    run_experiment(repeated)
+    (phase,) = prune_ops.plan_prune(repeated).phases
+    rows = {trial.number: trial for trial in _rows(repeated)}
+    by_group = {
+        x: {entry.kept for entry in phase.entries if rows[entry.trial].params["x"] == x}
+        for x in (0, 1, 2)
+    }
+    assert by_group[0] == {"member of the winning repeat group"}
+    assert by_group[1] == {
+        "member of an incomplete repeat group",
+        "FAIL: a retry or a corrected reading continues there",
+    }
+    assert by_group[2] == {None}
+    assert len(phase.entries) == 6
 
 
 def test_an_accepted_partial_result_keeps_its_cut_trial_for_a_run_without_the_opt_in(
