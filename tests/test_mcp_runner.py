@@ -106,6 +106,7 @@ from tests.mcp_helpers import (
     run_claimed_runner,
     runner_argv,
     runner_main,
+    wait_for_mcp_terminal,
     write_mcp_catalog,
     write_slow_mcp_config,
     write_srv_catalog,
@@ -559,12 +560,16 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
     assert (
         _generation_path(experiment).read_bytes() if _generation_path(experiment).exists() else None
     ) == generation_before
-    relaunch = app.launch("t", from_phase=from_phase)
-    relaunch_status = asyncio.run(app.await_run(relaunch["run_id"], timeout_seconds=30))
+    relaunch_id = app.launch("t", from_phase=from_phase)["run_id"]
+    assert isinstance(relaunch_id, str)
+    assert wait_for_mcp_terminal(app, relaunch_id, timeout=30) == "succeeded"
+    relaunch_status = asyncio.run(app.await_run(relaunch_id, timeout_seconds=30))
     assert relaunch_status["reason"] == "terminal"
     assert relaunch_status["run"]["state"] == "succeeded"
-    other_relaunch = app.launch("other")
-    other_status = asyncio.run(app.await_run(other_relaunch["run_id"], timeout_seconds=30))
+    other_id = app.launch("other")["run_id"]
+    assert isinstance(other_id, str)
+    assert wait_for_mcp_terminal(app, other_id, timeout=30) == "succeeded"
+    other_status = asyncio.run(app.await_run(other_id, timeout_seconds=30))
     assert other_status["reason"] == "terminal"
     assert other_status["run"]["state"] == "succeeded"
 

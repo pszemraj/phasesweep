@@ -229,16 +229,48 @@ def call_mcp_tool(
     return result
 
 
-def wait_for_mcp_running_trial(app: PhaseSweepMCP, run_id: str, *, timeout: float) -> str:
+def _wait_for_mcp_run(
+    app: PhaseSweepMCP, run_id: str, *, timeout: float, until_running_trial: bool
+) -> str:
+    """Poll ``status`` every 0.2 s until the run is terminal, or, if asked, until a trial runs.
+
+    :param PhaseSweepMCP app: Server the run belongs to.
+    :param str run_id: Run to watch.
+    :param float timeout: Seconds to poll before giving up.
+    :param bool until_running_trial: Also stop once the first phase has a running trial.
+    :return str: The terminal state, ``"running"`` for a running trial, or ``"timeout"``.
+    """
     deadline = time.time() + timeout
     while time.time() < deadline:
         status = app.status(run_id=run_id)
         if status["run"]["state"] in {"succeeded", "failed", "cancelled"}:
             return status["run"]["state"]
-        if status["phases"][0]["trials"]["RUNNING"] >= 1:
+        if until_running_trial and status["phases"][0]["trials"]["RUNNING"] >= 1:
             return "running"
         time.sleep(0.2)
     return "timeout"
+
+
+def wait_for_mcp_running_trial(app: PhaseSweepMCP, run_id: str, *, timeout: float) -> str:
+    """Wait until the run's first phase has a running trial, or the run ends.
+
+    :param PhaseSweepMCP app: Server the run belongs to.
+    :param str run_id: Run to watch.
+    :param float timeout: Seconds to poll before giving up.
+    :return str: ``"running"``, the terminal state, or ``"timeout"``.
+    """
+    return _wait_for_mcp_run(app, run_id, timeout=timeout, until_running_trial=True)
+
+
+def wait_for_mcp_terminal(app: PhaseSweepMCP, run_id: str, *, timeout: float) -> str:
+    """Wait on the run's observable state until it ends, so a following ``await_run`` reads a terminal run at once instead of sleeping out its recheck interval.
+
+    :param PhaseSweepMCP app: Server the run belongs to.
+    :param str run_id: Run to watch.
+    :param float timeout: Seconds to poll before giving up.
+    :return str: The terminal state, or ``"timeout"``.
+    """
+    return _wait_for_mcp_run(app, run_id, timeout=timeout, until_running_trial=False)
 
 
 def cancel_mcp_run_quietly(app: PhaseSweepMCP, run_id: str) -> None:
