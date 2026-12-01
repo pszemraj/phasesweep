@@ -1,6 +1,6 @@
 schema_version: 10
 experiment: t
-generation_id: df7d36ae551c4b5ba90e555ed4a5a8be
+generation_id: fa0cfb983eba4bf59337493728802715
 phasesweep_version: 0.3.16
 config_fingerprint: 5e3841ab81f6b9369f66641d0c806acfc732279481efd027453c58899481f811
 metric:
@@ -28,15 +28,15 @@ phases:
     incomplete: false
     reason: null
     timeout_scope: null
-  generation_id: df7d36ae551c4b5ba90e555ed4a5a8be
-  attempt_id: 06440f7d52254f38b5c5661519c0c9dc
-  trial_dir: trial_00000__06440f7d52254f38b5c5661519c0c9dc
+  generation_id: fa0cfb983eba4bf59337493728802715
+  attempt_id: 9bf9c4950cf94406b0bc5c1d0bcb19ea
+  trial_dir: trial_00000__9bf9c4950cf94406b0bc5c1d0bcb19ea
   winner_source:
     kind: phase_trial
     phase: p
     trial_number: 0
-    generation_id: df7d36ae551c4b5ba90e555ed4a5a8be
-    attempt_id: 06440f7d52254f38b5c5661519c0c9dc
+    generation_id: fa0cfb983eba4bf59337493728802715
+    attempt_id: 9bf9c4950cf94406b0bc5c1d0bcb19ea
   trainer_input:
     schema_version: 1
     format: argparse
@@ -72,7 +72,7 @@ phases:
         verdict: ok
         detail:
           generations:
-          - generation_id: df7d36ae551c4b5ba90e555ed4a5a8be
+          - generation_id: fa0cfb983eba4bf59337493728802715
             record: unknown
             commit: null
             tree: null
@@ -88,8 +88,8 @@ artifacts:
   sha256: 66ca9aa184e8b9780c9695fcc9db655dba75f6b5117ab47144878daca599fc69
 - kind: reproducibility
   path: reproducibility.json
-  sha256: d4309705a43b84d84f126bea2829102c256e4576ef4264cb132c2f65d1c60dbd
+  sha256: 188bfbebc1d7404713edfc3b11a7354a5b600f264ea6ded8a89320b81236af83
 - kind: winner
   phase: p
-  sha256: 3fb8830f23def9126d7cacadf6b42d7fec99c13d63c5089d9c654e5f7b8d266f
+  sha256: 87791f3696ee6d714ddc4af1ab5466a113a4be53e78a95c36b2d55e575958a15
 trainer_config: {}

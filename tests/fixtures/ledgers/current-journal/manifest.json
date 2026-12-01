@@ -22,7 +22,7 @@
   "produced_by": {
     "cwd": "/home/pszemraj/workspace/projects/productivity/phasesweep",
     "optuna": "4.9.0",
-    "phasesweep_git": "v0.3.16-52-g8c636f79",
+    "phasesweep_git": "v0.3.16-418-ge3f920d2",
     "python": "3.13.16",
     "sqlite": "3.54.0"
   }
