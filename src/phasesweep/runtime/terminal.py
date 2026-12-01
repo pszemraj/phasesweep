@@ -208,13 +208,34 @@ def display_path(path: Path) -> str:
     return absolute.as_posix()
 
 
+def shell_word(word: str) -> str:
+    """Quote one word for a command the operator pastes, keeping it on one line.
+
+    A word holding a control character, such as a newline, takes ANSI-C quoting (``$'...'``),
+    which bash and zsh read: printed with its newline, the word's later lines would be indented
+    and wrapped like prose, and the pasted command would pass different text. Any other word
+    takes :func:`shlex.quote`.
+
+    :param str word: One argument, exactly as the program should receive it.
+    :return str: The word quoted for a shell, without a line break.
+    """
+    if not any(ord(char) < 32 or ord(char) == 127 for char in word):
+        return shlex.quote(word)
+    escapes = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+    body = "".join(
+        escapes.get(char) or (f"\\x{ord(char):02x}" if ord(char) < 32 or ord(char) == 127 else char)
+        for char in word
+    )
+    return f"$'{body}'"
+
+
 def command_line(*words: str) -> str:
     """Build a ``phasesweep`` command for the operator to paste, quoting each word for a shell.
 
     :param str words: The subcommand and its arguments, each as one word.
-    :return str: The command, program name first.
+    :return str: The command, program name first, on one line.
     """
-    return shlex.join(["phasesweep", *words])
+    return " ".join(shell_word(word) for word in ("phasesweep", *words))
 
 
 def plural(count: int, noun: str) -> str:

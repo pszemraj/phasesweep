@@ -8,7 +8,6 @@ import hashlib
 import logging
 import os
 import secrets
-import shlex
 import stat
 import sys
 from collections.abc import Callable, Iterator
@@ -18,6 +17,7 @@ from typing import IO, ClassVar
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 
 from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.runtime.terminal import shell_word
 
 log = logging.getLogger("phasesweep.runtime.files")
 
@@ -314,7 +314,7 @@ def _lock_policy(path: Path) -> _LockPolicy:
         raise UnsafeLockPathError(
             f"Lock directory {_lock_dir_name(path)} does not exist.",
             action=OperatorAction.PROVISION_LOCK_DIR,
-            remediation=f"Create it with `mkdir -p -m 700 {shlex.quote(str(path))}`.",
+            remediation=f"Create it with `mkdir -p -m 700 {shell_word(str(path))}`.",
         ) from exc
     except UnsafePrivatePathError as exc:
         raise UnsafeLockPathError(
@@ -389,7 +389,7 @@ def _lock_policy_for_info(path: Path, info: os.stat_result) -> _LockPolicy:
         f"{mode:04o}. Expected mode 0700 owned by uid {euid}, or mode 03770 owned by root "
         "in a group you belong to.",
         remediation=(
-            f"For an owner-only lock directory, run `chmod 700 {shlex.quote(str(path))}`."
+            f"For an owner-only lock directory, run `chmod 700 {shell_word(str(path))}`."
             if info.st_uid == euid
             else None
         ),

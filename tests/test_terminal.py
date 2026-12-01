@@ -258,6 +258,9 @@ def test_command_line_quotes_each_word_and_leaves_plain_ones_bare() -> None:
         command_line("run", "my dir/a.yaml", "--set", "note=it's here")
         == "phasesweep run 'my dir/a.yaml' --set 'note=it'\"'\"'s here'"
     )
+    assert command_line("run", "a.yaml", "--set", "note=it's\n\\x") == (
+        "phasesweep run a.yaml --set $'note=it\\'s\\n\\\\x'"
+    )
 
 
 def test_display_path_checks_the_working_directory_before_home(

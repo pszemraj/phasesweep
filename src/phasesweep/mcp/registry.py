@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shlex
 import stat
 import tempfile
 from collections.abc import Iterator
@@ -58,7 +57,7 @@ from phasesweep.runtime.files import (
 )
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.reaper import read_pid_namespace, read_proc_starttime
-from phasesweep.runtime.terminal import command_line
+from phasesweep.runtime.terminal import command_line, shell_word
 
 VisibleParamsPolicy: TypeAlias = Literal["none", "all"] | list[str]
 
@@ -332,7 +331,7 @@ def _state_dir_remediation(state_dir: Path) -> str:
         mode = stat.S_IMODE(info.st_mode)
         if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and mode != 0o700:
             return (
-                f"run chmod 700 {shlex.quote(str(directory))}, then retry "
+                f"run chmod 700 {shell_word(str(directory))}, then retry "
                 f"(found uid {info.st_uid} and mode {mode:04o})"
             )
     return "set state_dir to a writable directory path (owner-only; not a file or symlink)"

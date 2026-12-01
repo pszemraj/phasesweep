@@ -864,6 +864,26 @@ def test_a_dry_run_prints_its_lines_on_stderr_alone(
     assert not any(line.startswith(("phasesweep run", "Finished in", "log:")) for line in lines)
 
 
+def test_a_dry_run_example_command_keeps_a_multiline_argument_on_one_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An argument with a newline prints as one ``$'...'`` word, so the pasted command passes it."""
+    monkeypatch.setenv("COLUMNS", "500")
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        trial_command="echo {overrides}",
+        trainer_config={"note": "first\n    two  words"},
+        gpu_policy="none",
+    )
+    config = write_experiment_config(tmp_path / "multiline.yaml", experiment)
+    assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
+    lines = capsys.readouterr().err.splitlines()
+    command = lines[[i for i, line in enumerate(lines) if "example command" in line][0] + 1]
+    assert command.strip().startswith("echo $'--note=first\\n    two  words' --x=")
+
+
 def test_a_dry_run_prints_every_info_line_of_the_starter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

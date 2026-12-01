@@ -1,7 +1,8 @@
 """Format override dictionaries into the shape the trial command expects.
 
-Placeholder values are shell-quoted via shlex.quote, except the integer
-{trial_id} and {overrides}, a sequence of individually shell-quoted tokens.
+Placeholder values are shell-quoted via shlex.quote, or the quoting a caller
+passes, except the integer {trial_id} and {overrides}, a sequence of
+individually shell-quoted tokens.
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ import json
 import math
 import re
 import shlex
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
@@ -128,17 +129,24 @@ def _render_override_value(
     raise _OverrideValueError(fmt, value, position)
 
 
-def format_cli_overrides(overrides: Mapping[str, object], fmt: _CliOverrideFormat) -> str:
+def format_cli_overrides(
+    overrides: Mapping[str, object],
+    fmt: _CliOverrideFormat,
+    *,
+    quote: Callable[[str], str] = shlex.quote,
+) -> str:
     """Render shell-quoted override tokens for argparse or Hydra.
 
     :param Mapping[str, object] overrides: Scalar/list values keyed by dotted parameter names.
     :param _CliOverrideFormat fmt: ``argparse`` prefixes keys with ``--``; Hydra uses bare keys.
+    :param Callable[[str], str] quote: Quotes one token for the shell, defaults to the POSIX
+        quoting ``/bin/sh`` reads.
     :return str: Space-separated ``key=value`` tokens sorted by key.
     :raises TypeError: A value has no faithful representation in the selected grammar.
     """
     prefix = "--" if fmt == "argparse" else ""
     return " ".join(
-        shlex.quote(f"{prefix}{key}={_render_override_value(value, fmt)}")
+        quote(f"{prefix}{key}={_render_override_value(value, fmt)}")
         for key, value in sorted(overrides.items())
     )
 
@@ -392,6 +400,7 @@ def render_command(
     run_name: str,
     trainer_config: dict[str, Any] | None = None,
     materialized_input_path: Path | None = None,
+    quote: Callable[[str], str] = shlex.quote,
 ) -> str:
     """Render the trial command with shell-quoted path substitutions.
 
@@ -414,6 +423,9 @@ def render_command(
     :param Path | None materialized_input_path: Exact generated input already written by the
         launch path. When supplied for a file mode, command rendering uses this path without
         serializing or rewriting the input.
+    :param Callable[[str], str] quote: Quotes each substituted word, defaults to the POSIX
+        quoting the ``/bin/sh`` that runs a trial reads. A command shown for pasting passes
+        :func:`phasesweep.runtime.terminal.shell_word`, which keeps it on one line.
     :raises ValueError: ``fmt`` is not one of the four supported formats, or a dotted override
         cannot be composed into ``trainer_config``.
     :raises TypeError: A configured value cannot be represented by the selected command or
@@ -436,14 +448,16 @@ def render_command(
     else:
         values = compose_trainer_input(base, overrides, fmt, substitutions=config_substitutions)
         assert isinstance(values, dict)
-        overrides_str = format_cli_overrides(values, "argparse" if fmt == "argparse" else "hydra")
+        overrides_str = format_cli_overrides(
+            values, "argparse" if fmt == "argparse" else "hydra", quote=quote
+        )
 
     return template.format(
-        config_path=shlex.quote(config_path) if config_path else "",
-        overrides_path=shlex.quote(overrides_path) if overrides_path else "",
+        config_path=quote(config_path) if config_path else "",
+        overrides_path=quote(overrides_path) if overrides_path else "",
         overrides=overrides_str,
-        trial_dir=shlex.quote(str(trial_dir)),
+        trial_dir=quote(str(trial_dir)),
         trial_id=str(trial_id),
-        phase=shlex.quote(phase),
-        run_name=shlex.quote(run_name),
+        phase=quote(phase),
+        run_name=quote(run_name),
     )

@@ -85,7 +85,7 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.run_report import rerun_clause
 from phasesweep.runtime.commands import render_command
 from phasesweep.runtime.gpu import GpuPool
-from phasesweep.runtime.terminal import REPORT_LOGGER, plural
+from phasesweep.runtime.terminal import REPORT_LOGGER, plural, shell_word
 
 # Every line of a preview is for the person reading the dry run, so all of it is report.
 log = logging.getLogger(REPORT_LOGGER)
@@ -1021,6 +1021,7 @@ def _preview_trial_command(
         phase=phase.name,
         run_name=f"{experiment.experiment}-{phase.name}-DRYRUN",
         trainer_config=experiment.trainer_config,
+        quote=shell_word,
     )
     stand_ins = _inherited_placeholder_keys(phase, inherited_winners)
     note = ""
