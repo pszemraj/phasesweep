@@ -38,11 +38,8 @@ from phasesweep.engine.fingerprints import (
     capped_listing,
 )
 from phasesweep.engine.optuna import (
-    _any_objective_unreadable,
-    _any_trial_timed_out,
     _draw_positions,
     _finished_trial_count,
-    _measured_draw_count,
     _measured_draw_positions,
     _trial_count_state,
     _trial_run_state,
@@ -51,6 +48,7 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
+    METRIC_EXTRACTOR_LABEL,
     PHASE_DECISION_ATTR,
     PHASE_RECOVERY_ATTR,
     RERUN_OF_ATTR,
@@ -60,6 +58,7 @@ from phasesweep.engine.state import (
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
+    _failure_reason_starts,
     _ParsedTrialOutcome,
     _recorded_identity,
     _study_schema_supported,
@@ -92,6 +91,7 @@ from phasesweep.formats import (
     STUDY_SCHEMA_VERSION,
 )
 from phasesweep.runtime.json import JsonObject, json_text_map
+from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 from phasesweep.runtime.terminal import plural
 
 if typing.TYPE_CHECKING:
@@ -788,7 +788,7 @@ def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
     _validate_fixed_configuration_target(
         phase,
         finished=_finished_trial_count(trials),
-        measured=_measured_draw_count(trials),
+        measured=len(_measured_draw_positions(trials)),
         accepted=accepted_target,
     )
     _validate_grown_grid_target(study, phase, trials)
@@ -1260,7 +1260,9 @@ def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
     """
     name, target = phase.name, phase.n_trials
     finished = _finished_trial_count(trials)
-    ceiling = retry_target_ceiling(phase, finished=finished, measured=_measured_draw_count(trials))
+    ceiling = retry_target_ceiling(
+        phase, finished=finished, measured=len(_measured_draw_positions(trials))
+    )
     if ceiling is None:
         return f"raise phases[{name}].n_trials above {target} and rerun."
     if ceiling <= target:
@@ -1304,13 +1306,13 @@ def _recovery_advice(
             f"{REJUDGE_BOUNDS_STEP} {remedies}"
         )
     trials = study.get_trials(deepcopy=False)
-    unreadable = _any_objective_unreadable(trials)
+    unreadable = any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials)
     # Corrected metric settings re-read every finished trial, so the retry is the
     # alternative for a trainer-side failure, not a step after the correction.
     objective_lead = f"{unreadable_objective_step(persistent=True)} " if unreadable else ""
     fix = (
         f"{timeout_step(phase.name)} and fix any other cause"
-        if _any_trial_timed_out(trials)
+        if any(_failure_reason_starts(t, TIMEOUT_REASON_PREFIX) for t in trials)
         else "Fix the cause"
     )
     lead_in = f"Otherwise, {fix[0].lower()}{fix[1:]}, then " if unreadable else f"{fix}, then "
@@ -1354,7 +1356,9 @@ def _recovery_remedies(
         return f"First confirm the cleanup: {RERUN_CLEANUP_RECOVERY}. {then}"
     trials = study.get_trials(deepcopy=False)
     finished = _finished_trial_count(trials)
-    ceiling = retry_target_ceiling(phase, finished=finished, measured=_measured_draw_count(trials))
+    ceiling = retry_target_ceiling(
+        phase, finished=finished, measured=len(_measured_draw_positions(trials))
+    )
     streak = _tripped_streak(abort)
     step = _raised_target_step(phase, trials)
     if step is None and streak is not None and finished < target:

@@ -609,6 +609,17 @@ def _unique_trial_outcomes(
     return outcomes
 
 
+def _failure_reason_starts(trial: FrozenTrial | Trial, prefix: str) -> bool:
+    """Say whether a trial's recorded failure reason starts with a prefix.
+
+    :param FrozenTrial | Trial trial: Trial to read.
+    :param str prefix: Such as ``TIMEOUT_REASON_PREFIX`` or ``f"{METRIC_EXTRACTOR_LABEL}: "``.
+    :return bool: Whether it does.
+    """
+    reason = trial.user_attrs.get(FAILURE_REASON_ATTR)
+    return isinstance(reason, str) and reason.startswith(prefix)
+
+
 def _completed_trainer_duration(
     trial: FrozenTrial | Trial,
     lifecycle: AttemptLifecycle | None,
@@ -628,14 +639,12 @@ def _completed_trainer_duration(
         interrupted by its per-trial timeout, even if it exited cleanly on termination.
     :return float | None: Successful trainer duration, or None when exit evidence is incomplete or invalid.
     """
-    if FAILURE_REASON_ATTR in trial.user_attrs:
-        from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
+    from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 
-        reason = trial.user_attrs[FAILURE_REASON_ATTR]
-        if not rechecking_evidence or (
-            isinstance(reason, str) and reason.startswith(TIMEOUT_REASON_PREFIX)
-        ):
-            return None
+    if FAILURE_REASON_ATTR in trial.user_attrs and (
+        not rechecking_evidence or _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX)
+    ):
+        return None
     record = lifecycle if lifecycle is not None and lifecycle.ended_by == "trainer" else None
     return_code = trial.user_attrs.get(
         RETURN_CODE_ATTR, None if record is None else record.return_code

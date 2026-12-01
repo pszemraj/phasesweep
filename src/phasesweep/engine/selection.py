@@ -33,8 +33,6 @@ from phasesweep.engine.evidence import (
 from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
-    _any_objective_unreadable,
-    _any_trial_timed_out,
     _draw_positions,
     _grid_axis_kind,
     _trial_count_state,
@@ -62,6 +60,7 @@ from phasesweep.engine.state import (
     FINISHED_TRIAL_STATES,
     GATES_ATTR,
     GENERATION_ID_ATTR,
+    METRIC_EXTRACTOR_LABEL,
     OBSERVED_PREFIX,
     RERUN_OF_ATTR,
     TRAINER_ENV_ATTR,
@@ -69,6 +68,7 @@ from phasesweep.engine.state import (
     TRAINER_INPUT_ATTR,
     TRIAL_DIR_ATTR,
     Winner,
+    _failure_reason_starts,
     _recorded_trial_dir,
     _validate_observed_block,
     constraint_attr,
@@ -98,6 +98,7 @@ from phasesweep.errors import (
 )
 from phasesweep.evidence.models import MlflowExtractor
 from phasesweep.runtime.json import JsonObject, float_or_none, json_text_map
+from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 from phasesweep.runtime.terminal import (
     display_path,
     objective_text,
@@ -134,7 +135,7 @@ def _no_feasible_remedy(
     :return str: Operator steps appropriate to failures, bounds, and storage.
     """
     evidence = _inspect_step(experiment, phase_name)
-    unreadable = _any_objective_unreadable(trials)
+    unreadable = any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials)
     if not experiment.persistent:
         if unreadable:
             return f"{evidence} {unreadable_objective_step(persistent=False)}"
@@ -147,7 +148,7 @@ def _no_feasible_remedy(
     if phase_name is not None:
         phase = experiment.phase(phase_name)
         step = _raised_target_step(phase, trials)
-        if _any_trial_timed_out(trials):
+        if any(_failure_reason_starts(t, TIMEOUT_REASON_PREFIX) for t in trials):
             fix = f"{timeout_step(phase.name)} and fix any other failure"
     then = (
         f"{fix}, then {step}"

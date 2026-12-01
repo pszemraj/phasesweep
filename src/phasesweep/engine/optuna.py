@@ -42,10 +42,8 @@ from phasesweep.engine.grid_order import (
 )
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
-    FAILURE_REASON_ATTR,
     FINISHED_TRIAL_STATES,
     GENERATION_ID_ATTR,
-    METRIC_EXTRACTOR_LABEL,
     RERUN_OF_ATTR,
     TRIAL_STATE_NAMES,
     InterruptedReruns,
@@ -56,7 +54,6 @@ from phasesweep.engine.state import (
     _trial_interrupted,
 )
 from phasesweep.runtime.json import JsonObject, dump_json, json_object
-from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 
 if TYPE_CHECKING:
     from optuna.samplers._cmaes import CmaClass
@@ -191,48 +188,6 @@ def _measured_draw_positions(
         for trial in trials
         if trial.state == optuna.trial.TrialState.COMPLETE or trial.number in assumed_complete
     }
-
-
-def _measured_draw_count(trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Count draws already measured, even if a reread recovered several attempts per draw.
-
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :return int: Distinct draw positions that have a COMPLETE trial, feasible or not.
-    """
-    return len(_measured_draw_positions(trials))
-
-
-def _any_trial_timed_out(trials: Iterable[optuna.trial.FrozenTrial]) -> bool:
-    """Say whether any trial was killed at the phase's per-trial timeout.
-
-    The phase and run deadlines word their reasons differently, and raising either is not
-    a change of study identity, so only the supervisor's per-trial prefix counts.
-
-    :param Iterable[optuna.trial.FrozenTrial] trials: Trials of one phase.
-    :return bool: ``True`` when a recorded failure reason says the trial timed out.
-    """
-    for trial in trials:
-        reason = trial.user_attrs.get(FAILURE_REASON_ATTR)
-        if isinstance(reason, str) and reason.startswith(TIMEOUT_REASON_PREFIX):
-            return True
-    return False
-
-
-def _any_objective_unreadable(trials: Iterable[optuna.trial.FrozenTrial]) -> bool:
-    """Say whether any trial ran its trainer but failed to yield its objective.
-
-    Only the metric extractor's own failure counts. A non-finite value was read, and a
-    constraint extractor's failure names its constraint rather than the objective.
-
-    :param Iterable[optuna.trial.FrozenTrial] trials: Trials of one phase.
-    :return bool: ``True`` when a recorded failure reason says the metric extractor failed.
-    """
-    prefix = f"{METRIC_EXTRACTOR_LABEL}: "
-    for trial in trials:
-        reason = trial.user_attrs.get(FAILURE_REASON_ATTR)
-        if isinstance(reason, str) and reason.startswith(prefix):
-            return True
-    return False
 
 
 def _published_phase_trial_refs(

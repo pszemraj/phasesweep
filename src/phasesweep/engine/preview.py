@@ -50,7 +50,7 @@ from phasesweep.engine.guards import (
 from phasesweep.engine.ledger import open_preview_study, read_every_phase_study, validate_ledger
 from phasesweep.engine.optuna import (
     _finished_trial_count,
-    _measured_draw_count,
+    _measured_draw_positions,
     _phase_namespace,
     _suggest_all,
     study_named,
@@ -329,7 +329,7 @@ def validate_trial_targets(experiment: Experiment) -> None:
         _validate_fixed_configuration_target(
             phase,
             finished=_finished_trial_count(trials),
-            measured=_measured_draw_count(trials),
+            measured=len(_measured_draw_positions(trials)),
             accepted=0 if study is None else _accepted_trial_target(study),
         )
 
@@ -623,7 +623,7 @@ def _refusal_over_both_verdicts(
         retry_target_ceiling(
             phase,
             finished=_finished_trial_count(trials := projected.get_trials(deepcopy=False)),
-            measured=_measured_draw_count(trials),
+            measured=len(_measured_draw_positions(trials)),
         )
         for projected in (plan.complete, plan.failed)
     ]
