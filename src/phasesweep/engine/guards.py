@@ -73,12 +73,7 @@ def _reconcile_existing_studies(
     from_phase: str | None = None,
     run_ledger: ClaimedLedger | None = None,
 ) -> dict[str, tuple[optuna.Study, ...]]:
-    """Rediscover and reconcile every existing study after a run has ended.
-
-    Validate and claim a fresh ledger so post-run preflight includes studies
-    created during execution. In-memory studies live only in the run's own storage, which a
-    fresh claim cannot reach, so the run's ledger supplies them: their interrupted trials are
-    settled and their ``trials.csv`` written while the study still exists.
+    """Claim a fresh ledger after a run and reconcile every study in it, in-memory ones from the run's ledger.
 
     :param Experiment experiment: Parsed experiment whose declared phases are inspected.
     :param _PreflightCleanupReport cleanup_report: Report the reconciliation's
@@ -124,11 +119,7 @@ def _preflight_existing_studies(
     cleanup_report: _PreflightCleanupReport | None = None,
     from_phase: str | None = None,
 ) -> dict[str, tuple[optuna.Study, ...]]:
-    """Validate and reap every existing study of every declared phase before launch.
-
-    A phase that inherits has a study for each set of values it inherited, and a trial a
-    crashed run left RUNNING in any of them is settled here, with its process confirmed gone,
-    even when the current config addresses another one.
+    """Validate and reap every existing study of every declared phase before launch, whichever the config addresses.
 
     :param ClaimedLedger ledger: Handle from :func:`phasesweep.engine.ledger.claim_ledger`;
         its ``studies`` are the only studies inspected.
@@ -224,12 +215,7 @@ def _preflight_existing_studies(
 def known_studies(
     experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
 ) -> dict[str, optuna.Study]:
-    """Return the studies a launch can name before any phase runs.
-
-    A phase that inherits addresses the study its parents' winners pick
-    (:func:`phasesweep.engine.fingerprints.phase_study_name`), which is known only once they
-    are selected, so the run checks its study when it reaches the phase. A phase that inherits
-    nothing has one study.
+    """Return the studies a launch can name before any phase runs: those of phases that inherit nothing.
 
     :param Experiment experiment: Current experiment config.
     :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase.
@@ -248,10 +234,6 @@ def known_studies(
 
 def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     """Raise one refusal, or an aggregate preserving the collected studies and remedies.
-
-    A refusal every study reports alike, with the same type and message, as an experiment-wide
-    refusal does, is raised once and unchanged, so its fix line survives. An aggregate carries
-    the remediation every refusal shares, or each distinct step once when they differ.
 
     :param Sequence[Exception] errors: Refusals collected across the studies, in
         phase order; nothing is raised when it is empty.
