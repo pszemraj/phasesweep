@@ -28,7 +28,6 @@ from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine import fingerprints, guards, study_policy, trial
 from phasesweep.engine.artifact_roots import _write_artifact_root_binding
-from phasesweep.engine.artifacts import _load_winner
 from phasesweep.engine.attempts import (
     _preflight_active_attempts,
     _PreflightCleanupReport,
@@ -52,7 +51,7 @@ from phasesweep.engine.paths import (
     _attempts_dir,
 )
 from phasesweep.engine.phase import _finish_phase
-from phasesweep.engine.resume import _published_for_resume
+from phasesweep.engine.resume import _load_winner, _published_for_resume
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.selection import (
     NoFeasibleTrialError,

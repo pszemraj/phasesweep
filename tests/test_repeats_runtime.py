@@ -36,7 +36,7 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.read import _winner_view, read_result, read_status, read_trial_tables
 from phasesweep.engine.repeats import ReduceName, _validate_repeats_block, reduce_values, spread
-from phasesweep.engine.resume import _published_for_resume
+from phasesweep.engine.resume import _load_winner, _published_for_resume
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import isolated_module_build, make_experiment, write_trainer
 from tests.ledger_fixtures import (
@@ -440,7 +440,7 @@ def test_load_winner_binds_the_repeats_block_to_the_configured_axis(
     forged = replace(published, winners={"p": forged_winner})
 
     with pytest.raises(WinnerIntegrityError) as raised:
-        artifact_io._load_winner(experiment, experiment.phases[0], {}, publication=forged)
+        _load_winner(experiment, experiment.phases[0], {}, publication=forged)
 
     assert "invalid or incomplete for skipped phase 'p'" in str(raised.value)
     assert reason in str(raised.value)

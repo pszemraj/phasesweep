@@ -16,12 +16,11 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
-from phasesweep.engine.artifacts import _load_winner
 from phasesweep.engine.errors import WinnerIntegrityError, phase_timeout
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _last_successful_generation_path
 from phasesweep.engine.read import read_status
-from phasesweep.engine.resume import _published_for_resume
+from phasesweep.engine.resume import _load_winner, _published_for_resume
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import PHASE_DECISION_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.study_policy import _load_phase_policy_state

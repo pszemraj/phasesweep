@@ -1634,9 +1634,8 @@ def test_from_phase_preflight_consumes_run_deadline(
 
     run_module = importlib.import_module("phasesweep.engine.run")
     resume_ops = importlib.import_module("phasesweep.engine.resume")
-    artifact_io = importlib.import_module("phasesweep.engine.artifacts")
     clock = {"now": 100.0}
-    original_load_winner = artifact_io._load_winner
+    original_load_winner = resume_ops._load_winner
 
     def delayed_load_winner(*args: object, **kwargs: object) -> Winner:
         winner = original_load_winner(*args, **kwargs)
@@ -1649,7 +1648,7 @@ def test_from_phase_preflight_consumes_run_deadline(
         SimpleNamespace(monotonic=lambda: clock["now"]),
     )
     monkeypatch.setattr(resume_ops, "time", run_module.time)
-    monkeypatch.setattr(artifact_io, "_load_winner", delayed_load_winner)
+    monkeypatch.setattr(resume_ops, "_load_winner", delayed_load_winner)
 
     with pytest.raises(TimeoutError, match="before phase 'lr' could start") as refused:
         run_experiment(resumed, from_phase="lr")

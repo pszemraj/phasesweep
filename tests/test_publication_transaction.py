@@ -28,7 +28,6 @@ import pytest
 import yaml
 from click.testing import CliRunner
 
-import phasesweep.engine.artifacts as artifact_io
 import phasesweep.engine.generation as generation_ops
 import phasesweep.engine.publication_validation as validation_ops
 from phasesweep import run_experiment
@@ -57,7 +56,7 @@ from phasesweep.engine.publication import (
     _unresolvable_pointer,
 )
 from phasesweep.engine.read import read_result, read_status
-from phasesweep.engine.resume import _preflight_skipped_winners, _published_for_resume
+from phasesweep.engine.resume import _load_winner, _preflight_skipped_winners, _published_for_resume
 from phasesweep.engine.run import TerminalReport
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import Winner
@@ -920,7 +919,7 @@ def test_load_winner_rejects_unusable_winner_with_current_summary(
         reanchor_summary_pointer(_last_successful_generation_path(experiment), summary_path)
 
     with pytest.raises(error, match=reason):
-        artifact_io._load_winner(
+        _load_winner(
             experiment,
             experiment.phases[0],
             {},
@@ -1002,7 +1001,7 @@ def test_published_reads_consume_the_bytes_validation_read(
     assert [view.metric for view in winners] == [validated_metric]
     snapshot = capture_result_snapshot(experiment)
     assert [frozen["metric"] for frozen in snapshot["winners"]] == [validated_metric]
-    resumed = artifact_io._load_winner(
+    resumed = _load_winner(
         experiment,
         experiment.phases[0],
         {},

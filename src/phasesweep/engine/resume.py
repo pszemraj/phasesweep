@@ -10,15 +10,30 @@ import optuna
 import phasesweep.engine.artifacts as artifact_io
 import phasesweep.engine.evidence as evidence_ops
 import phasesweep.engine.fingerprints as fingerprint_ops
+import phasesweep.engine.paths as path_ops
 import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.study_policy as study_policy_ops
+from phasesweep.config.io import load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.bounds import selection_bounds
-from phasesweep.engine.errors import PhaseTimeoutError, ResumeBoundsChangedError, phase_timeout
+from phasesweep.engine.errors import (
+    PhaseTimeoutError,
+    ResumeBoundsChangedError,
+    ResumeWinnerMissingError,
+    StudyFingerprintMismatchError,
+    WinnerIntegrityError,
+    phase_timeout,
+)
 from phasesweep.engine.optuna import study_named
-from phasesweep.engine.paths import _experiment_dir
+from phasesweep.engine.paths import _experiment_dir, _valid_trial_dir_name
 from phasesweep.engine.publication_validation import ValidatedPublication
+from phasesweep.engine.repeats import _check_repeats_axis
 from phasesweep.engine.state import Winner, _recorded_identity
+from phasesweep.errors import OperatorAction, short_digest
+from phasesweep.runtime.json import json_number_map, json_object, json_text
+
+# The only way past a skipped phase's published winner when no study outlives the run.
+_WITHOUT_FROM_PHASE_IN_MEMORY = "without --from-phase to start every phase again"
 
 
 def _run_deadline_refusal(experiment: Experiment, phase_name: str) -> PhaseTimeoutError:
@@ -173,7 +188,7 @@ def _accept_skipped_winner(
     :return Winner: The accepted winner.
     """
     inherited = {parent: winners[parent] for parent in phase.inherits}
-    winner = artifact_io._load_winner(experiment, phase, inherited, publication=publication)
+    winner = _load_winner(experiment, phase, inherited, publication=publication)
     assert publication is not None
     if publication.bounds != selection_bounds(experiment.metric, experiment.constraints):
         start, purpose = bounds_restart(experiment, phase.name)
@@ -188,6 +203,172 @@ def _accept_skipped_winner(
         )
     evidence_ops._verify_winner_evidence(experiment, phase, winner)
     return winner
+
+
+def _load_winner(
+    experiment: Experiment,
+    phase: Phase,
+    inherited_winners: dict[str, Winner],
+    *,
+    publication: ValidatedPublication | None,
+) -> Winner:
+    """Load validated winner bytes and check reuse against the current config.
+
+    Recompute the phase fingerprint with the current inherited overrides. A skipped
+    winner's recorded environment drift warns; ordinary top-ups refuse that drift.
+    Publication validation already checked persisted identities and structure, so
+    this function checks only current-config-dependent requirements.
+
+    :param Experiment experiment: Parsed experiment config.
+    :param Phase phase: The phase whose winner is being loaded.
+    :param dict[str, Winner] inherited_winners: Winners loaded for phases earlier in the chain;
+        contribute to the recomputed fingerprint.
+    :param ValidatedPublication | None publication: The last-success publication the caller
+        resolved with ``raise_on_manifest_error=True``; ``None`` when nothing is published. A
+        caller loading several phases resolves it once.
+    :raises ResumeWinnerMissingError: The publication holds no winner for the phase.
+    :raises WinnerIntegrityError: The winner is incomplete, incompatible with the current
+        partial-result policy, or carries a ``repeats`` block that is not the phase's
+        configured repeat axis.
+    :raises StudyFingerprintMismatchError: The stored fingerprint disagrees with the freshly
+        computed one.
+    :return Winner: The reconstructed winner for ``phase``.
+    """
+    if publication is None or phase.name not in publication.winners:
+        absent = (
+            "no generation has been published."
+            if publication is None
+            else "The last published generation holds no winner for it."
+        )
+        start = artifact_io.resume_start(experiment, phase.name)
+        if start is not None:
+            step = f"Run with `--from-phase {start}` so the phase missing its winner runs first."
+        elif experiment.persistent:
+            step = "Run without --from-phase so the earlier phases run first."
+        else:
+            step = f"Run {_WITHOUT_FROM_PHASE_IN_MEMORY}."
+        raise ResumeWinnerMissingError(
+            f"Winner file missing for phase {phase.name!r}: {absent}", remediation=step
+        )
+    path = path_ops._generation_winner_path(experiment, publication.generation_id, phase.name)
+    validated = publication.winners[phase.name]
+    data = validated.payload
+
+    current_fp = fingerprint_ops._phase_fingerprint(experiment, phase, inherited_winners)
+    stored_fp = data["phase_fingerprint"]
+    assert isinstance(stored_fp, str)  # manifest validation admitted only a SHA-256 hex digest
+    if stored_fp != current_fp:
+        if experiment.persistent and _matches_with_previous_reading(
+            experiment, phase, inherited_winners, publication, stored_fp
+        ):
+            raise StudyFingerprintMismatchError(
+                f"Skipped phase {phase.name!r} was selected under different reading settings.",
+                action=OperatorAction.FIX_CONFIG,
+                remediation=f"Run with `--from-phase {phase.name}` to re-read the phase's kept trials.",
+            )
+        # A winner file records only the hash, so the refusal can name no changed key. MCP shows
+        # the step without the message, so the step names the winner it means.
+        produced = f"the config that produced the winner of `{phase.name}`"
+        raise StudyFingerprintMismatchError(
+            f"Winner file {path} was produced by a different config (stored fingerprint "
+            f"{short_digest(stored_fp)} != current {short_digest(current_fp)}).",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=(
+                f"{fingerprint_ops.restore_or_rename_step(phase, recorded=produced)} "
+                f"If its search_space only gained values, run from `{phase.name}` "
+                f"(`--from-phase {phase.name}`)."
+                if experiment.persistent
+                else f"Restore {produced}, or run {_WITHOUT_FROM_PHASE_IN_MEMORY}."
+            ),
+        )
+
+    completion = data["completion"]
+    assert isinstance(completion, Mapping)  # manifest validation refuses any other shape
+    if completion.get("incomplete") is True and not phase.allow_incomplete_on_timeout:
+        # Without the opt-in, running the phase continues the work its deadline left
+        # (study_policy._at_accepted_partial_target), so that step leads.
+        finish = (
+            "finish its interrupted trials" if experiment.persistent else "run it again in full"
+        )
+        raise WinnerIntegrityError(
+            f"Winner file {path} records an incomplete result for skipped phase {phase.name!r}.",
+            action=OperatorAction.FIX_CONFIG,
+            remediation=(
+                f"Run from `{phase.name}` (`--from-phase {phase.name}`) to {finish}, or set "
+                "allow_incomplete_on_timeout: true to use the incomplete result."
+            ),
+        )
+
+    try:
+        stored_env_digest = json_text(data, "trainer_env_digest")
+        _check_repeats_axis(validated.repeats, phase.repeats)
+        constraints = json_number_map(data.get("constraints") or {})
+        if constraints is None:
+            raise TypeError("constraints must map names to numbers")
+        gates = data.get("gates") or []
+        if not isinstance(gates, list):
+            raise TypeError("gates must be a list")
+        # Manifest validation proved trial_number, generation_id and attempt_id equal to the
+        # parsed winner_source's.
+        winner = Winner(
+            trial_number=validated.source.trial_number,
+            params=json_object(data["params"]),
+            effective_overrides=json_object(data["effective_overrides"]),
+            metric=validated.metric,
+            constraints={k: float(v) for k, v in constraints.items()},
+            gates=[json_object(item) for item in gates if isinstance(item, dict)],
+            completion=json_object(completion),
+            phase_fingerprint=stored_fp,
+            study_name=validated.study_name,
+            study_outcome_sequence=validated.study_outcome_sequence,
+            generation_id=validated.source.generation_id,
+            attempt_id=validated.source.attempt_id,
+            trial_dir=_valid_trial_dir_name(data["trial_dir"], label="winner trial_dir"),
+            source=validated.source,
+            objective_provenance=json_object(data["objective_provenance"]),
+            trainer_input=json_object(data["trainer_input"]),
+            trainer_env_digest=stored_env_digest,
+            confound=validated.confound.copy(),
+            observed=dict(validated.observed),
+            repeats=validated.repeats,
+        )
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise WinnerIntegrityError(
+            f"Winner file {path} is invalid or incomplete for skipped phase {phase.name!r}: {exc}"
+        ) from exc
+    artifact_io._warn_environment_drift(experiment, phase.name, stored_env_digest)
+    return winner
+
+
+def _matches_with_previous_reading(
+    experiment: Experiment,
+    phase: Phase,
+    inherited_winners: dict[str, Winner],
+    publication: ValidatedPublication,
+    stored_fingerprint: str,
+) -> bool:
+    """Test whether restoring the published reading accounts for the whole mismatch.
+
+    :param Experiment experiment: Current experiment supplying training inputs.
+    :param Phase phase: Skipped phase whose fingerprint differs.
+    :param dict[str, Winner] inherited_winners: Current parent winners.
+    :param ValidatedPublication publication: The captured publication supplying the old reading.
+    :param str stored_fingerprint: Fingerprint on the published winner.
+    :return bool: Whether the previous reading restores the fingerprint.
+    """
+    path = path_ops._generation_config_snapshot_path(
+        path_ops._experiment_dir(experiment), publication.generation_id
+    )
+    try:
+        previous = load_experiment_bytes(publication.config_snapshot, path, config_dir=path.parent)
+    except ValueError:
+        # The snapshot may support publication inspection without loading as a full config.
+        return False
+    previous_reader, previous_phase = fingerprint_ops.with_reading_of(experiment, phase, previous)
+    return (
+        fingerprint_ops._phase_fingerprint(previous_reader, previous_phase, inherited_winners)
+        == stored_fingerprint
+    )
 
 
 def _preflight_missing_reached_phase_environments(
