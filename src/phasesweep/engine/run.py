@@ -69,12 +69,7 @@ from phasesweep.errors import (
 )
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
 from phasesweep.run_report import duration_text, report, run_totals, skipped_line, winner_line
-from phasesweep.runtime.files import (
-    PlatformCapabilityError,
-    UnsafeLockPathError,
-    ensure_artifact_dir,
-    require_supported_runtime,
-)
+from phasesweep.runtime.files import ensure_artifact_dir, require_supported_runtime
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
     service_pending_shutdown,
@@ -742,7 +737,7 @@ def _run_experiment_inner(
     if dry_run:
         try:
             busy = locking_ops.experiment_is_busy(experiment)
-        except (OSError, UnsafeLockPathError, PlatformCapabilityError) as exc:
+        except locking_ops.BUSY_PROBE_ERRORS as exc:
             warn_dry_run("could not check whether the experiment is active: %s", exc)
             busy = None
         if busy is not False:

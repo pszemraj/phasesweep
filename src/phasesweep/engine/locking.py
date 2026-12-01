@@ -16,6 +16,8 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.runtime.files import (
+    PlatformCapabilityError,
+    UnsafeLockPathError,
     canonical_storage_identity,
     try_flock,
     try_lock_file,
@@ -105,6 +107,15 @@ def _run_lock_paths(experiment: Experiment, *, read_only: bool = False) -> list[
     return sorted(paths, key=str)
 
 
+#: What :func:`experiment_is_busy` raises when the probe cannot run, which a reader that
+#: can go on without the answer catches.
+BUSY_PROBE_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    UnsafeLockPathError,
+    PlatformCapabilityError,
+)
+
+
 def experiment_is_busy(experiment: Experiment) -> bool:
     """Probe the existing orchestration locks without creating directories or files.
 
@@ -112,6 +123,8 @@ def experiment_is_busy(experiment: Experiment) -> bool:
     leaves it untaken; a run starting in that instant retries past it.
 
     :param Experiment experiment: Experiment whose output and storage namespaces are probed.
+    :raises OSError: The lock directory or a lock file cannot be read; see
+        :data:`BUSY_PROBE_ERRORS` for every error of a probe that could not run.
     :return bool: Whether another operation holds either lock at the instant of the probe.
     """
     for path in _run_lock_paths(experiment, read_only=True):

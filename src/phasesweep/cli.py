@@ -54,7 +54,7 @@ from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.ledger import validate_ledger
-from phasesweep.engine.locking import experiment_is_busy
+from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_dir,
@@ -123,12 +123,7 @@ from phasesweep.run_report import (
     interrupted_clause,
 )
 from phasesweep.runtime.console import ConsoleHandler
-from phasesweep.runtime.files import (
-    PlatformCapabilityError,
-    UnsafeLockPathError,
-    atomic_create_text,
-    private_atomic_write_text,
-)
+from phasesweep.runtime.files import atomic_create_text, private_atomic_write_text
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.json import (
     JsonObject,
@@ -1256,7 +1251,7 @@ def _status_run_is_active(config: Experiment) -> bool | None:
     """
     try:
         return experiment_is_busy(config)
-    except (OSError, UnsafeLockPathError, PlatformCapabilityError):
+    except BUSY_PROBE_ERRORS:
         return None
 
 
