@@ -505,7 +505,9 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
         for confirm in (False, True):
             blocked = recover_run_cli(state_dir, run_id, confirm=confirm)
             assert blocked.exit_code != 0
-            assert "could not be" in blocked.output
+            assert (
+                "could not be read" if damage == "permission-denied" else "holds a malformed record"
+            ) in blocked.output
             assert f"fix: {OPERATOR_STEPS[OperatorAction.RESTORE_LEDGER]}." in blocked.output
             assert "then run the same recover-run command again" in blocked.output
             if damage == "permission-denied":
