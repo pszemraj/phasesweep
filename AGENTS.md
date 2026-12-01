@@ -88,7 +88,7 @@ phasesweep automates hyperparameter sweeps over a training codebase on a single 
 ## Code
 
 - Use the file read/write interface for code changes. Never use `sed`, `awk` or shell text manipulation for them.
-- **No `Any` anywhere in typing:** not in signatures, `dict[str, Any]` or `**kwargs: Any`, and not as a variable annotation over a library call that returns `Any`. Narrow with `isinstance` (raise on the impossible branch), use `TypedDict` for known shapes, `Protocol` for external APIs, `phasesweep.runtime.json.JsonValue` / `JsonObject` for open JSON, or `object` narrowed before use. No `typing.cast` and no `# type: ignore`. The typing-escapes hook rejects them on added lines, and editing a line that already carries one means fixing it.
+- **No `Any` anywhere in typing:** not in signatures, `dict[str, Any]` or `**kwargs: Any`, and not as a variable annotation over a library call that returns `Any`. Narrow with `isinstance` (raise on the impossible branch), use `TypedDict` for known shapes, `Protocol` for external APIs, `phasesweep.runtime.json.JsonValue` / `JsonObject` for open JSON, or `object` narrowed before use. No `typing.cast` and no `# type: ignore`. The typing-escapes hook rejects them anywhere in `src/` and `tests/`.
 - Signature changes update annotations and docstrings in the same change. Docstrings use one-line Sphinx fields:
 
   ```python
