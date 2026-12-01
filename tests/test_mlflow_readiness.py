@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +20,13 @@ from phasesweep.tracking.mlflow import (
     OperationUnavailableError,
 )
 from phasesweep.tracking.records import TrackingAction
-from tests.tracking_helpers import ManualClock, mlflow_binder, native_experiment
+from tests.tracking_helpers import (
+    ManualClock,
+    attempt_identity,
+    mlflow_binder,
+    mlflow_binding,
+    native_experiment,
+)
 
 
 @pytest.mark.parametrize(
@@ -142,3 +149,33 @@ def test_creation_and_its_search_share_one_timeout(
     expected = [("create", 1030.0)] + ([("find", 1030.0)] if failure == "unknown" else [])
     assert sent == expected
     assert path.with_name(f"{path.stem}.pending.json").exists()
+
+
+@pytest.mark.parametrize("slot", ["attempt", "generation"])
+def test_expired_creation_with_no_run_is_retired_and_created_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slot: str
+) -> None:
+    """A bind over an expired intent whose run never appeared retires it and creates one run."""
+    experiment = native_experiment(tmp_path)
+    assert experiment.mlflow is not None
+    bind, path = mlflow_binder(tmp_path, slot, experiment=experiment)
+    pending = path.with_name(f"{path.stem}.pending.json")
+    session.write_record(
+        pending, {"schema_version": 1, "identity": attempt_identity(), "run_name": "r"}
+    )
+    expired = time.time() - experiment.mlflow.timeout_seconds - 1
+    os.utime(pending, (expired, expired))
+    binding = mlflow_binding()
+    sent: list[str] = []
+
+    def request_operation(request: TrackingAction, **_: object) -> JsonObject:
+        sent.append(request["action"])
+        return {"found": False} if request["action"] == "find" else binding
+
+    monkeypatch.setattr(session, "request_operation", request_operation)
+    assert bind() == binding
+    assert sent == ["find", "create"]
+    assert session.read_record(path) == binding
+    assert not pending.exists()
+    assert bind() == binding
+    assert sent == ["find", "create"]

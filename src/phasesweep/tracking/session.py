@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from collections.abc import Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,8 +19,8 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUnc
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, SOURCE_SCHEMA_VERSION
 from phasesweep.runtime.files import (
     UnsafePrivatePathError,
+    open_directory_fd,
     private_atomic_write_text,
-    unlink_durably,
 )
 from phasesweep.runtime.json import (
     JsonObject,
@@ -512,8 +512,8 @@ def _create_bound(
 ) -> RunBinding:
     """Bind or create an identity's run, saving the creation intent before the request is sent.
 
-    Only a confirmed rejection removes the intent; any other failure keeps it, so a later call
-    searches instead of creating again.
+    Only a confirmed rejection or an expired intent with no run removes the intent; any other
+    failure keeps it, so a later call searches instead of creating again.
 
     :param Experiment experiment: Configured experiment.
     :param RunIdentity identity: Exact creation identity.
@@ -532,59 +532,113 @@ def _create_bound(
     pending = path.with_suffix(_PENDING_SUFFIX)
     stop = operation_deadline(experiment, deadline)
 
-    def reconcile(cause: BaseException | None = None) -> RunBinding:
-        """Look for the run a sent creation request may have created; never create one.
+    def reconcile(cause: BaseException | None = None) -> RunBinding | None:
+        """Settle the intent of a sent creation request before the shared deadline; never create.
 
-        :param BaseException | None cause: The failure that left the request unconfirmed, if any.
-        :raises RuntimeError: No run carries the identity before the shared deadline.
-        :return RunBinding: The run that request created.
+        :param BaseException | None cause: The failure that left this call's request unconfirmed.
+        :raises RuntimeError: No run carries the identity and the request may still create it.
+        :return RunBinding | None: The run that request created, or ``None`` once an expired
+            intent with no run is retired.
         """
+        binding = None
         if time.monotonic() < stop:
-            found = _find_bound(
+            binding = _settle_pending_creation(
                 experiment,
+                pending,
                 identity,
                 environment,
                 timeout_at=stop,
                 deadline=stop,
                 worker_generation=worker_generation,
             )
-            if found is not None:
-                return found
-        raise RuntimeError(
-            f"MLflow run creation for attempt {identity['attempt_id']} of generation "
-            f"{identity['generation_id']} is unresolved: an earlier request may still create "
-            f"the run. Run {SYNC_TRACKING_STEP} to reconcile it."
-        ) from cause
+        if binding is None and (cause is not None or pending.exists()):
+            raise RuntimeError(
+                f"MLflow run creation for attempt {identity['attempt_id']} of generation "
+                f"{identity['generation_id']} is unresolved: an earlier request may still create "
+                f"the run. Run {SYNC_TRACKING_STEP} to reconcile it."
+            ) from cause
+        return binding
 
-    if pending.exists():
-        binding = reconcile()
-    else:
-        record: PendingCreation = {
-            "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
-            "identity": identity,
-            "run_name": run_name,
-        }
-        write_record(pending, record)
-        request: CreateAction = {"action": "create", "binding": identity, "run_name": run_name}
-        try:
-            created = call_tracking(
-                experiment,
-                worker_generation or identity["generation_id"],
-                request,
-                environment,
-                stop,
-            )
-        except OperationRejectedError:
-            # A refused or unsent request created nothing, so a later call may send it afresh.
-            unlink_durably(pending, require_private_dir=False)
-            raise
-        except (OperationOutcomeUnknownError, TimeoutError) as exc:
-            binding = reconcile(exc)
-        else:
-            binding = validate_binding(created)
+    if pending.exists() and (settled := reconcile()) is not None:
+        return settled
+    record: PendingCreation = {
+        "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
+        "identity": identity,
+        "run_name": run_name,
+    }
+    write_record(pending, record)
+    request: CreateAction = {"action": "create", "binding": identity, "run_name": run_name}
+    try:
+        created = call_tracking(
+            experiment, worker_generation or identity["generation_id"], request, environment, stop
+        )
+    except OperationRejectedError:
+        # A refused or unsent request created nothing, so a later call may send it afresh.
+        _retire_creation(pending)
+        raise
+    except (OperationOutcomeUnknownError, TimeoutError) as exc:
+        found = reconcile(exc)
+        assert found is not None
+        return found
+    binding = validate_binding(created)
     write_record(path, binding)
-    unlink_durably(pending, require_private_dir=False)
+    _retire_creation(pending)
     return binding
+
+
+def _settle_pending_creation(
+    experiment: Experiment,
+    pending: Path,
+    identity: RunIdentity,
+    environment: Mapping[str, str],
+    *,
+    timeout_at: float,
+    deadline: float | None,
+    worker_generation: str | None,
+) -> RunBinding | None:
+    """Bind the run a pending creation's request made, retiring the intent once it is settled.
+
+    An intent with no run is retired only when its request window ended before the search
+    started, since a search inside the window may miss a run that appears later.
+
+    :param Experiment experiment: Configured experiment.
+    :param Path pending: The creation intent.
+    :param RunIdentity identity: The intent's creation identity.
+    :param Mapping[str, str] environment: Composed credentials and transport.
+    :param float timeout_at: Absolute monotonic time the search stops polling at.
+    :param float | None deadline: Existing execution deadline.
+    :param str | None worker_generation: Invocation registering the search, or ``None`` for the
+        identity's own generation.
+    :raises ValueError: The lookup response was malformed.
+    :return RunBinding | None: The bound run, or ``None`` when no run carries the identity.
+    """
+    expired = time.time() >= creation_window_end(experiment, pending)
+    binding = _find_bound(
+        experiment,
+        identity,
+        environment,
+        timeout_at=timeout_at,
+        deadline=deadline,
+        worker_generation=worker_generation,
+    )
+    if binding is not None:
+        write_record(pending.with_suffix("").with_suffix(".json"), binding)
+    if binding is not None or expired:
+        _retire_creation(pending)
+    return binding
+
+
+def _retire_creation(path: Path) -> None:
+    """Remove an intent without following a symlinked parent.
+
+    :param Path path: Creation intent to retire.
+    """
+    with suppress(FileNotFoundError):
+        directory_fd = open_directory_fd(path.parent, create=False, private_final=False)
+        try:
+            os.unlink(path.name, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
 
 
 def _find_bound(
@@ -664,9 +718,6 @@ def resolve_pending_creations(
 ) -> None:
     """Search once for the run of each pending creation; bind it, or retire an expired intent.
 
-    A search started inside the request window may see absence even if the run appears later,
-    so an unmatched intent is retired only when its search started after the window.
-
     :param Experiment experiment: Configured experiment with a verified tracking target.
     :param Mapping[str, str] environment: Composed credentials and transport.
     :param str | None generation_id: Generation to resolve, or ``None`` for every generation.
@@ -681,16 +732,17 @@ def resolve_pending_creations(
     for pending in pending_creation_records(experiment, generation_id, skip=skip):
         if not tally.sending:
             return
-        path = pending.with_suffix("").with_suffix(".json")
         try:
-            if not path.exists():
+            if pending.with_suffix("").with_suffix(".json").exists():
+                _retire_creation(pending)
+            else:
                 identity = validate_identity(read_record(pending).get("identity"))
                 if identity["generation_id"] != record_generation(pending):
                     raise ValueError("MLflow creation record belongs to a different generation.")
-                expired = time.time() >= creation_window_end(experiment, pending)
                 try:
-                    binding = _find_bound(
+                    binding = _settle_pending_creation(
                         experiment,
+                        pending,
                         identity,
                         environment,
                         timeout_at=time.monotonic(),
@@ -708,11 +760,8 @@ def resolve_pending_creations(
                         waiting="later searches and uploads wait",
                     )
                     continue
-                if binding is not None:
-                    write_record(path, binding)
-                elif not expired:
+                if binding is None and pending.exists():
                     continue
-            unlink_durably(pending, require_private_dir=False)
         except (OSError, UnsafePrivatePathError, ValueError) as exc:
             failure = TrackingSyncRefusedError(
                 f"Could not reconcile local MLflow creation record {pending}: {exc}",
