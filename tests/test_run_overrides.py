@@ -719,6 +719,7 @@ def test_in_memory_unpublished_status_describes_a_full_restart(tmp_path: Path) -
     # abort's own step leads with fixing its cause.
     assert f"# fix: {START_AGAIN_STEP}" in shown.output
     assert operator_step(aborted.value) == ABORT_START_AGAIN_STEP
+    assert ABORT_START_AGAIN_STEP.startswith("Fix the failure, then rerun the same config ")
     assert "resume and publish" not in shown.output
     assert "completed trials are kept" not in shown.output
     assert launches.read_text().splitlines() == ["a", "a", "b", "b"]

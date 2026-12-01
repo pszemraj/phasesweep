@@ -108,7 +108,9 @@ STORAGE_NULL_KEEPS_NOTHING = "storage: null keeps no completed trials between ru
 
 START_AGAIN_STEP = f"Rerun the same config to start the run again; {STORAGE_NULL_KEEPS_NOTHING}."
 
-ABORT_START_AGAIN_STEP = f"Fix the failure, then{START_AGAIN_STEP[0].lower()}{START_AGAIN_STEP[1:]}"
+ABORT_START_AGAIN_STEP = (
+    f"Fix the failure, then {START_AGAIN_STEP[0].lower()}{START_AGAIN_STEP[1:]}"
+)
 
 PERSISTENT_STUDY_KEEPS_TRIALS = "completed trials are kept"
 
