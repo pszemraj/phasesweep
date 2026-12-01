@@ -28,7 +28,7 @@ from phasesweep.engine.attempts import (
     _record_stale_trial_outcome,
     _register_active_attempt,
 )
-from phasesweep.engine.cleanup import _reap_stale_trials
+from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     ArtifactRootConflictError,
@@ -181,7 +181,7 @@ def _claimed_over(
 def test_reap_runs_before_fingerprint_check(tmp_path, monkeypatch):
     """If config changed AND a stale RUNNING trial exists, reap must happen first.
 
-    If _verify_fingerprint raised before _reap_stale_trials could run, the
+    If _verify_fingerprint raised before _recover_study_trials could run, the
     prior orchestrator's training process would keep holding the GPU.
     """
     storage = f"journal:///{tmp_path / 'p.journal'}"
@@ -221,18 +221,18 @@ def test_reap_runs_before_fingerprint_check(tmp_path, monkeypatch):
             if t_.state == optuna.trial.TrialState.RUNNING:
                 _record_stale_trial_outcome(args[0], t_)
                 args[0].tell(t_.number, state=optuna.trial.TrialState.FAIL)
-        return 1
+        return 0, 1
 
     def spy_verify(*args, **kwargs):
         fingerprint_called["flag"] = True
         # Reap must have happened first.
         assert reap_called["flag"], (
-            "_verify_fingerprint was called before _reap_stale_trials — "
+            "_verify_fingerprint was called before _recover_study_trials — "
             "config-mismatch errors will leave stale processes alive on the GPU."
         )
         return real_verify(*args, **kwargs)
 
-    monkeypatch.setattr(orch, "_reap_stale_trials", spy_reap)
+    monkeypatch.setattr(orch, "_recover_study_trials", spy_reap)
     monkeypatch.setattr(orch, "_verify_fingerprint", spy_verify)
 
     stamp_artifact_root(study, exp)
@@ -401,13 +401,13 @@ def test_recovery_preflight_preserves_shutdown_control_flow(
         monkeypatch.setattr("phasesweep.engine.guards.claim_ledger", claim)
         if stage == "stale_reaper":
             monkeypatch.setattr(
-                "phasesweep.engine.guards._reap_stale_trials",
+                "phasesweep.engine.guards._recover_study_trials",
                 lambda *_args, **_kwargs: (_ for _ in ()).throw(shutdown),
             )
         else:
             monkeypatch.setattr(
-                "phasesweep.engine.guards._reap_stale_trials",
-                lambda *_args, **_kwargs: 0,
+                "phasesweep.engine.guards._recover_study_trials",
+                lambda *_args, **_kwargs: (0, 0),
             )
             monkeypatch.setattr(
                 "phasesweep.engine.guards._initialize_study_schema",
@@ -439,12 +439,14 @@ def test_mixed_preflight_errors_keep_cleanup_uncertainty_actionable(
         for phase in experiment.phases
     }
 
-    def reap(_study: optuna.Study, _experiment: Experiment, phase_name: str, **_kwargs) -> int:
+    def reap(
+        _study: optuna.Study, _experiment: Experiment, phase_name: str, **_kwargs
+    ) -> tuple[int, int]:
         if phase_name == "a":
             raise ProcessCleanupUncertainError("cleanup uncertain")
-        return 0
+        return 0, 0
 
-    monkeypatch.setattr("phasesweep.engine.guards._reap_stale_trials", reap)
+    monkeypatch.setattr("phasesweep.engine.guards._recover_study_trials", reap)
     monkeypatch.setattr(
         "phasesweep.engine.guards._initialize_study_schema",
         lambda _study: (_ for _ in ()).throw(RuntimeError("schema read failed")),
@@ -456,11 +458,10 @@ def test_mixed_preflight_errors_keep_cleanup_uncertainty_actionable(
     assert exc_info.value.action is OperatorAction.INSPECT_LOGS
 
 
-@pytest.mark.parametrize("stage", ["_reap_stale_trials", "_recover_cleanup_uncertain_trials"])
 def test_preflight_keeps_attempts_reaped_before_a_later_refusal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Attempts either recovery stage settled before a later trial refuses stay in the cleanup report."""
+    """Attempts recovery settled before a later trial refuses stay in the cleanup report."""
     experiment = make_experiment(workdir=tmp_path / "runs")
     phase_name = experiment.phases[0].name
     studies = {phase_name: optuna.create_study(study_name=phase_name, direction="minimize")}
@@ -472,7 +473,7 @@ def test_preflight_keeps_attempts_reaped_before_a_later_refusal(
         *,
         recovered_attempts: dict[str, _AttemptRecord],
         **_kwargs: object,
-    ) -> int:
+    ) -> tuple[int, int]:
         recovered_attempts["reaped"] = _AttemptRecord(
             attempt_id="reaped",
             attempt_dir=Path("."),
@@ -491,7 +492,7 @@ def test_preflight_keeps_attempts_reaped_before_a_later_refusal(
         )
         raise ProcessCleanupUncertainError("a later trial's cleanup is uncertain")
 
-    monkeypatch.setattr(f"phasesweep.engine.guards.{stage}", reap_one_then_refuse)
+    monkeypatch.setattr("phasesweep.engine.guards._recover_study_trials", reap_one_then_refuse)
     report = _PreflightCleanupReport()
 
     with pytest.raises(ProcessCleanupUncertainError, match="cleanup is uncertain"):
@@ -1040,7 +1041,7 @@ def test_reaper_raises_for_malformed_trial_dir_attr(
     trial.set_user_attr(TRIAL_DIR_ATTR, bad_value)
 
     with pytest.raises(RuntimeError, match="user attribute is missing or invalid"):
-        _reap_stale_trials(study, exp, exp.phases[0].name, confirm=True)
+        _recover_study_trials(study, exp, exp.phases[0].name, confirm=True)
 
     assert study.trials[trial.number].state == optuna.trial.TrialState.RUNNING
 
@@ -1146,7 +1147,7 @@ def test_reaper_reports_storage_failures_after_cleanup(
         )
 
     with pytest.raises(StudyStorageUnavailableError, match=match):
-        _reap_stale_trials(study, exp, exp.phases[0].name, confirm=True)
+        _recover_study_trials(study, exp, exp.phases[0].name, confirm=True)
 
     assert study.trials[trial.number].state == optuna.trial.TrialState.RUNNING
 
@@ -1165,19 +1166,17 @@ def test_reaper_keeps_uncertain_cleanup_actionable(
     monkeypatch.setattr(
         "phasesweep.engine.attempts.cleanup_stale_trial_process", lambda _, **_kwargs: False
     )
-    uncertain: set[str] = set()
+    report = _PreflightCleanupReport()
 
     with pytest.raises(ProcessCleanupUncertainError) as excinfo:
-        _reap_stale_trials(
-            stale.study, experiment, "p", confirm=True, uncertain_attempt_ids=uncertain
-        )
+        _recover_study_trials(stale.study, experiment, "p", confirm=True, report=report)
 
     text = _operational_error_text(excinfo.value)
     assert "pid=99999 pgid=99998" in text
     assert "List the group's members with `pgrep -a -g 99998`, then retry recovery" in text
     assert text.index("`pgrep") < text.index("fix:")
     assert "recover-run" in text
-    assert uncertain == {"uncertain-attempt"}
+    assert report.uncertain_attempt_ids == {"uncertain-attempt"}
     assert stale.study.trials[stale.number].state == optuna.trial.TrialState.RUNNING
     assert CLEANUP_RECOVERED_TRIALS_ATTR not in stale.study.user_attrs
 
@@ -1259,7 +1258,7 @@ def test_exited_attempt_recovers_without_signalling(
 
     monkeypatch.setattr("phasesweep.engine.attempts.cleanup_stale_trial_process", _no_signal)
 
-    assert _reap_stale_trials(study, exp, "p", confirm=True) == 1
+    assert _recover_study_trials(study, exp, "p", confirm=True) == (0, 1)
     assert study.get_trials(deepcopy=False)[stale_number].state == optuna.trial.TrialState.FAIL
 
 
@@ -1517,8 +1516,6 @@ def test_registry_terminal_cleanup_requires_matching_attempt_identity(
     tmp_path: Path, identity_change: str | None
 ) -> None:
     """A stale registry entry cannot consume a replacement trial's cleanup evidence."""
-    from phasesweep.engine.cleanup import _recover_cleanup_uncertain_trials
-
     experiment = make_experiment(
         experiment="terminal-identity",
         workdir=tmp_path / "runs",
@@ -1580,19 +1577,14 @@ def test_registry_terminal_cleanup_requires_matching_attempt_identity(
     if identity_change is None:
         assert study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [0]
         assert report.recovered_attempt_ids == {"old-attempt"}
-        assert (
-            _recover_cleanup_uncertain_trials(
-                study, experiment, experiment.phases[0].name, confirm=False
-            )
-            == 0
-        )
+        assert _recover_study_trials(
+            study, experiment, experiment.phases[0].name, confirm=False
+        ) == (0, 0)
     else:
         assert CLEANUP_RECOVERED_TRIALS_ATTR not in study.user_attrs
         assert report.recovered_attempt_ids == set()
         with pytest.raises(ProcessCleanupUncertainError) as exc_info:
-            _recover_cleanup_uncertain_trials(
-                study, experiment, experiment.phases[0].name, confirm=False
-            )
+            _recover_study_trials(study, experiment, experiment.phases[0].name, confirm=False)
         assert exc_info.value.action is (
             OperatorAction.RESTORE_LEDGER
             if identity_change == "missing-attempt"

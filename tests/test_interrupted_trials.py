@@ -212,7 +212,9 @@ def test_stale_recovery_records_interrupted_unless_the_objective_recorded_a_fail
         recorded if recorded is not None else trial_outcome(3, "interrupted", cause=_STALE_CAUSE)
     )
 
-    assert _fail_stale_running_trial(study, trial, where="could not settle trial")
+    assert _fail_stale_running_trial(
+        study, trial, record=None, experiment=make_experiment(), report=_PreflightCleanupReport()
+    )
 
     recovered = study.trials[trial.number]
     interrupted = expected["outcome"] == "interrupted"

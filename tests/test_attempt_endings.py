@@ -15,7 +15,7 @@ from optuna.trial import FrozenTrial
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.engine import phase as phase_module
-from phasesweep.engine.cleanup import _reap_stale_trials
+from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.paths import _run_log_path
 from phasesweep.engine.selection import NoFeasibleTrialError
@@ -273,7 +273,7 @@ def test_a_reboot_leaves_its_launching_attempt_interrupted(tmp_path: Path) -> No
             boot_id="previous-boot",
         )
 
-        assert _reap_stale_trials(stale.study, experiment, "p", confirm=True) == 1
+        assert _recover_study_trials(stale.study, experiment, "p", confirm=True) == (0, 1)
 
         assert holder.poll() is None
     finally:

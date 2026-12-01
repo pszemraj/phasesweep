@@ -15,10 +15,7 @@ from phasesweep.engine.attempts import (
     _PreflightCleanupReport,
     _retire_active_attempt,
 )
-from phasesweep.engine.cleanup import (
-    _reap_stale_trials,
-    _recover_cleanup_uncertain_trials,
-)
+from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
     StudyFingerprintMismatchError,
@@ -177,43 +174,27 @@ def _preflight_existing_studies(
         errors.append(exc)
     every = [(each, study) for each in experiment.phases for study in loaded.get(each.name, ())]
     for phase, study in every:
+        recovered: dict[str, _AttemptRecord] = {}
         try:
-            # Each attempt is collected as soon as its trial's durable state
-            # changes, so a later trial's refusal must not drop the evidence
-            # already gathered; hence the ``finally`` blocks.
-            recovered_terminal_attempts: dict[str, _AttemptRecord] = {}
-            try:
-                _recover_cleanup_uncertain_trials(
-                    study,
-                    experiment,
-                    phase.name,
-                    confirm=True,
-                    recovered_attempts=recovered_terminal_attempts,
-                )
-            finally:
-                report.recovered_attempt_ids.update(recovered_terminal_attempts)
-                report.record_generations(recovered_terminal_attempts)
-            for attempt_id in recovered_terminal_attempts:
-                _retire_active_attempt(experiment, attempt_id)
-            reaped_attempts: dict[str, _AttemptRecord] = {}
-            try:
-                _reap_stale_trials(
-                    study,
-                    experiment,
-                    phase.name,
-                    confirm=True,
-                    recovered_attempts=reaped_attempts,
-                    uncertain_attempt_ids=report.uncertain_attempt_ids,
-                    report=report,
-                )
-            finally:
-                report.recovered_attempt_ids.update(reaped_attempts)
-                report.record_generations(reaped_attempts)
+            _recover_study_trials(
+                study,
+                experiment,
+                phase.name,
+                confirm=True,
+                report=report,
+                recovered_attempts=recovered,
+            )
         except Exception as exc:
             if isinstance(exc, (ProcessCleanupUncertainError, StudyStorageUnavailableError)):
                 report.mark_uncertain(exc)
             errors.append(exc)
             continue
+        finally:
+            # A later trial's refusal keeps the evidence of the trials already settled.
+            report.recovered_attempt_ids.update(recovered)
+            report.record_generations(recovered)
+            for attempt_id in recovered:
+                _retire_active_attempt(experiment, attempt_id)
         try:
             _validate_known_study_direction(experiment, phase, study)
             _initialize_study_schema(study)

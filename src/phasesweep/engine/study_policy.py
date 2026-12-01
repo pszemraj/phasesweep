@@ -1226,7 +1226,7 @@ def _awaits_cleanup_recovery(study: optuna.Study, abort: Mapping[str, object]) -
         trial still lacks confirmed cleanup.
     """
     return abort.get("policy") == "unsafe_process_cleanup" and bool(
-        _cleanup_uncertain_trials(study)
+        _cleanup_uncertain_trials(study, study.get_trials(deepcopy=False))
     )
 
 

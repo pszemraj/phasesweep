@@ -26,8 +26,7 @@ from phasesweep.engine.attempts import (
 )
 from phasesweep.engine.cleanup import (
     _previously_recovered_attempt_locations,
-    _reap_stale_trials,
-    _recover_cleanup_uncertain_trials,
+    _recover_study_trials,
 )
 from phasesweep.engine.errors import (
     TRACKER_UNREADABLE_STEP,
@@ -853,25 +852,16 @@ def _recover_trial_evidence(
                 )
                 evidence.reaped_attempt_ids.update(previously_recovered)
                 evidence.reaped_attempt_locations.update(previously_recovered)
-                evidence.cleanup_recovered += _recover_cleanup_uncertain_trials(
+                confirmed, reaped = _recover_study_trials(
                     study,
                     config,
                     phase.name,
                     confirm=confirm,
-                    recovered_attempts=inspected_attempts,
-                    process_actions=active_report.process_actions,
-                    inspection_messages=active_report.inspection_messages,
-                )
-                evidence.reaped += _reap_stale_trials(
-                    study,
-                    config,
-                    phase.name,
-                    confirm=confirm,
-                    recovered_attempts=inspected_attempts,
-                    process_actions=active_report.process_actions,
-                    inspection_messages=active_report.inspection_messages,
                     report=active_report,
+                    recovered_attempts=inspected_attempts,
                 )
+                evidence.cleanup_recovered += confirmed
+                evidence.reaped += reaped
         finally:
             if confirm and (
                 evidence.reaped

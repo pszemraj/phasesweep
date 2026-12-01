@@ -31,7 +31,7 @@ from phasesweep.engine.attempts import (
     _register_tracking_operation,
     _tracking_cleanup_receipts,
 )
-from phasesweep.engine.cleanup import _reap_stale_trials
+from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import TrackingSyncRefusedError
 from phasesweep.engine.guards import _reconcile_existing_studies
 from phasesweep.engine.locking import _experiment_lock
@@ -1709,16 +1709,13 @@ def test_operator_recovery_uses_runner_reconciliation_evidence(
         "phasesweep.engine.attempts.cleanup_stale_trial_process",
         lambda _identity, **_kwargs: True,
     )
-    assert (
-        _reap_stale_trials(
-            study,
-            experiment,
-            experiment.phases[0].name,
-            confirm=True,
-            recovered_attempts=reconciled_attempts,
-        )
-        == 1
-    )
+    assert _recover_study_trials(
+        study,
+        experiment,
+        experiment.phases[0].name,
+        confirm=True,
+        recovered_attempts=reconciled_attempts,
+    ) == (0, 1)
     reconciled_attempt_ids = set(reconciled_attempts)
     reconciled_attempt_generations = {
         aid: record.generation_id for aid, record in reconciled_attempts.items()

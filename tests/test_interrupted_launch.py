@@ -12,7 +12,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
-from phasesweep.engine.cleanup import _reap_stale_trials
+from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -297,6 +297,6 @@ def test_launching_with_any_identity_file_keeps_the_strict_read(
         ProcessCleanupUncertainError,
         match="durable process identity is missing, malformed, partial",
     ):
-        _reap_stale_trials(study, experiment, "p", confirm=True)
+        _recover_study_trials(study, experiment, "p", confirm=True)
 
     assert study.get_trials(deepcopy=False)[number].state == optuna.trial.TrialState.RUNNING

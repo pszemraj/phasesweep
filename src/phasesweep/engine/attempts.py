@@ -6,7 +6,7 @@ import contextlib
 import json
 import logging
 import os
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -38,7 +38,6 @@ from phasesweep.engine.state import (
     OVERRIDES_ATTR,
     RETURN_CODE_ATTR,
     TRAINER_INPUT_ATTR,
-    TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
     _completed_trainer_duration,
     _parsed_trial_outcome,
@@ -174,25 +173,6 @@ def _pending_evidence_refusal(pending: Mapping[str, str]) -> TrackingTargetUnava
     )
 
 
-def _trial_dir_from_attr(trial: optuna.trial.FrozenTrial, what: str) -> Path:
-    """Read the persisted trial directory, beside which the attempt's records live.
-
-    Persisted paths survive cwd and workdir changes.
-
-    :param optuna.trial.FrozenTrial trial: Trial whose process evidence is inspected.
-    :param str what: The recovery step and its trial, used in diagnostics.
-    :raises ProcessCleanupUncertainError: The persisted trial-directory value is
-        missing or invalid, so identity files cannot be located safely.
-    :return Path: Persisted trial directory.
-    """
-    try:
-        return _required_trial_dir(trial)
-    except ValueError as exc:
-        raise _unusable_attribute_error(
-            what, TRIAL_DIR_ATTR, trial.user_attrs.get(TRIAL_DIR_ATTR)
-        ) from exc
-
-
 def _active_attempt_persistence_error(
     action: str, subject: str, path: Path, exc: Exception
 ) -> ActiveAttemptPersistenceError:
@@ -209,72 +189,40 @@ def _active_attempt_persistence_error(
     )
 
 
-def _unusable_attribute_error(
-    what: str, attribute: str, stored: object | None = None
-) -> ProcessCleanupUncertainError:
-    """Refuse recovery of a trial whose durable user attribute cannot locate its process.
+def _trial_attempt(
+    trial: optuna.trial.FrozenTrial, phase_name: str, trial_dir: Path | None = None
+) -> _AttemptRecord:
+    """Return the attempt a trial recorded.
 
-    :param str what: The refused operation and its trial.
-    :param str attribute: Name of the missing or invalid user attribute.
-    :param object | None stored: The stored value, shown when there is one, defaults to None.
-    :return ProcessCleanupUncertainError: Error routed to restoring the ledger.
-    """
-    shown = "" if stored is None else f" ({stored!r})"
-    return ProcessCleanupUncertainError(
-        f"Cannot {what}: its {attribute!r} user attribute is missing or invalid{shown}.",
-        action=OperatorAction.RESTORE_LEDGER,
-    )
-
-
-def _trial_attempt_record(
-    trial: optuna.trial.FrozenTrial,
-    phase_name: str,
-    trial_dir: Path,
-) -> _AttemptRecord | None:
-    """Build the attempt record a trial's durable attributes name.
-
-    :param optuna.trial.FrozenTrial trial: Trial whose attempt is recorded.
+    :param optuna.trial.FrozenTrial trial: Trial whose attempt is read.
     :param str phase_name: Phase that owns ``trial``.
-    :param Path trial_dir: The trial's directory, as launch built or persisted it.
-    :return _AttemptRecord | None: The record, or ``None`` when the trial has
-        no valid persisted attempt id.
+    :param Path | None trial_dir: The trial's directory when it recorded none yet, defaults to
+        the recorded one.
+    :raises ProcessCleanupUncertainError: The trial's directory or attempt ID attribute is
+        missing or invalid.
+    :return _AttemptRecord: The trial's attempt.
     """
     attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-    if not isinstance(attempt_id, str) or not attempt_id:
-        return None
+    try:
+        directory = _required_trial_dir(trial) if trial_dir is None else trial_dir
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise ValueError(
+                f"its {ATTEMPT_ID_ATTR!r} user attribute is missing or invalid ({attempt_id!r})"
+            )
+    except ValueError as exc:
+        raise ProcessCleanupUncertainError(
+            f"Cannot recover trial {trial.number} of phase {phase_name!r}: {exc}.",
+            action=OperatorAction.RESTORE_LEDGER,
+        ) from exc
     generation_id = trial.user_attrs.get(GENERATION_ID_ATTR)
     return _AttemptRecord(
         attempt_id=attempt_id,
-        attempt_dir=_attempt_dir(trial_dir.parent, attempt_id),
-        trial_dir=trial_dir,
+        attempt_dir=_attempt_dir(directory.parent, attempt_id),
+        trial_dir=directory,
         generation_id=generation_id if isinstance(generation_id, str) and generation_id else None,
         phase_name=phase_name,
         trial_number=trial.number,
     )
-
-
-def _require_trial_attempt(
-    trial: optuna.trial.FrozenTrial,
-    phase_name: str,
-    trial_dir: Path,
-    study_name: str,
-) -> _AttemptRecord:
-    """Normalize a trial whose process must be resolved into its attempt record.
-
-    :param optuna.trial.FrozenTrial trial: RUNNING or terminal trial being recovered.
-    :param str phase_name: Phase that owns ``trial``.
-    :param Path trial_dir: The trial's persisted directory.
-    :param str study_name: Study name, used only for diagnostics.
-    :return _AttemptRecord: The trial's attempt record.
-    :raises ProcessCleanupUncertainError: The trial has no valid persisted
-        attempt id, so its process identity is unknown.
-    """
-    record = _trial_attempt_record(trial, phase_name, trial_dir)
-    if record is None:
-        raise _unusable_attribute_error(
-            f"recover trial {trial.number} in study {study_name}", ATTEMPT_ID_ATTR
-        )
-    return record
 
 
 _ATTEMPT_ENTRY_REQUIRED_FIELDS = frozenset(
@@ -900,12 +848,7 @@ def _registry_attempt_fail_stale_trial(
                 f"trial stays RUNNING: {exc}"
             ) from exc
     settled = _fail_stale_running_trial(
-        study,
-        trial,
-        record=_registry_attempt_record(entry, entry_path),
-        experiment=experiment,
-        report=report,
-        where=f"attempt {entry['attempt_id']}",
+        study, trial, record=record, experiment=experiment, report=report
     )
     if not settled:
         return "pending"
@@ -1544,10 +1487,9 @@ def _fail_stale_running_trial(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
     *,
-    where: str,
-    record: _AttemptRecord | None = None,
-    experiment: Experiment | None = None,
-    report: _PreflightCleanupReport | None = None,
+    record: _AttemptRecord | None,
+    experiment: Experiment,
+    report: _PreflightCleanupReport,
 ) -> bool:
     """Settle a resolved RUNNING trial using completed evidence when available.
 
@@ -1563,8 +1505,6 @@ def _fail_stale_running_trial(
     :param Experiment | None experiment: Recovery invocation supplying the artifact root and MLflow polling controls.
     :param _PreflightCleanupReport | None report: Collector for newly recovered completed
         results and for the generations whose trials were settled.
-    :param str where: What the finished cleanup is named by, quoted in the refusal when Optuna
-        cannot record ``FAIL``.
     :return bool: Whether the trial became terminal; False retains completed training during
         shutdown or while its tracker gives no answer.
     :raises WinnerIntegrityError: Completed trainer evidence requires an unavailable or invalid producing snapshot.
@@ -1643,7 +1583,7 @@ def _fail_stale_running_trial(
             study.tell(trial.number, state=optuna.trial.TrialState.FAIL)
         except Exception as exc:
             raise StudyStorageUnavailableError(
-                f"Process cleanup completed ({where}), but stale RUNNING trial {trial.number} "
+                f"Process cleanup completed, but stale RUNNING trial {trial.number} "
                 f"in study {study.study_name!r} could not be marked FAIL: {exc}"
             ) from exc
         if crashed is not None:
@@ -1776,21 +1716,23 @@ def _cleanup_recovered_trial_numbers(study: optuna.Study) -> set[int]:
     return {value for value in raw if type(value) is int and value >= 0}
 
 
-def _cleanup_uncertain_trials(study: optuna.Study) -> list[optuna.trial.FrozenTrial]:
+def _cleanup_uncertain_trials(
+    study: optuna.Study, trials: Sequence[optuna.trial.FrozenTrial]
+) -> list[optuna.trial.FrozenTrial]:
     """Return the terminal trials whose cleanup no recovery has confirmed yet.
 
-    :param optuna.Study study: Study whose trials and cleanup recovery ledger are read.
+    :param optuna.Study study: Study whose cleanup recovery ledger is read.
+    :param Sequence[optuna.trial.FrozenTrial] trials: The study's trials.
     :return list[optuna.trial.FrozenTrial]: Finished trials outside the ledger for which
         :func:`_trial_requires_cleanup_recovery` holds, in study order.
     """
-    recovered = _cleanup_recovered_trial_numbers(study)
-    return [
+    uncertain = [
         trial
-        for trial in study.get_trials(deepcopy=False)
-        if trial.state.is_finished()
-        and trial.number not in recovered
-        and _trial_requires_cleanup_recovery(trial)
+        for trial in trials
+        if trial.state.is_finished() and _trial_requires_cleanup_recovery(trial)
     ]
+    recovered = _cleanup_recovered_trial_numbers(study) if uncertain else set()
+    return [trial for trial in uncertain if trial.number not in recovered]
 
 
 def _record_cleanup_recovery(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:

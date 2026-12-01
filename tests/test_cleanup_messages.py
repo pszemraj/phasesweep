@@ -10,7 +10,7 @@ import pytest
 
 from phasesweep.config.io import load_experiment
 from phasesweep.engine.attempts import _preflight_active_attempts, _PreflightCleanupReport
-from phasesweep.engine.cleanup import _reap_stale_trials
+from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.state import (
     CLEANUP_CONFIRMED_ATTR,
     CLEANUP_RECOVERED_TRIALS_ATTR,
@@ -58,7 +58,7 @@ def test_successful_cleanup_summary_is_informational(
             assert report.cleanup_confirmed is True
             assert report.recovered_attempt_ids == {"stopped-attempt"}
         else:
-            reaped = _reap_stale_trials(study, experiment, "p", confirm=True)
+            _, reaped = _recover_study_trials(study, experiment, "p", confirm=True)
 
     assert reaped == 1
     trial = study.get_trials(deepcopy=False)[number]

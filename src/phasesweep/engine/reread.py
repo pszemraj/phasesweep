@@ -37,7 +37,7 @@ from phasesweep.config.search import phase_draws, sampler_search_space
 from phasesweep.engine.attempts import (
     _pending_evidence_refusal,
     _record_stale_trial_outcome,
-    _trial_attempt_record,
+    _trial_attempt,
     read_finished_attempt,
 )
 from phasesweep.engine.errors import (
@@ -92,7 +92,6 @@ from phasesweep.engine.state import (
     _completed_trainer_duration,
     _parsed_trial_outcome,
     _recorded_identity,
-    _required_trial_dir,
     _trial_interrupted,
     _trial_outcome_payload,
     constraint_attr,
@@ -124,7 +123,7 @@ from phasesweep.engine.trial_dirs import (
     directory_launches,
     producing_attempts,
 )
-from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import read_evidence_baseline
 from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural
@@ -232,11 +231,11 @@ def _reread_trial(
     if seconds is None or outcome is None or not isinstance(overrides_json, str):
         return None
     try:
-        directory = _required_trial_dir(physical)
-        record = _trial_attempt_record(physical, phase.name, directory)
-    except ValueError:
+        record = _trial_attempt(physical, phase.name)
+    except ProcessCleanupUncertainError:
         return None
-    if record is None or record.generation_id is None:
+    directory = record.trial_dir
+    if record.generation_id is None or directory is None:
         return None
     result: TrialResult
     try:

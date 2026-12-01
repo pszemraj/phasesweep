@@ -25,7 +25,7 @@ from phasesweep.engine.attempts import (
     _trial_requires_cleanup_recovery,
 )
 from phasesweep.engine.bounds import bound_violations
-from phasesweep.engine.cleanup import _reap_stale_trials
+from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     PhaseTimeoutError,
@@ -405,7 +405,7 @@ def _resume_phase(
         accepted partial-timeout decision replays.
     """
     _initialize_study_schema(study)
-    _reap_stale_trials(study, experiment, phase.name, confirm=True)
+    _recover_study_trials(study, experiment, phase.name, confirm=True)
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)
     adopt()

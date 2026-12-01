@@ -32,7 +32,7 @@ from phasesweep.engine.attempts import (
     _preflight_active_attempts,
     _PreflightCleanupReport,
 )
-from phasesweep.engine.cleanup import _reap_stale_trials, _recover_cleanup_uncertain_trials
+from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     IncompleteJournalRecordError,
@@ -470,7 +470,9 @@ def _reap_unreadable_study(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> o
     """Reap stale trials from a study whose trial list cannot be read."""
     study = optuna.create_study(study_name="t::p")
     monkeypatch.setattr(optuna.Study, "get_trials", raiser(_storage_gone()))
-    return _reap_stale_trials(study, make_experiment(workdir=tmp_path / "runs"), "p", confirm=True)
+    return _recover_study_trials(
+        study, make_experiment(workdir=tmp_path / "runs"), "p", confirm=True
+    )
 
 
 def _scan_registry(
@@ -561,7 +563,7 @@ def _preflight_shared_registry_and_lost_ledger(
     """Preflight a shared registry and a phase whose stale-trial reap loses its ledger."""
     monkeypatch.setattr(
         guards,
-        "_reap_stale_trials",
+        "_recover_study_trials",
         raiser(StudyStorageUnavailableError("t::a could not be marked FAIL.")),
     )
     trigger = _preflight(lambda: {"a": _populated_study("t::a")}, after_claim=_share_registry)
@@ -632,7 +634,7 @@ WRAP_CASES = (
         trigger=_reap_unreadable_study,
         raised=ProcessCleanupUncertainError,
         action=OperatorAction.RESTORE_LEDGER,
-        message="Could not inspect study 't::p' for stale RUNNING trials.",
+        message="Could not inspect study 't::p' for stale trials.",
     ),
     RoutingCase(
         id="preflight_same_type_aggregate",
@@ -742,7 +744,7 @@ def _inspect_uncertain(*kept: str) -> Trigger:
         uncertain.set_user_attr(CLEANUP_CONFIRMED_ATTR, False)
         study.tell(uncertain, state=optuna.trial.TrialState.FAIL)
         experiment = make_experiment(workdir=tmp_path / "runs")
-        return _recover_cleanup_uncertain_trials(study, experiment, "p", confirm=False)
+        return _recover_study_trials(study, experiment, "p", confirm=False)
 
     return trigger
 
@@ -904,7 +906,9 @@ def _reap_running_trial(tmp_path: Path, **attrs: object) -> object:
     running = study.ask()
     for key, value in attrs.items():
         running.set_user_attr(key, value)
-    return _reap_stale_trials(study, make_experiment(workdir=tmp_path / "runs"), "p", confirm=True)
+    return _recover_study_trials(
+        study, make_experiment(workdir=tmp_path / "runs"), "p", confirm=True
+    )
 
 
 def _reap_trial_with_invalid_trial_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:

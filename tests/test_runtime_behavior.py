@@ -29,7 +29,7 @@ from phasesweep.config.search import (
     SearchParam,
 )
 from phasesweep.engine import phase as phase_module
-from phasesweep.engine.attempts import _fail_stale_running_trial
+from phasesweep.engine.attempts import _fail_stale_running_trial, _PreflightCleanupReport
 from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.ledger import (
     _resolve_storage,
@@ -330,7 +330,9 @@ def test_stale_trial_holding_last_grid_point_recovers(tmp_path: Path) -> None:
     study._storage.set_trial_system_attr(stale._trial_id, "grid_id", 0)
     stale = study.get_trials(deepcopy=False)[stale_number]
 
-    _fail_stale_running_trial(study, stale, where="stale grid trial")
+    _fail_stale_running_trial(
+        study, stale, record=None, experiment=exp, report=_PreflightCleanupReport()
+    )
 
     assert study.get_trials(deepcopy=False)[stale_number].state == optuna.trial.TrialState.FAIL
 
