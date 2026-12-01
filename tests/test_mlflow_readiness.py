@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,7 +19,7 @@ from phasesweep.tracking.mlflow import (
     OperationUnavailableError,
 )
 from phasesweep.tracking.records import TrackingAction
-from tests.tracking_helpers import native_experiment
+from tests.tracking_helpers import ManualClock, mlflow_binder, native_experiment
 
 
 @pytest.mark.parametrize(
@@ -100,3 +102,43 @@ def test_a_target_that_gives_no_answer_gets_the_retry_step(
     # A refusal MLflow answered has no step of its own; no answer gets the server step.
     expected = session.NO_ANSWER_STEP if action is OperatorAction.RETRY else None
     assert refused.value.remediation == expected
+
+
+@pytest.mark.parametrize(("failure", "spent"), [("timeout", 30.0), ("unknown", 10.0)])
+def test_creation_and_its_search_share_one_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, spent: float
+) -> None:
+    """An unconfirmed creation and the search for its run finish within one ``timeout_seconds``.
+
+    A creation that used the whole budget leaves the intent for the next call or ``sync-tracking``
+    without a search; one that failed early searches only for the time left.
+    """
+    clock = ManualClock()
+    clock.now = 1000.0
+    monkeypatch.setattr(session, "time", SimpleNamespace(monotonic=clock.monotonic, time=time.time))
+    experiment = native_experiment(tmp_path)
+    assert experiment.mlflow is not None
+    experiment = experiment.model_copy(
+        update={"mlflow": experiment.mlflow.model_copy(update={"timeout_seconds": 30})}
+    )
+    bind, path = mlflow_binder(tmp_path, "attempt", experiment=experiment)
+    sent: list[tuple[str, float]] = []
+
+    def request_operation(request: TrackingAction, *, deadline: float, **_: object) -> JsonObject:
+        sent.append((request["action"], deadline))
+        if request["action"] == "create":
+            clock.now += spent
+            if failure == "timeout":
+                raise TimeoutError("MLflow operation exceeded its deadline.")
+            raise OperationOutcomeUnknownError("response lost")
+        assert request["action"] == "find" and request["timeout_at"] == deadline
+        clock.now = deadline
+        return {"found": False}
+
+    monkeypatch.setattr(session, "request_operation", request_operation)
+    with pytest.raises(RuntimeError, match="is unresolved"):
+        bind()
+    assert clock.now == 1030.0
+    expected = [("create", 1030.0)] + ([("find", 1030.0)] if failure == "unknown" else [])
+    assert sent == expected
+    assert path.with_name(f"{path.stem}.pending.json").exists()

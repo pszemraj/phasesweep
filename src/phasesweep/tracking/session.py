@@ -579,7 +579,9 @@ def _create_bound(
 
     A confirmed rejection removes pending intent. Unknown outcomes, timeouts,
     and other failures retain it; subsequent calls search rather than create.
-    Only recovery can retire an intent after an empty search.
+    Only recovery can retire an intent after an empty search. The creation and the
+    search for the run it may have made share one ``timeout_seconds``, so an outage
+    holds the attempt for one timeout, not two.
 
     :param Experiment experiment: Configured experiment.
     :param RunIdentity identity: Exact creation identity.
@@ -596,21 +598,22 @@ def _create_bound(
     if path.exists():
         return read_binding(path.parent, path.name)
     pending = path.with_suffix(_PENDING_SUFFIX)
+    stop = operation_deadline(experiment, deadline)
 
     def reconcile(cause: BaseException | None = None) -> RunBinding:
         """Look for the run a sent creation request may have created; never create one.
 
         :param BaseException | None cause: The failure that left the request unconfirmed, if any.
-        :raises RuntimeError: No run carries the identity before the deadline.
+        :raises RuntimeError: No run carries the identity before the shared deadline.
         :return RunBinding: The run that request created.
         """
-        if deadline is None or time.monotonic() < deadline:
+        if time.monotonic() < stop:
             found = _find_bound(
                 experiment,
                 identity,
                 environment,
-                timeout_at=operation_deadline(experiment, deadline),
-                deadline=deadline,
+                timeout_at=stop,
+                deadline=stop,
                 worker_generation=worker_generation,
             )
             if found is not None:
@@ -633,7 +636,7 @@ def _create_bound(
                 worker_generation or identity["generation_id"],
                 request,
                 environment,
-                deadline,
+                stop,
             )
         except OperationRejectedError:
             # A refused or unsent request created nothing, so a later call may send it afresh.
