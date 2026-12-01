@@ -30,7 +30,10 @@ from phasesweep.engine.state import (
 from phasesweep.evidence.models import JsonExtractor, RequiredFileGate
 from tests.conftest import (
     addressed_phase_study,
+    announce_start,
+    cut_trial_at_phase_deadline,
     invoke_cli_boundary,
+    killed_while_training,
     make_experiment,
     trial_outcome,
     write_experiment_config,
@@ -295,12 +298,13 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
 
 
 def test_an_accepted_partial_result_keeps_its_cut_trial_for_a_run_without_the_opt_in(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A phase timeout under the opt-in leaves its cut trial unscheduled but its draw unmeasured,
     so prune keeps its directory and the run that drops the opt-in resumes there."""
     calls = tmp_path / "calls.log"
     release = tmp_path / "release"
+    started = tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "slow.py",
         f"""
@@ -313,6 +317,7 @@ def test_an_accepted_partial_result_keeps_its_cut_trial_for_a_run_without_the_op
         with open({str(calls)!r}, "a") as log:
             log.write(opener + " " + os.environ["PHASESWEEP_TRIAL_DIR"] + "\\n")
         if opener != "0" and not Path({str(release)!r}).exists():
+            {announce_start(started)}
             time.sleep(30.0)
         Path(args.out).write_text(json.dumps({{"x": 1.0}}))
         print("x=1.0")
@@ -328,7 +333,9 @@ def test_an_accepted_partial_result_keeps_its_cut_trial_for_a_run_without_the_op
         timeout_seconds_per_phase=4.0,
         allow_incomplete_on_timeout=True,
     )
+    killed = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
     assert run_experiment(experiment)["p"].completion["incomplete"] is True
+    assert killed_while_training(killed)
     (cut,) = [
         trial for trial in _rows(experiment) if trial.state != optuna.trial.TrialState.COMPLETE
     ]
