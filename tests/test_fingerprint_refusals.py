@@ -353,7 +353,7 @@ def test_a_binding_of_another_shape_is_malformed_not_a_mismatch(tmp_path: Path, 
         experiment, binding_path = _bound_tree(tmp_path)
         binding_path.write_text("[1, 2]\n")
 
-    with pytest.raises(ArtifactRootConflictError, match="is malformed") as caught:
+    with pytest.raises(ArtifactRootConflictError, match="malformed") as caught:
         _check_artifact_root_binding(experiment)
 
     assert caught.value.action is OperatorAction.RESTORE_TREE
