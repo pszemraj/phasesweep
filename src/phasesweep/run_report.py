@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from phasesweep.config.models import Experiment, Phase, _wandb_query
 from phasesweep.config.search import phase_draws
@@ -50,49 +50,33 @@ _WINNER_WORD = "winner"
 _STATE_STYLES: dict[str, Style] = {"FAIL": "error", "INFEASIBLE": "error", "INTERRUPTED": "warning"}
 
 
-def phase_label_width(experiment: Experiment) -> int:
-    """Return the width of the phase-name column every progress line shares.
-
-    :param Experiment experiment: The experiment whose phases the report names.
-    :return int: The longest configured phase name.
-    """
-    return max(len(phase.name) for phase in experiment.phases)
-
-
 def _lay_out(
-    label: str, label_width: int, head: Sequence[str], tail: Sequence[str], width: int
+    label: str,
+    label_width: int,
+    head: Sequence[str],
+    tail: Sequence[str],
+    width: int,
+    *,
+    separator: str = GAP,
 ) -> list[str]:
-    """Lay out one labelled fact: the head first, the tail beside it or packed below.
+    """Lay out facts after a padded label: on one line when it fits, else packed under the text.
 
-    The tail joins the first line when the whole line fits ``width``; otherwise it moves to
-    lines under the text after the label. A head that alone overruns the line is packed onto
-    several, so a fact is never split.
-
-    :param str label: Text of the label column, a phase name.
+    :param str label: Text of the label column.
     :param int label_width: Width the label column is padded to.
-    :param Sequence[str] head: Facts that come first, on the label's line where they fit.
-    :param Sequence[str] tail: Facts that move below when the first line would overrun.
+    :param Sequence[str] head: Facts packed first.
+    :param Sequence[str] tail: Facts that start a line of their own when the whole would overrun.
     :param int width: Columns available to each line.
+    :param str separator: Text between two facts, defaults to two spaces.
     :return list[str]: The lines, the label column blank after the first.
     """
     lead = f"{label:<{label_width}}{GAP}"
-    if len(lead + GAP.join([*head, *tail])) <= width:
-        return [(lead + GAP.join([*head, *tail])).rstrip()]
+    line = lead + separator.join([*head, *tail])
+    if len(line) <= width:
+        return [line.rstrip()]
     room = width - len(lead)
-    return hang(lead, [*pack(head, room), *pack(tail, room)])
-
-
-def _lay_out_clauses(label: str, label_width: int, clauses: Sequence[str], width: int) -> list[str]:
-    """Lay out one labelled sentence, broken between its comma-separated clauses.
-
-    :param str label: Text of the label column, a phase name.
-    :param int label_width: Width the label column is padded to.
-    :param Sequence[str] clauses: The sentence's clauses, in order.
-    :param int width: Columns available to each line.
-    :return list[str]: The lines, the label column blank after the first.
-    """
-    lead = f"{label:<{label_width}}{GAP}"
-    return hang(lead, pack(clauses, width - len(lead), separator=", "))
+    return hang(
+        lead, [*pack(head, room, separator=separator), *pack(tail, room, separator=separator)]
+    )
 
 
 def rerun_clause(reruns: int) -> str:
@@ -105,120 +89,79 @@ def rerun_clause(reruns: int) -> str:
 
 
 @dataclass(frozen=True)
-class PhaseStart(ReportBlock):
-    """The line that opens a phase: how much is left to run, or that it replays a result."""
+class ProgressLine(ReportBlock):
+    """A progress line: facts beside a phase name, and a labelled note such as a trial's cause."""
 
     phase: str
     label_width: int
-    remaining: int
-    finished: int
-    reruns: int
-    n_jobs: int
-
-    def _clauses(self) -> list[str]:
-        """Say what the phase is about to do, one clause per fact.
-
-        :return list[str]: The to-run count and parallelism, with finished and rerun counts when
-            nonzero, or that the phase replays its recorded result.
-        """
-        if self.remaining == 0:
-            return [
-                "nothing to run",
-                f"{plural(self.finished, 'trial')} already finished",
-                "replaying the recorded result",
-            ]
-        clauses = [f"{plural(self.remaining, 'trial')} to run"]
-        if self.reruns:
-            clauses.append(rerun_clause(self.reruns))
-        clauses.append(f"{self.n_jobs} at a time")
-        if self.finished:
-            clauses.append(f"{self.finished} already finished")
-        return clauses
-
-    def render(self, width: int, *, color: bool) -> list[str]:
-        """Draw the phase name and its plan, broken between clauses under the text.
-
-        :param int width: Columns available to each line.
-        :param bool color: Unused; the line carries no styling.
-        :return list[str]: The lines of the plan.
-        """
-        return _lay_out_clauses(self.phase, self.label_width, self._clauses(), width)
-
-    def __str__(self) -> str:
-        """Return the phase name and its plan on one line.
-
-        :return str: The one-line text.
-        """
-        return f"{self.phase}{GAP}{', '.join(self._clauses())}"
-
-
-@dataclass(frozen=True)
-class FactLine(ReportBlock):
-    """A trial, a rerun or a phase winner: facts beside a phase name, and the cause under them."""
-
-    phase: str
-    label_width: int
-    #: Facts that stay with the phase name's line.
     head: tuple[str, ...]
-    #: Facts that move below the head when the whole line would overrun.
-    tail: tuple[str, ...]
-    reason: str | None
-    #: A word of the first line and the style the console gives it, such as a failed trial's state.
+    tail: tuple[str, ...] = ()
+    #: Label and text of a note under the facts, or on the name's line when there are none.
+    note: tuple[str, str] | None = None
+    #: A word of the first line and the style the console gives it.
     marked: tuple[str, Style] | None = None
+    separator: str = GAP
 
     def render(self, width: int, *, color: bool) -> list[str]:
-        """Draw the facts beside the phase name or below it, and the cause under them.
+        """Draw the facts beside the phase name or below it, and the note under them.
 
         :param int width: Columns available to each line.
         :param bool color: Whether to style the marked word.
         :return list[str]: The lines of the block.
         """
-        lines = _lay_out(self.phase, self.label_width, self.head, self.tail, width)
+        lead = f"{self.phase:<{self.label_width}}{GAP}"
+        if not self.head and self.note is not None:
+            return hang(lead, wrap_labeled(*self.note, width - len(lead)))
+        lines = _lay_out(
+            self.phase, self.label_width, self.head, self.tail, width, separator=self.separator
+        )
         if self.marked is not None:
             word, style = self.marked
-            lines[0] = paint_word(
-                lines[0], word, style, start=self.label_width + len(GAP), color=color
-            )
-        if self.reason:
-            pad = " " * (self.label_width + len(GAP))
-            lines.extend(wrap_labeled("reason:", self.reason, width, indent=pad))
+            lines[0] = paint_word(lines[0], word, style, start=len(lead), color=color)
+        if self.note is not None:
+            lines.extend(wrap_labeled(*self.note, width, indent=" " * len(lead)))
         return lines
 
     def __str__(self) -> str:
-        """Return the facts on one line, the cause last.
+        """Return the block on one line, the note last.
 
         :return str: The one-line text.
         """
-        facts = [self.phase, *self.head, *self.tail]
-        if self.reason:
-            facts.append(f"reason: {self.reason}")
-        return GAP.join(facts)
+        facts = self.separator.join([*self.head, *self.tail])
+        note = () if self.note is None else (" ".join(self.note),)
+        return GAP.join([self.phase, *([facts] if facts else []), *note])
 
 
-@dataclass(frozen=True)
-class SkippedLine(ReportBlock):
-    """A phase a resumed run does not execute, and where its winner comes from."""
+def _line(
+    experiment: Experiment,
+    phase: Phase,
+    head: Sequence[str],
+    tail: Sequence[str] = (),
+    *,
+    reason: str | None = None,
+    marked: tuple[str, Style] | None = None,
+    separator: str = GAP,
+) -> ProgressLine:
+    """Build a progress line whose phase-name column fits every phase of the experiment.
 
-    phase: str
-    label_width: int
-    why: str
-
-    def render(self, width: int, *, color: bool) -> list[str]:
-        """Draw the phase name and why it is skipped.
-
-        :param int width: Columns available to each line.
-        :param bool color: Unused; the line carries no styling.
-        :return list[str]: The wrapped lines.
-        """
-        lead = f"{self.phase:<{self.label_width}}{GAP}"
-        return hang(lead, wrap_labeled("skipped:", self.why, width - len(lead)))
-
-    def __str__(self) -> str:
-        """Return the phase name and why it is skipped on one line.
-
-        :return str: The one-line text.
-        """
-        return f"{self.phase}{GAP}skipped: {self.why}"
+    :param Experiment experiment: The experiment, for the width of the phase-name column.
+    :param Phase phase: The phase the line names.
+    :param Sequence[str] head: Facts packed first.
+    :param Sequence[str] tail: Facts that may start a line of their own.
+    :param str | None reason: First line of a recorded cause, if any.
+    :param tuple[str, Style] | None marked: Word to style and its style, if any.
+    :param str separator: Text between two facts, defaults to two spaces.
+    :return ProgressLine: The block to log.
+    """
+    return ProgressLine(
+        phase.name,
+        max(len(item.name) for item in experiment.phases),
+        tuple(head),
+        tuple(tail),
+        ("reason:", reason) if reason else None,
+        marked,
+        separator,
+    )
 
 
 def winner_facts(winner: Winner, metric_name: str) -> tuple[list[str], list[str]]:
@@ -253,19 +196,30 @@ def winner_facts(winner: Winner, metric_name: str) -> tuple[list[str], list[str]
 
 def phase_start(
     experiment: Experiment, phase: Phase, *, finished: int, remaining: int, reruns: int
-) -> PhaseStart:
-    """Build the line that opens a phase of a live run.
+) -> ProgressLine:
+    """Build the line that opens a phase of a live run: what it will run, or that it replays.
 
     :param Experiment experiment: The experiment, for the width of the phase-name column.
     :param Phase phase: The phase about to run or replay.
     :param int finished: Trials that count toward its target already.
     :param int remaining: Trials still needed to reach ``phase.n_trials``.
     :param int reruns: Reruns among those, for interrupted trials and retried grid cells.
-    :return PhaseStart: The block to log.
+    :return ProgressLine: The block to log.
     """
-    return PhaseStart(
-        phase.name, phase_label_width(experiment), remaining, finished, reruns, phase.n_jobs
-    )
+    if remaining == 0:
+        clauses = [
+            "nothing to run",
+            f"{plural(finished, 'trial')} already finished",
+            "replaying the recorded result",
+        ]
+    else:
+        clauses = [f"{plural(remaining, 'trial')} to run"]
+        if reruns:
+            clauses.append(rerun_clause(reruns))
+        clauses.append(f"{phase.n_jobs} at a time")
+        if finished:
+            clauses.append(f"{finished} already finished")
+    return _line(experiment, phase, clauses, separator=", ")
 
 
 def _configuration_tail(params: dict[str, object], repeat: tuple[str, object] | None) -> list[str]:
@@ -295,7 +249,7 @@ def trial_line(
     rerun_of: object,
     reason: str | None,
     recovered: bool = False,
-) -> FactLine:
+) -> ProgressLine:
     """Build the line for one finished trial from its recorded values.
 
     :param Experiment experiment: The experiment, for the objective's name and the label width.
@@ -310,7 +264,7 @@ def trial_line(
     :param object rerun_of: Trial number this one reruns, ``None`` for a first attempt.
     :param str | None reason: First line of the recorded cause, if any.
     :param bool recovered: Whether a later run's recovery settled the trial, not its own run.
-    :return FactLine: The block to log.
+    :return ProgressLine: The block to log.
     """
     facts = [
         f"trial {number}",
@@ -325,11 +279,11 @@ def trial_line(
     if recovered:
         tail.append("recovered")
     style = _STATE_STYLES.get(state)
-    return FactLine(
-        phase.name,
-        phase_label_width(experiment),
-        head=tuple(fact for fact in facts if fact is not None),
-        tail=tuple(tail),
+    return _line(
+        experiment,
+        phase,
+        [fact for fact in facts if fact is not None],
+        tail,
         reason=reason,
         marked=None if style is None else (state, style),
     )
@@ -344,7 +298,7 @@ def trial_start_line(
     params: dict[str, object],
     repeat: tuple[str, object] | None,
     resumes: object,
-) -> FactLine:
+) -> ProgressLine:
     """Build the line for a trial whose trainer is about to start.
 
     :param Experiment experiment: The experiment, for the label width.
@@ -355,24 +309,19 @@ def trial_start_line(
     :param tuple[str, object] | None repeat: Repeat key and value this trial runs, if any.
     :param object resumes: The interrupted trial this rerun continues in its directory, ``None``
         for a trial that starts in a directory of its own.
-    :return FactLine: The block to log.
+    :return ProgressLine: The block to log.
     """
-    head = [f"trial {number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])]
     tail = _configuration_tail(params, repeat)
     if resumes is not None:
         tail.append(f"resumes trial {resumes}")
-    return FactLine(
-        phase.name,
-        phase_label_width(experiment),
-        head=tuple(head),
-        tail=tuple(tail),
-        reason=None,
+    return _line(
+        experiment, phase, [f"trial {number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])], tail
     )
 
 
 def rerun_line(
     experiment: Experiment, phase: Phase, *, number: int, source: int, reason: str | None
-) -> FactLine:
+) -> ProgressLine:
     """Build the line for a trial scheduled again.
 
     :param Experiment experiment: The experiment, for the label width.
@@ -380,38 +329,36 @@ def rerun_line(
     :param int number: Trial number of the rerun.
     :param int source: Trial number it repeats.
     :param str | None reason: First line of the source's recorded cause, if any.
-    :return FactLine: The block to log.
+    :return ProgressLine: The block to log.
     """
-    head = (f"trial {number}", f"RERUN of trial {source}")
-    return FactLine(phase.name, phase_label_width(experiment), head, (), reason)
+    return _line(experiment, phase, [f"trial {number}", f"RERUN of trial {source}"], reason=reason)
 
 
-def skipped_line(experiment: Experiment, phase: Phase, why: str) -> SkippedLine:
+def skipped_line(experiment: Experiment, phase: Phase, why: str) -> ProgressLine:
     """Build the line for a phase a resumed run does not execute.
 
     :param Experiment experiment: The experiment, for the label width.
     :param Phase phase: The skipped phase.
     :param str why: Where its winner comes from, or that it has none.
-    :return SkippedLine: The block to log.
+    :return ProgressLine: The block to log.
     """
-    return SkippedLine(phase.name, phase_label_width(experiment), why)
+    return replace(_line(experiment, phase, ()), note=("skipped:", why))
 
 
-def winner_line(experiment: Experiment, phase: Phase, winner: Winner) -> FactLine:
+def winner_line(experiment: Experiment, phase: Phase, winner: Winner) -> ProgressLine:
     """Build the line that closes a phase with its winner.
 
     :param Experiment experiment: The experiment, for the objective's name and the label width.
     :param Phase phase: The phase the winner belongs to.
     :param Winner winner: The selected winner.
-    :return FactLine: The block to log.
+    :return ProgressLine: The block to log.
     """
     head, tail = winner_facts(winner, experiment.metric.name)
-    return FactLine(
-        phase.name,
-        phase_label_width(experiment),
-        head=(f"{_WINNER_WORD}: {head[0]}", *head[1:]),
-        tail=tuple(tail),
-        reason=None,
+    return _line(
+        experiment,
+        phase,
+        [f"{_WINNER_WORD}: {head[0]}", *head[1:]],
+        tail,
         marked=(_WINNER_WORD, "winner"),
     )
 
@@ -681,8 +628,8 @@ class Summary:
         pad = INDENT + " " * (name_width + len(GAP))
         lines = ["", *self._headline_lines(width, color=color), ""]
         for phase in self.phases:
-            drawn_counts = _lay_out_clauses(
-                phase.name, name_width, phase.counts, width - len(INDENT)
+            drawn_counts = _lay_out(
+                phase.name, name_width, phase.counts, (), width - len(INDENT), separator=", "
             )
             lines.extend(INDENT + line for line in drawn_counts)
             if phase.winner:
