@@ -7,7 +7,7 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import ClassVar
 
 import optuna
 
@@ -74,6 +74,7 @@ from phasesweep.mcp.snapshots import (
     parse_result_snapshot,
 )
 from phasesweep.runtime.files import UnsafePrivatePathError, private_atomic_write_text
+from phasesweep.runtime.json import json_optional_text
 from phasesweep.runtime.reaper import (
     is_same_live_process,
     kill_stale_group,
@@ -93,7 +94,7 @@ class RunRecoveryError(PhaseSweepError):
 class _RecoveryNeeds:
     """Recovery decisions derived from the recorded run and its existing evidence."""
 
-    terminal_status: dict[str, Any] | None
+    terminal_status: dict[str, object] | None
     stored_snapshot: RunResultSnapshot | None
     prepared_publication_generation: object
     cleanup_needed: bool
@@ -419,7 +420,7 @@ def _recover_pre_spawn_orphan(
 
 def _resolve_launch_state(
     store: RunStore, handle: RunHandle
-) -> tuple[RunHandle, dict[str, Any] | None]:
+) -> tuple[RunHandle, dict[str, object] | None]:
     """Resolve a recorded launch state, retrying one unsettled launch read.
 
     Reads the handle and status again only when the initial state is ``launching`` without a
@@ -428,7 +429,7 @@ def _resolve_launch_state(
     :param RunStore store: Existing run store containing the durable handle and status.
     :param RunHandle handle: Initially loaded handle for the requested run.
     :raises RunRecoveryError: A launching run still has no terminal status after the refresh.
-    :return tuple[RunHandle, dict[str, Any] | None]: Resolved handle and its terminal status,
+    :return tuple[RunHandle, dict[str, object] | None]: Resolved handle and its terminal status,
         if recorded.
     """
     terminal_status = store.recorded_terminal_status(handle)
@@ -672,13 +673,13 @@ def _cleanup_runner(
 
 def _publication_recovery_action(
     config: Experiment, needs: _RecoveryNeeds
-) -> tuple[str | None, Mapping[str, Any] | None]:
+) -> tuple[str | None, Mapping[str, object] | None]:
     """Choose how to reconcile a prepared result publication.
 
     :param Experiment config: Experiment whose last-success publication pointer is inspected.
     :param _RecoveryNeeds needs: Recorded prepared generation and other recovery decisions.
     :raises RunRecoveryError: The publication pointer cannot be interpreted safely.
-    :return tuple[str | None, Mapping[str, Any] | None]: The action and its validated
+    :return tuple[str | None, Mapping[str, object] | None]: The action and its validated
         publication summary. The action is ``"commit"`` when the authenticated pointer
         names the prepared generation, ``"abort"`` when an authenticated pointer names
         another generation or is absent, or ``None`` when none was prepared. The summary
@@ -769,8 +770,8 @@ def _load_recovery_studies(
                 config,
                 loaded_studies,
                 from_phase=(
-                    needs.terminal_status.get("from_phase")
-                    if needs.terminal_status is not None
+                    json_optional_text(needs.terminal_status, "from_phase")
+                    if needs.terminal_status is not None and "from_phase" in needs.terminal_status
                     else None
                 ),
             )
@@ -1091,7 +1092,7 @@ def _finish_result_recovery(
     needs: _RecoveryNeeds,
     evidence: _CleanupEvidence,
     publication_action: str | None,
-    publication_summary: Mapping[str, Any] | None,
+    publication_summary: Mapping[str, object] | None,
     *,
     emit: Callable[[str], None],
 ) -> None:
@@ -1103,11 +1104,11 @@ def _finish_result_recovery(
 
     :param RunStore store: Existing run store containing the terminal status file.
     :param str run_id: Identity of the run whose result state is being recovered.
-    :param dict[str, Any] terminal_status: Mutable recorded status updated during recovery.
+    :param dict[str, object] terminal_status: Mutable recorded status updated during recovery.
     :param _RecoveryNeeds needs: Decisions governing unavailable, pending, and final snapshots.
     :param _CleanupEvidence evidence: Confirmed attempt IDs and locations for finalization.
     :param str | None publication_action: ``"commit"``, ``"abort"``, or no publication action.
-    :param Mapping[str, Any] | None publication_summary: Validated summary for a committed
+    :param Mapping[str, object] | None publication_summary: Validated summary for a committed
         prepared publication.
     :param Callable[[str], None] emit: Callback that receives result-recovery messages.
     :raises RunRecoveryError: Finalizing a required stored snapshot fails.
