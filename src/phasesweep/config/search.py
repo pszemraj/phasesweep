@@ -374,9 +374,8 @@ def grid_cardinality(phase: Phase) -> int:
     :param Phase phase: Phase whose grid can be enumerated.
     :return int: Number of cells in the grid.
     """
-    return math.prod(
-        _grid_value_counts(sampler_search_space(phase), phase_name=phase.name).values()
-    )
+    grid = grid_search_space(sampler_search_space(phase), phase_name=phase.name)
+    return math.prod(len(values) for values in grid.values())
 
 
 def _repeat_note(phase: Phase, cardinality: int) -> str:
@@ -519,18 +518,20 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
             )
 
 
-def _grid_value_counts(
+def grid_search_space(
     search_space: Mapping[str, SearchParam],
     *,
-    phase_name: str,
-) -> dict[str, int]:
-    """Count each grid axis's values without enumerating them, and check the grid can be built.
+    phase_name: str = "<direct>",
+) -> dict[str, list[StrictJsonScalar]]:
+    """Enumerate Optuna ``GridSampler`` values after checking the grid can be built.
 
-    :param Mapping[str, SearchParam] search_space: Search space to inspect.
+    Axes are counted before any is enumerated, so an oversized grid is refused cheaply.
+
+    :param Mapping[str, SearchParam] search_space: Search space to enumerate.
     :param str phase_name: Phase named in errors.
     :raises ValueError: An axis cannot be enumerated faithfully, or the grid exceeds the
         supported size.
-    :return dict[str, int]: Number of values per axis.
+    :return dict[str, list[StrictJsonScalar]]: Grid values keyed by parameter name.
     """
     counts: dict[str, int] = {}
     for name, param in search_space.items():
@@ -552,8 +553,13 @@ def _grid_value_counts(
             f"phases[{phase_name}]: the grid has {cardinality:,} combinations, above the limit "
             f"of {_MAX_GRID_CARDINALITY:,}; shrink the search space or use a stochastic sampler."
         )
+    grid: dict[str, list[StrictJsonScalar]] = {}
     for name, param in search_space.items():
-        if not isinstance(param, FloatParam):
+        if isinstance(param, CategoricalParam):
+            grid[name] = list(param.choices)
+            continue
+        if isinstance(param, IntParam):
+            grid[name] = list(range(param.low, param.high + 1, param.step))
             continue
         assert param.step is not None
         count = counts[name]
@@ -569,31 +575,7 @@ def _grid_value_counts(
                 f"decimal places breaks low={param.low}, high={param.high} or step="
                 f"{param.step}; rescale the parameter or use categorical choices."
             )
-    return counts
-
-
-def grid_search_space(
-    search_space: dict[str, SearchParam],
-    *,
-    phase_name: str = "<direct>",
-) -> dict[str, list[StrictJsonScalar]]:
-    """Enumerate Optuna ``GridSampler`` values after checking the grid can be built.
-
-    :param dict[str, SearchParam] search_space: Search space to enumerate.
-    :param str phase_name: Phase named in errors.
-    :raises ValueError: An axis cannot be enumerated or the grid is too large.
-    :return dict[str, list[StrictJsonScalar]]: Grid values keyed by parameter name.
-    """
-    counts = _grid_value_counts(search_space, phase_name=phase_name)
-    grid: dict[str, list[StrictJsonScalar]] = {}
-    for name, param in search_space.items():
-        if isinstance(param, CategoricalParam):
-            grid[name] = list(param.choices)
-        elif isinstance(param, IntParam):
-            grid[name] = list(range(param.low, param.high + 1, param.step))
-        else:
-            assert param.step is not None
-            grid[name] = [round(param.low + i * param.step, 12) for i in range(counts[name])]
+        grid[name] = list(points)
     return grid
 
 

@@ -30,7 +30,7 @@ from phasesweep.config.search import (
     Repeats,
     Sampler,
     SearchParam,
-    _grid_value_counts,
+    grid_search_space,
     sampler_search_space,
 )
 from phasesweep.engine.bounds import trial_bound_violations
@@ -556,7 +556,7 @@ class _PositionGridSampler(optuna.samplers.BaseSampler):
         :param Repeats | None repeats: Repeat axis to group in its configured value order.
         :raises ValueError: A parameter cannot be represented as a grid or the grid is too large.
         """
-        _grid_value_counts(search_space, phase_name="<direct>")
+        grid_search_space(search_space)
         self._seed = seed
         self._repeats = repeats
         own = {
