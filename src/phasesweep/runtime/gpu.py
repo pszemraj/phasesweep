@@ -911,7 +911,7 @@ def _devices_from_cuda_visible_devices(value: str) -> list[GpuDevice]:
     :raises GpuConfigurationError: If ``-1`` is mixed with visible device tokens.
     :return list[GpuDevice]: Parsed, deduplicated devices, or an empty list for ``-1``.
     """
-    raw = [token.strip() for token in value.split(",") if token.strip()]
+    raw = _cvd_tokens(value)
     if raw == ["-1"]:
         return []
     if "-1" in raw:
@@ -921,15 +921,27 @@ def _devices_from_cuda_visible_devices(value: str) -> list[GpuDevice]:
     return _normalize_devices(raw)
 
 
+def _cvd_tokens(value: str) -> list[str]:
+    """Split a CUDA visibility string into its non-empty, stripped tokens.
+
+    :param str value: Comma-separated CUDA visibility value.
+    :return list[str]: Tokens in order, without empty entries.
+    """
+    return [token.strip() for token in value.split(",") if token.strip()]
+
+
 def _is_cuda_disable_value(value: str) -> bool:
     """Return whether a visibility string is an empty or ``-1`` sentinel.
+
+    A value of only commas, such as ``","``, has no tokens but is not blank, so it is not
+    a sentinel and its caller refuses it.
 
     :param str value: CUDA visibility string to classify.
     :return bool: Whether ``value`` disables CUDA device visibility.
     """
     if not value.strip():
         return True
-    return [token.strip() for token in value.split(",") if token.strip()] == ["-1"]
+    return _cvd_tokens(value) == ["-1"]
 
 
 def _warn_ambient_cvd_unusable(value: str | None, reason: str, *, exc_info: bool = False) -> None:
