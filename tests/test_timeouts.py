@@ -1107,7 +1107,7 @@ def test_a_per_trial_timeout_abort_advises_the_raised_timeout_that_continues_the
     message = cli_refusal_text(aborted.value)
     assert (
         "Raise phases[p].timeout_seconds_per_trial for the timed-out trials and fix any other "
-        "cause, then raise phases[p].n_trials"
+        "failure, then raise phases[p].n_trials"
     ) in message
     assert "new `name`" not in message
 

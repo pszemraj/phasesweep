@@ -248,13 +248,22 @@ def _standing_abort(
         )
     if _awaits_cleanup_recovery(study, abort):
         return abort, False
-    trial_target = abort["trial_target"]
     streak = _tripped_streak(abort)
     raised_limit = (
         streak is not None and phase.max_consecutive_failures > streak and finished < phase.n_trials
     )
-    raised_target = isinstance(trial_target, int) and phase.n_trials > trial_target
-    return abort, raised_target or raised_limit
+    return abort, _target_raised(phase, abort) or raised_limit
+
+
+def _target_raised(phase: Phase, abort: Mapping[str, object]) -> bool:
+    """Say whether the phase's ``n_trials`` is above the target a recorded abort stopped at.
+
+    :param Phase phase: The phase whose current ``n_trials`` is judged.
+    :param Mapping[str, object] abort: The recorded abort.
+    :return bool: Whether the configured target retires the abort.
+    """
+    trial_target = abort["trial_target"]
+    return isinstance(trial_target, int) and phase.n_trials > trial_target
 
 
 @dataclass(frozen=True)
@@ -952,6 +961,33 @@ def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
     return f"{raise_to} {' and '.join(actions)}."
 
 
+def _failure_advice(
+    trials: Sequence[optuna.trial.FrozenTrial], phase_name: str | None, step: str | None
+) -> str:
+    """Say how to retry failed trials: correct an unreadable objective first, then fix and retry.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
+    :param str | None phase_name: Phase whose timeout a timed-out trial names, if known.
+    :param str | None step: The retry step, lower case and period-ended, or ``None`` when every
+        configuration was measured.
+    :return str: The advice.
+    """
+    fix = (
+        f"{timeout_step(phase_name)} and fix any other failure"
+        if phase_name is not None
+        and any(_failure_reason_starts(t, TIMEOUT_REASON_PREFIX) for t in trials)
+        else "Fix the failure"
+    )
+    then = (
+        f"{fix}, then {step}"
+        if step is not None
+        else f"{fix}; every configuration was measured, so no larger n_trials retries one."
+    )
+    if not any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials):
+        return then
+    return f"{unreadable_objective_step(persistent=True)} Otherwise, {then[0].lower()}{then[1:]}"
+
+
 def _recovery_advice(
     experiment: Experiment, phase: Phase, study: optuna.Study, abort: Mapping[str, object]
 ) -> str | None:
@@ -964,27 +1000,21 @@ def _recovery_advice(
     :return str | None: The advice, or ``None`` when no remedy or explanation applies.
     """
     trials = study.get_trials(deepcopy=False)
-    if _streak_trials_all_infeasible(study, _load_phase_policy_state(study, experiment)):
+    infeasible = _streak_trials_all_infeasible(study, _load_phase_policy_state(study, experiment))
+    if infeasible:
         lead = (
             "The tripping trials were outside the metric bounds or constraints. "
             f"{REJUDGE_BOUNDS_STEP} "
         )
-        lead_in = "Otherwise, "
+    elif any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials):
+        lead = f"{unreadable_objective_step(persistent=True)} "
     else:
-        unreadable = any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials)
-        lead = f"{unreadable_objective_step(persistent=True)} " if unreadable else ""
-        fix = (
-            f"{timeout_step(phase.name)} and fix any other cause"
-            if any(_failure_reason_starts(t, TIMEOUT_REASON_PREFIX) for t in trials)
-            else "Fix the cause"
-        )
-        lead_in = f"Otherwise, {fix[0].lower()}{fix[1:]}, then " if unreadable else f"{fix}, then "
+        lead = ""
     name, target = phase.name, phase.n_trials
     if _awaits_cleanup_recovery(study, abort):
-        aborted_at = abort["trial_target"]
         then = (
             f"Then n_trials={target} retires the abort."
-            if isinstance(aborted_at, int) and target > aborted_at
+            if _target_raised(phase, abort)
             else f"Then raise phases[{name}].n_trials above {target}."
         )
         return f"{lead}First confirm the cleanup: {RERUN_CLEANUP_RECOVERY}. {then}"
@@ -1000,7 +1030,7 @@ def _recovery_advice(
             f"{plural(target - finished, 'trial')} still left."
         )
     if step is not None:
-        return f"{lead}{lead_in}{step}"
+        return f"{lead}Otherwise, {step}" if infeasible else _failure_advice(trials, name, step)
     if ceiling is None or ceiling > finished:
         return None
     if any(_trial_count_state(trial, experiment) == "COMPLETE" for trial in trials):

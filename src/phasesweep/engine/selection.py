@@ -72,6 +72,7 @@ from phasesweep.engine.state import (
     constraint_attr,
 )
 from phasesweep.engine.study_policy import (
+    _failure_advice,
     _PhasePolicyState,
     _raised_target_step,
     _recovery_action,
@@ -90,12 +91,10 @@ from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
     as_sentence,
-    timeout_step,
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
 from phasesweep.runtime.json import JsonObject, float_or_none, json_text_map
-from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 from phasesweep.runtime.terminal import (
     display_path,
     objective_text,
@@ -121,32 +120,18 @@ def _no_feasible_remedy(
         if phase is None
         else f"Inspect {display_path(_trials_csv_path(experiment, phase.name))}."
     )
-    unreadable = any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials)
     if not experiment.persistent:
-        if unreadable:
+        if any(_failure_reason_starts(t, f"{METRIC_EXTRACTOR_LABEL}: ") for t in trials):
             return f"{evidence} {unreadable_objective_step(persistent=False)}"
         return f"{evidence} Fix the failure, or the metric bounds or constraints, then rerun."
-    infeasible = any(_trial_count_state(trial, experiment) == "INFEASIBLE" for trial in trials)
-    if infeasible:
+    if any(_trial_count_state(trial, experiment) == "INFEASIBLE" for trial in trials):
         return f"{evidence} {REJUDGE_BOUNDS_STEP}"
-    fix = "Fix the failure"
-    step: str | None = "raise the phase's n_trials and rerun."
-    if phase is not None:
-        step = _raised_target_step(phase, trials)
-        if any(_failure_reason_starts(t, TIMEOUT_REASON_PREFIX) for t in trials):
-            fix = f"{timeout_step(phase.name)} and fix any other failure"
-    then = (
-        f"{fix}, then {step}"
-        if step is not None
-        else f"{fix}; every configuration was measured, so no larger n_trials retries one."
+    advice = (
+        _failure_advice(trials, None, "raise the phase's n_trials and rerun.")
+        if phase is None
+        else _failure_advice(trials, phase.name, _raised_target_step(phase, trials))
     )
-    if unreadable:
-        # Corrected metric settings re-read every finished trial, so the retry is the
-        # alternative for a trainer-side failure, not a step after the correction.
-        then = (
-            f"{unreadable_objective_step(persistent=True)} Otherwise, {then[0].lower()}{then[1:]}"
-        )
-    return f"{evidence} {then}"
+    return f"{evidence} {advice}"
 
 
 @dataclass

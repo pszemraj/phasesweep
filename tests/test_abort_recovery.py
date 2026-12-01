@@ -164,7 +164,7 @@ def test_cli_abort_advice_is_logged_once_per_invocation(
         ]
         assert len(fixes) == 1
         advice = fixes[0]
-        assert advice == "Fix the cause, then raise phases[p].n_trials above 1 and rerun."
+        assert advice == "Fix the failure, then raise phases[p].n_trials above 1 and rerun."
         assert (output.err + output.out + caplog.text).count(advice) == 1
         assert run_log.read_text(encoding="utf-8").count(advice) == invocation + 1
     assert len(phase_study(experiment).trials) == 1

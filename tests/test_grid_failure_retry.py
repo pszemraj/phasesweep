@@ -524,7 +524,7 @@ def test_infeasible_streak_advice_says_a_bounds_change_rejudges_the_trials(
         assert message.index("outside the metric bounds or constraints.") < message.index(
             REJUDGE_BOUNDS_STEP
         )
-        assert "Fix the cause" not in message
+        assert "Fix the failure" not in message
         assert message.index(REJUDGE_BOUNDS_STEP) < message.index(
             "Otherwise, raise phases[p].max_consecutive_failures"
         )
@@ -547,7 +547,7 @@ def test_failed_streak_abort_points_at_the_logs_even_when_an_infeasible_trial_is
     message = cli_refusal_text(aborted.value)
     assert " for stderr logs." in message
     assert "completed outside the metric bounds" not in message
-    assert "Fix the cause, then raise phases[p].n_trials from 4 to 5" in message
+    assert "Fix the failure, then raise phases[p].n_trials from 4 to 5" in message
 
 
 def test_sampling_phase_asks_for_a_higher_target_without_a_retry_rule(tmp_path: Path) -> None:
@@ -590,7 +590,7 @@ def test_infeasible_sampling_streak_offers_the_raised_target_under_unchanged_lim
         run_experiment(experiment)
     message = cli_refusal_text(aborted.value)
     assert "Otherwise, raise phases[p].n_trials above 2" in message
-    assert "Fix the cause" not in message
+    assert "Fix the failure" not in message
     assert message.index(REJUDGE_BOUNDS_STEP) < message.index("Otherwise, raise")
 
 

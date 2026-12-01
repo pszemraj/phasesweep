@@ -123,7 +123,7 @@ def test_an_aborted_phase_with_an_unreadable_objective_gives_steps_that_work(
         run_experiment(wrong)
     message = cli_refusal_text(aborted.value)
     assert message.index(_UNREADABLE) < message.index(
-        "not retrained. Otherwise, fix the cause, then raise phases[p].n_trials"
+        "not retrained. Otherwise, fix the failure, then raise phases[p].n_trials"
     )
     assert "correct them and rerun" in message
 
