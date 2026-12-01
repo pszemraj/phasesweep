@@ -33,8 +33,7 @@ def _normalize_http_endpoint(parsed: SplitResult) -> str | None:
     """Lowercase an HTTP(S) endpoint's scheme and authority and strip trailing path slashes.
 
     :param SplitResult parsed: Parsed endpoint URL.
-    :return str | None: Normalized endpoint, or None when it has credentials, a query, a
-        fragment, no host or another scheme.
+    :return str | None: Normalized endpoint, or None when it has credentials, a query, a fragment, no host or another scheme.
     """
     if (
         parsed.scheme not in {"http", "https"}
@@ -48,10 +47,7 @@ def _normalize_http_endpoint(parsed: SplitResult) -> str | None:
 
 
 def anchor_relative_path(value: str, info: ValidationInfo) -> str:
-    """Resolve a relative path against the directory of the config file being loaded.
-
-    Without a config directory in the validation context a relative path stays relative to
-    the process cwd.
+    """Resolve a relative path against the loading config file's directory; without one in the context it stays cwd-relative.
 
     :param str value: Configured path.
     :param ValidationInfo info: Validation info whose context may hold the config directory.
@@ -159,9 +155,7 @@ def _validate_safe_name(kind: str, value: str) -> str:
 
 
 def _find_prefix_collisions(keys: set[str]) -> list[tuple[str, str]]:
-    """Pair override keys where one is a strict dotted prefix of another.
-
-    ``model`` collides with ``model.depth``; ``model.depths`` does not.
+    """Pair override keys where one is a strict dotted prefix of another (``model`` and ``model.depth``, not ``model.depths``).
 
     :param set[str] keys: Dotted override keys.
     :return list[tuple[str, str]]: Sorted (parent, child) pairs.
