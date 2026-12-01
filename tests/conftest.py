@@ -20,7 +20,7 @@ import tty
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, ParamSpec, TypeVar
 
 import optuna
@@ -62,7 +62,7 @@ from phasesweep.engine.state import (
     TRIAL_TARGET_ATTR,
 )
 from phasesweep.engine.study_policy import _recorded_outcome_sequence
-from phasesweep.engine.trial import EnvironmentIdentity
+from phasesweep.engine.trial import EnvironmentIdentity, ExecutedTrial
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import JsonEnvelopeExtractor, LogRegexExtractor
 from phasesweep.formats import (
@@ -75,6 +75,7 @@ from phasesweep.formats import (
 from phasesweep.runtime.darwin import read_process_info
 from phasesweep.runtime.files import file_url_path
 from phasesweep.runtime.json import JsonObject, JsonValue
+from phasesweep.runtime.process import ProcessResult
 from phasesweep.runtime.reaper import _read_proc_stat
 
 if TYPE_CHECKING:
@@ -1237,6 +1238,109 @@ def write_trial_zero_trainer(tmp_path: Path, *, otherwise: str) -> Path:
             {otherwise}
         """,
     )
+
+
+def offset_clock(monkeypatch: pytest.MonkeyPatch, *modules: ModuleType) -> dict[str, float]:
+    """Give ``modules`` one clock that runs ``offset["seconds"]`` ahead of the real one.
+
+    Raising the offset passes a deadline those modules check without waiting for it. Every
+    other module keeps the real clock.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores each module's ``time``.
+    :param ModuleType modules: Modules whose ``time.monotonic`` reads the shifted clock.
+    :return dict[str, float]: The offset, under ``"seconds"``, for the test to raise.
+    """
+    offset = {"seconds": 0.0}
+    real_monotonic = time.monotonic
+    clock = SimpleNamespace(
+        monotonic=lambda: real_monotonic() + offset["seconds"],
+        sleep=lambda _seconds: None,
+    )
+    for module in modules:
+        monkeypatch.setattr(module, "time", clock)
+    return offset
+
+
+def announce_start(started: Path) -> str:
+    """Return the trainer statement that tells :func:`cut_trial_at_phase_deadline` it runs.
+
+    :param Path started: File the trainer creates once its own code is running.
+    :return str: One Python statement, to put before the trainer's long wait.
+    """
+    return f"open({str(started)!r}, 'w').close()"
+
+
+#: Poll slice of the supervisor's waits while a cut trial runs, so they read the clock again.
+_CUT_POLL_MILLISECONDS = 20
+
+
+def cut_trial_at_phase_deadline(
+    monkeypatch: pytest.MonkeyPatch, *, trial_id: int, started: Path
+) -> list[ProcessResult]:
+    """Let the phase deadline fall while trial ``trial_id`` trains, without waiting out the budget.
+
+    While that one trial runs, the supervisor module's clock reads the real time until the
+    trainer creates ``started`` (see :func:`announce_start`), then reads its phase deadline. The
+    real supervisor then kills the real, running trainer through its phase/run deadline cap.
+    Its waits poll in ``_CUT_POLL_MILLISECONDS`` slices meanwhile, since one long poll would
+    not see the clock move. When the launch returns, the phase clock jumps past the phase
+    deadline, so the engine's own checks agree the budget is spent. Trials before it keep the
+    whole phase budget on the real clock. A later run in the test gets a whole budget on the
+    shifted phase clock, which the supervisor sees as hours away, so its trainers end by
+    themselves.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the phase module.
+    :param int trial_id: Optuna number of the trial the deadline cuts, once.
+    :param Path started: File the cut trial's trainer creates once it runs; must not exist yet.
+    :return list[ProcessResult]: Filled with the cut trial's supervised result, for
+        :func:`killed_while_training`.
+    """
+    import phasesweep.engine.phase as phase_mod
+    import phasesweep.runtime.process as process_mod
+
+    offset = offset_clock(monkeypatch, phase_mod)
+    real_launch_trial = phase_mod.launch_trial
+    cut: list[ProcessResult] = []
+
+    def launch(**kwargs: object) -> ExecutedTrial:
+        if kwargs["trial_id"] != trial_id or cut:
+            return real_launch_trial(**kwargs)
+        deadline = kwargs["wallclock_deadline"]
+        assert isinstance(deadline, float) and not started.exists()
+        real_monotonic = time.monotonic
+        jump: list[float] = []
+
+        def supervisor_now() -> float:
+            if not jump and started.exists():
+                jump.append(deadline - real_monotonic())
+            return real_monotonic() + (jump[0] if jump else 0.0)
+
+        with pytest.MonkeyPatch.context() as during_launch:
+            during_launch.setattr(
+                process_mod, "time", SimpleNamespace(monotonic=supervisor_now, sleep=time.sleep)
+            )
+            during_launch.setattr(process_mod, "_POLL_MAX_MILLISECONDS", _CUT_POLL_MILLISECONDS)
+            executed = real_launch_trial(**kwargs)
+        cut.append(executed.process)
+        offset["seconds"] = 10_000.0
+        return executed
+
+    monkeypatch.setattr(phase_mod, "launch_trial", launch)
+    return cut
+
+
+def killed_while_training(cut: list[ProcessResult]) -> bool:
+    """Whether the one cut trial's trainer ran and the phase/run deadline cap killed it.
+
+    The reason excludes the variant the supervisor gives when the deadline passed before the
+    trainer started.
+
+    :param list[ProcessResult] cut: What :func:`cut_trial_at_phase_deadline` recorded.
+    :return bool: True for exactly one capped kill of a running trainer.
+    """
+    return [(p.timed_out, p.timeout_capped_by_wallclock, p.failure_reason) for p in cut] == [
+        (True, True, "phase/run wallclock deadline exceeded")
+    ]
 
 
 def write_flag_gated_trainer(tmp_path: Path, flag: Path) -> Path:

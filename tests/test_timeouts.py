@@ -34,9 +34,13 @@ from phasesweep.runtime.process import ProcessResult
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
     addressed_phase_study,
+    announce_start,
     bounded_metric,
+    cut_trial_at_phase_deadline,
+    killed_while_training,
     make_experiment,
     make_trial_context,
+    offset_clock,
     phase_study,
     phase_trials,
     study_name,
@@ -82,82 +86,6 @@ def _sleeping_score_experiment(
     ).model_copy(update={"timeout_seconds_per_run": timeout_seconds_per_run})
 
 
-def _offset_clock(monkeypatch: pytest.MonkeyPatch, *modules: types.ModuleType) -> dict[str, float]:
-    """Give ``modules`` one clock that runs ``offset["seconds"]`` ahead of the real one.
-
-    Raising the offset passes a deadline those modules check without waiting for it. Every
-    other module, the supervisor that kills a trainer included, keeps the real clock.
-
-    :param pytest.MonkeyPatch monkeypatch: Fixture that restores each module's ``time``.
-    :param types.ModuleType modules: Modules whose ``time.monotonic`` reads the shifted clock.
-    :return dict[str, float]: The offset, under ``"seconds"``, for the test to raise.
-    """
-    offset = {"seconds": 0.0}
-    real_monotonic = time.monotonic
-    clock = types.SimpleNamespace(
-        monotonic=lambda: real_monotonic() + offset["seconds"],
-        sleep=lambda _seconds: None,
-    )
-    for module in modules:
-        monkeypatch.setattr(module, "time", clock)
-    return offset
-
-
-# How long the trial a phase deadline cuts trains before the supervisor kills it: room for the
-# trainer to start on a loaded host, and short beside the phase budgets the trials before it get.
-_CUT_AFTER_SECONDS = 1.0
-_PHASE_DEADLINE_KILL = "phase/run wallclock deadline exceeded"
-
-
-def _cut_by_phase_deadline(
-    monkeypatch: pytest.MonkeyPatch, *, trial_id: int
-) -> list[ProcessResult]:
-    """Let the phase deadline fall while trial ``trial_id`` trains, without waiting out the budget.
-
-    That one launch gets a deadline ``_CUT_AFTER_SECONDS`` after it starts in place of the
-    phase's, so the real supervisor kills the real trainer at a phase/run deadline cap, as the
-    phase deadline would. When the launch returns, the phase clock jumps past the phase deadline,
-    so the engine's own checks agree the budget is spent. Trials before it keep the whole phase
-    budget. A later run in the test gets a whole budget on the shifted clock, which the
-    supervisor, on the real one, sees as hours away, so its trainers end by themselves.
-
-    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the phase module.
-    :param int trial_id: Optuna number of the trial the deadline cuts, once.
-    :return list[ProcessResult]: Filled with the cut trial's supervised result, for the test to
-        check that the kill came while the trainer ran.
-    """
-    import phasesweep.engine.phase as phase_mod
-
-    offset = _offset_clock(monkeypatch, phase_mod)
-    real_launch_trial = phase_mod.launch_trial
-    cut: list[ProcessResult] = []
-
-    def launch(**kwargs: object) -> ExecutedTrial:
-        if kwargs["trial_id"] != trial_id or cut:
-            return real_launch_trial(**kwargs)
-        phase_deadline = kwargs["wallclock_deadline"]
-        assert isinstance(phase_deadline, float)
-        kwargs["wallclock_deadline"] = min(phase_deadline, time.monotonic() + _CUT_AFTER_SECONDS)
-        executed = real_launch_trial(**kwargs)
-        cut.append(executed.process)
-        offset["seconds"] = 10_000.0
-        return executed
-
-    monkeypatch.setattr(phase_mod, "launch_trial", launch)
-    return cut
-
-
-def _killed_while_training(cut: list[ProcessResult]) -> bool:
-    """Whether the one cut trial's trainer ran and the phase/run deadline cap killed it.
-
-    :param list[ProcessResult] cut: What :func:`_cut_by_phase_deadline` recorded.
-    :return bool: True for exactly one capped kill after the trainer started.
-    """
-    return [(p.timed_out, p.timeout_capped_by_wallclock, p.failure_reason) for p in cut] == [
-        (True, True, _PHASE_DEADLINE_KILL)
-    ]
-
-
 def _evidence_read_outlasts_the_deadline(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
     """Make the first evidence read outlast the phase deadline, without waiting it out.
 
@@ -173,7 +101,7 @@ def _evidence_read_outlasts_the_deadline(monkeypatch: pytest.MonkeyPatch) -> lis
     import phasesweep.engine.trial as trial_mod
     import phasesweep.evidence.evaluation as evaluation_mod
 
-    offset = _offset_clock(monkeypatch, phase_mod, trial_mod, evaluation_mod)
+    offset = offset_clock(monkeypatch, phase_mod, trial_mod, evaluation_mod)
     real_extractor = trial_mod.run_extractor
     read_under: list[float | None] = []
 
@@ -301,7 +229,10 @@ def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An opted-in timeout publishes an incomplete winner; resume without the opt-in refuses it."""
-    trainer = write_trial_zero_trainer(tmp_path, otherwise="time.sleep(30.0)")
+    started = tmp_path / "started"
+    trainer = write_trial_zero_trainer(
+        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
+    )
 
     def experiment(*, allow_incomplete_on_timeout: bool) -> Experiment:
         return make_experiment(
@@ -315,11 +246,11 @@ def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(
         )
 
     exp = experiment(allow_incomplete_on_timeout=True)
-    cut = _cut_by_phase_deadline(monkeypatch, trial_id=1)
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
 
     winners = run_experiment(exp)
 
-    assert _killed_while_training(cut)
+    assert killed_while_training(cut)
     completion = winners["p"].completion
     assert completion["requested_trials"] == 10
     assert 1 <= completion["measured_trials"] < completion["requested_trials"]
@@ -357,6 +288,7 @@ def test_dropping_the_opt_in_continues_a_grid_partial_result_at_its_retry_ceilin
     """
     calls = tmp_path / "calls.log"
     release = tmp_path / "release"
+    started = tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
@@ -369,6 +301,7 @@ def test_dropping_the_opt_in_continues_a_grid_partial_result_at_its_retry_ceilin
         with open({str(calls)!r}, "a") as log:
             log.write(opener + " " + os.environ["PHASESWEEP_TRIAL_DIR"] + "\\n")
         if opener != "0" and not Path({str(release)!r}).exists():
+            {announce_start(started)}
             time.sleep(30.0)
         Path(args.out).write_text(json.dumps({{"x": 1.0}}))
         print("x=1.0")
@@ -384,9 +317,9 @@ def test_dropping_the_opt_in_continues_a_grid_partial_result_at_its_retry_ceilin
         timeout_seconds_per_phase=4.0,
         allow_incomplete_on_timeout=True,
     )
-    cut = _cut_by_phase_deadline(monkeypatch, trial_id=1)
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
     assert run_experiment(exp)["p"].completion["incomplete"] is True
-    assert _killed_while_training(cut)
+    assert killed_while_training(cut)
     assert phase_trials(exp)[1].user_attrs[TRIAL_OUTCOME_ATTR]["outcome"] == "interrupted"
     release.touch()
     strict = exp.model_copy(
@@ -412,7 +345,10 @@ def test_timeout_that_interrupts_the_last_trial_leaves_the_phase_incomplete(
     allow_incomplete_on_timeout: bool,
 ) -> None:
     """A trial the phase deadline cancels is interrupted, not finished, so the phase is short of its target."""
-    trainer = write_trial_zero_trainer(tmp_path, otherwise="time.sleep(30.0)")
+    started = tmp_path / "started"
+    trainer = write_trial_zero_trainer(
+        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
+    )
     exp = make_experiment(
         experiment="phase_timeout_all_terminal",
         workdir=tmp_path / "runs",
@@ -422,15 +358,15 @@ def test_timeout_that_interrupts_the_last_trial_leaves_the_phase_incomplete(
         allow_incomplete_on_timeout=allow_incomplete_on_timeout,
         sampler=Sampler(type="random", seed=0),
     )
-    cut = _cut_by_phase_deadline(monkeypatch, trial_id=1)
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
 
     if not allow_incomplete_on_timeout:
         with pytest.raises(TimeoutError, match=r"after 1/2 finished trials \(1 completed\)\."):
             run_experiment(exp)
-        assert _killed_while_training(cut)
+        assert killed_while_training(cut)
         return
     completion = run_experiment(exp)["p"].completion
-    assert _killed_while_training(cut)
+    assert killed_while_training(cut)
     assert completion["requested_trials"] == 2
     assert completion["measured_trials"] == 1
     assert completion["finished_trials"] == 1
@@ -442,7 +378,10 @@ def test_timeout_message_counts_an_out_of_bounds_trial_as_finished_not_completed
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The finished trial read x=1.0 above metric.max, so `status` lists it INFEASIBLE, not completed."""
-    trainer = write_trial_zero_trainer(tmp_path, otherwise="time.sleep(30.0)")
+    started = tmp_path / "started"
+    trainer = write_trial_zero_trainer(
+        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
+    )
     exp = make_experiment(
         experiment="phase_timeout_infeasible",
         workdir=tmp_path / "runs",
@@ -452,18 +391,21 @@ def test_timeout_message_counts_an_out_of_bounds_trial_as_finished_not_completed
         timeout_seconds_per_phase=8.0,
         sampler=Sampler(type="random", seed=0),
     )
-    cut = _cut_by_phase_deadline(monkeypatch, trial_id=1)
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
 
     with pytest.raises(TimeoutError, match=r"after 1/2 finished trials \(0 completed\)\."):
         run_experiment(exp)
-    assert _killed_while_training(cut)
+    assert killed_while_training(cut)
 
 
 @pytest.mark.integration
 def test_timeout_winner_is_not_masked_by_consecutive_failure_abort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    trainer = write_trial_zero_trainer(tmp_path, otherwise="time.sleep(30.0)")
+    started = tmp_path / "started"
+    trainer = write_trial_zero_trainer(
+        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
+    )
     exp = make_experiment(
         experiment="phase_timeout_allowed_abort_counter",
         workdir=tmp_path / "runs",
@@ -475,11 +417,11 @@ def test_timeout_winner_is_not_masked_by_consecutive_failure_abort(
         allow_incomplete_on_timeout=True,
         sampler=Sampler(type="random", seed=7),
     )
-    cut = _cut_by_phase_deadline(monkeypatch, trial_id=1)
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
 
     winners = run_experiment(exp)
 
-    assert _killed_while_training(cut)
+    assert killed_while_training(cut)
     assert winners["p"].trial_number == 0
     completion = winners["p"].completion
     assert completion["requested_trials"] == 3
@@ -553,7 +495,7 @@ def test_scheduler_deadline_decides_partial_winner_versus_failure_abort(
     # Only the phase module's clock is virtualised: the real clock still bounds
     # Optuna's own timeout, GPU leases, and extraction, so no other code path
     # can attribute a deadline here.
-    offset = _offset_clock(monkeypatch, phase_mod)
+    offset = offset_clock(monkeypatch, phase_mod)
     real_launch_trial = phase_mod.launch_trial
     launched_trials: list[int] = []
 
@@ -646,7 +588,7 @@ def test_group_completed_after_partial_timeout_publishes_from_completing_generat
     )
     exp = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
 
-    offset = _offset_clock(monkeypatch, phase_mod)
+    offset = offset_clock(monkeypatch, phase_mod)
     real_after_trial = phase_mod._after_trial
 
     def deadline_between_trials_four_and_five(
@@ -704,7 +646,7 @@ def test_refused_partial_timeout_consumes_simultaneous_failure_abort(
         sampler=Sampler(type="random", seed=7),
     )
 
-    offset = _offset_clock(monkeypatch, phase_mod)
+    offset = offset_clock(monkeypatch, phase_mod)
     real_launch_trial = phase_mod.launch_trial
 
     def launch_and_expire(**kwargs: object) -> object:
