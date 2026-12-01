@@ -22,7 +22,7 @@ from phasesweep import run_experiment
 from phasesweep.cli import cli
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, Sampler
-from phasesweep.engine.confound import RevisionRead, _code_revision_check
+from phasesweep.engine.confound import _code_revision_check
 from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.paths import (
     _experiment_dir,
@@ -33,12 +33,13 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.provenance import (
     CodeRevision,
+    RevisionRead,
     _code_revision,
     _load_generation_code_revision,
     _load_generation_experiment,
 )
 from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.selection import _ranked_revision_sources, _read_code_revision
+from phasesweep.engine.selection import _ranked_revision_sources
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -410,7 +411,7 @@ def test_a_ranked_generation_without_a_readable_record_reads_as_unreadable(
     """Selection never raises over a missing or damaged generation record; it reports ``unreadable``."""
     experiment = make_experiment(persistent=tmp_path, trainer=tmp_path / "trainer.py")
 
-    assert _read_code_revision(_experiment_dir(experiment), "missing") == "unreadable"
+    assert _load_generation_code_revision(_experiment_dir(experiment), "missing") == "unreadable"
 
 
 def test_a_single_ranked_trial_reads_no_revision() -> None:
@@ -470,9 +471,9 @@ def test_every_reproducibility_reader_refuses_a_record_another_one_refuses(
 
     assert pointer.state == "failed"
     assert f"reproducibility artifact cannot be read ({reason})" in str(pointer.error)
-    for reader in (_load_generation_experiment, _load_generation_code_revision):
-        with pytest.raises(WinnerIntegrityError, match=re.escape(reason)):
-            reader(root, generation_id)
+    with pytest.raises(WinnerIntegrityError, match=re.escape(reason)):
+        _load_generation_experiment(root, generation_id)
+    assert _load_generation_code_revision(root, generation_id) == "unreadable"
 
 
 def test_ranked_revision_sources_read_every_generation_in_the_rerun_chain(tmp_path: Path) -> None:

@@ -23,7 +23,6 @@ from phasesweep.engine.confound import (
     CONFOUND_VERDICTS,
     ConfoundBlock,
     PositionGroup,
-    RevisionRead,
     _assess_population,
     _confound_summary,
     _describe_flagged,
@@ -35,6 +34,7 @@ from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import _validate_objective_provenance
 from phasesweep.engine.fingerprints import _phase_fingerprint
 from phasesweep.engine.paths import _generation_winner_path
+from phasesweep.engine.provenance import RevisionRead
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.read import read_status
 from phasesweep.engine.repeats import (

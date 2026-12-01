@@ -20,11 +20,10 @@ from phasesweep.config.search import CategoricalParam, SearchParam
 from phasesweep.engine.bounds import trial_bound_violations
 from phasesweep.engine.confound import (
     ConfoundBlock,
-    RevisionRead,
     _assess_population,
     _describe_flagged,
 )
-from phasesweep.engine.errors import TrialEvidenceMissingError, WinnerIntegrityError
+from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import (
     _selection_candidate_identity,
     _trial_objective_provenance,
@@ -336,7 +335,9 @@ def select_winner(
         survivors,
         best,
         provenance=provenance,
-        read_revision=functools.partial(_read_code_revision, _experiment_dir(experiment)),
+        read_revision=functools.partial(
+            _load_generation_code_revision, _experiment_dir(experiment)
+        ),
         revision_sources=_ranked_revision_sources(study, trials, survivors),
         axis=repeats,
         groups=groups,
@@ -709,20 +710,6 @@ def _ranked_revision_sources(
             if earlier:
                 sources[trial.number] = [generation for generation, _ in earlier]
     return sources
-
-
-def _read_code_revision(artifact_root: Path, generation_id: str) -> RevisionRead:
-    """Read the trainer revision one generation recorded, never raising.
-
-    :param Path artifact_root: The experiment's artifact root.
-    :param str generation_id: The generation.
-    :return RevisionRead: The revision, ``unknown`` if none, or ``unreadable`` if its record is bad.
-    """
-    try:
-        revision = _load_generation_code_revision(artifact_root, generation_id)
-    except WinnerIntegrityError:
-        return "unreadable"
-    return "unknown" if revision is None else revision
 
 
 def _ranked_value(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> float | None:

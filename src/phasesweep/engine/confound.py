@@ -12,7 +12,7 @@ import optuna
 
 from phasesweep.engine.fingerprints import capped_listing
 from phasesweep.engine.optuna import _trial_run_state
-from phasesweep.engine.provenance import CodeRevision, _checked_code_revision
+from phasesweep.engine.provenance import RevisionRead, _checked_code_revision
 from phasesweep.engine.repeats import (
     RankedGroup,
     RepeatAxis,
@@ -154,9 +154,6 @@ class CodeRevisionNotChecked(NotChecked):
 CodeRevisionCheck: TypeAlias = CodeRevisionChecked | CodeRevisionNotChecked
 
 _ONE_RANKED = "only one configuration was ranked"
-
-RevisionRead: TypeAlias = CodeRevision | Literal["unknown", "unreadable"]
-"""What selection read of one generation's recorded trainer revision."""
 
 
 class ConfoundChecks(TypedDict):

@@ -49,7 +49,6 @@ from phasesweep.config.run_overrides import (
     created_key_notes,
 )
 from phasesweep.config.search import phase_draws
-from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.ledger import validate_ledger
@@ -1037,16 +1036,14 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
             click.echo(f"=== {name} ===")
             carried = ""
             if winner.source is not None and winner.source.generation_id != winner.generation_id:
-                try:
-                    source_text = _code_revision_text(
-                        _load_generation_code_revision(
-                            _experiment_dir(experiment), winner.source.generation_id
-                        )
-                    )
-                except WinnerIntegrityError:
-                    # Only this display line needs the source generation's record, so its
-                    # loss must not cut the listing short.
-                    source_text = "unreadable (its reproducibility.json cannot be read)"
+                revision = _load_generation_code_revision(
+                    _experiment_dir(experiment), winner.source.generation_id
+                )
+                source_text = (
+                    "unreadable (its reproducibility.json cannot be read)"
+                    if revision == "unreadable"
+                    else _code_revision_text(None if isinstance(revision, str) else revision)
+                )
                 carried = (
                     f"; winner trial from generation {winner.source.generation_id}, "
                     f"code revision {source_text}"

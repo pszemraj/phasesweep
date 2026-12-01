@@ -9,7 +9,7 @@ import re
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, TypeAlias, TypedDict
 
 import yaml
 
@@ -63,6 +63,10 @@ class CodeRevision(TypedDict):
     commit: str
     tree: str
     dirty: bool
+
+
+RevisionRead: TypeAlias = CodeRevision | Literal["unknown", "unreadable"]
+"""What a read of one generation's recorded trainer revision found."""
 
 
 def _git_stdout(cwd: Path, *args: str) -> str | None:
@@ -222,22 +226,22 @@ def _load_generation_experiment(artifact_root: Path, generation_id: str) -> Expe
         ) from exc
 
 
-def _load_generation_code_revision(artifact_root: Path, generation_id: str) -> CodeRevision | None:
+def _load_generation_code_revision(artifact_root: Path, generation_id: str) -> RevisionRead:
     """Read the trainer code revision a generation recorded in its reproducibility record.
 
     :param Path artifact_root: Experiment artifact directory.
     :param str generation_id: Generation to read.
-    :raises WinnerIntegrityError: The record is absent, unreadable, or malformed.
-    :return CodeRevision | None: The recorded revision, or ``None`` when none was readable then.
+    :return RevisionRead: The revision, ``unknown`` when none was readable when the generation
+        ran, or ``unreadable`` when the record is absent, unreadable or malformed.
     """
     record_path = path_ops._generation_reproducibility_path(artifact_root, generation_id)
     try:
-        record = _parse_reproducibility_record(record_path.read_text(encoding="utf-8"))
-        return _parse_code_revision(record)
-    except (OSError, ValueError) as exc:
-        raise WinnerIntegrityError(
-            f"Cannot read the code revision of generation {generation_id!r} at {record_path}: {exc}"
-        ) from exc
+        revision = _parse_code_revision(
+            _parse_reproducibility_record(record_path.read_text(encoding="utf-8"))
+        )
+    except (OSError, ValueError):
+        return "unreadable"
+    return "unknown" if revision is None else revision
 
 
 def _write_generation_provenance(
