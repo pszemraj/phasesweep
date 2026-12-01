@@ -14,7 +14,6 @@ import optuna
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
-    ArtifactRootSchemaMismatchError,
     PublishedStudyMissingError,
     StudyStorageUnavailableError,
 )
@@ -241,7 +240,7 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingState:
             action=OperatorAction.RESTORE_TREE,
         ) from exc
     if isinstance(raw, dict) and raw.get("schema_version") != ARTIFACT_ROOT_BINDING_SCHEMA_VERSION:
-        raise ArtifactRootSchemaMismatchError(
+        raise ArtifactRootConflictError(
             f"Artifact root {expected['artifact_root']!r} "
             f"{format_mismatch(raw.get('schema_version'), ARTIFACT_ROOT_BINDING_SCHEMA_VERSION)}.",
             remediation=OTHER_FORMAT_STEP,

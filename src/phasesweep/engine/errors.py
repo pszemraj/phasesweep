@@ -40,12 +40,6 @@ class ArtifactRootConflictError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
 
 
-class ArtifactRootSchemaMismatchError(ArtifactRootConflictError):
-    """Raised when an artifact root records an unsupported PhaseSweep schema."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.FRESH_NAMESPACE
-
-
 class LaunchEnvironmentError(PhaseSweepError):
     """Raised when no trial could start in the configured environment, before one is allocated.
 
@@ -123,8 +117,6 @@ class IncompleteJournalRecordError(StudyStorageUnavailableError):
     a lock still held after the repair's wait, lock replacement or concurrent changes carry
     ``OperatorAction.RETRY``.
     """
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_LEDGER
 
 
 class PublishedStudyMissingError(PhaseSweepError):

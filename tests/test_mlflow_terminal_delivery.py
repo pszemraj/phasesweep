@@ -1681,7 +1681,7 @@ def test_sync_refuses_a_tree_of_another_format_as_run_does_and_writes_nothing(
     tmp_path, monkeypatch
 ):
     """sync-tracking checks the artifact-root binding under its lock before it writes anything."""
-    from phasesweep.engine.errors import ArtifactRootSchemaMismatchError
+    from phasesweep.engine.errors import ArtifactRootConflictError
     from phasesweep.engine.paths import _artifact_root_binding_path
 
     config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
@@ -1705,10 +1705,10 @@ def test_sync_refuses_a_tree_of_another_format_as_run_does_and_writes_nothing(
     journal = tmp_path / "study.journal"
     before = (_tree_listing(_experiment_dir(experiment)), journal.read_bytes())
 
-    with pytest.raises(ArtifactRootSchemaMismatchError) as run_refusal:
+    with pytest.raises(ArtifactRootConflictError) as run_refusal:
         run_experiment(experiment)
     uploads.clear()
-    with pytest.raises(ArtifactRootSchemaMismatchError) as sync_refusal:
+    with pytest.raises(ArtifactRootConflictError) as sync_refusal:
         publication.sync_tracking(experiment)
     assert str(sync_refusal.value) == str(run_refusal.value)
     assert "this PhaseSweep reads format" in str(sync_refusal.value)
