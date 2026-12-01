@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
-import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,7 +34,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.errors import OTHER_FORMAT_STEP, format_mismatch
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION, PUBLICATION_POINTER_SCHEMA_VERSION
-from phasesweep.runtime.files import file_sha256
+from phasesweep.runtime.files import file_sha256, read_bytes_below
 from phasesweep.runtime.json import JsonObject, json_object
 
 
@@ -133,44 +131,6 @@ def _parse_phase_plan(raw: object) -> tuple[PlannedPhase, ...] | None:
             return None
         plan.append(PlannedPhase(name, comment))
     return tuple(plan)
-
-
-def _read_unlinked_bytes(path: Path, *, root: Path) -> bytes:
-    """Read a file only when no path component below ``root`` is a symlink.
-
-    :param Path path: File to read.
-    :param Path root: Artifact-tree directory that must lexically contain ``path``.
-    :raises OSError: If ``path`` escapes ``root``, any traversed component is a
-        symlink, or the file cannot be read.
-    :return bytes: Exact file contents.
-    """
-    try:
-        relative = path.relative_to(root)
-    except ValueError as exc:
-        raise OSError(f"artifact {path} is outside {root}") from exc
-    if not relative.parts or any(part in {".", ".."} for part in relative.parts):
-        raise OSError(f"artifact {path} is not a file below {root}")
-    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-    directory_fd = os.open(root, directory_flags)
-    file_fd = -1
-    try:
-        for part in relative.parts[:-1]:
-            next_fd = os.open(part, directory_flags, dir_fd=directory_fd)
-            os.close(directory_fd)
-            directory_fd = next_fd
-        file_fd = os.open(
-            relative.parts[-1],
-            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
-            dir_fd=directory_fd,
-        )
-        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
-            raise OSError(f"artifact {path} is not a regular file")
-        with os.fdopen(file_fd, "rb", closefd=False) as artifact:
-            return artifact.read()
-    finally:
-        if file_fd >= 0:
-            os.close(file_fd)
-        os.close(directory_fd)
 
 
 def _generation_artifact_manifest(
@@ -320,7 +280,7 @@ def _validate_generation_manifest(
     for name, entry in listed.items():
         artifact_path = path_ops._phase_winner_path(generation_dir, name)
         try:
-            content = _read_unlinked_bytes(artifact_path, root=generation_dir.parent)
+            content = read_bytes_below(artifact_path, root=generation_dir.parent)
         except PermissionError as exc:
             raise _permission_fail(
                 _unreadable_artifact_permission_detail(f"winner artifact for phase {name!r}")
@@ -494,10 +454,7 @@ def _validate_generation_provenance_files(
     digests: dict[str, str] = {}
     for kind, filename in _GENERATION_FILE_FILENAMES.items():
         try:
-            content = _read_unlinked_bytes(
-                generation_dir / filename,
-                root=generation_dir.parent,
-            )
+            content = read_bytes_below(generation_dir / filename, root=generation_dir.parent)
         except PermissionError as exc:
             raise permission_fail(
                 _unreadable_artifact_permission_detail(f"{kind} artifact")
@@ -624,7 +581,7 @@ def _read_pointer_target(pointer_path: Path, *, experiment_name: str) -> _Pointe
     """
     try:
         payload = yaml.safe_load(
-            _read_unlinked_bytes(pointer_path, root=pointer_path.parent).decode("utf-8")
+            read_bytes_below(pointer_path, root=pointer_path.parent).decode("utf-8")
         )
     except PermissionError as exc:
         raise PublicationAccessError(
@@ -678,7 +635,7 @@ def _read_pointer_target_summary(
     :raises PublicationIntegrityError: The summary bytes disagree with either pointer anchor.
     """
     try:
-        content = _read_unlinked_bytes(summary_path, root=summary_path.parent.parent)
+        content = read_bytes_below(summary_path, root=summary_path.parent.parent)
     except PermissionError as exc:
         raise PublicationAccessError(
             _unreadable_artifact_permission_detail("generation summary")

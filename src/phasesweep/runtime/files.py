@@ -890,6 +890,44 @@ def read_private_text(path: Path, *, require_private_dir: bool = True) -> str:
         os.close(directory_fd)
 
 
+def read_bytes_below(path: Path, *, root: Path) -> bytes:
+    """Read a file only when no path component below ``root`` is a symlink.
+
+    :param Path path: File to read.
+    :param Path root: Artifact-tree directory that must lexically contain ``path``.
+    :raises OSError: If ``path`` escapes ``root``, any traversed component is a
+        symlink, or the file cannot be read.
+    :return bytes: Exact file contents.
+    """
+    try:
+        relative = path.relative_to(root)
+    except ValueError as exc:
+        raise OSError(f"artifact {path} is outside {root}") from exc
+    if not relative.parts or any(part in {".", ".."} for part in relative.parts):
+        raise OSError(f"artifact {path} is not a file below {root}")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    directory_fd = os.open(root, directory_flags)
+    file_fd = -1
+    try:
+        for part in relative.parts[:-1]:
+            next_fd = os.open(part, directory_flags, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = next_fd
+        file_fd = os.open(
+            relative.parts[-1],
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            dir_fd=directory_fd,
+        )
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise OSError(f"artifact {path} is not a regular file")
+        with os.fdopen(file_fd, "rb", closefd=False) as artifact:
+            return artifact.read()
+    finally:
+        if file_fd >= 0:
+            os.close(file_fd)
+        os.close(directory_fd)
+
+
 def open_private_text(path: Path, mode: str = "w") -> IO[str]:
     """Open a UTF-8 text file with owner-only permissions.
 

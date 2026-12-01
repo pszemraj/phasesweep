@@ -24,7 +24,7 @@ from phasesweep.engine.errors import PublicationCommitError, RunRequestError
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.state import PhaseCounts, Winner
 from phasesweep.formats import PUBLICATION_POINTER_SCHEMA_VERSION
-from phasesweep.runtime.files import atomic_create_text
+from phasesweep.runtime.files import atomic_create_text, read_bytes_below
 from phasesweep.runtime.shutdown import absorb_shutdown_signals, signal_name
 
 if TYPE_CHECKING:
@@ -357,9 +357,7 @@ def _validate_publishable_summary(
     :return tuple[dict[str, object], bytes]: Parsed summary and the exact bytes validated.
     """
     try:
-        summary_bytes = validation_ops._read_unlinked_bytes(
-            summary_path, root=summary_path.parent.parent
-        )
+        summary_bytes = read_bytes_below(summary_path, root=summary_path.parent.parent)
         summary = validation_ops._identified_summary(
             summary_bytes, experiment_name=experiment_name, generation_id=generation_id
         )
