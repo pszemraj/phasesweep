@@ -925,7 +925,7 @@ def _open_private_text(path: Path, mode: str) -> IO[str]:
         flags |= os.O_APPEND
     created = False
     try:
-        if mode == "x":
+        try:
             fd = os.open(
                 leaf,
                 flags | os.O_CREAT | os.O_EXCL,
@@ -933,24 +933,17 @@ def _open_private_text(path: Path, mode: str) -> IO[str]:
                 dir_fd=parent_fd,
             )
             created = True
-        else:
+        except FileExistsError:
+            if mode == "x":
+                raise
             try:
-                fd = os.open(
-                    leaf,
-                    flags | os.O_CREAT | os.O_EXCL,
-                    PRIVATE_FILE_MODE,
-                    dir_fd=parent_fd,
-                )
-                created = True
-            except FileExistsError:
-                try:
-                    fd = os.open(leaf, flags, dir_fd=parent_fd)
-                except OSError as exc:
-                    if exc.errno == errno.ELOOP:
-                        raise UnsafePrivatePathError(
-                            f"Private file {path} must not be a symlink."
-                        ) from exc
-                    raise
+                fd = os.open(leaf, flags, dir_fd=parent_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise UnsafePrivatePathError(
+                        f"Private file {path} must not be a symlink."
+                    ) from exc
+                raise
         try:
             if created:
                 os.fchmod(fd, PRIVATE_FILE_MODE)
