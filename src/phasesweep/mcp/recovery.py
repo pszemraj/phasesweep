@@ -198,12 +198,23 @@ def recover_run(
             remediation="Run this command from a host shell outside any sandbox or container.",
         )
     current_boot = read_boot_id()
-    if needs.cleanup_needed and (identity.boot_id is None or current_boot is None):
+    # Without the boot id and, for a runner this host can probe, its start time, a recorded
+    # PID may name a reused process, which cleanup must not signal.
+    if needs.cleanup_needed and (
+        identity.boot_id is None
+        or current_boot is None
+        or (
+            view.visibility == "observable"
+            and identity.pid is not None
+            and identity.pid_starttime is None
+        )
+    ):
         raise RunRecoveryError(
-            "runner boot id is unavailable; refusing automated process-group cleanup"
+            "runner boot id or process start time is unavailable; refusing automated "
+            "process-group cleanup"
         )
     # A live runner holds the experiment lock, so it is refused before the lock is taken.
-    _require_dead_runner(identity, run_id, view=view, cleanup_needed=needs.cleanup_needed)
+    _require_dead_runner(identity, run_id, view=view)
     try:
         config = store.load_config_snapshot(handle)
     except (OSError, ValueError) as exc:
@@ -224,7 +235,6 @@ def recover_run(
                     identity,
                     run_id,
                     view=view,
-                    cleanup_needed=needs.cleanup_needed,
                     stop_group=needs.cleanup_needed and store.cleanup_recovery(handle) is None,
                 )
             # The runner may have written its terminal status after the initial
@@ -540,27 +550,20 @@ def _require_dead_runner(
     run_id: str,
     *,
     view: RunnerView,
-    cleanup_needed: bool,
     stop_group: bool = False,
 ) -> None:
-    """Refuse a live runner, or one whose PID reuse cannot be excluded, then stop its group.
+    """Refuse a live runner, then optionally stop its dead runner's process group.
 
     Only a runner this process can observe is probed or signalled.
 
     :param ProcessIdentity identity: Recorded runner identity.
     :param str run_id: The run being recovered, named in a refusal.
     :param RunnerView view: This recovery's one derivation of the runner.
-    :param bool cleanup_needed: Whether recovery cleans up the runner group.
     :param bool stop_group: Signal the dead runner's process group until it is gone.
-    :raises RunRecoveryError: The runner is live, has no recorded start time, or its group
-        survives the signals.
+    :raises RunRecoveryError: The runner is live, or its group survives the signals.
     """
     if view.visibility != "observable":
         return
-    if cleanup_needed and identity.pid is not None and identity.pid_starttime is None:
-        raise RunRecoveryError(
-            "runner process identity has no process start time; refusing automated recovery"
-        )
     host_step = (
         f"{live_runner_step(identity.pid, identity.pgid, run_id)} "
         "Then repeat this recover-run command."

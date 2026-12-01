@@ -287,6 +287,19 @@ def _recover_without_boot_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     return recover_run(state_dir, run_id, confirm=False, emit=lambda _message: None)
 
 
+def _recover_without_start_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
+    """Inspect recovery of an exited runner whose recorded identity has no start time."""
+    materialized = materialize("current-journal", tmp_path, mode="tree")
+    state_dir, run_id = _dead_uncertain_run(materialized, tmp_path)
+    recorded = RunStore.cleanup_identity
+    monkeypatch.setattr(
+        RunStore,
+        "cleanup_identity",
+        lambda self, handle: replace(recorded(self, handle), pid_starttime=None),
+    )
+    return recover_run(state_dir, run_id, confirm=False, emit=lambda _message: None)
+
+
 def _live_uncertain_run(state_dir: Path) -> tuple[RunStore, RunHandle]:
     """Record a cleanup-uncertain run whose runner is this live test process.
 
@@ -314,7 +327,6 @@ def _recheck_live_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> obj
         store.cleanup_identity(handle),
         handle.run_id,
         view=RunnerView("observable"),
-        cleanup_needed=False,
         stop_group=True,
     )
 
@@ -324,7 +336,7 @@ def _recheck_runner_group_that_survives_the_kill(
 ) -> object:
     """Re-check an exited runner whose process group the kill could not confirm gone."""
     store = RunStore(tmp_path / "mcp-state")
-    handle = make_run_handle(run_id="wrap-recover", pid=reaped_pid(), starttime=1)
+    handle = make_run_handle(run_id="wrap-recover", pid=reaped_pid())
     store.create(handle)
     store.mark_cleanup_uncertain(handle)
     monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *_a, **_k: False)
@@ -332,7 +344,6 @@ def _recheck_runner_group_that_survives_the_kill(
         store.cleanup_identity(handle),
         handle.run_id,
         view=RunnerView("observable"),
-        cleanup_needed=True,
         stop_group=True,
     )
 
@@ -498,7 +509,14 @@ CASES = (
         trigger=_recover_without_boot_id,
         raised=RunRecoveryError,
         action=OperatorAction.INSPECT_LOGS,
-        message="runner boot id is unavailable",
+        message="runner boot id or process start time is unavailable",
+    ),
+    RoutingCase(
+        id="recover_start_time_unavailable",
+        trigger=_recover_without_start_time,
+        raised=RunRecoveryError,
+        action=OperatorAction.INSPECT_LOGS,
+        message="runner boot id or process start time is unavailable",
     ),
     RoutingCase(
         id="recover_live_runner",
