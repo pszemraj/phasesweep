@@ -17,7 +17,7 @@ from optuna.storages.journal import JournalFileBackend
 
 import phasesweep.config.reference as reference
 from phasesweep import load_experiment
-from phasesweep.cli import _template_names, _template_purpose
+from phasesweep.cli import _template, _template_names
 from phasesweep.cli import cli as cli_main
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import Winner
@@ -81,7 +81,7 @@ def test_init_list_prints_every_template_with_a_purpose(tmp_path: Path) -> None:
     assert [name for name, _purpose in listed] == TEMPLATES
     assert TEMPLATES[0] == "starter"
     for name, purpose in listed:
-        assert purpose == _template_purpose(name)
+        assert purpose == _template(name)[1]
         assert purpose.strip()
 
 
@@ -128,7 +128,7 @@ def test_template_headers_name_explain(template: str) -> None:
     first, second, *_rest = _template_bytes(template).decode("utf-8").splitlines()
 
     assert first.startswith("# phasesweep template: ")
-    assert _template_purpose(template)
+    assert _template(template)[1]
     assert second.startswith("# Details on any key: phasesweep explain ")
     assert "phasesweep explain 'phases[].sampler'" in second
 

@@ -29,7 +29,7 @@ from phasesweep.config.io import (
     load_experiment,
     load_yaml_mapping,
 )
-from phasesweep.config.models import Experiment, Phase, experiment_disclosures
+from phasesweep.config.models import Experiment, experiment_disclosures
 from phasesweep.config.reference import (
     ReferenceEntry,
     first_sentence,
@@ -309,23 +309,14 @@ def main() -> None:
         _error_boundary()
     finally:
         run_log = _RUN_LOG.get()
-        if run_log is not None and _is_readable_file(run_log):
+        try:
+            logged = run_log is not None and run_log.is_file()
+        except OSError:
+            # The failure being reported may be an inaccessible directory: asking about the
+            # log there must not raise a second error over the first.
+            logged = False
+        if logged and run_log is not None:
             _print_block(LogLine(str(run_log.resolve())))
-
-
-def _is_readable_file(path: Path) -> bool:
-    """Tell whether ``path`` is an existing file, treating an unreachable one as absent.
-
-    The exit path runs after a failure that may be an inaccessible directory, so asking about
-    the file must not raise a second error over the first.
-
-    :param Path path: The file to look for.
-    :return bool: ``True`` when it exists as a file and can be examined.
-    """
-    try:
-        return path.is_file()
-    except OSError:
-        return False
 
 
 def _error_boundary() -> None:
@@ -415,30 +406,19 @@ def _template_names() -> list[str]:
     return sorted(names, key=lambda name: name != _DEFAULT_TEMPLATE)
 
 
-def _template_text(name: str) -> str:
-    """Read one packaged template with links pinned to the installed source.
-
-    :param str name: Template name from ``_template_names``.
-    :return str: The template's YAML text.
-    """
-    return pin_documentation_links(
-        resources.files("phasesweep")
-        .joinpath("templates", f"{name}.yaml")
-        .read_text(encoding="utf-8")
-    )
-
-
-def _template_purpose(name: str) -> str:
-    """Read a template's one-line purpose from its first line.
+def _template(name: str) -> tuple[str, str]:
+    """Read one packaged template, links pinned to the installed source, and its purpose line.
 
     :param str name: Template name from ``_template_names``.
     :raises ValueError: The template's first line is not the purpose header.
-    :return str: The purpose text after the header prefix.
+    :return tuple[str, str]: The template's YAML text and the purpose after its header prefix.
     """
-    first_line = _template_text(name).splitlines()[0]
+    path = resources.files("phasesweep").joinpath("templates", f"{name}.yaml")
+    text = pin_documentation_links(path.read_text(encoding="utf-8"))
+    first_line = text.splitlines()[0]
     if not first_line.startswith(_TEMPLATE_PURPOSE_PREFIX):
         raise ValueError(f"Template {name!r} must start with {_TEMPLATE_PURPOSE_PREFIX!r}.")
-    return first_line.removeprefix(_TEMPLATE_PURPOSE_PREFIX).strip()
+    return text, first_line.removeprefix(_TEMPLATE_PURPOSE_PREFIX).strip()
 
 
 @cli.command(
@@ -480,7 +460,7 @@ def init(template: str, list_templates: bool, output: str) -> None:
         names = _template_names()
         width = max(len(name) for name in names)
         for name in names:
-            click.echo(f"{name:<{width}}  {_template_purpose(name)}")
+            click.echo(f"{name:<{width}}  {_template(name)[1]}")
         return
     expanded = Path(output).expanduser()
     if expanded.is_dir() or output.endswith(("/", os.sep)):
@@ -488,7 +468,7 @@ def init(template: str, list_templates: bool, output: str) -> None:
     target = expanded.absolute()
     if target.exists() or target.is_symlink():
         _refuse("init", _overwrite_refusal(target))
-    text = _template_text(template)
+    text, _purpose = _template(template)
     try:
         written = atomic_create_text(target, text)
     except OSError as exc:
@@ -808,32 +788,31 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
     click.echo("\n".join([*wrap(sentence, terminal_width(sys.stdout)), dry_run]))
 
 
-def _phase_header(phase: Phase) -> str:
-    """Name a phase with its trial budget, how it samples and the phases it inherits from.
-
-    :param Phase phase: Phase to describe.
-    :return str: The header, such as ``depth: n_trials=2 sampler=grid inherits=a,b``.
-    """
-    sampling = f"sampler={phase.sampler.type}" if phase_draws(phase) else "(fixed configuration)"
-    inherits = f" inherits={','.join(phase.inherits)}" if phase.inherits else ""
-    return f"{phase.name}: n_trials={phase.n_trials} {sampling}{inherits}"
-
-
-def _render_experiment_phases(experiment: Experiment, *, indent: str = "  ") -> None:
+def _render_experiment_phases(experiment: Experiment) -> None:
     """Render phase summaries and sampler capability lines for ``validate``.
 
     The phase header and each contract line wrap to the terminal under their own prefix, later
     lines hanging two more columns in, and each warning wraps under its ``warning:`` label.
 
     :param Experiment experiment: Experiment whose phases should be printed.
-    :param str indent: Prefix to place before each rendered phase line.
     """
     width = terminal_width(sys.stdout)
+    indent = "  "
     for phase, lines in experiment_disclosures(experiment):
         prefix = indent
         if phase is not None:
-            header = fit_lines(f"- {_phase_header(phase)}", width - len(indent), hanging="  ")
-            click.echo("\n".join(f"{indent}{part}" for part in header))
+            # Such as ``- depth: n_trials=2 sampler=grid inherits=a,b``.
+            sampling = (
+                f"sampler={phase.sampler.type}" if phase_draws(phase) else "(fixed configuration)"
+            )
+            inherits = f" inherits={','.join(phase.inherits)}" if phase.inherits else ""
+            header = f"- {phase.name}: n_trials={phase.n_trials} {sampling}{inherits}"
+            click.echo(
+                "\n".join(
+                    f"{indent}{part}"
+                    for part in fit_lines(header, width - len(indent), hanging="  ")
+                )
+            )
             prefix += "    "
         for warning, line in lines:
             if warning:
@@ -1160,25 +1139,16 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
             _render_phase_comment(comment, prefix="# ")
 
 
-def _display_float(value: float) -> str:
-    """Format a displayed float to twelve significant digits without changing storage.
-
-    :param float value: Recorded value to display.
-    :return str: Compact decimal or scientific notation.
-    """
-    return f"{value:.12g}"
-
-
 class _WinnerDumper(yaml.SafeDumper):
-    """Render winner floats with the shared display precision."""
+    """Render winner floats to twelve significant digits, leaving the stored values alone."""
 
     def represent_float(self, value: float) -> yaml.ScalarNode:
-        """Apply display precision while preserving YAML's float type.
+        """Round to the display precision while preserving YAML's float type.
 
         :param float value: Stored value, left unchanged outside the display.
         :return yaml.ScalarNode: Safe YAML float scalar.
         """
-        return super().represent_float(float(_display_float(value)))
+        return super().represent_float(float(f"{value:.12g}"))
 
 
 _WinnerDumper.add_representer(float, _WinnerDumper.represent_float)

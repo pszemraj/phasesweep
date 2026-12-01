@@ -418,19 +418,6 @@ class Banner:
         return [*lines, ""]
 
 
-def _gpu_fact(phase: Phase) -> str:
-    """Name a phase's GPU policy with the device list the config sets, if any.
-
-    :param Phase phase: The phase.
-    :return str: For example ``gpu none`` or ``gpu single_per_trial ids 0,1``.
-    """
-    if phase.gpu_ids is not None:
-        return f"gpu {phase.gpu_policy} ids {','.join(str(index) for index in phase.gpu_ids)}"
-    if phase.gpu_devices is not None:
-        return f"gpu {phase.gpu_policy} devices {','.join(phase.gpu_devices)}"
-    return f"gpu {phase.gpu_policy}"
-
-
 def _trackers(experiment: Experiment) -> str:
     """Name the services a run reads results from, MLflow and W&B, or ``none``.
 
@@ -470,18 +457,17 @@ def banner(
     :param str | None from_phase: The phase ``--from-phase`` starts at, if given.
     :return Banner: The block to log.
     """
-    phases = tuple(
-        (
-            phase.name,
-            (
-                plural(phase.n_trials, "trial"),
-                phase.sampler.type if phase_draws(phase) else "fixed",
-                f"{phase.n_jobs} at a time",
-                _gpu_fact(phase),
-            ),
-        )
-        for phase in experiment.phases
-    )
+    phases: list[tuple[str, tuple[str, ...]]] = []
+    for phase in experiment.phases:
+        # The GPU policy with the device list the config sets, if any.
+        gpu = f"gpu {phase.gpu_policy}"
+        if phase.gpu_ids is not None:
+            gpu += f" ids {','.join(str(index) for index in phase.gpu_ids)}"
+        elif phase.gpu_devices is not None:
+            gpu += f" devices {','.join(phase.gpu_devices)}"
+        sampling = phase.sampler.type if phase_draws(phase) else "fixed"
+        facts = (plural(phase.n_trials, "trial"), sampling, f"{phase.n_jobs} at a time", gpu)
+        phases.append((phase.name, facts))
     rows = [
         BannerRow("config", config_path, is_path=True),
         *([BannerRow("from", from_phase)] if from_phase is not None else []),
@@ -492,7 +478,7 @@ def banner(
         BannerRow("workdir", workdir, is_path=True),
         BannerRow("log", log_path, is_path=True),
     ]
-    return Banner(experiment.experiment, phases, tuple(rows))
+    return Banner(experiment.experiment, tuple(phases), tuple(rows))
 
 
 def duration_text(seconds: float) -> str:
