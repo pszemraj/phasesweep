@@ -1,11 +1,4 @@
-"""Read-only status, winners, and trial tables for engine and MCP callers.
-
-The CLI and ``experiment_status`` require a started study. Partial generation
-results are read permissively; latest reads fill missing phase winners from the
-validated publication. Published facts come from the bytes publication validation
-read. Conflicting artifact-root ownership is refused, and resume fingerprint
-checks belong to ``resume._load_winner``.
-"""
+"""Read-only status, winners, and trial tables for engine and MCP callers."""
 
 from __future__ import annotations
 
@@ -133,13 +126,7 @@ from phasesweep.runtime.json import JsonObject, JsonValue, float_or_none, json_o
 log = logging.getLogger(__name__)
 
 ResultContext: TypeAlias = Literal["represented_generation", "current_config"]
-"""Which config's semantics a result payload's labels were read under.
-
-``"represented_generation"``: the labels come from the represented
-generation's own recorded summary, so they describe the result as it was
-produced. ``"current_config"``: no represented result is available, so the
-currently loaded config describes the status payload.
-"""
+"""Whether a result payload's labels come from the generation's summary or the current config."""
 
 CostAdvisoryStatus: TypeAlias = Literal[
     "not_configured", "unavailable", "no_cheaper_configuration", "available"
@@ -150,7 +137,7 @@ EdgeAdvisoryStatus: TypeAlias = Literal["unavailable", "not_at_edge", "available
 
 
 class EngineStatus(typing.TypedDict):
-    """Current or frozen path-free status facts shared by engine and MCP readers."""
+    """Path-free status facts for one experiment."""
 
     experiment: typing.NotRequired[str]
     current_generation_id: str | None
@@ -170,12 +157,7 @@ class EngineStatus(typing.TypedDict):
 
 @dataclass(frozen=True)
 class PhaseWinnerView:
-    """Trusted phase winner facts for CLI and MCP projection.
-
-    ``effective_overrides`` and ``repeats_detail`` support local composition and
-    member checkpoint paths. MCP returns only the public summary fields through
-    its visibility policy.
-    """
+    """Trusted phase winner facts."""
 
     phase: str
     trial_number: int
@@ -186,14 +168,10 @@ class PhaseWinnerView:
     incomplete: bool  # True when a wallclock timeout produced a partial winner
     source: WinnerSource | None = None
     study_name: str | None = None
-    # Path-free projection of the winner's confound block: verdicts, check
-    # names, counts and evaluation guidance (:func:`phasesweep.engine.confound._confound_summary`).
+    # Path-free projection of the winner's confound block.
     confound: dict[str, object] | None = None
-    # Report-only values the winning trial recorded, by observation name.
     observed: dict[str, float] = field(default_factory=dict)
-    # String-free projection of the winner's repeats block: reducer, spread
-    # and member trial numbers, never the repeat key or values
-    # (:func:`phasesweep.engine.repeats._repeats_summary`).
+    # Never carries the repeat key or values.
     repeats: RepeatsSummary | None = None
     repeats_detail: RepeatsRecord | None = None
     checkpoint_warnings: tuple[str, ...] = ()
@@ -205,7 +183,6 @@ class PhaseWinnerView:
     tie_groups: list[TieGroupComparison] | None = None
     edge_advisory: str | None = None
     edge_advisory_status: EdgeAdvisoryStatus = "unavailable"
-    # The phase's results that reran an interrupted trial, read from the ledger.
     reruns: InterruptedReruns = InterruptedReruns()
 
 
@@ -220,21 +197,12 @@ def _phase_status_payloads(
 ) -> list[JsonObject]:
     """Build path-free per-phase status from one trial and publication capture.
 
-    ``winners_present`` must refer to the caller's single represented-generation
-    resolution. CLI callers add their paths separately. A phase whose addressed study holds no
-    rows while other reading studies hold kept attempts for it counts no trials yet, so its
-    ``reread_pending`` says what the next run re-reads, in words free of config values
-    (:attr:`PendingRereadNotice.statement`).
-
-    :param Experiment experiment: Parsed experiment whose phase study counts are reported.
-    :param Mapping[str, _PhaseTrialStats] phase_stats: Counts, availability and
-        RUNNING identities from one trial-data capture, keyed by phase name.
+    :param Experiment experiment: Experiment whose phases are reported.
+    :param Mapping[str, _PhaseTrialStats] phase_stats: Trial statistics by phase name.
     :param str | None trial_scope_generation_id: Generation whose counts are reported.
-    :param Mapping[str, _TrialRef | None] published_trials: Published local trial
-        identities checked against that same capture.
-    :param set[str] winners_present: Phases whose winner the represented
-        generation holds.
-    :param Mapping[str, PhaseRefusal] pending: :func:`_pending_study_notices` of the same studies.
+    :param Mapping[str, _TrialRef | None] published_trials: Published trial identities by phase.
+    :param set[str] winners_present: Phases whose winner the represented generation holds.
+    :param Mapping[str, PhaseRefusal] pending: Pending re-read or refusal notices by phase.
     :return list[JsonObject]: One status payload per phase in declaration order.
     """
     phases: list[JsonObject] = []
@@ -372,32 +340,24 @@ def _represented_winners(
 ) -> list[PhaseWinnerView]:
     """Return the represented generation's winners, in ``phase_names`` order.
 
-    Where each winner is read from follows the module docstring.
-
     :param Experiment experiment: Experiment whose artifact tree is read.
-    :param PublicationPointer publication: This read's single pointer resolution.
-    :param str | None represented_generation_id: Generation whose winners are
-        represented, or ``None`` when there is none.
+    :param PublicationPointer publication: The read's pointer resolution.
+    :param str | None represented_generation_id: Generation whose winners are represented.
     :param Sequence[str] phase_names: Safe phase names to enumerate.
     :param ValidatedLedger ledger: Ledger the phases' trials are read from.
-    :param Mapping[str, Sequence[optuna.Study]] | None captured: Studies already captured for this read's trial counts or rows.
-    :param bool fallback_published: Fill missing latest phase winners from the publication.
-    :param Experiment | None comparison_experiment: Current config, used only for the drift
-        verdict ``config_matches_current``. When given, ``experiment`` is the config that
-        produced the represented generation.
+    :param Mapping[str, Sequence[optuna.Study]] | None captured: Captured studies by phase.
+    :param bool fallback_published: Fill missing phase winners from the publication.
+    :param Experiment | None comparison_experiment: Current config for the drift verdict.
     :return list[PhaseWinnerView]: One view per named phase that has a usable winner.
     """
     if represented_generation_id is None:
         return []
     validated = publication.validated
-    # Winners are described (remedies, advice) under ``experiment`` and judged for drift
-    # against ``comparison``: an MCP live read then describes a run as its frozen snapshot does.
+    # ``experiment`` describes the winners; ``comparison`` judges drift.
     comparison = comparison_experiment or experiment
     represents_publication = (
         validated is not None and validated.generation_id == represented_generation_id
     )
-    # Each generation's config snapshot is loaded once for the whole read, and its first load
-    # raises a WinnerIntegrityError where it always did.
     loaded_configs: dict[str, Experiment] = {}
 
     def producing_config(generation_id: str) -> Experiment:
@@ -438,8 +398,7 @@ def _represented_winners(
                 _experiment_semantic_fingerprint(producing),
                 phase_count=len(producing.phases),
             )
-        # Advice needs ``experiment`` to be the winner's producing config: given by contract
-        # for the represented generation when a comparison config is passed, else checked.
+        # Advice needs ``experiment`` to be the winner's producing config.
         advice_matches = (
             True
             if comparison_experiment is not None and view_generation == represented_generation_id
@@ -505,7 +464,7 @@ def cost_advisory_status(
     :param Experiment experiment: Display config carrying the optional cost key.
     :param str phase_name: Phase whose cost comparison is described.
     :param str | None advisory: A cheaper configuration, if one was found.
-    :param bool available: Whether the winner agrees with the display config and its retained groups are readable.
+    :param bool available: Whether the winner matches the config and its groups are readable.
     :return CostAdvisoryStatus: Whether cost advice was configured, available, or found.
     """
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
@@ -529,17 +488,12 @@ def phase_winner_view(
 ) -> PhaseWinnerView:
     """Describe a winner with the advice and rerun counts its phase's retained trials give.
 
-    Advice is judged over the population that selected the winner: its recorded repeat groups
-    and its first ``completion.finished_trials`` finished trials. Cost and edge advice need
-    ``experiment`` to be the producing config and are ``unavailable`` otherwise.
-
     :param Experiment experiment: Display config locating the phase's trials.
-    :param Winner winner: The winner, from its file or the engine's report.
+    :param Winner winner: The winner to describe.
     :param str phase_name: Phase the winner is exposed under.
-    :param bool config_matches: Whether ``experiment`` agrees with the producing config.
+    :param bool config_matches: Whether ``experiment`` is the producing config.
     :param ValidatedLedger ledger: Ledger the phase's trials are read from.
-    :param Mapping[str, Sequence[optuna.Study]] | None captured: Studies this read already
-        captured, by phase.
+    :param Mapping[str, Sequence[optuna.Study]] | None captured: Captured studies by phase.
     :raises RuntimeError: The winner carries no confound verdicts.
     :return PhaseWinnerView: The view, without generation identity.
     """
@@ -636,10 +590,8 @@ def _winner_ranked_groups(
     """Rebuild the repeat groups that selected a winner from the phase's retained trials.
 
     :param Winner winner: Winner carrying its confound block and repeats record.
-    :param Sequence[optuna.trial.FrozenTrial] | None retained: The phase's trials, or ``None``
-        when they could not be read.
-    :return tuple[RankedGroup, list[RankedGroup]] | None: The winner's group and every
-        recorded group, or ``None`` when unavailable.
+    :param Sequence[optuna.trial.FrozenTrial] | None retained: The phase's trials, if readable.
+    :return tuple[RankedGroup, list[RankedGroup]] | None: The winner's group and every group.
     """
     if winner.repeats is None or winner.confound is None or retained is None:
         return None
@@ -669,14 +621,13 @@ def _winner_ranked_groups(
 
 
 class GenerationSelection(typing.NamedTuple):
-    """Both pointers, read once, and the generations a read represents from them."""
+    """Both pointers, read once, and the generations a read represents."""
 
-    #: The current-generation pointer's id, when it names a safe id.
+    #: ``None`` unless the pointer names a safe id.
     current_id: str | None
-    #: The current generation when its namespace exists and the publication is usable, else
-    #: the published one.
+    #: The current generation if its namespace exists and publication is usable, else published.
     latest_id: str | None
-    #: The pinned generation, the latest one for a latest read, else the published one.
+    #: The pinned generation, else the latest for a latest read, else the published one.
     represented_id: str | None
     publication: PublicationPointer
 
@@ -721,43 +672,13 @@ def read_status(
 ) -> EngineStatus:
     """Read path-free progress and represented-result status for one experiment.
 
-    Resolve current and last-success pointers once. Published facts use that capture;
-    pinned unpublished generations use their own files. Generation fields mean:
-
-    - ``current_generation_id``: mutable pointer to the most recently claimed generation.
-    - ``published_generation_id``: validated last-success pointer.
-    - ``represented_generation_id``: pinned id, or published id by default.
-    - ``is_published``: non-null represented id equals the published id.
-    - ``publication_integrity``: ``ok``, ``absent``, ``failed``, or ``permission_denied``.
-      Failed validation exposes no published winner; denial does not imply corruption.
-
-    Progress ``phases`` use ``experiment``. Metric labels, ``result_phase_plan``, winner
-    and summary presence use the represented generation. Missing result semantics fall
-    back to ``experiment``; ``result_context`` names the source. Semantic fingerprints
-    determine ``published_config_matches_current`` against the producing phase prefix,
-    or ``None`` if no fingerprint exists. Appended phases do not change that agreement.
-
-    ``generation_trials`` counts the attempts launched by ``trial_generation_id`` when given,
-    else the pinned generation, else the current generation. Cumulative counts describe the
-    addressed study. Counts and ``running_attempts`` share one storage capture.
-    Absent studies have zero counts; unreadable storage sets ``trial_data_available=False``
-    and ``running_attempts=None``. ``published_study_unavailable`` marks missing/replaced
-    trial identities or incomplete history when readable, otherwise incomplete inspection.
-    Confirmed missing history blocks execution but permits skipped-phase winner loading;
-    incomplete inspection may require MCP recovery. Artifact integrity is independent.
-
     :param Experiment experiment: Experiment whose artifacts and trials are inspected.
-    :param str | None generation_id: Pin represented artifacts and generation counts,
-        leaving pointer identities unchanged.
-    :param str | None trial_generation_id: Generation whose trials ``generation_trials``
-        counts instead of the represented one.
-    :param ValidatedLedger | None ledger: Handle the caller already validated for ``experiment``,
-        so one command validates once; validated here when omitted.
+    :param str | None generation_id: Generation to represent, leaving pointer identities unchanged.
+    :param str | None trial_generation_id: Generation whose trials ``generation_trials`` counts.
+    :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
     :raises ArtifactRootConflictError: The root is unreadable or has different ownership.
-    :raises ValueError: ``generation_id`` or ``trial_generation_id`` is not a safe
-        generation name.
-    :return EngineStatus: Identities, integrity, result semantics, progress and artifact
-        presence. Path-free ``publication_error`` appears only for failed or denied validation.
+    :raises ValueError: ``generation_id`` or ``trial_generation_id`` is not a safe name.
+    :return EngineStatus: The status payload.
     """
     return _read_status(
         experiment,
@@ -777,18 +698,14 @@ def read_result(
 ) -> tuple[EngineStatus, list[PhaseWinnerView]]:
     """Read status and the represented generation's winners from one pointer resolution.
 
-    :param Experiment experiment: Parsed experiment config whose phases are inspected.
-    :param str | None generation_id: Optional generation to represent.
-    :param Experiment | None comparison_experiment: Current config, used only for the drift
-        verdicts; ``experiment`` is then the config that produced ``generation_id``.
-    :param ValidatedLedger | None ledger: Handle the caller already validated for ``experiment``,
-        or ``None``.
-    :raises ArtifactRootConflictError: If the artifact root cannot be read or
-        is bound to a different storage ledger or experiment.
-    :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unavailable or invalid.
-    :raises ValueError: If ``generation_id`` is not safe.
-    :return tuple[EngineStatus, list[PhaseWinnerView]]: Status and the usable winners of the
-        result's phase plan, in plan order.
+    :param Experiment experiment: Experiment whose phases are inspected.
+    :param str | None generation_id: Generation to represent.
+    :param Experiment | None comparison_experiment: Current config for the drift verdicts.
+    :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
+    :raises ArtifactRootConflictError: The root is unreadable or bound to another owner.
+    :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
+    :raises ValueError: ``generation_id`` is not a safe name.
+    :return tuple[EngineStatus, list[PhaseWinnerView]]: Status and the usable winners in plan order.
     """
     ledger = validate_ledger(experiment) if ledger is None else ledger
     status, publication, _studies, _pending, every = _read_status(
@@ -827,23 +744,17 @@ def _read_status(
 ]:
     """Build the :func:`read_status` payload and return the resolution behind it.
 
-    :param Experiment experiment: Parsed experiment config whose phases are inspected.
-    :param str | None generation_id: Optional generation to represent.
-    :param str | None trial_generation_id: Optional generation whose trials
-        ``generation_trials`` counts instead of the represented one.
-    :param Experiment | None comparison_experiment: Optional current config, used only for
-        the drift verdicts.
-    :param bool latest: Represent the captured current generation when its namespace exists.
-    :param ValidatedLedger | None ledger: Handle the caller already validated for ``experiment``,
-        so one command validates once; validated here when omitted.
-    :raises ArtifactRootConflictError: If the artifact root cannot be read or
-        is bound to a different storage ledger or experiment.
-    :raises ValueError: If ``generation_id`` or ``trial_generation_id`` is not a safe
-        generation name.
+    :param Experiment experiment: Experiment whose phases are inspected.
+    :param str | None generation_id: Generation to represent.
+    :param str | None trial_generation_id: Generation whose trials ``generation_trials`` counts.
+    :param Experiment | None comparison_experiment: Current config for the drift verdicts.
+    :param bool latest: Represent the current generation when its namespace exists.
+    :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
+    :raises ArtifactRootConflictError: The root is unreadable or bound to another owner.
+    :raises ValueError: ``generation_id`` or ``trial_generation_id`` is not a safe name.
     :return tuple[EngineStatus, PublicationPointer, dict[str, optuna.Study], dict[str, PhaseRefusal], dict[str, tuple[optuna.Study, ...]]]:
-        The status payload, its pointer resolution, the study each phase's counts were read
-        from (:func:`~phasesweep.engine.preview.replay_study_names`), any pending re-read or refusal
-        (:func:`_pending_study_notices`), and every study captured for those phases.
+        The status, its pointer resolution, the addressed study per phase, pending notices and
+        every captured study.
     """
     ledger = validate_ledger(experiment) if ledger is None else ledger
     selection = _read_generation_selection(experiment, generation_id=generation_id, latest=latest)
@@ -862,8 +773,6 @@ def _read_status(
         represented_generation_id is not None
         and represented_generation_id == published_generation_id
     )
-    # A published represented generation is exactly the validated one, so its
-    # facts come from what validation read and nothing below rereads it.
     published = publication.validated
     validated = published if is_published else None
 
@@ -874,9 +783,7 @@ def _read_status(
     )
     parent_overrides = _latest_parent_overrides(experiment, publication, selection.latest_id)
     latest_names = addressed_study_names(experiment, parent_overrides)
-    # Captured after the pointer is resolved: a publication tells its trials
-    # before it moves the pointer, so this capture holds every trial the
-    # pointer's generation published.
+    # Captured after the pointer resolves, so it holds every trial that generation published.
     phase_stats = read_trial_stats(ledger, published_trials, latest_names)
     every = {name: stats.studies for name, stats in phase_stats.items()}
     study_names, unresolved = replay_study_names(experiment, every, parent_overrides)
@@ -903,7 +810,6 @@ def _read_status(
         summary_present = True
         winners_present = set(validated.winners)
         result_phase_plan = [phase.name for phase in validated.phase_plan]
-        # Validation proved the block equal to the snapshot metric's semantics payload.
         metric_payload = {
             "name": json_text(validated.metric, "name"),
             "goal": json_text(validated.metric, "goal"),
@@ -954,7 +860,7 @@ def _read_status(
     stored_fingerprint = (
         None if summary_payload is None else summary_payload.get("config_fingerprint")
     )
-    # The comparison config only judges drift; everything above describes ``experiment``'s result.
+    # The comparison config only judges drift.
     published_config_matches_current = _recorded_config_matches(
         comparison_experiment or experiment, stored_fingerprint, phase_count=len(result_phase_plan)
     )
@@ -1018,8 +924,6 @@ def _read_status(
 def _unsettled_trial_count(phase_studies: Iterable[Sequence[optuna.Study]]) -> int:
     """Count trials that a rerun would settle, including those in other reading studies.
 
-    Adoption never copies RUNNING rows. Recovery inspects every study of each configured phase.
-
     :param Iterable[Sequence[optuna.Study]] phase_studies: All available studies per phase.
     :return int: Number of trials still recorded RUNNING.
     """
@@ -1032,7 +936,7 @@ def _unsettled_trial_count(phase_studies: Iterable[Sequence[optuna.Study]]) -> i
 
 @dataclass(frozen=True)
 class _RecordedOverrides:
-    """A winner file's composed overrides, all a phase's study address needs from it."""
+    """A winner file's composed overrides."""
 
     effective_overrides: Mapping[str, JsonValue]
 
@@ -1042,9 +946,9 @@ def _latest_parent_overrides(
 ) -> dict[str, _RecordedOverrides]:
     """Read each phase's latest winner's overrides, falling back to the published winner's.
 
-    :param Experiment experiment: The experiment whose phases are addressed.
-    :param PublicationPointer publication: The read's one publication resolution.
-    :param str | None latest_id: :attr:`GenerationSelection.latest_id` of the same read.
+    :param Experiment experiment: Experiment whose phases are addressed.
+    :param PublicationPointer publication: The read's publication resolution.
+    :param str | None latest_id: The latest generation id.
     :return dict[str, _RecordedOverrides]: Effective overrides by phase for the winners present.
     """
     validated = publication.validated
@@ -1066,21 +970,18 @@ def _latest_parent_overrides(
 
 @dataclass(frozen=True)
 class RepeatGroupView:
-    """Statistics over current completed members of one repeat configuration.
-
-    ``n`` counts finite measured values, including infeasible ones. Missing,
-    failed, interrupted and replaced attempts do not contribute. ``aggregate``
-    is present only when the full group is eligible under the current config;
-    ``sd`` needs at least two measurements. ``winner`` names the represented phase winner.
-    """
+    """Statistics over current completed members of one repeat configuration."""
 
     group: int
     params: JsonObject
+    #: Finite measured values, including infeasible ones.
     n: int
     expected: int
     reduce: ReduceName
+    #: ``None`` unless the full group is eligible under the current config.
     aggregate: float | None
     mean: float | None
+    #: ``None`` below two measurements.
     sd: float | None
     min: float | None
     max: float | None
@@ -1092,40 +993,27 @@ class RepeatGroupView:
 
 @dataclass(frozen=True)
 class TrialTable:
-    """One phase's trials as table rows, in trial-number order.
-
-    ``columns`` lists the keys every row carries, in display order: ``trial``,
-    ``state``, ``value``, ``params``, ``duration_s``, ``trial_dir`` (the trial directory the
-    trial recorded, ``None`` when it recorded none), then ``repeat_group`` for a
-    repeats phase, ``rerun_of`` once any trial is a rerun, one ``observed:<name>``
-    per report-only value any trial recorded, an optional ``reason`` when any
-    trial has a recorded cause, and ``winner``. ``state`` is the Optuna state, except that a
-    COMPLETE trial that violated a constraint or a metric bound reads
-    ``INFEASIBLE``. ``winner`` is ``*`` on the trials the represented phase's
-    winner stands on and empty elsewhere. ``finished`` is how many rows count toward the
-    phase's ``n_trials``, and ``uncounted`` pairs each state of the rows that do not with its
-    row count, in :data:`~phasesweep.engine.state.TRIAL_STATE_NAMES` order. ``INTERRUPTED``
-    counts only the interrupted trials no rerun names yet
-    (:func:`~phasesweep.engine.state._unreplaced_attempts`).
-    """
+    """One phase's trials as table rows, in trial-number order."""
 
     phase: str
     #: ``False`` when the phase's trials could not be read; the rows are then empty.
     available: bool
+    #: Keys every row carries, in display order.
     columns: tuple[str, ...]
+    #: ``state`` is ``INFEASIBLE`` for a COMPLETE trial violating a constraint or metric bound.
     rows: tuple[JsonObject, ...]
+    #: Rows counting toward the phase's ``n_trials``.
     finished: int
+    #: ``(state, count)`` of uncounted rows; ``INTERRUPTED`` counts only trials no rerun names.
     uncounted: tuple[tuple[str, int], ...]
     groups: tuple[RepeatGroupView, ...] = ()
     #: Why the phase refuses a run or waits to re-read its kept evidence.
     refusal: PhaseRefusal | None = None
-    #: Each search-space growth the study recorded: the draw position it took effect at and the
-    #: values it added (:func:`phasesweep.engine.growth.recorded_growth`).
+    #: ``(draw position, values added)`` per recorded search-space growth.
     growth: tuple[tuple[int, str], ...] = ()
-    #: Finished trials whose directory is gone, which rank by their recorded values.
+    #: Finished trials whose directory is gone.
     pruned: tuple[int, ...] = ()
     checkpoint_warnings: tuple[str, ...] = ()
-    #: The rows that reran an interrupted trial, the winner's marks deciding ``winner``.
     reruns: InterruptedReruns = InterruptedReruns()
 
 
@@ -1134,17 +1022,15 @@ class TrialTables:
     """Every configured phase's trial table, from one generation-pointer capture."""
 
     experiment: str
-    #: Last validated publication, independent of each displayed winner's generation.
+    #: Independent of each displayed winner's generation.
     published_generation_id: str | None
     publication_integrity: PublicationState
-    #: Validation diagnostic beside a ``failed`` or ``permission_denied`` integrity.
+    #: Diagnostic beside a ``failed`` or ``permission_denied`` integrity.
     publication_error: str | None
     phases: tuple[TrialTable, ...]
     represented_generation_id: str | None = None
     winner_generations: dict[str, tuple[str, bool]] = field(default_factory=dict)
-    #: Generations among :attr:`winner_generations` whose recorded config does not match the
-    #: current one, as ``show-winners`` judges them (``config_matches_current``): their marks
-    #: stand on that config's reading of the trials, not on the rows' current states.
+    #: Winner generations whose recorded config no longer matches the current one.
     historical_generations: frozenset[str] = frozenset()
     #: RUNNING trials in every study of the configured phases.
     unsettled_trials: int = 0
@@ -1159,9 +1045,9 @@ def _cli_phase_payloads(
     """Add winner paths to the captured phase status for CLI inspection.
 
     :param Experiment experiment: Experiment supplying artifact paths.
-    :param Sequence[JsonObject] phases: Path-free phase payloads from the shared read.
+    :param Sequence[JsonObject] phases: Path-free phase payloads.
     :param str | None represented_generation_id: Generation whose winner paths appear.
-    :param str | None published_generation_id: Validated publication for per-phase labels.
+    :param str | None published_generation_id: Validated publication, for per-phase labels.
     :return list[JsonObject]: CLI phase payloads with name and winner path fields.
     """
     cli_phases: list[JsonObject] = []
@@ -1181,7 +1067,6 @@ def _cli_phase_payloads(
                 **{
                     key: value
                     for key, value in phase.items()
-                    # The CLI prints a pending re-read as the phase's refusal, with values.
                     if key not in {"phase", "winner_present", "running_attempts", "reread_pending"}
                 },
                 "winner": None if winner_path is None else str(winner_path),
@@ -1202,19 +1087,13 @@ def experiment_status(
 ) -> JsonObject:
     """Inspect study progress and phase winners without creating or modifying state.
 
-    By default each phase uses its latest usable winner, falling back to the validated
-    publication. Per-phase generation, publication and config-match labels identify
-    that choice. An explicit generation pin reads only that generation. Corrupt
-    publications expose diagnostics and counts without winner paths.
-
-    :param Experiment experiment: Parsed experiment config to inspect.
-    :param str | None generation_id: Optional generation pin, disabling published fallback.
-    :param ValidatedLedger | None ledger: Handle the caller already validated for ``experiment``,
-        so one command validates once; validated here when omitted.
+    :param Experiment experiment: Experiment to inspect.
+    :param str | None generation_id: Generation pin, disabling the published fallback.
+    :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
     :raises StudyStorageUnavailableError: No study has started at the configured root.
     :raises ArtifactRootConflictError: The root belongs to another ledger or experiment.
     :raises StudySchemaMismatchError: The stored study format is unsupported.
-    :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unavailable or invalid.
+    :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
     :return JsonObject: Paths, pointer identities, integrity, phase counts and labeled winners.
     """
     payload, _studies, _pending, _unsettled = _experiment_status(
@@ -1225,13 +1104,13 @@ def experiment_status(
 
 @dataclass(frozen=True)
 class StatusInspection:
-    """What ``status`` prints, all from one pointer capture: the payload and each phase's refusal."""
+    """What ``status`` prints, all from one pointer capture."""
 
     payload: JsonObject
     refusals: dict[str, PhaseRefusal]
-    #: The study each phase's counts and refusal were read from, by phase name.
+    #: The study each phase's counts and refusal were read from.
     studies: dict[str, optuna.Study]
-    #: Finished trials whose directory is gone, by phase name, for phases that have any.
+    #: Finished trials whose directory is gone, for phases that have any.
     pruned: dict[str, tuple[int, ...]]
     #: RUNNING trials in every study of the configured phases.
     unsettled_trials: int
@@ -1240,22 +1119,16 @@ class StatusInspection:
 def inspect_status(
     experiment: Experiment, ledger: ValidatedLedger, *, run_active: bool = False
 ) -> StatusInspection:
-    """Read :func:`experiment_status` and the refusal a run would meet at each phase, at once.
+    """Read the status payload and the refusal a run would meet at each phase, at once.
 
-    The refusals judge the studies the latest winners the payload shows address, from the same
-    pointer resolution, so a generation claimed during the command cannot split the two.
-    Plain status reports refusals only for persistent experiments.
-
-    :param Experiment experiment: Parsed experiment config to inspect.
-    :param ValidatedLedger ledger: Handle the caller validated for ``experiment``.
-    :param bool run_active: A run may hold the experiment's locks, so the current generation is
-        live and its summary run owes MLflow nothing yet, defaults to False.
+    :param Experiment experiment: Experiment to inspect.
+    :param ValidatedLedger ledger: Ledger already validated for ``experiment``.
+    :param bool run_active: A run may be active, so the current generation is live.
     :raises StudyStorageUnavailableError: No study has started at the configured root.
     :raises ArtifactRootConflictError: The root belongs to another ledger or experiment.
     :raises StudySchemaMismatchError: The stored study format is unsupported.
-    :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unavailable or invalid.
-    :return StatusInspection: The status payload, the refusals by phase name, the study each
-        phase was read from, and the trials whose directory is gone.
+    :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
+    :return StatusInspection: The payload, refusals, addressed studies and pruned trials.
     """
     payload, studies, pending, unsettled = _experiment_status(
         experiment, generation_id=None, ledger=ledger, run_active=run_active
@@ -1273,17 +1146,14 @@ def _experiment_status(
     ledger: ValidatedLedger | None,
     run_active: bool = False,
 ) -> tuple[JsonObject, dict[str, optuna.Study], dict[str, PhaseRefusal], int]:
-    """Build the :func:`experiment_status` payload and keep the studies it counted.
+    """Build the status payload and keep the studies it counted.
 
-    :param Experiment experiment: Parsed experiment config to inspect.
-    :param str | None generation_id: Optional generation pin, disabling published fallback.
-    :param ValidatedLedger | None ledger: Handle the caller already validated, or ``None``.
-    :param bool run_active: The current generation may be live, as :func:`inspect_status` takes
-        it, defaults to False.
-    :return tuple[JsonObject, dict[str, optuna.Study], dict[str, PhaseRefusal], int]: The payload, the study
-        each phase's counts were read from, by phase name, from the same pointer resolution,
-        the phases waiting to re-read kept attempts (:func:`_pending_study_notices`), and
-        the count of unsettled trials across configured phases.
+    :param Experiment experiment: Experiment to inspect.
+    :param str | None generation_id: Generation pin, disabling the published fallback.
+    :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
+    :param bool run_active: The current generation may be live.
+    :return tuple[JsonObject, dict[str, optuna.Study], dict[str, PhaseRefusal], int]: The payload,
+        the addressed study per phase, pending re-read notices and the unsettled trial count.
     """
     require_study(experiment)
     status, _, studies, pending, every = _read_status(
@@ -1326,8 +1196,7 @@ def _experiment_status(
     return json_object(payload), studies, pending, _unsettled_trial_count(every.values())
 
 
-#: Columns every trial table starts with, as ``(header, getter)`` pairs; a getter reads the
-#: trial and the config whose bounds judge it.
+#: ``(header, getter)`` pairs for the columns every trial table starts with.
 _CORE_TRIAL_COLUMNS: tuple[
     tuple[str, Callable[[optuna.trial.FrozenTrial, Experiment], JsonValue]], ...
 ] = (
@@ -1360,22 +1229,15 @@ def _trial_table(
 ) -> TrialTable:
     """Build one phase's table from its trials and the winner the publication holds for it.
 
-    A ``rerun_of`` column, naming the interrupted trial or failed grid cell each rerun
-    reran, appears once the phase holds a rerun. The phase's other studies tell which adopted
-    rows reran an interrupted trial where the study that launched them did.
-
-    :param Experiment experiment: Current metric and constraint eligibility bounds.
+    :param Experiment experiment: Experiment whose metric and constraint bounds judge the trials.
     :param Phase phase: The configured phase the trials belong to.
     :param Sequence[optuna.trial.FrozenTrial] trials: The phase study's trials.
     :param PhaseWinnerView | None winner: The published winner for the phase, if any.
     :param bool available: ``False`` when the trials could not be read, so ``trials`` is empty.
-    :param PhaseRefusal | None refusal: Why the phase refuses a run or waits to re-read its
-        kept evidence, defaults to none.
-    :param tuple[tuple[int, str], ...] growth: The search-space growths the study recorded,
-        defaults to none.
-    :param tuple[int, ...] pruned: Finished trials whose directory is gone, defaults to none.
-    :param Sequence[optuna.Study] studies: Every study of the phase from the same capture as
-        ``trials``, defaults to none.
+    :param PhaseRefusal | None refusal: Why the phase refuses a run or waits to re-read.
+    :param tuple[tuple[int, str], ...] growth: The search-space growths the study recorded.
+    :param tuple[int, ...] pruned: Finished trials whose directory is gone.
+    :param Sequence[optuna.Study] studies: Every study of the phase, from the same capture.
     :return TrialTable: The rows and the columns they carry.
     """
     axis = repeat_axis(phase.repeats, phase.sampler.type)
@@ -1419,7 +1281,6 @@ def _trial_table(
         row[_WINNER_COLUMN] = "*" if _stands_under_winner(trial, standing) else ""
         rows.append(row)
     states = [_trial_run_state(trial) for trial in trials]
-    # An interrupted trial a rerun names is settled; only one still waiting for its rerun is pending.
     states_counted = Counter(states)
     states_counted["INTERRUPTED"] = len(_unreplaced_attempts(trials, interrupted=True))
     return TrialTable(
@@ -1450,10 +1311,10 @@ def _repeat_group_views(
 ) -> tuple[RepeatGroupView, ...]:
     """Summarize every represented configuration using the trial table's group labels.
 
-    :param Experiment experiment: Current selection bounds.
-    :param Phase phase: Configured repeat axis and reducer.
-    :param Sequence[optuna.trial.FrozenTrial] trials: The same capture as the member rows.
-    :param Sequence[JsonObject] rows: Member rows carrying group and published-winner labels.
+    :param Experiment experiment: Experiment whose selection bounds apply.
+    :param Phase phase: Phase with the repeat axis and reducer.
+    :param Sequence[optuna.trial.FrozenTrial] trials: The phase's trials.
+    :param Sequence[JsonObject] rows: Member rows carrying group and winner labels.
     :return tuple[RepeatGroupView, ...]: Groups in ascending label order, empty without repeats.
     """
     axis = repeat_axis(phase.repeats, phase.sampler.type)
@@ -1466,8 +1327,7 @@ def _repeat_group_views(
     marked = {row["trial"] for row in rows if row["winner"] == "*"}
     members: dict[int, list[optuna.trial.FrozenTrial]] = {}
     params: dict[int, JsonObject] = {}
-    # Every labelled trial opens its group's entry, so a group whose members were all
-    # replaced or interrupted still gets a view; only the standing members are measured.
+    # A group with no standing members still gets a view; only standing members are measured.
     for trial in trials:
         label = labels.get(trial.number)
         if label is None:
@@ -1518,10 +1378,10 @@ def _repeat_group_views(
 def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialTables:
     """Read every configured phase's trial table, marking the represented winners, writing nothing.
 
-    :param Experiment experiment: Parsed experiment config whose phases are read.
+    :param Experiment experiment: Experiment whose phases are read.
     :param bool latest: Mark each phase's latest winner instead of the published one.
-    :raises ArtifactRootConflictError: The artifact root cannot be read or is bound to another ledger.
-    :raises StudySchemaMismatchError: A phase's study is populated under an unsupported schema.
+    :raises ArtifactRootConflictError: The root is unreadable or bound to another ledger.
+    :raises StudySchemaMismatchError: A phase's study uses an unsupported schema.
     :return TrialTables: One table per configured phase, in declaration order.
     """
     ledger = validate_ledger(experiment)
