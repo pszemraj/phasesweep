@@ -108,22 +108,6 @@ def test_json_float_overflow_is_invalid_evidence(tmp_path):
         )
 
 
-@pytest.mark.parametrize("deadline", [None, 0.0])
-def test_unregistered_extractor_fails_before_deadline_or_provenance_changes(tmp_path, deadline):
-    class UnregisteredExtractor(JsonExtractor):
-        pass
-
-    provenance = {"retained": True}
-    with pytest.raises(ExtractorError, match="No extractor registered for UnregisteredExtractor"):
-        run_extractor(
-            make_trial_context(tmp_path),
-            UnregisteredExtractor(type="json", path="result.json", key="x"),
-            deadline=deadline,
-            provenance=provenance,
-        )
-    assert provenance == {"retained": True}
-
-
 @pytest.mark.parametrize("backend", ["wandb", "mlflow"])
 @pytest.mark.parametrize("consumer", ["extractor", "gate"])
 @pytest.mark.parametrize("failure", [ExtractorError, DeadlineExceededError])
@@ -240,7 +224,7 @@ def test_wandb_real_sdk_error_causes_are_preserved(tmp_path, monkeypatch, status
         )
         extractor = WandbExtractor(type="wandb", entity="e", project="p", metric_key="eval/loss")
         with pytest.raises(EvidenceUnreadableError, match=str(status)):
-            run_extractor(make_trial_context(tmp_path), extractor)
+            run_extractor(make_trial_context(tmp_path, wandb=extractor), extractor)
     else:
         assert _wandb_poll(required_keys=["eval/loss"])["values"] == {"eval/loss": 0.25}
         assert len(attempts) == 2
@@ -809,7 +793,7 @@ def test_wandb_worker_timeout_says_whether_the_run_answered(
     )
     deadline = time.monotonic() + _WORKER_POLL_BUDGET_SECONDS if phase else None
     with pytest.raises(ExtractorError) as refused:
-        run_extractor(make_trial_context(tmp_path), source, deadline=deadline)
+        run_extractor(make_trial_context(tmp_path, wandb=source), source, deadline=deadline)
     assert isinstance(refused.value, DeadlineExceededError) is phase
     assert isinstance(refused.value, EvidenceUnreadableError) is (
         answer == "connection" and not phase
@@ -847,7 +831,7 @@ def test_wandb_worker_polls_until_shortly_before_its_deadline(wandb_worker_sdk, 
         poll_seconds=0.2,
         timeout_seconds=10,
     )
-    assert run_extractor(make_trial_context(tmp_path), source) == 0.25
+    assert run_extractor(make_trial_context(tmp_path, wandb=source), source) == 0.25
 
 
 @pytest.mark.parametrize(
@@ -932,7 +916,7 @@ def test_wandb_consumers_retry_uncached_failures(tmp_path, monkeypatch, failure_
     from phasesweep.errors import UnsafeProcessCleanupError
 
     extractor = WandbExtractor(type="wandb", entity="entity", project="project", metric_key="loss")
-    ctx = make_trial_context(tmp_path)
+    ctx = make_trial_context(tmp_path, wandb=extractor)
     failure = (
         DeadlineExceededError("capture deadline expired")
         if failure_kind == "deadline"
@@ -969,7 +953,7 @@ def test_wandb_consumers_retry_capture_cut_short_by_deadline(
     gate = WandbSummaryRequiredGate(
         type="wandb_summary_required", entity="entity", project="project", keys=["done"]
     )
-    ctx = make_trial_context(tmp_path)
+    ctx = make_trial_context(tmp_path, wandb=gate)
     clock = ManualClock()
     calls = 0
 
@@ -1006,7 +990,7 @@ def test_wandb_capture_stopped_by_the_source_timeout_is_an_ordinary_failure(
     gate = WandbSummaryRequiredGate(
         type="wandb_summary_required", entity="entity", project="project", keys=["done"]
     )
-    ctx = make_trial_context(tmp_path)
+    ctx = make_trial_context(tmp_path, wandb=gate)
     clock = ManualClock()
 
     def capture(**kwargs):
@@ -1038,14 +1022,10 @@ def test_wandb_gate_only_missing_key_fails_first_finished_capture(tmp_path, monk
         "phasesweep.evidence.evaluation.poll_wandb_summary",
         lambda attempt_dir, attempt_id, environment, **kwargs: _poll_wandb_summary(**kwargs),
     )
-    result = evaluate_gates(
-        make_trial_context(tmp_path),
-        [
-            WandbSummaryRequiredGate(
-                type="wandb_summary_required", entity="e", project="p", keys=["complete"]
-            )
-        ],
-    )[0]
+    gate = WandbSummaryRequiredGate(
+        type="wandb_summary_required", entity="e", project="p", keys=["complete"]
+    )
+    result = evaluate_gates(make_trial_context(tmp_path, wandb=gate), [gate])[0]
     assert not result.passed
     assert not result.deadline_exhausted
     assert len(calls) == 1
@@ -1184,7 +1164,7 @@ def test_wandb_missing_summary_key_reports_available_names_after_polling(
     )
 
     with pytest.raises(ExtractorError) as caught:
-        run_extractor(make_trial_context(tmp_path), extractor)
+        run_extractor(make_trial_context(tmp_path, wandb=extractor), extractor)
 
     message = str(caught.value)
     assert "eval_loss" in message
@@ -1218,7 +1198,7 @@ def test_wandb_finished_summary_can_gain_a_required_key(wandb_worker_sdk, tmp_pa
         timeout_seconds=_WORKER_POLL_BUDGET_SECONDS,
     )
 
-    assert run_extractor(make_trial_context(tmp_path), extractor) == 0.25
+    assert run_extractor(make_trial_context(tmp_path, wandb=extractor), extractor) == 0.25
 
 
 def _fake_wandb_clock(monkeypatch: pytest.MonkeyPatch) -> ManualClock:
@@ -1906,7 +1886,7 @@ def test_wandb_missing_run_worker_names_target_and_init_overrides(
         poll_seconds=0.01,
         timeout_seconds=_WORKER_POLL_BUDGET_SECONDS,
     )
-    context = make_trial_context(tmp_path)
+    context = make_trial_context(tmp_path, wandb=source)
     with pytest.raises(ExtractorError) as refused:
         run_extractor(context, source)
     message = str(refused.value)

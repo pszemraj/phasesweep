@@ -841,7 +841,7 @@ def test_an_earlier_run_that_scored_the_objective_is_named_and_read_for_its_posi
     monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", locate)
     extractor = WandbExtractor(type="wandb", entity="e", project="new", metric_key="x")
     ctx = replace(
-        make_trial_context(tmp_path),
+        make_trial_context(tmp_path, wandb=extractor),
         attempt_dir=tmp_path / "attempts" / "attempt-test",
         earlier_attempts=(("generation-old", "earlier-attempt"),),
     )

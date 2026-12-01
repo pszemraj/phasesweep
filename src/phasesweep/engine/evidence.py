@@ -49,11 +49,10 @@ from phasesweep.errors import (
 from phasesweep.evidence.baseline import read_evidence_baseline
 from phasesweep.evidence.evaluation import (
     TrialPathError,
-    attempt_file,
     extractor_config_fingerprint,
     resolve_evidence_file,
+    retained_evidence_digests,
     retained_evidence_dir,
-    retained_evidence_file,
     trial_file,
 )
 from phasesweep.evidence.mlflow import compile_query as compile_mlflow_query
@@ -216,10 +215,7 @@ def _preserve_shared_measurements(
     """
     for measurement in measurements:
         attempt_dir = _attempt_dir(trial_dir.parent, measurement.attempt_id)
-        if (
-            retained_evidence_file(attempt_dir, measurement.path, digest=measurement.digest)
-            is not None
-        ):
+        if measurement.digest in retained_evidence_digests(attempt_dir, measurement.path):
             continue
         try:
             original = trial_file(trial_dir, attempt_dir, measurement.path)
@@ -231,8 +227,10 @@ def _preserve_shared_measurements(
         staged = None
         with source:
             directory = retained_evidence_dir(attempt_dir, measurement.path)
-            destination = attempt_file(
-                attempt_dir, (directory / measurement.digest).relative_to(attempt_dir)
+            destination = trial_file(
+                attempt_dir,
+                attempt_dir,
+                (directory / measurement.digest).relative_to(attempt_dir),
             )
             directory.mkdir(parents=True, exist_ok=True)
             prefix = f".capture-{measurement.digest}-"
@@ -534,7 +532,7 @@ def _verify_trainer_input_evidence(
         )
 
     try:
-        input_path = attempt_file(trial_dir, filename)
+        input_path = trial_file(trial_dir, trial_dir, filename)
     except TrialPathError as exc:
         raise TrialEvidenceMissingError(
             f"{subject} recorded trainer input {filename!r}, but {exc}"

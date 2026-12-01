@@ -61,7 +61,6 @@ from phasesweep.evidence.baseline import read_paths
 from phasesweep.evidence.evaluation import (
     TrialPathError,
     retained_evidence_digests,
-    retained_evidence_file,
     trial_file,
 )
 from phasesweep.runtime.files import file_sha256, fsync_directory
@@ -491,7 +490,7 @@ def _retain_results(experiment: Experiment, phase: Phase, entry: PruneEntry) -> 
             entry.last_measured, relative, digest, source.stat().st_size
         )
         _preserve_shared_measurements(entry.path, [measurement])
-        if retained_evidence_file(attempt_dir, relative, digest=digest) is None:
+        if digest not in retained_evidence_digests(attempt_dir, relative):
             raise PruneRefusedError(
                 f"{source} changed while prune copied it, so trial {entry.trial}'s directory "
                 "was kept.",

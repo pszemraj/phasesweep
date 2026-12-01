@@ -64,7 +64,14 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import _recorded_outcome_sequence
 from phasesweep.engine.trial import EnvironmentIdentity, ExecutedTrial
 from phasesweep.evidence.evaluation import TrialContext
-from phasesweep.evidence.models import JsonEnvelopeExtractor, JsonExtractor, LogRegexExtractor
+from phasesweep.evidence.models import (
+    JsonEnvelopeExtractor,
+    JsonExtractor,
+    LogRegexExtractor,
+    WandbExtractor,
+    WandbQuery,
+    WandbSummaryRequiredGate,
+)
 from phasesweep.formats import (
     CONFOUND_SCHEMA_VERSION,
     EVIDENCE_PROVENANCE_SCHEMA_VERSION,
@@ -1471,9 +1478,22 @@ def make_trial_context(
     phase: str = "p",
     trial_id: int = 0,
     run_name: str | None = None,
+    wandb: WandbExtractor | WandbSummaryRequiredGate | None = None,
 ) -> TrialContext:
-    """Build a minimal extractor trial context for unit tests."""
+    """Build a minimal extractor trial context for unit tests.
+
+    A ``wandb`` consumer gets the query a phase with that one W&B consumer compiles.
+    """
+    query = None
+    if isinstance(wandb, WandbExtractor):
+        merged = (wandb.metric_key,) if wandb.merge_attempts else ()
+        query = WandbQuery(
+            wandb, (wandb.metric_key,), (), objective_key=wandb.metric_key, merged_keys=merged
+        )
+    elif wandb is not None:
+        query = WandbQuery(wandb, (), tuple(sorted(set(wandb.keys))))
     return TrialContext(
+        wandb_query=query,
         experiment=experiment,
         phase=phase,
         trial_id=trial_id,

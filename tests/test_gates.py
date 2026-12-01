@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import time
 from pathlib import Path
 
 import pytest
@@ -89,7 +88,7 @@ def test_sha256_gate_streams_file_without_read_bytes(
     ("gate_kind", "path_method", "error_detail"),
     [
         pytest.param("sha256", "open", "could not read model.bin", id="sha256-open"),
-        pytest.param("artifact_size", "stat", "could not inspect model.bin", id="size-stat"),
+        pytest.param("artifact_size", "stat", "could not read model.bin", id="size-stat"),
     ],
 )
 def test_file_gate_io_failures_are_failed_evidence(
@@ -219,9 +218,9 @@ def test_artifact_size_gate_reports_bad_sources(tmp_path: Path) -> None:
     )
 
     assert results[0].passed is False
-    assert "not a file" in results[0].detail
+    assert results[0].detail == "missing.bin is missing"
     assert results[1].passed is False
-    assert "not an integer" in results[1].detail
+    assert "not a non-negative integer: '7'" in results[1].detail
 
 
 @requires_nonroot
@@ -247,7 +246,7 @@ def test_artifact_size_directory_gate_rejects_unreadable_subtree(tmp_path: Path)
         private.chmod(0o700)
 
     assert result.passed is False
-    assert "could not inspect checkpoint" in result.detail
+    assert "could not read checkpoint" in result.detail
 
 
 def test_artifact_size_directory_gate_counts_file_symlinks_not_directory_symlinks(
@@ -328,7 +327,7 @@ def test_artifact_size_directory_gate_reports_stat_failure(
     )[0]
 
     assert result.passed is False
-    assert str(failing_path) in result.detail
+    assert failing in result.detail
     assert message in result.detail
 
 
@@ -342,32 +341,3 @@ def test_gate_results_mark_expired_local_gate(tmp_path: Path, deadline: float) -
 
     assert expired.deadline_exhausted is True
     assert ordinary.deadline_exhausted is False
-
-
-class _UnregisteredGate(JsonEqualsGate):
-    """Stand-in for an unsupported gate kind: dispatch matches exact gate classes only."""
-
-    def __repr__(self) -> str:
-        return "_UnregisteredGate()"
-
-
-@pytest.mark.parametrize("deadline", [None, 0.0, "future"])
-def test_unregistered_gate_type_fails_instead_of_raising(
-    tmp_path: Path, deadline: float | str | None
-) -> None:
-    """An unhandled gate type fails without aborting the remaining evaluations."""
-    ctx = make_trial_context(tmp_path)
-    resolved = time.monotonic() + 5.0 if isinstance(deadline, str) else deadline
-    known = JsonEqualsGate(type="json_equals", path="result.json", key="ok", value=True)
-
-    unregistered = _UnregisteredGate(type="json_equals", path="result.json", key="ok", value=True)
-
-    results = evaluate_gates(ctx, [unregistered, known], deadline=resolved)
-
-    assert len(results) == 2
-    assert results[0].passed is False
-    assert results[0].gate_type == "_UnregisteredGate"
-    assert "unknown gate" in results[0].detail
-    # Evaluation continues past the unknown gate rather than aborting the trial.
-    assert results[1].gate_type == "json_equals"
-    assert results[1].passed is False

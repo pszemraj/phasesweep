@@ -762,7 +762,7 @@ def test_the_missing_key_report_crosses_the_worker_with_its_wait(tmp_path, monke
     extractor = WandbExtractor(
         type="wandb", entity="e", project="p", metric_key=_KEY, poll_seconds=5, timeout_seconds=240
     )
-    ctx = make_trial_context(tmp_path)
+    ctx = make_trial_context(tmp_path, wandb=extractor)
     with pytest.raises(ExtractorError) as caught:
         run_extractor(ctx, extractor)
     assert type(caught.value) is ExtractorError
@@ -796,7 +796,7 @@ def test_a_deadline_verdict_cut_short_by_the_phase_is_an_interruption(
     monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", poll)
     extractor = WandbExtractor(type="wandb", entity="e", project="p", metric_key=_KEY)
     deadline = time.monotonic() + 10 if capped else None
-    context = make_trial_context(tmp_path)
+    context = make_trial_context(tmp_path, wandb=extractor)
     if verdict in {"earlier-run", "borrowed-key"} and not capped:
         assert run_extractor(context, extractor, deadline=deadline) == 0.5
         earlier = ["wandb:opener"] if verdict == "earlier-run" else []
@@ -825,7 +825,8 @@ def test_a_missing_run_names_the_project_the_attempt_logged_to(
     extractor = WandbExtractor(type="wandb", entity="e", project="configured", metric_key=_KEY)
     recorded = extractor.destination._replace(project="recorded")
     context = replace(
-        make_trial_context(tmp_path), baseline=EvidenceBaseline(False, {}, None, recorded)
+        make_trial_context(tmp_path, wandb=extractor),
+        baseline=EvidenceBaseline(False, {}, None, recorded),
     )
     with pytest.raises(ExtractorError) as caught:
         run_extractor(context, extractor)
