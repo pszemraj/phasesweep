@@ -204,7 +204,7 @@ def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> J
         return failure_payload(
             "internal_error",
             failure_stage,
-            f"Ask the operator to inspect {run_log_reference(run_id)}.",
+            _operator_remediation([OperatorAction.INSPECT_LOGS], run_id=run_id),
         )
     code: FailureCode = next(
         (code for error_type, code in _FAILURE_CODES if isinstance(error, error_type)),
@@ -473,8 +473,8 @@ def diagnose(
         snapshot_unavailable = failure_payload(
             "result_snapshot_unavailable",
             "cleanup",
-            "This run's results are unavailable. Ask the operator to inspect "
-            f"{run_log_reference(handle.run_id)}.",
+            "This run's results are unavailable. "
+            + _operator_remediation([OperatorAction.INSPECT_LOGS], run_id=handle.run_id),
         )
         return Diagnosis(_with_cause(snapshot_unavailable, persisted), recorded, False)
     # Other recorded diagnoses survive operator recovery; recovery_required says whether
