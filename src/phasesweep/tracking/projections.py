@@ -46,8 +46,7 @@ def _accepted_projection(
 ) -> Projection:
     """Freeze an accepted trial projection from its persisted values and attributes.
 
-    ``phasesweep.feasible`` is the verdict of the bounds of the reading the projection delivers;
-    PhaseSweep never reads it back, and every PhaseSweep read judges the recorded values afresh.
+    ``phasesweep.feasible`` is display only; PhaseSweep never reads it back.
 
     :param FrozenTrial trial: COMPLETE trial.
     :param Mapping[str, str] inherits: Native run of each parent winner the attempt inherited.

@@ -32,9 +32,8 @@ def readable_run_state(
     :param object status: MLflow status at capture.
     :param RunMode mode: Owner of the bound run.
     :param Mapping[str, str] tags: Native tags at capture, or their retained subset.
-    :param bool borrowed: The run may be a trainer-owned rerun's earlier run, read whatever its
-        status because the rerun's exit 0 says the trial's training is complete, defaults to
-        False.
+    :param bool borrowed: The run is a trainer-owned rerun's earlier run, read whatever its
+        status, defaults to False.
     :return bool: Whether MLflow permits reading evidence after successful local training.
     """
     return (
@@ -107,10 +106,8 @@ class MlflowQuery(TypedDict):
 class MlflowCapture(TypedDict):
     """Frozen native evidence captured from one finished run and the trial's earlier runs.
 
-    ``binding`` names the attempt's own run or, for a trainer-owned rerun that bound none, the
-    trial's newest earlier run. ``earlier_bindings`` names, oldest first, the other runs of the
-    earlier attempts that ran in the same trial directory, whose metric histories were merged
-    under the bound run's.
+    ``binding`` is the attempt's run, or the trial's newest earlier run for a trainer-owned
+    rerun that bound none; ``earlier_bindings`` are the other runs merged under it, oldest first.
     """
 
     kind: Literal["mlflow"]
