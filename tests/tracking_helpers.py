@@ -512,6 +512,21 @@ def killed_sweep(
     return experiment, uploads, [trial.user_attrs[ATTEMPT_ID_ATTR] for trial in trials]
 
 
+def _sent(uploads, attempts):
+    """Return the finish status of each upload to one of ``attempts``, in upload order."""
+    names = {f"attempt-{attempt}" for attempt in attempts}
+    return [request["finish"] for request in uploads if request["name"] in names]
+
+
+def _summaries(uploads):
+    """Return the generation and finish status of each summary-run upload, in upload order."""
+    return [
+        (request["projection"]["summary"]["generation_id"], request["finish"])
+        for request in uploads
+        if request["name"] == "generation"
+    ]
+
+
 def wandb_run(
     state: str,
     summary: dict[str, object],
