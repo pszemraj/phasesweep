@@ -110,6 +110,22 @@ def attempt_identity(generation_id="a" * 32, attempt_id="b" * 32):
     return {k: v for k, v in binding.items() if k != "run_id"}
 
 
+def resolve_creations(experiment, scope, *, tally=None):
+    """Run one creation-search pass over ``scope`` as sync-tracking does; return its local errors."""
+    errors = []
+    session.resolve_pending_creations(
+        experiment,
+        {},
+        scope,
+        skip=None,
+        worker_generation=None,
+        errors=errors,
+        tally=session.DeliveryTally() if tally is None else tally,
+        deadline=None,
+    )
+    return errors
+
+
 def native_experiment(tmp_path, *, storage=None):
     """Build the complete native example in an isolated artifact namespace, in memory unless ``storage`` names a ledger."""
     config = yaml.safe_load(

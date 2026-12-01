@@ -333,11 +333,7 @@ def recover_run(
                 )
             if tally is not None:
                 from phasesweep.tracking.publication import delivery_counts
-                from phasesweep.tracking.session import (
-                    count_text,
-                    delivered_text,
-                    send_pending_text,
-                )
+                from phasesweep.tracking.session import count_text, send_pending_text
 
                 # Counted after the uploads across every generation, as delivery covered them all.
                 try:
@@ -345,7 +341,11 @@ def recover_run(
                 except (OSError, ValueError) as exc:
                     emit(f"MLflow: pending records could not be counted ({exc}).")
                 else:
-                    done = delivered_text(tally.delivered, tally.settled)
+                    done = (
+                        count_text(tally.delivered, tally.settled, verbs=("delivered ", "settled "))
+                        if tally.delivered or tally.settled
+                        else ""
+                    )
                     if counts.pending:
                         pending = f"{count_text(counts.records, counts.creations)} pending"
                         head = f"{done}; {pending}" if done else pending

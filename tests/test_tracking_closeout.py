@@ -66,6 +66,7 @@ from tests.tracking_helpers import (
     mlflow_run,
     native_experiment,
     remote_mlflow_example,
+    resolve_creations,
     signal_when_uploads_start,
 )
 
@@ -1245,9 +1246,8 @@ def test_a_silent_search_names_a_creation_record_whatever_its_generation_id_hold
         raise TimeoutError("MLflow operation exceeded its deadline.")
 
     monkeypatch.setattr(session, "call_tracking", silent)
-    errors: list[TrackingSyncRefusedError] = []
     tally = session.DeliveryTally()
-    session.resolve_pending_creations(experiment, {}, None, errors=errors, tally=tally)
+    errors = resolve_creations(experiment, None, tally=tally)
 
     assert (searches, errors, tally.sending) == (["find"], [], False)
     assert (

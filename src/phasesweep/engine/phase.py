@@ -1671,7 +1671,7 @@ def _run_phase(
         from phasesweep.tracking.session import require_tracking_target
 
         log.info("phase=%s checking MLflow target %s", phase.name, experiment.mlflow.tracking_uri)
-        bound = require_tracking_target(
+        bound, _ = require_tracking_target(
             experiment,
             generation_id=generation.generation_id,
             environment=environment_identity.values,

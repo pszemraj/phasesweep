@@ -43,6 +43,7 @@ from tests.tracking_helpers import (
     mlflow_run,
     mlflow_trial_context,
     native_experiment,
+    resolve_creations,
     run_mlflow_worker_in_process,
     scripted_response,
 )
@@ -837,7 +838,7 @@ def test_unreadable_creation_response_leaves_the_run_recoverable(
     if recovery == "bind":
         assert bind() == binding
     else:
-        session.resolve_pending_creations(experiment, {}, identity["generation_id"])
+        resolve_creations(experiment, identity["generation_id"])
     assert worker.actions == ["create", "find", "find"]
     assert session.read_record(path) == binding
     assert not pending.exists()
@@ -895,7 +896,7 @@ def test_sync_binds_late_runs_and_retires_expired_misses(
         return {"found": True, "binding": {**request["binding"], "run_id": "late-run"}}
 
     monkeypatch.setattr(session, "call_tracking", find)
-    session.resolve_pending_creations(experiment, {}, first)
+    resolve_creations(experiment, first)
     assert sorted(searched) == sorted([(first, "find", first), (first, "find", "absent")])
     assert session.read_binding(root / first, "generation-binding.json")["run_id"] == "late-run"
     assert not pending["generation"].exists()
@@ -905,7 +906,7 @@ def test_sync_binds_late_runs_and_retires_expired_misses(
     assert not pending["absent"].with_name("mlflow-binding.json").exists()
 
     os.utime(pending["absent"], (0, 0))
-    session.resolve_pending_creations(experiment, {}, None)
+    resolve_creations(experiment, None)
     assert not pending["other"].exists()
     assert session.read_binding(pending["other"].parent)["run_id"] == "late-run"
     assert not pending["absent"].exists()
@@ -948,9 +949,9 @@ def test_sync_keeps_a_record_whose_search_fails(
     monkeypatch.setattr(session, "call_tracking", find)
     if isinstance(outcome, UnsafeProcessCleanupError):
         with pytest.raises(UnsafeProcessCleanupError):
-            session.resolve_pending_creations(experiment, {}, generation)
+            resolve_creations(experiment, generation)
     else:
-        session.resolve_pending_creations(experiment, {}, generation)
+        resolve_creations(experiment, generation)
         assert "still unresolved" in caplog.text
     assert path.exists()
     assert not path.with_name("generation-binding.json").exists()
@@ -977,7 +978,7 @@ def test_a_creation_search_without_an_answer_ends_the_pass(
     from phasesweep.tracking import session
 
     experiment = native_experiment(tmp_path)
-    session.resolve_pending_creations(experiment, {}, None)
+    resolve_creations(experiment, None)
     root = session.tracking_root(experiment)
     paths = [
         _write_pending(
@@ -996,7 +997,7 @@ def test_a_creation_search_without_an_answer_ends_the_pass(
 
     monkeypatch.setattr(session, "call_tracking", find)
     tally = session.DeliveryTally()
-    session.resolve_pending_creations(experiment, {}, None, tally=tally)
+    resolve_creations(experiment, None, tally=tally)
     assert tally.sending is (searched == 2)
     assert sent == ["1" * 32, "2" * 32][:searched]
     assert all(path.exists() for path in paths)
@@ -1043,7 +1044,7 @@ def test_a_shutdown_ends_a_delivery_pass_without_blaming_mlflow(
     monkeypatch.setattr(publication, "call_tracking", interrupted)
     caplog.set_level(logging.INFO)
     tally = session.DeliveryTally()
-    session.resolve_pending_creations(experiment, {}, None, tally=tally)
+    resolve_creations(experiment, None, tally=tally)
     assert (requests, tally.sending, tally.unanswered) == (["request"], False, None)
     monkeypatch.setattr(shutdown, "_servicing_signum", None)
     tally = session.DeliveryTally()
@@ -1095,25 +1096,20 @@ def test_sync_reports_local_creation_record_failures(
 
     monkeypatch.setattr(session, "_find_bound", find)
     monkeypatch.setattr(session, "write_record", write)
-    with pytest.raises(TrackingSyncRefusedError) as caught:
-        session.resolve_pending_creations(experiment, {}, generation)
+    tally = session.DeliveryTally()
+    collected = resolve_creations(experiment, None, tally=tally)
     expected = {
         "invalid-intent": ValueError,
         "unsafe-binding": UnsafePrivatePathError,
         "full-disk": OSError,
     }
-    assert isinstance(caught.value.__cause__, expected[failure])
-    assert str(path) in str(caught.value)
-    assert caught.value.action is OperatorAction.RESTORE_TREE
+    assert len(collected) == 1 and isinstance(collected[0], TrackingSyncRefusedError)
+    assert isinstance(collected[0].__cause__, expected[failure])
+    assert str(path) in str(collected[0])
+    assert collected[0].action is OperatorAction.RESTORE_TREE
+    assert tally.sending
     assert path.exists()
     assert not path.with_name("generation-binding.json").exists()
-
-    collected: list[TrackingSyncRefusedError] = []
-    tally = session.DeliveryTally()
-    session.resolve_pending_creations(experiment, {}, None, errors=collected, tally=tally)
-    assert tally.sending
-    assert len(collected) == 1 and collected[0].args == caught.value.args
-    assert path.exists()
     assert not healthy.exists()
 
 

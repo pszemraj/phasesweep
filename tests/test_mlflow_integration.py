@@ -333,8 +333,10 @@ def test_create_committing_after_the_controller_gave_up_is_bound_later(
     if recovery == "restart":
         bound = bind()
     else:
+        from tests.tracking_helpers import resolve_creations
+
         generation_id = "a" * 32
-        session.resolve_pending_creations(experiment, {}, generation_id)
+        resolve_creations(experiment, generation_id)
         bound = session.read_binding(path.parent)
     runs = held_create.client.search_runs([held_create.experiment_id])
     assert [run.info.run_id for run in runs] == [bound["run_id"]]

@@ -49,16 +49,15 @@ from phasesweep.tracking.session import (
     attempt_tracking_records,
     call_tracking,
     count_text,
-    delivered_text,
     delivery_record_path,
     pending_creation_records,
     prepare_generation,
     read_binding,
     read_inherits,
     read_record,
+    record_generation,
     require_tracking_target,
     resolve_pending_creations,
-    resolved_source,
     send_pending_text,
     summary_binding_path,
     target_recorded,
@@ -273,15 +272,10 @@ def _bind_summaries(
 ) -> None:
     """Create the summary run of each published generation that launched nothing.
 
-    Creation keeps its intent until the run is confirmed, so a lost answer is searched for by a
-    later pass rather than sent again. A failure costs a warning, as for an upload. The target
-    is resolved at most once for all of them, so each costs only its creation request.
-
     :param Experiment experiment: Configured target.
     :param list[str] generation_ids: From :func:`_unbound_summaries`.
     :param Mapping[str, str] environment: Composed credentials and transport.
-    :param str | None experiment_id: The source experiment this pass resolved, or ``None`` to
-        have the first creation resolve it.
+    :param str | None experiment_id: The source experiment this pass resolved, or ``None``.
     :param str | None worker_generation: Invocation registering the workers, or ``None`` for
         each generation's own.
     :param DeliveryTally tally: The delivery this pass belongs to.
@@ -297,7 +291,7 @@ def _bind_summaries(
         publication, _ = _validate_generation_publishable(experiment, generation_id)
         fingerprint = publication.summary.get("config_fingerprint")
         try:
-            binding = prepare_generation(
+            experiment_id = prepare_generation(
                 experiment,
                 generation_id=generation_id,
                 environment=environment,
@@ -305,15 +299,13 @@ def _bind_summaries(
                 config_fingerprint=fingerprint if isinstance(fingerprint, str) else None,
                 worker_generation=worker_generation,
                 experiment_id=experiment_id,
-            )
+            )["experiment_id"]
         except ProcessCleanupUncertainError:
             raise
-        except (OSError, ValueError, RuntimeError) as exc:  # every NO_ANSWER error included
+        except (OSError, ValueError, RuntimeError) as exc:
             intent = tracking_root(experiment) / generation_id / PENDING_GENERATION_BINDING_FILE
             if tally.warn_failure(experiment, intent, exc, waiting="the records must wait"):
                 return
-        else:
-            experiment_id = binding["experiment_id"]
 
 
 def _records(experiment: Experiment, scope: str | None, *, skip: str | None = None) -> list[Path]:
@@ -330,8 +322,8 @@ def _records(experiment: Experiment, scope: str | None, *, skip: str | None = No
     """
     records = tracking_root(experiment).glob(f"{scope or '*'}/{DELIVERY_DIR}/*.json")
     return sorted(
-        (path for path in records if path.parent.parent.name != skip),
-        key=lambda path: (path.parent.parent.name, path.stem == SUMMARY_RECORD, path.name),
+        (path for path in records if record_generation(path) != skip),
+        key=lambda path: (record_generation(path), path.stem == SUMMARY_RECORD, path.name),
     )
 
 
@@ -364,13 +356,13 @@ def _pending_records(
             if earlier is None:
                 continue
             path, delivery = earlier
-        generation_id = path.parent.parent.name
+        generation_id = record_generation(path)
         oldest[generation_id] = min(
             oldest.get(generation_id, delivery.timestamp), delivery.timestamp
         )
         pending.append(path)
     # A stable sort keeps each generation's records in the order _records gives them.
-    return sorted(pending, key=lambda path: oldest[path.parent.parent.name])
+    return sorted(pending, key=lambda path: oldest[record_generation(path)])
 
 
 def _shared_pending_attempt(
@@ -397,7 +389,7 @@ def _shared_pending_attempt(
             reading.timestamp < delivery.timestamp
             and reading.binding == delivery.binding
             and reading.source == delivery.source
-            and reading.generation_id == candidate.parent.parent.name
+            and reading.generation_id == record_generation(candidate)
         ):
             previous.append((candidate, reading))
     content = _content(delivery.projection, delivery.finish)
@@ -508,7 +500,7 @@ def _shown_attempts(experiment: Experiment, attempt_ids: Collection[str]) -> dic
             continue
         delivery = _read_delivery(path)
         if attempt_id not in newest or delivery.timestamp > newest[attempt_id][1].timestamp:
-            newest[attempt_id] = (path.parent.parent.name, delivery)
+            newest[attempt_id] = (record_generation(path), delivery)
     selected = {
         (generation, _read_delivery(path).binding.get("attempt_id"))
         for generation in {generation for generation, _ in newest.values()}
@@ -1454,7 +1446,7 @@ def _deliver_outstanding(
             delivery = _read_delivery(path)
             if (
                 delivery.source != experiment.mlflow.evidence_identity()
-                or delivery.generation_id != path.parent.parent.name
+                or delivery.generation_id != record_generation(path)
             ):
                 raise TrackingSyncRefusedError(different, remediation=ORIGINAL_TARGET_STEP)
         creations = pending_creation_records(experiment, scope, skip=skip)
@@ -1467,30 +1459,22 @@ def _deliver_outstanding(
         if not tally.sending or not (creations or unbound or pending or own_pending):
             return
         environment = _environment_identity(experiment, experiment.phases[0].name).values
-        resolved = None
+        experiment_id = None
         if resolve:
             assert worker_generation is not None
-            require_tracking_target(
+            _, experiment_id = require_tracking_target(
                 experiment,
                 generation_id=worker_generation,
                 environment=environment,
                 deadline=deadline,
                 resolve_only=True,
             )
-            resolved = resolved_source(experiment)
-        # Report lines, so the console shows what the seconds before the next lines are for,
-        # printed once the target answered, as only then is something sent. A search can bind a
-        # run whose record is then rebuilt, so the records are counted for their line only once
-        # the searches are done.
         if creations:
             report.info(
                 ReportText(
                     f"MLflow: checking {count_text(0, len(creations))} left by earlier runs."
                 )
             )
-        elif not unbound:
-            _report_sending(pending, own_pending)
-        if creations:
             resolve_pending_creations(
                 experiment,
                 environment,
@@ -1506,14 +1490,13 @@ def _deliver_outstanding(
                 experiment,
                 _unbound_summaries(experiment, unbound),
                 environment,
-                experiment_id=resolved,
+                experiment_id=experiment_id,
                 worker_generation=worker_generation,
                 tally=tally,
                 deadline=deadline,
             )
         if creations or unbound:
-            # A run a search bound or a summary run just created gets its records now rather
-            # than on the next pass.
+            # A run a search bound or a summary run just created gets its records now.
             _stage_outstanding(
                 experiment,
                 ledger,
@@ -1523,8 +1506,13 @@ def _deliver_outstanding(
             if skip is not None and skip in unbound:
                 own_pending = _save_published(experiment, ledger, skip)
             pending = _pending_records(experiment, scope, skip=skip, shared=True)
-            if tally.sending and (pending or own_pending):
-                _report_sending(pending, own_pending)
+        if tally.sending and (pending or own_pending):
+            total = len(pending) + len(own_pending)
+            earlier = ""
+            if pending:
+                earlier = f", {len(pending)} of them" if own_pending else ""
+                earlier += " left pending by earlier runs"
+            report.info(ReportText(f"MLflow: sending {count_text(total, 0)}{earlier}."))
         sent = {_read_delivery(path).binding.get("attempt_id") for path in pending + own_pending}
         _send(
             experiment,
@@ -1538,22 +1526,6 @@ def _deliver_outstanding(
         )
     finally:
         errors.extend(unresolved.values())
-
-
-def _report_sending(pending: list[Path], own: list[Path]) -> None:
-    """Log the report line that says how many records a pass is about to send.
-
-    :param list[Path] pending: Ended generations' records about to be sent.
-    :param list[Path] own: A closing run's own records about to be sent after them.
-    """
-    total = len(pending) + len(own)
-    if not pending:
-        from_earlier = ""
-    elif not own:
-        from_earlier = " left pending by earlier runs"
-    else:
-        from_earlier = f", {len(pending)} of them left pending by earlier runs"
-    report.info(ReportText(f"MLflow: sending {count_text(total, 0)}{from_earlier}."))
 
 
 def _owed(experiment: Experiment, skip: str | None) -> bool:
@@ -1764,9 +1736,8 @@ def report_delivery(experiment: Experiment, generation_id: str, tally: DeliveryT
     except (OSError, ValueError) as exc:
         log.warning("MLflow: pending records could not be counted (%s).", str(exc).rstrip("."))
         return
-    done = delivered_text(tally.delivered, tally.settled)
-    if done:
-        # A report line, so the console shows that an earlier interruption was made good.
+    if tally.delivered or tally.settled:
+        done = count_text(tally.delivered, tally.settled, verbs=("delivered ", "settled "))
         report.info(ReportText(f"MLflow: {done} left pending by earlier runs."))
     if counts.pending:
         log.warning(

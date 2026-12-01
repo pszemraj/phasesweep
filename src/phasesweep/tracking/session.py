@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import json
 import logging
 import os
@@ -12,7 +11,7 @@ from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from phasesweep.engine.errors import TrackingSyncRefusedError, TrackingTargetUnavailableError
@@ -77,15 +76,8 @@ PENDING_ATTEMPT_BINDING_FILE = Path(BINDING_FILE).with_suffix(_PENDING_SUFFIX).n
 PENDING_GENERATION_BINDING_FILE = Path(GENERATION_BINDING_FILE).with_suffix(_PENDING_SUFFIX).name
 _PARENT_LOCK = threading.RLock()
 # Failures that say nothing about a request's subject: MLflow gave no answer, or the worker's
-# answer was lost. The next request would meet the same tracker, so a pass that sees one stops
-# sending and leaves the rest pending.
-NO_ANSWER: tuple[type[Exception], ...] = (
-    TimeoutError,
-    OperationUnavailableError,
-    OperationOutcomeUnknownError,
-)
-# What one failed request of a delivery was, as DeliveryTally.note_failure classifies it.
-RequestFailure = Literal["shutdown", "no answer", "refused", "refused again", "other"]
+# answer was lost.
+_NO_ANSWER = (TimeoutError, OperationUnavailableError, OperationOutcomeUnknownError)
 
 
 def sync_tracking_command(run_id: str | None = None) -> str:
@@ -140,36 +132,6 @@ class DeliveryTally:
     and leaves the set once a later request delivers or settles it.
     """
 
-    def note_failure(
-        self, experiment: Experiment, path: Path, exc: BaseException
-    ) -> RequestFailure:
-        """Record what one failed request of this delivery means for the rest of it.
-
-        During a shutdown the failure says nothing about MLflow, as a shutdown refuses every
-        worker launch and kills running workers, so the delivery stops quietly. When MLflow gave
-        no answer, the next request would meet the same tracker, so the delivery stops and keeps
-        why. A refusal MLflow answered concerns its record alone, which stays pending.
-
-        :param Experiment experiment: The delivery's MLflow-backed experiment.
-        :param Path path: The delivery record or creation intent the request was for.
-        :param BaseException exc: The request's error.
-        :return RequestFailure: Which it was: ``shutdown``, ``no answer``, ``refused``,
-            ``refused again`` for a refusal this delivery already met, or ``other``.
-        """
-        if servicing_shutdown_signal() is not None:
-            self.sending = False
-            return "shutdown"
-        if gave_no_answer(exc):
-            self.sending = False
-            self.unanswered = unready_target_text(experiment, exc)
-            return "no answer"
-        if not isinstance(exc, OperationRejectedError):
-            return "other"
-        if path in self.refused:
-            return "refused again"
-        self.refused.add(path)
-        return "refused"
-
     def warn_failure(
         self,
         experiment: Experiment,
@@ -181,142 +143,98 @@ class DeliveryTally:
     ) -> bool:
         """Record one failed request, warn about it, and say whether the pass ends here.
 
-        A shutdown is not MLflow's failure, and a refusal this delivery met before is counted
-        by the closing line, so neither is warned about.
+        A shutdown and a refusal this delivery already met are not warned about.
 
         :param Experiment experiment: The delivery's MLflow-backed experiment.
         :param Path path: The delivery record or creation intent the request was for.
         :param BaseException exc: The request's error.
         :param str state: What the warning says of ``path``, defaults to ``is pending``.
-        :param str waiting: What else waits when MLflow gave no answer, such as ``2 later
-            records must wait``, or an empty string when nothing does.
+        :param str waiting: What else waits when MLflow gave no answer, or an empty string.
         :return bool: Whether the pass ends: on a shutdown or when MLflow gave no answer.
         """
-        failure = self.note_failure(experiment, path, exc)
-        if failure not in ("shutdown", "refused again"):
-            log.warning(
-                "MLflow: %s %s (%s).%s",
-                record_name(path),
-                state,
-                str(exc).rstrip("."),
-                f" MLflow did not answer, so {waiting} too."
-                if failure == "no answer" and waiting
-                else "",
+        if servicing_shutdown_signal() is not None:
+            self.sending = False
+            return True
+        also = ""
+        if gave_no_answer(exc):
+            self.sending = False
+            self.unanswered = unready_target_text(experiment, exc)
+            also = f" MLflow did not answer, so {waiting} too." if waiting else ""
+        elif isinstance(exc, OperationRejectedError):
+            if path in self.refused:
+                return False
+            self.refused.add(path)
+        generation = record_generation(path)
+        if path.name == PENDING_GENERATION_BINDING_FILE:
+            name = f"the summary-run creation record of generation {generation}"
+        elif path.name == PENDING_ATTEMPT_BINDING_FILE:
+            name = (
+                f"the run-creation record of attempt {path.parent.name} of generation {generation}"
             )
-        return failure in ("shutdown", "no answer")
+        elif path.stem == SUMMARY_RECORD:
+            name = f"the summary record of generation {generation}"
+        else:
+            name = f"{path.stem.split('-', 1)[0]} record {path.stem} of generation {generation}"
+        log.warning("MLflow: %s %s (%s).%s", name, state, str(exc).rstrip("."), also)
+        return not self.sending
 
 
 def gave_no_answer(exc: BaseException) -> bool:
     """Tell a request MLflow gave no answer to from one it answered with a failure.
 
-    A creation whose answer was lost and that no search could confirm is raised from the error
-    that lost it, so that cause counts too.
+    A creation no search could confirm is raised from the error that lost its answer.
 
     :param BaseException exc: The failed request's error.
-    :return bool: Whether ``exc`` or its cause is one of :data:`NO_ANSWER`.
+    :return bool: Whether ``exc`` or its cause is a no-answer failure.
     """
-    return isinstance(exc, NO_ANSWER) or isinstance(exc.__cause__, NO_ANSWER)
+    return isinstance(exc, _NO_ANSWER) or isinstance(exc.__cause__, _NO_ANSWER)
 
 
-def record_name(path: Path) -> str:
-    """Name a delivery record or creation intent by what it is, for the lines that report it.
+def record_generation(path: Path) -> str:
+    """Name the generation that owns a delivery record or creation intent, from its location.
 
-    :param Path path: A delivery record or a pending creation in its generation's
-        tracking directory.
-    :return str: For example ``the summary record of generation <id>`` or ``attempt record
-        attempt-<id> of generation <id>``.
-    """
-    if is_creation_intent(path):
-        generation = _creation_generation(path)
-        if path.name == PENDING_GENERATION_BINDING_FILE:
-            return f"the summary-run creation record of generation {generation}"
-        return f"the run-creation record of attempt {path.parent.name} of generation {generation}"
-    generation = path.parent.parent.name
-    if path.stem == SUMMARY_RECORD:
-        return f"the summary record of generation {generation}"
-    return f"{path.stem.split('-', 1)[0]} record {path.stem} of generation {generation}"
-
-
-def _creation_generation(path: Path) -> str:
-    """Give the generation that owns a pending creation, identified by its location.
-
-    :param Path path: The summary or attempt creation intent.
+    :param Path path: A delivery record or a creation intent under the tracking root.
     :return str: The generation directory's name.
     """
-    if path.name == PENDING_GENERATION_BINDING_FILE:
-        return path.parent.name
-    return path.parent.parent.parent.name
+    depth = {PENDING_GENERATION_BINDING_FILE: 0, PENDING_ATTEMPT_BINDING_FILE: 2}.get(path.name, 1)
+    return path.parents[depth].name
 
 
-def is_creation_intent(path: Path) -> bool:
-    """Tell an unconfirmed run creation's intent from a delivery record.
-
-    :param Path path: A delivery record or a creation intent.
-    :return bool: Whether ``path`` is a creation intent, which a search settles.
-    """
-    return path.name.endswith(_PENDING_SUFFIX)
-
-
-def count_text(records: int, creations: int) -> str:
+def count_text(records: int, creations: int, *, verbs: tuple[str, str] = ("", "")) -> str:
     """Count delivery records and unconfirmed run creations in the words every MLflow line uses.
-
-    A run creation whose answer was lost is searched for, never sent again, so it is counted
-    apart from the records that are uploaded.
 
     :param int records: Delivery records.
     :param int creations: Unconfirmed run creations, the intents a search settles.
-    :return str: For example ``2 records``, ``1 unconfirmed run creation`` or ``2 records and
-        1 unconfirmed run creation``; ``0 records`` when both are zero.
+    :param tuple[str, str] verbs: Words put before the record count and the creation count.
+    :return str: For example ``2 records and 1 unconfirmed run creation``; ``0 records`` when
+        both are zero.
     """
-    parts = [plural(records, "record")] if records or not creations else []
+    parts = [f"{verbs[0]}{plural(records, 'record')}"] if records or not creations else []
     if creations:
-        parts.append(plural(creations, "unconfirmed run creation"))
-    return " and ".join(parts)
-
-
-def delivered_text(delivered: int, settled: int) -> str:
-    """Say what a delivery delivered and settled, in the words of :func:`count_text`.
-
-    :param int delivered: Delivery records delivered.
-    :param int settled: Unconfirmed run creations settled, bound to their run or retired.
-    :return str: For example ``delivered 2 records and settled 1 unconfirmed run creation``,
-        or an empty string when there was neither.
-    """
-    parts = [f"delivered {plural(delivered, 'record')}"] if delivered else []
-    if settled:
-        parts.append(f"settled {plural(settled, 'unconfirmed run creation')}")
+        parts.append(f"{verbs[1]}{plural(creations, 'unconfirmed run creation')}")
     return " and ".join(parts)
 
 
 def refused_text(refused: Collection[Path]) -> str:
-    """Say what MLflow refused, records and creation searches apart, and where its cause is.
+    """Say what MLflow refused in a delivery and where each cause was logged.
 
-    A refused record stays pending: a retry alone meets the same refusal, so the warning each
-    one logged at its first refusal, above on the console, is where its cause is.
-
-    :param Collection[Path] refused: The records and creation intents MLflow refused in this
-        delivery.
+    :param Collection[Path] refused: The records and creation intents MLflow refused.
     :return str: A sentence with a leading space, or an empty string when none were refused.
     """
     if not refused:
         return ""
-    creations = sum(map(is_creation_intent, refused))
-    records = len(refused) - creations
-    parts = [plural(records, "record")] if records else []
-    if creations:
-        parts.append(f"the search for {plural(creations, 'unconfirmed run creation')}")
+    creations = sum(path.name.endswith(_PENDING_SUFFIX) for path in refused)
+    what = count_text(len(refused) - creations, creations, verbs=("", "the search for "))
     where = "its cause is in its warning" if len(refused) == 1 else "each cause is in its warning"
-    return f" MLflow refused {' and '.join(parts)}; {where} above."
+    return f" MLflow refused {what}; {where} above."
 
 
 def send_pending_text(pending: int, refused: Collection[Path]) -> str:
     """Close a line that counted what stays pending with the step that sends it.
 
     :param int pending: Records and unconfirmed run creations still pending, at least one.
-    :param Collection[Path] refused: What MLflow refused in this delivery, per
-        :func:`refused_text`.
-    :return str: For example ``Send them with `phasesweep sync-tracking CONFIG`.``, followed by
-        what MLflow refused.
+    :param Collection[Path] refused: What MLflow refused in this delivery.
+    :return str: The sentence naming the sync-tracking command, then what MLflow refused.
     """
     them = "it" if pending == 1 else "them"
     return f"Send {them} with {SYNC_TRACKING_STEP}.{refused_text(refused)}"
@@ -746,7 +664,7 @@ def pending_creation_records(
     ) + attempt_tracking_records(experiment, PENDING_ATTEMPT_BINDING_FILE, generation_id)
     if skip is None:
         return records
-    return [path for path in records if _creation_generation(path) != skip]
+    return [path for path in records if record_generation(path) != skip]
 
 
 def creation_window_end(experiment: Experiment, pending: Path) -> float:
@@ -770,120 +688,73 @@ def resolve_pending_creations(
     environment: Mapping[str, str],
     generation_id: str | None,
     *,
-    skip: str | None = None,
-    worker_generation: str | None = None,
-    errors: list[TrackingSyncRefusedError] | None = None,
-    tally: DeliveryTally | None = None,
-    deadline: float | None = None,
+    skip: str | None,
+    worker_generation: str | None,
+    errors: list[TrackingSyncRefusedError],
+    tally: DeliveryTally,
+    deadline: float | None,
 ) -> None:
-    """Reconcile pending creations with one read-only search per record.
+    """Search once for the run of each pending creation; bind it, or retire an expired intent.
 
-    The caller holds the experiment lock and has confirmed cleanup of registered workers for
-    the generations it reconciles. Persist each found binding before retiring its intent.
-    Retire an unmatched intent only after a successful lookup started outside its request window.
-    A search MLflow gives no answer to, or one that fails during a shutdown, ends the pass and
-    stops ``tally`` sending, leaving the later intents and every upload for the next pass. On the
-    main thread a shutdown raises out of the search in flight instead.
+    A search started inside the request window may see absence even if the run appears later,
+    so an unmatched intent is retired only when its search started after the window.
 
     :param Experiment experiment: Configured experiment with a verified tracking target.
     :param Mapping[str, str] environment: Composed credentials and transport.
     :param str | None generation_id: Generation to resolve, or ``None`` for every generation.
     :param str | None skip: Generation left out of the scope, a live invocation's own.
-    :param str | None worker_generation: Invocation registering the searches, defaulting to
+    :param str | None worker_generation: Invocation registering the searches, or ``None`` for
         each record's own generation.
-    :param list[TrackingSyncRefusedError] | None errors: Collect local record failures and
-        continue, or raise the first one if omitted.
-    :param DeliveryTally | None tally: The delivery this pass belongs to; a fresh one when
-        omitted.
-    :param float | None deadline: Absolute run deadline every search is cut at, defaults to
-        none.
+    :param list[TrackingSyncRefusedError] errors: Collects local record failures.
+    :param DeliveryTally tally: The delivery this pass belongs to.
+    :param float | None deadline: Absolute run deadline every search is cut at.
     :raises ProcessCleanupUncertainError: A search worker's cleanup is uncertain.
-    :raises TrackingSyncRefusedError: A local creation record could not be read or updated.
     """
-    tally = DeliveryTally() if tally is None else tally
     for pending in pending_creation_records(experiment, generation_id, skip=skip):
         if not tally.sending:
             return
+        path = pending.with_suffix("").with_suffix(".json")
         try:
-            _reconcile_creation(
-                experiment, pending, environment, worker_generation, tally, deadline
-            )
+            if not path.exists():
+                identity = validate_identity(read_record(pending).get("identity"))
+                if identity["generation_id"] != record_generation(pending):
+                    raise ValueError("MLflow creation record belongs to a different generation.")
+                expired = time.time() >= creation_window_end(experiment, pending)
+                try:
+                    binding = _find_bound(
+                        experiment,
+                        identity,
+                        environment,
+                        timeout_at=time.monotonic(),
+                        deadline=deadline,
+                        worker_generation=worker_generation,
+                    )
+                except PhaseSweepError:
+                    raise
+                except (TimeoutError, ValueError, RuntimeError) as exc:
+                    tally.warn_failure(
+                        experiment,
+                        pending,
+                        exc,
+                        state="is still unresolved",
+                        waiting="later searches and uploads wait",
+                    )
+                    continue
+                if binding is not None:
+                    write_record(path, binding)
+                elif not expired:
+                    continue
+            _retire_creation(pending)
         except (OSError, UnsafePrivatePathError, ValueError) as exc:
             failure = TrackingSyncRefusedError(
                 f"Could not reconcile local MLflow creation record {pending}: {exc}",
                 action=OperatorAction.RESTORE_TREE,
             )
-            if errors is None:
-                raise failure from exc
             failure.__cause__ = exc
             errors.append(failure)
-
-
-def _reconcile_creation(
-    experiment: Experiment,
-    pending: Path,
-    environment: Mapping[str, str],
-    worker_generation: str | None,
-    tally: DeliveryTally,
-    deadline: float | None,
-) -> None:
-    """Bind a found run or retire its expired intent after one conclusive lookup.
-
-    :param Experiment experiment: Configured experiment with a verified tracking target.
-    :param Path pending: Unconfirmed creation intent.
-    :param Mapping[str, str] environment: Composed credentials and transport.
-    :param str | None worker_generation: Invocation registering the lookup, defaulting to the intent's generation.
-    :param DeliveryTally tally: The delivery the search belongs to, which counts the intent
-        settled once it is retired, and stops sending when MLflow gives no answer or a shutdown
-        is under way.
-    :param float | None deadline: Absolute run deadline the search is cut at, if any.
-    """
-    path = pending.with_suffix("").with_suffix(".json")
-    if path.exists():
-        _settle_creation(pending, tally)
-        return
-    identity = validate_identity(read_record(pending).get("identity"))
-    if identity["generation_id"] != _creation_generation(pending):
-        raise ValueError("MLflow creation record belongs to a different generation.")
-    # A search started inside the window may see absence even if it returns after the window.
-    expired = time.time() >= creation_window_end(experiment, pending)
-    try:
-        binding = _find_bound(
-            experiment,
-            identity,
-            environment,
-            timeout_at=time.monotonic(),
-            deadline=deadline,
-            worker_generation=worker_generation,
-        )
-    except PhaseSweepError:
-        raise
-    except (TimeoutError, ValueError, RuntimeError) as exc:  # every NO_ANSWER error included
-        # After no answer the pass sends nothing more, so this is its only outage warning.
-        tally.warn_failure(
-            experiment,
-            pending,
-            exc,
-            state="is still unresolved",
-            waiting="later searches and uploads wait",
-        )
-        return
-    if binding is not None:
-        write_record(path, binding)
-    elif not expired:
-        return
-    _settle_creation(pending, tally)
-
-
-def _settle_creation(pending: Path, tally: DeliveryTally) -> None:
-    """Retire a creation intent a search settled, and count it for the delivery's closing line.
-
-    :param Path pending: Creation intent whose run is bound, or which no run carries.
-    :param DeliveryTally tally: The delivery that settled it.
-    """
-    _retire_creation(pending)
-    tally.settled += 1
-    tally.refused.discard(pending)
+            continue
+        tally.settled += 1
+        tally.refused.discard(pending)
 
 
 def _resolve_source(
@@ -932,24 +803,6 @@ def _read_source(experiment: Experiment) -> JsonObject | None:
     return read_record(path, schema_version=SOURCE_SCHEMA_VERSION) if path.exists() else None
 
 
-def resolved_source(experiment: Experiment) -> str:
-    """Return the experiment ID every resolution in this cohort is held to.
-
-    :func:`_resolve_source` records it and refuses a resolution that differs, so right after a
-    resolve it names the experiment that resolve found.
-
-    :param Experiment experiment: MLflow-backed experiment whose target has resolved.
-    :raises OSError: The source record cannot be read.
-    :raises ValueError: The source record is malformed.
-    :return str: The resolved experiment ID.
-    """
-    record = _read_source(experiment)
-    if record is None:
-        path = tracking_root(experiment) / SOURCE_FILE
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
-    return json_text(record, "experiment_id")
-
-
 def target_recorded(experiment: Experiment) -> bool:
     """Report whether the configured MLflow target is the one the tree's bound runs live in.
 
@@ -985,20 +838,16 @@ def prepare_generation(
 ) -> RunBinding:
     """Resolve the source experiment and bind a generation's summary run once.
 
-    A run binds its own before its first trial; a generation that published without launching
-    has its summary run bound by a delivery pass.
-
     :param Experiment experiment: MLflow-backed experiment.
     :param str generation_id: Generation whose summary run is bound.
     :param Mapping[str, str] environment: Composed trainer environment.
     :param float | None deadline: Existing phase/run deadline.
-    :param str | None config_fingerprint: The generation's recorded config fingerprint, for a
-        published generation the configured experiment may not describe; ``None`` takes the
-        configured experiment's.
-    :param str | None worker_generation: Invocation registering the workers, defaulting to
+    :param str | None config_fingerprint: The generation's recorded config fingerprint, or
+        ``None`` for the configured experiment's.
+    :param str | None worker_generation: Invocation registering the workers, or ``None`` for
         ``generation_id``.
-    :param str | None experiment_id: The source experiment the calling delivery pass already
-        resolved, which is not resolved again; ``None`` resolves it.
+    :param str | None experiment_id: The source experiment this process already resolved, or
+        ``None`` to resolve it.
     :return RunBinding: The generation summary run's binding.
     """
     assert experiment.mlflow is not None
@@ -1044,42 +893,32 @@ def require_tracking_target(
     environment: Mapping[str, str],
     deadline: float | None,
     resolve_only: bool = False,
-) -> bool:
-    """Resolve the MLflow target before a phase allocates trials or a run sends to it.
-
-    A generation whose summary run is bound only resolves the target, as does a check for a
-    caller that only sends recovered outcomes, so a run that launches nothing binds no summary
-    run here; its delivery creates one if it publishes. Its worker is registered under
-    ``generation_id`` either way.
+) -> tuple[bool, str]:
+    """Resolve the MLflow target, and bind the generation's summary run unless it is bound.
 
     :param Experiment experiment: MLflow-backed experiment.
-    :param str generation_id: Generation of the run checking the target, whose summary run is
-        bound first unless it already is or ``resolve_only`` is set.
+    :param str generation_id: Generation of the run checking the target, whose workers register
+        under it.
     :param Mapping[str, str] environment: Composed trainer environment.
     :param float | None deadline: Phase/run deadline; reaching it stays a timeout.
-    :param bool resolve_only: Only resolve the target, for a caller that launches nothing and
-        sends recovered outcomes, defaults to False.
-    :raises OSError: A recovery-only check could not access its local tracking records.
-    :raises TrackingTargetUnavailableError: The target cannot be resolved or reached; its step
-        is a retry when MLflow gave no answer, the creation it left unconfirmed included, and
-        fixing the configuration when MLflow answered with a refusal.
-    :return bool: Whether this check bound the generation's summary run, which only a run's
-        first successful check does.
+    :param bool resolve_only: Only resolve the target, for a caller that launches nothing,
+        defaults to False.
+    :raises OSError: A resolve-only check could not access its local tracking records.
+    :raises TrackingTargetUnavailableError: The target cannot be resolved or reached.
+    :return tuple[bool, str]: Whether this check bound the summary run, and the resolved
+        experiment ID.
     """
     settings = experiment.mlflow
     assert settings is not None
     try:
         if resolve_only or summary_binding_path(experiment, generation_id).is_file():
-            # An earlier phase bound the summary run, or the caller binds none; the target must
-            # still resolve.
-            _resolve_source(
+            return False, _resolve_source(
                 experiment, generation_id=generation_id, environment=environment, deadline=deadline
             )
-            return False
-        prepare_generation(
+        parent = prepare_generation(
             experiment, generation_id=generation_id, environment=environment, deadline=deadline
         )
-        return True
+        return True, parent["experiment_id"]
     except PhaseSweepError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:
