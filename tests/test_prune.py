@@ -118,7 +118,8 @@ def _prune(experiment: Experiment) -> prune_ops.PrunePlan:
 def test_report_only_changes_nothing_and_prints_the_confirm_command(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Without --confirm prune deletes nothing and ends with the command that deletes."""
+    """Without --confirm prune deletes nothing and ends with the command that deletes; with
+    ``storage: null`` there is no ledger to judge by, so it refuses."""
     experiment = _experiment(tmp_path)
     losers = _losers(experiment)
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
@@ -132,6 +133,8 @@ def test_report_only_changes_nothing_and_prints_the_confirm_command(
     assert f"p: delete {len(losers)} of 4 trial directories" in out
     assert "current winner" in out
     assert out.rstrip().endswith(f"phasesweep prune {config} --confirm")
+    assert invoke_cli_boundary(["prune", str(config), "--set", "storage=null"], monkeypatch) == 1
+    assert "storage: null keeps no ledger" in capsys.readouterr().err
 
 
 def _added(
