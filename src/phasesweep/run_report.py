@@ -15,11 +15,10 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import Experiment, Phase, _wandb_query
 from phasesweep.config.search import phase_draws
 from phasesweep.engine.confound import _flagged_checks
 from phasesweep.engine.state import InterruptedReruns, PhaseCounts, Winner
-from phasesweep.evidence.models import WandbExtractor
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -517,7 +516,9 @@ def _gpu_fact(phase: Phase) -> str:
 def _trackers(experiment: Experiment) -> str:
     """Name the services a run reads results from, MLflow and W&B, or ``none``.
 
-    Only the target is named, never a credential or an environment value.
+    Only the target is named, never a credential or an environment value. W&B is named from
+    each phase's compiled query, the one its trials read, so a phase whose only W&B reader is
+    an evidence gate names it too.
 
     :param Experiment experiment: The experiment.
     :return str: The services, comma-separated, or ``none``.
@@ -525,13 +526,10 @@ def _trackers(experiment: Experiment) -> str:
     names = []
     if experiment.mlflow is not None:
         names.append(f"mlflow {experiment.mlflow.tracking_uri}")
-    extractors = [
-        experiment.metric.extractor,
-        *(item.extractor for item in [*experiment.constraints, *experiment.observe]),
-    ]
-    for extractor in extractors:
-        if isinstance(extractor, WandbExtractor):
-            name = f"wandb {extractor.entity}/{extractor.project}"
+    for phase in experiment.phases:
+        query = _wandb_query(experiment, phase.gates)
+        if query is not None:
+            name = f"wandb {query.source.entity}/{query.source.project}"
             if name not in names:
                 names.append(name)
     return ", ".join(names) or "none"

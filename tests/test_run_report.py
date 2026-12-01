@@ -33,7 +33,7 @@ from phasesweep.engine.state import (
     Winner,
 )
 from phasesweep.errors import UnsafeProcessCleanupError, operator_step
-from phasesweep.evidence.models import RequiredFileGate, WandbExtractor
+from phasesweep.evidence.models import RequiredFileGate, WandbExtractor, WandbSummaryRequiredGate
 from phasesweep.run_report import (
     LogLine,
     banner,
@@ -1022,6 +1022,18 @@ def test_banner_names_trackers_devices_and_the_starting_phase() -> None:
         "                           fixed  1 at a time",
         "                           gpu whole_node devices GPU-aa",
     ]
+
+
+def test_banner_names_wandb_when_its_only_reader_is_a_phase_gate() -> None:
+    """The tracker row comes from each phase's W&B query, which a summary gate alone creates."""
+    gate = WandbSummaryRequiredGate(
+        type="wandb_summary_required", entity="lab", project="gated", keys=["eval/loss"]
+    )
+    experiment = make_experiment(phases=[Phase(name="p", n_trials=1, gates=[gate])])
+    block = banner(
+        experiment, config_path="a.yaml", workdir="runs", log_path="/r.log", from_phase=None
+    )
+    assert "  tracker   wandb lab/gated" in block.render(100, color=False)
 
 
 def test_banner_breaks_a_long_path_at_slashes_and_never_shows_the_environment() -> None:
