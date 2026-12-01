@@ -73,6 +73,7 @@ from phasesweep.runtime.reaper import (
     process_info,
     read_proc_starttime,
     read_stale_process_identity,
+    stale_trial_process_decision,
 )
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
@@ -726,23 +727,36 @@ def test_cleanup_stale_trial_process_accepts_prior_boot_without_signalling(
     assert cleanup_stale_trial_process(identity) is True
 
 
-def test_cleanup_stale_trial_process_refuses_unverifiable_platform_identity(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("recorded_boot", "current_boot"),
+    [("recorded-boot", None), (None, "current-boot")],
+    ids=["current-boot-unknown", "recorded-boot-unknown"],
+)
+def test_cleanup_stale_trial_process_never_signals_when_the_boot_cannot_be_told(
+    monkeypatch: pytest.MonkeyPatch, recorded_boot: str | None, current_boot: str | None
 ) -> None:
+    """A complete identity whose boot cannot be compared is refused, since its PIDs may be reused."""
     identity = StaleProcessIdentity(
         schema_version=PROCESS_IDENTITY_SCHEMA_VERSION,
-        attempt_id="no-proc-attempt",
+        attempt_id="unknown-boot-attempt",
         pid=12345,
         pgid=12345,
-        proc_starttime=None,
-        boot_id=None,
+        proc_starttime=111,
+        boot_id=recorded_boot,
         pid_namespace=_RECORDED_NAMESPACE,
         guardian_pid=reaped_pid(),
         guardian_starttime=1,
     )
-    monkeypatch.setattr("phasesweep.runtime.reaper.read_boot_id", lambda: None)
+    monkeypatch.setattr("phasesweep.runtime.reaper.read_boot_id", lambda: current_boot)
     monkeypatch.setattr("phasesweep.runtime.reaper.read_pid_namespace", lambda: _RECORDED_NAMESPACE)
+    monkeypatch.setattr(
+        "phasesweep.runtime.reaper._stale_group_decision",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("an identity from an unknown boot must never reach the group check")
+        ),
+    )
 
+    assert stale_trial_process_decision(identity).action == "refuse"
     assert cleanup_stale_trial_process(identity) is False
 
 
