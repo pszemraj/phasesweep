@@ -61,9 +61,9 @@ from phasesweep.evidence.models import (
     EXTRACTOR_KINDS,
     JsonExtractor,
     WandbExtractor,
-    _validate_trial_file_path,
     _WandbSummarySource,
     is_captured_stream,
+    validate_trial_path,
 )
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION, TRAINER_INPUT_SCHEMA_VERSION
 from phasesweep.runtime.commands import TRAINER_INPUT_FILENAMES
@@ -157,7 +157,7 @@ def _file_evidence_fields(source: Mapping[str, object]) -> tuple[str, str, int]:
         or size < 0
     ):
         raise ValueError("missing file source path, size, or digest")
-    return _validate_trial_file_path(path), digest, size
+    return validate_trial_path(path), digest, size
 
 
 @dataclass(frozen=True)

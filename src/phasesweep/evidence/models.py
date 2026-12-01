@@ -45,42 +45,22 @@ def is_captured_stream(relative: str | Path) -> bool:
     return str(relative) in CAPTURED_STREAMS
 
 
-def _validate_trial_path(value: str) -> str:
-    """Require a non-empty path inside the trial directory, normalized.
-
-    The normalized spelling is the one stored and fingerprinted, so ``./stdout.log`` names
-    the captured stream exactly as ``stdout.log`` does and both are one config.
+def validate_trial_path(value: str, *, allow_root: bool = False) -> str:
+    """Normalize a path inside the trial directory.
 
     :param str value: Candidate trial-relative path.
-    :raises ValueError: If ``value`` is empty, absolute, has a ``..`` part, or contains a
-        NUL byte that no filesystem call can accept.
-    :return str: The normalized trial-relative path.
+    :param bool allow_root: Accept ``.``, the trial directory itself, defaults to False.
+    :raises ValueError: ``value`` is empty, absolute, has a ``..`` part, contains NUL, or
+        names the trial directory when ``allow_root`` is False.
+    :return str: The normalized path, the spelling stored and fingerprinted.
     """
     path = Path(value)
     if not value or "\0" in value or path.is_absolute() or ".." in path.parts:
         raise ValueError(f"trial-relative path required; got {value!r}.")
-    # With no `..` part, normalizing only drops `.` parts and repeated slashes, so the
-    # result names the same file whatever links the path crosses.
-    return posixpath.normpath(value)
-
-
-def _validate_trial_file_path(value: str) -> str:
-    """Require a descendant-file path relative to the trial directory.
-
-    Unlike an artifact-size directory source, a file source cannot name the root.
-
-    :param str value: Candidate trial-relative file path.
-    :raises ValueError: If ``value`` violates the shared path contract or
-        resolves to the trial directory itself.
-    :return str: The normalized descendant file path.
-    """
-    validated = _validate_trial_path(value)
-    if not Path(validated).parts:
-        raise ValueError(
-            "trial-relative path required; a file path must name a descendant "
-            f"of trial_dir, not {value!r}."
-        )
-    return validated
+    normalized = posixpath.normpath(value)
+    if not allow_root and normalized == ".":
+        raise ValueError(f"trial-relative path required; got {value!r}, the trial directory.")
+    return normalized
 
 
 def _validate_json_key(value: str | None) -> str | None:
@@ -97,10 +77,8 @@ def _validate_json_key(value: str | None) -> str | None:
     return value
 
 
-_TrialFilePath: TypeAlias = Annotated[str, AfterValidator(_validate_trial_file_path)]
-"""A validated descendant-file path relative to the trial directory."""
+_TrialFilePath: TypeAlias = Annotated[str, AfterValidator(validate_trial_path)]
 _JsonKey: TypeAlias = Annotated[str, AfterValidator(_validate_json_key)]
-"""A dotted JSON lookup key with nonempty segments."""
 
 
 class JsonExtractor(_Frozen):
@@ -446,21 +424,10 @@ class ArtifactSizeGate(_Frozen):
 
     type: Literal["artifact_size"]
     source: Literal["file", "directory", "json"]
-    path: str
+    path: Annotated[str, AfterValidator(lambda value: validate_trial_path(value, allow_root=True))]
     key: _JsonKey | None = None
     min_bytes: ConfigInt | None = Field(default=None, ge=0)
     max_bytes: ConfigInt | None = Field(default=None, ge=0)
-
-    @field_validator("path")
-    @classmethod
-    def _trial_path_is_relative(cls, value: str) -> str:
-        """Validate and normalize the trial-relative artifact path.
-
-        :param str value: Candidate trial-relative path.
-        :raises ValueError: The path is empty, absolute, escapes upward, or contains NUL.
-        :return str: The normalized trial-relative path.
-        """
-        return _validate_trial_path(value)
 
     @model_validator(mode="after")
     def _validate_source_and_bounds(self) -> ArtifactSizeGate:
