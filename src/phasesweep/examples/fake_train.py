@@ -18,7 +18,6 @@ import math
 import random
 import time
 from pathlib import Path
-from typing import Any
 
 import yaml
 
@@ -30,12 +29,12 @@ from phasesweep.runtime.json import JsonObject, JsonValue
 SEED_NOISE_SCALE = 0.02
 
 
-def _parse_kv(tokens: list[str]) -> dict[str, Any]:
+def _parse_kv(tokens: list[str]) -> dict[str, int | float]:
     """Parse the toy trainer's supported argparse/Hydra override tokens.
 
     :param list[str] tokens: Remaining ``key=value`` or ``--key=value`` tokens.
     :raises ValueError: A token or key is unsupported by this trainer.
-    :return dict[str, Any]: Parsed numeric values keyed by trainer config path.
+    :return dict[str, int | float]: Parsed numeric values keyed by trainer config path.
     """
     integer_keys = {"n_layers", "model.n_layers", "seed"}
     float_keys = {
@@ -46,7 +45,7 @@ def _parse_kv(tokens: list[str]) -> dict[str, Any]:
         "dropout",
         "model.dropout",
     }
-    overrides: dict[str, Any] = {}
+    overrides: dict[str, int | float] = {}
     for raw_token in tokens:
         token = raw_token[2:] if raw_token.startswith("--") else raw_token
         if "=" not in token:
@@ -64,14 +63,14 @@ def _parse_kv(tokens: list[str]) -> dict[str, Any]:
     return overrides
 
 
-def _load_config(path: Path) -> dict[str, Any]:
+def _load_config(path: Path) -> JsonObject:
     """Load the complete YAML config supplied by PhaseSweep.
 
     :param Path path: Generated per-trial trainer config path.
     :raises ValueError: The YAML root is not a mapping.
-    :return dict[str, Any]: Parsed trainer configuration.
+    :return JsonObject: Parsed trainer configuration.
     """
-    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    loaded: object = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(loaded, dict):
         raise ValueError(f"Trainer config {path} must contain a mapping at its top level.")
     return loaded
@@ -125,11 +124,11 @@ def main() -> None:
     )
     args, remaining = p.parse_known_args()
 
-    config: dict[str, Any] = {}
+    config: JsonObject = {}
     if args.config_path is not None:
         config = _load_config(Path(args.config_path))
 
-    overrides: dict[str, Any] = {
+    overrides: dict[str, int | float] = {
         "n_layers": args.n_layers,
         "lr": args.lr,
         "weight_decay": args.weight_decay,
@@ -175,7 +174,9 @@ def main() -> None:
     )
     seed = overrides.get("seed", _get(config, "seed", None))
     if seed is not None:
-        noise = random.Random(f"{int(seed)}/{n_layers}/{lr!r}/{weight_decay!r}/{dropout!r}")
+        noise = random.Random(
+            f"{int(_scalar(seed))}/{n_layers}/{lr!r}/{weight_decay!r}/{dropout!r}"
+        )
         loss += noise.gauss(0.0, SEED_NOISE_SCALE)
 
     param_bytes = n_layers * 1_100_000

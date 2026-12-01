@@ -8,7 +8,6 @@ import numbers
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 from phasesweep.runtime.files import atomic_write_text
 from phasesweep.runtime.json import finite_nonnegative, nonempty_text
@@ -45,14 +44,14 @@ def _required_trial_environment(name: str) -> str:
     return value
 
 
-def _json_number(value: Any) -> int | float | None:
+def _json_number(value: object) -> int | float | None:
     """Convert a Python or NumPy real scalar to the JSON number it reports.
 
     NumPy scalars register as :class:`numbers.Integral` or :class:`numbers.Real`,
     so an ``np.int64`` token count or ``np.float32`` loss reports like a Python
     number. Bools and tensors are not numbers here.
 
-    :param Any value: Candidate number.
+    :param object value: Candidate number.
     :return int | float | None: The ``int`` or ``float``, or ``None`` if
         ``value`` is not a real number or a float overflows.
     """
@@ -66,10 +65,10 @@ def _json_number(value: Any) -> int | float | None:
         return None
 
 
-def _progress_values(progress: Mapping[str, Any]) -> dict[str, int | float]:
+def _progress_values(progress: Mapping[str, object]) -> dict[str, int | float]:
     """Validate named training-progress counters reported beside the step.
 
-    :param Mapping[str, Any] progress: Axis name to position, such as
+    :param Mapping[str, object] progress: Axis name to position, such as
         ``{"tokens": 2_000_000}``.
     :raises ValueError: If a name is not a string, is empty or ``step`` (the
         envelope's own axis), or a position is not a finite, non-negative number.
@@ -102,7 +101,7 @@ def report_objective(
     checkpoint: str,
     step: int,
     progress: Mapping[str, int | float] | None = None,
-    extra: Mapping[str, Any] | None = None,
+    extra: Mapping[str, object] | None = None,
 ) -> Path:
     """Atomically publish this attempt's objective as a result envelope.
 
@@ -123,7 +122,7 @@ def report_objective(
         training-progress axes at this evaluation, such as ``{"tokens": n}``. An
         extractor whose ``evaluation_axis`` names one of them compares trials on
         it instead of ``step``.
-    :param Mapping[str, Any] | None extra: Optional additional top-level JSON fields.
+    :param Mapping[str, object] | None extra: Optional additional top-level JSON fields.
     :raises RuntimeError: If called outside a compatible PhaseSweep trial.
     :raises ValueError: If objective metadata is invalid or ``extra`` replaces a
         reserved envelope field.
@@ -143,7 +142,7 @@ def report_objective(
     step_number = _json_number(step)
     if not isinstance(step_number, int) or step_number < 0:
         raise ValueError(f"step must be a non-negative integer, got {step!r}.")
-    evaluation: dict[str, Any] = {
+    evaluation: dict[str, object] = {
         "policy": nonempty_text(policy, label="policy"),
         "checkpoint": nonempty_text(checkpoint, label="checkpoint"),
         "step": step_number,
@@ -158,7 +157,7 @@ def report_objective(
     if collisions:
         raise ValueError(f"extra cannot replace reserved result field(s): {collisions!r}.")
 
-    payload: dict[str, Any] = {
+    payload: dict[str, object] = {
         **additional,
         "schema_version": 1,
         "status": "complete",

@@ -25,7 +25,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import IO, Any, Literal
+from typing import IO, Literal
 
 import optuna
 from optuna.storages import JournalStorage
@@ -77,6 +77,7 @@ from phasesweep.errors import (
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.runtime.files import fsync_directory, journal_file_path, try_flock, unlock_file
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import defer_shutdown_signals
 
 __all__ = [
@@ -224,20 +225,20 @@ def _build_phase_study(
 class _JournalSnapshot(BaseJournalBackend):
     """Replay one captured journal without rereading or writing the live file."""
 
-    logs: list[dict[str, Any]]
+    logs: list[JsonObject]
 
-    def read_logs(self, log_number_from: int) -> Iterable[dict[str, Any]]:
+    def read_logs(self, log_number_from: int) -> Iterable[JsonObject]:
         """Return snapshot records starting at the requested log number.
 
         :param int log_number_from: First record to replay.
-        :return Iterable[dict[str, Any]]: Captured records from that position.
+        :return Iterable[JsonObject]: Captured records from that position.
         """
         return self.logs[log_number_from:]
 
-    def append_logs(self, logs: list[dict[str, Any]]) -> None:
+    def append_logs(self, logs: list[JsonObject]) -> None:
         """Reject writes through an observational journal snapshot.
 
-        :param list[dict[str, Any]] logs: Records the caller attempted to append.
+        :param list[JsonObject] logs: Records the caller attempted to append.
         :raises RuntimeError: Always; the snapshot is read-only.
         """
         raise RuntimeError("A journal snapshot is read-only.")
@@ -266,21 +267,21 @@ def _capture_journal(path: Path) -> bytes | None:
     return data
 
 
-def _journal_records(data: bytes) -> tuple[list[dict[str, Any]], int]:
+def _journal_records(data: bytes) -> tuple[list[JsonObject], int]:
     """Decode captured journal bytes using Optuna's incomplete-final-line policy.
 
     Skip a final line lacking a newline or valid JSON; reject an incomplete or
     undecodable line followed by another record.
 
     :param bytes data: Journal bytes from :func:`_capture_journal`.
-    :return tuple[list[dict[str, Any]], int]: Every complete record, and the
+    :return tuple[list[JsonObject], int]: Every complete record, and the
         byte offset just past the last of them, which is ``len(data)`` unless
         a final line was skipped.
     :raises ValueError: A line that another line follows is incomplete or
         undecodable, or a line is not UTF-8.
     """
     lines = data.split(b"\n")
-    records: list[dict[str, Any]] = []
+    records: list[JsonObject] = []
     end = 0
     for index, line in enumerate(lines[:-1]):
         try:
