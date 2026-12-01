@@ -22,6 +22,7 @@ write, so an interruption keeps every row written and the next run continues fro
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import heapq
 import logging
@@ -41,7 +42,6 @@ from phasesweep.engine.attempts import (
     read_finished_attempt,
 )
 from phasesweep.engine.errors import (
-    PhaseTimeoutError,
     StudyFingerprintMismatchError,
     TrialEvidenceMissingError,
     WinnerIntegrityError,
@@ -153,21 +153,6 @@ class _AttrSheet:
         self.user_attrs[key] = value
 
 
-def _reread_record(record: PhaseIdentityRecord, reading: JsonObject) -> PhaseIdentityRecord:
-    """Return a study's identity record as it reads under other reading settings.
-
-    :param PhaseIdentityRecord record: The study's record.
-    :param JsonObject reading: The reading settings to record.
-    :return PhaseIdentityRecord: The record with its search-space history and new settings.
-    """
-    payload = {**record["payload"], READING_KEY: reading}
-    return _identity_record(
-        _semantic_payload_digest(payload),
-        payload,
-        list(record["search_spaces"]),
-    )
-
-
 def _trainer_seconds(trial: optuna.trial.FrozenTrial) -> float | None:
     """Return a finished trial's trainer time when its trainer exited successfully.
 
@@ -271,8 +256,7 @@ def _reread_trial(
         )
     except ValueError as exc:
         result = _failed_trial(rc=0, duration=seconds, failure_reason=str(exc))
-    if result.deadline_exhausted:
-        raise _reread_timeout(experiment, phase)
+    _require_reread_time(experiment, phase, None, exhausted=result.deadline_exhausted)
     if result.evidence_unreadable and result.failure_reason is not None:
         raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
     sheet = _AttrSheet(dict(trial.user_attrs))
@@ -306,31 +290,24 @@ def _reread_trial(
     )
 
 
-def _reread_timeout(experiment: Experiment, phase: Phase) -> PhaseTimeoutError:
-    """Describe a run budget that stopped re-reading before it committed every row.
-
-    :param Experiment experiment: The invocation whose run deadline expired.
-    :param Phase phase: The phase reading its kept evidence.
-    :return PhaseTimeoutError: The run's timeout refusal and resume instructions.
-    """
-    return phase_timeout(
-        f"Phase {phase.name!r} hit its run deadline while re-reading kept evidence. "
-        "The study keeps the rows already re-read.",
-        scope="run",
-        experiment=experiment,
-    )
-
-
-def _require_reread_time(experiment: Experiment, phase: Phase, deadline: float | None) -> None:
+def _require_reread_time(
+    experiment: Experiment, phase: Phase, deadline: float | None, *, exhausted: bool = False
+) -> None:
     """Refuse to start or commit a re-read after the invocation's deadline.
 
     :param Experiment experiment: Current configuration for recovery instructions.
     :param Phase phase: Phase re-reading evidence.
     :param float | None deadline: Absolute invocation deadline.
+    :param bool exhausted: Whether a read already stopped at the deadline, defaults to False.
     :raises PhaseTimeoutError: The invocation deadline has passed.
     """
-    if deadline is not None and time.monotonic() >= deadline:
-        raise _reread_timeout(experiment, phase)
+    if exhausted or (deadline is not None and time.monotonic() >= deadline):
+        raise phase_timeout(
+            f"Phase {phase.name!r} hit its run deadline while re-reading kept evidence. "
+            "The study keeps the rows already re-read.",
+            scope="run",
+            experiment=experiment,
+        )
 
 
 def adoption_identity(
@@ -338,12 +315,12 @@ def adoption_identity(
     phase: Phase,
     inherited: Mapping[str, object],
     others: Sequence[optuna.Study],
-) -> tuple[PhaseIdentityRecord, optuna.Study] | None:
+) -> PhaseIdentityRecord | None:
     """Choose the identity an empty study takes so its draws line up with kept attempts.
 
     A seeded draw depends on the search-space history in effect at its position, so an empty
-    study takes the newest study of the phase holding trials under the same inherited values and
-    a training identity the current config continues, judged with the current reading settings.
+    study takes the identity of the newest study of the phase holding trials under the same
+    inherited values and a training identity the current config continues.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase whose addressed study holds no trials.
@@ -351,8 +328,8 @@ def adoption_identity(
     :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
     :raises StudyFingerprintMismatchError: Studies with these inherited values exist but each one's
         training identity differs from the current config; the refusal names what changed.
-    :return tuple[PhaseIdentityRecord, optuna.Study] | None: The record and the study it comes
-        from, or ``None`` when no study holds these values.
+    :return PhaseIdentityRecord | None: The record under the current reading settings, or ``None``
+        when no study holds these values.
     """
     reading = reading_settings(experiment, phase)
     values = _inherited_values(phase, inherited)
@@ -366,7 +343,10 @@ def adoption_identity(
             or not _same_value(record["payload"].get("inherited_effective_overrides"), values)
         ):
             continue
-        candidate = _reread_record(record, reading)
+        payload = {**record["payload"], READING_KEY: reading}
+        candidate = _identity_record(
+            _semantic_payload_digest(payload), payload, list(record["search_spaces"])
+        )
         try:
             verdict = _judge_record(
                 candidate, trials, study.study_name, experiment, phase, inherited
@@ -374,7 +354,7 @@ def adoption_identity(
         except StudyFingerprintMismatchError as exc:
             refusal = refusal or exc
             continue
-        return verdict.record or candidate, study
+        return verdict.record or candidate
     if refusal is not None:
         raise refusal
     return None
@@ -402,9 +382,9 @@ def stamp_adoption_identity(
     if study.get_trials(deepcopy=False):
         return
     chosen = adoption_identity(experiment, phase, inherited, others)
-    if chosen is not None and chosen[0] != _recorded_identity(study):
+    if chosen is not None and chosen != _recorded_identity(study):
         _validate_study_schema(study, stamp=True)
-        _stamp_identity(study, chosen[0])
+        _stamp_identity(study, chosen)
 
 
 class _Candidate(NamedTuple):
@@ -490,17 +470,16 @@ def _allocation_order(pool: Sequence[_Candidate]) -> list[_Candidate]:
         sorted(candidates, key=lambda candidate: candidate.owner.trial.number)
         for _, candidates in sorted(by_study.items())
     ]
-
-    def started(candidate: _Candidate) -> float:
-        """Return the producing trial's start time for interleaving studies.
-
-        :param _Candidate candidate: A kept attempt in one study's allocation order.
-        :return float: The stored start as a timestamp, or zero when absent.
-        """
-        start = candidate.owner.trial.datetime_start
-        return 0.0 if start is None else start.timestamp()
-
-    return list(heapq.merge(*rows, key=started))
+    return list(
+        heapq.merge(
+            *rows,
+            key=lambda candidate: (
+                0.0
+                if (start := candidate.owner.trial.datetime_start) is None
+                else start.timestamp()
+            ),
+        )
+    )
 
 
 def _draw_params_in_domain(
@@ -535,24 +514,6 @@ def _domain(phase: Phase) -> dict[str, optuna.distributions.BaseDistribution]:
     :return dict[str, optuna.distributions.BaseDistribution]: Distribution by parameter name.
     """
     return {name: _distribution(param) for name, param in sampler_search_space(phase).items()}
-
-
-def _first_draw_attempt(
-    attempt_id: str, owner: ProducingAttempt, owners: Mapping[str, ProducingAttempt]
-) -> str:
-    """Identify an adaptive draw by its earliest physical attempt.
-
-    :param str attempt_id: ID of the attempt whose draw is wanted.
-    :param ProducingAttempt owner: Producing row of the attempt.
-    :param Mapping[str, ProducingAttempt] owners: Canonical rows across the compatible studies.
-    :return str: Earliest attempt ID found along the draw's rerun chain.
-    """
-    draw = attempt_id
-    for trial in _rerun_chain(owner.rows, owner.trial, attempts=owners):
-        identity = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-        if isinstance(identity, str):
-            draw = identity
-    return draw
 
 
 def kept_attempts(
@@ -599,14 +560,16 @@ def kept_attempts(
             attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if isinstance(attempt_id, str) and attempt_id not in owners:
                 owners[attempt_id] = ProducingAttempt(other, trial, rows)
-    draws = (
-        {
-            attempt_id: _first_draw_attempt(attempt_id, owner, owners)
-            for attempt_id, owner in owners.items()
-        }
-        if phase.sampler.type in _ADAPTIVE_SAMPLERS
-        else {}
-    )
+    # An adaptive draw is identified by the earliest physical attempt along its rerun chain.
+    draws: dict[str, str] = {}
+    if phase.sampler.type in _ADAPTIVE_SAMPLERS:
+        for attempt_id, owner in owners.items():
+            chain = _rerun_chain(owner.rows, owner.trial, attempts=owners)
+            identities = [trial.user_attrs.get(ATTEMPT_ID_ATTR) for trial in chain]
+            draws[attempt_id] = next(
+                (identity for identity in reversed(identities) if isinstance(identity, str)),
+                attempt_id,
+            )
     for attempt_id, owner in owners.items():
         if attempt_id in present or owner.study.study_name not in names:
             continue
@@ -789,18 +752,24 @@ def _settle_waiting(study: optuna.Study, number: int) -> None:
     study.tell(number, state=optuna.trial.TrialState.FAIL)
 
 
-def _finish_asked(study: optuna.Study, trial_id: int, row: optuna.trial.FrozenTrial) -> None:
-    """Turn the in-memory trial a slot's proposal was asked on into the row that fills it.
+def _finish_asked(
+    study: optuna.Study,
+    trial_id: int,
+    state: optuna.trial.TrialState,
+    value: float | None,
+    attrs: Mapping[str, object],
+) -> None:
+    """Finish the in-memory trial a slot's proposal was asked on, keeping its parameters.
 
     :param optuna.Study study: An in-memory copy.
     :param int trial_id: The asked trial's storage ID.
-    :param optuna.trial.FrozenTrial row: The row, whose parameters the trial already holds.
+    :param optuna.trial.TrialState state: The state it finishes in.
+    :param float | None value: Its objective value, if any.
+    :param Mapping[str, object] attrs: User attributes to set on it.
     """
-    for key, value in row.user_attrs.items():
-        study._storage.set_trial_user_attr(trial_id, key, value)
-    study._storage.set_trial_state_values(
-        trial_id, row.state, None if row.value is None else [row.value]
-    )
+    for key, attr in attrs.items():
+        study._storage.set_trial_user_attr(trial_id, key, attr)
+    study._storage.set_trial_state_values(trial_id, state, None if value is None else [value])
 
 
 def _adopted_row(
@@ -864,30 +833,6 @@ def _adopted_row(
         system_attrs=system_attrs,
         intermediate_values=dict(content.intermediate_values),
         trial_id=-1,
-    )
-
-
-def _placeholder(
-    experiment: Experiment, study: optuna.Study, slot: Slot, assumed: optuna.trial.TrialState
-) -> optuna.trial.FrozenTrial:
-    """Build the row a projected launch leaves in an in-memory copy.
-
-    :param Experiment experiment: Config whose bounds a stand-in measurement satisfies.
-    :param optuna.Study study: The in-memory copy.
-    :param Slot slot: A rerun slot.
-    :param optuna.trial.TrialState assumed: The state the projection assumes the launch ends in.
-    :return optuna.trial.FrozenTrial: The row.
-    """
-    source = slot.waiting or slot.rerun
-    assert source is not None
-    value, attrs = _assumed_verdict(experiment, study, assumed)
-    return optuna.trial.create_trial(
-        state=assumed,
-        value=value,
-        params=dict(source.params),
-        distributions=source.distributions,
-        system_attrs=dict(source.system_attrs),
-        user_attrs={RERUN_OF_ATTR: source.number, **attrs},
     )
 
 
@@ -1054,17 +999,25 @@ def walk(
                 or (positioned and all(candidate.position <= at for candidate in pool))
             ):
                 return
-            if asked is not None:
-                value, attrs = _assumed_verdict(experiment, mirror, assumed)
-                for key, attr in attrs.items():
-                    mirror._storage.set_trial_user_attr(asked._trial_id, key, attr)
-                mirror._storage.set_trial_state_values(
-                    asked._trial_id, assumed, None if value is None else [value]
-                )
-                continue
+            # The projected launch leaves its slot finished in the assumed state.
             if slot.waiting is not None:
                 _settle_waiting(mirror, slot.waiting.number)
-            mirror.add_trial(_placeholder(experiment, mirror, slot, assumed))
+            value, attrs = _assumed_verdict(experiment, mirror, assumed)
+            source = slot.waiting or slot.rerun
+            if asked is not None:
+                _finish_asked(mirror, asked._trial_id, assumed, value, attrs)
+            else:
+                assert source is not None  # An adaptive new draw ended the walk above.
+                mirror.add_trial(
+                    optuna.trial.create_trial(
+                        state=assumed,
+                        value=value,
+                        params=dict(source.params),
+                        distributions=source.distributions,
+                        system_attrs=dict(source.system_attrs),
+                        user_attrs={RERUN_OF_ATTR: source.number, **attrs},
+                    )
+                )
             continue
         content = read(match)
         if slot.waiting is not None:
@@ -1083,7 +1036,7 @@ def walk(
             abort_recorded=state.abort is not None,
         )
         if asked is not None:
-            _finish_asked(mirror, asked._trial_id, row)
+            _finish_asked(mirror, asked._trial_id, row.state, row.value, row.user_attrs)
         else:
             mirror.add_trial(row)
         pool.remove(match)
@@ -1631,8 +1584,6 @@ def launch_batch(
 class AdoptionPlan:
     """What adoption would do to a study, projected without reading evidence or writing."""
 
-    #: The study an empty study takes its identity from, or ``None`` for one that has one.
-    source: optuna.Study | None
     #: Rows adopted before the first launch, by kind.
     adoption: Adoption
     #: The study at its first launch when every re-read measures, and when every one fails.
@@ -1674,34 +1625,6 @@ def _left_for_launch(
     return left
 
 
-def _identity_after_growth(
-    experiment: Experiment,
-    phase: Phase,
-    inherited: Mapping[str, object],
-    study: optuna.Study,
-    record: PhaseIdentityRecord,
-) -> PhaseIdentityRecord:
-    """Return the identity a run binds the study to before it adopts, growth included.
-
-    The run's fingerprint check records a grown search space before adoption
-    (:func:`~phasesweep.engine.fingerprints._judge_identity`), so a projection walks the cells and
-    draws the grown space adds. A config the study cannot continue under keeps the recorded
-    identity; the ordinary fingerprint check reports that refusal.
-
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
-    :param Mapping[str, object] inherited: The parent layer the phase inherits now.
-    :param optuna.Study study: The addressed study.
-    :param PhaseIdentityRecord record: Its recorded identity.
-    :return PhaseIdentityRecord: The identity the run would hold when it adopts.
-    """
-    try:
-        verdict = _judge_identity(study, experiment, phase, inherited)
-    except StudyFingerprintMismatchError:
-        return record
-    return record if verdict.record is None else verdict.record
-
-
 def plan_adoption(
     experiment: Experiment,
     phase: Phase,
@@ -1730,16 +1653,16 @@ def plan_adoption(
     others = [other for other in others if other.study_name != study_name]
     if not others:
         return None
-    source = None
     record = None if study is None else _recorded_identity(study)
     if study is None or not study.get_trials(deepcopy=False):
-        chosen = adoption_identity(experiment, phase, inherited, others)
-        if chosen is None:
-            return None
-        record, source = chosen
+        record = adoption_identity(experiment, phase, inherited, others)
     elif record is not None:
-        record = _identity_after_growth(experiment, phase, inherited, study, record)
-    else:
+        # The run records a grown search space before it adopts, so the projection walks the
+        # cells and draws growth adds; a refused config keeps the recorded identity and the
+        # ordinary fingerprint check reports it.
+        with contextlib.suppress(StudyFingerprintMismatchError):
+            record = _judge_identity(study, experiment, phase, inherited).record or record
+    if record is None:
         return None
     projections = []
     replay = None
@@ -1823,7 +1746,6 @@ def plan_adoption(
         projections.append((first, adoption, launches, False))
     (complete, adoption, low, partial), (failed, _, high, _) = projections
     return AdoptionPlan(
-        source=source,
         adoption=adoption,
         complete=complete,
         failed=failed,

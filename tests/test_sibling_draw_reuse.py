@@ -20,6 +20,7 @@ from phasesweep.engine.errors import (
     LaunchEnvironmentError,
     PhaseTimeoutError,
     TrialTargetRefusedError,
+    phase_timeout,
 )
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.paths import _generation_config_snapshot_path
@@ -377,7 +378,7 @@ def test_fill_preview_counts_donors_outside_its_source(
     )
     if interrupted_fill:
         with patch.object(reread_ops, "_reread_trial", wraps=reread_ops._reread_trial) as read:
-            read.side_effect = [reread_ops._reread_timeout(target, target.phases[0])]
+            read.side_effect = [phase_timeout("re-read stopped", scope="run", experiment=target)]
             with pytest.raises(PhaseTimeoutError):
                 run_experiment(target)
         # Other studies recorded x=3 and x=4 under the loss extraction, so both are kept
@@ -574,7 +575,7 @@ def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(
         patch.object(
             reread_ops,
             "read_finished_attempt",
-            side_effect=reread_ops._reread_timeout(target, grown),
+            side_effect=phase_timeout("re-read stopped", scope="run", experiment=target),
         ) as read,
         pytest.raises(PhaseTimeoutError, match=scope + " deadline") as exc,
     ):
