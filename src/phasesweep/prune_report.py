@@ -9,7 +9,6 @@ terminal; rows wrap only their last column.
 from __future__ import annotations
 
 import sys
-from collections.abc import Sequence
 from pathlib import Path
 
 import click
@@ -17,8 +16,6 @@ import click
 from phasesweep.config.models import Experiment
 from phasesweep.engine.prune import (
     PRUNING_DIR,
-    PhasePrune,
-    PruneEntry,
     PrunePlan,
     plan_prune,
     prune_trial_directories,
@@ -36,6 +33,13 @@ from phasesweep.runtime.terminal import (
 
 #: The action column's width: the longest action word.
 _ACTION_WIDTH = len("delete")
+
+#: What every deleted trial keeps, after the one thing a deletion cannot undo.
+_KEEPS = (
+    "Each deleted trial keeps its recorded value, rank and attempt records, and a copy of the files its "
+    "metric, constraints, observations and JSON gates read, so a changed reading setting can "
+    "re-read it."
+)
 
 
 def _size_text(size: int) -> str:
@@ -62,129 +66,6 @@ def _directories(count: int) -> str:
     return f"{count:,} trial {'directory' if count == 1 else 'directories'}"
 
 
-def _label(entry: PruneEntry) -> str:
-    """Say what a row's last column holds: a deleted trial's state and params, or a reason.
-
-    :param PruneEntry entry: The directory's entry.
-    :return str: The text.
-    """
-    if entry.kept is not None:
-        return entry.kept
-    params = " ".join(f"{key}={param_text(value)}" for key, value in entry.params.items())
-    return f"{entry.state} {params}" if params else entry.state
-
-
-def _row(
-    action: str,
-    trial: str,
-    size: str,
-    label: str,
-    *,
-    widths: tuple[int, int],
-    width: int,
-    color: bool,
-) -> list[str]:
-    """Lay out one row, its label wrapping under itself.
-
-    :param str action: ``delete``, ``keep`` or ``finish``.
-    :param str trial: ``trial N``, or empty for a leftover.
-    :param str size: The size text.
-    :param str label: The last column's text.
-    :param tuple[int, int] widths: The trial and size columns' widths.
-    :param int width: Terminal width.
-    :param bool color: Whether to style the action word.
-    :return list[str]: The row's lines.
-    """
-    lead = f"{INDENT}{action.ljust(_ACTION_WIDTH)}{GAP}{trial.ljust(widths[0])}{GAP}"
-    lead += f"{size.rjust(widths[1])}{GAP}"
-    lines = wrap(label, width, indent=lead, subsequent_indent=" " * len(lead))
-    if color and action != "keep":
-        lines[0] = (
-            INDENT + paint(action, "warning", color=True) + lines[0][len(INDENT) + len(action) :]
-        )
-    return lines
-
-
-def _path_line(path: Path, *, color: bool) -> str:
-    """Show a path whole under the trial column of its row.
-
-    :param Path path: The directory.
-    :param bool color: Whether to dim it.
-    :return str: The line.
-    """
-    return f"{INDENT}{' ' * (_ACTION_WIDTH + len(GAP))}" + paint(
-        display_path(path), "path", color=color
-    )
-
-
-def _phase_lines(
-    phase: PhasePrune, *, widths: tuple[int, int], width: int, color: bool
-) -> list[str]:
-    """Render one phase's heading and rows.
-
-    :param PhasePrune phase: The phase's entries and leftovers.
-    :param tuple[int, int] widths: The trial and size columns' widths, shared by every phase.
-    :param int width: Terminal width.
-    :param bool color: Whether to style the text.
-    :return list[str]: The lines.
-    """
-    deleted = sum(entry.kept is None for entry in phase.entries)
-    if phase.entries:
-        heading = f"{phase.phase.name}: delete {deleted} of {_directories(len(phase.entries))}"
-    else:
-        heading = f"{phase.phase.name}: no trial directories"
-    lines = wrap(heading, width, subsequent_indent=INDENT)
-    for path, size in phase.leftovers:
-        lines.extend(
-            _row(
-                "finish",
-                "",
-                _size_text(size),
-                f"left in {PRUNING_DIR}/ by a stopped prune",
-                widths=widths,
-                width=width,
-                color=color,
-            )
-        )
-        lines.append(_path_line(path, color=color))
-    for entry in phase.entries:
-        action = "keep" if entry.kept is not None else "delete"
-        lines.extend(
-            _row(
-                action,
-                f"trial {entry.trial}",
-                _size_text(entry.size),
-                _label(entry),
-                widths=widths,
-                width=width,
-                color=color,
-            )
-        )
-        if entry.kept is None:
-            lines.append(_path_line(entry.path, color=color))
-    return lines
-
-
-def _widths(phases: Sequence[PhasePrune]) -> tuple[int, int]:
-    """Size the trial and size columns to the longest text either holds.
-
-    :param Sequence[PhasePrune] phases: Every phase.
-    :return tuple[int, int]: The two widths.
-    """
-    trials = [f"trial {entry.trial}" for phase in phases for entry in phase.entries]
-    sizes = [_size_text(entry.size) for phase in phases for entry in phase.entries]
-    sizes += [_size_text(size) for phase in phases for _, size in phase.leftovers]
-    return max(map(len, trials), default=0), max(map(len, sizes), default=0)
-
-
-#: What every deleted trial keeps, after the one thing a deletion cannot undo.
-_KEEPS = (
-    "Each deleted trial keeps its recorded value, rank and attempt records, and a copy of the files its "
-    "metric, constraints, observations and JSON gates read, so a changed reading setting can "
-    "re-read it."
-)
-
-
 def _render_prune_plan(
     plan: PrunePlan,
     config: str,
@@ -207,64 +88,62 @@ def _render_prune_plan(
     :param bool color: Whether to style the text.
     :return str: The report.
     """
-    lines = [
-        f"phasesweep prune{GAP}{config}{GAP}--confirm"
-        if confirm
-        else f"phasesweep prune{GAP}{config}"
-    ]
+    # Per phase, its heading and rows: action, trial, size, last column, and a path to show.
+    sections: list[tuple[str, list[tuple[str, str, str, str, Path | None]]]] = []
+    for phase in plan.phases:
+        rows: list[tuple[str, str, str, str, Path | None]] = [
+            ("finish", "", _size_text(size), f"left in {PRUNING_DIR}/ by a stopped prune", path)
+            for path, size in phase.leftovers
+        ]
+        for entry in phase.entries:
+            params = " ".join(f"{key}={param_text(value)}" for key, value in entry.params.items())
+            action, label, path = "delete", f"{entry.state} {params}".strip(), entry.path
+            if entry.kept is not None:
+                action, label, path = "keep", entry.kept, None
+            rows.append((action, f"trial {entry.trial}", _size_text(entry.size), label, path))
+        deleted = sum(entry.kept is None for entry in phase.entries)
+        heading = f"{phase.phase.name}: no trial directories"
+        if phase.entries:
+            heading = f"{phase.phase.name}: delete {deleted} of {_directories(len(phase.entries))}"
+        sections.append((heading, rows))
+
+    every_row = [row for _heading, rows in sections for row in rows]
+    trial_width = max((len(row[1]) for row in every_row), default=0)
+    size_width = max((len(row[2]) for row in every_row), default=0)
+    lines = [f"phasesweep prune{GAP}{config}" + (f"{GAP}--confirm" if confirm else "")]
     if not confirm:
         lines.extend(wrap("Report only: nothing is deleted without --confirm.", width))
-    widths = _widths(plan.phases)
-    for phase in plan.phases:
-        lines.append("")
-        lines.extend(_phase_lines(phase, widths=widths, width=width, color=color))
+    for heading, rows in sections:
+        lines.extend(["", *wrap(heading, width, subsequent_indent=INDENT)])
+        for action, trial, size, label, path in rows:
+            lead = f"{INDENT}{action.ljust(_ACTION_WIDTH)}{GAP}{trial.ljust(trial_width)}{GAP}"
+            lead += f"{size.rjust(size_width)}{GAP}"
+            drawn = wrap(label, width, indent=lead, subsequent_indent=" " * len(lead))
+            if color and action != "keep":
+                word = paint(action, "warning", color=True)
+                drawn[0] = INDENT + word + drawn[0][len(INDENT) + len(action) :]
+            lines.extend(drawn)
+            if path is not None:
+                # The path goes whole under the trial column, so it can be copied.
+                shown = paint(display_path(path), "path", color=color)
+                lines.append(f"{INDENT}{' ' * (_ACTION_WIDTH + len(GAP))}{shown}")
     lines.append("")
-    deletes = bool(plan.deletions) or any(phase.leftovers for phase in plan.phases)
-    if not deletes:
+    if not every_row or all(row[0] == "keep" for row in every_row):
         lines.append("Nothing to delete.")
-        return "\n".join(lines)
-    if confirm:
-        return "\n".join(lines)
-    lines.extend(
-        wrap(
-            "Deleted trainer files cannot be restored: a run that would select a deleted trial "
-            f"refuses and names it. Deleting these frees {_size_text(plan.freed)}. {_KEEPS}",
-            width,
-        )
-    )
-    if busy:
+    elif not confirm:
         lines.extend(
             wrap(
-                "A run holds this experiment's lock, so --confirm is refused until it stops.",
+                "Deleted trainer files cannot be restored: a run that would select a deleted "
+                f"trial refuses and names it. Deleting these frees {_size_text(plan.freed)}. "
+                f"{_KEEPS}",
                 width,
             )
         )
-    lines.extend(["", "Delete them:", f"{INDENT}{command}"])
+        if busy:
+            refused = "A run holds this experiment's lock, so --confirm is refused until it stops."
+            lines.extend(wrap(refused, width))
+        lines.extend(["", "Delete them:", f"{INDENT}{command}"])
     return "\n".join(lines)
-
-
-def _deleted_line(path: Path, size: int, *, color: bool) -> str:
-    """Report one removed directory as it goes.
-
-    :param Path path: The directory's path before it was moved aside, or a leftover.
-    :param int size: Its size.
-    :param bool color: Whether to dim the path.
-    :return str: ``deleted  <size>  <path>``.
-    """
-    return f"deleted{GAP}{_size_text(size)}{GAP}" + paint(display_path(path), "path", color=color)
-
-
-def _freed_text(plan: PrunePlan, *, width: int) -> str:
-    """Close a confirmed prune with what it freed.
-
-    :param PrunePlan plan: The plan carried out.
-    :param int width: Terminal width.
-    :return str: The closing paragraph, empty when nothing was deleted.
-    """
-    count = len(plan.deletions) + sum(len(phase.leftovers) for phase in plan.phases)
-    if not count:
-        return ""
-    return "\n".join(wrap(f"Freed {_size_text(plan.freed)} from {_directories(count)}.", width))
 
 
 def prune_command(
@@ -286,18 +165,27 @@ def prune_command(
 
         :param PrunePlan plan: The plan.
         """
-        text = _render_prune_plan(
-            plan, config, command=command, confirm=confirm, busy=busy, width=width, color=color
+        click.echo(
+            _render_prune_plan(
+                plan, config, command=command, confirm=confirm, busy=busy, width=width, color=color
+            )
         )
-        click.echo(text)
+
+    def deleted(path: Path, size: int) -> None:
+        """Report one removed directory as it goes.
+
+        :param Path path: The directory's path before it was moved aside, or a leftover.
+        :param int size: Its size.
+        """
+        shown = paint(display_path(path), "path", color=color)
+        click.echo(f"deleted{GAP}{_size_text(size)}{GAP}{shown}")
 
     if not confirm:
         show(plan_prune(experiment))
         return
-    plan = prune_trial_directories(
-        experiment,
-        planned=show,
-        deleted=lambda path, size: click.echo(_deleted_line(path, size, color=color)),
-    )
-    if closing := _freed_text(plan, width=width):
-        click.echo(closing)
+    plan = prune_trial_directories(experiment, planned=show, deleted=deleted)
+    count = len(plan.deletions) + sum(len(phase.leftovers) for phase in plan.phases)
+    if count:
+        click.echo(
+            "\n".join(wrap(f"Freed {_size_text(plan.freed)} from {_directories(count)}.", width))
+        )
