@@ -10,12 +10,14 @@ error at the moment it is violated rather than a diff noticed afterwards.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import stat
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -109,6 +111,24 @@ def tree_changes(before: dict[str, TreeEntry], after: dict[str, TreeEntry]) -> d
         if changed:
             diff[path] = ", ".join(changed)
     return diff
+
+
+@contextlib.contextmanager
+def readonly_tree(root: Path) -> Iterator[None]:
+    """Fail when anything below ``root`` changes before the block exits.
+
+    A tree several tests share is read-only by construction: the first test
+    that writes to it fails here, naming what it changed, instead of leaving a
+    later reader to fail on state it never set up.
+
+    :param Path root: Shared directory the block must leave as it found it.
+    :return Iterator[None]: Context in which ``root`` is only read.
+    """
+    before = tree_snapshot(root)
+    yield
+    changes = tree_changes(before, tree_snapshot(root))
+    if changes:
+        pytest.fail(f"a test changed the shared read-only tree {root}: {changes}")
 
 
 @dataclass(frozen=True)

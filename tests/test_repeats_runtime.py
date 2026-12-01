@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import shutil
 import statistics
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
@@ -37,8 +38,13 @@ from phasesweep.engine.read import _winner_view, read_result, read_status, read_
 from phasesweep.engine.repeats import ReduceName, _validate_repeats_block, reduce_values, spread
 from phasesweep.engine.resume import _published_for_resume
 from phasesweep.runtime.json import JsonObject
-from tests.conftest import make_experiment, write_trainer
-from tests.ledger_fixtures import published_generation_id, reseal_winner, winner_payload
+from tests.conftest import isolated_module_build, make_experiment, write_trainer
+from tests.ledger_fixtures import (
+    published_generation_id,
+    readonly_tree,
+    reseal_winner,
+    winner_payload,
+)
 
 
 def _seed_trainer(tmp_path: Path) -> Path:
@@ -236,21 +242,15 @@ def _repeats_publication(tmp_path: Path, **phase_overrides: object) -> tuple[Exp
 @pytest.fixture(scope="module")
 def readonly_repeats_publication(
     tmp_path_factory: pytest.TempPathFactory,
-) -> tuple[Experiment, str]:
+) -> Iterator[tuple[Experiment, str]]:
     """Publish one CPU-only repeat group tree for consumers that never mutate its files."""
     root = tmp_path_factory.mktemp("repeats-read")
-    locks = root / "locks"
-    locks.mkdir(mode=0o700)
-    locks.chmod(0o700)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.delenv("PHASESWEEP_HOME", raising=False)
-        patch.setenv("XDG_STATE_HOME", str(root / "state-home"))
-        patch.setenv("XDG_CACHE_HOME", str(root / "cache-home"))
-        patch.setenv("PHASESWEEP_LOCK_DIR", str(locks))
-        patch.setenv("CUDA_VISIBLE_DEVICES", "")
-        patch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
-        patch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: False)
-        return _repeats_publication(root)
+    tree = root / "tree"
+    tree.mkdir()
+    with isolated_module_build(root / "env"):
+        published = _repeats_publication(tree)
+    with readonly_tree(tree):
+        yield published
 
 
 def _members(winner: JsonObject) -> list[JsonObject]:

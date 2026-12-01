@@ -600,6 +600,31 @@ def restored_signal_ownership() -> Iterator[None]:
         shutdown._servicing_signum = prior_servicing
 
 
+@contextlib.contextmanager
+def isolated_module_build(root: Path) -> Iterator[None]:
+    """Give a module-scoped fixture's build the isolation the autouse fixtures give each test.
+
+    A module-scoped fixture is set up before any function-scoped autouse
+    fixture of its first test, so the build would otherwise run against the
+    real homes, caches, lock directory, GPU inventory and signal state.
+
+    :param Path root: Directory receiving the build's homes, caches and lock directory.
+    :return Iterator[None]: Context in which the shared tree is built.
+    """
+    locks = root / "locks"
+    locks.mkdir(mode=0o700, parents=True)
+    locks.chmod(0o700)
+    with pytest.MonkeyPatch.context() as patch, restored_signal_ownership():
+        patch.delenv("PHASESWEEP_HOME", raising=False)
+        patch.setenv("XDG_STATE_HOME", str(root / "state-home"))
+        patch.setenv("XDG_CACHE_HOME", str(root / "cache-home"))
+        patch.setenv("PHASESWEEP_LOCK_DIR", str(locks))
+        patch.setenv("CUDA_VISIBLE_DEVICES", "")
+        patch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
+        patch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: False)
+        yield
+
+
 @pytest.fixture(autouse=True)
 def isolate_signal_ownership_tokens() -> Iterator[None]:
     """Snapshot and restore PhaseSweep's process-level signal state per test.
