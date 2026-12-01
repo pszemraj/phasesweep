@@ -96,11 +96,7 @@ def _trial_dir_for(
 
 
 def _attempt_dir(phase_dir: Path, attempt_id: str) -> Path:
-    """Return the directory holding one attempt's own records, beside the trial directories.
-
-    The lifecycle record, process identity, command, captured streams, environment record
-    and evidence baseline live here rather than in the trial directory, so
-    a trainer that clears its output directory cannot delete its own process identity.
+    """Return an attempt's records directory, beside the trial directories so a trainer cannot clear it.
 
     :param Path phase_dir: Phase directory holding the trial directory.
     :param str attempt_id: Attempt whose records are addressed.
@@ -240,10 +236,7 @@ def _generation_winner_files(generation_dir: Path) -> Iterator[tuple[str, Path]]
 
 
 def _recorded_winner_paths(artifact_root: Path) -> Iterator[tuple[str, Path]]:
-    """List every entry at a winner record's path, in any generation.
-
-    An entry of any type is listed, so a caller that must honor every record can refuse one it
-    cannot read instead of passing over it.
+    """List every entry of any type at a winner record's path, in any generation.
 
     :param Path artifact_root: Experiment artifact directory.
     :return Iterator[tuple[str, Path]]: Generation ID and path of each entry, in generation and
