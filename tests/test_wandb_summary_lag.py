@@ -27,7 +27,8 @@ from phasesweep.evidence.evaluation import (
     NothingToScoreError,
     run_extractor,
 )
-from phasesweep.evidence.mlflow import merge_histories, select_observation
+from phasesweep.evidence.history import merge_attempt_histories
+from phasesweep.evidence.mlflow import select_observation
 from phasesweep.evidence.models import MlflowExtractor, WandbExtractor, WandbSummaryRequiredGate
 from tests.conftest import (
     make_experiment,
@@ -659,9 +660,12 @@ def test_a_run_that_never_logs_the_axis_fails_the_read(monkeypatch: pytest.Monke
 def test_wandb_and_mlflow_retain_the_same_history(monkeypatch: pytest.MonkeyPatch) -> None:
     """Both trackers keep an earlier attempt's values only below a later attempt's lowest position."""
     attempts = (((100, 0.5), (200, 0.1)), ((300, 0.3), (150, 0.9)))
-    mlflow_history = merge_histories(
+    mlflow_history = merge_attempt_histories(
         [
-            [{"step": step, "timestamp": 10 * n + i, "value": v} for i, (step, v) in enumerate(a)]
+            [
+                (step, {"step": step, "timestamp": 10 * n + i, "value": v})
+                for i, (step, v) in enumerate(a)
+            ]
             for n, a in enumerate(attempts)
         ]
     )

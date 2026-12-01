@@ -691,7 +691,8 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
     :return JsonObject: The capture, plus ``objective_run_id`` naming the run whose history
         supplied the objective.
     """
-    from phasesweep.evidence.mlflow import merge_histories, observation_id, select_observation
+    from phasesweep.evidence.history import merge_attempt_histories
+    from phasesweep.evidence.mlflow import history_position, observation_id, select_observation
     from phasesweep.evidence.models import MlflowExtractor, MlflowRequiredGate
 
     query, own, earlier = request["query"], request["binding"], request["earlier"]
@@ -780,8 +781,9 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                         raise ValueError(
                             f"MLflow run finished with metric {key!r} but no history for it."
                         )
-                records = merge_histories(
-                    [*(_metric_records(client, prior["run_id"], key) for prior in earlier), history]
+                attempts = [*(_metric_records(client, p["run_id"], key) for p in earlier), history]
+                records = merge_attempt_histories(
+                    [[(history_position(r)[0], r) for r in attempt] for attempt in attempts]
                 )
                 for identity, spec in selections.items():
                     if spec.metric_key != key:

@@ -7,7 +7,6 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
-from phasesweep.evidence.history import merge_attempt_histories
 from phasesweep.evidence.models import (
     Gate,
     MlflowExtractor,
@@ -90,25 +89,7 @@ def compile_query(experiment: Experiment, gates: list[Gate]) -> MlflowQuery | No
     }
 
 
-def merge_histories(
-    histories: Sequence[Sequence[Mapping[str, object]]],
-) -> list[Mapping[str, object]]:
-    """Merge one metric's histories from a trial's attempts into the trial's history.
-
-    The first step logged by a newer attempt replaces the earlier history from that step
-    onward, including steps the resumed trainer never reaches again.
-
-    :param Sequence[Sequence[Mapping[str, object]]] histories: Each attempt's records,
-        oldest attempt first.
-    :raises ValueError: A history record has no valid step or timestamp.
-    :return list[Mapping[str, object]]: The merged records, for :func:`select_observation`.
-    """
-    return merge_attempt_histories(
-        [[(_history_position(record)[0], record) for record in history] for history in histories]
-    )
-
-
-def _history_position(record: Mapping[str, object]) -> tuple[int, int]:
+def history_position(record: Mapping[str, object]) -> tuple[int, int]:
     """Return a metric record's step and timestamp.
 
     :param Mapping[str, object] record: One MLflow metric record.
@@ -135,7 +116,7 @@ def select_observation(
     for record in history:
         if any(record.get(k) is not None for k in ("model_id", "dataset_name", "dataset_digest")):
             raise ValueError("Model/dataset-scoped MLflow metrics are unsupported.")
-        step, timestamp = _history_position(record)
+        step, timestamp = history_position(record)
         value = record.get("value")
         if isinstance(value, bool) or not isinstance(value, int | float):
             raise ValueError("MLflow metric values must be numbers, not booleans.")
