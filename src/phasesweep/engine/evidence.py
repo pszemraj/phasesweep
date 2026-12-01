@@ -70,7 +70,7 @@ from phasesweep.runtime.files import (
     file_sha256,
     fsync_directory,
 )
-from phasesweep.runtime.json import JsonObject, finite_nonnegative, json_float
+from phasesweep.runtime.json import JsonObject, finite_nonnegative, float_or_none
 from phasesweep.runtime.process import (
     read_attempt_lifecycle,
 )
@@ -322,15 +322,8 @@ def _validate_objective_provenance(provenance: Mapping[str, object], *, subject:
         ):
             fail("invalid remote summary subset")
         for key, value in values.items():
-            try:
-                valid = (
-                    isinstance(key, str)
-                    and bool(key)
-                    and math.isfinite(json_float(value, label=key))
-                )
-            except ValueError:
-                valid = False
-            if not valid:
+            number = float_or_none(value)
+            if not isinstance(key, str) or not key or number is None or not math.isfinite(number):
                 fail("invalid remote numeric evidence")
     if kind == "mlflow":
         if (
