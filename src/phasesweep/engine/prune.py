@@ -221,6 +221,8 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
 class _PhaseRows:
     """What the rows of every study of one phase say about its trial directories."""
 
+    #: The phase's producing rows by attempt ID, from the same capture.
+    attempts: Mapping[str, ProducingAttempt]
     #: Why each directory is kept, by name; the first reason found stands.
     kept: dict[str, str] = field(default_factory=dict)
     #: The rows that name each directory, by name.
@@ -244,10 +246,10 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
     :param Experiment experiment: Current config, whose phase target and bounds apply.
     :param Phase phase: The phase.
     :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
-    :return _PhaseRows: The kept directories and the rows naming each directory.
+    :return _PhaseRows: The producing rows, the kept directories and the rows naming each
+        directory.
     """
-    found = _PhaseRows()
-    attempts: Mapping[str, ProducingAttempt] = producing_attempts(studies)
+    found = _PhaseRows(producing_attempts(studies))
     axis = repeat_axis(phase)
     for study in studies:
         trials = study.get_trials(deepcopy=False)
@@ -283,7 +285,7 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
                 continue
             found.keep(names.get(trial.number), reason)
             try:
-                continued = _expected_trial_dir_name(numbered, trial, attempts=attempts)
+                continued = _expected_trial_dir_name(numbered, trial, attempts=found.attempts)
             except PhaseSweepError as exc:
                 found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
                 return found
@@ -350,7 +352,6 @@ def _phase_plan(
     """
     phase_dir = _phase_dir(experiment, phase.name)
     found = _read_rows(experiment, phase, studies)
-    attempts = producing_attempts(studies)
     measurements = _shared_measurements(studies)
     entries: list[PruneEntry] = []
     for path, opener in _trial_directories(phase_dir):
@@ -394,7 +395,7 @@ def _phase_plan(
                         measurements.get(name, ()), key=lambda item: (item.attempt_id, item.path)
                     )
                 ),
-                last_measured=_last_measured_attempt(name, rows, attempts),
+                last_measured=_last_measured_attempt(name, rows, found.attempts),
             )
         )
     pruning = phase_dir / PRUNING_DIR
