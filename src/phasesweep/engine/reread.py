@@ -836,7 +836,9 @@ def _adopted_row(
         sequence, outcome.outcome, metric=outcome.metric, cause=outcome.cause, policy=outcome.policy
     )
     if not attrs.get(TRAINER_ENV_DIGEST_ATTR):
-        environment = _trial_environment(candidate.owner.study, candidate.owner.trial)
+        environment = _trial_environment(
+            candidate.owner.study, candidate.owner.trial, restore=False
+        )
         if environment is not None:
             attrs[TRAINER_ENV_DIGEST_ATTR] = environment
     if slot.rerun is not None:

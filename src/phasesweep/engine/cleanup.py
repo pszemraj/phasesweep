@@ -34,7 +34,7 @@ from phasesweep.engine.state import (
     _trial_outcome_payload,
     _unique_trial_outcomes,
 )
-from phasesweep.engine.study_policy import _restore_prelaunch_environment_identity
+from phasesweep.engine.study_policy import _trial_environment
 from phasesweep.errors import OperatorAction, ProcessCleanupUncertainError
 
 log = logging.getLogger(__name__)
@@ -83,7 +83,7 @@ def project_stale_trials(
             outcome = outcomes.get(trial.number)
             predicted = _recovered_trial_state(trial, outcome)
             if TRIAL_DIR_ATTR not in trial.user_attrs:
-                _restore_prelaunch_environment_identity(mirror, trial)
+                _trial_environment(mirror, trial, restore=True)
             if predicted == "EVIDENCE_PENDING":
                 evidence_pending = True
                 if not assume_pending_failures:
@@ -183,7 +183,7 @@ def _recover_study_trials(
             _record_cleanup_recovery(study, trial)
         elif confirm:
             if TRIAL_DIR_ATTR not in trial.user_attrs:
-                _restore_prelaunch_environment_identity(study, trial)
+                _trial_environment(study, trial, restore=True)
             if not _fail_stale_running_trial(
                 study, trial, record=record, experiment=experiment, report=report
             ):

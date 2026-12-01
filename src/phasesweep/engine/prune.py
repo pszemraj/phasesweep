@@ -6,7 +6,7 @@ directory, the directory is dead weight: the trial keeps its recorded value and 
 (invariant 37). Every rule here that says a directory is still needed is the run's own, read from
 the ledger rather than from the current config's schedule, which an edit after the prune can
 change: an interrupted draw no finished row measured
-(:func:`phasesweep.engine.study_policy._rerun_sources`), a failure no rerun replaced
+(:func:`phasesweep.engine.study_policy._scheduled_reruns`), a failure no rerun replaced
 (:func:`phasesweep.engine.state._unreplaced_attempts`), the directory a launch continues (:func:`phasesweep.engine.trial_dirs._expected_trial_dir_name`), and
 the trial selection picks (:func:`phasesweep.engine.selection.select_winner`).
 
@@ -48,7 +48,7 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.repeats import evidence_members, repeat_axis
 from phasesweep.engine.selection import NoFeasibleTrialError, _rank_groups, select_winner
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, _recorded_trial_dir, _unreplaced_attempts
-from phasesweep.engine.study_policy import _rerun_sources
+from phasesweep.engine.study_policy import _scheduled_reruns
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _expected_trial_dir_name,
@@ -188,7 +188,7 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
 
     :param optuna.trial.FrozenTrial trial: A row of a study of the phase.
     :param bool unmeasured: Whether it is interrupted and no finished row measured its draw
-        (:func:`phasesweep.engine.study_policy._rerun_sources`), so a rerun resumes there.
+        (:func:`phasesweep.engine.study_policy._scheduled_reruns`), so a rerun resumes there.
     :param bool unreplaced: Whether no rerun names it. Such a failure is continued in place by a
         raised target's or a sibling reading's retry, or read there again by a corrected reading
         setting; a replaced one never is, since only a cell's latest failure is retried and its
@@ -271,7 +271,7 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
         if axis is not None:
             for number in _rank_groups(trials, experiment, axis).incomplete_group:
                 found.keep(names.get(number), "member of an incomplete repeat group")
-        unmeasured = {trial.number for trial in _rerun_sources(trials)}
+        unmeasured = {trial.number for trial in _scheduled_reruns(trials, None)}
         unreplaced = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
         for trial in trials:
             reason = _owed_work(trial, trial.number in unmeasured, trial.number in unreplaced)

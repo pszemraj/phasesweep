@@ -78,7 +78,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _record_reruns,
-    _rerun_sources,
+    _scheduled_reruns,
 )
 from phasesweep.engine.workers import _await_worker_trials, _WorkerTrials
 from phasesweep.errors import OPERATOR_STEPS, OperatorAction, PhaseSweepError
@@ -317,7 +317,7 @@ def test_each_interrupted_trial_gets_exactly_one_waiting_rerun_carrying_its_draw
     assert rerun.params == {"a": 1, "b": 1}
     assert rerun.system_attrs == {"grid_id": 4}
     assert rerun.user_attrs == {RERUN_OF_ATTR: 0}
-    assert _rerun_sources(study.get_trials(deepcopy=False)) == []
+    assert _scheduled_reruns(study.get_trials(deepcopy=False), None) == []
 
 
 def test_an_interrupted_rerun_gets_its_own_rerun_and_its_source_is_not_rescheduled() -> None:

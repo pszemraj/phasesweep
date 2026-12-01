@@ -785,23 +785,6 @@ def _record_allocation_context(
     )
 
 
-def _rerun_sources(trials: Sequence[optuna.trial.FrozenTrial]) -> list[optuna.trial.FrozenTrial]:
-    """Return interrupted trials that still need a result, in trial-number order.
-
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :return list[optuna.trial.FrozenTrial]: Interrupted trials without a rerun or a measurement.
-    """
-    sources = _unreplaced_attempts(trials, interrupted=True)
-    if not sources:
-        return []
-    positions = _draw_positions(trials)
-    measured = _measured_draw_positions(trials)
-    return sorted(
-        (trial for trial in sources if positions[trial.number] not in measured),
-        key=lambda trial: trial.number,
-    )
-
-
 def _undrawn_grid_cells(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
     """Count the cells a grid study has not allocated a draw position to yet.
 
@@ -822,7 +805,8 @@ def _scheduled_reruns(
 ) -> list[optuna.trial.FrozenTrial]:
     """Return the trials a run reruns before any new draw and has not yet queued.
 
-    Interrupted trials come first, then retried failures, each in trial-number order.
+    Interrupted trials whose draw nothing measured come first, then retried failures, each in
+    trial-number order.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
     :param Phase | None phase: Phase whose target may retry a failed fixed trial or grid cell,
@@ -830,7 +814,13 @@ def _scheduled_reruns(
     :param bool after_undrawn: Also count the grid retries that wait for undrawn cells.
     :return list[optuna.trial.FrozenTrial]: The trials to rerun, in scheduling order.
     """
-    sources = _rerun_sources(trials)
+    interrupted = _unreplaced_attempts(trials, interrupted=True)
+    positions = _draw_positions(trials) if interrupted else {}
+    measured = _measured_draw_positions(trials) if interrupted else set()
+    sources = sorted(
+        (trial for trial in interrupted if positions[trial.number] not in measured),
+        key=lambda trial: trial.number,
+    )
     if phase is None:
         return sources
     finished = _finished_trial_count(trials)
@@ -1077,11 +1067,14 @@ def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[tuple[int, 
     return [(source.number, reruns[source.number]) for source in sources]
 
 
-def _trial_environment(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> str | None:
+def _trial_environment(
+    study: optuna.Study, trial: optuna.trial.FrozenTrial, *, restore: bool
+) -> str | None:
     """Return a trial's environment digest, or its allocation's when it never launched.
 
     :param optuna.Study study: Study containing the allocation context.
     :param optuna.trial.FrozenTrial trial: The trial.
+    :param bool restore: Write the allocation's digest onto an unlaunched trial lacking one.
     :return str | None: The digest, or ``None`` when unknown.
     """
     attrs = trial.user_attrs
@@ -1092,21 +1085,12 @@ def _trial_environment(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> 
         return None
     for record in reversed(_allocation_contexts(study)):
         if trial.number >= record["first_trial_number"]:
+            if restore:
+                optuna.Trial(study, trial._trial_id).set_user_attr(
+                    TRAINER_ENV_DIGEST_ATTR, record["trainer_environment"]
+                )
             return record["trainer_environment"]
     return None
-
-
-def _restore_prelaunch_environment_identity(
-    study: optuna.Study, trial: optuna.trial.FrozenTrial
-) -> None:
-    """Write the allocation's environment digest onto an unlaunched trial that lacks one.
-
-    :param optuna.Study study: Study containing the allocation context.
-    :param optuna.trial.FrozenTrial trial: Still-RUNNING prelaunch allocation.
-    """
-    environment = _trial_environment(study, trial)
-    if environment is not None and environment != trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR):
-        optuna.Trial(study, trial._trial_id).set_user_attr(TRAINER_ENV_DIGEST_ATTR, environment)
 
 
 _NO_RECORDED_ENVIRONMENT = (
@@ -1245,7 +1229,7 @@ def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdenti
     recorded: set[str] = set()
     elsewhere: list[optuna.trial.FrozenTrial] = []
     for trial in trials:
-        environment = _trial_environment(study, trial)
+        environment = _trial_environment(study, trial, restore=False)
         if environment is None:
             missing.append(trial.number)
             continue
