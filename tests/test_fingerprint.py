@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1140,14 +1141,14 @@ def test_unreadable_study_blocks_binding_for_its_siblings_too(
             direction="minimize",
         )
         study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-    real_loader = ledger.open_existing_studies
+    real_open = ledger._open_live
 
-    def _fail_for_lr(handle: ledger.ValidatedLedger, phase_name: str) -> list[optuna.Study]:
-        if phase_name == "lr":
+    def _fail_for_lr(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:
+        if any("::lr::" in study.study_name for study in captured):
             raise RuntimeError("storage went away")
-        return real_loader(handle, phase_name)
+        return real_open(storage_url, captured)
 
-    monkeypatch.setattr(ledger, "open_existing_studies", _fail_for_lr)
+    monkeypatch.setattr(ledger, "_open_live", _fail_for_lr)
 
     with pytest.raises(ProcessCleanupUncertainError) as excinfo:
         run_experiment(experiment)
@@ -1379,11 +1380,11 @@ def test_transient_study_read_failure_aborts_before_any_recovery(tmp_path: Path)
     real_loader = ledger.open_existing_studies
     calls = {"count": 0}
 
-    def _fail_first_read(handle: ledger.ValidatedLedger, phase_name: str) -> list[optuna.Study]:
+    def _fail_first_read(handle: ledger.ValidatedLedger) -> dict[str, tuple[optuna.Study, ...]]:
         calls["count"] += 1
         if calls["count"] == 1:
             raise RuntimeError("transient storage failure")
-        return real_loader(handle, phase_name)
+        return real_loader(handle)
 
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr(ledger, "open_existing_studies", _fail_first_read)

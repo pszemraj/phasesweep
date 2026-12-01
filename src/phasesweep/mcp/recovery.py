@@ -632,14 +632,13 @@ def _load_recovery_studies(
         raise RunRecoveryError(
             f"{exc}{recovery_step}", action=OperatorAction.RESTORE_LEDGER
         ) from exc
-    loaded_studies: dict[str, tuple[optuna.Study, ...]] = {}
-    for phase in config.phases:
-        try:
-            studies = open_existing_studies(ledger, phase.name)
-        except StudyStorageUnavailableError as exc:
-            raise RunRecoveryError(
-                f"{exc}{recovery_step}", action=OperatorAction.RESTORE_LEDGER
-            ) from exc
+    try:
+        loaded_studies = open_existing_studies(ledger)
+    except StudyStorageUnavailableError as exc:
+        raise RunRecoveryError(
+            f"{exc}{recovery_step}", action=OperatorAction.RESTORE_LEDGER
+        ) from exc
+    for studies in loaded_studies.values():
         for study in studies:
             try:
                 _check_study_artifact_root(study, config)
@@ -651,8 +650,6 @@ def _load_recovery_studies(
                 raise RunRecoveryError.rewrap(
                     exc, str(exc), action=OperatorAction.RESTORE_TREE
                 ) from exc
-        if studies:
-            loaded_studies[phase.name] = tuple(studies)
     if needs.ownership_storage_unavailable:
         try:
             _check_published_phase_studies(

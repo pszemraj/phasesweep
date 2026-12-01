@@ -664,7 +664,7 @@ def test_unverified_handle_records_the_gap_and_opens_nothing_live(
     assert ledger.binding_state == "bound"
     assert ledger.format_verified is False
     with pytest.raises(StudyStorageUnavailableError, match="briefly locked"):
-        open_existing_studies(ledger, experiment.phases[0].name)
+        open_existing_studies(ledger)
 
 
 @pytest.mark.parametrize("second_scan", ["completes", "fails-again"])
@@ -731,9 +731,9 @@ def test_startup_scans_the_ledger_format_once(
         calls += 1
         real_validate(candidate)
 
-    def checked_load(candidate: ValidatedLedger, phase_name: str) -> list[optuna.Study]:
+    def checked_load(candidate: ValidatedLedger) -> dict[str, tuple[optuna.Study, ...]]:
         assert calls == 1
-        return real_load(candidate, phase_name)
+        return real_load(candidate)
 
     monkeypatch.setattr(ledger, "_scan_ledger_format", counted_validate)
     monkeypatch.setattr(ledger, "open_existing_studies", checked_load)

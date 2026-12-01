@@ -621,22 +621,23 @@ def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optun
     return opened
 
 
-def open_existing_studies(ledger: ValidatedLedger, phase_name: str) -> list[optuna.Study]:
-    """Open every existing study of one phase live, creating nothing.
+def open_existing_studies(ledger: ValidatedLedger) -> dict[str, tuple[optuna.Study, ...]]:
+    """Open every existing study of the configured phases live, from one capture, creating nothing.
 
     The studies are writable and their artifact root is not checked; read-only callers use
     :func:`read_trial_stats` or :func:`read_every_phase_study`.
 
     :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
-    :param str phase_name: Configured or historical phase name.
-    :return list[optuna.Study]: The phase's studies, oldest first; empty when none exists.
+    :return dict[str, tuple[optuna.Study, ...]]: Each phase's studies, oldest first, by phase
+        name; a phase with none is absent.
     :raises StudyStorageUnavailableError: The format scan did not complete, or the journal
         could not be read or changed while it was opened.
     """
     if ledger.storage_url is None:
-        return []
-    captured = read_every_phase_study(ledger, [phase_name])[phase_name]
-    return _open_live(ledger.storage_url, captured)
+        return {}
+    captured = read_every_phase_study(ledger, [phase.name for phase in ledger.experiment.phases])
+    live = iter(_open_live(ledger.storage_url, [s for found in captured.values() for s in found]))
+    return {name: tuple(next(live) for _ in found) for name, found in captured.items() if found}
 
 
 def open_registry_study(locator: str, study_name: str) -> optuna.Study | None:
@@ -909,17 +910,13 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
         ledger = replace(ledger, format_scan_failure=None)
     repair_incomplete_journal_record(ledger)
     experiment = ledger.experiment
-    loaded: dict[str, tuple[optuna.Study, ...]] = {}
-    for phase in experiment.phases:
-        try:
-            studies = open_existing_studies(ledger, phase.name)
-        except Exception as exc:
-            unavailable = StudyStorageUnavailableError.rewrap(
-                exc, f"Could not inspect persistent study storage for phase {phase.name!r}."
-            )
-            raise unavailable from exc
-        if studies:
-            loaded[phase.name] = tuple(studies)
+    try:
+        loaded = open_existing_studies(ledger)
+    except Exception as exc:
+        unavailable = StudyStorageUnavailableError.rewrap(
+            exc, "Could not inspect persistent study storage."
+        )
+        raise unavailable from exc
     _check_published_phase_studies(experiment, loaded, from_phase=from_phase)
     claimable = [
         study

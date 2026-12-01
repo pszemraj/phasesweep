@@ -581,7 +581,7 @@ WRAP_CASES = (
         trigger=_claim_while(engine_ledger, "open_existing_studies", _ledger_busy),
         raised=StudyStorageUnavailableError,
         action=OperatorAction.RETRY,
-        message="Could not inspect persistent study storage for phase 'p'.",
+        message="Could not inspect persistent study storage.",
     ),
     RoutingCase(
         id="published_check_preserves_override",
