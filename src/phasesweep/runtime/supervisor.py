@@ -469,18 +469,55 @@ def _reap_remaining_group(pgid: int, *, adopts: bool) -> str | None:
     return survivors
 
 
+def _open_fds(exec_fd: int) -> list[int] | None:
+    """List this process's open descriptors from the kernel's per-process directory.
+
+    The listing includes the descriptor the directory read itself used, closed again by
+    the time this returns. A listing that lacks ``exec_fd``, which is open, does not
+    describe this process (``/dev/fd`` without fdescfs shows only stdio) and is rejected.
+
+    :param int exec_fd: A descriptor known to be open, proving the listing is this process's.
+    :return list[int] | None: Every descriptor open when the directory was read, or ``None``
+        when neither ``/proc/self/fd`` nor ``/dev/fd`` gives a trustworthy listing.
+    """
+    for directory in ("/proc/self/fd", "/dev/fd"):
+        try:
+            fds = [int(name) for name in os.listdir(directory) if name.isdigit()]
+        except OSError:
+            continue
+        if exec_fd in fds:
+            return fds
+    return None
+
+
 def _close_trainer_fds(exec_fd: int) -> None:
     """Close every non-stdio descriptor but the exec pipe before executing trainer code.
+
+    Only the descriptors actually open are closed. Without the ``close_range`` system
+    call (CPython built against an older libc lacks it) ``os.closerange`` makes one
+    ``close`` per possible descriptor, which costs 0.3 s at a soft ``RLIMIT_NOFILE`` of
+    2**20 and minutes at the 2**30 some container runtimes set, on every trial launch.
+    Without a listing the whole range is closed, so no descriptor reaches the trainer even
+    where ``/proc`` is not mounted. The launch child is the only thread of a fork child, so
+    no descriptor can be opened between the listing and ``execve``.
 
     :param int exec_fd: Close-on-exec write end of the exec pipe, kept open so a failed
         ``execve`` can still report it; a successful one closes it.
     """
-    try:
-        max_fd = int(os.sysconf("SC_OPEN_MAX"))
-    except (OSError, TypeError, ValueError):
-        max_fd = 1_048_576
-    os.closerange(3, exec_fd)
-    os.closerange(exec_fd + 1, max_fd)
+    open_fds = _open_fds(exec_fd)
+    if open_fds is None:
+        try:
+            max_fd = int(os.sysconf("SC_OPEN_MAX"))
+        except (OSError, TypeError, ValueError):
+            max_fd = 1_048_576
+        os.closerange(3, exec_fd)
+        os.closerange(exec_fd + 1, max_fd)
+        return
+    for fd in open_fds:
+        if fd > 2 and fd != exec_fd:
+            # The listing's own descriptor is already closed.
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _run_trainer(ready_fd: int, ack_fd: int, exec_fd: int) -> int:

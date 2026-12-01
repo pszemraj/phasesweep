@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import os
+import resource
 import shlex
 import shutil
 import signal
@@ -34,6 +35,7 @@ from phasesweep.runtime.gpu import (
 )
 from phasesweep.runtime.process import run_supervised
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, _shutdown_handler
+from tests.conftest import use_guardian_timing
 
 # Bound before any monkeypatching so live tests can restore the real probe.
 _real_detect_gpu_inventory = _detect_gpu_inventory
@@ -543,6 +545,67 @@ def test_gpu_lease_survives_orchestrator_hard_exit(tmp_path, monkeypatch) -> Non
         if worker_pid is not None:
             with suppress(ProcessLookupError):
                 os.kill(worker_pid, signal.SIGKILL)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("listing", [True, False], ids=["fd-listing", "no-fd-listing"])
+def test_trainer_inherits_no_lease_descriptor_and_closing_does_not_walk_the_limit(
+    tmp_path, monkeypatch, listing
+) -> None:
+    """A high-numbered lease descriptor never reaches the trainer. The launch child closes the descriptors it lists as open instead of every number up to ``RLIMIT_NOFILE``, and closes the whole range only when neither ``/proc/self/fd`` nor ``/dev/fd`` can be read."""
+    walks = tmp_path / "closerange_calls"
+    use_guardian_timing(
+        monkeypatch,
+        tmp_path,
+        settle_seconds=0.2,
+        term_grace_seconds=0.2,
+        patch=f"""
+        real_closerange = guardian.os.closerange
+        def recorded(low: int, high: int) -> None:
+            with open({str(walks)!r}, "a") as calls:
+                calls.write(f"{{low}} {{high}}\\n")
+            real_closerange(low, high)
+        guardian.os.closerange = recorded
+        if not {listing!r}:
+            def unreadable(path: str) -> list[str]:
+                raise FileNotFoundError(path)
+            guardian.os.listdir = unreadable
+        """,
+    )
+    seen = tmp_path / "open_fds.json"
+    lease_fd_number = min(3000, resource.getrlimit(resource.RLIMIT_NOFILE)[0] - 1)
+    trainer = (
+        "import json, os\n"
+        "open_fds = []\n"
+        f"for fd in range(3, {lease_fd_number + 1}):\n"
+        "    try:\n"
+        "        os.fstat(fd)\n"
+        "    except OSError:\n"
+        "        continue\n"
+        "    open_fds.append(fd)\n"
+        f"open({str(seen)!r}, 'w').write(json.dumps(open_fds))\n"
+    )
+    lease = tmp_path / "gpu.lock"
+    with lease.open("w") as held:
+        high_fd = fcntl.fcntl(held.fileno(), fcntl.F_DUPFD_CLOEXEC, lease_fd_number)
+        try:
+            with (tmp_path / "out.log").open("w") as out, (tmp_path / "err.log").open("w") as err:
+                result = run_supervised(
+                    shlex.join([sys.executable, "-c", trainer]),
+                    env=os.environ.copy(),
+                    stdout=out,
+                    stderr=err,
+                    timeout=30.0,
+                    attempt_dir=tmp_path,
+                    attempt_id="fd-scrub",
+                    gpu_lease_fds=(high_fd,),
+                )
+        finally:
+            os.close(high_fd)
+
+    assert result.return_code == 0, (tmp_path / "err.log").read_text()
+    assert json.loads(seen.read_text()) == []
+    assert walks.exists() is not listing
 
 
 @pytest.mark.parametrize(
