@@ -111,10 +111,10 @@ def apply_set(payload: JsonObject, setting: str) -> CreatedKey | None:
                 location.append(position)
                 container = container[position]
         else:
+            kind = "null" if container is None else type(container).__name__
             raise _path_error(
                 setting,
-                f"segment {segment.text!r} cannot descend into the {_kind(container)} value "
-                f"at {prefix!r}",
+                f"segment {segment.text!r} cannot descend into the {kind} value at {prefix!r}",
             )
         before = segment.end
     return created
@@ -307,12 +307,3 @@ def _shown(setting: str) -> str:
     if len(key) > _SHOWN_LIMIT:
         key = f"{key[:_SHOWN_LIMIT]}..."
     return repr(key)
-
-
-def _kind(value: JsonValue) -> str:
-    """Name a scalar's type for a path error message.
-
-    :param JsonValue value: Value that cannot be traversed as a mapping or list.
-    :return str: The Python type name, or 'null' for None.
-    """
-    return "null" if value is None else type(value).__name__
