@@ -25,10 +25,10 @@ from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.reread import PendingRereadNotice, pending_reread
 from phasesweep.engine.selection import (
     PhaseAbortRefusedError,
-    _eligible,
     _no_feasible_remedy,
     _phase_refusal,
     _rank_groups,
+    _ranked_value,
 )
 from phasesweep.engine.study_policy import (
     _at_accepted_partial_target,
@@ -225,14 +225,14 @@ def unpublished_winner_step(
             continue
         axis = repeat_axis(phase.repeats, phase.sampler.type)
         eligible = (
-            any(_eligible(trial, experiment) for trial in trials)
+            any(_ranked_value(trial, experiment) is not None for trial in trials)
             if axis is None
             else bool(_rank_groups(trials, experiment, axis).groups)
         )
         if not eligible:
             return UnpublishedWinnerStep(
                 f"Phase {phase.name!r} has no feasible winner.",
-                _no_feasible_remedy(experiment, trials, phase.name),
+                _no_feasible_remedy(experiment, trials, phase),
             )
     return UnpublishedWinnerStep(
         None, f"Rerun the same config to resume and publish; {PERSISTENT_STUDY_KEEPS_TRIALS}."

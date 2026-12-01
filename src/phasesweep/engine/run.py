@@ -48,7 +48,6 @@ from phasesweep.engine.preview import (
     _preview_phase,
     warn_dry_run,
 )
-from phasesweep.engine.selection import _winner_summary_item
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     PhaseCounts,
@@ -710,7 +709,10 @@ def _run_experiment_inner(
         "phase_plan": [
             {"name": phase.name, "comment": phase.comment} for phase in experiment.phases
         ],
-        "phases": [_winner_summary_item(pname, w) for pname, w in winners.items()],
+        "phases": [
+            {"name": pname, "metric": w.metric, **artifact_io._winner_common_payload(w)}
+            for pname, w in winners.items()
+        ],
         "artifacts": validation_ops._generation_artifact_manifest(experiment, generation_id),
     }
     if experiment.override_format == "argparse":

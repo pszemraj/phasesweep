@@ -260,7 +260,7 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
                 found.rows.setdefault(recorded.name, []).append(trial)
         try:
             selected = select_winner(
-                study, experiment, phase_name=phase.name, repeats=axis, emit_advisories=False
+                study, experiment, phase_name=phase.name, emit_advisories=False
             )
         except NoFeasibleTrialError:
             selected = None

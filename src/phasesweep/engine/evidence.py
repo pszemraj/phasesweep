@@ -21,7 +21,7 @@ from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.paths import _attempt_dir, _phase_dir
-from phasesweep.engine.repeats import evidence_members, repeat_axis
+from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -884,13 +884,7 @@ def _selection_evidence(
 
     # Only the trial the ranking selects needs its directory.
     try:
-        selected = select_winner(
-            study,
-            experiment,
-            phase_name=phase.name,
-            repeats=repeat_axis(phase.repeats, phase.sampler.type),
-            emit_advisories=False,
-        )
+        selected = select_winner(study, experiment, phase_name=phase.name, emit_advisories=False)
     except NoFeasibleTrialError:
         return tuple(sorted(pruned))
     for member in evidence_members(selected):

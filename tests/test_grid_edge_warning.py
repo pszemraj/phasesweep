@@ -128,12 +128,7 @@ def _edge_warnings(
             )
         )
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
-        select_winner(
-            study,
-            experiment,
-            phase_name="p",
-            repeats=repeat_axis(phase.repeats, phase.sampler.type),
-        )
+        select_winner(study, experiment, phase_name="p")
     return [record.getMessage() for record in caplog.records if "no trial ran" in record.message]
 
 

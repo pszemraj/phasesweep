@@ -1554,11 +1554,7 @@ def _select_phase_winner(
     """
     try:
         selected = select_winner(
-            study,
-            experiment,
-            phase_name=phase.name,
-            repeats=repeat_axis(phase.repeats, phase.sampler.type),
-            emit_advisories=emit_advisories,
+            study, experiment, phase_name=phase.name, emit_advisories=emit_advisories
         )
     except NoFeasibleTrialError as exc:
         if deadline_scope is None:

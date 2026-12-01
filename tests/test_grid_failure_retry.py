@@ -21,10 +21,10 @@ from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.selection import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
-    _streak_at_limit_error,
+    _phase_refusal,
 )
 from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR
-from phasesweep.engine.study_policy import _failure_policy_abort_record, _load_phase_policy_state
+from phasesweep.engine.study_policy import _load_phase_policy_state, _PhasePolicyState
 from phasesweep.errors import REJUDGE_BOUNDS_STEP
 from phasesweep.evidence.models import LogRegexExtractor
 from tests.conftest import (
@@ -476,18 +476,22 @@ def test_raised_failure_limit_runs_only_the_cells_an_infeasible_streak_left_unru
     assert "=== p ===" in capsys.readouterr().out
 
 
+def _replayed_streak_refusal(experiment: Experiment) -> PhaseAbortRefusedError:
+    """Return the refusal of a replayed two-failure streak with no recorded abort."""
+    phase = experiment.phases[0]
+    state = _PhasePolicyState(max_sequence=2, consecutive_failures=2, abort=None)
+    refusal = _phase_refusal(experiment, phase, phase_study(experiment), state)
+    assert refusal is not None
+    return refusal
+
+
 def test_failure_streak_refusal_names_the_grid_retry_target(tmp_path: Path) -> None:
     """A resumed streak at the limit quotes the same target as the abort."""
     trainer, _calls = write_flaky_trainer(tmp_path, failures=2)
     original = _grid(tmp_path, trainer, 4, cells=4)
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(original)
-    phase = original.phases[0]
-    streak = _failure_policy_abort_record(
-        phase, consecutive_failures=2, completion_sequence=2, trial_target=4
-    )
-
-    refused = _streak_at_limit_error(original, phase, streak, phase_study(original))
+    refused = _replayed_streak_refusal(original)
     message = _operational_error_text(refused)
     assert "has 2 consecutive failed/infeasible trials" in message
     assert "meets max_consecutive_failures=2" in message
@@ -513,11 +517,7 @@ def test_infeasible_streak_advice_says_a_bounds_change_rejudges_the_trials(
     assert [trial.state.name for trial in phase_trials(original)] == ["COMPLETE", "COMPLETE"]
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
         run_experiment(original)
-    phase = original.phases[0]
-    streak = _failure_policy_abort_record(
-        phase, consecutive_failures=2, completion_sequence=2, trial_target=4
-    )
-    at_limit = _streak_at_limit_error(original, phase, streak, phase_study(original))
+    at_limit = _replayed_streak_refusal(original)
 
     for message in map(_operational_error_text, (aborted.value, refused.value, at_limit)):
         _assert_advises_limit(message, 2, 2)

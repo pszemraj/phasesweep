@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+from phasesweep.engine.artifacts import _winner_common_payload
 from phasesweep.engine.repeats import RepeatsRecord, spread
-from phasesweep.engine.selection import _winner_summary_item
 from phasesweep.engine.state import Winner, WinnerSource
 
 
@@ -39,7 +39,7 @@ def test_summary_retains_repeat_observations_and_confound_details() -> None:
         confound={"checks": {"tie": {"verdict": "n/a", "reason": "one group"}}},
     )
 
-    summary = _winner_summary_item("p", winner)
+    summary = _winner_common_payload(winner)
 
     assert summary["repeats"] == winner.repeats
     assert summary["observed"] == winner.observed

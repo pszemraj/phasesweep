@@ -22,7 +22,6 @@ from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.read import _trial_table, _winner_view, read_result
-from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -352,14 +351,8 @@ def test_malformed_observed_value_names_the_trial_it_came_from(
     trials[0].user_attrs[observed_attr("mem")] = "3.0"
     study = optuna.create_study(direction="minimize")
     study.add_trials(trials)
-    phase = experiment.phases[0]
 
     with pytest.raises(TrialEvidenceMissingError) as raised:
-        select_winner(
-            study,
-            experiment,
-            phase_name="p",
-            repeats=repeat_axis(phase.repeats, phase.sampler.type),
-        )
+        select_winner(study, experiment, phase_name="p")
 
     assert str(raised.value).startswith(f"{subject} has a malformed 'observed:' value")
