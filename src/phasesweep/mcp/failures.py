@@ -23,12 +23,12 @@ from phasesweep.mcp.errors import (
     PUBLICATION_STEPS,
     recover_run_step,
     run_log_reference,
-    sync_tracking_command,
 )
 from phasesweep.mcp.runner import FailurePayload, cleanup_uncertain_payload, operator_failure
 from phasesweep.mcp.runs import RunHandle, RunnerView, RunObservation, RunStore
 from phasesweep.mcp.snapshots import McpPublicationState, parse_result_snapshot
 from phasesweep.runtime.json import JsonObject, json_object
+from phasesweep.tracking.session import SYNC_TRACKING_STEP
 
 
 def _with_cause(failure: JsonObject, cause: JsonObject | None) -> JsonObject:
@@ -239,7 +239,7 @@ def _diagnose(
             "cleanup",
             "The run succeeded and its results are unaffected, but cleanup of its MLflow "
             "tracking worker is unconfirmed. Stop monitoring and ask the operator to run "
-            f"`{sync_tracking_command()}` (the config this run launched with), then "
+            f"{SYNC_TRACKING_STEP} (the config this run launched with), then "
             f"{recover_run_step(handle.run_id)}.",
         )
         return _Diagnosis(tracking_cleanup, persisted, True)

@@ -7,7 +7,6 @@ from typing import Literal, TypeAlias
 
 from phasesweep.engine.read import ResultContext
 from phasesweep.engine.state import FINISHED_TRIAL_STATES, TRIAL_STATE_NAMES
-from phasesweep.mcp.errors import sync_tracking_command
 from phasesweep.mcp.registry import VisibleParamsPolicy
 from phasesweep.mcp.snapshots import (
     McpPublicationState,
@@ -228,7 +227,7 @@ def _tracking_delivery_payload(counts: Mapping[str, int], run: Mapping[str, obje
         ``remedy``, the retry step when anything is pending after the run ended, otherwise
         ``None``.
     """
-    from phasesweep.tracking.session import count_text
+    from phasesweep.tracking.session import count_text, sync_tracking_command
 
     pending = counts["records"] + counts["creations"]
     remedy = None

@@ -54,7 +54,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.trial_dirs import producing_attempts
 from phasesweep.errors import OperatorAction, PhaseSweepError
-from phasesweep.mcp.errors import NEW_RUN_RESUMES, live_runner_step, sync_tracking_command
+from phasesweep.mcp.errors import NEW_RUN_RESUMES, live_runner_step
 from phasesweep.mcp.runner import FailurePayload
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
@@ -282,7 +282,7 @@ def recover_run(
                 publication_summary,
                 emit=emit,
             )
-            from phasesweep.tracking.session import DeliveryTally
+            from phasesweep.tracking.session import SYNC_TRACKING_STEP, DeliveryTally
 
             tally: DeliveryTally | None = None
             if delivering:
@@ -320,7 +320,7 @@ def recover_run(
                     f"Reconciled {evidence.registered_attempts_reconciled} registered MLflow "
                     f"tracking operation(s) for {run_id} and terminated {evidence.terminated} "
                     f"live process group(s). Send any records still pending with "
-                    f"`{sync_tracking_command()}`."
+                    f"{SYNC_TRACKING_STEP}."
                 )
             if evidence.pending_evidence:
                 # Cleanup is proven, so recovery succeeds; the next run refuses until
@@ -347,7 +347,7 @@ def recover_run(
                         head = f"{done}; {pending}" if done else pending
                         them = "it" if counts.pending == 1 else "them"
                         emit(
-                            f"MLflow: {head}. Send {them} with `{sync_tracking_command()}`."
+                            f"MLflow: {head}. Send {them} with {SYNC_TRACKING_STEP}."
                             + refused_text(tally.refused)
                         )
                     elif done:

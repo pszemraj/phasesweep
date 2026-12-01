@@ -84,11 +84,25 @@ NO_ANSWER: tuple[type[Exception], ...] = (
 )
 # What one failed request of a delivery was, as DeliveryTally.note_failure classifies it.
 RequestFailure = Literal["shutdown", "no answer", "refused", "refused again", "other"]
+
+
+def sync_tracking_command(run_id: str | None = None) -> str:
+    """Return the operator's command that sends a run's pending MLflow records.
+
+    An MCP run has no ``--set`` overrides, so the config it launched with is the whole input.
+
+    :param str | None run_id: MCP run whose records are sent, or ``None`` for every generation.
+    :return str: The command with a ``CONFIG`` placeholder, without backticks.
+    """
+    scope = () if run_id is None else ("--generation", run_id)
+    return command_line("sync-tracking", "CONFIG", *scope)
+
+
 # The command that sends what a run left pending, as every line a run logs names it. These lines
 # also reach run.log and an MCP runner's log, where the config path is not known, so they write
 # CONFIG; the CLI prints the command as typed, overrides included, after a run that leaves work
 # pending. Without the overrides a run used, sync-tracking's own refusals name them.
-SYNC_TRACKING_STEP = f"`{command_line('sync-tracking', 'CONFIG')}`"
+SYNC_TRACKING_STEP = f"`{sync_tracking_command()}`"
 # The step for a target check MLflow gave no answer to: a down server and a wrong URI look alike.
 NO_ANSWER_STEP = "Start the MLflow server or correct `mlflow.tracking_uri`, then run again."
 # The step for a config whose MLflow target is not the one the tree's runs used, as a run's

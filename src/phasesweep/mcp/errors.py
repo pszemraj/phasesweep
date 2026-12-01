@@ -44,18 +44,6 @@ def check_catalog_command(catalog: str = "CATALOG") -> str:
 CHECK_CATALOG_COMMAND = f"`{check_catalog_command()}` (CATALOG is this server's catalog file)"
 
 
-def sync_tracking_command(run_id: str | None = None) -> str:
-    """Return the operator's command that sends a run's pending MLflow records.
-
-    An MCP run has no ``--set`` overrides, so the config it launched with is the whole input.
-
-    :param str | None run_id: Run whose records are sent, or ``None`` for every generation.
-    :return str: The command with a ``CONFIG`` placeholder, without backticks.
-    """
-    scope = () if run_id is None else ("--generation", run_id)
-    return command_line("sync-tracking", "CONFIG", *scope)
-
-
 def recover_run_step(run_id: str, *, outside_sandbox: bool = False) -> str:
     """Return the operator's whole ``recover-run`` step for one run, to follow "ask the operator to".
 
