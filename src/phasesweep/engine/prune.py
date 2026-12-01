@@ -41,9 +41,9 @@ from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
 from phasesweep.engine.paths import (
     _attempt_dir,
     _experiment_dir,
+    _parse_trial_dir_name,
     _phase_dir,
     _recorded_winner_paths,
-    _trial_dir_opener,
 )
 from phasesweep.engine.repeats import evidence_members, repeat_axis
 from phasesweep.engine.selection import NoFeasibleTrialError, _rank_groups, select_winner
@@ -329,7 +329,7 @@ def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
         return
     for path in entries:
         try:
-            opener, _ = _trial_dir_opener(path.name)
+            _, opener, _ = _parse_trial_dir_name(path.name)
         except ValueError:
             continue
         yield path, opener

@@ -137,7 +137,12 @@ from phasesweep.engine.trial import (
     record_trial_result,
     trial_run_name,
 )
-from phasesweep.engine.trial_dirs import _trial_dir_for_attempt, earlier_directory_launches
+from phasesweep.engine.trial_dirs import (
+    _trial_dir_for_attempt,
+    directory_history,
+    directory_launches,
+    producing_attempts,
+)
 from phasesweep.engine.workers import _await_worker_trials, _WorkerTrials
 from phasesweep.errors import (
     ABORT_START_AGAIN_STEP,
@@ -946,13 +951,16 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             studies=(run.study, *run.other_studies),
         )
         reusing_directory = directory.opener_attempt_id != attempt_id
-        earlier_attempts = (
-            earlier_directory_launches(
-                (run.study, *run.other_studies), directory.path, trials, trials[trial.number]
-            )
-            if reusing_directory
-            else ()
-        )
+        earlier_attempts: tuple[tuple[str, str], ...] = ()
+        if reusing_directory:
+            attempts = producing_attempts((run.study, *run.other_studies))
+            earlier_attempts = directory_history(
+                directory_launches(attempts, directory=directory.path),
+                directory.path,
+                trials,
+                trials[trial.number],
+                attempts,
+            ).earlier
     except PhaseSweepError as exc:
         # Unconfirmed cleanup or a directory that cannot be inspected stops the launch.
         run.record_fatal(exc)

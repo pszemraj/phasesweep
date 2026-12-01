@@ -25,7 +25,7 @@ from phasesweep.engine.errors import (
     phase_timeout,
 )
 from phasesweep.engine.optuna import study_named
-from phasesweep.engine.paths import _experiment_dir, _valid_trial_dir_name
+from phasesweep.engine.paths import _experiment_dir, _parse_trial_dir_name
 from phasesweep.engine.publication_validation import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
 from phasesweep.engine.state import Winner, _recorded_identity
@@ -323,7 +323,7 @@ def _load_winner(
             study_outcome_sequence=validated.study_outcome_sequence,
             generation_id=validated.source.generation_id,
             attempt_id=validated.source.attempt_id,
-            trial_dir=_valid_trial_dir_name(data["trial_dir"], label="winner trial_dir"),
+            trial_dir=_parse_trial_dir_name(data["trial_dir"], label="winner trial_dir")[0],
             source=validated.source,
             objective_provenance=json_object(data["objective_provenance"]),
             trainer_input=json_object(data["trainer_input"]),

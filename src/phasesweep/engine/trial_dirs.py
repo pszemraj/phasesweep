@@ -17,10 +17,10 @@ from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.fingerprints import _recorded_inheritance, phase_study_name
 from phasesweep.engine.paths import (
     _attempt_dir,
+    _parse_trial_dir_name,
     _phase_dir,
     _trial_dir_for,
     _trial_dir_name,
-    _trial_dir_opener,
 )
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.state import (
@@ -179,7 +179,7 @@ def directory_launches(
         gen = row.user_attrs.get(GENERATION_ID_ATTR)
         try:
             path = _recorded_trial_dir(row)
-            opener = None if path is None else _trial_dir_opener(path.name)[1]
+            opener = None if path is None else _parse_trial_dir_name(path.name)[2]
         except ValueError:
             continue
         if path is None or not isinstance(gen, str) or (directory and path.name != directory.name):
@@ -274,16 +274,19 @@ def reused_checkpoint_warnings(
     return tuple(warnings[number] for number in sorted(warnings))
 
 
-def reruns_over_finished_results(
+def rerun_directory_reuse(
     studies: Sequence[Study], trials: Mapping[int, FrozenTrial], reruns: Sequence[int]
-) -> list[tuple[int, str]]:
-    """Find the reruns whose directory holds a finished attempt's model that they can overwrite.
+) -> tuple[list[tuple[int, str]], list[int]]:
+    """Find the reruns that launch where an earlier attempt trained, and those that can overwrite a finished model.
+
+    A rerun whose directory cannot be resolved is left to its launch, which refuses it.
 
     :param Sequence[Study] studies: Every study of the phase that can share a directory.
     :param Mapping[int, FrozenTrial] trials: The rerunning study's trials by number.
     :param Sequence[int] reruns: Trial numbers of reruns about to launch.
-    :return list[tuple[int, str]]: ``(rerun, directory name)`` for each affected rerun. A
-        rerun whose directory cannot be resolved is left to its launch, which refuses it.
+    :return tuple[list[tuple[int, str]], list[int]]: ``(rerun, directory name)`` for each rerun
+        whose directory holds a finished attempt's model, and the reruns that continue an
+        earlier attempt's directory.
     """
     attempts = producing_attempts(studies)
     # A sibling reading study can complete an attempt that its launching study read as failed.
@@ -293,41 +296,22 @@ def reruns_over_finished_results(
         for row in study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,))
         if isinstance(attempt_id := row.user_attrs.get(ATTEMPT_ID_ATTR), str)
     }
-    affected: list[tuple[int, str]] = []
+    overwriting: list[tuple[int, str]] = []
+    continuing: list[int] = []
     for number in reruns:
         try:
+            sources = list(_rerun_directory_sources(trials, trials[number], attempts=attempts))
             name = _expected_trial_dir_name(trials, trials[number], attempts=attempts)
         except PhaseSweepError:
             continue
+        if sources:
+            continuing.append(number)
         if name is None:
             continue
         launches = directory_launches(attempts, directory=Path(name)).get(name, ())
         if overwritable_results(launches, finished, launching=True):
-            affected.append((number, name))
-    return affected
-
-
-def reruns_continuing_a_directory(
-    studies: Sequence[Study], trials: Mapping[int, FrozenTrial], reruns: Sequence[int]
-) -> list[int]:
-    """Find the reruns about to launch in a directory an earlier attempt trained in.
-
-    :param Sequence[Study] studies: Every study of the phase that can share a directory.
-    :param Mapping[int, FrozenTrial] trials: The rerunning study's trials by number.
-    :param Sequence[int] reruns: Trial numbers of reruns about to launch.
-    :return list[int]: The reruns with an earlier attempt in their directory. A rerun whose
-        directory cannot be resolved is left to its launch, which refuses it.
-    """
-    attempts = producing_attempts(studies)
-    continuing: list[int] = []
-    for number in reruns:
-        try:
-            source = next(_rerun_directory_sources(trials, trials[number], attempts=attempts), None)
-        except PhaseSweepError:
-            continue
-        if source is not None:
-            continuing.append(number)
-    return continuing
+            overwriting.append((number, name))
+    return overwriting, continuing
 
 
 def directory_history(
@@ -407,25 +391,6 @@ def directory_history(
         ),
         next_launch,
     )
-
-
-def earlier_directory_launches(
-    studies: Sequence[Study],
-    directory: Path,
-    trials: Mapping[int, FrozenTrial],
-    trial: FrozenTrial,
-) -> tuple[tuple[str, str], ...]:
-    """Return the launch order before a new attempt starts in this directory.
-
-    :param Sequence[Study] studies: All studies that can share the directory.
-    :param Path directory: Trainer directory the new attempt will continue.
-    :param Mapping[int, FrozenTrial] trials: The current study's trials by number.
-    :param FrozenTrial trial: Trial about to launch, with its recorded rerun source.
-    :return tuple[tuple[str, str], ...]: Earlier generation and attempt IDs in launch order.
-    """
-    attempts = producing_attempts(studies)
-    launches = directory_launches(attempts, directory=directory)
-    return directory_history(launches, directory, trials, trial, attempts).earlier
 
 
 def _rerun_chain(
@@ -536,24 +501,6 @@ class TrialDirectory(NamedTuple):
     restart_reason: str | None = None
 
 
-def _owner_directory(phase_dir: Path, owner: FrozenTrial) -> TrialDirectory:
-    """Return the directory a trial recorded when it opened it, under the current phase directory.
-
-    :param Path phase_dir: The phase directory, which may have moved since.
-    :param FrozenTrial owner: A trial that recorded its directory.
-    :raises ProcessCleanupUncertainError: The recorded directory does not name its opener.
-    :return TrialDirectory: The directory, its opener's number and attempt.
-    """
-    try:
-        name = _required_trial_dir(owner).name
-        _, attempt_id = _trial_dir_opener(name)
-        if name != _own_directory_name(owner):
-            raise ValueError(f"{name!r} does not name the trial and attempt that opened it")
-        return TrialDirectory(phase_dir / name, owner.number, attempt_id)
-    except ValueError as exc:
-        raise _unusable_directory_error(owner, exc) from exc
-
-
 def _expected_trial_dir_name(
     trials: Mapping[int, FrozenTrial],
     trial: FrozenTrial,
@@ -653,10 +600,17 @@ def _trial_dir_for_attempt(
         opener = list(
             _rerun_directory_sources(trials, trial, attempts=producing_attempts(studies))
         )[-1]
-    directory = _owner_directory(phase_dir, opener)
-    unavailable = _unavailable_trial_directory(directory.path)
+    try:
+        name = _required_trial_dir(opener).name
+        _, _, opener_attempt = _parse_trial_dir_name(name)
+        if name != _own_directory_name(opener):
+            raise ValueError(f"{name!r} does not name the trial and attempt that opened it")
+    except ValueError as exc:
+        raise _unusable_directory_error(opener, exc) from exc
+    # The phase directory may have moved since the opener recorded its path.
+    unavailable = _unavailable_trial_directory(phase_dir / name)
     if unavailable is None:
-        return directory
+        return TrialDirectory(phase_dir / name, opener.number, opener_attempt)
     path = _trial_dir_for(experiment, phase_name, trial.number, attempt_id=attempt_id)
     return TrialDirectory(path, trial.number, attempt_id, unavailable)
 

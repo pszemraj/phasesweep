@@ -234,12 +234,9 @@ def _log_reruns(
     # The trial-directory rules import this module, so they load on first use.
     from phasesweep.engine.ledger import phase_studies_for
     from phasesweep.engine.paths import _phase_dir
-    from phasesweep.engine.trial_dirs import (
-        reruns_continuing_a_directory,
-        reruns_over_finished_results,
-    )
+    from phasesweep.engine.trial_dirs import rerun_directory_reuse
 
-    overwriting = reruns_over_finished_results(
+    overwriting, continuing = rerun_directory_reuse(
         phase_studies_for(study), trials, [rerun for _, rerun in reruns]
     )
     if len(overwriting) == 1:
@@ -264,10 +261,7 @@ def _log_reruns(
     unmerged = [
         key for key in query.numeric_keys if key not in query.merged_keys and is_extremum_key(key)
     ]
-    continuing = unmerged and reruns_continuing_a_directory(
-        phase_studies_for(study), trials, [rerun for _, rerun in reruns]
-    )
-    if continuing:
+    if unmerged and continuing:
         # W&B computes a define_metric aggregate per run, so a resumed trainer's covers only
         # the rows it logged; a key the trainer writes itself is right as read.
         log.warning(

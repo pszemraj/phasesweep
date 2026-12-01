@@ -311,7 +311,7 @@ def _validate_generation_manifest(
         if metric_value is None or metric_value != item.get("metric"):
             raise _fail(f"winner for phase {name!r} disagrees with the summary metric value")
         try:
-            path_ops._valid_trial_dir_name(payload.get("trial_dir"), label="winner trial_dir")
+            path_ops._parse_trial_dir_name(payload.get("trial_dir"), label="winner trial_dir")[0]
         except ValueError as exc:
             raise _fail(f"winner for phase {name!r} has {exc}") from exc
         for field in (
