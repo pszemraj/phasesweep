@@ -371,7 +371,7 @@ def test_resume_refuses_an_unusable_publication_instead_of_reporting_no_winner(
             pointer.chmod(0o600)
 
     assert "no winner yet" not in str(excinfo.value)
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
 
 @pytest.mark.parametrize("reason", ["stale", "incomplete", "bounds"])
@@ -418,7 +418,7 @@ def test_resume_rejects_incompatible_winner_before_spawn(
     with pytest.raises(ResumeNotReadyError, match=message):
         app.launch("srv", from_phase="q")
 
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
 
 @pytest.mark.integration
@@ -444,7 +444,7 @@ def test_resume_refusal_names_the_from_phase_that_runs_the_phase_missing_its_win
     assert str(refused.value).endswith(
         "earlier phase 'q' has no winner yet. Call launch_run with from_phase='q' so it runs first."
     )
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
     app._require_resume_ready(registry.get("srv"), "q")
 
 
@@ -493,7 +493,7 @@ def test_resume_gate_applies_the_run_preflight_acceptance_rule(
         app.launch("srv", from_phase="r")
 
     validate.assert_called_once()
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
 
 def test_capacity_refusal_notes_runs_files_only_for_the_records_it_lists() -> None:
@@ -558,7 +558,7 @@ def test_launch_names_unreadable_run_records_and_passes_once_they_are_moved_away
     assert ("move a listed `runs/` file as it is" in message) is (run_id is None)
     assert "inspect and repair" not in message
     assert "cmd" not in captured
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
     check_args = ["mcp", "check", "--catalog", str(tmp_path / "srv.catalog.yaml")]
     check = CliRunner().invoke(cli_main, check_args)
@@ -594,7 +594,7 @@ def test_launch_names_unreadable_run_records_and_passes_once_they_are_moved_away
     result = app.launch("srv")
 
     assert "cmd" in captured
-    assert [handle.run_id for handle in store.list_handles()] == [result["run_id"]]
+    assert [handle.run_id for handle in store.launch_inventory()[0]] == [result["run_id"]]
     assert sorted(path.name for path in (state_dir / "runs").iterdir()) == [
         f"{result['run_id']}.json"
     ]
@@ -698,7 +698,7 @@ def test_launch_does_not_spawn_when_pending_handle_create_fails(
         app.launch("srv")
 
     assert "cmd" not in captured
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
     assert list((tmp_path / "state" / "logs").glob("*.config.yaml")) == []
 
 
@@ -712,7 +712,7 @@ def test_launch_finalizes_pending_handle_when_popen_fails(
     with pytest.raises(OSError, match="runner executable"):
         app.launch("srv")
 
-    (handle,) = store.list_handles()
+    (handle,) = store.launch_inventory()[0]
     assert handle.launch_state == "launching"
     observation = store.observe(handle)
     assert observation.state == "failed"
@@ -760,7 +760,7 @@ def test_launch_retains_recoverable_lease_when_failure_status_cannot_persist(
         with pytest.raises(OSError, match="runner executable"):
             app.launch("srv")
 
-    (pending,) = store.list_handles()
+    (pending,) = store.launch_inventory()[0]
     assert store.recorded_terminal_status(pending) is None
     assert store.launch_lease_path(pending.run_id).is_file()
     assert store.is_pre_spawn_orphan(pending.run_id)
@@ -839,7 +839,7 @@ def test_launch_terminates_real_runner_when_log_context_exit_fails(
         assert len(spawned) == 1
         spawned[0].wait(timeout=5)
 
-        (pending,) = store.list_handles()
+        (pending,) = store.launch_inventory()[0]
         terminal = store.recorded_terminal_status(pending)
         assert terminal is not None
         assert terminal["cleanup_confirmed"] is True
@@ -909,7 +909,7 @@ def test_launch_records_real_cleanup_result_when_process_identity_read_fails(
     with pytest.raises(type(error), match=str(error) or None):
         app.launch("srv")
 
-    (pending,) = store.list_handles()
+    (pending,) = store.launch_inventory()[0]
     terminal = store.recorded_terminal_status(pending)
     assert terminal is not None
     assert terminal["cleanup_confirmed"] is cleanup_confirmed
@@ -1017,7 +1017,7 @@ def test_missing_runner_receipt_fails_without_reserving_retry_capacity(
     assert [kwargs.get("grace_seconds") for kwargs in stopped] == [
         mcp_runs.RUNNER_STOP_GRACE_SECONDS
     ]
-    (failed,) = store.list_handles()
+    (failed,) = store.launch_inventory()[0]
     assert store.observe(failed).state == "failed"
     assert not store.launch_lease_path(failed.run_id).exists()
     patch_popen_capture(monkeypatch)
@@ -1059,7 +1059,7 @@ def test_acknowledgement_write_failure_keeps_spawn_cleanup_reserved(
     with pytest.raises(type(error), match=str(error) or None):
         app.launch("srv")
 
-    (handle,) = store.list_handles()
+    (handle,) = store.launch_inventory()[0]
     assert handle.launch_state == "spawned"
     assert cleanup_calls == [(handle.pid, handle.pid_starttime, handle.pgid)]
     observation = store.observe(handle)
@@ -1115,7 +1115,7 @@ def test_launch_refuses_runner_without_process_identity(
     with pytest.raises(RuntimeError, match="has no.*start time"):
         app.launch("srv")
 
-    handles = store.list_handles()
+    handles = store.launch_inventory()[0]
     assert len(handles) == 1
     assert handles[0].launch_state == "spawned"
     observation = store.observe(handles[0])
@@ -1204,7 +1204,7 @@ def test_post_ack_launch_failure_does_not_clear_reservation_from_runner_group_on
     with pytest.raises(OSError, match="runs directory"):
         app.launch("srv")
 
-    (pending,) = store.list_handles()
+    (pending,) = store.launch_inventory()[0]
     terminal = store.recorded_terminal_status(pending)
     assert terminal is not None
     assert terminal["cleanup_confirmed"] is False
@@ -1392,7 +1392,7 @@ def test_launch_refuses_a_runner_receipt_without_boot_identity(
     with pytest.raises(RuntimeError, match="boot id"):
         app.launch("srv")
 
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
     run_id = captured["cmd"][captured["cmd"].index("--run-id") + 1]
     assert store.get(run_id) is None
     terminal = json.loads(store.status_path(run_id).read_text())
@@ -1545,7 +1545,7 @@ def test_launch_bookkeeping_failure_preserves_runner_status(
     monkeypatch.setattr(mcp_tools, "kill_stale_group", lambda *_args, **_kwargs: True)
     with pytest.raises(KeyboardInterrupt):
         app.launch("srv")
-    (handle,) = store.list_handles()
+    (handle,) = store.launch_inventory()[0]
     terminal = store.recorded_terminal_status(handle)
     assert terminal is not None
     assert terminal["returncode"] == 0

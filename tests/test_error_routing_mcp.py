@@ -157,7 +157,7 @@ def _recover_pending_snapshot_while(failing: str, error: Exception) -> Trigger:
         materialized = materialize("current-journal", tmp_path, mode="tree")
         state_dir, run_id = _dead_uncertain_run(materialized, tmp_path)
         write_run_status(
-            RunStore.open_existing(state_dir),
+            RunStore(state_dir, existing=True),
             run_id,
             returncode=1,
             result_snapshot=capture_pre_generation_result_snapshot(
@@ -273,7 +273,7 @@ def _recover_with_config_snapshot(change: Callable[[Path], None]) -> Trigger:
     def trigger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
         materialized = materialize("current-journal", tmp_path, mode="tree")
         state_dir, run_id = _dead_uncertain_run(materialized, tmp_path)
-        change(RunStore.open_existing(state_dir).config_snapshot_path(run_id))
+        change(RunStore(state_dir, existing=True).config_snapshot_path(run_id))
         return recover_run(state_dir, run_id, confirm=False, emit=lambda _message: None)
 
     return trigger

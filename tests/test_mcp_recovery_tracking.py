@@ -772,7 +772,7 @@ def test_recover_run_cleans_worker_before_finalizing_pending_publication(
         _pid, wait_status = os.waitpid(child, 0)
     assert os.waitstatus_to_exitcode(wait_status) == crash_code
 
-    store = RunStore.open_existing(registry.state_dir)
+    store = RunStore(registry.state_dir, existing=True)
     handle = store.get(_SENDING_RUN_ID)
     assert handle is not None
     terminal = store.recorded_terminal_status(handle)

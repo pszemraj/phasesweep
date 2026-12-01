@@ -1250,7 +1250,7 @@ def test_spawn_refuses_unreadable_pid_namespace_before_popen(
     with pytest.raises(RuntimeError, match="PID namespace"):
         app.launch("srv")
 
-    assert [h for h in store.list_handles() if h.launch_state == "spawned"] == []
+    assert [h for h in store.launch_inventory()[0] if h.launch_state == "spawned"] == []
 
 
 def test_runner_receipt_from_another_namespace_is_refused(

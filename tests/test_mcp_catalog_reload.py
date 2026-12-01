@@ -113,7 +113,7 @@ def test_launch_refuses_a_config_edited_after_its_reread(
     with pytest.raises(ConfigChangedError, match="changed on disk during this call; retry once"):
         app.launch("srv")
     assert "cmd" not in captured
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
     monkeypatch.setattr(store, "launch_inventory", original_inventory)
     handle = store.get(str(app.launch("srv")["run_id"]))

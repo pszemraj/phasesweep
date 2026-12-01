@@ -451,11 +451,11 @@ def test_mcp_state_files_are_private_under_permissive_umask(tmp_path: Path) -> N
     assert file_mode(tmp_path / "state" / "logs" / "exp-1.cleanup_uncertain.json") == 0o600
 
 
-def test_open_existing_is_observational_and_requires_run_store_layout(tmp_path: Path) -> None:
+def test_existing_store_is_observational_and_requires_run_store_layout(tmp_path: Path) -> None:
     missing = tmp_path / "mistyped-state"
 
     with pytest.raises(ValueError, match="expected directories are missing"):
-        RunStore.open_existing(missing)
+        RunStore(missing, existing=True)
 
     assert not missing.exists()
 
@@ -465,21 +465,21 @@ def test_open_existing_is_observational_and_requires_run_store_layout(tmp_path: 
         path: file_mode(path) for path in (state_dir, state_dir / "runs", state_dir / "logs")
     }
 
-    RunStore.open_existing(state_dir)
+    RunStore(state_dir, existing=True)
 
     assert {
         path: file_mode(path) for path in (state_dir, state_dir / "runs", state_dir / "logs")
     } == before_modes
 
 
-def test_open_existing_blames_privacy_only_on_a_complete_layout(tmp_path: Path) -> None:
+def test_existing_store_blames_privacy_only_on_a_complete_layout(tmp_path: Path) -> None:
     """A shared directory without the layout is a wrong path, not damaged state."""
     project = tmp_path / "project"
     project.mkdir()
     project.chmod(0o755)
 
     with pytest.raises(ValueError, match="expected directories are missing") as missing:
-        RunStore.open_existing(project)
+        RunStore(project, existing=True)
     assert not isinstance(missing.value, UnsafePrivatePathError)
     assert file_mode(project) == 0o755
 
@@ -488,7 +488,7 @@ def test_open_existing_blames_privacy_only_on_a_complete_layout(tmp_path: Path) 
     (state_dir / "runs").chmod(0o755)
 
     with pytest.raises(UnsafePrivatePathError, match="must be owned by uid"):
-        RunStore.open_existing(state_dir)
+        RunStore(state_dir, existing=True)
     assert file_mode(state_dir / "runs") == 0o755
 
 
@@ -511,10 +511,10 @@ def test_run_store_marks_fresh_scaffolded_state(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("marker_text", "match"),
     [
-        ("not json\n", "format marker is unreadable or malformed"),
+        ("not json\n", "format marker .* is malformed"),
         (
             json.dumps({"schema_version": MCP_STATE_FORMAT_VERSION, "unexpected": True}),
-            "format marker is unreadable or malformed",
+            "format marker .* is malformed",
         ),
         (
             '{"schema_version": 0}\n',
@@ -539,7 +539,8 @@ def test_run_store_rejects_invalid_format_marker_without_mutation(
     private_atomic_write_text(marker, marker_text)
     before = tree_snapshot(state_dir)
 
-    with pytest.raises(ValueError, match=match):
+    # A malformed marker is damage to restore; another format is a format refusal.
+    with pytest.raises((UnsafePrivatePathError, ValueError), match=match):
         RunStore(state_dir)
 
     assert tree_snapshot(state_dir) == before
@@ -586,17 +587,29 @@ def test_run_store_refuses_unmarked_durable_state_before_initialization(
     assert tree_snapshot(state_dir) == before
 
 
-def test_open_existing_requires_supported_format_marker_without_mutation(tmp_path: Path) -> None:
+def test_existing_store_requires_supported_format_marker_without_mutation(tmp_path: Path) -> None:
     """Without a marker or run handles, the path names some other directory."""
     state_dir = tmp_path / "state"
     RunStore(state_dir)
     (state_dir / ".phasesweep-format.json").unlink()
     before = tree_snapshot(state_dir)
 
-    with pytest.raises(ValueError, match="no format marker and no run handles") as wrong:
-        RunStore.open_existing(state_dir)
+    with pytest.raises(ValueError, match="no format marker and no run data") as wrong:
+        RunStore(state_dir, existing=True)
     assert not isinstance(wrong.value, mcp_runs.UnsupportedStateFormatError)
     assert tree_snapshot(state_dir) == before
+
+
+def test_existing_store_refuses_unmarked_log_data_as_the_server_does(tmp_path: Path) -> None:
+    """Run data in ``logs/`` without a marker is unmarked state, not some other directory."""
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir)
+    private_atomic_write_text(store.log_path("exp-1"), "runner output\n")
+    (state_dir / ".phasesweep-format.json").unlink()
+
+    for open_store in (lambda: RunStore(state_dir), lambda: RunStore(state_dir, existing=True)):
+        with pytest.raises(mcp_runs.UnsupportedStateFormatError, match="has no format marker"):
+            open_store()
 
 
 def _logs_deleted(tmp_path: Path) -> Path:
@@ -683,11 +696,11 @@ def _under_unsearchable_dir(tmp_path: Path) -> Path:
         # whatever its layout or permissions, and no chmod turns it into state.
         (
             lambda tmp_path: _shared_project_dir(tmp_path, 0o755),
-            "no format marker and no run handles",
+            "no format marker and no run data",
         ),
         (
             lambda tmp_path: _shared_project_dir(tmp_path, 0o700),
-            "no format marker and no run handles",
+            "no format marker and no run data",
         ),
         (_regular_file, "expected directories are missing"),
         # A walk that fails above state_dir never reached a state directory.
@@ -747,13 +760,13 @@ def test_get_rejects_unsafe_run_id(tmp_path: Path, unsafe: str) -> None:
     assert store.get(unsafe) is None
 
 
-def test_list_handles_skips_malformed(tmp_path: Path) -> None:
+def test_launch_inventory_skips_malformed_handles(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "state")
     store.create(make_run_handle(run_id="exp-1"))
     store.create(make_run_handle(run_id="exp-2"))
     # A torn/partial handle file must not crash a read.
     private_atomic_write_text(tmp_path / "state" / "runs" / "broken.json", "{not valid json")
-    assert {h.run_id for h in store.list_handles()} == {"exp-1", "exp-2"}
+    assert {h.run_id for h in store.launch_inventory()[0]} == {"exp-1", "exp-2"}
 
 
 def test_launch_inventory_reports_malformed_and_orphaned_run_authority(tmp_path: Path) -> None:
@@ -909,7 +922,7 @@ def test_loaded_handle_shape_is_validated(tmp_path: Path, field: str, value: obj
     )
 
     assert store.get("exp-1") is None
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
 
 @pytest.mark.parametrize(
@@ -934,7 +947,7 @@ def test_launching_handle_cannot_have_process_identity(
     )
 
     assert store.get("exp-1") is None
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
 
 def test_latest_run_for_computes_newest_with_stable_tiebreaker(tmp_path: Path) -> None:

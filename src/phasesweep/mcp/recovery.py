@@ -147,7 +147,7 @@ def recover_run(
     :raises PhaseSweepShutdown: A shutdown signal stopped a confirmed pass.
     """
     try:
-        store = RunStore.open_existing(state_dir)
+        store = RunStore(state_dir, existing=True)
     except UnsupportedStateFormatError as exc:
         raise RunRecoveryError(
             str(exc),
@@ -385,12 +385,11 @@ def _recover_pre_spawn_orphan(
             )
         if store.is_pre_spawn_orphan(run_id):
             if not confirm:
-                log_path = store.log_path(run_id)
-                archive_path = log_path.with_suffix(".log.recovered")
+                log_path, archive_path = store.orphan_log(run_id)
                 log_action = ""
-                if log_path.exists() or log_path.is_symlink():
+                if log_path is not None:
                     log_action = f" Would preserve runner log {log_path} as {archive_path}."
-                elif archive_path.exists() or archive_path.is_symlink():
+                elif archive_path is not None:
                     log_action = f" Runner log already preserved at {archive_path}."
                 emit(
                     f"Recovery preflight for {run_id}: would remove the abandoned launch "

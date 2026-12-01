@@ -1579,7 +1579,7 @@ def _catalog_error_text(exc: CatalogError) -> str:
 @click.option(
     "--state-dir",
     required=True,
-    # RunStore.open_existing validates the normalized path without creating it.
+    # RunStore(existing=True) validates the normalized path without creating it.
     # Normalization happens inside the command because Click's resolve_path
     # does not expand "~", unlike the catalog loader.
     type=click.Path(file_okay=False, path_type=Path),

@@ -115,6 +115,27 @@ class UnreadableRecord:
 class UnsupportedStateFormatError(ValueError):
     """An MCP state directory uses an unsupported format and requires a fresh state directory."""
 
+    def __init__(self, state_dir: Path, detail: str) -> None:
+        """Name the state directory and what its format check found.
+
+        :param Path state_dir: The MCP state directory.
+        :param str detail: What is wrong with its format.
+        """
+        super().__init__(f"MCP state directory {state_dir}: {detail}.")
+
+
+def _entry_exists(path: Path) -> bool:
+    """Return whether any entry, including a dangling link, is present at ``path``.
+
+    :param Path path: Entry to inspect without following it.
+    :return bool: Whether ``path`` names a filesystem entry.
+    """
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
 
 def _strict_unlink(path: Path) -> None:
     """Unlink one private file and durably record its removal.
@@ -316,39 +337,54 @@ class PreparedRun:
 class RunStore:
     """Filesystem store for run handles, logs, and status files under a state dir."""
 
-    def __init__(self, state_dir: Path) -> None:
-        """Create the run-handle store under ``state_dir``.
+    def __init__(self, state_dir: Path, *, existing: bool = False) -> None:
+        """Bind the store to ``state_dir``, creating and marking a fresh layout unless ``existing``.
 
-        :param Path state_dir: Root directory for runs, logs, config snapshots, and launch lock.
+        :param Path state_dir: Root directory for runs, logs, config snapshots and the launch lock.
+        :param bool existing: Open a recorded layout without creating paths or changing modes.
+        :raises UnsupportedStateFormatError: The marker names another format, or durable run
+            data has no marker.
+        :raises UnsafePrivatePathError: A layout directory or the marker is unsafe, unreadable
+            or malformed, or the marker exists and a layout directory is missing.
+        :raises ValueError: ``existing`` is set and ``state_dir`` is not an MCP state directory.
         """
-        self._set_paths(state_dir)
-        needs_marker = self._inspect_format_boundary()
-        ensure_private_dir(state_dir)
-        ensure_private_dir(self._runs_dir)
-        ensure_private_dir(self._logs_dir)
-        if needs_marker:
-            self._create_format_marker()
+        self._runs_dir = state_dir / "runs"
+        self._logs_dir = state_dir / "logs"
+        self._launch_lock_path = state_dir / ".launch.lock"
+        self._format_marker_path = state_dir / _STATE_FORMAT_MARKER_NAME
+        if existing:
+            self._require_existing_layout(state_dir)
+            return
+        fresh = True
+        if _entry_exists(state_dir):
+            ensure_private_dir(state_dir, create=False)
+            fresh = not _entry_exists(self._format_marker_path)
+            if not fresh:
+                self._require_current_marker()
+            elif self._has_durable_state_evidence():
+                raise UnsupportedStateFormatError(
+                    state_dir, "durable run data has no format marker"
+                )
+        for directory in (state_dir, self._runs_dir, self._logs_dir):
+            ensure_private_dir(directory)
+        if fresh:
+            try:
+                private_atomic_create_text(
+                    self._format_marker_path, json.dumps(_STATE_FORMAT_MARKER_PAYLOAD) + "\n"
+                )
+            except FileExistsError:
+                # A concurrent initializer won the create.
+                self._require_current_marker()
 
-    @classmethod
-    def open_existing(cls, state_dir: Path) -> RunStore:
-        """Open an existing run store without creating paths or changing permissions.
+    def _require_existing_layout(self, state_dir: Path) -> None:
+        """Require a recorded, marked, private store layout at ``state_dir``.
 
-        The marker distinguishes state damage from an unsupported format. Without a marker,
-        run handles identify unmarked state; otherwise the path is an unrelated directory.
-        Unwalkable ancestors refuse opening.
-
-        :param Path state_dir: Existing MCP state directory containing ``runs/``
-            and ``logs/`` subdirectories.
-        :return RunStore: Store bound to the recognized existing layout.
-        :raises UnsupportedStateFormatError: The marker names another format,
-            or run handles exist without a marker.
-        :raises UnsafePrivatePathError: The marker is present but it, or a
-            directory of the layout, is missing, unreadable, malformed, shared,
-            symlinked, or not a real directory.
-        :raises ValueError: If ``state_dir`` is not an MCP run-store layout.
+        :param Path state_dir: Candidate MCP state directory.
+        :raises UnsupportedStateFormatError: The marker names another format, or durable run
+            data has no marker.
+        :raises UnsafePrivatePathError: The marker exists and the layout is damaged.
+        :raises ValueError: ``state_dir`` is not an MCP state directory.
         """
-        store = cls.__new__(cls)
-        store._set_paths(state_dir)
         parent = absolute_path(state_dir).parent
         if parent != parent.parent:
             try:
@@ -359,24 +395,26 @@ class RunStore:
                     f"through real directories: {exc}"
                 ) from None
         try:
-            os.lstat(store._format_marker_path)
+            os.lstat(self._format_marker_path)
         except (FileNotFoundError, NotADirectoryError):
-            if store._has_run_handles():
-                raise store._format_refusal("durable run data has no format marker") from None
+            if self._has_durable_state_evidence():
+                raise UnsupportedStateFormatError(
+                    state_dir, "durable run data has no format marker"
+                ) from None
             # A missing state directory already says its subdirectories are missing.
-            layout = (store._runs_dir, store._logs_dir) if state_dir.is_dir() else (state_dir,)
+            layout = (self._runs_dir, self._logs_dir) if state_dir.is_dir() else (state_dir,)
             missing = [str(path) for path in layout if not path.is_dir()]
             detail = (
                 "expected directories are missing: " + ", ".join(missing)
                 if missing
-                else f"it has no format marker and no run handles under {store._runs_dir}"
+                else f"it has no format marker and no run data under {state_dir}"
             )
             raise ValueError(f"not an existing MCP state directory; {detail}.") from None
         except OSError:
             # Marker presence is unknown until directory validation succeeds.
             pass
         missing = []
-        for path in (state_dir, store._runs_dir, store._logs_dir):
+        for path in (state_dir, self._runs_dir, self._logs_dir):
             try:
                 ensure_private_dir(path, create=False)
             except FileNotFoundError:
@@ -384,167 +422,59 @@ class RunStore:
         if missing:
             raise UnsafePrivatePathError(
                 f"MCP state directory {state_dir} has its format marker but is missing "
-                f"{', '.join(missing)}. Restore the state directory before retrying recovery."
+                f"{', '.join(missing)}. Restore the state directory."
             )
-        store._require_current_marker_for_recovery()
-        return store
+        self._require_current_marker()
 
-    def _has_run_handles(self) -> bool:
-        """Return whether ``runs/`` holds any run handle, without validating it.
+    def _require_current_marker(self) -> None:
+        """Require the exact current format marker.
 
-        :return bool: Whether a ``*.json`` handle entry is present.
-        """
-        try:
-            with os.scandir(self._runs_dir) as entries:
-                return any(entry.name.endswith(".json") for entry in entries)
-        except OSError:
-            return False
-
-    def _require_current_marker_for_recovery(self) -> None:
-        """Require the supported format marker; report unreadable or malformed markers as damage.
-
-        :raises UnsupportedStateFormatError: The marker names another format.
-        :raises UnsafePrivatePathError: The marker is unreadable, unsafe, or malformed.
+        :raises UnsupportedStateFormatError: The marker declares another format.
+        :raises UnsafePrivatePathError: The marker is unreadable, unsafe or malformed.
         """
         marker = self._format_marker_path
         try:
             raw = read_private_text(marker)
         except (OSError, UnicodeError) as exc:
             raise UnsafePrivatePathError(
-                f"MCP state directory {marker.parent} format marker {marker} cannot be "
-                f"read: {exc}. Restore it and access to it before retrying recovery."
+                f"MCP state directory {marker.parent}: format marker {marker} cannot be "
+                f"read: {exc}. Restore it and access to it."
             ) from exc
         try:
             payload = json.loads(raw)
         except ValueError:
             payload = None
-        keys = set(payload) if isinstance(payload, dict) else set()
         version = payload.get("schema_version") if isinstance(payload, dict) else None
         if type(version) is int and version != MCP_STATE_FORMAT_VERSION:
-            raise self._marker_version_refusal(version)
-        if type(version) is not int or keys != {"schema_version"}:
+            raise UnsupportedStateFormatError(
+                marker.parent,
+                f"format marker declares format {version}; "
+                f"this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
+            )
+        if type(version) is not int or payload != {"schema_version": version}:
             raise UnsafePrivatePathError(
-                f"MCP state directory {marker.parent} format marker {marker} is malformed. "
-                "Restore it before retrying recovery."
+                f"MCP state directory {marker.parent}: format marker {marker} is malformed. "
+                "Restore it."
             )
 
-    def _set_paths(self, state_dir: Path) -> None:
-        """Bind store paths without touching the filesystem.
-
-        :param Path state_dir: Root directory for the MCP run store.
-        """
-        self._runs_dir = state_dir / "runs"
-        self._logs_dir = state_dir / "logs"
-        self._launch_lock_path = state_dir / ".launch.lock"
-        self._format_marker_path = state_dir / _STATE_FORMAT_MARKER_NAME
-
-    def _inspect_format_boundary(self) -> bool:
-        """Inspect an existing namespace before initialization can mutate it.
-
-        A marker is written only for a namespace with no durable run-store
-        evidence. A namespace that already contains handles, logs, leases,
-        or audit records without a marker is refused as unmarked PhaseSweep state.
-
-        :return bool: Whether this fresh namespace needs its first marker.
-        :raises ValueError: The namespace contains unsupported or unmarked
-            durable state.
-        :raises UnsafePrivatePathError: An existing state path is unsafe.
-        """
-        try:
-            self._format_marker_path.parent.lstat()
-        except FileNotFoundError:
-            return True
-
-        ensure_private_dir(self._format_marker_path.parent, create=False)
-        if self._path_entry_exists(self._format_marker_path):
-            self._require_supported_format_marker()
-            return False
-        if self._has_durable_state_evidence():
-            raise self._format_refusal("durable run data has no format marker")
-        return True
-
-    @staticmethod
-    def _path_entry_exists(path: Path) -> bool:
-        """Return whether a path entry exists without ignoring dangling links.
-
-        :param Path path: Entry to inspect without following it.
-        :return bool: Whether any filesystem entry is present at ``path``.
-        """
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            return False
-        return True
-
     def _has_durable_state_evidence(self) -> bool:
-        """Return whether an unmarked namespace contains run-store evidence.
+        """Return whether the layout holds an audit log or any run or log entry.
 
-        Empty run/log directories and the scaffold's root ``origin`` record remain fresh.
-        Every run/log entry, including interrupted writes or unknown records, counts as evidence.
-
-        :return bool: Whether durable unmarked run-store evidence is present.
-        :raises UnsafePrivatePathError: A present run-store directory is unsafe.
+        :return bool: Whether run-store data is present.
+        :raises UnsafePrivatePathError: A run or log directory cannot be listed.
         """
-        if self._path_entry_exists(self._format_marker_path.parent / "audit.jsonl"):
+        if _entry_exists(self._format_marker_path.parent / "audit.jsonl"):
             return True
         for directory in (self._runs_dir, self._logs_dir):
-            if not self._path_entry_exists(directory):
+            if not directory.is_dir():
                 continue
-            ensure_private_dir(directory, create=False)
             try:
                 with os.scandir(directory) as entries:
                     if next(entries, None) is not None:
                         return True
             except OSError as exc:
-                raise self._format_refusal("durable run data could not be inspected") from exc
+                raise UnsafePrivatePathError(f"cannot list {directory}: {exc}") from exc
         return False
-
-    def _require_supported_format_marker(self) -> None:
-        """Require the exact current private namespace marker without writing it.
-
-        :raises UnsupportedStateFormatError: The marker is unreadable, malformed, or
-            declares another format.
-        """
-        payload = _read_json_object(self._format_marker_path)
-        version = None if payload is None else payload.get("schema_version")
-        if type(version) is int and version != MCP_STATE_FORMAT_VERSION:
-            raise self._marker_version_refusal(version)
-        if payload is None or set(payload) != {"schema_version"} or type(version) is not int:
-            raise self._format_refusal("format marker is unreadable or malformed")
-
-    def _create_format_marker(self) -> None:
-        """Atomically claim the current format for a verified fresh namespace.
-
-        A concurrent fresh initializer can win the exclusive create; in that
-        case its marker is re-read and must be the exact supported record.
-        """
-        payload = json.dumps(_STATE_FORMAT_MARKER_PAYLOAD) + "\n"
-        try:
-            private_atomic_create_text(self._format_marker_path, payload)
-        except FileExistsError:
-            self._require_supported_format_marker()
-
-    def _format_refusal(self, detail: str) -> UnsupportedStateFormatError:
-        """Build the actionable refusal for unmarked or unsupported MCP state.
-
-        :param str detail: Specific format-boundary failure observed.
-        :return UnsupportedStateFormatError: Refusal naming the directory and the detail; the
-            caller adds :data:`FRESH_STATE_DIR_STEP`.
-        """
-        return UnsupportedStateFormatError(
-            f"MCP state directory {self._format_marker_path.parent}: {detail}."
-        )
-
-    def _marker_version_refusal(self, version: int) -> UnsupportedStateFormatError:
-        """Build the refusal for a well-formed marker that declares another format.
-
-        :param int version: Format the marker declares.
-        :return UnsupportedStateFormatError: Refusal naming both formats.
-        """
-        return self._format_refusal(
-            f"format marker declares format {version}; "
-            f"this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}"
-        )
 
     @contextlib.contextmanager
     def launch_lock(self) -> Iterator[bool]:
@@ -703,11 +633,8 @@ class RunStore:
                     cleanup_failed = True
                     log.exception("failed to roll back pre-spawn artifact %s", path)
             unpublished_survivor = not isinstance(exc, FileExistsError) and any(
-                path.exists() or path.is_symlink()
-                for path in (
-                    snapshot_path,
-                    self._runs_dir / f"{handle.run_id}.json",
-                )
+                _entry_exists(path)
+                for path in (snapshot_path, self._runs_dir / f"{handle.run_id}.json")
             )
             if lease_path in created and not cleanup_failed and not unpublished_survivor:
                 try:
@@ -822,49 +749,27 @@ class RunStore:
             self._runs_dir / f"{run_id}.json",
             *(self._logs_dir / f"{run_id}{suffix}" for suffix in _RUN_EVIDENCE_SUFFIXES),
         )
-        return any(self._path_entry_exists(path) for path in paths)
+        return any(_entry_exists(path) for path in paths)
 
-    def _scan_handles(self) -> tuple[list[RunHandle], set[UnreadableRecord]]:
-        """Load persisted handles and identify malformed handle records.
+    def launch_inventory(self) -> tuple[list[RunHandle], set[UnreadableRecord]]:
+        """Load every readable handle and name the records no handle accounts for.
 
-        :return tuple[list[RunHandle], set[UnreadableRecord]]: Readable handles and the
-            malformed handle files. Orphaned sibling evidence is outside this scan and is
-            added only by :meth:`launch_inventory`.
+        A launch holds :meth:`launch_lock` across this scan and its spawn.
+
+        :return tuple[list[RunHandle], set[UnreadableRecord]]: Readable handles, and the
+            malformed handles and orphaned log evidence.
         """
         handles: list[RunHandle] = []
         unreadable: set[UnreadableRecord] = set()
         for path in self._runs_dir.glob("*.json"):
             handle = self._load_handle(path, expected_run_id=path.stem)
-            if handle is None:
-                unreadable.add(
-                    UnreadableRecord(path.stem, path.stem)
-                    if SAFE_NAME_PATTERN.fullmatch(path.stem)
-                    else UnreadableRecord(None, f"runs/{path.name}")
-                )
-                continue
-            handles.append(handle)
-        return handles, unreadable
-
-    def list_handles(self) -> list[RunHandle]:
-        """Load every persisted handle, skipping any that are malformed or partial.
-
-        :return list[RunHandle]: Successfully decoded run handles.
-        """
-        handles, _unreadable = self._scan_handles()
-        return handles
-
-    def launch_inventory(self) -> tuple[list[RunHandle], set[UnreadableRecord]]:
-        """Load handles and identify unreadable records that reserve launch capacity.
-
-        Read tools skip malformed handles; launch cannot assume those records are terminal.
-        The caller must hold :meth:`launch_lock` across this scan and spawn.
-
-        :return tuple[list[RunHandle], set[UnreadableRecord]]: Readable handles and the
-            malformed handles or orphan evidence.
-        """
-        handles, unreadable = self._scan_handles()
+            if handle is not None:
+                handles.append(handle)
+            elif SAFE_NAME_PATTERN.fullmatch(path.stem):
+                unreadable.add(UnreadableRecord(path.stem, path.stem))
+            else:
+                unreadable.add(UnreadableRecord(None, f"runs/{path.name}"))
         readable_ids = {handle.run_id for handle in handles}
-
         for path in self._logs_dir.iterdir():
             for suffix in _RUN_EVIDENCE_SUFFIXES:
                 if not path.name.endswith(suffix):
@@ -913,10 +818,10 @@ class RunStore:
             self.cleanup_uncertain_path(run_id),
             self.cleanup_recovery_path(run_id),
         )
-        invalid = any(path.exists() or path.is_symlink() for path in terminal_evidence)
-        if handle_path.exists() or handle_path.is_symlink():
+        invalid = any(_entry_exists(path) for path in terminal_evidence)
+        if _entry_exists(handle_path):
             invalid = invalid or handle is None or handle.launch_state != "launching"
-        elif self.log_path(run_id).exists() or self.log_path(run_id).is_symlink():
+        elif _entry_exists(self.log_path(run_id)):
             # A log without its handle prevents a stale lease from proving abandonment.
             invalid = True
         if invalid:
@@ -932,18 +837,14 @@ class RunStore:
         :return Path | None: Preserved runner log path, including an archive from an
             interrupted recovery, or None when no log existed.
         """
-        recovered_log: Path | None = None
         with self.transition_lock(run_id):
             lease = self._claim_abandoned_launch_lease(run_id)
             if lease is None:
                 raise ValueError(f"run {run_id!r} is not a provably abandoned preparation")
             try:
-                log_path = self.log_path(run_id)
-                archive_path = log_path.with_suffix(".log.recovered")
-                if log_path.exists() or log_path.is_symlink():
-                    recovered_log = archive_path
+                log_path, recovered_log = self.orphan_log(run_id)
+                if log_path is not None and recovered_log is not None:
                     # Archive diagnostics durably before removing the reservation.
-                    # UUID-based run IDs are not reused.
                     directory_fd = open_directory_fd(
                         self._logs_dir,
                         create=False,
@@ -959,8 +860,6 @@ class RunStore:
                         os.fsync(directory_fd)
                     finally:
                         os.close(directory_fd)
-                elif archive_path.exists() or archive_path.is_symlink():
-                    recovered_log = archive_path
                 paths = (
                     self._runs_dir / f"{run_id}.json",
                     self._logs_dir / f"{run_id}.transition.lock",
@@ -974,6 +873,19 @@ class RunStore:
             finally:
                 lease.close()
         return recovered_log
+
+    def orphan_log(self, run_id: str) -> tuple[Path | None, Path | None]:
+        """Return an abandoned preparation's runner log still to archive, and its archive.
+
+        :param str run_id: Run id of the abandoned launch preparation.
+        :return tuple[Path | None, Path | None]: The log, if present, and the archive path
+            when a log is present or an interrupted recovery already archived it.
+        """
+        log_path = self.log_path(run_id)
+        archive = log_path.with_suffix(".log.recovered")
+        if _entry_exists(log_path):
+            return log_path, archive
+        return None, archive if _entry_exists(archive) else None
 
     def _load_handle(self, path: Path, *, expected_run_id: str) -> RunHandle | None:
         """Load and normalize one run handle, returning ``None`` when malformed.
@@ -1257,7 +1169,7 @@ class RunStore:
             experiment has no recorded MCP runs.
         """
         matching = [
-            handle for handle in self.list_handles() if handle.experiment_id == experiment_id
+            handle for handle in self.launch_inventory()[0] if handle.experiment_id == experiment_id
         ]
         if not matching:
             return None
