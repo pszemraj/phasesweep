@@ -19,12 +19,10 @@ from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
     canonical_storage_identity,
+    lock_dir,
     try_flock,
     try_lock_file,
     unlock_file,
-)
-from phasesweep.runtime.files import (
-    lock_dir as _lock_dir,
 )
 
 #: How long a run-style acquisition keeps retrying a held experiment lock before it
@@ -55,7 +53,7 @@ def _run_lock_paths(experiment: Experiment, *, read_only: bool = False) -> list[
     :param bool read_only: Leave a missing default lock directory absent.
     :return list[Path]: The lock files, sorted by path.
     """
-    directory = _lock_dir(create=not read_only)
+    directory = lock_dir(create=not read_only)
     output_identity = _artifact_root_identity(experiment)
     paths = [
         _lock_path(
