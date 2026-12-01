@@ -6,7 +6,7 @@ import copy
 import json
 import threading
 import warnings
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, assert_never
@@ -143,21 +143,17 @@ def _measured_trial_count(trials: Iterable[optuna.trial.FrozenTrial]) -> int:
     return sum(1 for trial in trials if trial.state == optuna.trial.TrialState.COMPLETE)
 
 
-def _measured_draw_positions(
-    trials: Sequence[optuna.trial.FrozenTrial], *, assumed_complete: Collection[int] = ()
-) -> set[int]:
+def _measured_draw_positions(trials: Sequence[optuna.trial.FrozenTrial]) -> set[int]:
     """Return the draw positions already measured, even if a reread recovered several attempts.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :param Collection[int] assumed_complete: Unread trial numbers counted as COMPLETE, because
-        re-reading their evidence may measure their draws.
     :return set[int]: Draw positions that have a COMPLETE trial, feasible or not.
     """
     positions = _draw_positions(trials)
     return {
         positions[trial.number]
         for trial in trials
-        if trial.state == optuna.trial.TrialState.COMPLETE or trial.number in assumed_complete
+        if trial.state == optuna.trial.TrialState.COMPLETE
     }
 
 

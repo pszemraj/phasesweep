@@ -187,15 +187,6 @@ def _trials_csv_path(experiment: Experiment, phase_name: str) -> Path:
     return _phase_dir(experiment, phase_name) / TRIALS_CSV_FILENAME
 
 
-def _generation_phases_dir(generation_dir: Path) -> Path:
-    """Return the directory holding one generation's per-phase records.
-
-    :param Path generation_dir: The generation's namespace, as :func:`_generation_dir` names it.
-    :return Path: ``<generation>/phases``.
-    """
-    return generation_dir / "phases"
-
-
 def _phase_winner_path(generation_dir: Path, phase_name: str) -> Path:
     """Return the winner record path of one phase inside a generation's namespace.
 
@@ -203,7 +194,7 @@ def _phase_winner_path(generation_dir: Path, phase_name: str) -> Path:
     :param str phase_name: Phase whose winner record is addressed.
     :return Path: ``<generation>/phases/<phase_name>/winner.yaml``.
     """
-    return _generation_phases_dir(generation_dir) / phase_name / WINNER_FILENAME
+    return generation_dir / "phases" / phase_name / WINNER_FILENAME
 
 
 def _generation_winner_path(experiment: Experiment, generation_id: str, phase_name: str) -> Path:
