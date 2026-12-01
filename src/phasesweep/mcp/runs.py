@@ -1017,38 +1017,29 @@ class RunStore:
         launch_state: RunLaunchState = "launching" if raw_state == "launching" else "spawned"
         if not isinstance(started_at, str) or parse_utc_iso(started_at) is None:
             return None
-        boot_id, pid_namespace = payload.get("boot_id"), payload.get("pid_namespace")
-        if not _valid_optional_boot_id(boot_id):
-            return None
-        if not (pid_namespace is None or is_pid_namespace(pid_namespace)):
-            return None
-        pid, pgid, pid_starttime = payload["pid"], payload["pgid"], payload["pid_starttime"]
-        if not (
-            _valid_positive_optional_int(pid)
-            and _valid_positive_optional_int(pgid)
-            and _valid_positive_optional_int(pid_starttime)
-        ):
+        identity = _recorded_process_identity(payload)
+        if identity is None:
             return None
         # A launching handle has no process identity yet; a spawned one has all of it.
-        identity = (pid, pgid, pid_starttime, boot_id, pid_namespace)
-        if launch_state == "launching" and any(value is not None for value in identity):
+        recorded = asdict(identity).values()
+        if launch_state == "launching" and any(value is not None for value in recorded):
             return None
-        if launch_state == "spawned" and any(value is None for value in identity):
+        if launch_state == "spawned" and any(value is None for value in recorded):
             return None
         return RunHandle(
             run_id=expected_run_id,
             experiment_id=experiment_id,
             config_sha256=config_sha256,
             config_path=config_path,
-            pid=pid,
-            pgid=pgid,
-            pid_starttime=pid_starttime,
+            pid=identity.pid,
+            pgid=identity.pgid,
+            pid_starttime=identity.pid_starttime,
             started_at=started_at,
             visible_params_at_launch=visible_params,
             launch_state=launch_state,
             allow_cancel=allow_cancel,
-            boot_id=boot_id,
-            pid_namespace=pid_namespace,
+            boot_id=identity.boot_id,
+            pid_namespace=identity.pid_namespace,
         )
 
     def observe(self, handle: RunHandle, *, view: RunnerView | None = None) -> RunObservation:
@@ -1412,37 +1403,17 @@ class RunStore:
         if payload.get("cleanup_confirmed") is not False:
             return None
 
-        pid = payload.get("pid")
-        pgid = payload.get("pgid")
-        pid_starttime = payload.get("pid_starttime")
-        boot_id = payload.get("boot_id")
-        pid_namespace = payload.get("pid_namespace")
-        if not _valid_positive_optional_int(pid):
-            return None
-        if not _valid_positive_optional_int(pgid):
-            return None
-        if not _valid_positive_optional_int(pid_starttime):
-            return None
-        if not _valid_optional_boot_id(boot_id):
-            return None
-        if pid_namespace is not None and not is_pid_namespace(pid_namespace):
+        identity = _recorded_process_identity(payload)
+        if identity is None:
             return None
         # A PID means nothing without the namespace that numbers it.
-        if (pid is None) != (pid_namespace is None):
+        if (identity.pid is None) != (identity.pid_namespace is None):
             return None
-        if pid is None:
-            if pgid is not None or pid_starttime is not None:
+        if identity.pid is None:
+            if identity.pgid is not None or identity.pid_starttime is not None:
                 return None
-        elif pgid is None:
+        elif identity.pgid is None:
             return None
-
-        identity = ProcessIdentity(
-            pid=pid,
-            pgid=pgid,
-            pid_starttime=pid_starttime,
-            boot_id=boot_id,
-            pid_namespace=pid_namespace,
-        )
         if handle.launch_state == "spawned":
             durable_identity = asdict(handle.process_identity)
             if any(
@@ -1507,6 +1478,34 @@ def _valid_cleanup_recovery(
     except ValidationError:
         return False
     return True
+
+
+def _recorded_process_identity(payload: Mapping[str, object]) -> ProcessIdentity | None:
+    """Read the process-identity fields a run handle or cleanup marker records.
+
+    Each field may be absent; which combinations a record allows is its caller's rule.
+
+    :param Mapping[str, object] payload: Decoded run handle or cleanup marker JSON.
+    :return ProcessIdentity | None: The recorded identity, or ``None`` if any field is malformed.
+    """
+    pid, pgid = payload.get("pid"), payload.get("pgid")
+    pid_starttime, boot_id = payload.get("pid_starttime"), payload.get("boot_id")
+    pid_namespace = payload.get("pid_namespace")
+    if not (
+        _valid_positive_optional_int(pid)
+        and _valid_positive_optional_int(pgid)
+        and _valid_positive_optional_int(pid_starttime)
+        and _valid_optional_boot_id(boot_id)
+        and (pid_namespace is None or is_pid_namespace(pid_namespace))
+    ):
+        return None
+    return ProcessIdentity(
+        pid=pid,
+        pgid=pgid,
+        pid_starttime=pid_starttime,
+        boot_id=boot_id,
+        pid_namespace=pid_namespace,
+    )
 
 
 def _valid_positive_optional_int(value: object) -> TypeGuard[int | None]:
