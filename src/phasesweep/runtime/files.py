@@ -267,12 +267,7 @@ def lock_dir(*, create: bool = True) -> Path:
 
 
 def _lock_policy(path: Path) -> _LockPolicy:
-    """Open, validate, and classify a lock directory as private or shared.
-
-    Walks ``path`` with :func:`open_directory_fd` (no ``O_NOFOLLOW`` bypass,
-    directory not created) and hands the resulting descriptor to
-    :func:`_lock_policy_for_info` for the ownership/mode check; the
-    descriptor is always closed before returning.
+    """Validate and classify a lock directory as private or shared.
 
     :param Path path: Lock directory to validate.
     :return _LockPolicy: Sharing policy (private vs. group-shared) with the
@@ -280,6 +275,27 @@ def _lock_policy(path: Path) -> _LockPolicy:
     :raises UnsafeLockPathError: If ``path`` does not exist, contains a
         symlinked component, or fails the private/shared ownership-and-mode
         check.
+    """
+    fd, policy = _open_lock_dir(path)
+    os.close(fd)
+    return policy
+
+
+def _open_lock_dir(path: Path) -> tuple[int, _LockPolicy]:
+    """Open a lock directory and classify it as private or shared.
+
+    Walks ``path`` with :func:`open_directory_fd` (no ``O_NOFOLLOW`` bypass,
+    directory not created) and hands the resulting descriptor to
+    :func:`_lock_policy_for_info` for the ownership/mode check. The lock-dir
+    check and every lock-file open go through here, so both refuse a missing or
+    unsafe directory the same way.
+
+    :param Path path: Lock directory to open.
+    :return tuple[int, _LockPolicy]: Open directory descriptor, which the caller
+        closes, and the directory's sharing policy.
+    :raises UnsafeLockPathError: If ``path`` does not exist, contains a
+        symlinked component, or fails the private/shared ownership-and-mode
+        check; the descriptor is closed before raising.
     """
     try:
         fd = open_directory_fd(path, create=False, private_final=False)
@@ -295,9 +311,10 @@ def _lock_policy(path: Path) -> _LockPolicy:
             action=OperatorAction.PROVISION_LOCK_DIR,
         ) from exc
     try:
-        return _lock_policy_for_info(path, os.fstat(fd))
-    finally:
+        return fd, _lock_policy_for_info(path, os.fstat(fd))
+    except BaseException:
         os.close(fd)
+        raise
 
 
 def _lock_dir_name(path: Path) -> str:
@@ -410,16 +427,8 @@ def _open_lock_file(path: Path) -> IO[str]:
         mode checks.
     """
     require_supported_runtime()
+    parent_fd, policy = _open_lock_dir(path.parent)
     try:
-        parent_fd = open_directory_fd(path.parent, create=False, private_final=False)
-    except UnsafePrivatePathError as exc:
-        raise UnsafeLockPathError(_lock_dir_refusal(path.parent, exc)) from exc
-    except FileNotFoundError as exc:
-        raise UnsafeLockPathError(
-            f"Lock directory {_lock_dir_name(path.parent)} is not safe to open: {exc}"
-        ) from exc
-    try:
-        policy = _lock_policy_for_info(path.parent, os.fstat(parent_fd))
         try:
             leaf = leaf_name(path)
         except UnsafePrivatePathError as exc:

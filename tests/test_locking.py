@@ -463,6 +463,27 @@ def test_a_lock_directory_under_a_symlinked_parent_names_the_parent_once(
     )
 
 
+def test_opening_a_lock_file_refuses_its_directory_as_the_lock_dir_check_does(
+    tmp_path: Path,
+) -> None:
+    """A missing or symlinked lock directory gets the same refusal from a lock-file open."""
+    missing = tmp_path / "missing locks"
+    with pytest.raises(runtime_files.UnsafeLockPathError) as caught:
+        runtime_files.open_lock_file(missing / "run.lock")
+    assert str(caught.value) == f"Lock directory {missing} does not exist."
+    assert caught.value.remediation == f"Create it with `mkdir -p -m 700 '{missing}'`."
+    assert caught.value.action.value == "provision_lock_dir"
+    assert not missing.exists()
+
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    (tmp_path / "linked").symlink_to(real, target_is_directory=True)
+    with pytest.raises(runtime_files.UnsafeLockPathError) as linked:
+        runtime_files.open_lock_file(tmp_path / "linked" / "run.lock")
+    assert str(linked.value) == f"Lock directory {tmp_path / 'linked'} is a symlink."
+    assert linked.value.action.value == "provision_lock_dir"
+
+
 def test_lock_open_rejects_symlink_before_gpu_diagnostics_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
