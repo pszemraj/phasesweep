@@ -26,10 +26,7 @@ _WARNED: set[Hashable] = set()
 
 
 def _warn_once(logger: logging.Logger, key: Hashable, message: str, *args: object) -> None:
-    """Log a warning once per process for its namespaced identity.
-
-    Callers include the warning kind in ``key`` so separate diagnostics never
-    suppress one another. The supplied logger retains each diagnostic's channel.
+    """Log a warning once per process for its key, which leads with the warning kind.
 
     :param logging.Logger logger: Logger that emits the warning.
     :param Hashable key: Warning kind and the identities defining its scope.
@@ -45,8 +42,6 @@ def _warn_deferred_extraction(
     attempt_id: str, phase_name: str, trial_number: int, *, persistent: bool
 ) -> None:
     """Explain once across shutdown and reconciliation what becomes of unextracted training.
-
-    Only a persistent study outlives the run to extract it later; ``storage: null`` loses it.
 
     :param str attempt_id: Attempt whose completed training was not extracted.
     :param str phase_name: Owning phase.
@@ -122,9 +117,6 @@ def log_trial_line(
 ) -> None:
     """Report one finished trial's state, objective, duration, parameters and first cause line.
 
-    A recovered trial is timed by its trainer's recorded duration, since Optuna's spans the
-    recovery too.
-
     :param Experiment experiment: The experiment the phase belongs to, for a recovered trial
         the configuration that produced its attempt.
     :param Phase phase: The phase the trial belongs to.
@@ -133,6 +125,7 @@ def log_trial_line(
     :param bool recovered: Whether a later run's recovery settled the trial.
     """
     if recovered:
+        # Optuna's span also covers the recovery, so the trainer's recorded time is shown.
         duration = trial.user_attrs.get(DURATION_ATTR)
         seconds = float(duration) if isinstance(duration, int | float) else None
     else:
@@ -205,12 +198,7 @@ def _log_reruns(
     study: optuna.Study,
     reruns: Sequence[tuple[int, int]],
 ) -> None:
-    """Report each interrupted rerun or failed grid-cell retry and its source's cause.
-
-    One further line warns when reruns launch in a directory that holds a finished attempt's
-    model, which an interrupted attempt's resume never does, and one when they continue an
-    earlier attempt's directory while a W&B ``.min`` or ``.max`` key is read without
-    ``merge_attempts``.
+    """Report each interrupted rerun or failed grid-cell retry and its source's cause, and warn about directory reuse.
 
     :param Experiment experiment: The experiment the phase belongs to.
     :param Phase phase: The phase whose study scheduled the reruns.
