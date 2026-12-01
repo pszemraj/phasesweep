@@ -568,7 +568,12 @@ def test_run_store_refuses_unmarked_durable_state_before_initialization(
     before = tree_snapshot(state_dir)
     initialized: list[Path] = []
 
-    def fail_if_initialized(path: Path) -> None:
+    real_ensure_private_dir = mcp_runs.ensure_private_dir
+
+    def fail_if_initialized(path: Path, *, create: bool = True) -> None:
+        if not create:
+            real_ensure_private_dir(path, create=False)
+            return
         initialized.append(path)
         raise AssertionError("unmarked durable state must not be initialized")
 

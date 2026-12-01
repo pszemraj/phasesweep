@@ -349,7 +349,7 @@ def test_lock_file_os_failure_is_actionable(
     def refuse(path: Path) -> None:
         raise denied
 
-    monkeypatch.setattr(runtime_files, "_open_lock_file", refuse)
+    monkeypatch.setattr(runtime_files, "_open_lock_dir", refuse)
 
     with pytest.raises(runtime_files.UnsafeLockPathError) as caught:
         runtime_files.try_lock_file(lock_path)
@@ -870,7 +870,7 @@ def test_private_atomic_write_directory_fsync_failure_policy(
         runtime_files.private_atomic_write_text(path, "committed")
 
     assert path.read_text() == "committed"
-    assert ("Directory fsync failed after a private atomic write" in caplog.text) is not strict
+    assert ("Directory fsync failed after an atomic write" in caplog.text) is not strict
 
 
 def test_directory_fsync_failure_policy_closes_descriptor(

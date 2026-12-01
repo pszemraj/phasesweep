@@ -36,7 +36,6 @@ from phasesweep.runtime.files import (
     read_private_text,
     try_lock_file,
     unlock_file,
-    validate_private_dir,
 )
 from phasesweep.runtime.json import json_text_list
 from phasesweep.runtime.reaper import (
@@ -379,7 +378,7 @@ class RunStore:
         missing = []
         for path in (state_dir, store._runs_dir, store._logs_dir):
             try:
-                validate_private_dir(path)
+                ensure_private_dir(path, create=False)
             except FileNotFoundError:
                 missing.append(str(path))
         if missing:
@@ -456,7 +455,7 @@ class RunStore:
         except FileNotFoundError:
             return True
 
-        validate_private_dir(self._format_marker_path.parent)
+        ensure_private_dir(self._format_marker_path.parent, create=False)
         if self._path_entry_exists(self._format_marker_path):
             self._require_supported_format_marker()
             return False
@@ -491,7 +490,7 @@ class RunStore:
         for directory in (self._runs_dir, self._logs_dir):
             if not self._path_entry_exists(directory):
                 continue
-            validate_private_dir(directory)
+            ensure_private_dir(directory, create=False)
             try:
                 with os.scandir(directory) as entries:
                     if next(entries, None) is not None:

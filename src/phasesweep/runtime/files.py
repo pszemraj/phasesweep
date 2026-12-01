@@ -27,6 +27,12 @@ PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 SHARED_DIR_MODE = 0o3770
 SHARED_FILE_MODE = 0o660
+#: The subject of every refusal of a directory walk's component.
+_COMPONENT_SUBJECT = "Private path component {}"
+_DIRECTORY_FSYNC_FAILED = (
+    "Directory fsync failed after an atomic write in %s; the write is committed but its "
+    "durability across a crash is uncertain."
+)
 
 
 def cache_dir() -> Path:
@@ -224,7 +230,7 @@ def lock_dir(*, create: bool = True) -> Path:
                 system_root = Path(path.anchor, path.parts[1])
                 if system_root.is_symlink() and system_root.lstat().st_uid == 0:
                     path = system_root.resolve(strict=True).joinpath(*path.parts[2:])
-            _lock_policy(path)
+            os.close(_open_lock_dir(path)[0])
         except OSError as exc:
             raise UnsafeLockPathError(
                 f"Cannot access lock directory {_lock_dir_name(path)}: {exc}",
@@ -266,55 +272,52 @@ def lock_dir(*, create: bool = True) -> Path:
     return path
 
 
-def _lock_policy(path: Path) -> _LockPolicy:
-    """Validate and classify a lock directory as private or shared.
-
-    :param Path path: Lock directory to validate.
-    :return _LockPolicy: Sharing policy (private vs. group-shared) with the
-        owner uid/gid and lock-file mode this directory requires.
-    :raises UnsafeLockPathError: If ``path`` does not exist, contains a
-        symlinked component, or fails the private/shared ownership-and-mode
-        check.
-    """
-    fd, policy = _open_lock_dir(path)
-    os.close(fd)
-    return policy
-
-
 def _open_lock_dir(path: Path) -> tuple[int, _LockPolicy]:
-    """Open a lock directory and classify it as private or shared.
-
-    Walks ``path`` with :func:`open_directory_fd` (no ``O_NOFOLLOW`` bypass,
-    directory not created) and hands the resulting descriptor to
-    :func:`_lock_policy_for_info` for the ownership/mode check. The lock-dir
-    check and every lock-file open go through here, so both refuse a missing or
-    unsafe directory the same way.
+    """Open a lock directory and classify it as private (``0700``, ours) or shared (``03770``, root's).
 
     :param Path path: Lock directory to open.
-    :return tuple[int, _LockPolicy]: Open directory descriptor, which the caller
-        closes, and the directory's sharing policy.
-    :raises UnsafeLockPathError: If ``path`` does not exist, contains a
-        symlinked component, or fails the private/shared ownership-and-mode
-        check; the descriptor is closed before raising.
+    :return tuple[int, _LockPolicy]: Open descriptor, which the caller closes, and its policy.
+    :raises UnsafeLockPathError: ``path`` is missing, has a symlinked component, or fits
+        neither policy.
     """
+    name = f"Lock directory {_lock_dir_name(path)}"
     try:
         fd = open_directory_fd(path, create=False, private_final=False)
     except FileNotFoundError as exc:
         raise UnsafeLockPathError(
-            f"Lock directory {_lock_dir_name(path)} does not exist.",
+            f"{name} does not exist.",
             action=OperatorAction.PROVISION_LOCK_DIR,
             remediation=f"Create it with `mkdir -p -m 700 {shell_word(str(path))}`.",
         ) from exc
     except UnsafePrivatePathError as exc:
+        # Name the lock directory once when the walk stopped at the directory itself.
+        problem = str(exc).removeprefix(_COMPONENT_SUBJECT.format(path))
         raise UnsafeLockPathError(
-            _lock_dir_refusal(path, exc),
+            f"{name}{problem}" if problem != str(exc) else f"{name}: {exc}",
             action=OperatorAction.PROVISION_LOCK_DIR,
         ) from exc
-    try:
-        return fd, _lock_policy_for_info(path, os.fstat(fd))
-    except BaseException:
-        os.close(fd)
-        raise
+    info = os.fstat(fd)
+    mode = stat.S_IMODE(info.st_mode)
+    euid = os.geteuid()
+    if info.st_uid == euid and mode == PRIVATE_DIR_MODE:
+        return fd, _LockPolicy(False, info.st_uid, info.st_gid, PRIVATE_FILE_MODE)
+    if (
+        info.st_uid == 0
+        and info.st_gid in {os.getegid(), *os.getgroups()}
+        and mode == SHARED_DIR_MODE
+    ):
+        return fd, _LockPolicy(True, info.st_uid, info.st_gid, SHARED_FILE_MODE)
+    os.close(fd)
+    raise UnsafeLockPathError(
+        f"Unsafe lock directory {_lock_dir_name(path)}: found uid {info.st_uid}, gid "
+        f"{info.st_gid}, mode {mode:04o}. Expected mode 0700 owned by uid {euid}, or mode "
+        "03770 owned by root in a group you belong to.",
+        remediation=(
+            f"For an owner-only lock directory, run `chmod 700 {shell_word(str(path))}`."
+            if info.st_uid == euid
+            else None
+        ),
+    )
 
 
 def _lock_dir_name(path: Path) -> str:
@@ -327,157 +330,66 @@ def _lock_dir_name(path: Path) -> str:
     return f"{path} ({_LOCK_DIR_ENV})" if override and Path(override) == path else str(path)
 
 
-def _lock_dir_refusal(path: Path, exc: UnsafePrivatePathError) -> str:
-    """Word the refusal of the walk to a lock directory, naming the directory once.
-
-    The walk names the component it stopped at. When that is the lock directory itself, the
-    refusal speaks of the directory and does not repeat its path.
-
-    :param Path path: The lock directory.
-    :param UnsafePrivatePathError exc: The walk's refusal.
-    :return str: The refusal, with the component named when it is a parent of ``path``.
-    """
-    name = f"Lock directory {_lock_dir_name(path)}"
-    problem = str(exc).removeprefix(_component_subject(path))
-    if problem != str(exc):
-        return f"{name}{problem}"
-    return f"{name}: {exc}"
-
-
-def _lock_policy_for_info(path: Path, info: os.stat_result) -> _LockPolicy:
-    """Determine the private or shared lock-directory policy.
-
-    Private directories require mode ``0700`` and the current UID; shared directories
-    require root ownership, mode ``03770`` and membership in the owning group.
-
-    :param Path path: Lock directory the ``info`` was captured from, used
-        only for error messages.
-    :param os.stat_result info: ``stat`` result of the already-opened
-        directory descriptor.
-    :return _LockPolicy: Sharing policy: ``shared=False`` with owner-uid
-        file mode ``0600`` for a private directory, or ``shared=True`` with
-        group file mode ``0660`` for a shared directory.
-    :raises UnsafeLockPathError: If ``info`` is not a real directory or its
-        owner/mode does not match either the private or shared policy.
-    """
-    if not stat.S_ISDIR(info.st_mode):
-        raise UnsafeLockPathError(
-            f"Lock directory {_lock_dir_name(path)} must be a real directory, not a symlink."
-        )
-
-    mode = stat.S_IMODE(info.st_mode)
-    euid = os.geteuid()
-    if info.st_uid == euid and mode == PRIVATE_DIR_MODE:
-        return _LockPolicy(False, info.st_uid, info.st_gid, PRIVATE_FILE_MODE)
-
-    groups = {os.getegid(), *os.getgroups()}
-    if info.st_uid == 0 and info.st_gid in groups and mode == SHARED_DIR_MODE:
-        return _LockPolicy(True, info.st_uid, info.st_gid, SHARED_FILE_MODE)
-
-    raise UnsafeLockPathError(
-        f"Unsafe lock directory {_lock_dir_name(path)}: found uid {info.st_uid}, gid {info.st_gid}, mode "
-        f"{mode:04o}. Expected mode 0700 owned by uid {euid}, or mode 03770 owned by root "
-        "in a group you belong to.",
-        remediation=(
-            f"For an owner-only lock directory, run `chmod 700 {shell_word(str(path))}`."
-            if info.st_uid == euid
-            else None
-        ),
-    )
-
-
 def open_lock_file(path: Path) -> IO[str]:
-    """Open a lock file relative to its validated directory descriptor.
+    """Open or create a single-link lock file whose owner and mode fit its directory's policy.
 
-    Refuse symlinks and validate ownership, mode and single-link status against the
-    directory policy. Close the descriptor if validation fails.
-
-    :param Path path: Lock file path to open or create.
-    :return IO[str]: Text-mode (``"r+"``, UTF-8) handle open on the
-        validated lock file.
+    :param Path path: Lock file path.
+    :return IO[str]: ``"r+"`` UTF-8 handle on the lock file.
     :raises PlatformCapabilityError: The host is neither Linux nor macOS.
-    :raises UnsafeLockPathError: If the parent directory is missing or unsafe,
-        the leaf name is unsafe, or the file fails the regular-file/ownership/
-        mode checks, or the OS refuses access.
+    :raises UnsafeLockPathError: The directory or file is unsafe, or the OS refused access.
     """
     from phasesweep.runtime.shutdown import defer_shutdown_signals
 
+    require_supported_runtime()
+    try:
+        leaf = leaf_name(path)
+    except UnsafePrivatePathError as exc:
+        raise UnsafeLockPathError(f"Lock path {path} has no safe filename.") from exc
+    flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
     with defer_shutdown_signals():
         try:
-            return _open_lock_file(path)
+            parent_fd, policy = _open_lock_dir(path.parent)
+            try:
+                fd = os.open(
+                    leaf, flags | os.O_CREAT | os.O_EXCL, policy.file_mode, dir_fd=parent_fd
+                )
+                created = True
+            except FileExistsError:
+                fd = os.open(leaf, flags, dir_fd=parent_fd)
+                created = False
+            finally:
+                os.close(parent_fd)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise UnsafeLockPathError(
+                        f"Lock path {path} must be a regular file with one link."
+                    )
+                if policy.shared and info.st_gid != policy.gid:
+                    raise UnsafeLockPathError(
+                        f"Shared lock {path} has gid {info.st_gid}; expected {policy.gid}."
+                    )
+                if not policy.shared and info.st_uid != policy.uid:
+                    raise UnsafeLockPathError(
+                        f"Private lock {path} is owned by uid {info.st_uid}; expected {policy.uid}."
+                    )
+                if created:
+                    os.fchmod(fd, policy.file_mode)
+                elif (mode := stat.S_IMODE(info.st_mode)) != policy.file_mode:
+                    raise UnsafeLockPathError(
+                        f"Lock file {path} has mode {mode:04o}; expected {policy.file_mode:04o}."
+                    )
+                return os.fdopen(fd, "r+", encoding="utf-8")
+            except Exception:
+                os.close(fd)
+                raise
         except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise UnsafeLockPathError(f"Lock path {path} must not be a symlink.") from exc
             raise UnsafeLockPathError(
                 f"Cannot open lock file {path}: {exc}",
                 action=OperatorAction.PROVISION_LOCK_DIR,
             ) from exc
-
-
-def _open_lock_file(path: Path) -> IO[str]:
-    """Open and validate a lock file while shutdown is deferred.
-
-    Unlocked core of :func:`open_lock_file`, called from within its
-    ``defer_shutdown_signals`` context.
-
-    :param Path path: Lock file path to open or create.
-    :return IO[str]: Text-mode (``"r+"``, UTF-8) handle open on the
-        validated lock file.
-    :raises PlatformCapabilityError: The host is neither Linux nor macOS.
-    :raises UnsafeLockPathError: If the parent directory is missing or unsafe,
-        the leaf name is unsafe, or the file fails the regular-file/ownership/
-        mode checks.
-    """
-    require_supported_runtime()
-    parent_fd, policy = _open_lock_dir(path.parent)
-    try:
-        try:
-            leaf = leaf_name(path)
-        except UnsafePrivatePathError as exc:
-            raise UnsafeLockPathError(f"Lock path {path} has no safe filename.") from exc
-        flags = os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW
-        created = False
-        try:
-            fd = os.open(
-                leaf,
-                flags | os.O_CREAT | os.O_EXCL,
-                policy.file_mode,
-                dir_fd=parent_fd,
-            )
-            created = True
-        except FileExistsError:
-            try:
-                fd = os.open(leaf, flags, dir_fd=parent_fd)
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise UnsafeLockPathError(f"Lock path {path} must not be a symlink.") from exc
-                raise
-    finally:
-        os.close(parent_fd)
-
-    try:
-        info = os.fstat(fd)
-        mode = stat.S_IMODE(info.st_mode)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise UnsafeLockPathError(f"Lock path {path} must be a regular file with one link.")
-        if policy.shared:
-            if info.st_gid != policy.gid:
-                raise UnsafeLockPathError(
-                    f"Shared lock {path} has gid {info.st_gid}; expected {policy.gid}."
-                )
-        elif info.st_uid != policy.uid:
-            raise UnsafeLockPathError(
-                f"Private lock {path} is owned by uid {info.st_uid}; expected {policy.uid}."
-            )
-        if created:
-            os.fchmod(fd, policy.file_mode)
-            mode = policy.file_mode
-        if mode != policy.file_mode:
-            raise UnsafeLockPathError(
-                f"Lock file {path} has mode {mode:04o}; expected {policy.file_mode:04o}."
-            )
-        return os.fdopen(fd, "r+", encoding="utf-8")
-    except Exception:
-        os.close(fd)
-        raise
 
 
 def try_lock_file(path: Path) -> IO[str] | None:
@@ -532,12 +444,7 @@ def fsync_directory(path: Path) -> None:
     try:
         os.fsync(fd)
     except OSError:
-        log.warning(
-            "Directory fsync failed after an atomic write in %s; the write is "
-            "committed but its durability across a crash is uncertain.",
-            path,
-            exc_info=True,
-        )
+        log.warning(_DIRECTORY_FSYNC_FAILED, path, exc_info=True)
     finally:
         os.close(fd)
 
@@ -585,21 +492,25 @@ def leaf_name(path: Path) -> str:
     return leaf
 
 
-def _validate_private_owner_mode(
-    path: Path,
-    info: os.stat_result,
-    *,
-    kind: str,
-    expected_mode: int,
-) -> None:
-    """Validate the owner and exact permission mode of an opened private entry.
+def _require_private(path: Path, info: os.stat_result, *, directory: bool) -> None:
+    """Refuse an entry that is not ours with mode ``0700`` (directory) or ``0600`` (file).
 
-    :param Path path: Display path used in an unsafe-entry diagnostic.
-    :param os.stat_result info: Metadata read from the already-open entry.
-    :param str kind: Human-readable entry kind used in the diagnostic.
-    :param int expected_mode: Required exact permission bits.
-    :raises UnsafePrivatePathError: If ownership or permissions are unsafe.
+    A private file must also be a regular file with one link, so no other path reaches it.
+
+    :param Path path: The entry, for the message.
+    :param os.stat_result info: Metadata of the open entry.
+    :param bool directory: Whether the entry must be a directory rather than a file.
+    :raises UnsafePrivatePathError: The entry is the wrong kind, owner or mode.
     """
+    kind, expected_mode = (
+        ("directory", PRIVATE_DIR_MODE) if directory else ("file", PRIVATE_FILE_MODE)
+    )
+    if not (
+        stat.S_ISDIR(info.st_mode)
+        if directory
+        else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    ):
+        raise UnsafePrivatePathError(f"Private {kind} {path} must be one real {kind}.")
     mode = stat.S_IMODE(info.st_mode)
     euid = os.geteuid()
     if info.st_uid != euid or mode != expected_mode:
@@ -609,26 +520,6 @@ def _validate_private_owner_mode(
         )
 
 
-def _validate_private_dir_info(path: Path, info: os.stat_result) -> None:
-    """Validate that an opened directory is owner-only, without modifying it.
-
-    :param Path path: Directory the ``info`` was captured from, used only
-        for error messages.
-    :param os.stat_result info: ``stat`` result of the already-opened
-        directory descriptor.
-    :raises UnsafePrivatePathError: If the entry is not a directory, or is
-        not owned by the current effective uid with mode ``0700``.
-    """
-    if not stat.S_ISDIR(info.st_mode):
-        raise UnsafePrivatePathError(f"Private directory {path} is not a directory.")
-    _validate_private_owner_mode(
-        path,
-        info,
-        kind="directory",
-        expected_mode=PRIVATE_DIR_MODE,
-    )
-
-
 def open_directory_fd(
     path: Path,
     *,
@@ -636,218 +527,86 @@ def open_directory_fd(
     private_final: bool,
     umask_created_dirs: bool = False,
 ) -> int:
-    """Open a directory through a descriptor-relative walk that refuses symlinks.
+    """Open a directory by a descriptor-relative walk that refuses symlinks and swapped components.
 
-    Each component must remain the same real directory between stat and open.
-    Created components are private unless ``umask_created_dirs`` is set; existing
-    intermediate components need not be private. Only ``private_final`` validates
-    the final directory's private policy. Signals are deferred through descriptor
-    handoffs; the final descriptor is closed if shutdown interrupts its return.
+    Shutdown signals stay deferred while descriptors change hands.
 
-    :param Path path: Directory to open, resolved lexically (not through
-        the filesystem) before walking.
-    :param bool create: Whether to ``mkdir`` any missing path component instead
-        of failing on the first missing one.
-    :param bool private_final: Whether the last path component must pass
-        :func:`_validate_private_dir_info` (owner-only, mode ``0700``) even
-        when it already existed.
-    :param bool umask_created_dirs: Create missing components with mode ``0777``
-        governed by the process umask instead of forcing private mode ``0700``.
-    :return int: Open, ``O_NOFOLLOW``-validated file descriptor for the
-        final directory; ownership transfers to the caller, who must close
-        it.
-    :raises FileNotFoundError: If a component is missing and ``create`` is
-        false.
-    :raises UnsafePrivatePathError: If the path is the filesystem root, a
-        component is not a real directory, a component changed between its
-        pre-open stat and the open, or the final component fails the
-        private policy when ``private_final`` is true.
+    :param Path path: Directory to open, made absolute lexically.
+    :param bool create: Create missing components, private unless ``umask_created_dirs``.
+    :param bool private_final: Require the final directory to be ours with mode ``0700``.
+    :param bool umask_created_dirs: Create components with mode ``0777`` under the umask.
+    :return int: Descriptor of the final directory, which the caller closes.
+    :raises FileNotFoundError: A component is missing and ``create`` is false.
+    :raises UnsafePrivatePathError: The path is the root, a component is not a real
+        directory or changed while opened, or the final directory is not private.
     """
     from phasesweep.runtime.shutdown import defer_shutdown_signals
 
-    result_fd = -1
-    try:
-        with defer_shutdown_signals():
-            result_fd = _walk_directory_fd(
-                path,
-                create=create,
-                private_final=private_final,
-                umask_created_dirs=umask_created_dirs,
-            )
-    except BaseException:
-        if result_fd >= 0:
-            os.close(result_fd)
-        raise
-    return result_fd
-
-
-def _private_component_error(
-    component_path: Path, cause: OSError | None = None
-) -> UnsafePrivatePathError:
-    """Build the refusal for a private path component that fails the real-directory walk.
-
-    :param Path component_path: The component, as an absolute path.
-    :param OSError | None cause: The OS error that stopped the walk, if one did; a component
-        that is simply not a directory has none.
-    :return UnsafePrivatePathError: The refusal to raise, with the OS error text when there is one.
-    """
-    if cause is None:
-        return UnsafePrivatePathError(
-            f"{_component_subject(component_path)} is not a real directory."
-        )
-    return UnsafePrivatePathError(
-        f"{_component_subject(component_path)} cannot be accessed: {cause}"
-    )
-
-
-def _component_subject(component_path: Path) -> str:
-    """Name a private path component as the subject of a refusal sentence.
-
-    :param Path component_path: The component, as an absolute path.
-    :return str: The subject every component refusal starts with.
-    """
-    return f"Private path component {component_path}"
-
-
-def _walk_directory_fd(
-    path: Path,
-    *,
-    create: bool,
-    private_final: bool,
-    umask_created_dirs: bool,
-) -> int:
-    """Perform the component walk for :func:`open_directory_fd`.
-
-    :param Path path: Directory to open.
-    :param bool create: Whether to create missing components.
-    :param bool private_final: Whether the final component must be private.
-    :param bool umask_created_dirs: Whether the umask governs created dirs.
-    :return int: Open descriptor for the final directory; caller closes it.
-    :raises UnsafePrivatePathError: ``path`` is the filesystem root, a
-        component is not a real directory (symlink or other entry), a component
-        was swapped while it was being opened, or the final directory fails the
-        owner-only mode/ownership check.
-    :raises FileNotFoundError: A component is missing and ``create`` is false.
-    """
     absolute = absolute_path(path)
     parts = absolute.parts[1:]
     if not parts:
         raise UnsafePrivatePathError("The filesystem root cannot be a private directory.")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
-    current_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    current_fd = -1
     try:
-        for index, component in enumerate(parts):
-            created = False
-            component_path = Path(*absolute.parts[: index + 2])
-            try:
-                before = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                if not create:
-                    raise
-                try:
-                    mode = 0o777 if umask_created_dirs else PRIVATE_DIR_MODE
-                    os.mkdir(component, mode, dir_fd=current_fd)
-                    created = True
-                except FileExistsError:
-                    pass
+        with defer_shutdown_signals():
+            current_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            for index, component in enumerate(parts):
+                subject = _COMPONENT_SUBJECT.format(Path(*absolute.parts[: index + 2]))
+                created = False
+                before: os.stat_result | None = None
                 try:
                     before = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    if not create:
+                        raise
+                    with contextlib.suppress(FileExistsError):
+                        mode = 0o777 if umask_created_dirs else PRIVATE_DIR_MODE
+                        os.mkdir(component, mode, dir_fd=current_fd)
+                        created = True
                 except OSError as exc:
-                    raise _private_component_error(component_path, exc) from exc
-            except OSError as exc:
-                raise _private_component_error(component_path, exc) from exc
-            if stat.S_ISLNK(before.st_mode):
-                raise UnsafePrivatePathError(f"{_component_subject(component_path)} is a symlink.")
-            if not stat.S_ISDIR(before.st_mode):
-                raise _private_component_error(component_path)
-            try:
-                next_fd = os.open(component, flags, dir_fd=current_fd)
-            except OSError as exc:
-                raise _private_component_error(component_path, exc) from exc
-            after = os.fstat(next_fd)
-            if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-                os.close(next_fd)
-                raise UnsafePrivatePathError(
-                    f"{_component_subject(component_path)} changed while it was opened."
-                )
-            # Signals remain deferred through this ownership transfer. Assign first so a
-            # close failure cannot make finally close the old descriptor again.
-            previous_fd = current_fd
-            current_fd = next_fd
-            os.close(previous_fd)
-            if created and not umask_created_dirs:
-                os.fchmod(current_fd, PRIVATE_DIR_MODE)
-                _validate_private_dir_info(absolute, os.fstat(current_fd))
-            if private_final and index == len(parts) - 1:
-                _validate_private_dir_info(absolute, os.fstat(current_fd))
-        result = current_fd
-        current_fd = -1
-        return result
-    finally:
+                    raise UnsafePrivatePathError(f"{subject} cannot be accessed: {exc}") from exc
+                try:
+                    if before is None:
+                        before = os.stat(component, dir_fd=current_fd, follow_symlinks=False)
+                    if stat.S_ISLNK(before.st_mode):
+                        raise UnsafePrivatePathError(f"{subject} is a symlink.")
+                    if not stat.S_ISDIR(before.st_mode):
+                        raise UnsafePrivatePathError(f"{subject} is not a real directory.")
+                    next_fd = os.open(component, flags, dir_fd=current_fd)
+                except OSError as exc:
+                    raise UnsafePrivatePathError(f"{subject} cannot be accessed: {exc}") from exc
+                after = os.fstat(next_fd)
+                if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                    os.close(next_fd)
+                    raise UnsafePrivatePathError(f"{subject} changed while it was opened.")
+                # Assign first so a close failure cannot make the handler close the old
+                # descriptor again.
+                previous_fd = current_fd
+                current_fd = next_fd
+                os.close(previous_fd)
+                if created and not umask_created_dirs:
+                    os.fchmod(current_fd, PRIVATE_DIR_MODE)
+                if (created and not umask_created_dirs) or (
+                    private_final and index == len(parts) - 1
+                ):
+                    _require_private(absolute, os.fstat(current_fd), directory=True)
+    except BaseException:
         if current_fd >= 0:
             os.close(current_fd)
+        raise
+    return current_fd
 
 
-def ensure_private_dir(path: Path) -> None:
-    """Create or validate an owner-only directory without following links.
+def ensure_private_dir(path: Path, *, create: bool = True) -> None:
+    """Create or check an owner-only directory without following links.
 
-    :param Path path: Directory that must be accessible only by the owner.
-    :raises UnsafePrivatePathError: If a component is a link or the final mode/owner is unsafe.
+    :param Path path: Directory that must be ours with mode ``0700``.
+    :param bool create: Create missing components; false checks an existing directory only.
+    :raises FileNotFoundError: A component is missing and ``create`` is false.
+    :raises UnsafePrivatePathError: A component is a link or the directory is not private.
     """
-    fd = open_directory_fd(path, create=True, private_final=True)
-    os.close(fd)
-
-
-def validate_private_dir(path: Path) -> None:
-    """Validate an existing owner-only directory without changing it."""
-    fd = open_directory_fd(path, create=False, private_final=True)
-    os.close(fd)
-
-
-def _validate_private_file_info(path: Path, info: os.stat_result) -> None:
-    """Validate that an opened file is a private, unshared regular file.
-
-    :param Path path: File the ``info`` was captured from, used only for
-        error messages.
-    :param os.stat_result info: ``stat`` result of the already-opened file
-        descriptor.
-    :raises UnsafePrivatePathError: If the entry is not a regular file, has
-        more than one hard link (so another path could reach the same
-        inode), or is not owned by the current effective uid with mode
-        ``0600``.
-    """
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise UnsafePrivatePathError(f"Private file {path} must be one regular file.")
-    _validate_private_owner_mode(
-        path,
-        info,
-        kind="file",
-        expected_mode=PRIVATE_FILE_MODE,
-    )
-
-
-def _validate_private_destination(parent_fd: int, leaf: str, path: Path) -> None:
-    """Validate an atomic-replace destination if it exists, without following it.
-
-    Called immediately before :func:`os.replace` so a destination that is a
-    symlink, a hardlinked file, or has the wrong owner/mode is refused
-    instead of being silently overwritten. A missing destination is not an
-    error — :func:`os.replace` is expected to create it.
-
-    :param int parent_fd: Open descriptor on the destination's parent
-        directory; not closed or otherwise consumed by this function.
-    :param str leaf: Final path component of the destination, resolved
-        relative to ``parent_fd``.
-    :param Path path: Full destination path, used only for error messages.
-    :raises UnsafePrivatePathError: If the destination exists and is not a
-        private, unshared regular file (see
-        :func:`_validate_private_file_info`).
-    """
-    try:
-        info = os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    _validate_private_file_info(path, info)
+    os.close(open_directory_fd(path, create=create, private_final=True))
 
 
 def read_private_text_at(parent_fd: int, leaf: str, path: Path) -> str:
@@ -869,7 +628,7 @@ def read_private_text_at(parent_fd: int, leaf: str, path: Path) -> str:
             raise UnsafePrivatePathError(f"Private file {path} must not be a symlink.") from exc
         raise
     try:
-        _validate_private_file_info(path, os.fstat(fd))
+        _require_private(path, os.fstat(fd), directory=False)
         with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as handle:
             return handle.read()
     finally:
@@ -941,62 +700,43 @@ def open_private_text(path: Path, mode: str = "w") -> IO[str]:
 
     if mode not in {"w", "a", "x"}:
         raise ValueError(f"unsupported private text mode: {mode!r}")
-    with defer_shutdown_signals():
-        return _open_private_text(path, mode)
-
-
-def _open_private_text(path: Path, mode: str) -> IO[str]:
-    """Open and validate a private text file while shutdown is deferred.
-
-    Unlocked core of :func:`open_private_text`, called from within its
-    ``defer_shutdown_signals`` context with an already-validated ``mode``.
-
-    :param Path path: File to open.
-    :param str mode: ``"w"``, ``"a"``, or exclusive-create ``"x"``.
-    :return IO[str]: Open text handle.
-    :raises UnsafePrivatePathError: If the file or its parent path is unsafe.
-    """
-    parent_fd = open_directory_fd(path.parent, create=True, private_final=True)
     leaf = leaf_name(path)
-    flags = os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW
-    if mode == "a":
-        flags |= os.O_APPEND
-    created = False
-    try:
+    flags = os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW | (os.O_APPEND if mode == "a" else 0)
+    with defer_shutdown_signals():
+        parent_fd = open_directory_fd(path.parent, create=True, private_final=True)
         try:
-            fd = os.open(
-                leaf,
-                flags | os.O_CREAT | os.O_EXCL,
-                PRIVATE_FILE_MODE,
-                dir_fd=parent_fd,
-            )
-            created = True
-        except FileExistsError:
-            if mode == "x":
-                raise
+            created = False
             try:
-                fd = os.open(leaf, flags, dir_fd=parent_fd)
-            except OSError as exc:
-                if exc.errno == errno.ELOOP:
-                    raise UnsafePrivatePathError(
-                        f"Private file {path} must not be a symlink."
-                    ) from exc
+                fd = os.open(
+                    leaf, flags | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE, dir_fd=parent_fd
+                )
+                created = True
+            except FileExistsError:
+                if mode == "x":
+                    raise
+                try:
+                    fd = os.open(leaf, flags, dir_fd=parent_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise UnsafePrivatePathError(
+                            f"Private file {path} must not be a symlink."
+                        ) from exc
+                    raise
+            try:
+                if created:
+                    os.fchmod(fd, PRIVATE_FILE_MODE)
+                _require_private(path, os.fstat(fd), directory=False)
+                if mode == "w":
+                    os.ftruncate(fd, 0)
+                return os.fdopen(fd, "w" if mode == "x" else mode, encoding="utf-8")
+            except Exception:
+                os.close(fd)
+                if created:
+                    with contextlib.suppress(OSError):
+                        os.unlink(leaf, dir_fd=parent_fd)
                 raise
-        try:
-            if created:
-                os.fchmod(fd, PRIVATE_FILE_MODE)
-            _validate_private_file_info(path, os.fstat(fd))
-            if mode == "w":
-                os.ftruncate(fd, 0)
-            return os.fdopen(fd, "w" if mode == "x" else mode, encoding="utf-8")
-        except Exception:
-            os.close(fd)
-            if created:
-                with contextlib.suppress(OSError):
-                    os.unlink(leaf, dir_fd=parent_fd)
-            raise
-    finally:
-        os.close(parent_fd)
+        finally:
+            os.close(parent_fd)
 
 
 def _new_exclusive_temp_fd(
@@ -1109,7 +849,11 @@ def _private_atomic_writer(
             path, directory_fd=parent_fd, mode=PRIVATE_FILE_MODE, file_mode=PRIVATE_FILE_MODE
         ) as (handle, temporary):
             yield handle
-        _validate_private_destination(parent_fd, leaf, path)
+        # Refuse to replace a destination that is a link, shared, or not ours.
+        with contextlib.suppress(FileNotFoundError):
+            _require_private(
+                path, os.stat(leaf, dir_fd=parent_fd, follow_symlinks=False), directory=False
+            )
         os.replace(temporary.name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         replaced = True
         try:
@@ -1117,12 +861,7 @@ def _private_atomic_writer(
         except OSError:
             if strict_dir_fsync:
                 raise
-            log.warning(
-                "Directory fsync failed after a private atomic write in %s; the write is "
-                "committed but its durability across a crash is uncertain.",
-                path.parent,
-                exc_info=True,
-            )
+            log.warning(_DIRECTORY_FSYNC_FAILED, path.parent, exc_info=True)
     finally:
         if temporary is not None and not replaced:
             with contextlib.suppress(OSError):

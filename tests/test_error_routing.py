@@ -784,7 +784,7 @@ def _lock_dir_override_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 def _lock_file_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
     """Take a lock file the OS refuses to open."""
     monkeypatch.setattr(
-        runtime_files, "_open_lock_file", raiser(PermissionError(13, "Permission denied"))
+        runtime_files, "_open_lock_dir", raiser(PermissionError(13, "Permission denied"))
     )
     return runtime_files.try_lock_file(tmp_path / "blocked.lock")
 
