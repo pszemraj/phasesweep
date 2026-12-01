@@ -385,20 +385,14 @@ def materialize(name: str, tmp_path: Path, *, mode: str) -> Materialized:
     )
 
 
-def published_generation_id(
-    experiment: Experiment, *, raise_on_manifest_error: bool = False
-) -> str | None:
+def published_generation_id(experiment: Experiment) -> str | None:
     """Return the last-success generation id when its publication validates.
 
     :param Experiment experiment: Experiment whose pointer is resolved.
-    :param bool raise_on_manifest_error: Re-raise a manifest failure instead of
-        returning ``None``.
     :return str | None: The validated generation id, or ``None`` when nothing
         usable is published.
     """
-    pointer = _resolve_publication_pointer(
-        experiment, raise_on_manifest_error=raise_on_manifest_error
-    )
+    pointer = _resolve_publication_pointer(experiment)
     return pointer.generation_id if pointer.state == "ok" else None
 
 

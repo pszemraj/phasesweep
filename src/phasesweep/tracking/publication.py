@@ -262,12 +262,12 @@ def _bind_summaries(
     :raises ProcessCleanupUncertainError: A creation worker's cleanup is uncertain.
     :raises PublicationIntegrityError: A generation's artifacts no longer validate.
     """
-    from phasesweep.engine.generation import _validate_generation_publishable
+    from phasesweep.engine.publication_validation import _validate_generation
 
     for generation_id in generation_ids:
         if not tally.sending:
             return
-        publication, _ = _validate_generation_publishable(experiment, generation_id)
+        publication = _validate_generation(experiment, generation_id)
         fingerprint = publication.summary.get("config_fingerprint")
         try:
             experiment_id = prepare_generation(
@@ -761,17 +761,17 @@ def _save_reading(
     :param ValidatedLedger ledger: The experiment's ledger, holding the generation's rows.
     :param str generation_id: Published generation.
     :param bool ended: The generation ended earlier, so rebuilt records take its timestamp.
-    :raises PublicationCommitError: The generation summary cannot be read back.
-    :raises PublicationAccessError: A manifest artifact cannot be read as the current user.
-    :raises PublicationIntegrityError: A manifest-listed artifact fails validation.
+    :raises PublicationAccessError: The summary or a manifest artifact cannot be read as the
+        current user.
+    :raises PublicationIntegrityError: The summary or a manifest-listed artifact fails validation.
     :raises WinnerIntegrityError: The generation's config snapshot cannot be read.
     :raises OSError: A delivery record cannot be written.
     """
-    from phasesweep.engine.generation import _validate_generation_publishable
     from phasesweep.engine.paths import _experiment_dir
     from phasesweep.engine.provenance import _load_generation_experiment
+    from phasesweep.engine.publication_validation import _validate_generation
 
-    publication, _ = _validate_generation_publishable(experiment, generation_id)
+    publication = _validate_generation(experiment, generation_id)
     bindings = {
         name: validate_binding(
             json_path(winner.payload, "objective_provenance", "remote_capture", "binding")
@@ -883,13 +883,11 @@ def _generation_publication_record(
     :return _RecordedGeneration: The state and error class, or a reason they could not be read.
     """
     from phasesweep.engine.generation import _recorded_generation, _RecordedGeneration
-    from phasesweep.engine.paths import _generation_record_path, _last_successful_generation_path
+    from phasesweep.engine.paths import _generation_record_path
     from phasesweep.engine.publication_validation import _read_pointer_target
 
     # The pointer commits first; the lifecycle record after it is best-effort.
-    target = _read_pointer_target(
-        _last_successful_generation_path(experiment), experiment_name=experiment.experiment
-    )
+    target = _read_pointer_target(experiment)
     if target is not None and target.generation_id == generation_id:
         return _RecordedGeneration("published", None)
     return _recorded_generation(_generation_record_path(experiment, generation_id))
@@ -1085,8 +1083,8 @@ def _delivery_generations(experiment: Experiment, scope: str | None, skip: str |
     :param str | None skip: Generation left out, a live invocation's own.
     :return list[str]: Generation IDs, without ``skip``.
     """
-    from phasesweep.engine.generation import _validate_generation_publishable
     from phasesweep.engine.paths import _experiment_dir, _generations_dir
+    from phasesweep.engine.publication_validation import _validate_generation
 
     root = tracking_root(experiment)
     bound = {
@@ -1101,7 +1099,7 @@ def _delivery_generations(experiment: Experiment, scope: str | None, skip: str |
             if name in known or not directory.is_dir() or not _published(experiment, name):
                 continue
             try:
-                publication, _ = _validate_generation_publishable(experiment, name)
+                publication = _validate_generation(experiment, name)
             except PhaseSweepError:
                 # Status also counts through here. Only a validated publication identifies
                 # the evidence source of a generation without any tracking records.

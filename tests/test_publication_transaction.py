@@ -36,7 +36,6 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
     PublicationAccessError,
-    PublicationCommitError,
     PublicationIntegrityError,
     WinnerIntegrityError,
 )
@@ -53,7 +52,6 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.publication import (
     PublicationPointer,
     _resolve_publication_pointer,
-    _unresolvable_pointer,
 )
 from phasesweep.engine.read import read_result, read_status
 from phasesweep.engine.resume import _load_winner, _preflight_skipped_winners, _published_for_resume
@@ -155,43 +153,42 @@ def _record_state(experiment, generation_id: str) -> str | None:
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("summary_text", "match"),
-    [
-        pytest.param(None, "could not be read back", id="missing"),
-        pytest.param(
-            "experiment: foreign\ngeneration_id: generation-test\n",
-            "failed publication validation",
-            id="wrong-owner",
-        ),
-    ],
-)
-def test_summary_readback_refusals_are_publication_commit_errors(
-    tmp_path: Path,
-    summary_text: str | None,
-    match: str,
+@pytest.mark.parametrize("damage", ["missing", "wrong-owner", "symlink"])
+def test_an_unusable_summary_is_refused_before_the_pointer_commits(
+    tmp_path: Path, damage: str
 ) -> None:
-    """A new generation's bad summary is an expected failed commit, not a bug."""
-    summary_path = tmp_path / "summary.yaml"
-    if summary_text is not None:
-        summary_path.write_text(summary_text)
+    """A summary every pointer reader would refuse fails the pre-commit validation too."""
+    experiment, generation_id = golden_publication(tmp_path)
+    summary_path = _generation_summary_path(experiment, generation_id)
+    if damage == "missing":
+        summary_path.unlink()
+    elif damage == "wrong-owner":
+        summary = yaml.safe_load(summary_path.read_text())
+        summary["experiment"] = "foreign"
+        summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
+    else:
+        elsewhere = tmp_path / "elsewhere.yaml"
+        summary_path.rename(elsewhere)
+        summary_path.symlink_to(elsewhere)
 
-    with pytest.raises(PublicationCommitError, match=match):
-        generation_ops._validate_publishable_summary(
-            summary_path=summary_path,
-            experiment_name="expected",
-            generation_id="generation-test",
-        )
+    with pytest.raises(PublicationIntegrityError, match="the summary is missing, unreadable"):
+        validation_ops._validate_generation(experiment, generation_id)
 
 
 def _fail_precommit_validation(monkeypatch: pytest.MonkeyPatch, experiment: Experiment) -> None:
     """Make the next publication's pre-commit validation raise ``RuntimeError``."""
     del experiment
+    original = validation_ops._validate_generation
 
-    def fail_validation(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("simulated pre-commit validation failure")
+    def fail_validation(
+        exp: Experiment, generation_id: str, *, anchor: validation_ops._PointerTarget | None = None
+    ) -> validation_ops.ValidatedPublication:
+        # Pointer reads pass an anchor; only the pre-commit check does not.
+        if anchor is None:
+            raise RuntimeError("simulated pre-commit validation failure")
+        return original(exp, generation_id, anchor=anchor)
 
-    monkeypatch.setattr(generation_ops, "_validate_generation_publishable", fail_validation)
+    monkeypatch.setattr(validation_ops, "_validate_generation", fail_validation)
 
 
 @pytest.mark.integration
@@ -494,16 +491,17 @@ def test_shutdown_signal_during_publication_is_absorbed_until_committed(
     """
     experiment = _stored_experiment(tmp_path)
 
-    original_validate = generation_ops._validate_generation_publishable
+    original_validate = validation_ops._validate_generation
 
     def validate_then_signal(
-        *args: object, **kwargs: object
-    ) -> tuple[validation_ops.ValidatedPublication, bytes]:
-        validated = original_validate(*args, **kwargs)
-        os.kill(os.getpid(), signal.SIGTERM)
+        exp: Experiment, generation_id: str, *, anchor: validation_ops._PointerTarget | None = None
+    ) -> validation_ops.ValidatedPublication:
+        validated = original_validate(exp, generation_id, anchor=anchor)
+        if anchor is None:
+            os.kill(os.getpid(), signal.SIGTERM)
         return validated
 
-    monkeypatch.setattr(generation_ops, "_validate_generation_publishable", validate_then_signal)
+    monkeypatch.setattr(validation_ops, "_validate_generation", validate_then_signal)
 
     try:
         with pytest.raises(PhaseSweepShutdown) as exc_info:
@@ -784,15 +782,16 @@ def test_publication_refuses_invalid_winner_artifact(
     """
     experiment = _stored_experiment(tmp_path)
 
-    original = generation_ops._validate_generation_publishable
+    original = validation_ops._validate_generation
 
-    def delete_winner_then_validate(exp, generation_id: str) -> None:
-        mutate_winner(_generation_winner_path(exp, generation_id, "p"))
-        original(exp, generation_id)
+    def delete_winner_then_validate(
+        exp: Experiment, generation_id: str, *, anchor: validation_ops._PointerTarget | None = None
+    ) -> validation_ops.ValidatedPublication:
+        if anchor is None:
+            mutate_winner(_generation_winner_path(exp, generation_id, "p"))
+        return original(exp, generation_id, anchor=anchor)
 
-    monkeypatch.setattr(
-        generation_ops, "_validate_generation_publishable", delete_winner_then_validate
-    )
+    monkeypatch.setattr(validation_ops, "_validate_generation", delete_winner_then_validate)
 
     with pytest.raises(RuntimeError, match=error_match):
         run_experiment(experiment)
@@ -982,17 +981,17 @@ def test_published_reads_consume_the_bytes_validation_read(
     swapped = yaml.safe_load(validated_bytes)
     validated_metric = swapped["metric"][experiment.metric.name]
     swapped["metric"][experiment.metric.name] = validated_metric + 1.0
-    original_validate = validation_ops._validate_generation_manifest
+    original_validate = validation_ops._validate_generation
 
     def validate_then_swap(
-        generation_dir: Path, generation_id: str, summary: Mapping[str, object]
+        exp: Experiment, generation_id: str, *, anchor: validation_ops._PointerTarget | None = None
     ) -> validation_ops.ValidatedPublication:
         winner_path.write_bytes(validated_bytes)
-        validated = original_validate(generation_dir, generation_id, summary)
+        validated = original_validate(exp, generation_id, anchor=anchor)
         winner_path.write_text(yaml.safe_dump(swapped, sort_keys=False))
         return validated
 
-    monkeypatch.setattr(validation_ops, "_validate_generation_manifest", validate_then_swap)
+    monkeypatch.setattr(validation_ops, "_validate_generation", validate_then_swap)
 
     _, (winner,) = read_result(experiment, phase_names=["p"])
     assert winner is not None
@@ -1212,15 +1211,15 @@ def test_publication_pointer_reports_absent_before_anything_publishes(tmp_path: 
 def test_unreadable_pointer_is_permission_denied_not_corruption(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pointer = tmp_path / "last_successful_generation.yaml"
+    experiment, _ = golden_publication(tmp_path)
     patch_path_method_failure(
         monkeypatch,
-        pointer,
+        _last_successful_generation_path(experiment),
         "lstat",
         PermissionError("permission denied"),
     )
 
-    verdict = _unresolvable_pointer(pointer, "experiment 'x'")
+    verdict = _resolve_publication_pointer(experiment)
 
     assert verdict.state == "permission_denied"
     assert verdict.error is not None
@@ -1329,15 +1328,15 @@ def test_generation_loss_with_a_surviving_pointer_reports_failed(
     assert read_result(experiment, phase_names=["p"])[1] == []
 
 
-def test_resume_path_still_raises_the_manifest_error(tmp_path: Path) -> None:
-    """The reporting verdict must not soften the raise the resume path depends on."""
+def test_resume_refusal_names_the_manifest_error(tmp_path: Path) -> None:
+    """A resume over a publication that no longer validates refuses with the validation's reason."""
     experiment, generation_id = golden_publication(tmp_path)
 
     winner_path = _generation_winner_path(experiment, generation_id, "p")
     winner_path.write_text(winner_path.read_text() + "\n# edited after publication\n")
 
     with pytest.raises(PublicationIntegrityError, match="does not match its recorded hash"):
-        published_generation_id(experiment, raise_on_manifest_error=True)
+        _published_for_resume(experiment)
 
 
 def test_from_phase_preflight_validates_the_published_manifest_once(
@@ -1364,8 +1363,8 @@ def test_from_phase_preflight_validates_the_published_manifest_once(
     )
     run_experiment(experiment)
 
-    validate = Mock(wraps=validation_ops._validate_generation_manifest)
-    monkeypatch.setattr(validation_ops, "_validate_generation_manifest", validate)
+    validate = Mock(wraps=validation_ops._validate_generation)
+    monkeypatch.setattr(validation_ops, "_validate_generation", validate)
 
     winners = _preflight_skipped_winners(experiment, from_phase="d", run_deadline=None)
 
@@ -1481,23 +1480,19 @@ def _with_later_phase(experiment: Experiment) -> Experiment:
     return experiment.model_copy(update={"phases": [*experiment.phases, later]})
 
 
-@pytest.mark.parametrize(
-    ("tamper", "match"),
-    [("append", "byte length"), ("rewrite", "digest")],
-)
-def test_summary_anchor_mismatch_raises_under_the_resume_flag(
-    tmp_path: Path, tamper: str, match: str
+@pytest.mark.parametrize("tamper", ["append", "rewrite"])
+def test_summary_anchor_mismatch_fails_the_publication_and_refuses_a_resume(
+    tmp_path: Path, tamper: str
 ) -> None:
-    """A summary that disagrees with its pointer is a refusal, not a verdict, for a resume."""
+    """A summary whose length or digest disagrees with its pointer fails, and a resume refuses it."""
     experiment, generation_id = golden_publication(tmp_path)
     summary_path = _generation_summary_path(experiment, generation_id)
     content = summary_path.read_bytes()
     summary_path.write_bytes(content + b"\n" if tamper == "append" else content[:-2] + b"#\n")
+    match = "byte length or digest does not match the last-success pointer"
 
     verdict = _resolve_publication_pointer(experiment)
     assert verdict.state == "failed" and verdict.error is not None and match in verdict.error
-    with pytest.raises(PublicationIntegrityError, match=match):
-        _resolve_publication_pointer(experiment, raise_on_manifest_error=True)
     with pytest.raises(PublicationIntegrityError, match=match):
         _published_for_resume(experiment)
 
@@ -1516,7 +1511,7 @@ def test_unusable_publication_is_refused_for_resume_never_read_as_absent(
         pointer_path.write_text("not a pointer\n")
     else:
         _generation_summary_path(experiment, generation_id).unlink()
-    assert _resolve_publication_pointer(experiment, raise_on_manifest_error=True).state == "failed"
+    assert _resolve_publication_pointer(experiment).state == "failed"
 
     with pytest.raises(PublicationIntegrityError):
         _published_for_resume(experiment)

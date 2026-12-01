@@ -132,10 +132,7 @@ def _published_for_resume(experiment: Experiment) -> ValidatedPublication | None
     :return ValidatedPublication | None: Everything the validation read, or
         ``None`` when nothing was ever published.
     """
-    pointer = publication_ops._resolve_publication_pointer(
-        experiment,
-        raise_on_manifest_error=True,
-    )
+    pointer = publication_ops._resolve_publication_pointer(experiment)
     publication_ops.raise_for_unusable_publication(
         experiment.experiment, pointer.state, pointer.error, _experiment_dir(experiment)
     )

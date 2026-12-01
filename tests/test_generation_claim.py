@@ -13,11 +13,12 @@ import pytest
 import yaml
 
 import phasesweep.engine.generation as generation_ops
+import phasesweep.engine.publication_validation as validation_ops
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
-    PublicationCommitError,
+    PublicationIntegrityError,
     StudyFingerprintMismatchError,
     TrialTargetRefusedError,
 )
@@ -242,12 +243,12 @@ def test_a_replay_publishes_a_generation_when_nothing_is_published(
     experiment = _two_phases(tmp_path)
     reports: list[TerminalReport] = []
 
-    def refuse(*_args: object) -> None:
-        raise PublicationCommitError("summary could not be read back")
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise PublicationIntegrityError("summary could not be read back")
 
     with monkeypatch.context() as patch:
-        patch.setattr(generation_ops, "_validate_generation_publishable", refuse)
-        with pytest.raises(PublicationCommitError):
+        patch.setattr(validation_ops, "_validate_generation", refuse)
+        with pytest.raises(PublicationIntegrityError):
             run_experiment(experiment, terminal_callback=reports.append)
     failed = reports[0].generation_id
     record = yaml.safe_load(_generation_record_path(experiment, failed).read_text())
@@ -261,22 +262,6 @@ def test_a_replay_publishes_a_generation_when_nothing_is_published(
     assert published_generation_id(experiment) == replayed
     assert read_status(experiment)["current_generation_id"] == replayed
     assert generation_ops._publication_holds(experiment, winners) == replayed
-
-
-def test_a_symlinked_summary_is_refused_before_the_pointer_commits(tmp_path: Path) -> None:
-    """The pre-commit check refuses a summary linked from elsewhere, which every pointer reader refuses."""
-    elsewhere = tmp_path / "elsewhere.yaml"
-    elsewhere.write_text("experiment: expected\ngeneration_id: generation-test\n")
-    summary_path = tmp_path / "generation-test" / "summary.yaml"
-    summary_path.parent.mkdir()
-    summary_path.symlink_to(elsewhere)
-
-    with pytest.raises(PublicationCommitError, match="could not be read back"):
-        generation_ops._validate_publishable_summary(
-            summary_path=summary_path,
-            experiment_name="expected",
-            generation_id="generation-test",
-        )
 
 
 @pytest.mark.parametrize(

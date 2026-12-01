@@ -20,11 +20,11 @@ import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.publication_validation as validation_ops
 from phasesweep._metadata import __version__
 from phasesweep.config.models import Experiment
-from phasesweep.engine.errors import PublicationCommitError, RunRequestError
+from phasesweep.engine.errors import RunRequestError
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.state import PhaseCounts, Winner
 from phasesweep.formats import PUBLICATION_POINTER_SCHEMA_VERSION
-from phasesweep.runtime.files import atomic_create_text, read_bytes_below
+from phasesweep.runtime.files import atomic_create_text
 from phasesweep.runtime.shutdown import absorb_shutdown_signals, signal_name
 
 if TYPE_CHECKING:
@@ -337,73 +337,6 @@ def _write_generation_state(
         artifact_io._write_yaml_atomic(path_ops._generation_path(experiment), payload)
 
 
-def _validate_publishable_summary(
-    *,
-    summary_path: Path,
-    experiment_name: str,
-    generation_id: str,
-) -> tuple[dict[str, object], bytes]:
-    """Read a generation's summary before committing its last-success pointer.
-
-    Read it as the pointer's readers do, refusing a symlink below the generations directory,
-    and require a mapping naming the expected experiment and generation. Return it for
-    manifest validation without rereading. No terminal lifecycle record exists yet.
-
-    :param Path summary_path: Immutable summary YAML path to read back.
-    :param str experiment_name: Expected owning experiment name the summary must carry.
-    :param str generation_id: Expected generation id the summary must name.
-    :raises PublicationCommitError: The summary cannot be read back as a correctly
-        named mapping; the last-success pointer must not advance to it.
-    :return tuple[dict[str, object], bytes]: Parsed summary and the exact bytes validated.
-    """
-    try:
-        summary_bytes = read_bytes_below(summary_path, root=summary_path.parent.parent)
-        summary = validation_ops._identified_summary(
-            summary_bytes, experiment_name=experiment_name, generation_id=generation_id
-        )
-    except (OSError, yaml.YAMLError) as exc:
-        raise PublicationCommitError(
-            f"Generation {generation_id!r} summary could not be read back; "
-            "refusing to advance the last-success pointer."
-        ) from exc
-    if summary is None:
-        raise PublicationCommitError(
-            f"Generation {generation_id!r} summary failed publication validation; "
-            "refusing to advance the last-success pointer."
-        )
-    return summary, summary_bytes
-
-
-def _validate_generation_publishable(
-    experiment: Experiment, generation_id: str
-) -> tuple[validation_ops.ValidatedPublication, bytes]:
-    """Validate summary identity and the complete artifact manifest before commit.
-
-    Carried winners may name their source generation; their ids need not equal the
-    generation exposing them.
-
-    :param Experiment experiment: Experiment whose generation is being published.
-    :param str generation_id: Immutable generation namespace to validate.
-    :raises PublicationCommitError: The generation summary cannot be read back
-        or does not name this generation.
-    :raises PublicationAccessError: A manifest artifact cannot be read as the current user.
-    :raises PublicationIntegrityError: A manifest-listed artifact fails validation.
-    :return tuple[ValidatedPublication, bytes]: Everything the validation read, and the
-        exact summary bytes whose manifest was validated.
-    """
-    summary, summary_bytes = _validate_publishable_summary(
-        summary_path=path_ops._generation_summary_path(experiment, generation_id),
-        experiment_name=experiment.experiment,
-        generation_id=generation_id,
-    )
-    publication = validation_ops._validate_generation_manifest(
-        path_ops._generation_dir(path_ops._experiment_dir(experiment), generation_id),
-        generation_id,
-        summary,
-    )
-    return publication, summary_bytes
-
-
 def _record_superseded_publication(experiment: Experiment, *, superseding_id: str) -> None:
     """Record the old pointer target's publication before replacing its only commit proof.
 
@@ -417,10 +350,7 @@ def _record_superseded_publication(experiment: Experiment, *, superseding_id: st
     :raises PublicationAccessError: The current pointer cannot be read by the current user.
     :raises OSError: The record could not be written; the caller must not move the pointer.
     """
-    target = validation_ops._read_pointer_target(
-        path_ops._last_successful_generation_path(experiment),
-        experiment_name=experiment.experiment,
-    )
+    target = validation_ops._read_pointer_target(experiment)
     if target is None or target.generation_id == superseding_id:
         return
     if path_ops._generation_record_path(experiment, target.generation_id).exists():
@@ -462,7 +392,7 @@ def _publish_generation(
     """
     with absorb_shutdown_signals() as absorbed:
         try:
-            publication, summary_bytes = _validate_generation_publishable(experiment, generation_id)
+            publication = validation_ops._validate_generation(experiment, generation_id)
             _record_superseded_publication(experiment, superseding_id=generation_id)
             if publication_hook is not None:
                 publication_hook.prepare(
@@ -477,8 +407,8 @@ def _publish_generation(
                     "schema_version": PUBLICATION_POINTER_SCHEMA_VERSION,
                     "experiment": experiment.experiment,
                     "generation_id": generation_id,
-                    "summary_size_bytes": len(summary_bytes),
-                    "summary_sha256": hashlib.sha256(summary_bytes).hexdigest(),
+                    "summary_size_bytes": len(publication.summary_bytes),
+                    "summary_sha256": hashlib.sha256(publication.summary_bytes).hexdigest(),
                 },
             )
         except BaseException as exc:

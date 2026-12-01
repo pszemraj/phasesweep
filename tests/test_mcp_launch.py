@@ -486,8 +486,8 @@ def test_resume_gate_applies_the_run_preflight_acceptance_rule(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
 
-    validate = Mock(wraps=validation_ops._validate_generation_manifest)
-    monkeypatch.setattr(validation_ops, "_validate_generation_manifest", validate)
+    validate = Mock(wraps=validation_ops._validate_generation)
+    monkeypatch.setattr(validation_ops, "_validate_generation", validate)
 
     with pytest.raises(ResumeNotReadyError, match="earlier phase 'q' has no compatible winner"):
         app.launch("srv", from_phase="r")
