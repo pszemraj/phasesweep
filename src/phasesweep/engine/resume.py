@@ -106,7 +106,7 @@ def _preflight_skipped_winners(
                 break
             if phase.name not in required:
                 continue
-            winners[phase.name] = _accept_skipped_winner(experiment, phase, winners, publication)
+            winners[phase.name] = _load_winner(experiment, phase, winners, publication=publication)
 
         return winners
     except Exception as exc:
@@ -163,77 +163,32 @@ def bounds_restart(experiment: Experiment, phase_name: str) -> tuple[str | None,
     return start, "to run it and the phases after it again"
 
 
-def _accept_skipped_winner(
+def _load_winner(
     experiment: Experiment,
     phase: Phase,
     winners: Mapping[str, Winner],
+    *,
     publication: ValidatedPublication | None,
 ) -> Winner:
     """Load one skipped phase's published winner and prove the resume may build on it.
 
+    A recorded environment drift only warns here; ordinary top-ups refuse it.
+
     :param Experiment experiment: Experiment being resumed.
-    :param Phase phase: Skipped phase whose winner is accepted.
-    :param Mapping[str, Winner] winners: Winners already accepted for earlier
-        phases, which supply ``phase``'s inherited context.
-    :param ValidatedPublication | None publication: The publication resolved
-        once for the whole resume.
-    :raises ResumeWinnerMissingError: The publication holds no winner for the phase.
-    :raises WinnerIntegrityError: The winner is incompatible with the current
-        partial-result policy.
-    :raises StudyFingerprintMismatchError: The winner was produced by a
-        different config.
-    :raises ResumeBoundsChangedError: The current bounds require reselecting the winner.
-    :raises TrialEvidenceMissingError: The winner's source trial evidence is
-        missing or changed.
-    :return Winner: The accepted winner.
-    """
-    inherited = {parent: winners[parent] for parent in phase.inherits}
-    winner = _load_winner(experiment, phase, inherited, publication=publication)
-    assert publication is not None
-    if publication.bounds != selection_bounds(experiment.metric, experiment.constraints):
-        start, purpose = bounds_restart(experiment, phase.name)
-        step = (
-            f"Run without --from-phase {purpose}."
-            if start is None
-            else f"Run with `--from-phase {start}` {purpose}."
-        )
-        raise ResumeBoundsChangedError(
-            f"Skipped phase {phase.name!r} was selected under different metric or constraint bounds.",
-            remediation=step,
-        )
-    evidence_ops._verify_winner_evidence(experiment, phase, winner)
-    return winner
-
-
-def _load_winner(
-    experiment: Experiment,
-    phase: Phase,
-    inherited_winners: dict[str, Winner],
-    *,
-    publication: ValidatedPublication | None,
-) -> Winner:
-    """Load validated winner bytes and check reuse against the current config.
-
-    Recompute the phase fingerprint with the current inherited overrides. A skipped
-    winner's recorded environment drift warns; ordinary top-ups refuse that drift.
-    Publication validation already checked persisted identities and structure, so
-    this function checks only current-config-dependent requirements.
-
-    :param Experiment experiment: Parsed experiment config.
-    :param Phase phase: The phase whose winner is being loaded.
-    :param dict[str, Winner] inherited_winners: Winners loaded for phases earlier in the chain;
-        contribute to the recomputed fingerprint.
-    :param ValidatedPublication | None publication: The last-success publication the caller
-        resolved with ``raise_on_manifest_error=True``; ``None`` when nothing is published. A
-        caller loading several phases resolves it once.
+    :param Phase phase: Skipped phase whose winner is loaded.
+    :param Mapping[str, Winner] winners: Winners already accepted for earlier phases, which
+        supply ``phase``'s inherited values.
+    :param ValidatedPublication | None publication: The last-success publication, resolved once
+        for the whole resume; ``None`` when nothing is published.
     :raises ResumeWinnerMissingError: The publication holds no winner for the phase.
     :raises WinnerIntegrityError: The winner is incomplete, incompatible with the current
-        partial-result policy, or carries a ``repeats`` block that is not the phase's
-        configured repeat axis.
-    :raises StudyFingerprintMismatchError: The stored fingerprint disagrees with the freshly
-        computed one.
-    :return Winner: The reconstructed winner for ``phase``.
+        partial-result policy, or carries a ``repeats`` block that is not the phase's axis.
+    :raises StudyFingerprintMismatchError: The winner was produced by a different config.
+    :raises ResumeBoundsChangedError: The current bounds require reselecting the winner.
+    :raises TrialEvidenceMissingError: The winner's source trial evidence is missing or changed.
+    :return Winner: The accepted winner.
     """
+    inherited_winners = {parent: winners[parent] for parent in phase.inherits}
     if publication is None or phase.name not in publication.winners:
         absent = (
             "no generation has been published."
@@ -337,6 +292,18 @@ def _load_winner(
             f"Winner file {path} is invalid or incomplete for skipped phase {phase.name!r}: {exc}"
         ) from exc
     artifact_io._warn_environment_drift(experiment, phase.name, stored_env_digest)
+    if publication.bounds != selection_bounds(experiment.metric, experiment.constraints):
+        start, purpose = bounds_restart(experiment, phase.name)
+        step = (
+            f"Run without --from-phase {purpose}."
+            if start is None
+            else f"Run with `--from-phase {start}` {purpose}."
+        )
+        raise ResumeBoundsChangedError(
+            f"Skipped phase {phase.name!r} was selected under different metric or constraint bounds.",
+            remediation=step,
+        )
+    evidence_ops._verify_winner_evidence(experiment, phase, winner)
     return winner
 
 
