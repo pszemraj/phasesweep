@@ -34,6 +34,7 @@ from phasesweep.config.reference import (
     rules_for,
     top_level_entries,
 )
+from phasesweep.engine.artifacts import resume_start
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     PublicationAccessError,
@@ -76,6 +77,7 @@ from phasesweep.mcp.errors import (
     check_catalog_command,
     live_runner_step,
     recover_run_step,
+    relaunch_step,
     runner_stop_step,
 )
 from phasesweep.mcp.failures import operator_failure, response_failure, run_failure_payload
@@ -1596,7 +1598,8 @@ class PhaseSweepMCP:
                 )
                 return ResumePublicationUnusableError(reg.id, from_phase, state)
             if isinstance(exc, ResumeWinnerMissingError):
-                return ResumeNotReadyError(reg.id, from_phase, phase_name)
+                step = relaunch_step(resume_start(reg.experiment, phase_name), "so it runs first")
+                return ResumeNotReadyError(reg.id, from_phase, phase_name, step=step)
             if isinstance(exc, ResumeBoundsChangedError):
                 return ResumeNotReadyError(
                     reg.id,

@@ -394,6 +394,21 @@ def _matches_with_previous_reading(
     )
 
 
+def resume_start(experiment: Experiment, phase_name: str) -> str | None:
+    """Name the phase to resume from after a resume refused a skipped phase's winner.
+
+    A resume checks the skipped winners it needs in config order, so every phase it needs
+    before the refused one has passed, and a resume that starts at the refused phase needs
+    none of the winners that failed.
+
+    :param Experiment experiment: The experiment being resumed.
+    :param str phase_name: The skipped phase whose winner was refused.
+    :return str | None: That phase, or ``None`` when it is the first phase, where a run with
+        no resume point is the same step.
+    """
+    return None if phase_name == experiment.phases[0].name else phase_name
+
+
 def _load_winner(
     experiment: Experiment,
     phase: Phase,
@@ -429,12 +444,9 @@ def _load_winner(
             if publication is None
             else "The last published generation holds no winner for it."
         )
-        # A resume loads skipped winners in config order, so every required phase before this
-        # one already has its winner and the resume can start here.
-        if phase.name != experiment.phases[0].name:
-            step = (
-                f"Run with `--from-phase {phase.name}` so the phase missing its winner runs first."
-            )
+        start = resume_start(experiment, phase.name)
+        if start is not None:
+            step = f"Run with `--from-phase {start}` so the phase missing its winner runs first."
         elif experiment.persistent:
             step = "Run without --from-phase so the earlier phases run first."
         else:

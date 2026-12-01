@@ -588,6 +588,8 @@ class ResumeNotReadyError(McpToolError):
         from_phase: str,
         missing_phase: str,
         reason: str = "has no winner yet",
+        *,
+        step: str | None = None,
     ) -> None:
         """Create a resume-not-ready tool error.
 
@@ -595,12 +597,29 @@ class ResumeNotReadyError(McpToolError):
         :param str from_phase: Requested resume phase.
         :param str missing_phase: Earlier phase whose winner could not be loaded.
         :param str reason: Safe explanation of why the earlier winner is unusable.
+        :param str | None step: The launch that gets past the refusal, from
+            :func:`relaunch_step`; ``None`` points the agent at the published winners instead.
         """
+        step = step or (
+            f"To see which winners exist, call get_latest_run({experiment_id!r}), then "
+            "get_run_results with its run_id"
+        )
         super().__init__(
             f"cannot resume {experiment_id!r} from phase {from_phase!r}: "
-            f"earlier phase {missing_phase!r} {reason}. To see which winners exist, call "
-            f"get_latest_run({experiment_id!r}), then get_run_results with its run_id."
+            f"earlier phase {missing_phase!r} {reason}. {step}."
         )
+
+
+def relaunch_step(start: str | None, purpose: str) -> str:
+    """Spell the ``launch_run`` call that resumes from the phase a refusal names.
+
+    :param str | None start: Phase to resume from, from
+        :func:`phasesweep.engine.artifacts.resume_start`; ``None`` for a launch without one.
+    :param str purpose: What the launch does, such as ``so that phase runs first``.
+    :return str: The step, without a full stop.
+    """
+    call = "without from_phase" if start is None else f"with from_phase={start!r}"
+    return f"Call launch_run {call} {purpose}"
 
 
 class ResumePublicationUnusableError(McpToolError):

@@ -336,7 +336,7 @@ def test_resume_requires_prior_winner(tmp_path: Path) -> None:
     with pytest.raises(ResumeNotReadyError, match="earlier phase 'p' has no winner yet") as excinfo:
         app.launch("srv", from_phase="q")
 
-    assert "call get_latest_run('srv'), then get_run_results with its run_id" in str(excinfo.value)
+    assert str(excinfo.value).endswith("Call launch_run without from_phase so it runs first.")
 
 
 @pytest.mark.parametrize(
@@ -419,6 +419,33 @@ def test_resume_rejects_incompatible_winner_before_spawn(
         app.launch("srv", from_phase="q")
 
     assert store.list_handles() == []
+
+
+@pytest.mark.integration
+def test_resume_refusal_names_the_from_phase_that_runs_the_phase_missing_its_winner(
+    tmp_path: Path,
+) -> None:
+    """With only the first of three chained phases published, the step relaunches from the middle."""
+    trainer = write_constant_trainer(tmp_path)
+    phases = [
+        Phase(name=name, n_trials=1, inherits=[] if parent is None else [parent])
+        for name, parent in (("p", None), ("q", "p"), ("r", "q"))
+    ]
+    run_experiment(drift_experiment(tmp_path, trainer, phases=phases[:1]))
+    config = tmp_path / "srv.yaml"
+    write_experiment_config(config, drift_experiment(tmp_path, trainer, phases=phases))
+    app, registry, store = make_mcp_app(
+        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    )
+
+    with pytest.raises(ResumeNotReadyError) as refused:
+        app.launch("srv", from_phase="r")
+
+    assert str(refused.value).endswith(
+        "earlier phase 'q' has no winner yet. Call launch_run with from_phase='q' so it runs first."
+    )
+    assert store.list_handles() == []
+    app._require_resume_ready(registry.get("srv"), "q")
 
 
 @pytest.mark.integration
