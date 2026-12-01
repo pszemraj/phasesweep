@@ -246,7 +246,7 @@ class TieSummary(_SnapshotModel):
 
     Without repeats, ok only means no other configuration matched the winner's value
     exactly; it says nothing about the margin. With mean repeats, it also flags groups whose
-    mean is within the noise band pooled over every ranked group. A unit is a trial, or a
+    mean is within the noise band pooled over every ranked configuration. A unit is a trial, or a
     complete repeat group in a repeats phase.
     """
 
@@ -276,7 +276,7 @@ class TieSummary(_SnapshotModel):
     )
     pooled_sd: NonNegativeFloat | None = Field(
         description=(
-            "Run-to-run standard deviation pooled over every ranked repeat group, assuming the "
+            "Run-to-run standard deviation pooled over every ranked configuration, assuming the "
             "noise is about the same size at each configuration. Null when within_noise is."
         )
     )

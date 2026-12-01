@@ -1,7 +1,7 @@
 """Advisory confound verdicts over a phase's ranked population.
 
 Without repeats, ranked units are individual trials. With repeats, they are complete groups,
-whose means are also compared against a noise band pooled over every ranked group
+whose means are also compared against a noise band pooled over every ranked configuration
 (:func:`phasesweep.engine.repeats.noise_band`). Survivorship counts configurations instead: a
 trial's params, or a repeat group.
 
@@ -493,7 +493,7 @@ def _group_tie(
     ``tied_trials`` names the groups whose aggregate equals the winner's
     exactly; the lowest member draw position broke that tie. ``within_noise``
     names the groups whose mean lies within the noise band pooled over every
-    ranked group (:func:`phasesweep.engine.repeats.noise_band`), exact ties
+    ranked configuration (:func:`phasesweep.engine.repeats.noise_band`), exact ties
     included. Each group is named by its last member. A group with the winner's
     params is another slot of the same configuration and is skipped, so with no other
     configuration ranked the check is ``n/a``.
@@ -994,7 +994,9 @@ def _describe_flagged(
                 "exactly with different params"
             )
         else:
-            lines.append(_describe_group_tie(detail, groups=len(groups), noise_gaps=noise_gaps))
+            lines.append(
+                _describe_group_tie(detail, group_size=len(groups[0]), noise_gaps=noise_gaps)
+            )
     revision = checks["code_revision"]
     if revision["verdict"] == "heterogeneous":
         lines.append(_describe_code_revision(revision["detail"]))
@@ -1213,15 +1215,18 @@ def _numbered(noun: str, numbers: Sequence[int], *, ranges: bool = False) -> str
 
 
 def _describe_group_tie(
-    detail: TieDetail, *, groups: int, noise_gaps: Mapping[int, tuple[float, float]] | None
+    detail: TieDetail, *, group_size: int, noise_gaps: Mapping[int, tuple[float, float]] | None
 ) -> str:
     """Describe a flagged tie between repeat groups, each named by its last member.
 
     Exact ties are within noise too, so with a band they are listed among those groups at a
-    gap of 0. Groups ranked by median have no band and flag only on an exact tie.
+    gap of 0. Groups ranked by median have no band and flag only on an exact tie. The band
+    pools configurations, not groups: slot groups with equal params are one configuration
+    that adds ``group_size - 1`` to ``df`` once (:func:`phasesweep.engine.repeats.noise_band`),
+    so ``df`` divided by that is the number of configurations it pooled.
 
     :param TieDetail detail: Flagged tie evidence of a repeats phase.
-    :param int groups: How many groups were ranked, which the band pools.
+    :param int group_size: Members of each complete group, one per repeat value, at least two.
     :param Mapping[int, tuple[float, float]] | None noise_gaps: Gap and threshold by group.
     :raises ValueError: A group within noise has no entry in ``noise_gaps``.
     :return str: The warning fragment.
@@ -1244,7 +1249,7 @@ def _describe_group_tie(
     return (
         f"tie: {len(noisy)} {'group is' if len(noisy) == 1 else 'groups are'} within noise of "
         f"the winner, threshold {objective_text(threshold)} (sd {objective_text(pooled_sd)} "
-        f"pooled over {groups} groups, df {df}): {listed}"
+        f"pooled over {plural(df // (group_size - 1), 'configuration')}, df {df}): {listed}"
     )
 
 

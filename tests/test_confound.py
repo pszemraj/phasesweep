@@ -749,7 +749,7 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
     (line,) = _describe_flagged(block, winner_trial=1, noise_gaps=gaps)
     assert line == (
         "tie: 1 group is within noise of the winner, threshold 0.389768 (sd 0.122474 pooled "
-        "over 3 groups, df 3): group 3 at gap 0.1"
+        "over 3 configurations, df 3): group 3 at gap 0.1"
     )
     assert _confound_summary(
         block, winner_trial=1, extractor_kind="json_envelope", persistent=True
@@ -802,7 +802,7 @@ def test_repeats_exact_group_tie_is_within_noise_and_clear_groups_are_ok() -> No
         "df": 2,
     }
     (line,) = _describe_flagged(tied, winner_trial=1, noise_gaps=_noise_gaps(trials, groups))
-    assert line.endswith("(sd 0 pooled over 2 groups, df 2): group 3 at gap 0")
+    assert line.endswith("(sd 0 pooled over 2 configurations, df 2): group 3 at gap 0")
 
     clear = _trials(
         (_COMPLETE, 0.50, 1, 0),
@@ -820,6 +820,23 @@ def test_repeats_exact_group_tie_is_within_noise_and_clear_groups_are_ok() -> No
             "df": 2,
         },
     }
+
+
+def test_repeats_tie_warning_counts_slot_groups_of_one_configuration_once() -> None:
+    """Two seeded-random slots that drew the same params are one configuration in the band."""
+    trials = _trials(
+        (_COMPLETE, 0.50, 1, 0),
+        (_COMPLETE, 0.52, 1, 1),
+        (_COMPLETE, 0.51, 2, 0),
+        (_COMPLETE, 0.53, 2, 1),
+        (_COMPLETE, 0.50, 1, 0),
+        (_COMPLETE, 0.52, 1, 1),
+    )
+    groups = [[0, 1], [2, 3], [4, 5]]
+    block = _assess_groups(trials, groups)
+    assert block["checks"]["tie"]["detail"]["df"] == 2
+    (line,) = _describe_flagged(block, winner_trial=1, noise_gaps=_noise_gaps(trials, groups))
+    assert line.endswith("(sd 0.0141421 pooled over 2 configurations, df 2): group 3 at gap 0.01")
 
 
 def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() -> None:
