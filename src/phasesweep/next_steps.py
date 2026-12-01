@@ -164,7 +164,7 @@ def _echo_sync_step(config: Experiment, config_path: Path, settings: tuple[str, 
 def _unsaved_tracking_comment(
     config: Experiment, config_path: Path, settings: tuple[str, ...]
 ) -> str | None:
-    """Say, for an idle status, that ended runs left MLflow outcomes no delivery count includes.
+    """Say, for an idle status, that ended runs saved none of their MLflow outcomes.
 
     :param Experiment config: The config status reads.
     :param Path config_path: The config path as typed.
@@ -181,9 +181,8 @@ def _unsaved_tracking_comment(
     its = "its" if count == 1 else "their"
     command = command_line("sync-tracking", *_config_arguments(config_path, settings))
     return (
-        f"# MLflow: {plural(count, 'ended run')} saved none of {its} outcomes, so no pending "
-        f"count includes them and MLflow can still show {its} runs RUNNING. "
-        f"sync-tracking saves and sends them, as the next run does:\n# {command}"
+        f"# MLflow: {plural(count, 'ended run')} saved none of {its} outcomes, so {its} runs "
+        f"may still show RUNNING. Save and send them:\n# {command}"
     )
 
 

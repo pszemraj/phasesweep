@@ -1518,10 +1518,8 @@ def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_p
     assert shown.exit_code == 0, shown.output
     assert "tracking_delivery:\n  pending: 0\n" in shown.output
     assert (
-        "# MLflow: 1 ended run saved none of its outcomes, so no pending count includes them and "
-        "MLflow can still show its runs RUNNING. sync-tracking saves and sends them, as the next "
-        "run does:\n"
-        f"# phasesweep sync-tracking {config}\n"
+        "# MLflow: 1 ended run saved none of its outcomes, so its runs may still show RUNNING. "
+        f"Save and send them:\n# phasesweep sync-tracking {config}\n"
     ) in shown.output
     publication.sync_tracking(experiment)
     assert "# MLflow:" not in CliRunner().invoke(cli, ["status", str(config)]).output
