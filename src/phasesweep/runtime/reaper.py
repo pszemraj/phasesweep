@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
@@ -333,17 +334,13 @@ def is_same_live_process(pid: int | None, saved_starttime: int | None) -> bool:
     return info is None or not _supervisor.has_exited(pid, info.state)
 
 
-def reap_child(pid: int) -> bool:
-    """Best-effort non-blocking reap of one exited child.
+def reap_child(pid: int) -> None:
+    """Reap one child if it has exited, without blocking.
 
     :param int pid: PID of a runner this process spawned.
-    :return bool: ``True`` when this call reaped ``pid``; ``False`` otherwise.
     """
-    try:
-        waited, _status = os.waitpid(pid, os.WNOHANG)
-    except OSError:
-        return False
-    return waited == pid
+    with contextlib.suppress(OSError):
+        os.waitpid(pid, os.WNOHANG)
 
 
 def read_stale_process_identity(

@@ -842,29 +842,22 @@ def test_supervisor_main_rejects_malformed_payload(
     os.close(ready_read)
 
 
-@pytest.mark.parametrize(
-    ("waitpid_result", "reaped"),
-    [
-        pytest.param((0, 0), False, id="still-running"),
-        pytest.param((12345, 0), True, id="reaped"),
-    ],
-)
-def test_reap_child_is_strictly_nonblocking_and_reports_whether_it_reaped(
-    monkeypatch: pytest.MonkeyPatch,
-    waitpid_result: tuple[int, int],
-    reaped: bool,
-) -> None:
+def test_reap_child_is_strictly_nonblocking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reap never waits for a child that is still running, and a missing child is no error."""
     calls: list[tuple[int, int]] = []
 
     def fake_waitpid(pid: int, flags: int) -> tuple[int, int]:
         calls.append((pid, flags))
-        return waitpid_result
+        if pid != 12345:
+            raise ChildProcessError(pid)
+        return (0, 0)
 
     monkeypatch.setattr("phasesweep.runtime.reaper.os.waitpid", fake_waitpid)
 
-    assert reap_child(12345) is reaped
+    reap_child(12345)
+    reap_child(54321)
 
-    assert calls == [(12345, os.WNOHANG)]
+    assert calls == [(12345, os.WNOHANG), (54321, os.WNOHANG)]
 
 
 _SIGTERM_IGNORING_CHILD_SCRIPT = (
