@@ -307,6 +307,19 @@ def refused_text(refused: Collection[Path]) -> str:
     return f" MLflow refused {' and '.join(parts)}; {where} above."
 
 
+def send_pending_text(pending: int, refused: Collection[Path]) -> str:
+    """Close a line that counted what stays pending with the step that sends it.
+
+    :param int pending: Records and unconfirmed run creations still pending, at least one.
+    :param Collection[Path] refused: What MLflow refused in this delivery, per
+        :func:`refused_text`.
+    :return str: For example ``Send them with `phasesweep sync-tracking CONFIG`.``, followed by
+        what MLflow refused.
+    """
+    them = "it" if pending == 1 else "them"
+    return f"Send {them} with {SYNC_TRACKING_STEP}.{refused_text(refused)}"
+
+
 def tracking_root(experiment: Experiment) -> Path:
     """Return mutable tracking state outside scientific generation manifests.
 

@@ -59,10 +59,10 @@ from phasesweep.tracking.session import (
     read_binding,
     read_inherits,
     read_record,
-    refused_text,
     require_tracking_target,
     resolve_pending_creations,
     resolved_source,
+    send_pending_text,
     summary_binding_path,
     tracking_root,
     write_record,
@@ -1792,12 +1792,10 @@ def report_delivery(experiment: Experiment, generation_id: str, tally: DeliveryT
         report.info(ReportText(f"MLflow: {done} left pending by earlier runs."))
     if counts.pending:
         log.warning(
-            "MLflow: %s pending%s; results are saved locally. Send %s with %s.%s",
+            "MLflow: %s pending%s; results are saved locally. %s",
             count_text(counts.records, counts.creations),
             f" ({earlier} from earlier runs)" if earlier else "",
-            "it" if counts.pending == 1 else "them",
-            SYNC_TRACKING_STEP,
-            refused_text(tally.refused),
+            send_pending_text(counts.pending, tally.refused),
         )
 
 

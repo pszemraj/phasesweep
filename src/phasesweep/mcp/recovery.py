@@ -333,7 +333,11 @@ def recover_run(
                 )
             if tally is not None:
                 from phasesweep.tracking.publication import delivery_counts
-                from phasesweep.tracking.session import count_text, delivered_text, refused_text
+                from phasesweep.tracking.session import (
+                    count_text,
+                    delivered_text,
+                    send_pending_text,
+                )
 
                 # Counted after the uploads across every generation, as delivery covered them all.
                 try:
@@ -345,11 +349,7 @@ def recover_run(
                     if counts.pending:
                         pending = f"{count_text(counts.records, counts.creations)} pending"
                         head = f"{done}; {pending}" if done else pending
-                        them = "it" if counts.pending == 1 else "them"
-                        emit(
-                            f"MLflow: {head}. Send {them} with {SYNC_TRACKING_STEP}."
-                            + refused_text(tally.refused)
-                        )
+                        emit(f"MLflow: {head}. {send_pending_text(counts.pending, tally.refused)}")
                     elif done:
                         emit(f"MLflow: {done}; none stay pending.")
     except RunRecoveryError:
