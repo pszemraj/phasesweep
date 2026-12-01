@@ -1,8 +1,9 @@
-"""Pure filesystem paths for engine artifacts."""
+"""Filesystem paths for engine artifacts, and the listings of records laid out by them."""
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 from phasesweep.config.models import Experiment
@@ -199,6 +200,25 @@ def _trials_csv_path(experiment: Experiment, phase_name: str) -> Path:
     return _phase_dir(experiment, phase_name) / TRIALS_CSV_FILENAME
 
 
+def _generation_phases_dir(generation_dir: Path) -> Path:
+    """Return the directory holding one generation's per-phase records.
+
+    :param Path generation_dir: The generation's namespace, as :func:`_generation_dir` names it.
+    :return Path: ``<generation>/phases``.
+    """
+    return generation_dir / "phases"
+
+
+def _phase_winner_path(generation_dir: Path, phase_name: str) -> Path:
+    """Return the winner record path of one phase inside a generation's namespace.
+
+    :param Path generation_dir: The generation's namespace, as :func:`_generation_dir` names it.
+    :param str phase_name: Phase whose winner record is addressed.
+    :return Path: ``<generation>/phases/<phase_name>/winner.yaml``.
+    """
+    return _generation_phases_dir(generation_dir) / phase_name / WINNER_FILENAME
+
+
 def _generation_winner_path(experiment: Experiment, generation_id: str, phase_name: str) -> Path:
     """Return the generation-scoped phases/<phase_name>/winner.yaml path.
 
@@ -207,12 +227,41 @@ def _generation_winner_path(experiment: Experiment, generation_id: str, phase_na
     :param str phase_name: Phase whose winner record is addressed.
     :return Path: Phase winner record inside the generation namespace.
     """
-    return (
-        _generation_dir(_experiment_dir(experiment), generation_id)
-        / "phases"
-        / phase_name
-        / WINNER_FILENAME
+    return _phase_winner_path(
+        _generation_dir(_experiment_dir(experiment), generation_id), phase_name
     )
+
+
+def _generation_winner_files(generation_dir: Path) -> Iterator[tuple[str, Path]]:
+    """List the winner files one generation's namespace holds.
+
+    :param Path generation_dir: The generation's namespace, as :func:`_generation_dir` names it.
+    :return Iterator[tuple[str, Path]]: Phase name and path of each winner record that is a
+        file, in phase-name order.
+    """
+    phases_dir = _generation_phases_dir(generation_dir)
+    if not phases_dir.is_dir():
+        return
+    for phase_dir in sorted(phases_dir.iterdir()):
+        path = _phase_winner_path(generation_dir, phase_dir.name)
+        if path.is_file():
+            yield phase_dir.name, path
+
+
+def _recorded_winner_paths(artifact_root: Path) -> Iterator[tuple[str, Path]]:
+    """List every entry at a winner record's path, in any generation.
+
+    An entry of any type is listed, so a caller that must honor every record can refuse one it
+    cannot read instead of passing over it.
+
+    :param Path artifact_root: Experiment artifact directory.
+    :return Iterator[tuple[str, Path]]: Generation ID and path of each entry, in generation and
+        then phase-name order.
+    """
+    generations = _generations_dir(artifact_root)
+    # The winner layout with the generation and phase names left wild.
+    for path in sorted(generations.glob(str(_phase_winner_path(Path("*"), "*")))):
+        yield path.relative_to(generations).parts[0], path
 
 
 def _last_successful_generation_path(experiment: Experiment) -> Path:

@@ -27,7 +27,6 @@ from phasesweep.engine.state import (
     _GENERATION_FILE_FILENAMES,
     _MANIFEST_GENERATION_FILE_KINDS,
     GENERATION_CONFIG_SNAPSHOT_FILENAME,
-    WINNER_FILENAME,
     WinnerSource,
     _parse_winner_source,
     _validate_observed_block,
@@ -191,17 +190,8 @@ def _generation_artifact_manifest(
         artifact = generation_dir / filename
         if artifact.is_file():
             items.append({"kind": kind, "path": filename, "sha256": file_sha256(artifact)})
-    phases_dir = generation_dir / "phases"
-    if not phases_dir.is_dir():
-        return items
-    for phase_dir in sorted(phases_dir.iterdir()):
-        if not phase_dir.is_dir():
-            continue
-        artifact = phase_dir / WINNER_FILENAME
-        if artifact.is_file():
-            items.append(
-                {"kind": "winner", "phase": phase_dir.name, "sha256": file_sha256(artifact)}
-            )
+    for phase, artifact in path_ops._generation_winner_files(generation_dir):
+        items.append({"kind": "winner", "phase": phase, "sha256": file_sha256(artifact)})
     return items
 
 
@@ -325,7 +315,7 @@ def _validate_generation_manifest(
 
     winners: dict[str, ValidatedWinner] = {}
     for name, entry in listed.items():
-        artifact_path = generation_dir / "phases" / name / WINNER_FILENAME
+        artifact_path = path_ops._phase_winner_path(generation_dir, name)
         try:
             content = _read_unlinked_bytes(artifact_path, root=generation_dir.parent)
         except PermissionError as exc:
@@ -445,15 +435,9 @@ def _validate_generation_manifest(
             observed=observed,
             repeats=repeats,
         )
-    phases_dir = generation_dir / "phases"
-    if phases_dir.is_dir():
-        for phase_dir in phases_dir.iterdir():
-            if not phase_dir.is_dir():
-                continue
-            if (phase_dir / WINNER_FILENAME).is_file() and phase_dir.name not in listed:
-                raise _fail(
-                    f"namespace contains an unlisted winner artifact for phase {phase_dir.name!r}"
-                )
+    for phase, _ in path_ops._generation_winner_files(generation_dir):
+        if phase not in listed:
+            raise _fail(f"namespace contains an unlisted winner artifact for phase {phase!r}")
     return ValidatedPublication(
         generation_id=generation_id,
         summary=summary,

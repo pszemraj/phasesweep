@@ -42,18 +42,13 @@ from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
 from phasesweep.engine.paths import (
     _attempt_dir,
     _experiment_dir,
-    _generations_dir,
     _phase_dir,
+    _recorded_winner_paths,
     _valid_trial_dir_name,
 )
 from phasesweep.engine.repeats import evidence_members, repeat_axis
 from phasesweep.engine.selection import NoFeasibleTrialError, _rank_groups, select_winner
-from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
-    WINNER_FILENAME,
-    _recorded_trial_dir,
-    _unreplaced_attempts,
-)
+from phasesweep.engine.state import ATTEMPT_ID_ATTR, _recorded_trial_dir, _unreplaced_attempts
 from phasesweep.engine.study_policy import _rerun_sources
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
@@ -169,9 +164,7 @@ def _recorded_winner_directories(experiment: Experiment) -> dict[str, str]:
     :return dict[str, str]: The generation of the first record naming each directory, by name.
     """
     named: dict[str, str] = {}
-    for path in sorted(
-        _generations_dir(_experiment_dir(experiment)).glob(f"*/phases/*/{WINNER_FILENAME}")
-    ):
+    for generation, path in _recorded_winner_paths(_experiment_dir(experiment)):
         record = read_yaml_or_none(path)
         repeats = record.get("repeats") if isinstance(record, dict) else None
         members = repeats.get("members") if isinstance(repeats, dict) else []
@@ -185,7 +178,6 @@ def _recorded_winner_directories(experiment: Experiment) -> dict[str, str]:
                 "directory it names.",
                 remediation=f"Restore {path}, then rerun prune.",
             )
-        generation = path.parents[2].name
         for name in directories:
             assert isinstance(name, str)
             named.setdefault(name, generation)
