@@ -46,7 +46,8 @@ def size_text(size: int) -> str:
     """
     value = float(size)
     for unit in ("B", "KiB", "MiB", "GiB"):
-        if value < 1024:
+        # Compare the value as it will print: 1023.96 KiB prints as 1024.0, which is 1.0 MiB.
+        if round(value, 1) < 1024:
             return f"{size} B" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024
     return f"{value:.1f} TiB"
