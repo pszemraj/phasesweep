@@ -1,8 +1,6 @@
 """Plain-text trial tables for ``phasesweep status --trials``.
 
-Each phase prints one aligned table, one row per trial, with a column per swept parameter and the
-winner named in its own leading column. Tables print at their natural width and are never
-reflowed; only prose (headings, notes and a trial's failure reason) wraps to the terminal width.
+Tables print at their natural width; only prose (headings, notes, reasons) wraps to the terminal.
 """
 
 from __future__ import annotations
@@ -90,11 +88,8 @@ def _by_params(
 ) -> tuple[list[int], list[_Column]]:
     """Order rows by their parameter values, ties by number, and build a column per parameter.
 
-    Columns follow the search space in config order, then other recorded keys. A categorical
-    value sorts by its place in the configured choices, after which come values outside them;
-    a number sorts by value, and a missing value sorts last.
-
-    :param Phase phase: The configured phase, for its search space.
+    :param Phase phase: The configured phase; its search space sets the column order and a
+        categorical's choice order, with unlisted then missing values sorting last.
     :param Sequence[JsonObject] params: Each row's sampled params.
     :param Sequence[int] numbers: Each row's trial or group number.
     :param str | None leave_out: A key that gets no column, the repeat key of a group table.
@@ -145,11 +140,7 @@ def _table_lines(
     color: bool,
     reasons: Sequence[str | None] = (),
 ) -> list[str]:
-    """Render columns as an aligned table with a leading winner column.
-
-    Cells are padded as plain text before any styling, so escapes never count toward a column.
-    A winning row is bold with the word ``winner`` in green. A row's reason prints under it,
-    indented to the ``trial`` column and wrapped to ``width`` with a hanging indent.
+    """Render columns as an aligned table with a leading winner column, each reason under its row.
 
     :param Sequence[_Column] columns: Columns after the winner column.
     :param Sequence[bool] winners: Whether each row is a winner.
@@ -171,6 +162,7 @@ def _table_lines(
             for column, text, size in zip(columns, texts, sizes, strict=True)
         )
 
+    # Cells are padded as plain text before styling, so escapes never count toward a column.
     blank = " " * len(_WINNER_WORD)
     lines = [f"{INDENT}{blank}{GAP}{join([column.header for column in columns])}".rstrip()]
     reason_indent = " " * (len(INDENT) + len(_WINNER_WORD) + len(GAP))
@@ -241,11 +233,7 @@ def _trial_lines(
 
 
 def _winner_dir_lines(rows: Sequence[JsonObject], *, width: int, color: bool) -> list[str]:
-    """Name the directory of each winning trial under the table, in trial order.
-
-    A path is never wrapped, as the table is not: one that does not fit its line after the
-    label prints whole on a line of its own. A winning trial that recorded no directory
-    gets no line.
+    """Name each winning trial's recorded directory under the table, whole like the table.
 
     :param Sequence[JsonObject] rows: The phase's trial rows.
     :param int width: Terminal width a label and its path must fit to share a line.
@@ -344,15 +332,7 @@ def _phase_lines(
     color: bool,
     rerun_command: str | None,
 ) -> list[str]:
-    """Render one phase: its heading, any notes under it, its trials and its repeat groups.
-
-    The heading reads ``finished of target trials``, then in parentheses the rows that do not
-    count toward the target, by state, then the configured metric name and the direction of its
-    goal, which addresses the study the rows come from. A phase a run would refuse prints that
-    refusal and its fix before any other note. Each search-space growth the study recorded then
-    gets a note naming the draw position it took effect at and the values it added, results that
-    reran an interrupted trial get an ``interrupted:`` note counting them, and finished trials
-    whose directory is gone get one naming them.
+    """Render one phase: its heading, its refusal and other notes, its trials and repeat groups.
 
     :param TrialTable table: The phase's trials.
     :param Phase phase: The configured phase.
@@ -466,11 +446,7 @@ def render_trial_tables(
 
 
 def unsettled_running_comment(running: int, command: str, width: int | None = None) -> str:
-    """Say that trials recorded RUNNING belong to no live run and what a rerun does with them.
-
-    Such a trial was cut off, or finished with a result its run could not read. A rerun
-    settles both, and stops a trainer that outlived its run, so the comment says to let
-    one finish first. The command that reruns follows on a line of its own, whole.
+    """Say that trials recorded RUNNING belong to no live run and that a rerun settles them.
 
     :param int running: How many trials the ledger records as RUNNING while no run holds the locks.
     :param str command: The shell-quoted ``phasesweep run`` command that repeats the invocation.
