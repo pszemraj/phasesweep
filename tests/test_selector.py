@@ -381,7 +381,6 @@ def test_repeats_group_with_failed_or_infeasible_member_cannot_rank(member: str)
         "ranked": 1,
         "infeasible": int(member == "infeasible"),
         "failed": int(member == "failed"),
-        "untried": 0,
         "failed_trials": [2] if member == "failed" else [],
     }
     assert winner.confound["checks"]["tie"] == {

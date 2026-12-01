@@ -1,7 +1,7 @@
 schema_version: 10
 experiment: t
-generation_id: 7ce1da9c43364cd5ae4cba099bb3568f
-phasesweep_version: 0.3.15
+generation_id: 62eb0c2ec13f4c21992b9cebb14867fd
+phasesweep_version: 0.3.16
 config_fingerprint: 5e3841ab81f6b9369f66641d0c806acfc732279481efd027453c58899481f811
 metric:
   name: objective
@@ -28,15 +28,15 @@ phases:
     incomplete: false
     reason: null
     timeout_scope: null
-  generation_id: 7ce1da9c43364cd5ae4cba099bb3568f
-  attempt_id: 5530202e99734bbf8618606dc4ca2c58
-  trial_dir: trial_00000__5530202e99734bbf8618606dc4ca2c58
+  generation_id: 62eb0c2ec13f4c21992b9cebb14867fd
+  attempt_id: 8398b87fb8dd4fabbb34d3178978ed87
+  trial_dir: trial_00000__8398b87fb8dd4fabbb34d3178978ed87
   winner_source:
     kind: phase_trial
     phase: p
     trial_number: 0
-    generation_id: 7ce1da9c43364cd5ae4cba099bb3568f
-    attempt_id: 5530202e99734bbf8618606dc4ca2c58
+    generation_id: 62eb0c2ec13f4c21992b9cebb14867fd
+    attempt_id: 8398b87fb8dd4fabbb34d3178978ed87
   trainer_input:
     schema_version: 1
     format: argparse
@@ -59,7 +59,6 @@ phases:
           ranked: 2
           infeasible: 0
           failed: 0
-          untried: 0
           failed_trials: []
       tie:
         verdict: heterogeneous
@@ -73,7 +72,7 @@ phases:
         verdict: ok
         detail:
           generations:
-          - generation_id: 7ce1da9c43364cd5ae4cba099bb3568f
+          - generation_id: 62eb0c2ec13f4c21992b9cebb14867fd
             record: unknown
             commit: null
             dirty: null
@@ -85,11 +84,11 @@ phases:
 artifacts:
 - kind: config_snapshot
   path: config.snapshot.yaml
-  sha256: 66ca9aa184e8b9780c9695fcc9db655dba75f6b5117ab47144878daca599fc69
+  sha256: 2f44b3434ea7db0f9de42083e2d558a615b5638801d7bb35c908c71f0b9f6506
 - kind: reproducibility
   path: reproducibility.json
-  sha256: 6292452b1459e194a40d8fbb3aa458b395b34af428ff7816cd90663dbaed9f92
+  sha256: 35732b3356a71c7dc9f287f48818f3078a2e623237b98ceb93b15e16c61e2ae3
 - kind: winner
   phase: p
-  sha256: f53b8e8bd79fcff685b90a660a1fee5bff41113434ca8e06aae60c99388b94e2
+  sha256: e84c3a6b851648e174b1b81a7f8fb413171b1968f5a05733cdc472af1ac4c2f4
 trainer_config: {}

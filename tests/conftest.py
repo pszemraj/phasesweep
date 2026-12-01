@@ -1045,7 +1045,6 @@ def single_trial_confound(trial_number: int) -> dict[str, Any]:
                     "ranked": 1,
                     "infeasible": 0,
                     "failed": 0,
-                    "untried": 0,
                     "failed_trials": [],
                 },
             },

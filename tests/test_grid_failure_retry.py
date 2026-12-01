@@ -253,7 +253,6 @@ def test_failed_grid_names_the_target_that_retries_every_failed_cell(
             "ranked": 1 if repeats else 2,
             "infeasible": 0,
             "failed": 0,
-            "untried": 0,
             "failed_trials": [],
         },
     }
@@ -635,7 +634,6 @@ def test_a_raised_grid_target_draws_every_unvisited_cell_before_a_retry(
     assert [trial.state.name for trial in trials] == ["FAIL", "FAIL", "COMPLETE", "COMPLETE"]
     assert RERUN_OF_ATTR not in trials[2].user_attrs
     assert trials[3].user_attrs[RERUN_OF_ATTR] == 0
-    assert published_survivorship(raised)["detail"]["untried"] == 0
     (warning,) = _survivorship_warnings(caplog)
     assert (
         f"survivorship: 1 of 3 configurations has no result (trial 1 x={trials[1].params['x']} "
@@ -723,7 +721,6 @@ def test_survivorship_still_counts_the_failures_of_a_cell_that_never_succeeded(
             "ranked": 1,
             "infeasible": 0,
             "failed": 1,
-            "untried": 0,
             "failed_trials": failed_trials,
         },
     }

@@ -23,7 +23,6 @@ from phasesweep.engine.provenance import CodeRevision
 from phasesweep.engine.repeats import (
     RankedGroup,
     RepeatAxis,
-    configuration_slot,
     configuration_slots,
     noise_band,
 )
@@ -69,7 +68,7 @@ class EvaluationDetail(TypedDict):
 
 
 class SurvivorshipDetail(TypedDict):
-    """How the configurations the phase tried, and a full grid's untried cells, ended.
+    """How the configurations the phase tried ended.
 
     ``failed_trials`` holds each failed configuration's latest failed attempt.
     """
@@ -77,7 +76,6 @@ class SurvivorshipDetail(TypedDict):
     ranked: int
     infeasible: int
     failed: int
-    untried: int
     failed_trials: list[int]
 
 
@@ -189,10 +187,9 @@ class ConfoundBlock(TypedDict):
     checks: ConfoundChecks
 
 
-SlotState: TypeAlias = Literal["measured", "infeasible", "pending", "untried"] | int
+SlotState: TypeAlias = Literal["measured", "infeasible", "pending"] | int
 """How one slot of a configuration ended: measured inside the bounds, measured outside them,
-still waiting for an attempt, a grid cell no trial reached, or failed, as the number of its
-latest failed attempt."""
+still waiting for an attempt, or failed, as the number of its latest failed attempt."""
 
 _PENDING_STATES = frozenset({"WAITING", "RUNNING"})
 # Evaluation positions within this fraction of the furthest one count as one
@@ -214,7 +211,6 @@ def _assess_population(
     axis: RepeatAxis | None = None,
     groups: Sequence[RankedGroup] | None = None,
     incomplete_group: Collection[int] = (),
-    untried_cells: Sequence[Mapping[str, object]] = (),
     best_value_select: str | None = None,
 ) -> ConfoundBlock:
     """Classify the population one winner selection compared.
@@ -240,9 +236,6 @@ def _assess_population(
         selection ranked, or ``None`` for a phase without repeats.
     :param Collection[int] incomplete_group: Numbers of feasible trials whose
         repeat group was incomplete, so selection could not rank them.
-    :param Sequence[Mapping[str, object]] untried_cells: The cells, repeat key included,
-        that no trial reached in a grid whose finished target covers every cell
-        (:func:`phasesweep.engine.selection._untried_grid_cells`), defaults to none.
     :param str | None best_value_select: The MLflow selector, ``min`` or ``max``, when the
         objective is the best value of its history, defaults to None.
     :return ConfoundBlock: The ``confound`` block persisted on the winner.
@@ -264,7 +257,6 @@ def _assess_population(
                 {trial.number for trial in ordered},
                 feasible={trial.number for trial in ordered} | set(incomplete_group),
                 axis=axis,
-                untried_cells=untried_cells,
             ),
             "tie": _tie(ordered, winner)
             if ordered_groups is None
@@ -383,7 +375,6 @@ def _survivorship(
     *,
     feasible: Collection[int],
     axis: RepeatAxis | None,
-    untried_cells: Sequence[Mapping[str, object]],
 ) -> SurvivorshipCheck:
     """Account for every configuration the phase tried, and flag any left without a result.
 
@@ -391,18 +382,19 @@ def _survivorship(
     a slot (:func:`phasesweep.engine.repeats.configuration_slot`). It is ranked when selection
     ranked one of its trials; infeasible when a slot was measured outside a bound or
     constraint; failed when a slot's attempts all failed, with nothing measured and no rerun
-    pending for it; untried when a slot is a grid cell no trial reached. Any other
-    configuration is still waiting for an attempt, which only a phase cut short by an
-    accepted timeout leaves, and the winner's completion record reports that shortfall
-    instead. Infeasible configurations never flag: the experiment's own bounds and
-    constraints define what may win. A failed or untried configuration flags the check.
+    pending for it. Any other configuration is still waiting for an attempt, which only a
+    phase cut short by an accepted timeout leaves, and the winner's completion record reports
+    that shortfall instead. A grid never leaves a cell unreached under a target that covers
+    it, because it retries a failed cell only once every cell is drawn
+    (:func:`phasesweep.engine.study_policy._scheduled_reruns`). Infeasible configurations
+    never flag: the experiment's own bounds and constraints define what may win. A failed
+    configuration flags the check.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial in the study.
     :param Collection[int] ranked: Numbers of the ranked trials.
     :param Collection[int] feasible: Numbers of the trials measured inside every bound,
         ranked or left in an incomplete repeat group.
     :param RepeatAxis | None axis: The phase's repeat axis, or ``None`` without repeats.
-    :param Sequence[Mapping[str, object]] untried_cells: Grid cells no trial reached.
     :return SurvivorshipCheck: The check record.
     """
     waiting = {trial.number for trial in _unreplaced_attempts(trials, interrupted=True)}
@@ -410,12 +402,7 @@ def _survivorship(
     slots: dict[str, dict[str, list[optuna.trial.FrozenTrial]]] = {}
     for number, (configuration, slot) in configuration_slots(trials, axis).items():
         slots.setdefault(configuration, {}).setdefault(slot, []).append(by_number[number])
-    for cell in untried_cells:
-        # Only seeded random keys a group by draw position, and a grid cell has none.
-        keys = configuration_slot(0, cell, axis)
-        if keys is not None:
-            slots.setdefault(keys[0], {}).setdefault(keys[1], [])
-    counts = {"ranked": 0, "infeasible": 0, "untried": 0}
+    counts = {"ranked": 0, "infeasible": 0}
     failed: list[int] = []
     for by_slot in slots.values():
         states = [
@@ -429,15 +416,12 @@ def _survivorship(
             counts["infeasible"] += 1
         elif failures:
             failed.append(max(failures))
-        elif "untried" in states:
-            counts["untried"] += 1
     return {
-        "verdict": "heterogeneous" if failed or counts["untried"] else "ok",
+        "verdict": "heterogeneous" if failed else "ok",
         "detail": {
             "ranked": counts["ranked"],
             "infeasible": counts["infeasible"],
             "failed": len(failed),
-            "untried": counts["untried"],
             "failed_trials": sorted(failed),
         },
     }
@@ -451,16 +435,13 @@ def _slot_state(
 ) -> SlotState:
     """Say how the attempts at one slot of a configuration ended.
 
-    :param Sequence[optuna.trial.FrozenTrial] attempts: Every attempt at the slot, none for
-        an untried grid cell.
+    :param Sequence[optuna.trial.FrozenTrial] attempts: Every attempt at the slot, at least one.
     :param Collection[int] feasible: Numbers of the trials measured inside every bound.
     :param Collection[int] waiting: Numbers of the interrupted trials no rerun names yet.
-    :return SlotState: ``untried`` without attempts, ``measured`` or ``infeasible`` once an
-        attempt was measured, ``pending`` while one is queued, running or waiting for its
-        rerun, otherwise the number of the latest failed attempt.
+    :return SlotState: ``measured`` or ``infeasible`` once an attempt was measured,
+        ``pending`` while one is queued, running or waiting for its rerun, otherwise the
+        number of the latest failed attempt.
     """
-    if not attempts:
-        return "untried"
     states = {trial.number: _trial_run_state(trial) for trial in attempts}
     measured = [number for number, state in states.items() if state == "COMPLETE"]
     if measured:
@@ -831,7 +812,6 @@ def _validate_survivorship_detail(detail: object) -> SurvivorshipDetail:
         "ranked": _count(detail["ranked"], label="ranked"),
         "infeasible": _count(detail["infeasible"], label="infeasible"),
         "failed": _count(detail["failed"], label="failed"),
-        "untried": _count(detail["untried"], label="untried"),
         "failed_trials": _trial_numbers(
             detail["failed_trials"], label="survivorship failed_trials"
         ),
@@ -971,7 +951,6 @@ def _describe_flagged(
     *,
     winner_trial: int,
     trials: Sequence[optuna.trial.FrozenTrial] = (),
-    untried_cells: Sequence[Mapping[str, object]] = (),
     noise_gaps: Mapping[int, tuple[float, float]] | None = None,
 ) -> list[str]:
     """Describe each flagged check with the numbers behind it, for operator logs.
@@ -983,8 +962,6 @@ def _describe_flagged(
     :param int winner_trial: The selected trial, one of the block's ranked trials.
     :param Sequence[optuna.trial.FrozenTrial] trials: The assessed study's trials, whose
         params name the failed configurations, defaults to none.
-    :param Sequence[Mapping[str, object]] untried_cells: The untried grid cells passed to
-        :func:`_assess_population`, defaults to none.
     :param Mapping[int, tuple[float, float]] | None noise_gaps: The gap and threshold of each
         group within noise of the winning group, by the group's last member
         (:func:`phasesweep.engine.selection.tie_group_comparisons`), which a repeats phase's
@@ -1005,7 +982,6 @@ def _describe_flagged(
             _describe_survivorship(
                 survivorship["detail"],
                 trial_params={trial.number: trial.params for trial in trials},
-                untried_cells=untried_cells,
             )
         )
     tie = checks["tie"]
@@ -1091,21 +1067,19 @@ def _describe_survivorship(
     detail: SurvivorshipDetail,
     *,
     trial_params: Mapping[int, Mapping[str, object]],
-    untried_cells: Sequence[Mapping[str, object]],
 ) -> str:
     """Say which configurations have no result, so the winner was chosen among the rest.
 
     :param SurvivorshipDetail detail: Flagged survivorship evidence.
     :param Mapping[int, Mapping[str, object]] trial_params: Recorded params by trial number.
-    :param Sequence[Mapping[str, object]] untried_cells: The untried grid cells.
     :return str: The warning sentence.
     """
-    missing = detail["failed"] + detail["untried"]
+    missing = detail["failed"]
     total = detail["ranked"] + detail["infeasible"] + missing
     entries = [
         f"trial {number}{_params_text(trial_params.get(number, {}))} failed"
         for number in detail["failed_trials"]
-    ] + [f"{_params_text(cell).lstrip()} was never tried" for cell in untried_cells]
+    ]
     listed = ", ".join(entries[:_LOGGED_VALUES])
     if len(entries) > _LOGGED_VALUES:
         listed += f" and {len(entries) - _LOGGED_VALUES} more"
@@ -1160,10 +1134,8 @@ def _evaluation_point_remedy(kind: str, *, axis: str = "step") -> str:
     )
 
 
-def _survivorship_remedy(
-    detail: SurvivorshipDetail, *, persistent: bool, dependents: Sequence[str]
-) -> str:
-    """Say how to give the configurations without a result one, for every sampler.
+def _survivorship_remedy(*, persistent: bool, dependents: Sequence[str]) -> str:
+    """Say how to give the failed configurations a result, for every sampler.
 
     The summary holds no phase config or trials, so it cannot name the exact target
     :func:`phasesweep.engine.study_policy._raised_target_step` names; a raised ``n_trials`` is
@@ -1171,20 +1143,16 @@ def _survivorship_remedy(
     configurations and grids") gives the ceiling. Dependent studies can replay if their
     inherited values still match. Without storage a rerun tries every configuration again.
 
-    :param SurvivorshipDetail detail: Flagged survivorship evidence.
     :param bool persistent: Whether the display config keeps its trials between runs.
     :param Sequence[str] dependents: Phases that inherit the phase being topped up.
     :return str: The step.
     """
     if not persistent:
         return f"Fix the failure and rerun; {STORAGE_NULL_KEEPS_NOTHING}."
-    if detail["failed"]:
-        step = (
-            "Fix the failure, then raise the phase's n_trials and rerun: a grid or fixed "
-            "configuration retries its failed cells, and another sampler draws new configurations."
-        )
-    else:
-        step = "Raise the phase's n_trials and rerun to run its untried cells."
+    step = (
+        "Fix the failure, then raise the phase's n_trials and rerun: a grid or fixed "
+        "configuration retries its failed cells, and another sampler draws new configurations."
+    )
     if dependents:
         step += (
             " Dependent studies keep their trials if their inherited values still match. "
@@ -1337,9 +1305,7 @@ def _confound_summary(
         "survivorship": {
             "verdict": survivorship["verdict"],
             "remedy": (
-                _survivorship_remedy(
-                    survivorship["detail"], persistent=persistent, dependents=dependents
-                )
+                _survivorship_remedy(persistent=persistent, dependents=dependents)
                 if survivorship["verdict"] == "heterogeneous"
                 else None
             ),

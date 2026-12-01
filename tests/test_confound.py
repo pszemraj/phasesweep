@@ -563,7 +563,6 @@ def test_survivorship_flags_any_configuration_without_a_result(
             "ranked": ranked,
             "infeasible": infeasible,
             "failed": failed,
-            "untried": 0,
             "failed_trials": list(range(ranked + infeasible, ranked + infeasible + failed)),
         },
     }
@@ -586,7 +585,6 @@ def test_survivorship_counts_a_configuration_once_however_often_it_ran() -> None
         "ranked": 2,
         "infeasible": 0,
         "failed": 1,
-        "untried": 0,
         "failed_trials": [2],
     }
 
@@ -604,47 +602,14 @@ def test_survivorship_warning_names_each_failed_configuration() -> None:
         provenance={0: log_regex_provenance()},
         revisions={},
         revision_sources={},
-        untried_cells=[{"x": 99}],
     )
 
-    (line,) = _describe_flagged(block, winner_trial=0, trials=trials, untried_cells=[{"x": 99}])
+    (line,) = _describe_flagged(block, winner_trial=0, trials=trials)
 
     assert line == (
-        "survivorship: 7 of 8 configurations have no result (trial 1 x=10 failed, trial 2 x=11 "
-        "failed, trial 3 x=12 failed, trial 4 x=13 failed, trial 5 x=14 failed and 2 more)"
+        "survivorship: 6 of 7 configurations have no result (trial 1 x=10 failed, trial 2 x=11 "
+        "failed, trial 3 x=12 failed, trial 4 x=13 failed, trial 5 x=14 failed and 1 more)"
     )
-
-
-def test_survivorship_counts_a_grid_cell_no_trial_reached() -> None:
-    """A full grid that skipped a cell flags it; with repeats the cell joins its group."""
-    trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.4, 2))
-    plain = _assess_population(
-        trials,
-        trials,
-        trials[1],
-        provenance={trial.number: log_regex_provenance() for trial in trials},
-        revisions={},
-        revision_sources={},
-        untried_cells=[{"x": 3}],
-    )
-    assert plain["checks"]["survivorship"] == {
-        "verdict": "heterogeneous",
-        "detail": {"ranked": 2, "infeasible": 0, "failed": 0, "untried": 1, "failed_trials": []},
-    }
-    (line,) = _describe_flagged(plain, winner_trial=1, untried_cells=[{"x": 3}])
-    assert line == "survivorship: 1 of 3 configurations has no result (x=3 was never tried)"
-
-    members = _trials((_COMPLETE, 0.5, 1, 0), (_COMPLETE, 0.6, 1, 1), (_COMPLETE, 0.5, 2, 0))
-    grouped = _assess_groups(
-        members, [[0, 1]], incomplete=(2,), untried_cells=[{"x": 2, "seed": 1}]
-    )
-    assert grouped["checks"]["survivorship"]["detail"] == {
-        "ranked": 1,
-        "infeasible": 0,
-        "failed": 0,
-        "untried": 1,
-        "failed_trials": [],
-    }
 
 
 def test_tie_between_distinct_params_is_heterogeneous() -> None:
@@ -704,7 +669,6 @@ def _assess_groups(
     *,
     incomplete: tuple[int, ...] = (),
     reduce: ReduceName = "mean",
-    untried_cells: tuple[dict[str, object], ...] | list[dict[str, object]] = (),
 ) -> dict[str, object]:
     """Assess complete grid repeat groups over ``seed`` by ``reduce``, lowest aggregate winning."""
     by_number = {trial.number: trial for trial in trials}
@@ -728,7 +692,6 @@ def _assess_groups(
         axis=RepeatAxis(key="seed", values=(0, 1, 2), reduce=reduce, slot_size=None),
         groups=ranked_groups,
         incomplete_group=incomplete,
-        untried_cells=untried_cells,
     )
 
 
@@ -958,7 +921,7 @@ def test_survivorship_counts_repeat_groups_as_configurations() -> None:
 
     assert block["checks"]["survivorship"] == {
         "verdict": "heterogeneous",
-        "detail": {"ranked": 1, "infeasible": 1, "failed": 1, "untried": 0, "failed_trials": [3]},
+        "detail": {"ranked": 1, "infeasible": 1, "failed": 1, "failed_trials": [3]},
     }
     assert _validate_confound_block(block, winner_trial=1) == block
 
@@ -976,7 +939,7 @@ def test_survivorship_leaves_out_the_failed_attempts_of_a_fixed_configuration_on
 
     assert _assess(trials, trials[2:])["checks"]["survivorship"] == {
         "verdict": "ok",
-        "detail": {"ranked": 1, "infeasible": 0, "failed": 0, "untried": 0, "failed_trials": []},
+        "detail": {"ranked": 1, "infeasible": 0, "failed": 0, "failed_trials": []},
     }
 
 
@@ -1011,7 +974,6 @@ def test_survivorship_discounts_a_failure_only_when_its_retry_chain_completed() 
             "ranked": 1,
             "infeasible": 0,
             "failed": 2,
-            "untried": 0,
             "failed_trials": [2, 4],
         },
     }
@@ -1087,7 +1049,7 @@ def _mutated(
         pytest.param(("checks", "survivorship", "detail"), ..., id="checked-without-detail"),
         pytest.param(("checks", "survivorship", "detail", "failed"), -1, id="negative-count"),
         pytest.param(("checks", "survivorship", "detail", "failed"), True, id="bool-count"),
-        pytest.param(("checks", "survivorship", "detail", "untried"), ..., id="missing-untried"),
+        pytest.param(("checks", "survivorship", "detail", "untried"), 0, id="untried-count"),
         pytest.param(
             ("checks", "survivorship", "detail", "incomplete_group"), 0, id="old-count-field"
         ),
@@ -1203,7 +1165,6 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
             "ranked": 2,
             "infeasible": 0,
             "failed": 1,
-            "untried": 0,
             "failed_trials": [2],
         },
         "tie": {
@@ -1232,23 +1193,21 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
 
 
 @pytest.mark.parametrize(
-    ("failed", "untried", "persistent", "dependents", "remedy"),
+    ("failed", "persistent", "dependents", "remedy"),
     [
-        (0, 0, True, ("child",), None),
-        (0, 2, True, (), "Raise the phase's n_trials and rerun to run its untried cells."),
+        (0, True, ("child",), None),
         (
-            0,
-            2,
+            1,
             True,
             ("child",),
-            "Raise the phase's n_trials and rerun to run its untried cells. "
-            "Dependent studies keep their trials if their inherited values still match. "
-            "If those values change, the run keeps the top-up and names the phase that "
-            "needs a new study.",
+            "Fix the failure, then raise the phase's n_trials and rerun: a grid or fixed "
+            "configuration retries its failed cells, and another sampler draws new "
+            "configurations. Dependent studies keep their trials if their inherited values "
+            "still match. If those values change, the run keeps the top-up and names the phase "
+            "that needs a new study.",
         ),
         (
             1,
-            0,
             False,
             ("child",),
             "Fix the failure and rerun; storage: null keeps no completed trials between runs.",
@@ -1256,17 +1215,16 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
     ],
 )
 def test_survivorship_remedy_follows_the_configurations_left_and_the_storage(
-    failed: int, untried: int, persistent: bool, dependents: tuple[str, ...], remedy: str | None
+    failed: int, persistent: bool, dependents: tuple[str, ...], remedy: str | None
 ) -> None:
-    """The remedy accounts for missing results, storage, and the phase's dependents."""
+    """The remedy accounts for failed configurations, storage, and the phase's dependents."""
     block = single_trial_confound(0)
     block["checks"]["survivorship"] = {
-        "verdict": "heterogeneous" if failed or untried else "ok",
+        "verdict": "heterogeneous" if failed else "ok",
         "detail": {
             "ranked": 1,
             "infeasible": 0,
             "failed": failed,
-            "untried": untried,
             "failed_trials": [3] if failed else [],
         },
     }

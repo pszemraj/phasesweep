@@ -236,12 +236,6 @@ class SurvivorshipSummary(_SnapshotModel):
     failed: NonNegativeInt = Field(
         description="Configurations whose every attempt failed, with no rerun pending."
     )
-    untried: NonNegativeInt = Field(
-        description=(
-            "Grid cells' configurations no trial reached although the grid finished a "
-            "target covering every cell; 0 for any other phase."
-        )
-    )
     failed_trials: list[NonNegativeInt] = Field(
         description="The latest failed attempt of each failed configuration, by trial number."
     )

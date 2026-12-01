@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import itertools
 import json
 import logging
 import math
@@ -16,13 +15,7 @@ from typing import Any, ClassVar
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import (
-    CategoricalParam,
-    SearchParam,
-    grid_search_space,
-    phase_draws,
-    sampler_search_space,
-)
+from phasesweep.config.search import CategoricalParam, SearchParam
 from phasesweep.engine.artifacts import _winner_common_payload
 from phasesweep.engine.bounds import trial_bound_violations
 from phasesweep.engine.confound import (
@@ -43,7 +36,6 @@ from phasesweep.engine.optuna import (
     _any_objective_unreadable,
     _any_trial_timed_out,
     _draw_positions,
-    _finished_trial_count,
     _trial_count_state,
     _trial_run_state,
 )
@@ -420,7 +412,7 @@ def select_winner(
         (minimize/maximize), the metric bounds, and the constraint definitions used to
         filter trials.
     :param str | None phase_name: Phase label used in log messages and to find the phase for
-        the edge advisory, a grid's untried cells and the no-winner remedy's retry step. Log
+        the edge advisory and the no-winner remedy's retry step. Log
         messages fall back to the study name when ``None``, and the others are skipped.
     :param RepeatAxis | None repeats: The phase's repeat axis
         (:func:`phasesweep.engine.repeats.repeat_axis`), or ``None`` for a phase without repeats.
@@ -521,7 +513,6 @@ def select_winner(
             with contextlib.suppress(TrialEvidenceMissingError):
                 provenance[t.number] = _trial_objective_provenance(t)
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
-    untried_cells = _untried_grid_cells(phase, trials)
     extractor = experiment.metric.extractor
     revision_sources = _ranked_revision_sources(study, trials, survivors)
     confound = _assess_population(
@@ -534,7 +525,6 @@ def select_winner(
         axis=repeats,
         groups=None if ranking is None else ranking.groups,
         incomplete_group=() if ranking is None else ranking.incomplete_group,
-        untried_cells=untried_cells,
         best_value_select=(
             extractor.select
             if isinstance(extractor, MlflowExtractor) and extractor.select in ("min", "max")
@@ -545,7 +535,6 @@ def select_winner(
         confound,
         winner_trial=best.number,
         trials=trials,
-        untried_cells=untried_cells,
         noise_gaps=(
             None
             if winning is None or ranking is None
@@ -786,34 +775,6 @@ def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
             phase=phase.name
         )
     return f"widen the range in search_space and raise n_trials{kept}"
-
-
-def _untried_grid_cells(
-    phase: Phase | None, trials: Sequence[optuna.trial.FrozenTrial]
-) -> list[dict[str, object]]:
-    """Return the cells of a grid that reached its target covering every cell, yet no trial ran.
-
-    A grid retries a failed cell only once every cell is drawn
-    (:func:`~phasesweep.engine.study_policy._scheduled_reruns`), so a finished target that
-    covers the grid has no untried cell; one is reported only if that rule is broken. A target
-    below the grid's size leaves cells out by design, and a phase cut short by an accepted
-    timeout reports its shortfall in the completion record, so neither counts. The repeat axis
-    counts as a grid axis.
-
-    :param Phase | None phase: The phase, or ``None`` when selection has none.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :return list[dict[str, object]]: The untried cells in grid order, empty for any other phase.
-    """
-    if phase is None or phase.sampler.type != "grid" or not phase_draws(phase):
-        return []
-    axes = grid_search_space(sampler_search_space(phase), phase_name=phase.name)
-    cells: list[dict[str, object]] = [
-        dict(zip(axes, values, strict=True)) for values in itertools.product(*axes.values())
-    ]
-    if phase.n_trials < len(cells) or _finished_trial_count(trials) < phase.n_trials:
-        return []
-    tried = {tuple(trial.params.get(name) for name in axes) for trial in trials}
-    return [cell for cell in cells if tuple(cell.values()) not in tried]
 
 
 def _rank_groups(
