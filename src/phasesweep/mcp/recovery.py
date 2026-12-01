@@ -588,9 +588,10 @@ def _publication_recovery_action(
             return "abort", None
         if publication.state == "absent":
             return "abort", None
+        detail = f" {publication.error.rstrip('.')}." if publication.error else ""
         raise RunRecoveryError(
             "the prepared run result cannot be reconciled because the "
-            "last-success publication is invalid or unreadable.",
+            f"last-success publication is invalid or unreadable.{detail}",
             action=OperatorAction.RESTORE_TREE,
         )
     return None, None

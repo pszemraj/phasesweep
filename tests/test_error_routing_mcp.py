@@ -643,6 +643,31 @@ def test_surviving_runner_refusal_names_the_runner_and_the_host_step(
     assert step in cli_refusal_text(excinfo.value)
 
 
+def test_an_unreconcilable_prepared_publication_names_the_validator_detail(
+    tmp_path: Path,
+) -> None:
+    """recover-run's refusal over a damaged publication says what the validator found."""
+    experiment = materialize("current-journal", tmp_path, mode="tree").experiment
+    published = published_generation_id(experiment)
+    assert published is not None
+    phases = _generation_summary_path(experiment, published).parent / "phases"
+    winner = next(phases.glob("*/winner.yaml"))
+    (phases / "extra").mkdir()
+    (phases / "extra" / "winner.yaml").write_bytes(winner.read_bytes())
+    needs = replace(load_only_recovery_needs(), prepared_publication_generation="prepared")
+
+    with pytest.raises(RunRecoveryError) as excinfo:
+        _publication_recovery_action(experiment, needs)
+
+    message = str(excinfo.value)
+    assert message.startswith(
+        "the prepared run result cannot be reconciled because the last-success publication "
+        "is invalid or unreadable. "
+    )
+    assert "unlisted winner artifact for phase 'extra'" in message
+    assert message.endswith(".")
+
+
 def test_runner_payload_follows_the_routed_steps() -> None:
     assert_runner_payload_follows_routing(
         [case.raised("boom", action=case.action) for case in CASES]
