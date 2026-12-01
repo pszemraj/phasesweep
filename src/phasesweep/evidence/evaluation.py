@@ -1571,6 +1571,8 @@ def _required_file(ctx: TrialContext, gate: RequiredFileGate) -> GateResult:
     refusal = unusable_link(ctx.trial_dir, ctx.attempt_dir, gate.path)
     if refusal is not None:
         return GateResult(gate.type, False, refusal)
+    if path.exists():
+        return GateResult(gate.type, False, f"{gate.path} is not a file")
     return _missing_file(ctx, gate, f"{gate.path} is missing")
 
 
@@ -1693,6 +1695,8 @@ def _sha256(ctx: TrialContext, gate: Sha256Gate) -> GateResult:
     try:
         path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path)
         if not path.is_file():
+            if path.exists():
+                return GateResult(gate.type, False, f"{gate.path} is not a file")
             return _missing_file(ctx, gate, f"{gate.path} is missing")
         _require_before_next_launch(ctx, gate.path, path)
         digest = file_sha256(path)

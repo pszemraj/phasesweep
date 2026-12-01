@@ -55,14 +55,18 @@ from phasesweep.evidence.evaluation import (
     ExtractorError,
     NothingToScoreError,
     TrialContext,
+    evaluate_gates,
     run_extractor,
 )
 from phasesweep.evidence.mlflow import observation_id
 from phasesweep.evidence.models import (
+    ArtifactSizeGate,
     JsonEnvelopeExtractor,
     JsonExtractor,
     LogRegexExtractor,
     MlflowExtractor,
+    RequiredFileGate,
+    Sha256Gate,
 )
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
@@ -186,6 +190,30 @@ def test_a_reused_directory_without_a_readable_value_leaves_nothing_to_score(
     with pytest.raises(ExtractorError) as raised:
         _read(fresh, _JSON_METRIC.extractor)
     assert not isinstance(raised.value, NothingToScoreError)
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        RequiredFileGate(type="required_file", path="model.bin"),
+        Sha256Gate(type="sha256", path="model.bin", sha256="0" * 64),
+        ArtifactSizeGate(type="artifact_size", path="model.bin", source="file", min_bytes=1),
+    ],
+    ids=lambda gate: gate.type,
+)
+def test_a_gate_file_that_is_a_directory_fails_and_only_a_missing_one_leaves_nothing_to_score(
+    tmp_path: Path, gate: RequiredFileGate | Sha256Gate | ArtifactSizeGate
+) -> None:
+    """In a reused directory a file gate whose path is absent leaves nothing to score, and one whose path is a directory is an ordinary failure naming it."""
+    (tmp_path / "trial").mkdir()
+    trial_dir, ctx = _resumed_context(tmp_path, _JSON_METRIC.extractor)
+    (missing,) = evaluate_gates(ctx, [gate])
+    assert (missing.passed, missing.nothing_to_score) == (False, True)
+
+    (trial_dir / "model.bin").mkdir()
+    (present,) = evaluate_gates(ctx, [gate])
+    assert (present.passed, present.nothing_to_score) == (False, False)
+    assert present.detail == "model.bin is not a file"
 
 
 def test_an_earlier_attempts_unreadable_envelope_leaves_nothing_to_score(tmp_path: Path) -> None:
