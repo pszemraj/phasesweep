@@ -854,25 +854,35 @@ class PhaseSweepMCP:
         handle = self._require_run_handle(run_id)
         target_id = handle.experiment_id
         view = self._runs.runner_view(handle)
+        # Complete result snapshots are self-contained; only live reads and
+        # unavailable-result placeholders need the sibling configuration.
+        experiment: Experiment | None = None
+        result_source: ResultSource = "frozen_run_snapshot"
         try:
             snapshot = self._terminal_result_snapshot(handle, view)
         except RunResultSnapshotUnavailableError:
-            snapshot = None
-        # Complete result snapshots are self-contained; only live reads and
-        # unavailable-result placeholders need the sibling configuration.
-        experiment = None if snapshot is not None else self._load_run_experiment(handle)
-        snapshot, result_source = self._result_snapshot_view(experiment, handle, snapshot, view)
+            # The placeholder keeps the outcome and actionable failure; phase counts stay unknown.
+            experiment = self._load_run_experiment(handle)
+            snapshot = capture_pre_generation_result_snapshot(experiment)
+            result_source = "terminal_snapshot_unavailable"
         winners: Sequence[WinnerSnapshot]
         if snapshot is None:
-            assert experiment is not None
+            experiment = self._load_run_experiment(handle)
             status, winners = self._live_result(target_id, experiment, handle)
+            result_source = "current_shared_study"
             # A live read may span the runner's final snapshot write. Once
             # durable, the frozen status and winners replace that live view together.
-            snapshot, result_source = self._result_snapshot_view(experiment, handle, None, view)
-            if snapshot is None and (
-                self._runs.observe(handle, view=view).recovery_required
-                or not self._runs.runner_may_be_alive(handle, view=view)
-            ):
+            try:
+                snapshot = self._terminal_result_snapshot(handle, view)
+                stopped = snapshot is None and (
+                    self._runs.observe(handle, view=view).recovery_required
+                    or not self._runs.runner_may_be_alive(handle, view=view)
+                )
+            except RunResultSnapshotUnavailableError:
+                stopped = True
+            if snapshot is not None:
+                result_source = "frozen_run_snapshot"
+            elif stopped:
                 # No frozen result is available after the runner stopped or cleanup became
                 # uncertain, and nothing keeps the shared study this run's: discard the live view.
                 snapshot = capture_pre_generation_result_snapshot(experiment)
@@ -1106,43 +1116,6 @@ class PhaseSweepMCP:
             return "none"
         launch_policy = handle.visible_params_at_launch or "none"
         return intersect_visible_params(launch_policy, current_policy)
-
-    def _result_snapshot_view(
-        self,
-        experiment: Experiment | None,
-        handle: RunHandle,
-        snapshot: RunResultSnapshot | None,
-        view: RunnerView,
-    ) -> tuple[RunResultSnapshot | None, ResultSource]:
-        """Resolve a frozen or live run result, or a config-only unavailable-data placeholder.
-
-        Unavailable terminal results retain their outcome and actionable failure; phase counts
-        remain unknown.
-
-        :param Experiment | None experiment: Exact catalog or saved run configuration when a
-            current-state read or unavailable-result placeholder needs one. A complete terminal
-            snapshot is self-contained and does not require it.
-        :param RunHandle handle: Detached run being read.
-        :param RunResultSnapshot | None snapshot: Terminal snapshot already captured during
-            target resolution, reused without rereading mutable finalization state.
-        :param RunnerView view: The read's derivation of the runner.
-        :return tuple: Optional result view and its agent-visible provenance.
-        """
-        if snapshot is not None:
-            return snapshot, "frozen_run_snapshot"
-        try:
-            snapshot = self._terminal_result_snapshot(handle, view)
-        except RunResultSnapshotUnavailableError:
-            assert experiment is not None
-            placeholder = capture_pre_generation_result_snapshot(experiment)
-            return (
-                placeholder,
-                "terminal_snapshot_unavailable",
-            )
-        return (
-            snapshot,
-            "frozen_run_snapshot" if snapshot is not None else "current_shared_study",
-        )
 
     def _terminal_result_snapshot(
         self, handle: RunHandle, view: RunnerView
