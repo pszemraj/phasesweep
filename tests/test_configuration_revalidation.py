@@ -229,7 +229,7 @@ def test_revalidation_rejects_nested_mutations_before_artifacts(
         experiment.phases.append(_phase())
     monkeypatch.setattr(
         run_engine,
-        "_run_experiment_outcome",
+        "require_supported_runtime",
         lambda *args, **kwargs: pytest.fail("invalid experiment reached execution"),
     )
     with pytest.raises(ValueError):

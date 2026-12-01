@@ -202,6 +202,9 @@ def run_experiment(
     :return dict[str, Winner]: Winners in declaration order; a dry run may return placeholders.
     :raises NoFeasibleTrialError: A phase exhausted its failure limit or has no feasible trial.
     :raises UnsafeProcessCleanupError: A trial's process group may still be alive.
+    :raises ProcessCleanupUncertainError: Post-failure cleanup was not confirmed.
+    :raises TrackingTargetUnavailableError: Completed training is pending on a silent tracker.
+    :raises PhaseSweepShutdown: A shutdown arrived during the run or its MLflow mirroring.
     :raises TrialEvidenceMissingError: A candidate's evidence or objective source changed.
     :raises RunRequestError: The supplied generation id already exists.
     :raises PhaseSweepError: Preflight, storage, publication, or recovery refused the run.
@@ -226,50 +229,6 @@ def run_experiment(
         resume_ops._preflight_missing_reached_phase_environments(
             experiment, {}, from_phase=from_phase
         )
-    winners = _run_experiment_outcome(
-        experiment,
-        from_phase=from_phase,
-        terminal_callback=terminal_callback,
-        publication_hook=publication_hook,
-        generation_id=generation_id,
-        config_file=config_file,
-        environments_preflighted=environments_preflighted,
-    )
-    try:
-        service_pending_shutdown()
-    except PhaseSweepShutdown as exc:
-        exc.published_result_committed = True
-        raise
-    return dict(winners)
-
-
-def _run_experiment_outcome(
-    experiment: Experiment,
-    *,
-    from_phase: str | None = None,
-    terminal_callback: Callable[[TerminalReport], None] | None = None,
-    publication_hook: PublicationHook | None = None,
-    generation_id: str | None = None,
-    config_file: Path | None = None,
-    environments_preflighted: bool = False,
-) -> Mapping[str, Winner]:
-    """Run the phases and publish their winners while holding the experiment lock.
-
-    :param Experiment experiment: Parsed experiment config.
-    :param str | None from_phase: Optional resume point.
-    :param Callable[[TerminalReport], None] | None terminal_callback: Optional callback.
-    :param PublicationHook | None publication_hook: Optional publication sidecar.
-    :param str | None generation_id: Optional caller-owned invocation identity.
-    :param Path | None config_file: The sweep config file.
-    :param bool environments_preflighted: Launch environments were checked before any writes.
-    :return Mapping[str, Winner]: This invocation's winners.
-    :raises TrialEvidenceMissingError: Candidate evidence failed preflight or winner validation.
-    :raises TrackingTargetUnavailableError: Completed training is pending because its tracker
-        gave no answer.
-    :raises ProcessCleanupUncertainError: Post-failure cleanup was not confirmed.
-    :raises PhaseSweepShutdown: Shutdown during MLflow mirroring.
-    :raises BaseException: The run's failure, or a control-flow exception during reconciliation.
-    """
     require_supported_runtime()
 
     requested_generation_id = (
@@ -488,7 +447,6 @@ def _run_experiment_outcome(
                 run_totals(generation.phase_counts),
                 duration_text(time.monotonic() - run_started),
             )
-            return MappingProxyType(dict(result))
         finally:
             if terminal_callback is not None:
                 try:
@@ -502,6 +460,12 @@ def _run_experiment_outcome(
                     terminal_callback(terminal_report)
                 except BaseException:
                     log.exception("terminal callback failed; the engine outcome is unchanged")
+    try:
+        service_pending_shutdown()
+    except PhaseSweepShutdown as exc:
+        exc.published_result_committed = True
+        raise
+    return dict(result)
 
 
 def _mirror_publication(
