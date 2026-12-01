@@ -97,6 +97,19 @@ _RUN_EVIDENCE_SUFFIXES = (
     ".transition.lock",
     ".heartbeat",
 )
+# Every record of a run is a file named after it, and a filename holds at most 255 bytes.
+_MAX_RUN_ID_LENGTH = 255 - max(len(suffix) for suffix in (".json", *_RUN_EVIDENCE_SUFFIXES))
+
+
+def _is_run_id(value: str) -> bool:
+    """Return whether ``value`` can name a run: safe characters, short enough for its records.
+
+    :param str value: Candidate run id, from an agent or a filename.
+    :return bool: Whether every record of a run with that id fits in one filename.
+    """
+    return len(value) <= _MAX_RUN_ID_LENGTH and SAFE_NAME_PATTERN.fullmatch(value) is not None
+
+
 #: The operator's step for a state directory in another format, which nothing migrates.
 FRESH_STATE_DIR_STEP = "Point the catalog's `state_dir` at a new directory."
 _STATE_FORMAT_MARKER_NAME = ".phasesweep-format.json"
@@ -722,7 +735,7 @@ class RunStore:
         :param str run_id: Agent-supplied run id to look up.
         :return RunHandle | None: Persisted handle when present and well-shaped, otherwise ``None``.
         """
-        if not SAFE_NAME_PATTERN.fullmatch(run_id):
+        if not _is_run_id(run_id):
             return None
         path = self._runs_dir / f"{run_id}.json"
         if not path.is_file():
@@ -735,7 +748,7 @@ class RunStore:
         :param str run_id: Looked-up run id with no readable handle.
         :return bool: Whether a handle entry or sibling launch evidence exists.
         """
-        if not SAFE_NAME_PATTERN.fullmatch(run_id):
+        if not _is_run_id(run_id):
             return False
         paths = (
             self._runs_dir / f"{run_id}.json",
@@ -757,7 +770,7 @@ class RunStore:
             handle = self._load_handle(path, expected_run_id=path.stem)
             if handle is not None:
                 handles.append(handle)
-            elif SAFE_NAME_PATTERN.fullmatch(path.stem):
+            elif _is_run_id(path.stem):
                 unreadable.add(UnreadableRecord(path.stem, path.stem))
             else:
                 unreadable.add(UnreadableRecord(None, f"runs/{path.name}"))
@@ -767,7 +780,7 @@ class RunStore:
                 if not path.name.endswith(suffix):
                     continue
                 run_id = path.name[: -len(suffix)]
-                if SAFE_NAME_PATTERN.fullmatch(run_id) and run_id not in readable_ids:
+                if _is_run_id(run_id) and run_id not in readable_ids:
                     unreadable.add(UnreadableRecord(run_id, run_id))
                 break
         return handles, unreadable
@@ -792,7 +805,7 @@ class RunStore:
         :param str run_id: Candidate prepared run identity.
         :return IO[str] | None: Held lease when the preparation is abandoned.
         """
-        if not SAFE_NAME_PATTERN.fullmatch(run_id):
+        if not _is_run_id(run_id):
             return None
         lease_path = self.launch_lease_path(run_id)
         if not lease_path.is_file() or lease_path.is_symlink():
@@ -885,7 +898,7 @@ class RunStore:
         :param str expected_run_id: Run id implied by the filename.
         :return RunHandle | None: Normalized handle, or ``None`` when validation fails.
         """
-        if not SAFE_NAME_PATTERN.fullmatch(expected_run_id):
+        if not _is_run_id(expected_run_id):
             return None
         payload = _read_json_object(path)
         # The keys name every field without a default and nothing else.

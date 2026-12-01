@@ -409,14 +409,16 @@ def test_run_tools_reject_config_snapshot_hash_mismatch(
             getattr(app, method_name)(run_id=run_id)
 
 
+@pytest.mark.parametrize("run_id", ["nope-123", "a" * 300, "../escape"])
 @pytest.mark.parametrize("method_name", ["status", "winners", "await_run"])
-def test_read_tools_require_a_known_run_id(tmp_path: Path, method_name: str) -> None:
+def test_read_tools_require_a_known_run_id(tmp_path: Path, method_name: str, run_id: str) -> None:
+    """An absent, over-long or unsafe run id is an unknown run, not a server error."""
     config = write_srv_config(tmp_path)
     app, _registry, _store = make_mcp_app(write_srv_catalog(tmp_path, config))
     method = getattr(app, method_name)
 
     with pytest.raises(UnknownRunError, match="unknown run id"):
-        outcome = method("nope-123")
+        outcome = method(run_id)
         # ``await_run`` is a coroutine function: the lookup runs once it is awaited.
         if inspect.iscoroutine(outcome):
             asyncio.run(outcome)
