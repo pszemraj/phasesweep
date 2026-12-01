@@ -822,7 +822,7 @@ def target_recorded(experiment: Experiment) -> bool:
     recorded = record.get("source")
     if not isinstance(recorded, dict):
         path = tracking_root(experiment) / SOURCE_FILE
-        raise ValueError(f"MLflow tracking record {path} has no 'source' object.")
+        raise ValueError(f"MLflow tracking record {path} has a malformed 'source'.")
     return recorded == experiment.mlflow.evidence_identity()
 
 

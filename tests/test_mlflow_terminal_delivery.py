@@ -1243,7 +1243,7 @@ def test_scoped_sync_is_not_blocked_by_another_attempts_malformed_record(
     broken = publication._save_intent(experiment, "newer", "attempt-other", other, empty)
     write_record(broken, {**read_record(broken), "state": "garbage"})
     # The damage is one the record reader refuses by name, so only reading it fails the sync.
-    with pytest.raises(ValueError, match=f"{broken} has unknown state 'garbage'"):
+    with pytest.raises(ValueError, match=f"{broken} has a malformed 'state'"):
         publication._read_delivery(broken)
     uploads: list[str] = []
 

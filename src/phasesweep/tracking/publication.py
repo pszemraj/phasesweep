@@ -152,53 +152,43 @@ class _Delivery(NamedTuple):
 
 
 def _read_delivery(path: Path) -> _Delivery:
-    """Read a delivery record, refusing one whose fields delivery reads are missing or malformed.
-
-    Every reader of a record's state, target and payload goes through here, so a record that
-    lost a field takes its caller's warning path, named by its file, rather than an error.
+    """Read a delivery record and check every field delivery reads.
 
     :param Path path: Delivery record under ``tracking/<generation>/delivery``.
     :raises OSError: The record cannot be read.
-    :raises ValueError: The record is not in the current format, or its state is neither
-        ``pending`` nor ``delivered``; the message names the file.
+    :raises ValueError: The record is not in the current format or has a malformed field.
     :return _Delivery: The record and its checked fields.
     """
     record = read_record(path)
-
-    def member(key: str) -> JsonObject:
-        """Return the record's object at a key, refusing anything else.
-
-        :param str key: Record field to read.
-        :raises ValueError: The field is not an object.
-        :return JsonObject: The field's object.
-        """
-        value = record.get(key)
-        if not isinstance(value, dict):
-            raise ValueError(f"MLflow delivery record {path} has no {key!r} object.")
-        return json_object(value)
-
-    state = record.get("state")
-    finish = record.get("finish")
-    generation_id = record.get("generation_id")
-    if not isinstance(state, str) or state not in {"pending", "delivered"}:
-        raise ValueError(f"MLflow delivery record {path} has unknown state {state!r}.")
-    if (
-        not isinstance(generation_id, str)
-        or generation_id != record_generation(path)
-        or not isinstance(finish, str | None)
-    ):
-        raise ValueError(f"MLflow delivery record {path} has a malformed generation or finish.")
-    projection = member("projection")
-    timestamp = projection.get("timestamp")
-    if isinstance(timestamp, bool) or not isinstance(timestamp, int):
-        raise ValueError(f"MLflow delivery record {path} has no integer projection timestamp.")
+    state, generation_id, finish = (record.get(k) for k in ("state", "generation_id", "finish"))
+    source, binding, projection = (record.get(k) for k in ("source", "binding", "projection"))
+    timestamp = projection.get("timestamp") if isinstance(projection, dict) else None
+    bad = next(
+        (
+            key
+            for key, ok in (
+                ("state", state in ("pending", "delivered")),
+                ("generation_id", generation_id == record_generation(path)),
+                ("finish", finish is None or isinstance(finish, str)),
+                ("source", isinstance(source, dict)),
+                ("binding", isinstance(binding, dict)),
+                ("projection", isinstance(timestamp, int) and not isinstance(timestamp, bool)),
+            )
+            if not ok
+        ),
+        None,
+    )
+    if bad is not None:
+        raise ValueError(f"MLflow delivery record {path} has a malformed {bad!r}.")
+    assert isinstance(generation_id, str) and isinstance(timestamp, int)
+    assert finish is None or isinstance(finish, str)
     return _Delivery(
         record,
         state == "delivered",
         generation_id,
-        member("source"),
-        member("binding"),
-        projection,
+        json_object(source),
+        json_object(binding),
+        json_object(projection),
         finish,
         timestamp,
     )
