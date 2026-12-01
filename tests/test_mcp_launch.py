@@ -1080,14 +1080,14 @@ def test_completed_lease_cleanup_failure_cannot_replace_launch_success(
     """Lease sidecar cleanup is non-authoritative after an acknowledged receipt."""
     config, app, _registry, store = side_effect_app(tmp_path)
     patch_popen_capture(monkeypatch)
-    real_unlink = mcp_runs._strict_unlink
+    real_unlink = mcp_runs.unlink_durably
 
-    def fail_lease_unlink(path: Path) -> None:
+    def fail_lease_unlink(path: Path, *, require_private_dir: bool) -> None:
         if path.suffix == ".lock":
             raise OSError("injected lease cleanup failure")
-        real_unlink(path)
+        real_unlink(path, require_private_dir=require_private_dir)
 
-    monkeypatch.setattr(mcp_runs, "_strict_unlink", fail_lease_unlink)
+    monkeypatch.setattr(mcp_runs, "unlink_durably", fail_lease_unlink)
     caplog.set_level(logging.WARNING, logger="phasesweep.mcp.runs")
 
     result = app.launch("srv")

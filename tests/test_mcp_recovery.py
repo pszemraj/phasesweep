@@ -347,11 +347,11 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
 
     if interrupted_recovery:
 
-        def interrupt_unlink(_path: Path) -> None:
+        def interrupt_unlink(_path: Path, *, require_private_dir: bool) -> None:
             raise OSError("interrupted after archiving runner log")
 
         with monkeypatch.context() as patch:
-            patch.setattr(mcp_runs, "_strict_unlink", interrupt_unlink)
+            patch.setattr(mcp_runs, "unlink_durably", interrupt_unlink)
             with pytest.raises(OSError, match="interrupted after archiving"):
                 store.clear_pre_spawn_orphan(run_id)
         assert recovered_log.read_bytes() == log_bytes

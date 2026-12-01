@@ -186,29 +186,29 @@ def test_failed_pre_spawn_cleanup_retains_recoverable_lease(
     """A transient rollback failure retains the proof needed for retry cleanup."""
     store = RunStore(tmp_path / "state")
     handle = make_run_handle(run_id="exp-cleanup", launch_state="launching")
-    real_unlink = mcp_runs._strict_unlink
+    real_unlink = mcp_runs.unlink_durably
     real_create = store.create
     failed = False
 
     def fail_handle_create(_handle: object) -> None:
         raise OSError("injected handle create failure")
 
-    def fail_snapshot_cleanup(path: Path) -> None:
+    def fail_snapshot_cleanup(path: Path, *, require_private_dir: bool) -> None:
         nonlocal failed
         if path == store.config_snapshot_path(handle.run_id) and not failed:
             failed = True
             raise OSError("injected pre-spawn cleanup failure")
-        real_unlink(path)
+        real_unlink(path, require_private_dir=require_private_dir)
 
     monkeypatch.setattr(store, "create", fail_handle_create)
-    monkeypatch.setattr(mcp_runs, "_strict_unlink", fail_snapshot_cleanup)
+    monkeypatch.setattr(mcp_runs, "unlink_durably", fail_snapshot_cleanup)
     with pytest.raises(OSError, match="handle create"):
         store.prepare_launch(handle, b"experiment: exp\n")
 
     assert failed
     assert store.launch_lease_path(handle.run_id).is_file()
     monkeypatch.setattr(store, "create", real_create)
-    monkeypatch.setattr(mcp_runs, "_strict_unlink", real_unlink)
+    monkeypatch.setattr(mcp_runs, "unlink_durably", real_unlink)
     assert store.is_pre_spawn_orphan(handle.run_id)
     store.clear_pre_spawn_orphan(handle.run_id)
     assert store.launch_inventory() == ([], set())
@@ -287,7 +287,7 @@ def test_free_launch_lease_cannot_override_missing_handle_with_runner_log(
     preparation = store.prepare_launch(handle, b"experiment: exp\n")
     preparation.close()
     handle_path = tmp_path / "state" / "runs" / f"{handle.run_id}.json"
-    mcp_runs._strict_unlink(handle_path)
+    handle_path.unlink()
     store.log_path(handle.run_id).write_text("runner may still be active\n")
 
     assert not store.is_pre_spawn_orphan(handle.run_id)
@@ -1202,14 +1202,14 @@ def test_clear_cleanup_uncertain_uses_durable_idempotent_unlink(
     handle = make_dead_run_handle(run_id="exp-1")
     store.mark_cleanup_uncertain(handle)
     marker = store.cleanup_uncertain_path(handle.run_id)
-    real_unlink = mcp_runs._strict_unlink
+    real_unlink = mcp_runs.unlink_durably
     unlinked: list[Path] = []
 
-    def track_unlink(path: Path) -> None:
+    def track_unlink(path: Path, *, require_private_dir: bool) -> None:
         unlinked.append(path)
-        real_unlink(path)
+        real_unlink(path, require_private_dir=require_private_dir)
 
-    monkeypatch.setattr(mcp_runs, "_strict_unlink", track_unlink)
+    monkeypatch.setattr(mcp_runs, "unlink_durably", track_unlink)
 
     store.clear_cleanup_uncertain(handle)
     store.clear_cleanup_uncertain(handle)

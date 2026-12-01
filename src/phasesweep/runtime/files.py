@@ -572,6 +572,28 @@ def open_directory_fd(
     return current_fd
 
 
+def unlink_durably(path: Path, *, require_private_dir: bool) -> None:
+    """Unlink one entry without following a symlinked parent, then fsync its directory.
+
+    :param Path path: Entry to remove; a missing entry or parent is already removed.
+    :param bool require_private_dir: Require an owner-only parent directory.
+    :raises UnsafePrivatePathError: The parent is unsafe, or not private when required.
+    """
+    try:
+        directory_fd = open_directory_fd(
+            path.parent, create=False, private_final=require_private_dir
+        )
+    except FileNotFoundError:
+        return
+    try:
+        os.unlink(path.name, dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(directory_fd)
+
+
 def ensure_private_dir(path: Path, *, create: bool = True) -> None:
     """Create or check an owner-only directory without following links.
 

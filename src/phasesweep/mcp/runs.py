@@ -35,6 +35,7 @@ from phasesweep.runtime.files import (
     private_atomic_write_text,
     read_private_text,
     try_lock_file,
+    unlink_durably,
     unlock_file,
 )
 from phasesweep.runtime.json import json_text_list
@@ -135,19 +136,6 @@ def _entry_exists(path: Path) -> bool:
     except (FileNotFoundError, NotADirectoryError):
         return False
     return True
-
-
-def _strict_unlink(path: Path) -> None:
-    """Unlink one private file and durably record its removal.
-
-    :param Path path: File to unlink.
-    """
-    directory_fd = open_directory_fd(path.parent, create=False, private_final=True)
-    try:
-        os.unlink(path.name, dir_fd=directory_fd)
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
 
 
 def _read_json_object(path: Path) -> dict[str, object] | None:
@@ -623,9 +611,7 @@ class RunStore:
             cleanup_failed = False
             for path in reversed([path for path in created if path != lease_path]):
                 try:
-                    _strict_unlink(path)
-                except FileNotFoundError:
-                    pass
+                    unlink_durably(path, require_private_dir=True)
                 except OSError:
                     cleanup_failed = True
                     log.exception("failed to roll back pre-spawn artifact %s", path)
@@ -635,9 +621,7 @@ class RunStore:
             )
             if lease_path in created and not cleanup_failed and not unpublished_survivor:
                 try:
-                    _strict_unlink(lease_path)
-                except FileNotFoundError:
-                    pass
+                    unlink_durably(lease_path, require_private_dir=True)
                 except OSError:
                     log.exception("failed to roll back pre-spawn artifact %s", lease_path)
             raise
@@ -669,9 +653,7 @@ class RunStore:
         :param str run_id: Run whose durable spawned identity supersedes the lease.
         """
         try:
-            _strict_unlink(self.launch_lease_path(run_id))
-        except FileNotFoundError:
-            pass
+            unlink_durably(self.launch_lease_path(run_id), require_private_dir=True)
         except OSError:
             log.warning(
                 "could not remove completed launch lease for run %s",
@@ -865,8 +847,7 @@ class RunStore:
                     self.launch_lease_path(run_id),
                 )
                 for path in paths:
-                    with contextlib.suppress(FileNotFoundError):
-                        _strict_unlink(path)
+                    unlink_durably(path, require_private_dir=True)
             finally:
                 lease.close()
         return recovered_log
@@ -1089,8 +1070,7 @@ class RunStore:
 
         :param RunHandle handle: Run handle whose process group is now confirmed gone.
         """
-        with contextlib.suppress(FileNotFoundError):
-            _strict_unlink(self.cleanup_uncertain_path(handle.run_id))
+        unlink_durably(self.cleanup_uncertain_path(handle.run_id), require_private_dir=True)
 
     def cleanup_uncertain(self, handle: RunHandle) -> bool:
         """Return whether a valid cleanup uncertainty marker exists for ``handle``.
