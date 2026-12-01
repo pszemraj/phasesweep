@@ -45,7 +45,6 @@ from phasesweep.engine.guards import (
 )
 from phasesweep.engine.ledger import open_preview_study, read_every_phase_study, validate_ledger
 from phasesweep.engine.optuna import (
-    _finished_trial_count,
     _measured_draw_positions,
     _phase_namespace,
     _suggest_all,
@@ -61,7 +60,12 @@ from phasesweep.engine.phase import (
 )
 from phasesweep.engine.reread import AdoptionPlan, plan_adoption
 from phasesweep.engine.selection import PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError
-from phasesweep.engine.state import ATTEMPT_ID_ATTR, Winner, _recorded_identity
+from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
+    Winner,
+    _finished_trials,
+    _recorded_identity,
+)
 from phasesweep.engine.study_policy import (
     ReachedStudy,
     _accepted_trial_target,
@@ -192,7 +196,7 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
             )
         recorded[phase.name] = [
             RecordedPhase(
-                _finished_trial_count(study.get_trials(deepcopy=False)),
+                len(_finished_trials(study.get_trials(deepcopy=False))),
                 projected.running.get(study.study_name, 0),
                 study,
             )
@@ -294,7 +298,7 @@ def validate_trial_targets(experiment: Experiment) -> None:
         trials = [] if judged is None else judged.get_trials(deepcopy=False)
         refusal = trial_target_refusal(
             phase,
-            finished=_finished_trial_count(trials),
+            finished=len(_finished_trials(trials)),
             measured=len(_measured_draw_positions(trials)),
             accepted=0 if study is None else _accepted_trial_target(study),
         )
@@ -509,7 +513,7 @@ def _refusal_over_both_verdicts(
     ceilings = [
         retry_target_ceiling(
             phase,
-            finished=_finished_trial_count(trials := projected.get_trials(deepcopy=False)),
+            finished=len(_finished_trials(trials := projected.get_trials(deepcopy=False))),
             measured=len(_measured_draw_positions(trials)),
         )
         for projected in (plan.complete, plan.failed)
@@ -574,7 +578,7 @@ def _preview_adoption(
                     verify_evidence=False,
                 )
                 trials = projected.get_trials(deepcopy=False)
-                if isinstance(verdict, _PhaseResume) and _finished_trial_count(trials) >= (
+                if isinstance(verdict, _PhaseResume) and len(_finished_trials(trials)) >= (
                     phase.n_trials
                 ):
                     _replay_met_target(
@@ -623,7 +627,7 @@ def _preview_adoption(
                 warn_dry_run(
                     "phase=%s is refused if every re-read %s: %s", phase.name, outcome, judged
                 )
-    finished = _finished_trial_count(study.get_trials(deepcopy=False))
+    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
     if plan.adoption.carried:
         try:
             _validate_selection_evidence(experiment, {phase.name: plan.failed})
@@ -745,7 +749,7 @@ def replay_study_names(
             )
             if isinstance(resumed, Winner):
                 winners[phase.name] = resumed
-            elif _finished_trial_count(trials) >= phase.n_trials:
+            elif len(_finished_trials(trials)) >= phase.n_trials:
                 winners[phase.name] = _replay_met_target(
                     experiment, phase, inherited_winners, study, resumed, verify_evidence=False
                 )

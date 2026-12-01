@@ -45,7 +45,6 @@ from phasesweep.engine.ledger import (
     validate_ledger,
 )
 from phasesweep.engine.optuna import (
-    _finished_trial_count,
     _PhaseTrialStats,
     _published_phase_trial_refs,
     _trial_count_state,
@@ -98,6 +97,7 @@ from phasesweep.engine.state import (
     PublicationState,
     Winner,
     WinnerSource,
+    _finished_trials,
     _interrupted_reruns,
     _parse_winner_source,
     _recorded_identity,
@@ -534,10 +534,7 @@ def phase_winner_view(
         and ranking is not None
         else None
     )
-    finished = sorted(
-        (trial for trial in trials or () if _trial_run_state(trial) in FINISHED_TRIAL_STATES),
-        key=lambda trial: trial.number,
-    )
+    finished = sorted(_finished_trials(trials or ()), key=lambda trial: trial.number)
     selected = winner.completion.get("finished_trials")
     edge_status: EdgeAdvisoryStatus = "unavailable"
     edge = None
@@ -1302,7 +1299,7 @@ def _trial_table(
         available=available,
         columns=columns,
         rows=tuple(rows),
-        finished=_finished_trial_count(trials),
+        finished=len(_finished_trials(trials)),
         uncounted=tuple(
             (state, states_counted[state])
             for state in TRIAL_STATE_NAMES

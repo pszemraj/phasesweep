@@ -50,7 +50,6 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import ClaimedLedger, open_phase_study
 from phasesweep.engine.optuna import (
-    _finished_trial_count,
     _measured_trial_count,
     _suggest_all,
     _trial_count_state,
@@ -97,6 +96,7 @@ from phasesweep.engine.state import (
     Winner,
     WinnerSource,
     _completed_trainer_duration,
+    _finished_trials,
     _parsed_trial_outcome,
     _trial_attempt_dir,
     _trial_lifecycle,
@@ -331,7 +331,7 @@ def _judge_recorded_phase(
         trials = study.get_trials(deepcopy=False)
         if (
             policy_state.max_sequence != partial_decision.outcome_sequence
-            or _finished_trial_count(trials) != partial_decision.finished_trials
+            or len(_finished_trials(trials)) != partial_decision.finished_trials
             or _measured_trial_count(trials) != partial_decision.measured_trials
         ):
             raise StudySchemaMismatchError(
@@ -1072,7 +1072,7 @@ def _after_trial(
         if run.aborted:
             with contextlib.suppress(Exception):
                 study.stop()
-        finished = _finished_trial_count(study.get_trials(deepcopy=False))
+        finished = len(_finished_trials(study.get_trials(deepcopy=False)))
         ordinal = run.finished_ordinals.get(trial.number, finished)
         log_trial_line(experiment, phase, trial, ordinal, recovered=False)
         outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
@@ -1119,7 +1119,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     phase = run.phase
     study = run.study
     trials_after = study.get_trials(deepcopy=False)
-    finished_after = _finished_trial_count(trials_after)
+    finished_after = len(_finished_trials(trials_after))
     measured_after = _measured_trial_count(trials_after)
     incomplete = finished_after < phase.n_trials
     if incomplete and run.optimize_deadline is not None:
@@ -1300,7 +1300,7 @@ def _run_phase(
     resume = resumed
 
     trials = study.get_trials(deepcopy=False)
-    finished = _finished_trial_count(trials)
+    finished = len(_finished_trials(trials))
     remaining = max(0, phase.n_trials - finished)
     reruns = _pending_rerun_count(study, phase)
     report.info(
@@ -1393,7 +1393,7 @@ def _run_phase(
                         callbacks=[functools.partial(_after_trial, run)],
                         catch=(TrialExecutionError,),
                     )
-                    finished_after = _finished_trial_count(study.get_trials(deepcopy=False))
+                    finished_after = len(_finished_trials(study.get_trials(deepcopy=False)))
                     remaining = phase.n_trials - finished_after
                     if (
                         remaining <= 0
@@ -1423,8 +1423,8 @@ def _run_phase(
                             _validate_selection_evidence(experiment, {phase.name: study})
                             state = _load_phase_policy_state(study, experiment)
                             run.resume_from(state)
-                            run.finished_trials = _finished_trial_count(
-                                study.get_trials(deepcopy=False)
+                            run.finished_trials = len(
+                                _finished_trials(study.get_trials(deepcopy=False))
                             )
                             if state.abort is not None:
                                 run.abort_recorded = True
@@ -1501,7 +1501,7 @@ def _replay_met_target(
             phase_fingerprint=resume.phase_fingerprint,
             completion=_winner_completion(
                 requested_trials=phase.n_trials,
-                finished_trials=_finished_trial_count(trials),
+                finished_trials=len(_finished_trials(trials)),
                 measured_trials=_measured_trial_count(trials),
                 incomplete=False,
                 reason=None,

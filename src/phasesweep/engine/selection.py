@@ -55,7 +55,6 @@ from phasesweep.engine.repeats import (
 )
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
-    FINISHED_TRIAL_STATES,
     GATES_ATTR,
     GENERATION_ID_ATTR,
     METRIC_EXTRACTOR_LABEL,
@@ -66,6 +65,7 @@ from phasesweep.engine.state import (
     TRAINER_INPUT_ATTR,
     TRIAL_DIR_ATTR,
     _failure_reason_starts,
+    _finished_trials,
     _recorded_trial_dir,
     _validate_observed_block,
     constraint_attr,
@@ -489,7 +489,7 @@ def _edge_advisory(
     :return str | None: One clause per qualifying parameter plus the remedy for each configured
         end reached, or ``None`` when none qualifies.
     """
-    finished = [trial for trial in trials if _trial_run_state(trial) in FINISHED_TRIAL_STATES]
+    finished = _finished_trials(trials)
     clauses: list[str] = []
     remedies: dict[str, None] = {}
     for name, param in phase.search_space.items():

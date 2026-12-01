@@ -40,7 +40,6 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
     _draw_positions,
-    _finished_trial_count,
     _measured_draw_positions,
     _trial_count_state,
     _trial_run_state,
@@ -60,6 +59,7 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
     _failure_reason_starts,
+    _finished_trials,
     _ParsedTrialOutcome,
     _recorded_identity,
     _unique_trial_outcomes,
@@ -233,7 +233,7 @@ def _standing_abort(
     :return tuple[JsonObject | None, bool]: The abort, or ``None`` when none stands, and whether
         new work may follow it.
     """
-    finished = _finished_trial_count(study.get_trials(deepcopy=False))
+    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
     abort = policy_state.abort
     if abort is None:
         if finished >= phase.n_trials or (
@@ -637,7 +637,7 @@ def _accepted_trial_target(study: optuna.Study) -> int:
     :return int: The largest of the stored target attr, the recovery target and the finished count.
     :raises StudySchemaMismatchError: The stored target or the recovery record is malformed.
     """
-    finished = _finished_trial_count(study.get_trials(deepcopy=False))
+    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
     stored = study.user_attrs.get(TRIAL_TARGET_ATTR)
     if stored is not None and (type(stored) is not int or stored < 1):
         raise _malformed_record(study, TRIAL_TARGET_ATTR, stored)
@@ -662,7 +662,7 @@ def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
             remediation=f"Set phases[{name}].n_trials to at least {accepted}.",
         )
     trials = study.get_trials(deepcopy=False)
-    finished = _finished_trial_count(trials)
+    finished = len(_finished_trials(trials))
     refusal = trial_target_refusal(
         phase, finished=finished, measured=len(_measured_draw_positions(trials)), accepted=accepted
     )
@@ -825,7 +825,7 @@ def _scheduled_reruns(
     )
     if phase is None:
         return sources
-    finished = _finished_trial_count(trials)
+    finished = len(_finished_trials(trials))
     if not phase_draws(phase):
         last_failed = bool(trials) and _trial_run_state(trials[-1]) == "FAIL"
         if not sources and last_failed and finished < phase.n_trials:
@@ -867,7 +867,7 @@ def _settled_trial_count(study: optuna.Study) -> int:
     :return int: Finished trials plus trials marked with ``LEFT_NOTHING_TO_SCORE_ATTR``.
     """
     trials = study.get_trials(deepcopy=False)
-    return _finished_trial_count(trials) + sum(
+    return len(_finished_trials(trials)) + sum(
         trial.user_attrs.get(LEFT_NOTHING_TO_SCORE_ATTR) is True for trial in trials
     )
 
@@ -956,7 +956,7 @@ def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
     :return str | None: The step, lower case and period-ended; ``None`` at the retry ceiling.
     """
     name, target = phase.name, phase.n_trials
-    finished = _finished_trial_count(trials)
+    finished = len(_finished_trials(trials))
     ceiling = retry_target_ceiling(
         phase, finished=finished, measured=len(_measured_draw_positions(trials))
     )
@@ -1034,7 +1034,7 @@ def _recovery_advice(
             else f"Then raise phases[{name}].n_trials above {target}."
         )
         return f"{lead}First confirm the cleanup: {RERUN_CLEANUP_RECOVERY}. {then}"
-    finished = _finished_trial_count(trials)
+    finished = len(_finished_trials(trials))
     ceiling = retry_target_ceiling(
         phase, finished=finished, measured=len(_measured_draw_positions(trials))
     )
@@ -1518,7 +1518,7 @@ def _reached_study_refusals(
             plan = _validate_recorded_adoption_target(experiment, phase, study, item.siblings)
             judged = study if plan is None else plan.failed
             partial = _load_accepted_partial_decision(judged)
-            finished = _finished_trial_count(judged.get_trials(deepcopy=False))
+            finished = len(_finished_trials(judged.get_trials(deepcopy=False)))
             needs_new_trials = (
                 phase.n_trials > finished and not _at_accepted_partial_target(partial, phase)
                 if plan is None

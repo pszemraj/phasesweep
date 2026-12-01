@@ -55,7 +55,6 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.optuna import (
     _distribution,
     _draw_positions,
-    _finished_trial_count,
     _measured_trial_count,
     _PositionGridSampler,
     _sampling_trial_for_reread,
@@ -75,6 +74,7 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
     PhaseIdentityRecord,
     _completed_trainer_duration,
+    _finished_trials,
     _parsed_trial_outcome,
     _recorded_identity,
     _trial_interrupted,
@@ -636,7 +636,7 @@ def next_slot(study: optuna.Study, phase: Phase, launching: Collection[int] = ()
         result holds it.
     """
     trials = study.get_trials(deepcopy=False)
-    if _finished_trial_count(trials) + len(
+    if len(_finished_trials(trials)) + len(
         launching
     ) >= phase.n_trials or _at_accepted_partial_target(
         _load_accepted_partial_decision(study), phase
@@ -1235,7 +1235,7 @@ def _partial_replay(
     :return _PartialReplay | None: Proof the accepted cohort fits the study, or none.
     """
     trials = study.get_trials(deepcopy=False)
-    finished = _finished_trial_count(trials)
+    finished = len(_finished_trials(trials))
     current = _load_accepted_partial_decision(study)
     if (
         (current is not None and current.trial_target >= phase.n_trials)
@@ -1317,7 +1317,7 @@ def carry_partial_decision(study: optuna.Study, replay: _PartialReplay) -> bool:
     :return bool: Whether the combined cohort is partial, so its boundary was written.
     """
     trials = study.get_trials(deepcopy=False)
-    finished = _finished_trial_count(trials)
+    finished = len(_finished_trials(trials))
     if finished == replay.decision.trial_target:
         return False
     _record_accepted_partial_decision(
@@ -1501,7 +1501,7 @@ def launch_batch(
     :return int: Maximum launches before checking kept attempts again.
     """
     trials = study.get_trials(deepcopy=False)
-    remaining = max(0, phase.n_trials - _finished_trial_count(trials))
+    remaining = max(0, phase.n_trials - len(_finished_trials(trials)))
     if undrawn := _undrawn_grid_cells(phase, trials):
         waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
         remaining = min(remaining, waiting + undrawn)
@@ -1648,7 +1648,7 @@ def plan_adoption(
         # Every slot is adopted or launched, so the launches are the finished trials the target
         # still needs after the adopted ones, unless a stop comes first.
         launches = 0
-        unfilled = phase.n_trials - _finished_trial_count(mirror.get_trials(deepcopy=False))
+        unfilled = phase.n_trials - len(_finished_trials(mirror.get_trials(deepcopy=False)))
         stopped = False
         for step in walk(
             experiment,

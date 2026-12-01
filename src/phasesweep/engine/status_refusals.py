@@ -20,7 +20,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import _verify_recorded_identity
 from phasesweep.engine.ledger import phase_studies_for
-from phasesweep.engine.optuna import _finished_trial_count, study_named
+from phasesweep.engine.optuna import study_named
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.reread import PendingRereadNotice, pending_reread
 from phasesweep.engine.selection import (
@@ -30,6 +30,7 @@ from phasesweep.engine.selection import (
     _rank_groups,
     _ranked_value,
 )
+from phasesweep.engine.state import _finished_trials
 from phasesweep.engine.study_policy import (
     _at_accepted_partial_target,
     _load_accepted_partial_decision,
@@ -221,7 +222,7 @@ def unpublished_winner_step(
         if study is None:
             continue
         trials = study.get_trials(deepcopy=False)
-        if _finished_trial_count(trials) < phase.n_trials:
+        if len(_finished_trials(trials)) < phase.n_trials:
             continue
         axis = repeat_axis(phase.repeats, phase.sampler.type)
         eligible = (

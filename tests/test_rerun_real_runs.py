@@ -26,11 +26,12 @@ from phasesweep.cli import cli
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, Repeats, Sampler
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.optuna import _draw_positions, _finished_trial_count, _trial_run_state
+from phasesweep.engine.optuna import _draw_positions, _trial_run_state
 from phasesweep.engine.read import read_result
 from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     TRIAL_OUTCOME_ATTR,
+    _finished_trials,
     _parsed_trial_outcome,
     _trial_interrupted,
 )
@@ -136,7 +137,7 @@ def _assert_matches_control(experiment: Experiment, control: Experiment) -> list
             assert _trial_run_state(trial) == "INTERRUPTED"
     assert "WAITING" not in {t.state.name for t in trials}
     phase = experiment.phases[0]
-    assert _finished_trial_count(trials) == phase.n_trials
+    assert len(_finished_trials(trials)) == phase.n_trials
     study = addressed_phase_study(experiment)
     assert _load_phase_policy_state(study, experiment).consecutive_failures == 0
     _, (winner,) = read_result(experiment)
@@ -332,7 +333,7 @@ def test_phase_deadline_interrupts_a_trial_that_reruns_once_the_phase_continues(
     raised = harness.experiment("accepted", partial.model_copy(update={"n_trials": 4}))
     run_experiment(raised)
     assert _sources(raised) == {2: 1}
-    assert _finished_trial_count(phase_trials(raised)) == 4
+    assert len(_finished_trials(phase_trials(raised))) == 4
 
 
 @pytest.mark.parametrize(

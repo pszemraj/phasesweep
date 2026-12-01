@@ -25,7 +25,6 @@ from phasesweep.engine.errors import (
     tracker_unreadable,
 )
 from phasesweep.engine.ledger import open_registry_study
-from phasesweep.engine.optuna import _finished_trial_count
 from phasesweep.engine.paths import _attempt_dir, _attempts_dir, _experiment_dir
 from phasesweep.engine.progress import _warn_deferred_extraction, log_trial_line
 from phasesweep.engine.provenance import _load_generation_experiment
@@ -42,6 +41,7 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
     RecoveredTrialState,
     _completed_trainer_duration,
+    _finished_trials,
     _parsed_trial_outcome,
     _ParsedTrialOutcome,
     _recorded_trial_dir,
@@ -1373,7 +1373,7 @@ def _tell_recovered_trial(
         return
     try:
         settled = study._storage.get_trial(trial._trial_id)
-        finished = _finished_trial_count(study.get_trials(deepcopy=False))
+        finished = len(_finished_trials(study.get_trials(deepcopy=False)))
     except Exception:
         # The settlement is committed; a line that cannot be read never undoes it.
         log.debug("Recovered trial %d settled; its line could not be read.", trial.number)

@@ -637,6 +637,20 @@ def _trial_interrupted(trial: FrozenTrial) -> bool:
     return parsed is not None and parsed.outcome == "interrupted"
 
 
+def _finished_trials(trials: Iterable[FrozenTrial]) -> list[FrozenTrial]:
+    """Return the trials that count toward ``n_trials`` whatever the bounds, in input order.
+
+    :param Iterable[FrozenTrial] trials: Trials to filter.
+    :return list[FrozenTrial]: Those in a state of :data:`FINISHED_TRIAL_STATES` and not
+        interrupted.
+    """
+    return [
+        trial
+        for trial in trials
+        if trial.state.name in FINISHED_TRIAL_STATES and not _trial_interrupted(trial)
+    ]
+
+
 def _unreplaced_attempts(trials: Iterable[FrozenTrial], *, interrupted: bool) -> list[FrozenTrial]:
     """Return the attempts no rerun names, either the interrupted ones or all the others.
 
@@ -677,10 +691,8 @@ def _interrupted_reruns(
     by_number = {trial.number: trial for trial in trials}
     results = [
         trial
-        for trial in by_number.values()
-        if trial.state.name in FINISHED_TRIAL_STATES
-        and not _trial_interrupted(trial)
-        and (counted is None or trial.number in counted)
+        for trial in _finished_trials(by_number.values())
+        if counted is None or trial.number in counted
     ]
     reruns = [
         trial

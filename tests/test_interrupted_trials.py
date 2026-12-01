@@ -47,7 +47,6 @@ from phasesweep.engine.guards import _preflight_existing_studies
 from phasesweep.engine.ledger import claim_ledger, validate_ledger
 from phasesweep.engine.optuna import (
     _draw_positions,
-    _finished_trial_count,
     _trial_count_state,
     _trial_run_state,
 )
@@ -72,6 +71,7 @@ from phasesweep.engine.state import (
     RETURN_CODE_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
+    _finished_trials,
     _parsed_trial_outcome,
     _trial_attempt_dir,
     _trial_interrupted,
@@ -272,7 +272,7 @@ def test_an_interrupted_trial_is_counted_apart_and_never_toward_the_target() -> 
     trials = study.get_trials(deepcopy=False)
 
     assert [_trial_run_state(t) for t in trials] == ["FAIL", "INTERRUPTED", "WAITING"]
-    assert _finished_trial_count(trials) == 1
+    assert len(_finished_trials(trials)) == 1
     assert _draw_positions(trials) == {0: 0, 1: 1, 2: 1}
 
 

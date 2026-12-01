@@ -38,7 +38,6 @@ from phasesweep.engine.grid_order import (
 )
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
-    FINISHED_TRIAL_STATES,
     GENERATION_ID_ATTR,
     RERUN_OF_ATTR,
     TRIAL_STATE_NAMES,
@@ -46,6 +45,7 @@ from phasesweep.engine.state import (
     RecoveredTrialState,
     SearchSpaceEntry,
     TrialStateName,
+    _finished_trials,
     _recorded_identity,
     _trial_interrupted,
 )
@@ -123,15 +123,6 @@ def _trial_count_state(trial: optuna.trial.FrozenTrial, experiment: Experiment) 
     if state == "COMPLETE" and trial_bound_violations(trial, experiment):
         return "INFEASIBLE"
     return state
-
-
-def _finished_trial_count(trials: Iterable[optuna.trial.FrozenTrial]) -> int:
-    """Return the number of finished trials, which count toward ``n_trials`` whatever the bounds.
-
-    :param Iterable[optuna.trial.FrozenTrial] trials: Trials whose states should be counted.
-    :return int: Number of trials in a state of :data:`~phasesweep.engine.state.FINISHED_TRIAL_STATES`.
-    """
-    return sum(1 for trial in trials if _trial_run_state(trial) in FINISHED_TRIAL_STATES)
 
 
 def _measured_trial_count(trials: Iterable[optuna.trial.FrozenTrial]) -> int:
@@ -241,7 +232,7 @@ def published_history_issue(
             f"(trial {expected.trial_number}, generation {expected.generation_id!r}, "
             f"attempt {expected.attempt_id!r})"
         )
-    finished = _finished_trial_count(trials)
+    finished = len(_finished_trials(trials))
     measured = _measured_trial_count(trials)
     if (expected.finished_trials is None or finished >= expected.finished_trials) and (
         expected.measured_trials is None or measured >= expected.measured_trials

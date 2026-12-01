@@ -49,7 +49,7 @@ from phasesweep.engine.artifact_roots import (
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.fingerprints import _judge_record, _verify_fingerprint, phase_study_name
 from phasesweep.engine.ledger import _resolve_storage
-from phasesweep.engine.optuna import _finished_trial_count, _measured_trial_count
+from phasesweep.engine.optuna import _measured_trial_count
 from phasesweep.engine.paths import _last_successful_generation_path, _run_log_path
 from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
 from phasesweep.engine.state import (
@@ -61,6 +61,7 @@ from phasesweep.engine.state import (
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_TARGET_ATTR,
     PhaseIdentityRecord,
+    _finished_trials,
 )
 from phasesweep.engine.study_policy import _recorded_outcome_sequence
 from phasesweep.engine.trial import EnvironmentIdentity, ExecutedTrial
@@ -516,7 +517,7 @@ def record_accepted_partial_timeout(study: optuna.Study, target: int) -> None:
             "decision": "accepted_partial_timeout",
             "trial_target": target,
             "outcome_sequence": _recorded_outcome_sequence(study),
-            "finished_trials": _finished_trial_count(trials),
+            "finished_trials": len(_finished_trials(trials)),
             "measured_trials": _measured_trial_count(trials),
             "timeout_scope": "phase",
             "recovered_abort_sequence": None,
