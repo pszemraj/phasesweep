@@ -1,4 +1,4 @@
-"""Retryable MLflow projections kept separate from scientific evidence."""
+"""Save, then send, the records that mirror a sweep's outcomes onto its MLflow runs."""
 
 from __future__ import annotations
 
@@ -84,27 +84,22 @@ def _deliver(
     path: Path,
     environment: Mapping[str, str],
     *,
-    worker_generation: str | None = None,
-    newest: Mapping[str, _Shown] | None = None,
-    deadline: float | None = None,
+    worker_generation: str | None,
+    newest: Mapping[str, _Shown] | None,
+    deadline: float | None,
 ) -> None:
-    """Upload one persisted projection and mark its record delivered.
-
-    The upload worker is registered under the generation of the run that sends it, so a worker
-    whose cleanup that run cannot confirm is attributed to it, whatever generation the record
-    belongs to. :func:`_send` decides what a failure means for the record and the pass.
+    """Upload one saved record's projection and mark the record delivered.
 
     :param Experiment experiment: Configured target.
     :param Path path: Pending delivery record.
     :param Mapping[str, str] environment: Composed credentials and transport.
-    :param str | None worker_generation: Generation of the run sending another generation's
-        record, under which its upload worker is registered; ``None`` registers it under the
-        record's own generation, as for a run's own records and for sync-tracking, which is no run.
-    :param Mapping[str, _Shown] | None newest: Newest reading per attempt during a delivery
-        pass, or ``None`` when delivering one live trial on its own.
-    :param float | None deadline: Absolute run deadline the upload is cut at, defaults to none.
+    :param str | None worker_generation: Generation the upload worker registers under, or
+        ``None`` for the record's own.
+    :param Mapping[str, _Shown] | None newest: Newest reading per attempt, or ``None`` for one
+        live trial's record.
+    :param float | None deadline: Absolute run deadline the upload is cut at.
     :raises ProcessCleanupUncertainError: The upload worker's cleanup is uncertain.
-    :raises OSError: The upload or the record's update failed, MLflow's verdict or no answer.
+    :raises OSError: The upload or the record's update failed.
     :raises ValueError: The record is malformed, or the upload failed.
     :raises RuntimeError: The upload failed.
     """
@@ -205,28 +200,18 @@ def _send(
     newest: Mapping[str, _Shown] | None = None,
     deadline: float | None = None,
 ) -> None:
-    """Send records in order while the delivery is still sending.
-
-    A failure MLflow answered, such as a deleted run, concerns its record alone, so it costs a
-    warning and the rest go on. A request MLflow gives no answer to would meet the same tracker
-    for every later record, so one such request ends the pass and stops ``tally`` sending,
-    leaving the rest pending for the next run or sync-tracking. A failure during a shutdown
-    ends the pass too, without a warning, as MLflow was not what failed: on a trial's worker
-    thread that is a launch the shutdown refused or a worker it killed, while on the main thread
-    the shutdown raises out of the request in flight.
+    """Send records in order until a request gets no answer or a shutdown starts.
 
     :param Experiment experiment: Configured target.
     :param list[Path] paths: Delivery records, in sending order.
     :param Mapping[str, str] environment: Composed credentials and transport.
-    :param str | None worker_generation: Generation the upload workers register under, as for
-        :func:`_deliver`.
+    :param str | None worker_generation: Generation the upload workers register under, or
+        ``None`` for each record's own.
     :param DeliveryTally tally: The delivery this pass belongs to.
-    :param Collection[Path] counted: Records whose delivery adds to ``tally.delivered``, counted
-        as each is sent so a pass a shutdown interrupts still reports them, defaults to none.
-    :param Mapping[str, _Shown] | None newest: Newest reading per attempt, shared by uploads in
-        this pass.
-    :param float | None deadline: Absolute run deadline every upload is cut at, defaults to
-        none.
+    :param Collection[Path] counted: Records whose delivery adds to ``tally.delivered``,
+        defaults to none.
+    :param Mapping[str, _Shown] | None newest: Newest reading per attempt, defaults to None.
+    :param float | None deadline: Absolute run deadline every upload is cut at, defaults to None.
     :raises ProcessCleanupUncertainError: An upload worker's cleanup is uncertain.
     """
     for index, path in enumerate(paths):
@@ -303,11 +288,7 @@ def _bind_summaries(
 
 
 def _records(experiment: Experiment, scope: str | None, *, skip: str | None = None) -> list[Path]:
-    """List the delivery records in scope in sending order, each summary run's last.
-
-    A summary run ends last, so a summary run MLflow shows ended had the attempt outcomes and
-    winner references it summarizes sent before it. Generations are grouped by ID, which says
-    nothing of when each ran; :func:`_pending_records` orders them by their records' timestamps.
+    """List the delivery records in scope grouped by generation ID, each summary record last.
 
     :param Experiment experiment: Configured experiment.
     :param str | None scope: One generation, or ``None`` for every generation.
@@ -324,11 +305,7 @@ def _records(experiment: Experiment, scope: str | None, *, skip: str | None = No
 def _pending_records(
     experiment: Experiment, scope: str | None, *, skip: str | None = None, shared: bool = False
 ) -> list[Path]:
-    """List the delivery records in scope that are still to be sent, in sending order.
-
-    Generations go oldest first by their oldest pending record's timestamp, so when two
-    readings of one run are both pending, the newest reading is sent last and the run's status,
-    tags and artifacts end as its metric does, on the newest point.
+    """List the records in scope still to be sent, generations oldest pending record first.
 
     :param Experiment experiment: Configured experiment.
     :param str | None scope: One generation, or ``None`` for every generation.
@@ -435,9 +412,6 @@ class _Shown(NamedTuple):
 def _content(projection: Mapping[str, object], finish: str | None) -> JsonObject:
     """Return what an attempt record sets on its run, apart from the timestamp and winner tag.
 
-    The winner tag is left out because a generation's winner reference sets it too, so only
-    its removal needs the attempt record sent.
-
     :param Mapping[str, object] projection: The record's projection.
     :param str | None finish: The record's terminal status.
     :return JsonObject: Comparable content.
@@ -460,12 +434,6 @@ def _content(projection: Mapping[str, object], finish: str | None) -> JsonObject
 
 def _shown_attempts(experiment: Experiment, attempt_ids: Collection[str]) -> dict[str, _Shown]:
     """Index the newest record of each given attempt across generations by attempt ID.
-
-    MLflow shows a run's metric point with the newest timestamp, and every record of one
-    generation is stamped before any record of a later one, so the newest record is the latest
-    reading of the attempt whatever order the records are sent in. Only the given attempts'
-    records and the winner references of the generations holding their newest records are
-    read, so a malformed record of another attempt never holds back these attempts' delivery.
 
     :param Experiment experiment: Configured experiment.
     :param Collection[str] attempt_ids: Attempts whose records the caller saves or sends.
@@ -500,21 +468,16 @@ def _shown_attempts(experiment: Experiment, attempt_ids: Collection[str]) -> dic
 
 
 def _generation_timestamp(experiment: Experiment, generation_id: str) -> int | None:
-    """Return the time a record rebuilt for an ended generation is stamped with.
+    """Return the timestamp for a record rebuilt for an ended generation.
 
-    That is the newest timestamp the generation's saved records carry or, when it saved none,
-    the time it wrote its lifecycle record, which is written once as the generation ends. The
-    record then stays older than every later generation's records and never displaces their
-    reading. Neither the summary nor the winners record when the generation ran: a winner's
-    capture time is that of the reading it adopted, which can predate a later generation.
+    It is the newest timestamp of the generation's saved records, else its lifecycle record's
+    mtime, so the rebuilt record never displaces a later generation's reading.
 
     :param Experiment experiment: Configured experiment.
     :param str generation_id: Ended generation.
     :raises OSError: A record or the lifecycle record cannot be read.
     :raises ValueError: A record is malformed.
-    :return int | None: Milliseconds, or ``None``, stamping now, for a generation with neither:
-        the pointer target, whose lifecycle record follows the pointer commit, or one killed
-        outright, whose records the next run's first pass rebuilds before it saves its own.
+    :return int | None: Milliseconds, or ``None`` to stamp now when the generation has neither.
     """
     from phasesweep.engine.paths import _generation_record_path
 
@@ -536,12 +499,7 @@ def publish_trial(
     trial: FrozenTrial,
     environment: Mapping[str, str],
 ) -> None:
-    """Mirror a terminal trial after confirmed process cleanup.
-
-    COMPLETE trials publish accepted evidence to their bound native run. Failed or
-    interrupted trials finish only managed runs. Unbound attempts, whatever their outcome,
-    and trainer-owned failed runs are left alone. An upload MLflow does not answer stays
-    pending for the run's closeout, which retries its own records.
+    """Save and send the record of a terminal trial's bound run after confirmed cleanup.
 
     :param Experiment experiment: Configured experiment.
     :param str generation_id: Producing generation.
@@ -623,11 +581,7 @@ def _warn_unreadable_phase(phase: str, exc: Exception) -> None:
 
 
 def _attempt_trials(ledger: ValidatedLedger, phases: Iterable[str]) -> dict[str, _AttemptTrial]:
-    """Index readable study trials by attempt ID with study-local cleanup confirmation.
-
-    An unpublished generation delivers the attempts it launched from the rows that launched
-    them; a published generation reads its own rows through :func:`_reading_attempts`.
-    Unreadable studies leave their attempts unresolved.
+    """Index the trial row that launched each attempt, with study-local cleanup confirmation.
 
     :param ValidatedLedger ledger: Ledger the trials were recorded in.
     :param Iterable[str] phases: Phase names whose studies are read.
@@ -666,37 +620,23 @@ def _save_attempt_intents(
     winners: Collection[str] = (),
     reading: Experiment | None = None,
 ) -> list[Path]:
-    """Save unrecorded attempt projections according to their durable Optuna outcomes.
+    """Save the record of each attempt from its trial's outcome; skip attempts still unresolved.
 
-    COMPLETE trials receive accepted projections, which finish a managed run FINISHED, as a
-    run PhaseSweep delivered FAILED or KILLED under another reading can be read again. Unaccepted
-    managed runs finish only after cleanup is confirmed by the trial, live controller, or owning
-    study's recovery ledger. Published readings record trainer-owned failures as tags, leaving
-    native status to the trainer. Unreadable trials and uncertain cleanup remain unresolved, as
-    do RUNNING trials of a persistent study, whose outcome recovery has yet to record, and
-    attempts whose trial a persistent ledger does not hold. A record whose run already shows
-    its content, or an older one adding no metric history, is saved delivered and never sent.
+    A trainer-owned run's failure is recorded only for a published generation, as a tag.
 
     :param Experiment experiment: Configured experiment.
     :param str generation_id: Generation whose rows ``trials`` holds.
     :param list[tuple[Path, RunBinding]] attempts: Tracking directory and binding of each
         attempt without a record of this generation.
-    :param Mapping[str, _AttemptTrial] trials: The generation's rows by attempt id, each with
-        its controller's cleanup confirmation or its study's recovery.
-    :param str | None ended: Status for every unaccepted managed run, terminal or, without
-        persistent storage, still RUNNING or no longer held by the ledger, once the invocation
-        that owned it ended with confirmed cleanup or was killed outright, or ``None`` to
-        finish only trials Optuna failed with confirmed cleanup.
+    :param Mapping[str, _AttemptTrial] trials: The generation's rows by attempt id.
+    :param str | None ended: Status for unaccepted managed runs of an ended invocation, or
+        ``None`` to finish only trials that failed with confirmed cleanup.
     :param Mapping[str, _Shown] | None shown: Each attempt's newest record across generations,
-        from :func:`_shown_attempts`, for records saved after other generations' records; ``None``
-        for a live run's own attempts, which no other record names.
-    :param int | None timestamp: Metric timestamp of a record rebuilt for an ended generation,
-        from :func:`_generation_timestamp`; ``None`` stamps it now.
-    :param Collection[str] winners: Attempt IDs a published generation selected, whose records
-        carry the winner tag that every other attempt record removes from its run, and which
-        mirror failures for trainer-owned runs too; none for an unpublished generation.
-    :param Experiment | None reading: The config the generation ran with, whose bounds judge its
-        trials however the configured ones changed since; ``None`` judges by ``experiment``.
+        defaults to None.
+    :param int | None timestamp: Metric timestamp of rebuilt records, or ``None`` for now.
+    :param Collection[str] winners: Attempt IDs a published generation selected, defaults to none.
+    :param Experiment | None reading: The config whose bounds judge the trials, or ``None`` for
+        ``experiment``.
     :return list[Path]: The records saved, in attempt order.
     """
     from optuna.trial import TrialState
@@ -766,10 +706,7 @@ def _reading_attempts(
 ) -> tuple[list[tuple[Path, RunBinding]], dict[str, _AttemptTrial]]:
     """Find the bound attempts a published generation read, with the rows it read them from.
 
-    Each phase's rows are the outcomes recorded in the selecting study through its winner's
-    frozen completion sequence, wherever the attempts were launched. A generation that reread
-    or adopted attempts delivers its own reading of them, even if the study later grows.
-    A study the ledger no longer holds, as without persistent storage, yields nothing.
+    The rows are each selecting study's outcomes through its winner's frozen completion sequence.
 
     :param Experiment experiment: Configured experiment.
     :param ValidatedLedger ledger: The experiment's ledger.
@@ -818,19 +755,12 @@ def _save_reading(
     *,
     ended: bool,
 ) -> None:
-    """Save what a published generation's reading sends its MLflow runs, sending nothing.
-
-    Its attempts' outcomes come from its own rows, its winner references and summary from
-    its committed artifacts, under its recorded phase order, lineage and bounds even if the
-    current config differs. The summary-run record waits until the generation's summary run is
-    bound, which a generation that launched nothing has done only once a delivery pass
-    created it. Records already present are kept.
+    """Save the records a published generation's reading owes its MLflow runs, sending nothing.
 
     :param Experiment experiment: Configured experiment.
     :param ValidatedLedger ledger: The experiment's ledger, holding the generation's rows.
     :param str generation_id: Published generation.
-    :param bool ended: The generation ended earlier, so a rebuilt attempt record takes the
-        timestamp of its other records; a closing run's own records are stamped now.
+    :param bool ended: The generation ended earlier, so rebuilt records take its timestamp.
     :raises PublicationCommitError: The generation summary cannot be read back.
     :raises PublicationAccessError: A manifest artifact cannot be read as the current user.
     :raises PublicationIntegrityError: A manifest-listed artifact fails validation.
@@ -883,10 +813,7 @@ def _save_generation_intents(
     *,
     superseded: Collection[str],
 ) -> None:
-    """Build winner projections from a generation's validated committed artifacts.
-
-    Build every projection before saving records; preserve records already present. The
-    summary-run record is saved once the summary run is bound.
+    """Save a published generation's winner records, and its summary record once that run is bound.
 
     :param Experiment experiment: Configured experiment.
     :param ValidatedPublication publication: The published generation's validated artifacts.
@@ -979,10 +906,7 @@ def _published(experiment: Experiment, generation_id: str) -> bool:
 
 
 def _failure_status(error_class: str | None) -> str:
-    """Name the MLflow status that ends a failed invocation's summary run.
-
-    Shutdown and keyboard interruption end it KILLED and any other failure FAILED. The class is
-    matched by name, which is all a generation's lifecycle record keeps of it.
+    """Name the MLflow status a failure class ends a run with: KILLED for an interruption.
 
     :param str | None error_class: Class name of the invocation's failure, if it recorded one.
     :return str: ``KILLED`` or ``FAILED``.
@@ -1028,18 +952,14 @@ def _save_failed(
     error: BaseException,
     ledger: ValidatedLedger,
 ) -> list[Path]:
-    """Save the records that finish a failed invocation's owned runs, sending nothing.
-
-    Accepted trials keep accepted projections; other finished managed attempts, and without
-    persistent storage RUNNING ones too, finish with the invocation's status. Committed
-    generations remain untouched.
+    """Save the records that finish a failed, unpublished invocation's runs, sending nothing.
 
     :param Experiment experiment: Configured experiment.
     :param str generation_id: Failed invocation identity, whose cleanup is confirmed.
-    :param BaseException error: Authoritative engine failure, without its private message.
+    :param BaseException error: The invocation's primary failure.
     :param ValidatedLedger ledger: The invocation's ledger, holding its trials.
-    :return list[Path]: Every record of the generation still pending, attempt outcomes an
-        earlier upload left behind included; none when it bound no summary run or is published.
+    :return list[Path]: Every pending record of the generation; none when it bound no summary
+        run or is published.
     """
     if not summary_binding_path(experiment, generation_id).is_file() or _published(
         experiment, generation_id
@@ -1157,9 +1077,8 @@ def _ended_status(
 def _delivery_generations(experiment: Experiment, scope: str | None, skip: str | None) -> list[str]:
     """Name the generations in scope that may owe MLflow records, sorted by generation ID.
 
-    Include generations whose summary run is bound and publications with tracking state.
-    An MLflow publication without a tracking directory can owe its entire mirror. Discover it
-    from the last-success pointer or its terminal lifecycle record after a newer publication.
+    These are generations with a bound summary run, and published generations that have
+    tracking state or whose validated publication read its evidence from MLflow.
 
     :param Experiment experiment: Configured experiment.
     :param str | None scope: One generation, or ``None`` for every generation.
@@ -1196,9 +1115,6 @@ def _delivery_generations(experiment: Experiment, scope: str | None, skip: str |
 def _unbound_summaries(experiment: Experiment, generation_ids: Iterable[str]) -> list[str]:
     """Name the published generations whose summary run is neither bound nor being created.
 
-    A generation that published without launching binds no summary run of its own; a delivery
-    pass creates it once the target answers.
-
     :param Experiment experiment: Configured experiment.
     :param Iterable[str] generation_ids: Generations to check.
     :return list[str]: Those generations, in the order given.
@@ -1223,19 +1139,11 @@ def _stage_outstanding(
 ) -> None:
     """Save every record ended generations still owe their MLflow runs, sending nothing.
 
-    A published generation's missing records are rebuilt from its own reading: attempt
-    outcomes from the rows its winners were selected among, stamped as its other records are
-    so a later generation's reading stays the one its runs show, and its winner and summary
-    records from its committed artifacts. An unpublished generation's attempt records, and
-    without persistent storage a published one's, are rebuilt from the rows that launched them,
-    its summary-run record from its lifecycle record. Records already saved are kept as they are.
-
     :param Experiment experiment: Configured experiment whose target the tree recorded.
     :param ValidatedLedger ledger: The experiment's validated ledger, holding the attempts' trials.
     :param list[str] generation_ids: Ended generations from :func:`_delivery_generations`.
     :param dict[str, TrackingSyncRefusedError] unresolved: Collects each generation whose
-        lifecycle record is unreadable or malformed; its outcomes stay unsaved, and a generation
-        already in it is not read again.
+        outcomes stay unsaved; a generation already in it is skipped.
     :raises OSError: A record cannot be read or written.
     :raises PublicationIntegrityError: A published generation's artifacts no longer validate.
     """
@@ -1275,42 +1183,27 @@ def _deliver_outstanding(
     published: bool = False,
     deadline: float | None = None,
 ) -> None:
-    """Deliver what every ended generation in scope still owes its MLflow runs.
+    """Stage, then search, create and send what every ended generation in scope owes MLflow.
 
-    This is sync-tracking's work, shared with a run's two passes, after its first target check
-    and at closeout, and with recover-run. The caller holds the
-    experiment lock, so every generation in scope but ``skip`` has ended. Missing records are
-    staged first, locally, a closing run's published reading after the ended generations'
-    records, so its records are the newest its runs receive, and nothing is requested when
-    nothing is pending or ``tally`` has stopped sending. Then the target is resolved if asked,
-    once for the whole pass, the summary-run creations included, pending creations are searched, so a run a timed-out creation made late is bound and its
-    records rebuilt, the summary run of each published generation that launched nothing is
-    created, and every pending record is sent, a closing run's own after the ended generations'
-    ones, so the outcomes an earlier run left go first and one MLflow refuses holds back none of
-    the run's own. The first request MLflow gives no answer to ends the pass, search, creation
-    or upload, so an outage costs the pass one request's wait; what is left stays pending for
-    the next run or sync-tracking.
+    The caller holds the experiment lock. Nothing is requested when nothing is pending or
+    ``tally`` has stopped sending, and a closing run's own records are sent last.
 
     :param Experiment experiment: Configured MLflow-backed experiment.
     :param ValidatedLedger ledger: The experiment's validated ledger, holding the attempts' trials.
     :param str | None scope: One generation, or ``None`` for every generation.
-    :param str | None skip: Generation left out, a live invocation's own, whose records arrive
-        as ``own``.
-    :param str | None worker_generation: Generation the search and upload workers register
-        under, or ``None`` for each record's own.
-    :param DeliveryTally tally: The delivery this pass belongs to; records of ended generations
-        delivered here are added to its count.
-    :param list[TrackingSyncRefusedError] errors: Collects local creation record failures and
-        unreadable lifecycle records, whose outcomes stay pending.
-    :param bool resolve: Resolve the target under ``worker_generation`` before the first request,
-        for a caller whose process made no target check, defaults to False.
-    :param list[Path] | None own: A closing run's own records, already saved, sent last.
-    :param bool published: The closing run ``skip`` names published its generation, whose
-        reading is saved here and sent with ``own``, defaults to False.
+    :param str | None skip: Generation left out, a live invocation's own.
+    :param str | None worker_generation: Generation the workers register under, or ``None`` for
+        each record's own.
+    :param DeliveryTally tally: The delivery this pass belongs to.
+    :param list[TrackingSyncRefusedError] errors: Collects local record failures.
+    :param bool resolve: Resolve the target before the first request, defaults to False.
+    :param list[Path] | None own: A closing run's own saved records, defaults to None.
+    :param bool published: The closing run ``skip`` names published its generation, defaults
+        to False.
     :param float | None deadline: Absolute run deadline every request is cut at, defaults to
-        none.
-    :raises TrackingSyncRefusedError: The configured target, or a saved record's target or
-        generation, is not the one the tree recorded; nothing is sent.
+        None.
+    :raises TrackingSyncRefusedError: Something is owed but the configured target, or a saved
+        record's target, is not the one the tree recorded; nothing is sent.
     :raises TrackingTargetUnavailableError: The target did not resolve; nothing else is sent.
     :raises ProcessCleanupUncertainError: A search or upload worker's cleanup is uncertain.
     :raises PublicationIntegrityError: A published generation's artifacts no longer validate.
@@ -1445,37 +1338,19 @@ def deliver_ended_generations(
     published: bool = False,
     deadline: float | None = None,
 ) -> None:
-    """Finish what sync-tracking would for every generation that has ended.
-
-    A run with trials to run calls it twice: right after its first target check, before its
-    first trial, so MLflow shows what an interrupted earlier run left as soon as the next run
-    reaches the tracker, and at its closeout, for what is still pending and its own records; a
-    run with none to run, such as a replay, calls it only at closeout. Its scope is every
-    generation but a run's own, whose saved records come at closeout as ``own`` and go last; for
-    recover-run it is every generation. The core stages first and requests nothing when nothing
-    is pending or ``tally`` has stopped sending. Its first request follows a target check: the
-    one the calling run made when it bound its own summary run, or else a resolve the core
-    makes, which binds none. Workers register under ``generation_id`` because this invocation
-    is accountable for their cleanup. A configured target other than the recorded one stages
-    and sends nothing, with a warning when an earlier run left something to send. Every failure
-    but an uncertain worker cleanup or a shutdown costs a warning and leaves the records for the
-    next run or sync-tracking, never the caller's outcome, so a silent tracker costs each call
-    at most one request's ``timeout_seconds``.
+    """Deliver what every ended generation owes MLflow, turning each failure into a warning.
 
     :param Experiment experiment: MLflow-backed experiment.
     :param ValidatedLedger ledger: The caller's ledger, holding the trials the records describe.
     :param str generation_id: The calling run's generation, or for ``recover-run`` the run it
-        recovers.
-    :param DeliveryTally tally: The caller's delivery, which says whether anything is sent and
-        counts what is.
-    :param bool recovering: The caller is ``recover-run``, so ``generation_id`` is the run it
-        recovers rather than its own invocation: that run's records are sent with the rest, and
-        the target is resolved first, as no check in this process covered it.
-    :param list[Path] | None own: The calling run's own pending records, saved already.
-    :param bool published: The calling run published its generation, whose reading the core
-        saves after the ended generations' records, defaults to False.
-    :param float | None deadline: Absolute run deadline every request is cut at, so a pass
-        before a run's first trial never outlasts ``timeout_seconds_per_run``, defaults to none.
+        recovers; workers register under it.
+    :param DeliveryTally tally: The caller's delivery.
+    :param bool recovering: The caller is ``recover-run``: ``generation_id``'s records are sent
+        with the rest and the target is resolved first, defaults to False.
+    :param list[Path] | None own: The calling run's own saved records, defaults to None.
+    :param bool published: The calling run published its generation, defaults to False.
+    :param float | None deadline: Absolute run deadline every request is cut at, defaults to
+        None.
     :raises ProcessCleanupUncertainError: A search or upload worker's cleanup is uncertain.
     """
     skip = None if recovering else generation_id
@@ -1523,25 +1398,16 @@ def deliver_closeout(
 ) -> None:
     """Save a closing run's own MLflow records, send what is pending, and log the closing lines.
 
-    The run's own records are saved before anything is sent, so however the delivery ends they
-    are counted, a published run's after the ended generations' records, so its reading is the
-    newest its runs receive; then every ended generation's records still pending go, the run's
-    own last, through the core sync-tracking runs. A run that is shutting down, or that just found its
-    tracker silent, only saves: a shutdown refuses every worker launch. So does a run that
-    failed before its target check, which would otherwise wait on a tracker it never reached
-    before reporting its own error. Otherwise the closeout sends whatever the run's earlier
-    pass met, as a tracker silent then may answer now. The closing lines are logged however the
-    delivery ends, a shutdown during it included, and count the earlier pass too.
+    A run that failed before its target check, found its tracker silent or is shutting down
+    only saves.
 
     :param Experiment experiment: MLflow-backed experiment.
     :param ValidatedLedger ledger: The run's ledger, holding its trials and those it settled.
     :param str generation_id: The closing run's generation.
-    :param BaseException | None error: The run's primary failure, or ``None`` for a run that ended
-        normally.
-    :param bool published: Whether a run that ended normally published ``generation_id``; a
-        replay of an existing publication did not.
-    :param DeliveryTally | None tally: The run's delivery, which its pass after its first target
-        check already counts into; a fresh one when omitted.
+    :param BaseException | None error: The run's primary failure, defaults to None.
+    :param bool published: A run that ended normally published ``generation_id``, defaults to
+        False.
+    :param DeliveryTally | None tally: The run's delivery so far, or ``None`` for a fresh one.
     :raises OSError: A failed run's own record cannot be read or written.
     :raises ProcessCleanupUncertainError: An upload worker's cleanup is uncertain.
     """
@@ -1569,17 +1435,11 @@ def deliver_closeout(
 
 
 def report_delivery(experiment: Experiment, generation_id: str, tally: DeliveryTally) -> None:
-    """Log the lines that close a run's MLflow delivery.
-
-    What was delivered and settled for earlier runs is counted when there is any, then what
-    stays pending, the run's own and earlier runs', with the step that sends it and, when MLflow
-    refused some, what keeps those pending. Together they account for everything the sending
-    lines named: records and run creations alike are either counted here as done or pending.
+    """Log what a run's MLflow delivery settled for earlier runs and what stays pending.
 
     :param Experiment experiment: MLflow-backed experiment.
     :param str generation_id: The run's own generation.
-    :param DeliveryTally tally: The run's delivery, its pass after its first target check and
-        its closeout.
+    :param DeliveryTally tally: The run's delivery, both passes.
     """
     try:
         counts = delivery_counts(experiment)
@@ -1622,10 +1482,9 @@ def delivery_counts(
     shared: bool = False,
     live: str | None = None,
 ) -> DeliveryCounts:
-    """Count pending run creations and delivery records without importing the tracking SDK.
+    """Count pending delivery records and run creations, and delivered records.
 
-    An ended run that saved none of its outcomes, as one killed outright leaves, counts as one
-    record, its summary run's, since the records of its attempts are only built when saved.
+    An ended run that saved none of its outcomes counts as one record, its summary run's.
 
     :param Experiment experiment: Local namespace.
     :param str | None generation_id: Optional generation filter.
@@ -1675,25 +1534,15 @@ def sync_tracking(
     *,
     tally: DeliveryTally | None = None,
 ) -> dict[str, int]:
-    """Retry pending result projections without selecting or training.
-
-    Check the artifact-root binding and ledger format as every writer does, and confirm
-    cleanup of registered tracking workers across generations. Then rebuild missing attempt
-    records from Optuna, summary-run records from ended generations' lifecycle records, and
-    winner records from committed generation artifacts. Reconcile unresolved creations and
-    send what is pending until MLflow stops answering through the core run closeout shares.
-    Report local creation or lifecycle record errors after delivering independent records
-    in the selected scope.
+    """Save and send what ended generations owe MLflow, without selecting or training.
 
     :param Experiment experiment: Matching source experiment configuration.
-    :param str | None generation_id: Generation whose deliveries should be
-        retried, or ``None`` for every generation's retained deliveries.
-    :param DeliveryTally | None tally: Receives what the requests met, for a caller that words
-        the outcome; a fresh one when omitted.
+    :param str | None generation_id: Generation to deliver, or ``None`` for every generation.
+    :param DeliveryTally | None tally: Receives what the requests met, or ``None`` for a fresh
+        one.
     :raises ValueError: The generation name is unsafe, or a delivery record is malformed.
-    :raises TrackingSyncRefusedError: The config has no ``mlflow`` block, no deliveries
-        exist, the target or generation does not match the saved records, or a generation's
-        terminal lifecycle record is unreadable or malformed.
+    :raises TrackingSyncRefusedError: The config has no ``mlflow`` block, no deliveries exist,
+        the target does not match the saved records, or a local record is unreadable.
     :raises ArtifactRootConflictError: The tree records another owner or another format;
         nothing is written.
     :raises StudySchemaMismatchError: The ledger holds unsupported study state; nothing is written.
