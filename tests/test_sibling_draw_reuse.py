@@ -400,11 +400,15 @@ def test_fill_preview_counts_donors_outside_its_source(
 
 @pytest.mark.parametrize("sampler", ["random", "tpe"])
 def test_stopped_adoption_takes_the_siblings_continuation_of_an_interrupted_draw(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, sampler: Literal["random", "tpe"]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sampler: Literal["random", "tpe"],
 ) -> None:
     """An adoption stopped part-way keeps its rows; the next run takes the continuation, not a rerun."""
     stage = tmp_path / "stage"
     launches = tmp_path / "launches"
+    started = tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
@@ -414,6 +418,7 @@ def test_stopped_adoption_takes_the_siblings_continuation_of_an_interrupted_draw
             print("launch", file=log)
         stage = Path({str(stage)!r}).read_text()
         if stage == "interrupt":
+            {announce_start(started)}
             time.sleep(30)
         if stage == "fail":
             raise SystemExit(9)
@@ -431,9 +436,11 @@ def test_stopped_adoption_takes_the_siblings_continuation_of_an_interrupted_draw
     run_experiment(_config(tmp_path, trainer, phase))
     run_experiment(_config(tmp_path, trainer, phase, "acc"))
     stage.write_text("interrupt")
-    timed = two.model_copy(update={"timeout_seconds_per_phase": 3})
+    timed = two.model_copy(update={"timeout_seconds_per_phase": 600})
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
     with pytest.raises(PhaseTimeoutError, match="timed out via phase guard"):
         run_experiment(_config(tmp_path, trainer, timed))
+    assert killed_while_training(cut)
     stage.write_text("measure")
     run_experiment(_config(tmp_path, trainer, two, "acc"))
     stage.write_text("fail")
@@ -572,11 +579,12 @@ def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(
 
 
 def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A draw a sibling's deadline interrupted reruns from its checkpoint, unwarned, in its directory."""
     launches = tmp_path / "launches"
     slow = tmp_path / "slow"
+    started = tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
@@ -591,18 +599,21 @@ def test_returning_study_continues_a_siblings_interrupted_attempt_in_place(
         with Path({str(launches)!r}).open("a") as handle:
             print(args.x, start, file=handle)
         for done in range(start, 4):
-            if Path({str(slow)!r}).exists():
-                time.sleep(1)
             step.write_text(str(done + 1))
+            if Path({str(slow)!r}).exists():
+                {announce_start(started)}
+                time.sleep(30)
         Path(args.out).write_text(json.dumps({{"loss": args.x, "acc": 100 + args.x}}))
         """,
     )
     phase = _phase("grid", 1)
     run_experiment(_config(tmp_path, trainer, phase))
     slow.touch()
-    timed = phase.model_copy(update={"n_trials": 2, "timeout_seconds_per_phase": 2})
+    timed = phase.model_copy(update={"n_trials": 2, "timeout_seconds_per_phase": 600})
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
     with pytest.raises(PhaseTimeoutError):
         run_experiment(_config(tmp_path, trainer, timed, "acc"))
+    assert killed_while_training(cut)
     slow.unlink()
     interrupted = addressed_phase_study(_config(tmp_path, trainer, timed, "acc")).trials[1]
     target = _config(tmp_path, trainer, phase.model_copy(update={"n_trials": 2}))
@@ -937,10 +948,11 @@ def test_adopted_interrupted_trials_rerun_together(
 
 
 def test_an_accepted_partial_result_keeps_an_adopted_interrupted_trial_as_recorded(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An interrupted attempt an accepted partial result holds is not said to continue."""
     launches = tmp_path / "launches"
+    started = tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
@@ -949,14 +961,17 @@ def test_an_accepted_partial_result_keeps_an_adopted_interrupted_trial_as_record
         with Path({str(launches)!r}).open("a") as log:
             print("launch", file=log)
         if len(Path({str(launches)!r}).read_text().split()) == 3:
+            {announce_start(started)}
             time.sleep(30)
         Path(sys.argv[sys.argv.index("--out") + 1]).write_text('{{"loss": 1, "acc": 2}}')
         """,
     )
     phase = _phase("random", 3).model_copy(
-        update={"timeout_seconds_per_phase": 3, "allow_incomplete_on_timeout": True}
+        update={"timeout_seconds_per_phase": 600, "allow_incomplete_on_timeout": True}
     )
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=2, started=started)
     run_experiment(_config(tmp_path, trainer, phase))
+    assert killed_while_training(cut)
     changed = _config(tmp_path, trainer, phase, "acc")
     caplog.set_level(logging.INFO)
 
@@ -973,6 +988,7 @@ def test_an_accepted_partial_result_keeps_an_adopted_interrupted_trial_as_record
 @pytest.mark.parametrize("case", ["restart", "full-union", "interrupted-retry"])
 def test_partial_boundary_replays_past_an_unrelated_grid_retry(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     case: Literal["restart", "full-union", "interrupted-retry"],
 ) -> None:
@@ -984,9 +1000,10 @@ def test_partial_boundary_replays_past_an_unrelated_grid_retry(
     study takes B's retry only through the cohort's retry link, and launches nothing.
     """
     (tmp_path / "case").write_text(case)
+    started = tmp_path / "started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
-        """
+        f"""
         import argparse, json, time
         from pathlib import Path
 
@@ -1003,8 +1020,9 @@ def test_partial_boundary_replays_past_an_unrelated_grid_retry(
             print(args.out.parent, previous, file=starts)
         checkpoint.write_text(str(launch))
         if launch == 5:
+            {announce_start(started)}
             time.sleep(60)
-        data = {"loss": args.x, "acc": args.x}
+        data = {{"loss": args.x, "acc": args.x}}
         if launch == 1:
             del data["loss"]
         if launch in (2, 3):
@@ -1018,11 +1036,13 @@ def test_partial_boundary_replays_past_an_unrelated_grid_retry(
     target = original.model_copy(update={"n_trials": 5})
     returning = _config(tmp_path, trainer, target)
     donor = _config(
-        tmp_path, trainer, target.model_copy(update={"timeout_seconds_per_phase": 3}), "acc"
+        tmp_path, trainer, target.model_copy(update={"timeout_seconds_per_phase": 600}), "acc"
     )
     run_experiment(_config(tmp_path, trainer, original))
     run_experiment(_config(tmp_path, trainer, original.model_copy(update={"n_trials": 3}), "acc"))
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=4, started=started)
     assert run_experiment(donor)["p"].completion["finished_trials"] == 4
+    assert killed_while_training(cut)
     donor_rows = addressed_phase_study(donor).trials
     assert [row.user_attrs.get(RERUN_OF_ATTR) for row in donor_rows] == [None, None, None, 1, 2]
     cohort = [row.user_attrs[ATTEMPT_ID_ATTR] for row in donor_rows[:4]]
@@ -1096,12 +1116,13 @@ def test_partial_boundary_replays_past_an_unrelated_grid_retry(
 
 @pytest.mark.integration
 def test_a_raised_target_replaces_an_older_partial_decision(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Replay the accepted sibling target after the original study accepted a smaller one."""
+    original_started, donor_started = tmp_path / "original-started", tmp_path / "donor-started"
     trainer = write_trainer(
         tmp_path / "trainer.py",
-        """
+        f"""
         import argparse, json, time
         from pathlib import Path
 
@@ -1112,23 +1133,31 @@ def test_a_raised_target_replaces_an_older_partial_decision(
         count = Path(__file__).with_name("count")
         launch = int(count.read_text()) + 1 if count.exists() else 1
         count.write_text(str(launch))
+        if launch == 2:
+            {announce_start(original_started)}
+        if launch == 4:
+            {announce_start(donor_started)}
         if launch in (2, 4):
             time.sleep(60)
-        args.out.write_text(json.dumps({"loss": args.x, "acc": 100 + args.x}))
+        args.out.write_text(json.dumps({{"loss": args.x, "acc": 100 + args.x}}))
         """,
     )
     original = _phase("random", 3).model_copy(
-        update={"allow_incomplete_on_timeout": True, "timeout_seconds_per_phase": 3}
+        update={"allow_incomplete_on_timeout": True, "timeout_seconds_per_phase": 600}
     )
     target = original.model_copy(update={"n_trials": 4})
     donor = _config(tmp_path, trainer, target, "acc")
     returning = _config(
         tmp_path, trainer, target.model_copy(update={"timeout_seconds_per_phase": None})
     )
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=original_started)
     assert (
         run_experiment(_config(tmp_path, trainer, original))["p"].completion["finished_trials"] == 1
     )
+    assert killed_while_training(cut)
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=3, started=donor_started)
     assert run_experiment(donor)["p"].completion["finished_trials"] == 2
+    assert killed_while_training(cut)
     caplog.set_level(logging.INFO)
 
     run_experiment(returning, dry_run=True)
