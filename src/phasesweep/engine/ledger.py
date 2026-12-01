@@ -620,12 +620,11 @@ def _scan_ledger_format(storage: str | None) -> None:
     """
     if storage is None:
         return
-    versions: list[tuple[str, object, bool]] = []
     snapshot = _journal_snapshot_storage(storage, "the PhaseSweep format boundary")
     if snapshot is None:
         return
     try:
-        versions = [
+        versions: list[tuple[str, object, bool]] = [
             (
                 study.study_name,
                 study.user_attrs.get(STUDY_SCHEMA_ATTR),
