@@ -77,16 +77,10 @@ def _study_diagnostics(
 ) -> tuple[PhaseRefusal | None, tuple[int, ...]]:
     """Report the identity, target, failure policy or evidence refusal for a known study.
 
-    The checks run in the order of a run's preflight and phase start, and the target is judged
-    by the run's own preflight check
-    (:func:`~phasesweep.engine.study_policy._validate_recorded_adoption_target`).
-
     :param Experiment experiment: Current config.
     :param Phase phase: The phase the study belongs to.
     :param optuna.Study study: The study the phase addresses.
-    :return tuple[PhaseRefusal | None, tuple[int, ...]]: The refusal a run would
-        meet, and the finished trials whose directory is gone
-        (:func:`phasesweep.engine.evidence._selection_evidence`).
+    :return tuple[PhaseRefusal | None, tuple[int, ...]]: The refusal, and finished trials gone.
     """
     try:
         _verify_recorded_identity(study, experiment, phase)
@@ -120,16 +114,11 @@ def _pending_study_notices(
 ) -> dict[str, PhaseRefusal]:
     """Describe pending evidence reads and child studies that depend on a parent's next result.
 
-    Diagnostics for a historical fallback cannot refuse a run until the parent selects the
-    values that would send the child back to that study.
-
     :param Experiment experiment: Current config.
-    :param Mapping[str, Sequence[optuna.Study]] every: Every study of each phase, oldest first,
-        from the caller's one capture.
+    :param Mapping[str, Sequence[optuna.Study]] every: Every study of each phase, oldest first.
     :param Mapping[str, str] study_names: The study each phase addresses.
-    :param Mapping[str, tuple[str, ...]] unresolved: Parents that may change the displayed address.
-    :return dict[str, PhaseRefusal]: The notice, or the refusal of a study with the same
-        inherited values and another training identity or a malformed one, by phase name.
+    :param Mapping[str, tuple[str, ...]] unresolved: Parents that may change the address.
+    :return dict[str, PhaseRefusal]: The notice or study refusal, by phase name.
     """
     pending: dict[str, PhaseRefusal] = {}
     for phase in experiment.phases:
@@ -171,21 +160,11 @@ def _phase_refusals(
 ) -> tuple[dict[str, PhaseRefusal], dict[str, tuple[int, ...]]]:
     """Give the refusal a run would meet at each phase, in the study it would address.
 
-    A phase whose addressed study holds no rows yet and would re-read the kept evidence of its
-    other studies reports that, with the command that runs it (:mod:`phasesweep.engine.reread`).
-    Otherwise a phase's recorded failure policy is judged first, as a run's preflight does,
-    then a populated study is judged against its recorded identity, whose inherited values and
-    reading settings are the ones that address it, so only a change to what was trained
-    refuses, then its selection evidence (:func:`_study_diagnostics`). Invalid policy state is
-    reported for its phase alongside other refusals. It does not prevent status from reporting
-    trial counts and publication facts.
-
-    :param Experiment experiment: Current config, which decides whether a recorded abort is
-        retired.
-    :param Mapping[str, optuna.Study] studies: Addressed studies from the status read's capture.
-    :param Mapping[str, PhaseRefusal] pending: :func:`_pending_study_notices` from the same read.
-    :return tuple[dict[str, PhaseRefusal], dict[str, tuple[int, ...]]]: Notices and refusals by
-        phase name, and the finished trials whose directory is gone in each phase that has any.
+    :param Experiment experiment: Current config.
+    :param Mapping[str, optuna.Study] studies: Addressed studies by phase name.
+    :param Mapping[str, PhaseRefusal] pending: Pending notices by phase name.
+    :return tuple[dict[str, PhaseRefusal], dict[str, tuple[int, ...]]]: Refusals by phase, and
+        finished trials gone by phase.
     """
     refusals: dict[str, PhaseRefusal] = dict(pending)
     pruned: dict[str, tuple[int, ...]] = {}
@@ -206,10 +185,9 @@ def _point_children_at_refused_parents(
 ) -> dict[str, PhaseRefusal]:
     """Give a child waiting on a refused parent the parent's fix, not a run that would be refused.
 
-    :param Experiment experiment: Config whose phase order and inheritance are followed.
+    :param Experiment experiment: Current config.
     :param dict[str, PhaseRefusal] refusals: Refusals and notices by phase name.
-    :return dict[str, PhaseRefusal]: The same, each pending-parent notice of a child behind a
-        refused parent carrying that parent's operator step.
+    :return dict[str, PhaseRefusal]: The same, with child notices carrying the parent's step.
     """
     blockers: dict[str, PhaseRefusal] = {}
     resolved = dict(refusals)
@@ -232,12 +210,9 @@ def unpublished_winner_step(
 ) -> UnpublishedWinnerStep:
     """Give one publication remedy from a phase without a feasible winner, for an idle experiment.
 
-    A recorded abort or failure streak, or a study whose own config changed, is
-    :func:`inspect_status`' refusals to report.
-
-    :param Experiment experiment: Current config used to inspect durable phase policy.
-    :param Mapping[str, optuna.Study] studies: Addressed studies from the status read's capture.
-    :return UnpublishedWinnerStep: The recorded cause and remedy or the rerun instruction.
+    :param Experiment experiment: Current config.
+    :param Mapping[str, optuna.Study] studies: Addressed studies by phase name.
+    :return UnpublishedWinnerStep: The recorded cause and remedy, or the rerun instruction.
     """
     if not experiment.persistent:
         return UnpublishedWinnerStep(None, START_AGAIN_STEP)
