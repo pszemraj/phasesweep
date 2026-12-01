@@ -731,8 +731,6 @@ def _run_experiment_inner(
     recorded: RecordedStudies | None = None
     previews: list[PhasePreview] = []
     preview_context = ""
-    if run_deadline is None and not dry_run and experiment.timeout_seconds_per_run is not None:
-        run_deadline = time.monotonic() + experiment.timeout_seconds_per_run
 
     if dry_run:
         try:
