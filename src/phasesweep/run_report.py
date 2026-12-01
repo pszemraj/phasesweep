@@ -31,6 +31,7 @@ from phasesweep.runtime.terminal import (
     pack,
     paint,
     paint_word,
+    param_facts,
     param_text,
     plural,
     significant,
@@ -173,7 +174,7 @@ def winner_facts(winner: Winner, metric_name: str) -> tuple[list[str], list[str]
             f"INCOMPLETE {completion['finished_trials']}/{completion['requested_trials']} finished",
             f"timeout scope {completion['timeout_scope']}",
         ]
-    tail = [f"{key}={param_text(value)}" for key, value in winner.params.items()]
+    tail = param_facts(winner.params)
     group = winner.repeats
     if group is not None:
         spread = group["spread"]
@@ -221,7 +222,7 @@ def _configuration_tail(params: dict[str, object], repeat: tuple[str, object] | 
     :param tuple[str, object] | None repeat: Repeat key and value the trial runs, if any.
     :return list[str]: One ``key=value`` fact per param, then ``repeat key=value``.
     """
-    tail = [f"{key}={param_text(item)}" for key, item in params.items()]
+    tail = param_facts(params)
     if repeat is not None:
         tail.append(f"repeat {repeat[0]}={param_text(repeat[1])}")
     return tail

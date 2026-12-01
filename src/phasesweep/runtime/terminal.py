@@ -6,7 +6,7 @@ import os
 import shlex
 import textwrap
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
@@ -258,6 +258,15 @@ def param_text(value: object) -> str:
     :return str: Terminal text for the value.
     """
     return significant(value, 4) if isinstance(value, float) else str(value)
+
+
+def param_facts(params: Mapping[str, object]) -> list[str]:
+    """Spell each sampled param as ``key=value``, in the mapping's order.
+
+    :param Mapping[str, object] params: Param values by name.
+    :return list[str]: One fact per param, each value as :func:`param_text` formats it.
+    """
+    return [f"{key}={param_text(value)}" for key, value in params.items()]
 
 
 def pack(

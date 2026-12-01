@@ -29,7 +29,7 @@ from phasesweep.evidence.models import (
 )
 from phasesweep.formats import CONFOUND_SCHEMA_VERSION
 from phasesweep.runtime.json import finite_nonnegative, json_path
-from phasesweep.runtime.terminal import objective_text, param_text, plural
+from phasesweep.runtime.terminal import objective_text, param_facts, param_text, plural
 
 ConfoundVerdict = Literal["ok", "heterogeneous", "n/a"]
 """Outcome of one check; ``n/a`` means *not checked*, never *clean*."""
@@ -896,16 +896,7 @@ def _describe_survivorship(
     missing = detail["failed"]
     total = detail["ranked"] + detail["infeasible"] + missing
     entries = [
-        " ".join(
-            [
-                f"trial {number}",
-                *(
-                    f"{name}={param_text(value)}"
-                    for name, value in trial_params.get(number, {}).items()
-                ),
-                "failed",
-            ]
-        )
+        " ".join([f"trial {number}", *param_facts(trial_params.get(number, {})), "failed"])
         for number in detail["failed_trials"]
     ]
     return (

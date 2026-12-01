@@ -97,6 +97,7 @@ from phasesweep.runtime.json import JsonObject, float_or_none, json_map
 from phasesweep.runtime.terminal import (
     display_path,
     objective_text,
+    param_facts,
     param_text,
     plural,
 )
@@ -438,7 +439,7 @@ def _cost_advisory(
         # The params carry the cheaper cost, so the winner's one value says by how much.
         return (
             f"cost advisory: "
-            f"{' '.join(f'{name}={param_text(value)}' for name, value in cheapest.params.items())}"
+            f"{' '.join(param_facts(cheapest.params))}"
             " is cheaper than the "
             f"winner's {key}={param_text(winner.params[key])}, with a mean within one standard "
             f"error of the winner's (gap {objective_text(abs(cheapest.aggregate - winner.aggregate))}"

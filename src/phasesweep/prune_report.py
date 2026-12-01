@@ -25,7 +25,7 @@ from phasesweep.runtime.terminal import (
     INDENT,
     display_path,
     paint,
-    param_text,
+    param_facts,
     terminal_width,
     use_color,
     wrap,
@@ -96,9 +96,8 @@ def _render_prune_plan(
             for path, size in phase.leftovers
         ]
         for entry in phase.entries:
-            params = " ".join(f"{key}={param_text(value)}" for key, value in entry.params.items())
             shown: Path | None = entry.path
-            action, label = "delete", f"{entry.state} {params}".strip()
+            action, label = "delete", " ".join([entry.state, *param_facts(entry.params)]).strip()
             if entry.kept is not None:
                 action, label, shown = "keep", entry.kept, None
             rows.append((action, f"trial {entry.trial}", _size_text(entry.size), label, shown))
