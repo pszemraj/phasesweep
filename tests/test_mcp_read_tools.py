@@ -935,6 +935,37 @@ def test_recorded_cleanup_failure_stops_asking_for_recovery_once_recovery_is_con
     assert store.status_path(run_id).read_bytes() == stored_status
 
 
+@pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
+def test_a_stopped_run_awaiting_cleanup_recovery_gives_no_read_tool_live_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_tool: str
+) -> None:
+    """A runner that exited without a result snapshot, and whose cleanup marker keeps the run ``running``, reads as an unavailable snapshot in every run-scoped tool, with no live counts or winners."""
+    config, app, registry, store = side_effect_app(tmp_path)
+    handle = stage_dead_run(
+        store, "srv-stopped-marker", config, registry.get("srv").id, cleanup_uncertain=True
+    )
+    write_run_status(
+        store,
+        handle.run_id,
+        returncode=1,
+        error_class="RuntimeError",
+        cleanup_confirmed=False,
+        result_snapshot_state="failed",
+    )
+    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
+    observed = store.observe(handle)
+    assert (observed.state, observed.recovery_required) == ("running", True)
+
+    payload = _read_run_tool(app, read_tool, handle.run_id)
+
+    assert payload["result_source"] == "terminal_snapshot_unavailable"
+    if read_tool == "winners":
+        assert payload["winner_count"] == 0
+    else:
+        assert payload["phases"][0]["trial_data_available"] is False
+        assert payload["phases"][0]["winner_present"] is False
+
+
 @pytest.mark.parametrize("read_tool", ["status", "await_run"])
 def test_run_scoped_status_refreshes_state_when_snapshot_finishes(
     published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch, read_tool: str

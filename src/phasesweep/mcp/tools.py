@@ -870,6 +870,14 @@ class PhaseSweepMCP:
             # A live read may span the runner's final snapshot write. Once
             # durable, the frozen status and winners replace that live view together.
             snapshot, result_source = self._result_snapshot_view(experiment, handle, None, view)
+            if snapshot is None and (
+                self._runs.observe(handle, view=view).recovery_required
+                or not self._runs.runner_may_be_alive(handle, view=view)
+            ):
+                # No frozen result is available after the runner stopped or cleanup became
+                # uncertain, and nothing keeps the shared study this run's: discard the live view.
+                snapshot = capture_pre_generation_result_snapshot(experiment)
+                result_source = "terminal_snapshot_unavailable"
         if snapshot is not None:
             status = self._snapshot_status_payload(target_id, snapshot, result_source=result_source)
             winners = snapshot.winners
@@ -1059,22 +1067,9 @@ class PhaseSweepMCP:
         """
         # Config drift and visibility below compare against the reread catalog.
         self._serving_registry()
-        target_id, experiment, status, winner_views, handle, view, result_source = (
+        target_id, _experiment, status, winner_views, handle, view, result_source = (
             self._read_result_target(run_id)
         )
-        if result_source == "current_shared_study" and (
-            self._runs.observe(handle, view=view).recovery_required
-            or not self._runs.runner_may_be_alive(handle, view=view)
-        ):
-            assert experiment is not None
-            # No frozen result is available after the runner stopped or
-            # cleanup became uncertain. Discard the earlier mutable winner view.
-            unavailable = capture_pre_generation_result_snapshot(experiment)
-            status = self._snapshot_status_payload(
-                target_id, unavailable, result_source="terminal_snapshot_unavailable"
-            )
-            winner_views = []
-            result_source = "terminal_snapshot_unavailable"
         publication_integrity = status.publication_integrity
         visible_params = self._effective_visible_params(target_id, handle)
         result = winners_payload(
