@@ -464,7 +464,7 @@ def test_resampling_a_parent_fixed_key_is_valid() -> None:
         ]
     )
 
-    assert experiment.sampled_locked_keys("child") == frozenset()
+    assert "lr" in experiment.phases[1].search_space
 
 
 @pytest.mark.parametrize(

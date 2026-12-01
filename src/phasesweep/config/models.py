@@ -1199,24 +1199,6 @@ class Experiment(_Frozen):
             if reached:
                 yield index, phase
 
-    def sampled_locked_keys(self, phase_name: str) -> frozenset[str]:
-        """Return the inherited keys a phase may not search.
-
-        A key is locked when any inherited origin sampled it; a key every
-        inherited origin only fixed may be searched.
-
-        :param str phase_name: Name of a phase of this experiment.
-        :raises KeyError: ``phase_name`` names no phase.
-        :return frozenset[str]: Override keys that an inherited phase sampled.
-        """
-        origins_by_phase: dict[str, dict[str, str]] = {}
-        for phase in self.phases:
-            inherited = _inherited_origins(phase, origins_by_phase)
-            if phase.name == phase_name:
-                return frozenset(_sampled_locked_origins(inherited))
-            origins_by_phase[phase.name] = _resolved_origins(phase, inherited)
-        raise KeyError(phase_name)
-
     @field_validator("storage")
     @classmethod
     def _storage_is_local(cls, value: str | None, info: ValidationInfo) -> str | None:

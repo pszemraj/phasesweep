@@ -898,38 +898,6 @@ def test_transitive_inherited_search_key_cannot_be_resampled() -> None:
         )
 
 
-def test_runtime_refuses_sampling_an_inherited_winner_key() -> None:
-    """The runtime keeps malformed or stale configs from replacing inherited winners."""
-    from phasesweep.engine.phase import _composed_overrides
-    from phasesweep.engine.state import Winner
-
-    experiment = make_experiment(
-        trial_command="echo {overrides}",
-        phases=[
-            Phase(
-                name="base",
-                n_trials=1,
-                search_space={"depth": CategoricalParam(type="categorical", choices=[8, 16])},
-            ),
-            Phase(name="child", n_trials=1, inherits=["base"]),
-        ],
-    )
-    stale_child = experiment.phases[1].model_copy(update={"search_space": {"depth": object()}})
-    inherited = {
-        "base": Winner(
-            trial_number=0,
-            params={"depth": 8},
-            effective_overrides={"depth": 8},
-            metric=1.0,
-        )
-    }
-
-    with pytest.raises(
-        ValueError, match="re-samples inherited winner key.*that an ancestor sampled"
-    ):
-        _composed_overrides(experiment, stale_child, {"depth": 16}, inherited)
-
-
 def test_runtime_allows_resampling_a_key_the_parent_only_fixed() -> None:
     """A sampled value replaces an inherited value the parent only fixed."""
     from phasesweep.engine.phase import _composed_overrides
@@ -956,7 +924,7 @@ def test_runtime_allows_resampling_a_key_the_parent_only_fixed() -> None:
         )
     }
 
-    composed = _composed_overrides(experiment, experiment.phases[1], {"epochs": 4}, inherited)
+    composed = _composed_overrides(experiment.phases[1], {"epochs": 4}, inherited)
 
     assert composed == {"epochs": 4}
 
@@ -981,9 +949,7 @@ def test_grandparent_sampled_then_parent_fixed_key_may_be_searched() -> None:
         ]
     )
 
-    assert experiment.sampled_locked_keys("pin") == {"n_layers"}
-    assert experiment.sampled_locked_keys("reg") == frozenset()
-    assert experiment.sampled_locked_keys("final") == {"n_layers"}
+    assert "n_layers" in experiment.phases[2].search_space
 
 
 def test_diamond_after_resample_requires_explicit_fix() -> None:
@@ -1003,12 +969,4 @@ def test_diamond_after_resample_requires_explicit_fix() -> None:
     fixed_join = join.model_copy(update={"fixed_overrides": {"epochs": 3}})
     experiment = make_experiment(phases=[base, resampled, fixed_join])
 
-    assert experiment.sampled_locked_keys("join") == {"epochs"}
-    assert experiment.sampled_locked_keys("resampled") == frozenset()
-
-
-def test_sampled_locked_keys_rejects_an_unknown_phase() -> None:
-    experiment = make_experiment()
-
-    with pytest.raises(KeyError):
-        experiment.sampled_locked_keys("missing")
+    assert experiment.phases[2].fixed_overrides == {"epochs": 3}

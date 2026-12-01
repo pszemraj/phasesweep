@@ -559,7 +559,7 @@ def _preview_phase(
             phase.n_trials,
         )
         if study is None or resume is None or (recorded is not None and recorded.running):
-            winner = _placeholder_winner(experiment, phase, inherited_winners)
+            winner = _placeholder_winner(phase, inherited_winners)
         else:
             winner = _replay_met_target(
                 experiment, phase, inherited_winners, study, resume, verify_evidence=False
@@ -771,7 +771,7 @@ def _preview_adoption(
             else f"target met ({finished} of {phase.n_trials} trials recorded)",
             "re-read" if placeholder else "recorded",
         )
-        winner = _placeholder_winner(experiment, phase, inherited_winners)
+        winner = _placeholder_winner(phase, inherited_winners)
         return PhasePreview(winner=winner, launches=0, reruns=0)
     if low > 0:
         if phase.inherits or recorded.study is None:
@@ -837,7 +837,7 @@ def replay_study_names(
             samples = _placeholder_values_for(phase.search_space)
             samples.update({key: observed[key] for key in samples.keys() & observed.keys()})
             winners[phase.name] = _placeholder_winner(
-                experiment, phase, inherited_winners, sampled_params=samples
+                phase, inherited_winners, sampled_params=samples
             )
             missing[phase.name] = missing_values | (phase.search_space.keys() - observed.keys())
         if stand_ins:
@@ -945,7 +945,6 @@ def _replayed_phase_preview(
 
 
 def _placeholder_winner(
-    experiment: Experiment,
     phase: Phase,
     inherited_winners: dict[str, Winner],
     *,
@@ -956,7 +955,6 @@ def _placeholder_winner(
     Carry inherited overrides, omit the repeat key, and mark searched or inherited
     stand-in keys unless fixed overrides replace them.
 
-    :param Experiment experiment: Experiment defining the phase graph.
     :param Phase phase: Phase needing a placeholder.
     :param dict[str, Winner] inherited_winners: Winners from earlier phases.
     :param JsonObject | None sampled_params: Preview samples, or None for low bounds and first choices.
@@ -967,7 +965,7 @@ def _placeholder_winner(
         if sampled_params is None
         else {name: value for name, value in sampled_params.items() if name in phase.search_space}
     )
-    effective = _winner_overrides(experiment, phase, placeholder_params, inherited_winners)
+    effective = _winner_overrides(phase, placeholder_params, inherited_winners)
     carried = _inherited_placeholder_keys(phase, inherited_winners)
     stand_ins = set(placeholder_params).union(*carried.values())
     return Winner(
@@ -1005,7 +1003,7 @@ def _preview_trial_command(
     """
     sample_trial = open_preview_study(experiment, phase).ask()
     sampled = _suggest_all(sample_trial, phase)
-    overrides = _composed_overrides(experiment, phase, sampled, inherited_winners)
+    overrides = _composed_overrides(phase, sampled, inherited_winners)
     preview_dir = _phase_dir(experiment, phase.name) / "trial_dryrun"
     cmd = render_command(
         experiment.trial_command,
@@ -1029,7 +1027,6 @@ def _preview_trial_command(
     log.info("DRY RUN example command%s:\n  %s", note, cmd)
 
     return _placeholder_winner(
-        experiment,
         phase,
         inherited_winners,
         sampled_params=sampled,

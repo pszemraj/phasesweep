@@ -137,9 +137,7 @@ def _stand_ins(experiment: Experiment, phase: Phase) -> dict[str, Winner]:
     winners: dict[str, Winner] = {}
     for parent_name in phase.inherits:
         parent = next(item for item in experiment.phases if item.name == parent_name)
-        winners[parent_name] = _placeholder_winner(
-            experiment, parent, _stand_ins(experiment, parent)
-        )
+        winners[parent_name] = _placeholder_winner(parent, _stand_ins(experiment, parent))
     return winners
 
 

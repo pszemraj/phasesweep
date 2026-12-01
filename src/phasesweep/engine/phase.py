@@ -312,31 +312,22 @@ class CsvSnapshotThrottle:
 
 
 def _composed_overrides(
-    experiment: Experiment,
     phase: Phase,
     sampled: JsonObject,
     inherited_winners: dict[str, Winner],
 ) -> JsonObject:
     """Merge inherited winners, fixed overrides, and sampled params.
 
-    :param Experiment experiment: The experiment whose phase graph says which
-        inherited keys an ancestor sampled.
+    A sampled value replaces an inherited fixed one, and a repeat value replaces any inherited
+    one. A search space never holds a key an ancestor sampled: the config's phase-graph check
+    refuses it at load, so no sampled value replaces an inherited winner's.
+
     :param Phase phase: The phase whose ``fixed_overrides`` and inheritance list apply.
     :param JsonObject sampled: Values Optuna suggested for this trial.
     :param dict[str, Winner] inherited_winners: Parent-phase winners supplying
         the lowest-priority override layer.
-    :raises ValueError: If the sampled parameters try to replace a value that
-        an ancestor phase sampled. A sampled value replaces an inherited fixed
-        one, and a repeat value replaces any inherited one.
     :return JsonObject: Fully composed overrides for the trainer command.
     """
-    repeat_keys = set() if phase.repeats is None else {phase.repeats.key}
-    resampled = experiment.sampled_locked_keys(phase.name) & (set(sampled) - repeat_keys)
-    if resampled:
-        raise ValueError(
-            f"Phase {phase.name!r} re-samples inherited winner key(s) {sorted(resampled)} "
-            "that an ancestor sampled."
-        )
     out = _inherited_override_payload(phase, inherited_winners)
     out.update(phase.fixed_overrides)
     out.update(sampled)
@@ -344,7 +335,6 @@ def _composed_overrides(
 
 
 def _winner_overrides(
-    experiment: Experiment,
     phase: Phase,
     params: JsonObject,
     inherited_winners: dict[str, Winner],
@@ -355,14 +345,13 @@ def _winner_overrides(
     so no single value of that key, and no inherited value it replaced, describes
     the winner; children never inherit it.
 
-    :param Experiment experiment: The experiment owning the phase graph.
     :param Phase phase: The phase whose winner is composed.
     :param JsonObject params: The winner's params, without the repeat key.
     :param dict[str, Winner] inherited_winners: Parent-phase winners.
     :return JsonObject: Composed overrides without the repeat key.
     """
     sampled = {key: params[key] for key in phase.search_space if key in params}
-    effective = _composed_overrides(experiment, phase, sampled, inherited_winners)
+    effective = _composed_overrides(phase, sampled, inherited_winners)
     if phase.repeats is not None:
         effective.pop(phase.repeats.key, None)
     return effective
@@ -942,7 +931,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     _refuse_launch_during_shutdown()
 
     sampled = _suggest_all(trial, phase)
-    overrides = _composed_overrides(experiment, phase, sampled, run.inherited_winners)
+    overrides = _composed_overrides(phase, sampled, run.inherited_winners)
 
     attempt_id = uuid4().hex
     try:
@@ -1944,7 +1933,7 @@ def _select_phase_winner(
         _warn_environment_drift(
             experiment, phase.name, selected.trainer_env_digest, selected.trainer_env
         )
-    effective = _winner_overrides(experiment, phase, selected.params, inherited_winners)
+    effective = _winner_overrides(phase, selected.params, inherited_winners)
     return Winner(
         trial_number=selected.trial_number,
         params=selected.params,
