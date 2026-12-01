@@ -88,13 +88,11 @@ log = logging.getLogger(__name__)
 
 
 def extractor_config_fingerprint(cfg: ObjectiveExtractor) -> str:
-    """Hash the extractor configuration and applicable evaluation revision.
-
-    A tracker's read controls bound how long the read waits, not what it reads, so they stay out.
+    """Hash the extractor configuration, without its tracker read controls.
 
     :param ObjectiveExtractor cfg: Concrete extractor config to fingerprint.
-    :return str: Hex SHA-256 of the canonical configuration without its tracker read controls
-        and, for log-regex, its evaluation revision.
+    :return str: Hex SHA-256 of the canonical configuration, with the log-regex evaluation
+        revision for a log-regex extractor.
     """
     payload = cfg.model_dump(mode="json", exclude=set(TRACKER_READ_CONTROLS))
     if isinstance(cfg, LogRegexExtractor):
@@ -226,14 +224,10 @@ def resolve_evidence_file(
 def _require_before_next_launch(
     ctx: TrialContext, relative: str, target: Path, *, tree_sha256: str | None = None
 ) -> None:
-    """Refuse a shared file or tree that is no longer as this attempt left it.
+    """Refuse a shared file or tree that the next launch in the directory did not stamp as it is now.
 
-    The first later launch in the trial's directory stamped every path its readers and gates
-    read before its trainer started. A path that still resolves where it did then, to a file
-    with the same stamp or a tree with the same digest, holds what this attempt left. Identity
-    decides, not time: a filesystem with one-second timestamps dates a change made within the
-    later launch's second before that launch. A path that launch did not stamp, because its
-    reading settings did not read it, cannot be attributed and is refused.
+    Stamps decide rather than times, since a one-second filesystem clock can date a change
+    made just after that launch before it.
 
     :param TrialContext ctx: Attempt being read, with the next launch's baseline.
     :param str relative: Configured trial-relative path.
@@ -281,17 +275,8 @@ def _require_before_next_launch(
 def _written_before_launch(ctx: TrialContext, relative: str, target: Path) -> bool:
     """Say whether a value file an attempt reads was written by an earlier attempt of its trial.
 
-    Only the trial's own attempts write in its directory, so a value file there is the trial's
-    result whichever of them wrote it; the answer only decides what the trial discloses, and
-    what a read that finds no value there implies.
-    A recorded file is this attempt's when its size or modification time changes, or when its
-    change time changes while its hard-link count stays the same. This compares the file to
-    its own earlier stamp and covers copies that preserve modification time.
-    A file at a target that held none at launch was created during the attempt. Every other
-    target, such as one reached through a retargeted link or one the baseline could not
-    inspect, is this attempt's when its modification time is after the baseline write, or its
-    change time is at or after that write. A write can share the baseline's clock tick. This
-    comparison assumes the trial and attempt directories share a clock.
+    A stamped file is compared with its stamp; any other target with the baseline file's
+    write time, which assumes the trial and attempt directories share a clock.
 
     :param TrialContext ctx: Attempt whose launch baseline identifies earlier writes.
     :param str relative: Configured trial-relative path.
@@ -444,31 +429,18 @@ class DeadlineExceededError(ExtractorError):
 
 
 class EvidenceUnreadableError(ExtractorError):
-    """Raised when the tracker gave no answer about the trial's remote evidence.
-
-    An outage, rejected credentials, a missing SDK or a failed reader worker says nothing
-    about the trial, so its finished training waits for a later read instead of failing.
-    """
+    """The tracker gave no answer about the trial's evidence; the trial waits for a later read."""
 
 
 class NothingToScoreError(ExtractorError):
-    """Raised when an attempt in a directory an earlier attempt used left nothing to score there.
-
-    The trainer exited 0, but the value file is missing, or an earlier attempt of the trial
-    wrote it and it does not parse, or the attempt's own captured stream has no match, or at
-    the deadline its W&B run and its trial's earlier runs leave no result to score. Such an
-    attempt can never succeed in that directory, which says nothing about the
-    configuration, so it is owed a rerun in a fresh directory instead of failing.
-    """
+    """An attempt in a reused directory left nothing to score there; it is owed a fresh directory."""
 
 
 def _read_failure(ctx: TrialContext, relative: str, exc: BaseException) -> type[ExtractorError]:
     """Choose the extractor error for a value file that gave no value.
 
-    A missing file, or one an earlier attempt of the trial wrote that is not valid UTF-8 or
-    JSON, leaves nothing to score in a reused directory. A file that parses is evidence: a
-    missing key or a non-number in it fails the trial as in a fresh directory, where a
-    corrected reading setting can still re-read it, and so does a refused location.
+    In a reused directory a missing file, or an unparsed one an earlier attempt wrote, leaves
+    nothing to score; anything else fails the trial.
 
     :param TrialContext ctx: The attempt being read.
     :param str relative: Configured trial-relative path of the file.
@@ -507,12 +479,9 @@ def _trial_json_read_errors(
     :param Path target: Trial-relative file being read.
     :param str noun: ``JSON`` or ``JSON envelope`` diagnostic label.
     :param str trainer_step: What the trainer must do for the file to exist, a clause without
-        a final period that follows a missing-file diagnostic in parentheses, since a trainer
-        that exits 0 without it fails here. The path ends the diagnostic's own words, so no
-        punctuation sticks to it when a reader copies it.
+        a final period, put in parentheses after a missing-file diagnostic.
     :raises ExtractorError: The file is missing, unreadable, malformed, or outside the
-        attempt; the last carries the refusal's own text as the trial's failure reason. It is
-        a :class:`NothingToScoreError` when :func:`_read_failure` says so.
+        attempt; a :class:`NothingToScoreError` when :func:`_read_failure` says so.
     :return Iterator[None]: Context covering the read and parse of the same bytes.
     """
     try:
@@ -655,22 +624,15 @@ def _extract_json_envelope(
     cfg: JsonEnvelopeExtractor,
     provenance: JsonObject | None = None,
 ) -> float:
-    """Validate and extract an attempt-bound JSON result envelope.
-
-    The envelope names the attempt that wrote it: this one, or an earlier attempt that
-    trained in the trial's directory, whose envelope is the trial's result and is listed in
-    ``ctx.earlier_files``. A missing envelope in a reused directory leaves nothing to score,
-    and so does one that does not parse when its stamps show an earlier attempt wrote it
-    (:func:`_written_before_launch`), as for a JSON file.
+    """Validate and extract the result envelope of this attempt or an earlier one of its trial.
 
     :param TrialContext ctx: Current trial identity and resolved-overrides digest.
     :param JsonEnvelopeExtractor cfg: Expected objective and evaluation policy.
-    :param JsonObject | None provenance: Optional sink that receives the
-        frozen evidence ``source`` payload — envelope digest plus the
-        validated evaluation metadata — on success.
-    :raises ExtractorError: If the envelope is missing, resolves outside the attempt
-        directory, is malformed, or belongs to an attempt that is not this trial's.
-    :return float: Validated objective value from the envelope.
+    :param JsonObject | None provenance: Optional sink for the envelope's digest and
+        validated evaluation metadata.
+    :raises ExtractorError: The envelope is missing, outside the attempt, malformed, or not
+        this trial's.
+    :return float: The objective value.
     """
     path = ctx.managed_envelope_path or cfg.path
     target = trial_file(ctx.trial_dir, ctx.attempt_dir, path, check="none")
@@ -799,22 +761,16 @@ def _extract_log_regex(
     cfg: LogRegexExtractor,
     provenance: JsonObject | None = None,
 ) -> float:
-    """Select a numeric regex match and digest the complete log file.
+    """Select a numeric regex match from a log, digesting the whole file.
 
-    A trainer log kept across a trial's attempts is the trial's log, so every line counts,
-    whichever attempt wrote it. First selection
-    stops matching after its first numeric hit but continues reading for the digest.
-    Warn when a numeric result leaves unparseable captures behind.
-    Provenance includes the selected 1-based line and numeric match count.
-
-    :param TrialContext ctx: Trial identity; the log is read from its ``trial_dir``, or its
-        ``attempt_dir`` for a captured stream.
+    :param TrialContext ctx: The attempt being read.
     :param LogRegexExtractor cfg: Log path, named value group, and first/last/min/max selector.
-    :param JsonObject | None provenance: Optional source-evidence sink.
-    :raises ExtractorError: The log is missing, outside the attempt, unreadable, changed after
-        a later launch, has no numeric match, has a non-finite match under ``min`` or ``max``,
-        or a line eligible for matching is invalid UTF-8; a :class:`NothingToScoreError` for a
-        missing log or a captured stream with no match in a reused directory.
+    :param JsonObject | None provenance: Optional sink for the digest, selected 1-based line
+        and numeric match count.
+    :raises ExtractorError: The log is missing, outside the attempt, unreadable, stale, has
+        no numeric match, has a non-finite match under ``min`` or ``max``, or a searched line
+        is invalid UTF-8; a :class:`NothingToScoreError` for a missing log or a captured
+        stream with no match in a reused directory.
     :return float: Selected match value.
     """
     try:
@@ -957,10 +913,6 @@ def _earlier_wandb_runs(ctx: TrialContext) -> list[WandbRunAddress]:
 def _capture_wandb(ctx: TrialContext, *, deadline: float | None) -> JsonObject:
     """Share one W&B capture or capture failure between the attempt's consumers.
 
-    The attempt's own run is the capture's identity. A rerun's capture is assembled from that
-    run and the runs of its trial's earlier attempts (:func:`poll_wandb_summary`); one an
-    earlier run scored lists that run in ``ctx.earlier_files``.
-
     :param TrialContext ctx: Trial identity, the phase's W&B query and the shared capture.
     :param float | None deadline: Absolute monotonic deadline, also bounded by the source timeout.
     :raises DeadlineExceededError: The execution deadline prevents capture, or cut short the
@@ -1027,10 +979,8 @@ def _capture_wandb(ctx: TrialContext, *, deadline: float | None) -> JsonObject:
                 )
         except (WandbPollTimeout, WandbRunMissingError) as exc:
             unanswered = isinstance(exc, WandbPollTimeout) and not exc.reached
-            # The worker stops polling a reserve before its deadline so that its report arrives
-            # in time, so the clock is usually still short of that deadline here. A poll that
-            # ended before the evidence was complete while the execution deadline was the
-            # binding limit was cut short by it, whether or not the clock has passed it.
+            # The worker stops a reserve before its deadline, so the clock need not have passed
+            # it for a binding execution deadline to have cut the poll short.
             error: type[ExtractorError] = (
                 DeadlineExceededError
                 if capped
@@ -1112,10 +1062,7 @@ def _extract_wandb(
     *,
     deadline: float | None = None,
 ) -> float:
-    """Read one finite numeric key from the shared finished W&B capture.
-
-    Objective provenance includes the source and remote capture; its advisory
-    evaluation position remains unset until locate_objective_position runs.
+    """Read one numeric key from the shared finished W&B capture.
 
     :param TrialContext ctx: Attempt whose shared capture supplies the value.
     :param WandbExtractor cfg: Remote target and exact summary key.
@@ -1150,11 +1097,7 @@ def locate_objective_position(
     *,
     deadline: float | None = None,
 ) -> None:
-    """Add an advisory W&B evaluation position after the objective is accepted.
-
-    Failed or expired history reads leave the position unset and retain the
-    accepted objective. Only W&B needs this lookup: envelope and MLflow objectives
-    record their position at extraction, and json and log_regex record none.
+    """Add an accepted W&B objective's evaluation position, left unset when history gives none.
 
     :param TrialContext ctx: Accepted attempt.
     :param ObjectiveExtractor cfg: Objective extractor.
@@ -1230,21 +1173,15 @@ def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[Ru
 
 
 def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCapture:
-    """Read each native history once, after verifying the exact bound run.
-
-    A resumed trial's histories include its earlier attempts' runs, so every selector reads
-    the trial's whole history.
+    """Read the trial's native MLflow histories once, after verifying the bound run.
 
     :param TrialContext ctx: Attempt and configured capture contract.
     :param float | None deadline: Existing execution deadline.
     :return MlflowCapture: Shared frozen evidence.
     :raises DeadlineExceededError: The execution deadline stopped the capture.
-    :raises EvidenceUnreadableError: MLflow gave no answer: it was unreachable, refused
-        access, lacked its SDK, timed out, or the reader's outcome is unknown.
-    :raises MlflowObjectiveMissingError: A finished managed first attempt lacks the objective metric.
-    :raises NothingToScoreError: A retry in a reused directory omitted the objective and either
-        logged other trainer metrics or has no earlier selected point, or bound no run while no
-        earlier attempt bound one.
+    :raises EvidenceUnreadableError: MLflow gave no answer.
+    :raises MlflowObjectiveMissingError: A finished managed first attempt lacks the objective.
+    :raises NothingToScoreError: A retry in a reused directory left no objective to select.
     :raises ExtractorError: Binding or remote evidence cannot be accepted.
     """
     from phasesweep.evidence.mlflow import validate_capture
@@ -1376,18 +1313,15 @@ def run_extractor(
     deadline: float | None = None,
     provenance: JsonObject | None = None,
 ) -> float:
-    """Extract a trial value and optionally retain its exact source evidence.
-
-    An expired deadline prevents even local reads; remote polling also receives
-    the remaining execution deadline.
+    """Extract a trial value and optionally record its source evidence.
 
     :param TrialContext ctx: Trial identity, outputs, and shared remote captures.
     :param ObjectiveExtractor cfg: Configured extractor.
-    :param float | None deadline: Absolute monotonic phase/run deadline.
-    :param JsonObject | None provenance: Optional sink for the evidence schema,
-        extractor kind/fingerprint, file digest or remote capture, and capture timestamp.
-    :raises ExtractorError: The kind is unregistered or extraction fails.
-    :return float: Extracted numeric value.
+    :param float | None deadline: Absolute monotonic phase/run deadline; once past, nothing
+        is read.
+    :param JsonObject | None provenance: Optional sink for the provenance record.
+    :raises ExtractorError: Extraction failed.
+    :return float: Extracted numeric value, possibly non-finite.
     """
     if provenance is not None:
         provenance.clear()
