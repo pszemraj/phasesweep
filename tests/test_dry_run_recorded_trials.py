@@ -55,6 +55,7 @@ from phasesweep.engine.study_policy import _record_reruns
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.models import JsonExtractor
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     addressed_phase_study,
@@ -912,9 +913,9 @@ def test_dry_run_reads_the_journal_once_however_many_phases_there_are(
 ) -> None:
     """Every phase's study comes from one capture of the ledger, so the counts and the checks agree."""
     reads: list[Path] = []
-    real_capture = ledger_module._capture_journal
+    real_capture = ledger_module._read_journal
 
-    def counting_capture(path: Path) -> bytes | None:
+    def counting_capture(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
         reads.append(path)
         return real_capture(path)
 
@@ -924,9 +925,9 @@ def test_dry_run_reads_the_journal_once_however_many_phases_there_are(
         for phase in phases:
             _record(experiment, phase.name, _STATE.FAIL, target=2)
         reads.clear()
-        monkeypatch.setattr(ledger_module, "_capture_journal", counting_capture)
+        monkeypatch.setattr(ledger_module, "_read_journal", counting_capture)
         run_experiment(experiment, dry_run=True)
-        monkeypatch.setattr(ledger_module, "_capture_journal", real_capture)
+        monkeypatch.setattr(ledger_module, "_read_journal", real_capture)
         return len(reads)
 
     one = captures(tmp_path / "one", _phase("a", 2))

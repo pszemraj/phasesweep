@@ -1329,7 +1329,7 @@ def test_status_refuses_an_unreadable_journal_storage_at_format_boundary(tmp_pat
 
     assert result.returncode == 1
     assert str(ledger) in result.stderr
-    assert "format boundary" in result.stderr
+    assert "holds a malformed record" in result.stderr
 
 
 def test_show_winners_renders_historical_annotations_on_config_drift(tmp_path: Path) -> None:

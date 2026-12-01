@@ -626,7 +626,7 @@ WRAP_CASES = (
         trigger=_validate_damaged("current-journal", garbage),
         raised=StudyStorageUnavailableError,
         action=OperatorAction.RESTORE_LEDGER,
-        message="could not be completely read while checking for the PhaseSweep format boundary.",
+        message="holds a malformed record that other records follow.",
     ),
     RoutingCase(
         # recover-run reaps through the same read, so the ledger comes back first.

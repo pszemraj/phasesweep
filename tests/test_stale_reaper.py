@@ -173,10 +173,7 @@ def _claimed_over(
     validated = engine_ledger.validate_ledger(experiment)
     return engine_ledger.ClaimedLedger(
         experiment=experiment,
-        experiment_name=validated.experiment_name,
         storage_url=validated.storage_url,
-        backend=validated.backend,
-        ledger_path=validated.ledger_path,
         artifact_root=validated.artifact_root,
         binding_state="bound",
         format_scan_failure=None,
@@ -1379,14 +1376,14 @@ def test_registry_retains_attempt_when_live_journal_loses_snapshotted_trial(
     )
     create_study_only = ledger.read_bytes().splitlines(keepends=True)[0]
     entry_before = entry_path.read_bytes()
-    real_snapshot = engine_ledger._load_journal_study_snapshot
+    real_snapshot = engine_ledger._load_snapshot_study
 
-    def snapshot_then_truncate(storage_url: str, study_name: str):
-        snapshot = real_snapshot(storage_url, study_name)
+    def snapshot_then_truncate(storage: optuna.storages.BaseStorage, study_name: str):
+        snapshot = real_snapshot(storage, study_name)
         ledger.write_bytes(create_study_only)
         return snapshot
 
-    monkeypatch.setattr(engine_ledger, "_load_journal_study_snapshot", snapshot_then_truncate)
+    monkeypatch.setattr(engine_ledger, "_load_snapshot_study", snapshot_then_truncate)
 
     _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
 

@@ -389,14 +389,14 @@ def test_phase_reads_capture_trial_data_once_whatever_the_phase_count(
     mark_current_format(experiment, *studies)
     for study in studies:
         study.tell(study.ask(), 0.5)
-    real_capture = engine_ledger._capture_journal
+    real_capture = engine_ledger._read_journal
     captures: list[Path] = []
 
-    def counted_capture(path: Path) -> bytes | None:
+    def counted_capture(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
         captures.append(path)
         return real_capture(path)
 
-    monkeypatch.setattr(engine_ledger, "_capture_journal", counted_capture)
+    monkeypatch.setattr(engine_ledger, "_read_journal", counted_capture)
 
     if reader == "status":
         counts = [phase["trials"] for phase in read_status(experiment)["phases"]]

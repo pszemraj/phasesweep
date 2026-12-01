@@ -39,6 +39,7 @@ from phasesweep.engine.ledger import (
     open_phase_study,
     open_registry_study,
     repair_incomplete_journal_record,
+    resolved_ledger_path,
     validate_ledger,
 )
 from phasesweep.engine.locking import _experiment_lock
@@ -315,14 +316,13 @@ def test_float_schema_is_refused_by_live_and_snapshot_checks(tmp_path: Path) -> 
     study = optuna.create_study(study_name="t::p", storage=_resolve_storage(storage))
     study.set_user_attr(STUDY_SCHEMA_ATTR, float(STUDY_SCHEMA_VERSION))
     study.ask()
-    trials = study.get_trials(deepcopy=False)
     before = tree_snapshot(tmp_path)
 
     with pytest.raises(StudySchemaMismatchError, match=r"t::p.*Affected trial numbers: \[0\]"):
         _initialize_study_schema(study)
     uses = rf"t::p. uses format {float(STUDY_SCHEMA_VERSION)}"
     with pytest.raises(StudySchemaMismatchError, match=uses):
-        engine_ledger._check_study_schema(study, trials)
+        engine_ledger._load_snapshot_study(study._storage, "t::p")
     with pytest.raises(StudySchemaMismatchError, match=uses):
         engine_ledger._scan_ledger_format(storage)
 
@@ -369,8 +369,7 @@ def test_validate_ledger_on_a_fresh_root_creates_nothing(tmp_path: Path) -> None
     ledger = validate_ledger(experiment)
 
     assert ledger.binding_state == "unbound"
-    assert ledger.backend == "journal"
-    assert ledger.experiment_name == experiment.experiment
+    assert ledger.storage_url == experiment.resolved_storage
     assert ledger.artifact_root == str(_experiment_dir(experiment).resolve())
     assert not ledger_path.exists()
     assert not ledger_path.parent.exists()
@@ -395,8 +394,7 @@ def test_claim_ledger_creates_ledger_parent_but_validate_does_not(tmp_path: Path
 
     ledger = validate_ledger(experiment)
 
-    assert ledger.backend == "journal"
-    assert ledger.ledger_path == ledger_file
+    assert resolved_ledger_path(experiment) == ledger_file
     assert not missing.exists()
 
     claimed = claim_ledger(ledger)
@@ -445,30 +443,6 @@ def test_unwritable_ledger_directory_fails_before_the_tree_is_bound(
     assert type(refused.value) is PhaseSweepError
     assert refused.value.action is OperatorAction.RESTORE_TREE
     assert type(refused.value.__cause__) is PermissionError
-    assert not _artifact_root_binding_path(experiment).exists()
-
-
-@pytest.mark.parametrize("offered", ["storage-url", "validated-ledger"])
-def test_live_openers_reject_unvalidated_storage(tmp_path: Path, offered: str) -> None:
-    """Nothing weaker than a claimed handle reaches the live opener.
-
-    The annotation already refuses both at type-check time; this pins the
-    runtime guard for callers the checker never sees. A bare validated handle
-    is the dangerous case: it carries every field the opener reads, and the
-    only thing it lacks is the proof that the tree and studies were claimed.
-    The refusal lands before storage is resolved, so nothing is created.
-    """
-    missing = tmp_path / "ledger"
-    storage = f"journal:///{missing / 'study.journal'}"
-    experiment = _experiment(tmp_path, storage=storage)
-    handle: object = storage if offered == "storage-url" else validate_ledger(experiment)
-    # Typed loosely so the call can offer what the annotation already refuses.
-    opener: Callable[..., object] = open_phase_study
-
-    with pytest.raises(TypeError, match="requires the ClaimedLedger"):
-        opener(handle, experiment.phases[0], "t::p")
-
-    assert not missing.exists()
     assert not _artifact_root_binding_path(experiment).exists()
 
 

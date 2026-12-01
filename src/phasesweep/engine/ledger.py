@@ -1,15 +1,4 @@
-"""Optuna storage construction, read-only snapshots, and ledger claims.
-
-This module owns storage construction; journals are the only durable backend.
-Mutations require the experiment lock. Reads and previews use captured snapshots.
-``validate_ledger`` checks tree ownership before scanning; a bound tree's unreadable
-scan may still serve its frozen publication. ``claim_ledger`` requires a complete
-scan, repairs a partial final record and validates existing studies before writing.
-Execution requires a ClaimedLedger.
-
-MCP recovery may open live studies from a ValidatedLedger, checking their artifact
-ownership before reaping. Registry recovery validates its separately recorded ledger.
-"""
+"""Optuna journal storage: format scans, read-only snapshots, repair, claims and live studies."""
 
 from __future__ import annotations
 
@@ -19,13 +8,13 @@ import logging
 import os
 import stat
 import time
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import IO, Literal
+from typing import IO
 
 import optuna
 from optuna.storages import JournalStorage
@@ -49,7 +38,6 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
 )
 from phasesweep.engine.optuna import (
-    _belongs_to_phase,
     _build_sampler,
     _phase_namespace,
     _PhaseTrialStats,
@@ -80,98 +68,52 @@ from phasesweep.runtime.files import fsync_directory, journal_file_path, try_flo
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import defer_shutdown_signals
 
-__all__ = [
-    "ClaimedLedger",
-    "ValidatedLedger",
-    "claim_ledger",
-    "log_storage_read_failure",
-    "open_existing_studies",
-    "open_phase_study",
-    "open_preview_study",
-    "open_registry_study",
-    "phase_trial_stats",
-    "read_every_phase_study",
-    "read_trial_stats",
-    "repair_incomplete_journal_record",
-    "resolved_ledger_path",
-    "validate_ledger",
-]
-
 log = logging.getLogger(__name__)
-
-#: Which durable form a ledger takes. ``"memory"`` is deliberate no-ledger
-#: execution, so nothing about it is on disk to validate, bind, or reopen.
-Backend = Literal["memory", "journal"]
 
 
 @dataclass(frozen=True, slots=True)
 class ValidatedLedger:
-    """A ledger's ownership and format-scan verdict, produced without writes.
+    """A ledger whose artifact-root ownership and format were checked without writes.
 
-    ``format_verified=False`` records an unreadable scan tolerated on a bound tree.
-    Trial-data reads then report unavailable; live openers refuse the handle, and
-    :func:`claim_ledger` must rescan it successfully before mutation.
-
-    This handle permits read-only snapshots and opening existing live studies.
-    Callers using live studies must check their artifact-root ownership themselves;
-    trial execution requires a :class:`ClaimedLedger`.
+    It permits read-only snapshots and opening existing live studies; trial execution
+    requires a :class:`ClaimedLedger`.
     """
 
-    #: The exact config whose ownership and format this handle records.
     experiment: Experiment
-    experiment_name: str
+    #: The journal URL, or ``None`` for an in-memory ledger.
     storage_url: str | None
-    backend: Backend
-    ledger_path: Path | None
     artifact_root: str
     binding_state: BindingState
-    #: Why the ledger-wide format scan did not complete, or ``None`` when it
-    #: did. Only a bound tree tolerates an unreadable scan, so publication data
-    #: stays readable. Nothing that depends on the ledger's format may treat
-    #: such a handle as scanned (see :attr:`format_verified`).
+    #: Why a bound tree's format scan could not read the ledger, or ``None`` when it completed.
     format_scan_failure: StudyStorageUnavailableError | None
 
     @property
     def format_verified(self) -> bool:
-        """Whether the ledger-wide format scan completed for this handle.
+        """Say whether the ledger-wide format scan completed.
 
-        :return bool: ``True`` when the scan ran to completion and found no
-            refused state; ``False`` when a bound tree tolerated a scan that
-            could not read the ledger.
+        :return bool: ``True`` when the scan completed.
         """
         return self.format_scan_failure is None
 
 
 @dataclass(frozen=True, slots=True)
 class ClaimedLedger(ValidatedLedger):
-    """A validated ledger whose tree and existing phase studies are bound.
+    """A validated ledger whose tree and existing phase studies are bound to this config."""
 
-    :func:`claim_ledger` checks every study before binding the tree, then claims each
-    empty study. Only this handle permits :func:`open_phase_study` for trial execution.
-    """
-
-    #: Every existing study of each configured phase, oldest first, from the ownership-checked
-    #: discovery pass, whatever values each was addressed by. Preflight reaps and validates
-    #: these same objects; a phase with no study is omitted.
+    #: Every existing study of each configured phase, oldest first; a phase with none is omitted.
     studies: Mapping[str, tuple[optuna.Study, ...]]
-    #: The one storage every phase of a ``"memory"`` ledger shares, so the
-    #: invocation can still read its own trials after a phase fails; ``None``
-    #: for a journal ledger.
+    #: The storage every phase of an in-memory ledger shares, or ``None`` for a journal.
     memory_storage: optuna.storages.InMemoryStorage | None
 
 
 def _resolve_storage(url: str) -> JournalStorage:
-    """Construct journal storage from its resolved URL.
+    """Construct live journal storage, locked by :class:`_JournalLock`.
 
-    ``auto`` must already be resolved. Directory creation belongs to :func:`claim_ledger`.
-
-    :param str url: Resolved journal URL, including escaped ``file:``
-        filenames with ``uri=true``.
-    :return JournalStorage: Configured journal storage.
+    :param str url: Resolved journal URL.
+    :return JournalStorage: Live storage.
     :raises ValueError: ``url`` selects an unsupported local storage backend.
     """
     path = journal_file_path(url)
-    log.debug("Using JournalFileStorage at %s", path)
     from optuna.storages.journal import JournalFileBackend
 
     return JournalStorage(JournalFileBackend(str(path), lock_obj=_JournalLock(path)))
@@ -183,24 +125,20 @@ def _build_phase_study(
     storage: optuna.storages.BaseStorage | None,
     study_name: str,
 ) -> optuna.Study:
-    """Load a phase's Optuna study from already-resolved storage, creating it only if absent.
+    """Load a phase's study, creating it only if absent.
 
-    Load existing studies first because journal storage appends a creation record
-    even when ``create_study(load_if_exists=True)`` finds an existing name.
+    Journal storage appends a creation record even when ``create_study(load_if_exists=True)``
+    finds the study, so an existing study is loaded first.
 
-    :param Experiment experiment: Parsed experiment config supplying the metric direction.
+    :param Experiment experiment: Config supplying the metric direction.
     :param Phase phase: Phase whose sampler and search space are used.
-    :param optuna.storages.BaseStorage | None storage: Resolved Optuna storage, or
-        ``None`` for a fresh in-memory study.
-    :param str study_name: The study the phase addresses
-        (:func:`phasesweep.engine.fingerprints.phase_study_name`).
-    :return optuna.Study: Loaded or newly created Optuna study for the phase.
+    :param optuna.storages.BaseStorage | None storage: Storage, or ``None`` for a fresh
+        in-memory study.
+    :param str study_name: The study's name.
+    :return optuna.Study: The study.
     """
     sampler = _build_sampler(
-        phase.sampler,
-        sampler_search_space(phase),
-        n_jobs=phase.n_jobs,
-        repeats=phase.repeats,
+        phase.sampler, sampler_search_space(phase), n_jobs=phase.n_jobs, repeats=phase.repeats
     )
     pruner = optuna.pruners.NopPruner()
     if storage is not None:
@@ -209,7 +147,6 @@ def _build_phase_study(
                 study_name=study_name, storage=storage, sampler=sampler, pruner=pruner
             )
         except KeyError:
-            # Optuna signals a study absent from the storage with KeyError.
             pass
     return optuna.create_study(
         study_name=study_name,
@@ -223,139 +160,97 @@ def _build_phase_study(
 
 @dataclass
 class _JournalSnapshot(BaseJournalBackend):
-    """Replay one captured journal without rereading or writing the live file."""
+    """Replay captured journal records without rereading or writing the live file."""
 
     logs: list[JsonObject]
 
     def read_logs(self, log_number_from: int) -> Iterable[JsonObject]:
-        """Return snapshot records starting at the requested log number.
+        """Return the captured records from one position.
 
         :param int log_number_from: First record to replay.
-        :return Iterable[JsonObject]: Captured records from that position.
+        :return Iterable[JsonObject]: The records.
         """
         return self.logs[log_number_from:]
 
     def append_logs(self, logs: list[JsonObject]) -> None:
-        """Reject writes through an observational journal snapshot.
+        """Refuse a write.
 
-        :param list[JsonObject] logs: Records the caller attempted to append.
-        :raises RuntimeError: Always; the snapshot is read-only.
+        :param list[JsonObject] logs: Records the caller tried to append.
+        :raises RuntimeError: Always.
         """
         raise RuntimeError("A journal snapshot is read-only.")
 
 
-def _capture_journal(path: Path) -> bytes | None:
-    """Read a journal's bytes as of one moment, without writing anything.
+def _read_journal(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
+    """Read a journal as of one moment and decode its complete records.
 
-    :param Path path: Journal file to read.
-    :return bytes | None: The file's bytes at the size it had when opened, or
-        ``None`` when it does not exist, including when a component of its
-        directory is not a directory, so no journal can exist there.
-    :raises OSError: The journal exists but could not be read.
-    :raises ValueError: The journal shrank while it was being read.
+    A final line without a newline, or a newline-terminated final line that is not JSON, is
+    skipped, as Optuna's replay skips it.
+
+    :param Path path: Journal file.
+    :return tuple[bytes, list[JsonObject], int] | None: The bytes, their complete records and
+        the offset just past the last of them, or ``None`` when no journal exists.
+    :raises StudyStorageUnavailableError: The journal could not be read, shrank while it was
+        read, or holds a malformed record before its last line.
     """
     try:
         with path.open("rb") as source:
             size = os.fstat(source.fileno()).st_size
             data = source.read(size)
     except (FileNotFoundError, NotADirectoryError):
-        # A path under a regular file holds no ledger; claim_ledger's directory
-        # creation then refuses the path as unusable, with its remedy.
         return None
+    except OSError as exc:
+        raise StudyStorageUnavailableError(
+            f"Journal storage {path} could not be read: {exc}."
+        ) from exc
     if len(data) != size:
-        raise ValueError("The journal was truncated while its snapshot was being read.")
-    return data
-
-
-def _journal_records(data: bytes) -> tuple[list[JsonObject], int]:
-    """Decode captured journal bytes using Optuna's incomplete-final-line policy.
-
-    Skip a final line lacking a newline or valid JSON; reject an incomplete or
-    undecodable line followed by another record.
-
-    :param bytes data: Journal bytes from :func:`_capture_journal`.
-    :return tuple[list[JsonObject], int]: Every complete record, and the
-        byte offset just past the last of them, which is ``len(data)`` unless
-        a final line was skipped.
-    :raises ValueError: A line that another line follows is incomplete or
-        undecodable, or a line is not UTF-8.
-    """
+        raise StudyStorageUnavailableError(f"Journal storage {path} shrank while it was read.")
     lines = data.split(b"\n")
     records: list[JsonObject] = []
     end = 0
     for index, line in enumerate(lines[:-1]):
         try:
             records.append(json.loads(line))
-        except json.JSONDecodeError:
-            if index == len(lines) - 2 and not lines[-1]:
-                return records, end
-            raise
+        except ValueError as exc:
+            final = index == len(lines) - 2 and not lines[-1]
+            if final and isinstance(exc, json.JSONDecodeError):
+                break
+            raise StudyStorageUnavailableError(
+                f"Journal storage {path} holds a malformed record that other records follow. "
+                f"Repair backups, if present, are beside it as `{path.name}.*.bak`."
+            ) from exc
         end += len(line) + 1
-    return records, end
+    return data, records, end
 
 
-def _journal_snapshot_storage(storage_url: str, label: str) -> JournalStorage | None:
-    """Capture a journal's complete records as read-only in-memory storage.
+def _journal_snapshot(storage_url: str) -> JournalStorage | None:
+    """Replay a journal's complete records as read-only storage.
 
-    An incomplete final line is skipped by :func:`_journal_records`. Mutating paths
-    remove it through :func:`repair_incomplete_journal_record` before appending.
-
-    :param str storage_url: Journal storage URL to inspect.
-    :param str label: Study or experiment named in an inspection failure.
-    :return JournalStorage | None: Snapshot storage, or ``None`` when absent.
-    :raises StudyStorageUnavailableError: The journal is unreadable, changed
-        while it was read, or holds a malformed record before its last line.
+    :param str storage_url: Journal URL.
+    :return JournalStorage | None: The snapshot, or ``None`` when no journal exists.
+    :raises StudyStorageUnavailableError: The journal could not be read or replayed.
     """
     path = journal_file_path(storage_url)
-    try:
-        data = _capture_journal(path)
-        if data is None:
-            return None
-        records, _end = _journal_records(data)
-        return JournalStorage(_JournalSnapshot(records))
-    except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"Journal storage {path} could not be completely read while checking for {label}."
-        ) from exc
-
-
-def _scan_journal_before_write(path: Path) -> tuple[bytes, int] | None:
-    """Capture a journal a caller is about to write through, and find its complete prefix.
-
-    :param Path path: Journal file to scan.
-    :return tuple[bytes, int] | None: The captured bytes and the offset just
-        past their last complete record, or ``None`` when no journal exists.
-    :raises StudyStorageUnavailableError: The journal is unreadable or corrupt
-        before its final record; only an incomplete final append is repairable.
-    """
-    try:
-        data = _capture_journal(path)
-    except (OSError, ValueError) as exc:
-        raise StudyStorageUnavailableError(
-            f"Journal storage {path} could not be read before writing to it: {exc}."
-        ) from exc
-    if data is None:
+    journal = _read_journal(path)
+    if journal is None:
         return None
     try:
-        _records, end = _journal_records(data)
-    except ValueError as exc:
+        return JournalStorage(_JournalSnapshot(journal[1]))
+    except Exception as exc:
         raise StudyStorageUnavailableError(
-            f"Journal storage {path} holds a malformed record that other records follow. "
-            f"Repair backups, if present, are beside it as `{path.name}.*.bak`."
+            f"Journal storage {path} could not be replayed."
         ) from exc
-    return data, end
 
 
 def _journal_changed_error(
     path: Path, change: str, *, backup: Path | None = None
 ) -> IncompleteJournalRecordError:
-    """Refuse a journal repair or append because the journal pathname changed under it.
+    """Refuse a repair or append because the journal changed under it.
 
     :param Path path: Journal file.
     :param str change: What happened to the journal.
-    :param Path | None backup: Where the journal as it was is saved, when the repair had
-        already backed it up, defaults to None.
-    :return IncompleteJournalRecordError: Error routed to retrying the operation.
+    :param Path | None backup: Where the repair saved the journal, if it had, defaults to None.
+    :return IncompleteJournalRecordError: Error routed to a retry.
     """
     outcome = (
         ""
@@ -370,26 +265,25 @@ def _journal_changed_error(
 def _truncate_incomplete_journal_record(lock: _JournalLock) -> tuple[Path, int] | None:
     """Back up a journal, then cut its incomplete final record; the caller holds its lock.
 
-    :param _JournalLock lock: The journal inode lock held by the caller.
-    :return tuple[Path, int] | None: The backup's path and the number of bytes
-        removed, or ``None`` when the final record had completed by the time
-        the lock was taken, so nothing needed repair.
-    :raises IncompleteJournalRecordError: The backup or truncation failed, or
-        the journal pathname or size changed while the lock was held.
-    :raises StudyStorageUnavailableError: The journal could not be read, holds
-        a malformed record before its last, or does not replay once repaired.
+    :param _JournalLock lock: The held journal lock.
+    :return tuple[Path, int] | None: The backup and the number of bytes removed, or ``None``
+        when the final record had completed by the time the lock was taken.
+    :raises IncompleteJournalRecordError: The backup or truncation failed, or the journal
+        was replaced or changed size while the lock was held.
+    :raises StudyStorageUnavailableError: The journal could not be read, holds a malformed
+        record before its last, or does not replay once repaired.
     """
     path = lock.path
-    scanned = _scan_journal_before_write(path)
-    if scanned is None or scanned[1] == len(scanned[0]):
+    journal = _read_journal(path)
+    if journal is None or journal[2] == len(journal[0]):
         return None
-    data, end = scanned
+    data, _records, end = journal
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     backup = path.with_name(f"{path.name}.{stamp}.bak")
     try:
-        journal = lock._handle
-        assert journal is not None
-        source = os.fstat(journal.fileno())
+        handle = lock._handle
+        assert handle is not None
+        source = os.fstat(handle.fileno())
         # The backup carries the journal's permissions, narrowed by the umask.
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
         with os.fdopen(os.open(backup, flags, stat.S_IMODE(source.st_mode)), "wb") as copy:
@@ -401,23 +295,20 @@ def _truncate_incomplete_journal_record(lock: _JournalLock) -> tuple[Path, int] 
             raise _journal_changed_error(
                 path, "was removed or replaced during repair", backup=backup
             )
-        if os.fstat(journal.fileno()).st_size != len(data):
+        if os.fstat(handle.fileno()).st_size != len(data):
             raise _journal_changed_error(path, "changed during repair", backup=backup)
-        journal.truncate(end)
-        os.fsync(journal.fileno())
+        handle.truncate(end)
+        os.fsync(handle.fileno())
     except OSError as exc:
         raise IncompleteJournalRecordError(
             f"Journal storage {path} ends with an incomplete record that could not be "
             f"repaired: {exc}"
         ) from exc
     try:
-        repaired = _capture_journal(path)
-        if repaired is None or len(repaired) != end:
+        repaired = _read_journal(path)
+        if repaired is None or len(repaired[0]) != end or repaired[2] != end:
             raise ValueError("the repaired journal does not end at its last complete record")
-        records, repaired_end = _journal_records(repaired)
-        if repaired_end != end:
-            raise ValueError("the repaired journal still ends with an incomplete record")
-        JournalStorage(_JournalSnapshot(records))
+        JournalStorage(_JournalSnapshot(repaired[1]))
     except Exception as exc:
         raise StudyStorageUnavailableError(
             f"Journal storage {path} does not replay after its incomplete final record was "
@@ -426,31 +317,31 @@ def _truncate_incomplete_journal_record(lock: _JournalLock) -> tuple[Path, int] 
     return backup, len(data) - end
 
 
-#: Maximum wait for the journal inode lock during repair.
+#: Maximum wait for the journal lock during repair, in seconds.
 _JOURNAL_LOCK_WAIT_SECONDS = 30.0
 
 
 class _JournalLock(BaseJournalFileLock):
     """Flock the journal inode for every append and repair.
 
-    Writers wait without a deadline; repair supplies a bounded timeout. The
-    descriptor pins ownership until release, including after pathname replacement.
+    The descriptor keeps ownership until release, including after the pathname is replaced.
     """
 
     def __init__(self, path: Path, *, timeout: float | None = None) -> None:
-        """Name the existing journal and the caller's acquisition deadline.
+        """Name the journal and the acquisition deadline.
 
         :param Path path: Canonical journal path.
-        :param float | None timeout: Repair wait budget, or unbounded for writers.
+        :param float | None timeout: Wait budget in seconds, or ``None`` to wait without one.
         """
         self.path = path
         self._timeout = timeout
         self._handle: IO[str] | None = None
 
     def acquire(self) -> bool:
-        """Lock the journal, refusing a timed-out repair or replaced pathname.
+        """Lock the journal.
 
-        :raises IncompleteJournalRecordError: The journal could not be locked.
+        :raises IncompleteJournalRecordError: The lock could not be taken, stayed held past
+            the timeout, or the pathname was replaced while it was taken.
         :return bool: ``True`` once acquired.
         """
         deadline = None if self._timeout is None else time.monotonic() + self._timeout
@@ -494,9 +385,9 @@ class _JournalLock(BaseJournalFileLock):
             raise
 
     def held(self) -> bool:
-        """Return whether the pathname still names the locked journal inode.
+        """Say whether the pathname still names the locked journal inode.
 
-        :return bool: ``False`` when unheld, removed, or replaced, including by a symlink.
+        :return bool: ``False`` when unheld, removed or replaced, including by a symlink.
         """
         if self._handle is None:
             return False
@@ -507,7 +398,7 @@ class _JournalLock(BaseJournalFileLock):
         return (current.st_dev, current.st_ino) == (held.st_dev, held.st_ino)
 
     def release(self) -> None:
-        """Close the held descriptor before servicing deferred shutdown."""
+        """Close the held descriptor before servicing a deferred shutdown."""
         with defer_shutdown_signals():
             handle, self._handle = self._handle, None
             if handle is not None:
@@ -515,27 +406,19 @@ class _JournalLock(BaseJournalFileLock):
 
 
 def _repair_incomplete_journal_record(storage_url: str) -> None:
-    """Back up and truncate an incomplete final journal record under its lock.
+    """Back up and cut a journal's incomplete final record under the journal lock.
 
-    A complete journal needs no lock or repair. Otherwise acquire :class:`_JournalLock`
-    and rescan; a final append that completed while waiting is left intact. Copy the
-    captured bytes to ``<journal>.<UTC stamp>.bak`` with permissions no broader than
-    the journal's, truncate to the complete prefix, fsync, and verify replay before
-    releasing the lock. Never reuse the offset scanned before acquisition.
+    A replacement of the journal pathname during the repair is left in place.
 
-    If the pathname is replaced, leave the replacement untouched.
-    Malformed records before the final line are refused without automatic repair.
-
-    :param str storage_url: Journal storage URL a caller is about to write through.
-    :raises IncompleteJournalRecordError: The record could not be repaired,
-        the journal lock stayed held past the wait, or another process
-        removed or replaced the journal pathname during the repair.
-    :raises StudyStorageUnavailableError: The journal could not be read, holds
-        a malformed record before its last, or did not replay once repaired.
+    :param str storage_url: Journal URL a caller is about to write through.
+    :raises IncompleteJournalRecordError: The record could not be repaired, the lock stayed
+        held past its wait, or the journal was replaced during the repair.
+    :raises StudyStorageUnavailableError: The journal could not be read, holds a malformed
+        record before its last, or does not replay once repaired.
     """
     path = journal_file_path(storage_url)
-    scanned = _scan_journal_before_write(path)
-    if scanned is None or scanned[1] == len(scanned[0]):
+    journal = _read_journal(path)
+    if journal is None or journal[2] == len(journal[0]):
         return
     log.warning(
         "Journal storage %s ends with an incomplete record; taking its journal lock to repair it.",
@@ -562,16 +445,81 @@ def _repair_incomplete_journal_record(storage_url: str) -> None:
         )
 
 
+def repair_incomplete_journal_record(ledger: ValidatedLedger) -> None:
+    """Repair a crashed writer's incomplete final record before live mutation.
+
+    The caller holds the experiment lock. A ledger whose format scan did not complete is left
+    for the live openers to refuse.
+
+    :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
+    :raises IncompleteJournalRecordError: The record could not be repaired.
+    :raises StudyStorageUnavailableError: The journal could not be read or replayed.
+    """
+    if ledger.storage_url is not None and ledger.format_verified:
+        _repair_incomplete_journal_record(ledger.storage_url)
+
+
+def _refuse_unsupported_schemas(studies: Iterable[tuple[str, object, bool]]) -> None:
+    """Refuse PhaseSweep studies of another format.
+
+    :param Iterable[tuple[str, object, bool]] studies: Each study's name, recorded schema
+        version and whether it holds trials.
+    :raises StudySchemaMismatchError: A populated study is unstamped, or a study carries
+        another schema version.
+    """
+    unsupported = [
+        (name, version)
+        for name, version, has_trials in studies
+        if not _study_schema_supported(version, has_trials)
+    ]
+    if unsupported:
+        detail = ", ".join(f"{name!r} {format_found(version)}" for name, version in unsupported)
+        raise StudySchemaMismatchError(
+            f"The storage ledger holds unsupported PhaseSweep study state: {detail}; "
+            f"{format_reads(STUDY_SCHEMA_VERSION)}.",
+            remediation=OTHER_FORMAT_STEP,
+        )
+
+
+def _scan_ledger_format(storage_url: str) -> None:
+    """Refuse a journal holding any PhaseSweep study of another format, without writing.
+
+    Every PhaseSweep-shaped study counts, including other experiments'.
+
+    :param str storage_url: Journal URL.
+    :raises StudyStorageUnavailableError: The journal could not be read or replayed.
+    :raises StudySchemaMismatchError: A PhaseSweep study has another format.
+    """
+    snapshot = _journal_snapshot(storage_url)
+    if snapshot is None:
+        return
+    try:
+        studies = [
+            (
+                study.study_name,
+                study.user_attrs.get(STUDY_SCHEMA_ATTR),
+                bool(snapshot.get_all_trials(study._study_id, deepcopy=False)),
+            )
+            for study in snapshot.get_all_studies()
+            if "::" in study.study_name
+        ]
+    except Exception as exc:
+        raise StudyStorageUnavailableError(
+            f"Journal storage {journal_file_path(storage_url)} could not be replayed."
+        ) from exc
+    _refuse_unsupported_schemas(studies)
+
+
 def _load_snapshot_study(
     storage: optuna.storages.BaseStorage, study_name: str
 ) -> optuna.Study | None:
-    """Load and schema-check a study, returning only confirmed absence.
+    """Load and schema-check a study.
 
-    :param optuna.storages.BaseStorage storage: A read's captured ledger or a live study's storage.
-    :param str study_name: Named study to inspect.
-    :return optuna.Study | None: Existing study, or ``None`` when its name is absent.
+    :param optuna.storages.BaseStorage storage: A captured ledger or a live study's storage.
+    :param str study_name: Study to load.
+    :return optuna.Study | None: The study, or ``None`` when the storage holds no such study.
     :raises StudyStorageUnavailableError: The study or its trials could not be read.
-    :raises StudySchemaMismatchError: The study carries an unsupported schema.
+    :raises StudySchemaMismatchError: The study has another format.
     """
     try:
         try:
@@ -583,128 +531,154 @@ def _load_snapshot_study(
         raise StudyStorageUnavailableError(
             f"Study {study_name!r} could not be read from its storage."
         ) from exc
-    _check_study_schema(study, trials)
+    _refuse_unsupported_schemas(
+        [(study.study_name, study.user_attrs.get(STUDY_SCHEMA_ATTR), bool(trials))]
+    )
     return study
 
 
-def _load_journal_study_snapshot(storage_url: str, study_name: str) -> optuna.Study | None:
-    """Replay a complete journal snapshot before deciding whether a study exists.
+def _phase_studies(
+    storage: optuna.storages.BaseStorage,
+    experiment_name: str,
+    phase_name: str,
+    *,
+    addressed: optuna.Study | None = None,
+) -> tuple[optuna.Study, ...]:
+    """Load every study of one phase from one storage, whatever values each was addressed by.
 
-    Replay must finish before a missing-study KeyError can be distinguished
-    from a malformed journal operation.
-
-    :param str storage_url: Journal storage URL to inspect.
-    :param str study_name: Named study to load from the captured records.
-    :return optuna.Study | None: Read-only snapshot study, or confirmed absence.
-    :raises StudyStorageUnavailableError: The snapshot is unreadable or incomplete.
+    :param optuna.storages.BaseStorage storage: A captured ledger or a live study's storage.
+    :param str experiment_name: The experiment.
+    :param str phase_name: The phase, configured or historical.
+    :param optuna.Study | None addressed: A study of the phase already loaded from ``storage``,
+        reused as is, defaults to None.
+    :return tuple[optuna.Study, ...]: The studies, oldest first.
+    :raises StudyStorageUnavailableError: The storage could not be read.
+    :raises StudySchemaMismatchError: A study has another format.
     """
-    storage = _journal_snapshot_storage(storage_url, f"study {study_name!r}")
-    if storage is None:
-        return None
-    return _load_snapshot_study(storage, study_name)
-
-
-def _scan_ledger_format(storage: str | None) -> None:
-    """Reject unsupported PhaseSweep studies without mutating local storage.
-
-    Replay a captured journal and check every PhaseSweep-shaped study, including
-    those outside the current experiment namespace.
-
-    :param str | None storage: Resolved storage URL of the ledger to inspect,
-        or ``None`` for in-memory storage.
-    :raises StudyStorageUnavailableError: An existing local ledger cannot be
-        inspected without mutation.
-    :raises StudySchemaMismatchError: A populated PhaseSweep study is unmarked,
-        or a PhaseSweep study uses an unsupported schema.
-    """
-    if storage is None:
-        return
-    snapshot = _journal_snapshot_storage(storage, "the PhaseSweep format boundary")
-    if snapshot is None:
-        return
     try:
-        versions: list[tuple[str, object, bool]] = [
-            (
-                study.study_name,
-                study.user_attrs.get(STUDY_SCHEMA_ATTR),
-                bool(snapshot.get_all_trials(study._study_id, deepcopy=False)),
-            )
-            for study in snapshot.get_all_studies()
-            if "::" in study.study_name
-        ]
+        summaries = sorted(storage.get_all_studies(), key=lambda study: study._study_id)
     except Exception as exc:
         raise StudyStorageUnavailableError(
-            "Journal storage could not be replayed while checking its PhaseSweep format."
+            f"The studies of phase {phase_name!r} could not be listed from their storage."
         ) from exc
+    studies: list[optuna.Study] = []
+    for summary in summaries:
+        if _study_phase(summary.study_name) != (experiment_name, phase_name):
+            continue
+        if addressed is not None and summary.study_name == addressed.study_name:
+            studies.append(addressed)
+        elif (study := _load_snapshot_study(storage, summary.study_name)) is not None:
+            studies.append(study)
+    return tuple(studies)
 
-    _validate_storage_versions(versions)
 
+def phase_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
+    """Load every study of a study's phase from the storage that holds it.
 
-def _validate_storage_versions(versions: Iterable[tuple[str, object, bool]]) -> None:
-    """Reject unsupported PhaseSweep study versions from one storage snapshot.
-
-    :param Iterable[tuple[str, object, bool]] versions: Study name, decoded schema
-        version, and whether the study contains trials.
-    :raises StudySchemaMismatchError: A populated study is unmarked or any study
-        carries an unsupported explicit schema version.
+    :param optuna.Study study: A phase study, live or captured.
+    :raises StudyStorageUnavailableError: The storage could not be read.
+    :return tuple[optuna.Study, ...]: The phase's studies, ``study`` among them.
     """
-    unsupported = [
-        (name, version)
-        for name, version, has_trials in versions
-        if not _study_schema_supported(version, has_trials)
-    ]
-    if unsupported:
-        detail = ", ".join(f"{name!r} {format_found(version)}" for name, version in unsupported)
-        raise StudySchemaMismatchError(
-            "The selected local storage ledger contains unsupported PhaseSweep study "
-            f"state: {detail}; {format_reads(STUDY_SCHEMA_VERSION)}.",
-            remediation=OTHER_FORMAT_STEP,
+    owner = _study_phase(study.study_name)
+    if owner is None:
+        return (study,)
+    return _phase_studies(study._storage, *owner, addressed=study)
+
+
+def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:
+    """Open live the studies a complete snapshot of the same journal holds.
+
+    Opening only studies a snapshot holds keeps Optuna from creating a journal or study.
+
+    :param str storage_url: Journal URL.
+    :param Sequence[optuna.Study] captured: Studies from a snapshot of that journal.
+    :return list[optuna.Study]: The live studies, in the same order.
+    :raises StudyStorageUnavailableError: The live replay lost a captured study or trial, or
+        a captured trial changed its id, generation or attempt.
+    """
+    if not captured:
+        return []
+    path = journal_file_path(storage_url)
+    storage = _resolve_storage(storage_url)
+    opened: list[optuna.Study] = []
+    for snapshot in captured:
+        changed = (
+            f"Journal storage {path} changed while study {snapshot.study_name!r} was being "
+            "opened: {} no longer matches the snapshot read first."
         )
+        try:
+            live = optuna.load_study(study_name=snapshot.study_name, storage=storage)
+        except KeyError as exc:
+            raise StudyStorageUnavailableError(changed.format("the study")) from exc
+        current = {trial.number: trial for trial in live.get_trials(deepcopy=False)}
+        for trial in snapshot.get_trials(deepcopy=False):
+            replayed = current.get(trial.number)
+            if (
+                replayed is None
+                or replayed._trial_id != trial._trial_id
+                or any(
+                    trial.user_attrs.get(key) is not None
+                    and replayed.user_attrs.get(key) != trial.user_attrs[key]
+                    for key in (GENERATION_ID_ATTR, ATTEMPT_ID_ATTR)
+                )
+            ):
+                raise StudyStorageUnavailableError(changed.format(f"trial {trial.number}"))
+        opened.append(live)
+    return opened
 
 
-def _require_scanned(ledger: ValidatedLedger) -> None:
-    """Refuse an unreadable format scan with its original exception type and remedy.
+def open_existing_studies(ledger: ValidatedLedger, phase_name: str) -> list[optuna.Study]:
+    """Open every existing study of one phase live, creating nothing.
 
-    :param ValidatedLedger ledger: Handle whose format boundary must be complete.
-    :raises StudyStorageUnavailableError: The handle records a failed format scan.
+    The studies are writable and their artifact root is not checked; read-only callers use
+    :func:`read_trial_stats` or :func:`read_every_phase_study`.
+
+    :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
+    :param str phase_name: Configured or historical phase name.
+    :return list[optuna.Study]: The phase's studies, oldest first; empty when none exists.
+    :raises StudyStorageUnavailableError: The format scan did not complete, or the journal
+        could not be read or changed while it was opened.
     """
-    failure = ledger.format_scan_failure
-    if failure is not None:
-        raise type(failure).rewrap(failure, str(failure)) from failure
+    if ledger.storage_url is None:
+        return []
+    captured = read_every_phase_study(ledger, [phase_name])[phase_name]
+    return _open_live(ledger.storage_url, captured)
 
 
-def _check_study_schema(study: optuna.Study, trials: list[optuna.trial.FrozenTrial]) -> None:
-    """Validate a captured study's schema, allowing an empty, unstamped allocation.
+def open_registry_study(locator: str, study_name: str) -> optuna.Study | None:
+    """Scan, repair and open live the study a recovery-registry entry names.
 
-    :param optuna.Study study: Study whose recorded schema is checked.
-    :param list[optuna.trial.FrozenTrial] trials: Trials from the same snapshot.
-    :raises StudySchemaMismatchError: The study carries unsupported populated state.
+    The caller holds the experiment lock. A missing journal or study creates nothing.
+
+    :param str locator: Journal URL the entry records.
+    :param str study_name: Study the entry names.
+    :return optuna.Study | None: The live study, or ``None`` when the journal holds none.
+    :raises StudySchemaMismatchError: The ledger holds a PhaseSweep study of another format.
+    :raises IncompleteJournalRecordError: The incomplete final record could not be repaired.
+    :raises StudyStorageUnavailableError: The journal could not be read or changed while the
+        study was opened.
+    :raises ValueError: ``locator`` selects an unsupported local storage backend.
     """
-    _validate_storage_versions(
-        [(study.study_name, study.user_attrs.get(STUDY_SCHEMA_ATTR), bool(trials))]
-    )
+    _scan_ledger_format(locator)
+    _repair_incomplete_journal_record(locator)
+    snapshot = _journal_snapshot(locator)
+    study = None if snapshot is None else _load_snapshot_study(snapshot, study_name)
+    return None if study is None else _open_live(locator, [study])[0]
 
 
 def log_storage_read_failure(
-    ledger: ValidatedLedger,
-    phase: Phase,
-    exc: BaseException,
-    *,
-    status: bool = False,
-    logger: logging.Logger = log,
+    ledger: ValidatedLedger, phase: Phase, exc: BaseException, *, logger: logging.Logger = log
 ) -> None:
-    """Report a failed observational read using its direct cause when present.
+    """Log a failed read of a phase's trial data, naming its direct cause when present.
 
     :param ValidatedLedger ledger: Handle whose storage could not be read.
     :param Phase phase: Phase whose trial data is unavailable.
-    :param BaseException exc: Read failure, possibly wrapping the underlying cause.
-    :param bool status: Identify a status-count read in the diagnostic.
-    :param logging.Logger logger: Reader's diagnostic channel.
+    :param BaseException exc: The read failure.
+    :param logging.Logger logger: Logger to write to, defaults to this module's.
     """
     cause = exc.__cause__ or exc
     logger.warning(
-        "could not read %strial data from storage %s for phase %s: %s: %s",
-        "status " if status else "",
+        "could not read trial data from storage %s for phase %s: %s: %s",
         ledger.storage_url,
         phase.name,
         type(cause).__name__,
@@ -715,30 +689,26 @@ def log_storage_read_failure(
 def _unavailable_phase_trial_stats(
     ledger: ValidatedLedger, phase: Phase, exc: BaseException
 ) -> _PhaseTrialStats:
-    """Log a storage-read failure and return an unavailable phase-trial snapshot.
+    """Log a failed read and return a phase's stats as unavailable.
 
-    :param ValidatedLedger ledger: Handle whose storage is reported.
-    :param Phase phase: Phase whose status read failed.
-    :param BaseException exc: Read exception whose direct cause is reported when present.
-    :return _PhaseTrialStats: Empty count maps and ``running_attempts=None`` with
-        ``available=False``.
+    :param ValidatedLedger ledger: Handle whose storage could not be read.
+    :param Phase phase: Phase whose read failed.
+    :param BaseException exc: The read failure.
+    :return _PhaseTrialStats: Stats with ``available=False``.
     """
-    log_storage_read_failure(ledger, phase, exc, status=True)
+    log_storage_read_failure(ledger, phase, exc)
     return _PhaseTrialStats({}, False, {}, None)
 
 
 def phase_trial_stats(
     study: optuna.Study | None, experiment: Experiment, studies: tuple[optuna.Study, ...]
 ) -> _PhaseTrialStats:
-    """Read the addressed study's progress and count each generation's producing rows.
+    """Count a phase's addressed study by state and every study's producing rows by generation.
 
-    Counts and RUNNING identities come from one capture. An absent addressed study has no
-    progress, but the ledger may still hold another study's attempts for the requested run.
-
-    :param optuna.Study | None study: The phase's addressed study from the snapshot, if any.
+    :param optuna.Study | None study: The phase's addressed study, if it exists.
     :param Experiment experiment: Config whose bounds judge the measured trials.
-    :param tuple[optuna.Study, ...] studies: Every study of the phase from that snapshot.
-    :return _PhaseTrialStats: Counts and identities from that snapshot.
+    :param tuple[optuna.Study, ...] studies: Every study of the phase, from the same capture.
+    :return _PhaseTrialStats: Counts and RUNNING identities.
     """
     from phasesweep.engine.trial_dirs import producing_attempts
 
@@ -782,62 +752,121 @@ def phase_trial_stats(
     )
 
 
-def resolved_ledger_path(experiment: Experiment) -> Path | None:
-    """Return the resolved journal path reported by status for external inspection.
+def read_trial_stats(
+    ledger: ValidatedLedger,
+    published_trials: Mapping[str, _TrialRef | None],
+    study_names: Mapping[str, str],
+) -> dict[str, _PhaseTrialStats]:
+    """Read every configured phase's stats from one ledger snapshot, never raising on a read.
 
-    :param Experiment experiment: Experiment whose resolved storage is named.
+    An unreadable, unscanned or in-memory ledger reports each phase unavailable.
+
+    :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
+    :param Mapping[str, _TrialRef | None] published_trials: The published trial to look for,
+        by phase name.
+    :param Mapping[str, str] study_names: The study each phase addresses, by phase name.
+    :return dict[str, _PhaseTrialStats]: Stats by phase name.
+    :raises StudySchemaMismatchError: A phase's study has another format.
+    """
+    phases = ledger.experiment.phases
+    if ledger.format_scan_failure is not None:
+        failure = ledger.format_scan_failure
+        return {p.name: _unavailable_phase_trial_stats(ledger, p, failure) for p in phases}
+    if ledger.storage_url is None:
+        return {phase.name: _PhaseTrialStats({}, False, {}, None) for phase in phases}
+    try:
+        snapshot = _journal_snapshot(ledger.storage_url)
+    except Exception as exc:
+        return {phase.name: _unavailable_phase_trial_stats(ledger, phase, exc) for phase in phases}
+    stats: dict[str, _PhaseTrialStats] = {}
+    for phase in phases:
+        study_name = study_names.get(phase.name)
+        if snapshot is None:
+            stats[phase.name] = _PhaseTrialStats({}, True, {}, [])
+            continue
+        try:
+            addressed = None if study_name is None else _load_snapshot_study(snapshot, study_name)
+            phase_studies = _phase_studies(
+                snapshot, ledger.experiment.experiment, phase.name, addressed=addressed
+            )
+            stats[phase.name] = replace(
+                phase_trial_stats(addressed, ledger.experiment, phase_studies),
+                published_trial_available=published_history_issue(
+                    phase_studies, published_trials.get(phase.name)
+                )
+                is None,
+            )
+        except StudySchemaMismatchError:
+            raise
+        except Exception as exc:
+            stats[phase.name] = _unavailable_phase_trial_stats(ledger, phase, exc)
+    return stats
+
+
+def read_every_phase_study(
+    ledger: ValidatedLedger, phase_names: Iterable[str]
+) -> dict[str, list[optuna.Study]]:
+    """Read every study of each named phase from one capture, writing nothing.
+
+    An in-memory ledger reaches only a :class:`ClaimedLedger`'s own storage.
+
+    :param ValidatedLedger ledger: Handle from :func:`validate_ledger` or :func:`claim_ledger`.
+    :param Iterable[str] phase_names: Phases, configured or historical.
+    :return dict[str, list[optuna.Study]]: Each phase's studies, oldest first.
+    :raises StudyStorageUnavailableError: The format scan did not complete, or the journal
+        could not be read.
+    :raises StudySchemaMismatchError: A study has another format.
+    """
+    failure = ledger.format_scan_failure
+    if failure is not None:
+        raise type(failure).rewrap(failure, str(failure)) from failure
+    snapshot: optuna.storages.BaseStorage | None
+    if ledger.storage_url is not None:
+        snapshot = _journal_snapshot(ledger.storage_url)
+    elif isinstance(ledger, ClaimedLedger):
+        snapshot = ledger.memory_storage
+    else:
+        snapshot = None
+    return {
+        phase_name: []
+        if snapshot is None
+        else list(_phase_studies(snapshot, ledger.experiment.experiment, phase_name))
+        for phase_name in phase_names
+    }
+
+
+def resolved_ledger_path(experiment: Experiment) -> Path | None:
+    """Return an experiment's journal file.
+
+    :param Experiment experiment: Experiment whose storage is named.
     :return Path | None: The journal file, or ``None`` for in-memory storage.
     """
     url = experiment.resolved_storage
-    if url is None:
-        return None
-    return journal_file_path(url)
+    return None if url is None else journal_file_path(url)
 
 
-def _describe_ledger(experiment: Experiment, binding_state: BindingState) -> ValidatedLedger:
-    """Build the handle that names one experiment's selected ledger.
+def validate_ledger(experiment: Experiment) -> ValidatedLedger:
+    """Check artifact-root ownership, then the ledger's format, without writes.
 
-    :param Experiment experiment: Experiment whose resolved storage is described.
-    :param BindingState binding_state: Verdict :func:`_check_artifact_root_binding` reached.
-    :return ValidatedLedger: Handle recording the ledger's backend and location.
+    An unreadable ledger is fatal on an unbound tree; on a bound tree it is recorded on the
+    handle so frozen publications stay readable.
+
+    :param Experiment experiment: Experiment whose tree and ledger must agree.
+    :return ValidatedLedger: The handle.
+    :raises ArtifactRootConflictError: The tree records another owner, is unreadable, or holds
+        unmarked PhaseSweep state.
+    :raises StudySchemaMismatchError: The ledger holds a PhaseSweep study of another format.
+    :raises StudyStorageUnavailableError: An unbound tree's ledger could not be read.
     """
-    url = experiment.resolved_storage
-    backend: Backend = "memory" if url is None else "journal"
-    ledger_path = None if url is None else journal_file_path(url)
-    return ValidatedLedger(
+    binding_state = _check_artifact_root_binding(experiment)
+    ledger = ValidatedLedger(
         experiment=experiment,
-        experiment_name=experiment.experiment,
-        storage_url=url,
-        backend=backend,
-        ledger_path=ledger_path,
+        storage_url=experiment.resolved_storage,
         artifact_root=_artifact_root_identity(experiment),
         binding_state=binding_state,
         format_scan_failure=None,
     )
-
-
-def validate_ledger(experiment: Experiment) -> ValidatedLedger:
-    """Check artifact-root ownership, then ledger format, without writes.
-
-    Neither check creates a study or constructs file-backed storage. An unreadable
-    ledger is fatal on an unbound tree. On a bound tree it is recorded on the handle,
-    allowing frozen publication reads while trial-data reads report unavailable.
-    Live opening refuses an incomplete scan; :func:`claim_ledger` retries it strictly.
-    :class:`StudySchemaMismatchError` always propagates.
-
-    :param Experiment experiment: Experiment whose tree and ledger must agree.
-    :return ValidatedLedger: Handle proving both checks ran, in that order, and
-        recording whether the format scan completed.
-    :raises ArtifactRootConflictError: The tree records a different owner, is
-        unreadable, or holds unmarked PhaseSweep state.
-    :raises StudySchemaMismatchError: The ledger holds unsupported PhaseSweep
-        study state.
-    :raises StudyStorageUnavailableError: An unbound tree's ledger exists but
-        cannot be inspected without mutating it.
-    """
-    binding_state = _check_artifact_root_binding(experiment)
-    ledger = _describe_ledger(experiment, binding_state)
-    if ledger.backend == "memory":
+    if ledger.storage_url is None:
         return ledger
     try:
         _scan_ledger_format(ledger.storage_url)
@@ -856,297 +885,31 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
     return ledger
 
 
-def _phase_study_names(
-    storage: optuna.storages.BaseStorage,
-    experiment_name: str,
-    phase_name: str,
-) -> list[str]:
-    """List every study of one phase in a storage, oldest first.
-
-    :param optuna.storages.BaseStorage storage: A read's captured ledger or a live study's storage.
-    :param str experiment_name: The experiment's name.
-    :param str phase_name: The phase's name.
-    :return list[str]: The phase's study names, whatever values each was addressed by.
-    :raises StudyStorageUnavailableError: The storage could not be replayed.
-    """
-    try:
-        studies = sorted(storage.get_all_studies(), key=lambda study: study._study_id)
-    except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"The studies of phase {phase_name!r} could not be listed from their storage."
-        ) from exc
-    return [
-        study.study_name
-        for study in studies
-        if _belongs_to_phase(study.study_name, experiment_name, phase_name)
-    ]
-
-
-def phase_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
-    """Open sibling studies from the exact storage already holding a study.
-
-    :param optuna.Study study: Known study in a live or captured ledger.
-    :raises StudyStorageUnavailableError: The storage could not be replayed.
-    :return tuple[optuna.Study, ...]: Every study of the same phase, including this study.
-    """
-    owner = _study_phase(study.study_name)
-    if owner is None:
-        return (study,)
-    experiment_name, phase_name = owner
-    return _phase_studies(study._storage, experiment_name, phase_name, addressed=study)
-
-
-def open_existing_studies(ledger: ValidatedLedger, phase_name: str) -> list[optuna.Study]:
-    """Open every existing live study of one phase through a completely validated ledger.
-
-    A phase that inherits holds one study per set of inherited values it ran under, and each of
-    them can hold a trial a crashed run left RUNNING, so recovery opens them all. Confirm
-    existence in a read-only snapshot before constructing live storage; absence creates neither
-    a study nor a ledger file. The live replay must retain the snapshot's trial identities. The
-    returned studies are writable, so observational callers use :func:`read_trial_stats` or
-    :func:`read_every_phase_study` instead.
-
-    This opener does not check the studies' artifact root. The claiming or recovery
-    caller must do that before writing or reaping.
-
-    :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
-    :param str phase_name: Configured or historical phase name whose studies are opened.
-    :return list[optuna.Study]: The phase's studies, oldest first; empty when none exists.
-    :raises StudyStorageUnavailableError: The handle's format scan did not
-        complete, or persistent storage exists but could not be read, so
-        whether a study exists cannot be determined.
-    """
-    _require_scanned(ledger)
-    if ledger.backend == "memory":
-        return []
-    assert ledger.storage_url is not None
-    snapshot = _journal_snapshot_storage(ledger.storage_url, f"the studies of phase {phase_name!r}")
-    if snapshot is None:
-        return []
-    captured = _phase_studies(snapshot, ledger.experiment_name, phase_name)
-    if not captured:
-        return []
-    live = _resolve_storage(ledger.storage_url)
-    return [_open_existing_journal_study(study, live, ledger.storage_url) for study in captured]
-
-
-def repair_incomplete_journal_record(ledger: ValidatedLedger) -> None:
-    """Repair a crashed writer's partial final record before live mutation.
-
-    The caller holds the experiment lock. Pure reads skip the incomplete record;
-    recovery inspection leaves repair to the confirmed operation. An incomplete
-    format scan is left to the live openers to refuse.
-
-    :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
-    :raises IncompleteJournalRecordError: The record could not be repaired, or
-        the journal lock was lost during the repair.
-    :raises StudyStorageUnavailableError: The journal could not be read, holds
-        a malformed record before its last, or did not replay once repaired.
-    """
-    if ledger.backend != "journal" or not ledger.format_verified:
-        return
-    assert ledger.storage_url is not None
-    _repair_incomplete_journal_record(ledger.storage_url)
-
-
-def _phase_studies(
-    storage: optuna.storages.BaseStorage,
-    experiment_name: str,
-    phase_name: str,
-    *,
-    addressed: optuna.Study | None = None,
-) -> tuple[optuna.Study, ...]:
-    """Load all studies of a phase from one storage, reusing the addressed view if supplied.
-
-    :param optuna.storages.BaseStorage storage: A read's captured ledger or a live study's storage.
-    :param str experiment_name: The experiment.
-    :param str phase_name: The phase.
-    :param optuna.Study | None addressed: The phase's addressed study, if already loaded.
-    :return tuple[optuna.Study, ...]: Every study of the phase, oldest first.
-    """
-    studies: list[optuna.Study] = []
-    for name in _phase_study_names(storage, experiment_name, phase_name):
-        study = (
-            addressed
-            if addressed is not None and name == addressed.study_name
-            else _load_snapshot_study(storage, name)
-        )
-        if study is not None:
-            studies.append(study)
-    return tuple(studies)
-
-
-def read_trial_stats(
-    ledger: ValidatedLedger,
-    published_trials: Mapping[str, _TrialRef | None],
-    study_names: Mapping[str, str],
-) -> dict[str, _PhaseTrialStats]:
-    """Read all phase counts, RUNNING identities and studies from one ledger snapshot.
-
-    An unreadable or unverified ledger reports ``available=False`` for each phase.
-    Study schemas are checked in the captured replay. Capture follows publication
-    pointer resolution, so published trial references can be checked against it.
-    A phase with no addressed study reads as not started.
-
-    :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
-    :param Mapping[str, _TrialRef | None] published_trials: Published local trial to
-        verify in the same snapshot, by phase name.
-    :param Mapping[str, str] study_names: The study each phase addresses, by phase name
-        (:func:`phasesweep.engine.fingerprints.addressed_study_names`).
-    :return dict[str, _PhaseTrialStats]: One permissive result per configured
-        phase, by phase name, with explicit availability.
-    :raises StudySchemaMismatchError: A phase's own study is populated under an
-        unsupported schema.
-    """
-    if ledger.format_scan_failure is not None:
-        return {
-            phase.name: _unavailable_phase_trial_stats(ledger, phase, ledger.format_scan_failure)
-            for phase in ledger.experiment.phases
-        }
-    phases = ledger.experiment.phases
-    if ledger.backend == "memory":
-        return {phase.name: _PhaseTrialStats({}, False, {}, None) for phase in phases}
-    assert ledger.storage_url is not None
-    try:
-        snapshot = _journal_snapshot_storage(
-            ledger.storage_url, f"experiment {ledger.experiment_name!r} trial data"
-        )
-    except Exception as exc:
-        return {phase.name: _unavailable_phase_trial_stats(ledger, phase, exc) for phase in phases}
-    stats: dict[str, _PhaseTrialStats] = {}
-    for phase in phases:
-        study_name = study_names.get(phase.name)
-        if snapshot is None:
-            stats[phase.name] = _PhaseTrialStats({}, True, {}, [])
-            continue
-        try:
-            addressed = None if study_name is None else _load_snapshot_study(snapshot, study_name)
-            phase_studies = _phase_studies(
-                snapshot, ledger.experiment_name, phase.name, addressed=addressed
-            )
-            stats[phase.name] = replace(
-                phase_trial_stats(addressed, ledger.experiment, phase_studies),
-                published_trial_available=published_history_issue(
-                    phase_studies, published_trials.get(phase.name)
-                )
-                is None,
-            )
-        except StudySchemaMismatchError:
-            raise
-        except Exception as exc:
-            stats[phase.name] = _unavailable_phase_trial_stats(ledger, phase, exc)
-    return stats
-
-
-def _snapshot_storage(
-    ledger: ValidatedLedger,
-) -> JournalStorage | optuna.storages.InMemoryStorage | None:
-    """Capture the storage a read-only snapshot read replays, without creating any.
-
-    In-memory trials are available only through the invocation's :class:`ClaimedLedger`.
-
-    :param ValidatedLedger ledger: Handle from :func:`validate_ledger` or :func:`claim_ledger`.
-    :return JournalStorage | optuna.storages.InMemoryStorage | None: A captured journal, the
-        invocation's own in-memory storage, or ``None`` when nothing is reachable.
-    :raises StudyStorageUnavailableError: The handle's format scan did not
-        complete, or the journal could not be completely read.
-    """
-    _require_scanned(ledger)
-    if ledger.backend == "memory":
-        if not isinstance(ledger, ClaimedLedger):
-            return None
-        return ledger.memory_storage
-    assert ledger.storage_url is not None
-    return _journal_snapshot_storage(
-        ledger.storage_url, f"experiment {ledger.experiment_name!r} trial data"
-    )
-
-
-def read_every_phase_study(
-    ledger: ValidatedLedger, phase_names: Iterable[str]
-) -> dict[str, list[optuna.Study]]:
-    """Read every study of each named phase from one capture, writing nothing.
-
-    :param ValidatedLedger ledger: Handle from :func:`validate_ledger` or :func:`claim_ledger`.
-    :param Iterable[str] phase_names: Phases, configured or historical.
-    :return dict[str, list[optuna.Study]]: Each phase's snapshot studies, oldest first, whatever
-        values each was addressed by; empty for a phase with none or a handle that reaches none.
-    :raises StudyStorageUnavailableError: The handle's format scan did not
-        complete, or the journal could not be completely read.
-    :raises StudySchemaMismatchError: A study is populated under an unsupported schema.
-    """
-    snapshot = _snapshot_storage(ledger)
-    studies: dict[str, list[optuna.Study]] = {}
-    for phase_name in phase_names:
-        studies[phase_name] = (
-            []
-            if snapshot is None
-            else list(_phase_studies(snapshot, ledger.experiment_name, phase_name))
-        )
-    return studies
-
-
-# Creating a directory fails with these when the configured path itself is
-# unusable, which no permission repair fixes.
+# mkdir fails with these when the configured path itself is unusable.
 _UNUSABLE_PATH_ERRNOS = frozenset({errno.EEXIST, errno.ENOTDIR, errno.ENAMETOOLONG, errno.ELOOP})
 
 
-def _create_ledger_directory(directory: Path) -> None:
-    """Create the directory a file-backed ledger is written in.
-
-    Nothing exists there yet, so there is no ledger to restore: either the
-    configured path is wrong or its parent does not let this user write.
-
-    :param Path directory: The ledger file's parent directory.
-    :raises PhaseSweepError: The path names something that cannot be a
-        directory, or the directory could not be created; nothing was written.
-    """
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        unusable_path = exc.errno in _UNUSABLE_PATH_ERRNOS
-        raise PhaseSweepError(
-            f"Storage ledger directory {directory} cannot be created: {exc}.",
-            action=OperatorAction.FIX_CONFIG if unusable_path else OperatorAction.RESTORE_TREE,
-            remediation="Correct `storage`, or `workdir` for `storage: auto`."
-            if unusable_path
-            else None,
-        ) from exc
-
-
 def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> ClaimedLedger:
-    """Validate all phases and claim their ledger under the experiment lock.
+    """Check every phase's studies and the publication, then bind the tree and empty studies.
 
-    Repair a partial final record before opening live storage. Read or ownership
-    failures abort before claims or recovery. An unusable publication is refused for
-    every storage backend. Reached published phases require their recorded trial
-    history; skipped phases use saved winners. Recheck the tree binding, create the
-    ledger directory, bind the tree, then claim empty studies. Absent studies are
-    created by :func:`open_phase_study`; existing studies are returned for preflight.
+    The caller holds the experiment lock. Nothing is written until every check passes; the
+    tree is bound before any study, so a crash cannot leave a study claiming an unbound tree.
 
     :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
     :param str | None from_phase: Resume point; earlier phases will not execute.
-    :return ClaimedLedger: Bound handle carrying every existing phase study.
-    :raises IncompleteJournalRecordError: A journal's partial final record
-        could not be repaired.
-    :raises StudyStorageUnavailableError: The ledger's format could still not
-        be scanned, the journal holds a malformed record before its last, or
-        a phase's persistent storage could not be inspected.
-    :raises StudySchemaMismatchError: The rescan found unsupported PhaseSweep
-        study state.
-    :raises PublishedStudyMissingError: A phase to execute has a published
-        result whose local trial identity is missing from durable storage.
-    :raises PublicationAccessError: The last publication cannot be read as the
-        current user; nothing was written.
-    :raises PublicationIntegrityError: The last publication no longer
-        validates; nothing was written.
-    :raises ArtifactRootConflictError: A phase study is already bound to a
-        different artifact root, carries a binding that is not a string, or the
-        tree's ownership record changed after validation.
-    :raises PhaseSweepError: The ledger's directory could not be created;
-        nothing was bound or claimed.
+    :return ClaimedLedger: The bound handle, carrying every existing phase study.
+    :raises IncompleteJournalRecordError: An incomplete final record could not be repaired.
+    :raises StudyStorageUnavailableError: The ledger could not be read.
+    :raises StudySchemaMismatchError: The ledger holds a PhaseSweep study of another format.
+    :raises PublishedStudyMissingError: A phase to execute lost its published trial.
+    :raises PublicationAccessError: The last publication cannot be read.
+    :raises PublicationIntegrityError: The last publication no longer validates.
+    :raises ArtifactRootConflictError: A study is bound to another root, or the tree's
+        ownership changed after validation.
+    :raises PhaseSweepError: The ledger's directory could not be created.
     """
-    if not ledger.format_verified:
+    if ledger.format_scan_failure is not None:
+        assert ledger.storage_url is not None
         _scan_ledger_format(ledger.storage_url)
         ledger = replace(ledger, format_scan_failure=None)
     repair_incomplete_journal_record(ledger)
@@ -1163,7 +926,6 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
         if studies:
             loaded[phase.name] = tuple(studies)
     _check_published_phase_studies(experiment, loaded, from_phase=from_phase)
-    # An in-memory ledger loads no studies, so only persistent studies are claimed.
     claimable = [
         study
         for studies in loaded.values()
@@ -1181,67 +943,61 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
             "experiment lock; stop it and retry.",
             action=OperatorAction.INSPECT_LOGS,
         )
-    # Refuse unusable ledger paths before binding the artifact tree.
-    if ledger.ledger_path is not None:
-        _create_ledger_directory(ledger.ledger_path.parent)
-    # Bind the tree before studies so a crash cannot leave a one-way ownership claim.
+    if ledger.storage_url is not None:
+        directory = journal_file_path(ledger.storage_url).parent
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            unusable_path = exc.errno in _UNUSABLE_PATH_ERRNOS
+            raise PhaseSweepError(
+                f"Storage ledger directory {directory} cannot be created: {exc}.",
+                action=OperatorAction.FIX_CONFIG if unusable_path else OperatorAction.RESTORE_TREE,
+                remediation="Correct `storage`, or `workdir` for `storage: auto`."
+                if unusable_path
+                else None,
+            ) from exc
     if binding_state == "unbound":
         _write_artifact_root_binding(experiment)
     for study in claimable:
         _claim_study_artifact_root(study, offered)
     return ClaimedLedger(
         experiment=experiment,
-        experiment_name=ledger.experiment_name,
         storage_url=ledger.storage_url,
-        backend=ledger.backend,
-        ledger_path=ledger.ledger_path,
         artifact_root=ledger.artifact_root,
         binding_state="bound",
         format_scan_failure=None,
         studies=MappingProxyType(loaded),
-        memory_storage=optuna.storages.InMemoryStorage() if ledger.backend == "memory" else None,
+        memory_storage=optuna.storages.InMemoryStorage() if ledger.storage_url is None else None,
     )
 
 
 def open_phase_study(ledger: ClaimedLedger, phase: Phase, study_name: str) -> optuna.Study:
-    """Open or create a phase's live study for writing on a claimed ledger.
-
-    The handle must be a :class:`ClaimedLedger` at runtime as well as in its type.
-    Bind a newly created study to the claimed artifact root before returning it;
-    reconfirm an existing study's root.
+    """Open or create a phase's live study on a claimed ledger, bound to its artifact root.
 
     :param ClaimedLedger ledger: Handle from :func:`claim_ledger`.
     :param Phase phase: Phase whose sampler and search space are used.
-    :param str study_name: The study the phase addresses under its parents' winners
-        (:func:`phasesweep.engine.fingerprints.phase_study_name`).
-    :return optuna.Study: The phase's live study, bound to the claimed artifact root.
-    :raises TypeError: ``ledger`` is not a :class:`ClaimedLedger`.
-    :raises ArtifactRootConflictError: The study is already bound to a different
-        artifact root, or holds trials but records no root.
+    :param str study_name: The study the phase addresses.
+    :return optuna.Study: The live study.
+    :raises ArtifactRootConflictError: The study is bound to another artifact root, or holds
+        trials but records no root.
     """
-    if not isinstance(ledger, ClaimedLedger):
-        raise TypeError(
-            "open_phase_study requires the ClaimedLedger returned by claim_ledger, not "
-            f"{type(ledger).__name__}."
-        )
-    experiment = ledger.experiment
     storage: optuna.storages.BaseStorage
     if ledger.memory_storage is not None:
         storage = ledger.memory_storage
     else:
         assert ledger.storage_url is not None
         storage = _resolve_storage(ledger.storage_url)
-    study = _build_phase_study(experiment, phase, storage, study_name)
-    if ledger.memory_storage is None and _check_study_artifact_root(study, experiment):
+    study = _build_phase_study(ledger.experiment, phase, storage, study_name)
+    if ledger.memory_storage is None and _check_study_artifact_root(study, ledger.experiment):
         _claim_study_artifact_root(study, ledger.artifact_root)
     return study
 
 
 @contextmanager
 def _quiet_optuna_study_creation() -> Iterator[None]:
-    """Keep Optuna's study-creation announcements out of read-only output.
+    """Hold Optuna's logging at WARNING or above, which hides its study-creation lines.
 
-    :return Iterator[None]: Context for study creation with Optuna logging at WARNING or above.
+    :return Iterator[None]: The context.
     """
     previous = optuna.logging.get_verbosity()
     optuna.logging.set_verbosity(max(previous, optuna.logging.WARNING))
@@ -1252,10 +1008,11 @@ def _quiet_optuna_study_creation() -> Iterator[None]:
 
 
 def copy_studies_for_recovery(studies: Iterable[optuna.Study]) -> list[optuna.Study]:
-    """Copy a phase into one memory store so projected recovery can resolve sibling attempts.
+    """Copy a phase's studies into one in-memory storage.
 
-    :param Iterable[optuna.Study] studies: Captured studies of the phase in allocation order.
-    :return list[optuna.Study]: Writable copies retaining their names, directions and trial numbers.
+    :param Iterable[optuna.Study] studies: Captured studies of the phase, oldest first.
+    :return list[optuna.Study]: Writable copies keeping their names, directions, user attrs and
+        trial numbers.
     """
     storage = optuna.storages.InMemoryStorage()
     copies = []
@@ -1273,17 +1030,12 @@ def copy_studies_for_recovery(studies: Iterable[optuna.Study]) -> list[optuna.St
 def open_preview_study(
     experiment: Experiment, phase: Phase, *, study_name: str | None = None
 ) -> optuna.Study:
-    """Create a fresh in-memory study for a dry run without resolving configured storage.
+    """Create a fresh in-memory study for a dry run.
 
-    Its draws depend on the phase's namespace alone, so it samples what any study of the
-    phase would. Optuna announces each new study at INFO, which no reader of a projection
-    should see, so its logging stays at WARNING or above while the study is built, whatever
-    console setup the caller has.
-
-    :param Experiment experiment: Parsed experiment supplying direction and study name.
-    :param Phase phase: Phase whose sampler and search space the preview uses.
-    :param str | None study_name: Address when projecting a known study, defaults to the phase namespace.
-    :return optuna.Study: Fresh in-memory study for the phase.
+    :param Experiment experiment: Config supplying the direction and experiment name.
+    :param Phase phase: Phase whose sampler and search space are used.
+    :param str | None study_name: The study's name, defaults to the phase namespace.
+    :return optuna.Study: The study.
     """
     with _quiet_optuna_study_creation():
         return _build_phase_study(
@@ -1292,91 +1044,3 @@ def open_preview_study(
             None,
             study_name or _phase_namespace(experiment.experiment, phase.name),
         )
-
-
-def _require_replay_matches_snapshot(
-    snapshot: optuna.Study, live: optuna.Study, locator: str
-) -> None:
-    """Require a live replay to retain every captured trial's identity.
-
-    Appends are allowed; missing or replaced trial identities indicate the journal
-    changed between snapshot inspection and live opening.
-
-    :param optuna.Study snapshot: Study replayed from the complete snapshot.
-    :param optuna.Study live: Same study replayed from the live journal.
-    :param str locator: Journal storage URL, named in the refusal.
-    :raises StudyStorageUnavailableError: A snapshot trial is missing from the
-        live replay, or carries a different trial id, generation, or attempt.
-    """
-    current = {trial.number: trial for trial in live.get_trials(deepcopy=False)}
-    for captured in snapshot.get_trials(deepcopy=False):
-        replayed = current.get(captured.number)
-        if (
-            replayed is None
-            or replayed._trial_id != captured._trial_id
-            or any(
-                captured.user_attrs.get(key) is not None
-                and replayed.user_attrs.get(key) != captured.user_attrs[key]
-                for key in (GENERATION_ID_ATTR, ATTEMPT_ID_ATTR)
-            )
-        ):
-            raise StudyStorageUnavailableError(
-                f"Journal storage {journal_file_path(locator)} changed while "
-                f"study {snapshot.study_name!r} was being opened: trial {captured.number} "
-                "no longer matches the complete snapshot read first."
-            )
-
-
-def _open_existing_journal_study(
-    snapshot: optuna.Study, live_storage: JournalStorage, storage_url: str
-) -> optuna.Study:
-    """Open a journal study live once a complete snapshot, read first, has proved it exists.
-
-    Opening only a study the snapshot holds keeps Optuna from creating a missing journal or
-    study during lookup. The live replay must retain the captured study and trial identities.
-
-    :param optuna.Study snapshot: The study as the complete snapshot replayed it.
-    :param JournalStorage live_storage: Live storage on the same journal, built after the
-        snapshot was read; the studies of one phase share it, so it replays the journal once.
-    :param str storage_url: Journal storage URL holding the study, named in a refusal.
-    :return optuna.Study: The live study.
-    :raises StudyStorageUnavailableError: The live replay lost the study or disagrees with
-        the snapshot.
-    """
-    try:
-        live = optuna.load_study(study_name=snapshot.study_name, storage=live_storage)
-    except KeyError as exc:
-        raise StudyStorageUnavailableError(
-            f"Journal storage {journal_file_path(storage_url)} lost study "
-            f"{snapshot.study_name!r} between its complete snapshot and the live replay."
-        ) from exc
-    _require_replay_matches_snapshot(snapshot, live, storage_url)
-    return live
-
-
-def open_registry_study(locator: str, study_name: str) -> optuna.Study | None:
-    """Validate and open the live study named by a recovery-registry locator.
-
-    The caller holds the experiment lock. Scan the locator's whole ledger before
-    opening any study, repair a partial final record, then confirm absence in a complete
-    snapshot or open the study live through :func:`_open_existing_journal_study`.
-    Missing journals and studies return ``None`` without creating storage.
-
-    :param str locator: Storage URL recorded in (or recovered for) the entry.
-    :param str study_name: Study the registry entry names.
-    :return optuna.Study | None: The live study, or ``None`` when the ledger
-        confirms it does not hold one called ``study_name``.
-    :raises StudySchemaMismatchError: The ledger holds unsupported PhaseSweep
-        study state.
-    :raises IncompleteJournalRecordError: The journal's partial final record
-        could not be repaired.
-    :raises StudyStorageUnavailableError: The ledger exists but could not be
-        read completely, or a journal changed while the study was being opened.
-    :raises ValueError: ``locator`` selects an unsupported local storage backend.
-    """
-    _scan_ledger_format(locator)
-    _repair_incomplete_journal_record(locator)
-    snapshot = _load_journal_study_snapshot(locator, study_name)
-    if snapshot is None:
-        return None
-    return _open_existing_journal_study(snapshot, _resolve_storage(locator), locator)

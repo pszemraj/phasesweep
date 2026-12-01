@@ -65,7 +65,7 @@ def fail_prepared_snapshot_reads(monkeypatch: pytest.MonkeyPatch, generation_id:
                 raise OSError("journal storage is locked")
 
             with monkeypatch.context() as capture_patch:
-                capture_patch.setattr(engine_ledger, "_journal_snapshot_storage", locked_read)
+                capture_patch.setattr(engine_ledger, "_journal_snapshot", locked_read)
                 return original_stats(ledger, published_trials, study_names)
 
         return original_stats(ledger, published_trials, study_names)
