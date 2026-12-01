@@ -1064,7 +1064,7 @@ def test_sync_reports_local_creation_record_failures(
     from phasesweep.errors import OperatorAction
     from phasesweep.runtime.files import UnsafePrivatePathError
     from phasesweep.tracking import session
-    from phasesweep.tracking.records import RunBinding, RunIdentity
+    from phasesweep.tracking.records import FindAction
 
     experiment = native_experiment(tmp_path)
     generation = "1" * 32
@@ -1082,19 +1082,20 @@ def test_sync_reports_local_creation_record_failures(
         session.write_record(path, {"schema_version": 1, "identity": None})
 
     def find(
-        configured: Experiment, identity: RunIdentity, *args: object, **kwargs: object
-    ) -> RunBinding | None:
+        configured: Experiment, generation_id: str, request: FindAction, *args: object
+    ) -> dict[str, object]:
+        identity = request["binding"]
         if identity["generation_id"] == other:
-            return None
+            return {"found": False}
         assert failure != "invalid-intent"
-        return {**identity, "run_id": "found-run"}
+        return {"found": True, "binding": {**identity, "run_id": "found-run"}}
 
     def write(*args: object, **kwargs: object) -> None:
         if failure == "unsafe-binding":
             raise UnsafePrivatePathError("unsafe binding path")
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(session, "_find_bound", find)
+    monkeypatch.setattr(session, "call_tracking", find)
     monkeypatch.setattr(session, "write_record", write)
     tally = session.DeliveryTally()
     collected = resolve_creations(experiment, None, tally=tally)

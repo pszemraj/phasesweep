@@ -596,7 +596,7 @@ def _settle_pending_creation(
     deadline: float | None,
     worker_generation: str | None,
 ) -> RunBinding | None:
-    """Bind the run a pending creation's request made, retiring the intent once it is settled.
+    """Search read-only for the run a pending creation's request made; bind it, or retire an expired intent.
 
     An intent with no run is retired only when its request window ended before the search
     started, since a search inside the window may miss a run that appears later.
@@ -613,14 +613,16 @@ def _settle_pending_creation(
     :return RunBinding | None: The bound run, or ``None`` when no run carries the identity.
     """
     expired = time.time() >= creation_window_end(experiment, pending)
-    binding = _find_bound(
-        experiment,
-        identity,
-        environment,
-        timeout_at=timeout_at,
-        deadline=deadline,
-        worker_generation=worker_generation,
+    request: FindAction = {"action": "find", "binding": identity, "timeout_at": timeout_at}
+    found = call_tracking(
+        experiment, worker_generation or identity["generation_id"], request, environment, deadline
     )
+    if found.get("found") is True:
+        binding: RunBinding | None = validate_binding(found.get("binding"))
+    elif found.get("found") is False and "binding" not in found:
+        binding = None
+    else:
+        raise ValueError("MLflow lookup response did not say whether it found the run.")
     if binding is not None:
         write_record(pending.with_suffix("").with_suffix(".json"), binding)
     if binding is not None or expired:
@@ -639,38 +641,6 @@ def _retire_creation(path: Path) -> None:
             os.unlink(path.name, dir_fd=directory_fd)
         finally:
             os.close(directory_fd)
-
-
-def _find_bound(
-    experiment: Experiment,
-    identity: RunIdentity,
-    environment: Mapping[str, str],
-    *,
-    timeout_at: float,
-    deadline: float | None,
-    worker_generation: str | None = None,
-) -> RunBinding | None:
-    """Search an identity's run read-only, polling until ``timeout_at``.
-
-    :param Experiment experiment: Configured experiment.
-    :param RunIdentity identity: Exact creation identity.
-    :param Mapping[str, str] environment: Composed credentials and transport.
-    :param float timeout_at: Absolute monotonic time the search stops polling at.
-    :param float | None deadline: Existing execution deadline.
-    :param str | None worker_generation: Invocation registering the search, defaulting to the
-        identity's own generation.
-    :raises ValueError: The lookup response was malformed.
-    :return RunBinding | None: The verified binding, or ``None`` when no run carries the identity.
-    """
-    request: FindAction = {"action": "find", "binding": identity, "timeout_at": timeout_at}
-    found = call_tracking(
-        experiment, worker_generation or identity["generation_id"], request, environment, deadline
-    )
-    if found.get("found") is False and "binding" not in found:
-        return None
-    if found.get("found") is True:
-        return validate_binding(found.get("binding"))
-    raise ValueError("MLflow lookup response did not say whether it found the run.")
 
 
 def pending_creation_records(
