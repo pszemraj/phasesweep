@@ -18,9 +18,8 @@ from typing import Literal, NotRequired, TypeAlias, TypedDict, get_args
 
 import optuna
 
-from phasesweep.config.common import is_sha256_hex
 from phasesweep.engine.optuna import _trial_run_state
-from phasesweep.engine.provenance import CodeRevision
+from phasesweep.engine.provenance import CodeRevision, _checked_code_revision
 from phasesweep.engine.repeats import (
     RankedGroup,
     RepeatAxis,
@@ -877,20 +876,20 @@ def _validate_code_revision_detail(detail: object) -> CodeRevisionDetail:
         trials = _trial_numbers(entry["trials"], label="code_revision trials")
         if not isinstance(generation_id, str) or not generation_id or not trials:
             raise ValueError("confound code_revision generation is malformed")
-        if (
-            record == "recorded"
-            and isinstance(commit, str)
-            and commit
-            and is_sha256_hex(tree)
-            and isinstance(dirty, bool)
-        ):
+        if record == "recorded":
+            try:
+                revision = _checked_code_revision(commit, tree, dirty)
+            except ValueError as exc:
+                raise ValueError(
+                    "confound code_revision generation record is inconsistent"
+                ) from exc
             generations.append(
                 {
                     "generation_id": generation_id,
                     "record": "recorded",
-                    "commit": commit,
-                    "tree": tree,
-                    "dirty": dirty,
+                    "commit": revision["commit"],
+                    "tree": revision["tree"],
+                    "dirty": revision["dirty"],
                     "trials": trials,
                 }
             )

@@ -203,13 +203,25 @@ def _parse_code_revision(record: Mapping[str, object]) -> CodeRevision | None:
     revision = json_object(raw)
     if set(revision) != {"commit", "tree", "dirty"}:
         raise ValueError("it must be null or hold exactly commit, tree and dirty")
-    commit = json_text(revision, "commit")
-    if _GIT_COMMIT_PATTERN.fullmatch(commit) is None:
+    return _checked_code_revision(
+        json_text(revision, "commit"), revision["tree"], revision["dirty"]
+    )
+
+
+def _checked_code_revision(commit: object, tree: object, dirty: object) -> CodeRevision:
+    """Validate the fields of a recorded trainer revision, wherever a record repeats them.
+
+    :param object commit: The recorded commit.
+    :param object tree: The recorded tree digest.
+    :param object dirty: The recorded dirty flag.
+    :raises ValueError: ``commit`` is not a full lowercase hex git commit id, ``tree`` is not a
+        lowercase hex SHA-256 digest, or ``dirty`` is not a boolean.
+    :return CodeRevision: The revision.
+    """
+    if not isinstance(commit, str) or _GIT_COMMIT_PATTERN.fullmatch(commit) is None:
         raise ValueError("commit must be a full lowercase hex git commit id")
-    tree = revision["tree"]
     if not is_sha256_hex(tree):
         raise ValueError("tree must be a lowercase hex SHA-256 digest")
-    dirty = revision["dirty"]
     if not isinstance(dirty, bool):
         raise ValueError("dirty must be a boolean")
     return {"commit": commit, "tree": tree, "dirty": dirty}

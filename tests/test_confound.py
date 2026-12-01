@@ -297,6 +297,21 @@ def test_code_revision_flags_what_cannot_be_shown_equal_and_never_raises() -> No
     )
 
 
+def test_validator_rejects_a_recorded_revision_without_a_full_commit_id() -> None:
+    """A recorded generation's commit is held to the reproducibility record's full hex id."""
+    trials = _generation_trials("g1", "g2")
+    revisions: dict[str, RevisionRead] = {
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
+    }
+    block = _assess(trials, trials, revisions=revisions)
+    assert _validate_confound_block(block, winner_trial=1) == block
+    edited = json.loads(json.dumps(block).replace(_COMMIT_A, "abc1234"))
+
+    with pytest.raises(ValueError, match="code_revision generation record is inconsistent"):
+        _validate_confound_block(edited, winner_trial=1)
+
+
 def test_code_revision_warning_lists_each_distinct_revision_once_with_its_trials() -> None:
     """Generations at one commit read as one revision with its trial ranges, so the commit that differs stays listed."""
     trials = _generation_trials("g1", "g1", "g2", "g2", "g2", "g3", "g4", "g5")
