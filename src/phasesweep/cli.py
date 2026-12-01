@@ -110,6 +110,7 @@ from phasesweep.next_steps import (
     _resume_hint,
     _sync_stopped_text,
     _unsaved_tracking_comment,
+    output_stamps,
 )
 from phasesweep.reporting import _progress_values, report_objective
 from phasesweep.run_report import (
@@ -735,7 +736,7 @@ def run(
                 )
             )
         finished: list[TerminalReport] = []
-        wall_start, started = time.time(), time.monotonic()
+        before, started = output_stamps(config), time.monotonic()
         try:
             run_experiment(
                 config,
@@ -764,7 +765,7 @@ def run(
                         config,
                         finished[-1],
                         elapsed=time.monotonic() - started,
-                        wall_start=wall_start,
+                        before=before,
                         config_path=config_path,
                         settings=settings,
                         from_phase=from_phase,

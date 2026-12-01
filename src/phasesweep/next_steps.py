@@ -8,7 +8,9 @@ config path and ``--set`` assignments from :func:`_config_arguments`, so it past
 
 from __future__ import annotations
 
+import stat
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import click
@@ -79,12 +81,45 @@ def _resume_hint(config: Experiment, *, command: str, width: int) -> str:
     return "\n".join([*wrap(sentence, width), command])
 
 
+#: A file's inode, size, modification time and change time, which a rewrite changes.
+OutputStamp = tuple[int, int, int, int]
+
+
+def _output_stamp(path: Path) -> OutputStamp | None:
+    """Stamp a run output file, or say there is none.
+
+    :param Path path: An output file the closing block may list.
+    :return OutputStamp | None: The stamp, or None when no regular file is there.
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def output_stamps(config: Experiment) -> dict[Path, OutputStamp | None]:
+    """Stamp the per-phase output files before a run, to tell the files it writes from those it finds.
+
+    Stamps, not the time the run started: a filesystem with one-second timestamps dates a file
+    written in the run's first second before the run's start time. A generation summary needs
+    no stamp, since a run that did not replay its generation is the one that writes it.
+
+    :param Experiment config: The config about to run.
+    :return dict[Path, OutputStamp | None]: Each phase's ``trials.csv`` with its stamp.
+    """
+    paths = [_trials_csv_path(config, phase.name) for phase in config.phases]
+    return {path: _output_stamp(path) for path in paths}
+
+
 def _closing_block(
     config: Experiment,
     outcome: TerminalReport,
     *,
     elapsed: float,
-    wall_start: float,
+    before: Mapping[Path, OutputStamp | None],
     config_path: Path,
     settings: tuple[str, ...],
     from_phase: str | None,
@@ -94,8 +129,8 @@ def _closing_block(
     :param Experiment config: The config that ran.
     :param TerminalReport outcome: The engine's report of the finished invocation.
     :param float elapsed: Seconds the engine took.
-    :param float wall_start: ``time.time()`` when the engine started, to tell the files this
-        run wrote from those it found.
+    :param Mapping[Path, OutputStamp | None] before: :func:`output_stamps` from before the
+        run; a file is listed when it differs from its stamp there or had none.
     :param Path config_path: The config path as typed.
     :param tuple[str, ...] settings: The ``--set`` assignments as typed.
     :param str | None from_phase: The ``--from-phase`` value, if given.
@@ -117,7 +152,9 @@ def _closing_block(
     written = [
         path.relative_to(root).as_posix()
         for path in candidates
-        if path.is_relative_to(root) and path.is_file() and path.stat().st_mtime >= wall_start
+        if path.is_relative_to(root)
+        and (stamp := _output_stamp(path)) is not None
+        and stamp != before.get(path)
     ]
     return summary(
         config,
