@@ -1,6 +1,6 @@
 # config_reference.yaml: every key of a PhaseSweep experiment, in signature form (key: type = default), so it does not load. Start from https://github.com/pszemraj/phasesweep/blob/main/examples/example.yaml or a template: phasesweep init --list names them and phasesweep init --template NAME writes one.
 
-# Config file: the CONFIG argument of phasesweep run, validate, status, show-winners and sync-tracking, read once per invocation. No default file is searched.
+# Config file: the CONFIG argument of phasesweep run, validate, status, show-winners, prune and sync-tracking, read once per invocation. No default file is searched.
 # explain and MCP explain_config pin links to the installed release tag at read time, or to main for an editable or development install; this file links to development docs.
 # The MCP server rereads an edited config before its next tool call, and a failed reread refuses launches until fixed: https://github.com/pszemraj/phasesweep/blob/main/docs/mcp.md#the-catalog.
 # Precedence, lowest to highest: built-in defaults, the YAML, then CLI --set KEY=VALUE (https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#run-time-overrides). No environment variable sets a key.
@@ -404,7 +404,7 @@ storage: string | null = null
 
 # Directory for per-experiment generations, attempt directories, logs and winner files. Write . for the config file's directory; "" fails config load.
 # Warning: changing execution.cwd does not move it. Give trainer outputs a trial-specific path through trainer_config or trial_command.
-# Warning: nothing under it is pruned. Every trial keeps its directory, which its rerun reuses, and every attempt keeps its records, so have the trainer bound its own checkpoints.
+# Warning: a run deletes nothing under it. Every trial keeps its directory, which its rerun reuses, and every attempt keeps its records, so have the trainer bound its own checkpoints; phasesweep prune CONFIG --confirm deletes the directories no later run needs: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#output-layout.
 workdir: string = "./runs"
 
 # Operator-defined identifiers of inputs outside this YAML that git does not capture, such as dataset_revision and dependency versions.
