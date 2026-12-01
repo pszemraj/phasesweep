@@ -139,6 +139,7 @@ from phasesweep.runtime.terminal import (
     command_line,
     display_path,
     fit_lines,
+    path_word,
     plural,
     terminal_width,
     use_color,
@@ -552,7 +553,7 @@ def init(template: str, list_templates: bool, output: str) -> None:
     # Name the expanded path, never the raw option value: shell quoting
     # suppresses "~" expansion, so a quoted raw "~/x.yaml" would name a
     # different (nonexistent) file than the one just written.
-    config_arg = str(expanded)
+    config_arg = path_word(expanded)
     click.echo(f"Wrote the {template} template to {target}")
     click.echo("\nNext: read the template header for prerequisites and trainer adaptation, then:")
     click.echo(f"  {command_line('validate', config_arg)}")
@@ -866,9 +867,10 @@ def _config_arguments(config_path: Path, settings: tuple[str, ...]) -> list[str]
 
     :param Path config_path: The config path as typed.
     :param tuple[str, ...] settings: The ``--set`` assignments as typed.
-    :return list[str]: The path, then each ``--set`` and its assignment, ready for :func:`command_line`.
+    :return list[str]: The path, with ``./`` before one that starts with ``-``, then each ``--set``
+        and its assignment, ready for :func:`command_line`.
     """
-    return [str(config_path), *(part for item in settings for part in ("--set", item))]
+    return [path_word(config_path), *(part for item in settings for part in ("--set", item))]
 
 
 def _rerun_command(config_path: Path, settings: tuple[str, ...], from_phase: str | None) -> str:

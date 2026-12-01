@@ -238,6 +238,19 @@ def command_line(*words: str) -> str:
     return " ".join(shell_word(word) for word in ("phasesweep", *words))
 
 
+def path_word(path: Path) -> str:
+    """Spell a path for a printed command's positional argument, where no option parser takes it.
+
+    :class:`~pathlib.Path` drops a leading ``./``, so a file named ``-sweep.yaml`` would print
+    as an unknown option; such a path gets its ``./`` back.
+
+    :param Path path: The path as the operator typed it, relative or absolute.
+    :return str: The path, with ``./`` before a relative one that starts with ``-``.
+    """
+    text = str(path)
+    return f"./{text}" if text.startswith("-") else text
+
+
 def plural(count: int, noun: str) -> str:
     """Pair ``count`` with ``noun`` in the singular for one and the regular plural otherwise.
 

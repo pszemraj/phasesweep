@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -521,6 +522,21 @@ def test_validate_says_what_it_left_to_the_dry_run_and_gives_its_command_whole(
     ]
     assert all(len(line) <= columns for line in sentence)
     assert sum(line.startswith("Checked the config alone") for line in lines) == 1
+
+
+def test_a_printed_command_names_a_config_that_starts_with_a_dash_as_a_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``Path`` drops ``./``, so ``-sweep.yaml`` gets it back and the pasted command parses."""
+    monkeypatch.chdir(tmp_path)
+    assert invoke_cli_boundary(["init", "-o", "./-sweep.yaml"], monkeypatch) == 0
+    assert "  phasesweep validate ./-sweep.yaml" in capsys.readouterr().out.splitlines()
+
+    setting = ["--set", "phases[depth].gpu_policy=none"]
+    assert invoke_cli_boundary(["validate", "./-sweep.yaml", *setting], monkeypatch) == 0
+    printed = capsys.readouterr().out.splitlines()[-1]
+    assert printed.startswith("phasesweep run ./-sweep.yaml --set")
+    assert invoke_cli_boundary(shlex.split(printed)[1:], monkeypatch) == 0
 
 
 def test_a_from_phase_naming_no_phase_is_a_usage_error_that_lists_the_phases_in_words(
