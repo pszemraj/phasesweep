@@ -35,75 +35,44 @@ from phasesweep.runtime.files import (
 _PROBE_OUTLAST_SECONDS = 0.1
 
 
-def _lock_digest(material: dict[str, str]) -> str:
-    """Hash a lock-material dict into a 24-char hex digest.
+def _lock_path(name: str, material: dict[str, str], label: str, directory: Path) -> Path:
+    """Name a lock file after a namespace identity.
 
-    :param dict[str, str] material: Lock identity material.
-    :return str: First 24 hex characters of the canonical JSON's SHA-256.
+    :param str name: Readable prefix derived from the identity.
+    :param dict[str, str] material: Identity hashed into the filename.
+    :param str label: ``"output"`` or ``"storage"``.
+    :param Path directory: The lock directory.
+    :return Path: The lock file, which is created when first taken.
     """
     encoded = json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(encoded).hexdigest()[:24]
-
-
-def _lock_path_from_material(
-    name: str, material: dict[str, str], label: str, directory: Path
-) -> Path:
-    """Return a host lock path derived from a namespace identity.
-
-    The filename includes ``name`` as well as the digest; both must derive from the
-    same canonical namespace so alternate spellings contend on one lock.
-
-    :param str name: Human-readable prefix derived from the lock identity.
-    :param dict[str, str] material: Identity material hashed into the filename.
-    :param str label: Short lock role such as ``"output"`` or ``"storage"``.
-    :param Path directory: Validated host lock directory.
-    :return Path: Absolute lock path; the lock file is created lazily.
-    """
-    return directory / f"{name}__{label}__{_lock_digest(material)}.lock"
-
-
-def _storage_run_lock_material(experiment: Experiment) -> dict[str, str] | None:
-    """Identify the persistent storage study namespace, or return ``None`` for memory.
-
-    :param Experiment experiment: Experiment supplying storage and study namespace.
-    :return dict[str, str] | None: Canonical persistent-storage lock material,
-        or ``None`` for in-memory storage.
-    """
-    storage_identity = canonical_storage_identity(experiment.resolved_storage)
-    if storage_identity is None:
-        return None
-    return {
-        "kind": "persistent_storage",
-        "storage": storage_identity,
-        "experiment": experiment.experiment,
-    }
+    return directory / f"{name}__{label}__{hashlib.sha256(encoded).hexdigest()[:24]}.lock"
 
 
 def _run_lock_paths(experiment: Experiment, *, read_only: bool = False) -> list[Path]:
-    """Return sorted same-host output and persistent-storage lock paths.
+    """Return an experiment's output lock and, for persistent storage, its storage lock.
 
-    In-memory runs need only the output lock. Acquisition is nonblocking.
-
-    :param Experiment experiment: Experiment whose lock set is derived.
+    :param Experiment experiment: Experiment whose locks are named.
     :param bool read_only: Leave a missing default lock directory absent.
-    :return list[Path]: Lock paths in deterministic string order: one output
-        lock for in-memory storage, otherwise output and storage locks.
+    :return list[Path]: The lock files, sorted by path.
     """
     directory = _lock_dir(create=not read_only)
     output_identity = _artifact_root_identity(experiment)
     paths = [
-        _lock_path_from_material(
+        _lock_path(
             Path(output_identity).name,
             {"kind": "output", "experiment_dir": output_identity},
             "output",
             directory,
         )
     ]
-    storage_material = _storage_run_lock_material(experiment)
-    if storage_material is not None:
-        paths.append(
-            _lock_path_from_material(experiment.experiment, storage_material, "storage", directory)
-        )
+    storage_identity = canonical_storage_identity(experiment.resolved_storage)
+    if storage_identity is not None:
+        material = {
+            "kind": "persistent_storage",
+            "storage": storage_identity,
+            "experiment": experiment.experiment,
+        }
+        paths.append(_lock_path(experiment.experiment, material, "storage", directory))
     return sorted(paths, key=str)
 
 
@@ -137,22 +106,6 @@ def experiment_is_busy(experiment: Experiment) -> bool:
     return False
 
 
-def _lock_outlasting_probes(path: Path) -> IO[str] | None:
-    """Take one experiment lock, retrying for :data:`_PROBE_OUTLAST_SECONDS` while it is held.
-
-    :param Path path: Lock file to take exclusively.
-    :return IO[str] | None: The held lock handle, or ``None`` when another process
-        still holds the lock once the retry window has passed.
-    """
-    deadline = time.monotonic() + _PROBE_OUTLAST_SECONDS
-    while (handle := try_lock_file(path)) is None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        time.sleep(min(0.002, remaining))
-    return handle
-
-
 @contextlib.contextmanager
 def _experiment_lock(experiment: Experiment) -> Iterator[None]:
     """Hold same-host advisory locks for the whole phase-chained experiment.
@@ -169,19 +122,21 @@ def _experiment_lock(experiment: Experiment) -> Iterator[None]:
     handles: list[IO[str]] = []
     try:
         for path in paths:
-            handle = _lock_outlasting_probes(path)
-            if handle is None:
-                # Both locks are keyed on what the experiment uses (its resolved output
-                # directory, and its storage with its name), so the holder may run another
-                # config or an experiment name linked to the same directory.
-                raise ExperimentLockBusyError(
-                    f"Another phasesweep process holds the lock experiment "
-                    f"{experiment.experiment!r} needs (lock file: {path}).",
-                    remediation=(
-                        "Wait for the process that holds this experiment's lock to finish, "
-                        "then retry."
-                    ),
-                )
+            deadline = time.monotonic() + _PROBE_OUTLAST_SECONDS
+            while (handle := try_lock_file(path)) is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    # The holder may run another config or an experiment name linked to
+                    # the same directory, since both locks are keyed on what it uses.
+                    raise ExperimentLockBusyError(
+                        f"Another phasesweep process holds the lock experiment "
+                        f"{experiment.experiment!r} needs (lock file: {path}).",
+                        remediation=(
+                            "Wait for the process that holds this experiment's lock to finish, "
+                            "then retry."
+                        ),
+                    )
+                time.sleep(min(0.002, remaining))
             handles.append(handle)
         yield
     finally:
