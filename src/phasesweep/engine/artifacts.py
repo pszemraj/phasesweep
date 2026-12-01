@@ -420,13 +420,18 @@ def _load_winner(
             if publication is None
             else "The last published generation holds no winner for it."
         )
+        # A resume loads skipped winners in config order, so every required phase before this
+        # one already has its winner and the resume can start here.
+        if phase.name != experiment.phases[0].name:
+            step = (
+                f"Run with `--from-phase {phase.name}` so the phase missing its winner runs first."
+            )
+        elif experiment.persistent:
+            step = "Run without --from-phase so the earlier phases run first."
+        else:
+            step = f"Run {_WITHOUT_FROM_PHASE_IN_MEMORY}."
         raise ResumeWinnerMissingError(
-            f"Winner file missing for phase {phase.name!r}: {absent}",
-            remediation=(
-                "Run without --from-phase so the earlier phases run first."
-                if experiment.persistent
-                else f"Run {_WITHOUT_FROM_PHASE_IN_MEMORY}."
-            ),
+            f"Winner file missing for phase {phase.name!r}: {absent}", remediation=step
         )
     path = path_ops._generation_winner_path(experiment, publication.generation_id, phase.name)
     validated = publication.winners[phase.name]

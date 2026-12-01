@@ -224,6 +224,27 @@ def test_from_phase_names_the_phase_a_published_generation_lacks(tmp_path: Path)
     assert refused.value.action is OperatorAction.FIX_CONFIG
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("storage", ["auto", None], ids=["persistent", "memory"])
+def test_from_phase_names_the_earliest_phase_missing_its_winner(
+    tmp_path: Path, storage: str | None
+) -> None:
+    """With only the first of three chained phases published, the step starts at the middle one."""
+    first = _chained_experiment(tmp_path / "runs").model_copy(update={"storage": storage})
+    run_experiment(first.model_copy(update={"phases": first.phases[:1]}))
+    chain = first.model_copy(
+        update={"phases": [*first.phases, Phase(name="grandchild", n_trials=1, inherits=["child"])]}
+    )
+
+    with pytest.raises(ResumeWinnerMissingError) as refused:
+        run_experiment(chain, from_phase="grandchild")
+
+    assert refused.value.remediation == (
+        "Run with `--from-phase child` so the phase missing its winner runs first."
+    )
+    assert set(run_experiment(chain, from_phase="child")) == {"parent", "child", "grandchild"}
+
+
 def test_cli_from_phase_into_a_workdir_without_results_names_the_fix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -288,8 +309,12 @@ def test_from_phase_refusal_explains_an_inspectable_unpublished_predecessor(
     error = refused.value
     message = _operational_error_text(error)
     assert "Winner file missing for phase 'parent'" in message
-    assert "Run without --from-phase so the earlier phases run first" in message
-    assert "so it runs first" not in message
+    if has_publication:
+        assert (
+            "Run with `--from-phase parent` so the phase missing its winner runs first" in message
+        )
+    else:
+        assert "Run without --from-phase so the earlier phases run first" in message
     assert "winner.yaml" not in message
     assert error.action is OperatorAction.FIX_CONFIG
     assert error.remediation is not None
