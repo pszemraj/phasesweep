@@ -1476,7 +1476,7 @@ def _reached_study_refusals(
             needs_new_trials = (
                 phase.n_trials > finished and not _at_accepted_partial_target(partial, phase)
                 if plan is None
-                else plan.launches[0] > 0
+                else min(plan.launches) > 0
             )
             if needs_new_trials:
                 _launch_preflight(experiment, phase.name, study if plan is None else plan.complete)

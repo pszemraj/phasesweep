@@ -556,8 +556,8 @@ def _preview_adoption(
             plan.adoption.describe(planned=True),
         )
     study = plan.complete
-    low, high = plan.launches
-    high_or_unknown: int | None = high
+    low = min(plan.launches)
+    high_or_unknown: int | None = max(plan.launches)
     placeholder = plan.adoption.rereads > 0
     if not plan.partial:
         verdicts: list[_PhaseResume | Winner | PhaseSweepError] = []
@@ -603,11 +603,9 @@ def _preview_adoption(
             kept = 1 if isinstance(verdicts[0], PhaseSweepError) else 0
             study = (plan.complete, plan.failed)[kept]
             if kept:
-                low, high_or_unknown = 0, plan.by_verdict[1]
-            elif isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
-                low, high_or_unknown = plan.launches
-            else:
-                low = plan.by_verdict[0]
+                low, high_or_unknown = 0, plan.launches[1]
+            elif not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
+                low = plan.launches[0]
                 retries = retry_target_ceiling(phase, finished=0, measured=0) is not None
                 high_or_unknown = None if retries else low
         for outcome, judged in zip(("measures", "fails"), verdicts, strict=True):

@@ -1526,10 +1526,8 @@ class AdoptionPlan:
     #: The study at its first launch when every re-read measures, and when every one fails.
     complete: optuna.Study
     failed: optuna.Study
-    #: Fewest and most launches to reach the target, over those two assumptions.
+    #: Launches to reach the target when every re-read measures, and when every one fails.
     launches: tuple[int, int]
-    #: Launches when every re-read measures, and when every one fails.
-    by_verdict: tuple[int, int]
     #: Whether a compatible study's accepted partial boundary carries over.
     partial: bool
 
@@ -1692,8 +1690,7 @@ def plan_adoption(
         adoption=adoption,
         complete=complete,
         failed=failed,
-        launches=(min(low, high), max(low, high)),
-        by_verdict=(low, high),
+        launches=(low, high),
         partial=partial,
     )
 
