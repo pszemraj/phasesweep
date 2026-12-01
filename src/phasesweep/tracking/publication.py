@@ -478,36 +478,45 @@ def _content(projection: Mapping[str, object], finish: str | None) -> JsonObject
     )
 
 
-def _shown_attempts(experiment: Experiment) -> dict[str, _Shown]:
-    """Index every generation's newest attempt record by attempt ID.
+def _shown_attempts(experiment: Experiment, attempt_ids: Collection[str]) -> dict[str, _Shown]:
+    """Index the newest record of each given attempt across generations by attempt ID.
 
     MLflow shows a run's metric point with the newest timestamp, and every record of one
     generation is stamped before any record of a later one, so the newest record is the latest
-    reading of the attempt whatever order the records are sent in.
+    reading of the attempt whatever order the records are sent in. Only the given attempts'
+    records and the winner references of the generations holding their newest records are
+    read, so a malformed record of another attempt never holds back these attempts' delivery.
 
     :param Experiment experiment: Configured experiment.
+    :param Collection[str] attempt_ids: Attempts whose records the caller saves or sends.
     :raises OSError: A record cannot be read.
     :raises ValueError: A record is malformed.
     :return dict[str, _Shown]: The newest record's timestamp, content and winner verdict per
-        attempt.
+        attempt that has a record.
     """
     root = tracking_root(experiment)
-    selected = {
-        (path.parent.parent.name, _read_delivery(path).binding.get("attempt_id"))
-        for path in root.glob(f"*/{DELIVERY_DIR}/winner-*.json")
-    }
-    shown: dict[str, _Shown] = {}
+    newest: dict[str, tuple[str, _Delivery]] = {}
     for path in root.glob(f"*/{DELIVERY_DIR}/attempt-*.json"):
-        delivery = _read_delivery(path)
         attempt_id = path.stem.removeprefix("attempt-")
-        if attempt_id not in shown or delivery.timestamp > shown[attempt_id].timestamp:
-            shown[attempt_id] = _Shown(
-                delivery.timestamp,
-                _content(delivery.projection, delivery.finish),
-                (path.parent.parent.name, attempt_id) in selected,
-                delivery.generation_id,
-            )
-    return shown
+        if attempt_id not in attempt_ids:
+            continue
+        delivery = _read_delivery(path)
+        if attempt_id not in newest or delivery.timestamp > newest[attempt_id][1].timestamp:
+            newest[attempt_id] = (path.parent.parent.name, delivery)
+    selected = {
+        (generation, _read_delivery(path).binding.get("attempt_id"))
+        for generation in {generation for generation, _ in newest.values()}
+        for path in (root / generation / DELIVERY_DIR).glob("winner-*.json")
+    }
+    return {
+        attempt_id: _Shown(
+            delivery.timestamp,
+            _content(delivery.projection, delivery.finish),
+            (generation, attempt_id) in selected,
+            delivery.generation_id,
+        )
+        for attempt_id, (generation, delivery) in newest.items()
+    }
 
 
 def _generation_timestamp(experiment: Experiment, generation_id: str) -> int | None:
@@ -690,8 +699,8 @@ def _save_attempt_intents(
         persistent storage, still RUNNING or no longer held by the ledger, once the invocation
         that owned it ended with confirmed cleanup or was killed outright, or ``None`` to
         finish only trials Optuna failed with confirmed cleanup.
-    :param Mapping[str, _Shown] | None shown: Every generation's newest attempt record, from
-        :func:`_shown_attempts`, for records saved after other generations' records; ``None``
+    :param Mapping[str, _Shown] | None shown: Each attempt's newest record across generations,
+        from :func:`_shown_attempts`, for records saved after other generations' records; ``None``
         for a live run's own attempts, which no other record names.
     :param int | None timestamp: Metric timestamp of a record rebuilt for an ended generation,
         from :func:`_generation_timestamp`; ``None`` stamps it now.
@@ -881,9 +890,13 @@ def _save_reading(
         name: validate_binding(winner.payload["objective_provenance"]["remote_capture"]["binding"])
         for name, winner in publication.winners.items()
     }
-    shown = _shown_attempts(experiment)
     timestamp = _generation_timestamp(experiment, generation_id) if ended else None
     attempts, trials = _reading_attempts(experiment, ledger, publication)
+    shown = _shown_attempts(
+        experiment,
+        {binding["attempt_id"] for _, binding in attempts}
+        | {binding["attempt_id"] for binding in bindings.values()},
+    )
     if attempts:
         _save_attempt_intents(
             experiment,
@@ -1134,7 +1147,9 @@ def _rebuild_attempt_intents(
         return
     phases = {binding["phase"] for attempts in unrecorded.values() for _, binding in attempts}
     trials = _attempt_trials(ledger, phases)
-    shown = _shown_attempts(experiment)
+    shown = _shown_attempts(
+        experiment, {b["attempt_id"] for attempts in unrecorded.values() for _, b in attempts}
+    )
     for generation_id, attempts in unrecorded.items():
         rows = [trials[b["attempt_id"]].trial for _, b in attempts if b["attempt_id"] in trials]
         reading = None
@@ -1518,6 +1533,7 @@ def _deliver_outstanding(
             pending = _pending_records(experiment, scope, skip=skip, shared=True)
             if tally.sending and (pending or own_pending):
                 _report_sending(pending, own_pending)
+        sent = {_read_delivery(path).binding.get("attempt_id") for path in pending + own_pending}
         _send(
             experiment,
             pending + own_pending,
@@ -1525,7 +1541,7 @@ def _deliver_outstanding(
             worker_generation=worker_generation,
             tally=tally,
             counted=set(pending),
-            newest=_shown_attempts(experiment),
+            newest=_shown_attempts(experiment, {item for item in sent if isinstance(item, str)}),
             deadline=deadline,
         )
     finally:

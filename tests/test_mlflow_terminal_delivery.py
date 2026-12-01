@@ -1209,6 +1209,35 @@ def test_scoped_sync_confirms_workers_from_other_generations_before_retrying(
     assert len(uploads) == 2
 
 
+def test_scoped_sync_is_not_blocked_by_another_attempts_malformed_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scoped sync reads only the records of the attempts it sends, wherever they are saved."""
+    experiment = native_experiment(tmp_path)
+    claim_ledger(validate_ledger(experiment))
+    empty = publication._projection(metrics={}, params={}, tags={}, summary={})
+    binding = {**mlflow_binding(), "generation_id": "older"}
+    record = publication._save_intent(experiment, "older", "attempt-probe", binding, empty)
+    other = {**mlflow_binding(), "generation_id": "newer", "attempt_id": "other"}
+    broken = publication._save_intent(experiment, "newer", "attempt-other", other, empty)
+    write_record(broken, {**read_record(broken), "state": "garbage"})
+    # The damage is one the record reader refuses by name, so only reading it fails the sync.
+    with pytest.raises(ValueError, match=f"{broken} has unknown state 'garbage'"):
+        publication._read_delivery(broken)
+    uploads: list[str] = []
+
+    def upload(request: Mapping[str, object], **_: object) -> dict[str, object]:
+        uploads.append(str(request["name"]))
+        return {}
+
+    monkeypatch.setattr(worker, "require_mlflow_sdk", lambda: None)
+    monkeypatch.setattr(session, "request_operation", upload)
+    assert publication.sync_tracking(experiment, "older") == {"pending": 0, "delivered": 1}
+    assert uploads == ["attempt-probe"]
+    assert read_record(record)["state"] == "delivered"
+    assert read_record(broken)["state"] == "garbage"
+
+
 @pytest.mark.integration
 def test_sync_leaves_superseded_publication_unresolved_when_its_record_cannot_be_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
