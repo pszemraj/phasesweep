@@ -1231,21 +1231,21 @@ def test_wandb_launch_failure_cannot_use_trainer_identity(tmp_path, monkeypatch,
             attempt_id="attempt",
         )
     assert result.cleanup_confirmed
-    original_abort = process._abort_launch
+    original_kill = process._kill_group
     aborted_groups: list[int] = []
 
     def fail_identity(path, identity):
         assert not path.exists()
         raise OSError("injected identity failure")
 
-    def uncertain_abort(proc, pgid):
-        assert original_abort(proc, pgid)
+    def uncertain_kill(proc, pgid=None):
+        assert original_kill(proc, pgid)
         assert isinstance(pgid, int)
         aborted_groups.append(pgid)
         return False
 
     monkeypatch.setattr(process, "_write_process_identity", fail_identity)
-    monkeypatch.setattr(process, "_abort_launch", uncertain_abort)
+    monkeypatch.setattr(process, "_kill_group", uncertain_kill)
     target = {
         "base_url": "https://example.test",
         "entity": "e",

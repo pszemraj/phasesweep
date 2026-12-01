@@ -1230,7 +1230,7 @@ def use_guardian_timing(
         f"""
         import importlib.util
         spec = importlib.util.spec_from_file_location(
-            "phasesweep_guardian", {process._supervisor_script_path()!r}
+            "phasesweep_guardian", {process._SUPERVISOR_SCRIPT_PATH!r}
         )
         assert spec is not None and spec.loader is not None
         guardian = importlib.util.module_from_spec(spec)

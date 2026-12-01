@@ -106,13 +106,12 @@ def write_lifecycle_record(
             os.unlink(stage)
 
 
-def _read_exact(fd: int, size: int) -> bytes | None:
+def read_exact(fd: int, size: int) -> bytes | None:
     """Read exactly ``size`` bytes from ``fd``, looping past partial reads.
 
     :param int fd: File descriptor to read from.
     :param int size: Exact number of bytes required.
-    :return bytes | None: The bytes read, or ``None`` if ``fd`` hit EOF before
-        ``size`` bytes were available.
+    :return bytes | None: The bytes, or ``None`` at end-of-file before ``size`` bytes.
     """
     chunks: list[bytes] = []
     remaining = size
@@ -125,28 +124,32 @@ def _read_exact(fd: int, size: int) -> bytes | None:
     return b"".join(chunks)
 
 
-def _read_launch_payload(ack_fd: int) -> tuple[str, dict[str, str], str | None] | None:
-    """Read the length-prefixed launch payload from the acknowledgement pipe.
+def encode_launch_payload(cmd: str, env: dict[str, str], cwd: str | None) -> bytes:
+    """Encode a trainer launch as a decimal byte length then the UTF-8 JSON body.
 
-    ``_HEADER_LEN`` ASCII decimal bytes specify the UTF-8 JSON body's byte length.
-    The body contains ``{"cmd": <str>, "env": {<str>: <str>}}`` and optional
-    ``"cwd": <str>``.
+    :param str cmd: Shell command the trainer runs with ``/bin/sh``.
+    :param dict[str, str] env: Full trainer environment.
+    :param str | None cwd: Trainer working directory, or ``None`` to keep the guardian's.
+    :return bytes: The framed payload :func:`_read_launch_payload` reads.
+    """
+    payload: dict[str, str | dict[str, str]] = {"cmd": cmd, "env": env}
+    if cwd is not None:
+        payload["cwd"] = cwd
+    body = json.dumps(payload).encode("utf-8")
+    return f"{len(body):0{_HEADER_LEN}d}".encode("ascii") + body
+
+
+def _read_launch_payload(ack_fd: int) -> tuple[str, dict[str, str], str | None] | None:
+    """Read the payload :func:`encode_launch_payload` framed from the acknowledgement pipe.
 
     :param int ack_fd: Read end of the acknowledgement pipe.
-    :return tuple[str, dict[str, str], str | None] | None: ``(cmd, env, cwd)``
-        on a well-formed payload; ``None`` on EOF, a malformed header, a
-        truncated body, or a body of the wrong shape.
+    :return tuple[str, dict[str, str], str | None] | None: ``(cmd, env, cwd)``, or ``None``
+        on end-of-file or a malformed frame.
     """
-    header = _read_exact(ack_fd, _HEADER_LEN)
-    if header is None:
+    header = read_exact(ack_fd, _HEADER_LEN)
+    if header is None or not header.isdigit():
         return None
-    try:
-        length = int(header.decode("ascii"))
-    except ValueError:
-        return None
-    if length < 0:
-        return None
-    body = _read_exact(ack_fd, length)
+    body = read_exact(ack_fd, int(header))
     if body is None:
         return None
     try:

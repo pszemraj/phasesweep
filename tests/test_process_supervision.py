@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Unpack
+from typing import NoReturn, Unpack
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -296,19 +296,18 @@ def test_spawn_interrupt_after_popen_preserves_cleanup_evidence(
         spawned.append(real_popen(argv, **kwargs))
         return spawned[-1]
 
-    def interrupt_read(_fd: int, _size: int, *, deadline: float) -> bytes:
-        del deadline
+    def interrupt_read(_fd: int, _size: int) -> bytes:
         raise KeyboardInterrupt
 
-    real_abort = process._abort_launch
+    real_kill = process._kill_group
 
-    def abort_with_verdict(proc: subprocess.Popen, pgid: int | None) -> bool:
-        real_abort(proc, pgid)
+    def kill_with_verdict(proc: subprocess.Popen, pgid: int | None = None) -> bool:
+        real_kill(proc, pgid)
         return cleanup_confirmed
 
     monkeypatch.setattr(process.subprocess, "Popen", capture_popen)
-    monkeypatch.setattr(process, "_read_pipe_frame", interrupt_read)
-    monkeypatch.setattr(process, "_abort_launch", abort_with_verdict)
+    monkeypatch.setattr(process._supervisor, "read_exact", interrupt_read)
+    monkeypatch.setattr(process, "_kill_group", kill_with_verdict)
     attempt_dir = tmp_path / "trial"
 
     expected = KeyboardInterrupt if cleanup_confirmed else UnsafeProcessCleanupError
@@ -363,14 +362,14 @@ def test_payload_delivery_interrupt_cleans_registered_trainer_group(
         started.read_bytes()  # Blocks until the trainer runs, so the interrupt cancels it.
         raise KeyboardInterrupt
 
-    real_abort = process._abort_launch
+    real_kill = process._kill_group
 
-    def abort_with_verdict(proc: subprocess.Popen, pgid: int | None) -> bool:
-        real_abort(proc, pgid)
+    def kill_with_verdict(proc: subprocess.Popen, pgid: int | None = None) -> bool:
+        real_kill(proc, pgid)
         return cleanup_confirmed
 
     monkeypatch.setattr(process, "_write_all", deliver_then_interrupt)
-    monkeypatch.setattr(process, "_abort_launch", abort_with_verdict)
+    monkeypatch.setattr(process, "_kill_group", kill_with_verdict)
     attempt_dir = tmp_path / "trial"
 
     expected = KeyboardInterrupt if cleanup_confirmed else UnsafeProcessCleanupError
@@ -407,14 +406,14 @@ def test_identity_write_failure_marks_launch_before_popen(
     """Guardian exit evidence survives a parent cleanup probe reporting uncertainty."""
     import phasesweep.runtime.process as process
 
-    real_abort_launch = process._abort_launch
+    real_kill = process._kill_group
 
-    def abort_but_report_uncertain(proc: subprocess.Popen[bytes], pgid: int | None) -> bool:
-        real_abort_launch(proc, pgid)
+    def kill_but_report_uncertain(proc: subprocess.Popen[bytes], pgid: int | None = None) -> bool:
+        real_kill(proc, pgid)
         return False
 
     _patch_process_identity_write_failure(monkeypatch)
-    monkeypatch.setattr(process, "_abort_launch", abort_but_report_uncertain)
+    monkeypatch.setattr(process, "_kill_group", kill_but_report_uncertain)
 
     attempt_dir = tmp_path / "trial"
     result = _run_supervised(
@@ -473,7 +472,7 @@ def test_kill_group_reports_unconfirmed_when_direct_child_reap_times_out(
     proc = Mock(pid=424243, returncode=None)
     proc.wait.side_effect = subprocess.TimeoutExpired(cmd="fake", timeout=0.0)
 
-    assert _kill_group(999999, proc) is False
+    assert _kill_group(proc, 999999) is False
 
 
 def test_hard_parent_death_before_identity_commit_never_starts_trainer(tmp_path: Path) -> None:
@@ -730,7 +729,6 @@ def test_spawn_blocked_supervisor_launch_argv_and_env(
     ``-I -S`` with a minimal sanitized environment; the trainer command must
     never appear in argv."""
     import phasesweep.runtime.process as process
-    import phasesweep.runtime.shutdown as shutdown
 
     captured: dict[str, object] = {}
     real_popen = subprocess.Popen
@@ -766,8 +764,7 @@ def test_spawn_blocked_supervisor_launch_argv_and_env(
     finally:
         os.close(ack_write)
         os.close(status_read)
-        _kill_group(pgid, proc)
-        shutdown._unregister(pgid)
+        _kill_group(proc, pgid)
 
 
 def test_spawn_blocked_supervisor_invalidates_pipe_fd_before_close(
@@ -786,7 +783,7 @@ def test_spawn_blocked_supervisor_invalidates_pipe_fd_before_close(
         InjectedClose(),
     )
     monkeypatch.setattr(process.subprocess, "Popen", lambda *args, **kwargs: fake_proc)
-    monkeypatch.setattr(process, "_abort_launch", lambda proc, pgid: True)
+    monkeypatch.setattr(process, "_kill_group", lambda proc, pgid=None: True)
     monkeypatch.setattr(process.os, "close", close_then_fail)
 
     with (
@@ -926,22 +923,24 @@ def test_unexpected_status_read_failure_preserves_cleanup_evidence(
     import phasesweep.runtime.shutdown as shutdown
 
     attempt_dir = tmp_path / "trial"
-    real_read_frame = process._read_pipe_frame
-    frame_reads = 0
+    real_read_exact = process._supervisor.read_exact
+    real_fd_ready = process.fd_ready
 
-    def fail_execution_status_read(_fd: int, _size: int) -> bytes:
+    def fail_execution_status_read(*_args: object, **_kwargs: object) -> NoReturn:
         raise OSError("injected execution status read failure")
 
-    def read_ready_then_arm_failure(fd: int, size: int, *, deadline: float) -> bytes | None:
-        nonlocal frame_reads
-        frame_reads += 1
-        if frame_reads == 2:
-            raise OSError("injected execution status read failure")
-        frame = real_read_frame(fd, size, deadline=deadline)
+    def fail_status_wait(fd: int, *, timeout: float, write: bool = False) -> bool:
+        if write:
+            return real_fd_ready(fd, timeout=timeout, write=True)
+        fail_execution_status_read()
+
+    def read_ready_then_arm_failure(fd: int, size: int) -> bytes | None:
+        frame = real_read_exact(fd, size)
         monkeypatch.setattr(process.os, "read", fail_execution_status_read)
+        monkeypatch.setattr(process, "fd_ready", fail_status_wait)
         return frame
 
-    monkeypatch.setattr(process, "_read_pipe_frame", read_ready_then_arm_failure)
+    monkeypatch.setattr(process._supervisor, "read_exact", read_ready_then_arm_failure)
     if not cleanup_confirmed:
         _report_uncertain_after_real_terminate(monkeypatch)
 

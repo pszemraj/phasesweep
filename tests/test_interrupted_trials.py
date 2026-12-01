@@ -679,7 +679,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
     try:
         process._write_all(
             ack_write,
-            process._encode_launch_payload(
+            process._supervisor.encode_launch_payload(
                 "exec " + shlex.join([sys.executable, str(trainer)]), os.environ.copy(), None
             ),
         )

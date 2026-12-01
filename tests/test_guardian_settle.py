@@ -583,7 +583,7 @@ def _spawn_guardian(
     try:
         process._write_all(
             ack_write,
-            process._encode_launch_payload("exec " + shlex.join(argv), os.environ.copy(), None),
+            supervisor.encode_launch_payload("exec " + shlex.join(argv), os.environ.copy(), None),
         )
     finally:
         os.close(ack_write)

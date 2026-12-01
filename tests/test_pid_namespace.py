@@ -39,11 +39,7 @@ from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import process as runtime_process
 from phasesweep.runtime.darwin import ProcessInfo
-from phasesweep.runtime.process import (
-    _trial_process_identity,
-    _write_process_identity,
-    run_supervised,
-)
+from phasesweep.runtime.process import _write_process_identity, run_supervised
 from phasesweep.runtime.reaper import (
     INITIAL_PID_NAMESPACE_LINK,
     PROCESS_IDENTITY_FILE,
@@ -419,19 +415,22 @@ def test_trial_process_identity_records_the_launching_namespace(tmp_path: Path) 
     if namespace is None:
         pytest.skip("/proc is not this process's own procfs")
 
-    identity = _trial_process_identity(
-        attempt_id="ns-attempt",
-        pid=os.getpid(),
-        pgid=os.getpid(),
-        pid_namespace=namespace,
-        guardian_pid=os.getppid(),
-    )
-    _write_process_identity(tmp_path / PROCESS_IDENTITY_FILE, identity)
+    with (tmp_path / "out.log").open("w") as out:
+        result = run_supervised(
+            "true",
+            env={},
+            stdout=out,
+            stderr=out,
+            timeout=None,
+            attempt_dir=tmp_path,
+            attempt_id="ns-attempt",
+        )
 
+    identity = read_stale_process_identity(tmp_path, expected_attempt_id="ns-attempt")
     assert identity.pid_namespace == namespace
-    assert identity.guardian_pid == os.getppid()
+    assert identity.pgid == identity.pid == result.pid
+    assert identity.guardian_pid not in {result.pid, os.getpid()}
     assert json.loads((tmp_path / PROCESS_IDENTITY_FILE).read_text())["pid_namespace"] == namespace
-    assert read_stale_process_identity(tmp_path, expected_attempt_id="ns-attempt") == identity
 
 
 def test_trial_launch_refuses_an_unreadable_pid_namespace_before_anything_exists(
