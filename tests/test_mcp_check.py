@@ -301,8 +301,13 @@ def test_check_catalog_rejects_unusable_state_layout(tmp_path: Path, blocked_pat
         Registry.load(catalog)
 
 
+@pytest.mark.parametrize(
+    "marker_text",
+    ['{"schema_version": "x"}\n', '{"schema_version": \n'],
+    ids=["non_integer_version", "truncated"],
+)
 def test_check_catalog_tells_the_operator_to_restore_a_malformed_format_marker(
-    tmp_path: Path,
+    tmp_path: Path, marker_text: str
 ) -> None:
     """A malformed marker refuses with the restore step, names the state directory once, and never suggests another state_dir."""
     catalog = write_mcp_config_catalog(
@@ -311,7 +316,7 @@ def test_check_catalog_tells_the_operator_to_restore_a_malformed_format_marker(
     )
     state_dir = tmp_path / "state"
     RunStore(state_dir)
-    private_atomic_write_text(state_dir / ".phasesweep-format.json", '{"schema_version": \n')
+    private_atomic_write_text(state_dir / ".phasesweep-format.json", marker_text)
 
     result = CliRunner().invoke(cli_main, ["mcp", "check", "--catalog", str(catalog)])
 

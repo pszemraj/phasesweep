@@ -212,10 +212,10 @@ def format_reads(current: int) -> str:
     return f"this PhaseSweep reads format {current}"
 
 
-def format_mismatch(version: object, current: int) -> str:
+def format_mismatch(version: int, current: int) -> str:
     """Word how a record's format differs from the one this PhaseSweep reads.
 
-    :param object version: The recorded version, or ``None``.
+    :param int version: The recorded version.
     :param int current: The version this PhaseSweep reads.
     :return str: Such as ``uses format 14; this PhaseSweep reads format 15``.
     """

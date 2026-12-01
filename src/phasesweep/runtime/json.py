@@ -191,14 +191,19 @@ def versioned_object(value: object, *, record: str, version: int) -> JsonObject:
     :param object value: Decoded JSON or YAML value.
     :param str record: What the record is, as the subject of the message.
     :param int version: The format version this PhaseSweep reads.
-    :raises RecordFormatError: The version is missing, not an integer, or another integer.
-    :raises ValueError: The value is not a JSON object.
+    :raises RecordFormatError: The version is another integer, so another PhaseSweep wrote it.
+    :raises ValueError: The value is not a JSON object, or its version is missing or not an
+        integer, so the record is damaged.
     :return JsonObject: The narrowed record.
     """
     if not isinstance(value, dict):
         raise ValueError(f"{record} is not a JSON object")
-    found = value.get("schema_version")
-    if type(found) is not int or found != version:
+    if "schema_version" not in value:
+        raise ValueError(f"{record} is malformed: it has no schema_version")
+    found = value["schema_version"]
+    if type(found) is not int:
+        raise ValueError(f"{record} is malformed: its schema_version {found!r} is not an integer")
+    if found != version:
         raise RecordFormatError(f"{record} {format_mismatch(found, version)}")
     return json_object(value)
 

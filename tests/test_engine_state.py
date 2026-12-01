@@ -20,7 +20,7 @@ from phasesweep.engine.state import (
     _winning_trials,
 )
 from phasesweep.formats import TRIAL_OUTCOME_SCHEMA_VERSION
-from phasesweep.runtime.json import JsonValue
+from phasesweep.runtime.json import JsonValue, RecordFormatError, versioned_object
 from tests.conftest import make_experiment, new_phase_study, phase_trials, trial_outcome
 
 
@@ -39,13 +39,25 @@ def test_the_outcome_parser_rejects_an_unknown_label_and_another_schema_version(
     assert _parsed_trial_outcome(previous) is None
 
 
-@pytest.mark.parametrize("version", [True, float(TRIAL_OUTCOME_SCHEMA_VERSION)])
+@pytest.mark.parametrize(
+    "version",
+    [True, float(TRIAL_OUTCOME_SCHEMA_VERSION), "x", None, TRIAL_OUTCOME_SCHEMA_VERSION + 1],
+)
 def test_the_outcome_parser_takes_only_an_integer_version(version: JsonValue) -> None:
-    """A boolean or float equal to the current version is not a version, so the outcome parses as nothing."""
+    """Only an integer is a version: a missing or non-integer one is damage, another integer another format."""
     payload = trial_outcome(1, "interrupted")
     assert _parsed_trial_outcome(payload) is not None
-    payload["schema_version"] = version
+    if version is None:
+        del payload["schema_version"]
+    else:
+        payload["schema_version"] = version
     assert _parsed_trial_outcome(payload) is None
+    another_format = type(version) is int
+    with pytest.raises(
+        ValueError, match="uses format" if another_format else "is malformed"
+    ) as caught:
+        versioned_object(payload, record="the outcome", version=TRIAL_OUTCOME_SCHEMA_VERSION)
+    assert isinstance(caught.value, RecordFormatError) is another_format
 
 
 @pytest.mark.parametrize("metric", [None, True, "1", float("inf"), float("nan")])

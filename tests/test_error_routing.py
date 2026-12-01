@@ -841,6 +841,13 @@ def _field_dropped(entry: Path) -> None:
     entry.write_text(json.dumps(payload))
 
 
+def _version_dropped(entry: Path) -> None:
+    """Drop a registry entry's schema version, which only damage or a hand edit removes."""
+    payload = json.loads(entry.read_text())
+    del payload["schema_version"]
+    entry.write_text(json.dumps(payload))
+
+
 def _previous_format(entry: Path) -> None:
     """Stamp a registry entry with the previous registry format."""
     payload = json.loads(entry.read_text())
@@ -1325,6 +1332,13 @@ ORIGIN_CASES = (
         raised=ProcessCleanupUncertainError,
         action=OperatorAction.RESTORE_TREE,
         message="is malformed.",
+    ),
+    RoutingCase(
+        id="registry_entry_unversioned",
+        trigger=_scan_registry(damage=_version_dropped),
+        raised=ProcessCleanupUncertainError,
+        action=OperatorAction.RESTORE_TREE,
+        message="the entry is malformed: it has no schema_version.",
     ),
     RoutingCase(
         id="registry_entry_other_format",

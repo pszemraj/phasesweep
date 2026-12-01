@@ -525,9 +525,10 @@ def test_run_store_marks_fresh_scaffolded_state(tmp_path: Path) -> None:
             f"format marker uses format {MCP_STATE_FORMAT_VERSION - 1}; "
             f"this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
         ),
-        # A boolean is not a version, and a marker without one is in no format this reads.
-        ('{"schema_version": true}\n', "format marker uses format True; this PhaseSweep reads"),
-        ("{}\n", "format marker has no format version; this PhaseSweep reads"),
+        # A missing or non-integer version is damage to restore, never another format.
+        ('{"schema_version": true}\n', "format marker .* is malformed"),
+        ('{"schema_version": "x"}\n', "format marker .* is malformed"),
+        ("{}\n", "format marker .* is malformed"),
     ],
 )
 def test_run_store_rejects_invalid_format_marker_without_mutation(
@@ -542,8 +543,11 @@ def test_run_store_rejects_invalid_format_marker_without_mutation(
     before = tree_snapshot(state_dir)
 
     # A malformed marker is damage to restore; another format is a format refusal.
-    with pytest.raises((UnsafePrivatePathError, ValueError), match=match):
+    with pytest.raises((UnsafePrivatePathError, ValueError), match=match) as caught:
         RunStore(state_dir)
+    damaged = "is malformed" in match
+    assert isinstance(caught.value, UnsafePrivatePathError) is damaged
+    assert isinstance(caught.value, mcp_runs.UnsupportedStateFormatError) is not damaged
 
     assert tree_snapshot(state_dir) == before
 

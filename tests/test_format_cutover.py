@@ -62,6 +62,7 @@ from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEM
 from phasesweep.mcp.recovery import (
     _load_recovery_studies,
 )
+from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_handler_scope
 from tests.conftest import (
     JOURNAL_CREATE_STUDY,
@@ -192,22 +193,24 @@ def test_artifact_root_format_refusal_names_a_step_that_is_accepted(
     run_experiment(old.model_copy(update=followed))
 
 
-def test_artifact_binding_without_a_version_is_refused_as_unversioned(tmp_path: Path) -> None:
-    """A binding that records no format version is worded as unversioned, never as format None."""
+@pytest.mark.parametrize("version", [None, True, "x"], ids=["missing", "boolean", "text"])
+def test_artifact_binding_without_an_integer_version_is_restored_not_a_format(
+    tmp_path: Path, version: JsonValue
+) -> None:
+    """A binding with no integer version is damage to restore, never another format to start over from."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
     binding_path = _artifact_root_binding_path(materialized.experiment)
     binding = json.loads(binding_path.read_text())
-    del binding["schema_version"]
+    if version is None:
+        del binding["schema_version"]
+    else:
+        binding["schema_version"] = version
     binding_path.write_text(json.dumps(binding) + "\n")
 
-    with pytest.raises(
-        ArtifactRootConflictError,
-        match=(
-            "has no format version; this PhaseSweep reads format "
-            f"{ARTIFACT_ROOT_BINDING_SCHEMA_VERSION}\\.$"
-        ),
-    ):
+    with pytest.raises(ArtifactRootConflictError, match="is malformed: its? ") as caught:
         run_experiment(materialized.experiment)
+    assert caught.value.action is OperatorAction.RESTORE_TREE
+    assert "this PhaseSweep reads format" not in str(caught.value)
 
 
 @pytest.mark.parametrize("format_record", ["artifact-root", "study"])

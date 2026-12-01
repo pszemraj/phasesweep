@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import json
 import os
 import signal
 import subprocess
@@ -61,7 +62,7 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUnc
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.runs import RunStore
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, RecordFormatError
 from phasesweep.runtime.process import write_attempt_lifecycle
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
@@ -689,6 +690,19 @@ def test_read_stale_process_identity_rejects_malformed_or_partial_records(
 
     with pytest.raises((OSError, ValueError)):
         read_stale_process_identity(tmp_path, expected_attempt_id="attempt")
+
+
+def test_read_stale_process_identity_calls_a_missing_version_damage(tmp_path: Path) -> None:
+    """An identity with no schema_version is malformed, not written by another PhaseSweep."""
+    write_trial_identity(tmp_path, attempt_id="attempt", pid=12345, pgid=12345, starttime=111)
+    path = tmp_path / PROCESS_IDENTITY_FILE
+    payload = json.loads(path.read_text())
+    del payload["schema_version"]
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(ValueError, match="is malformed: it has no schema_version") as caught:
+        read_stale_process_identity(tmp_path, expected_attempt_id="attempt")
+    assert not isinstance(caught.value.__cause__, RecordFormatError)
 
 
 def test_read_stale_process_identity_rejects_wrong_attempt(tmp_path: Path) -> None:
