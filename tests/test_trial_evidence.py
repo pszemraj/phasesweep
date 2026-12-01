@@ -38,8 +38,8 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
 )
 from phasesweep.errors import NEW_STUDY_STEP, OTHER_FORMAT_STEP, OperatorAction
-from phasesweep.evidence.evaluation import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.evidence.models import JsonExtractor, WandbExtractor, WandbSummaryRequiredGate
+from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from tests.conftest import (
     make_experiment,
     phase_study,

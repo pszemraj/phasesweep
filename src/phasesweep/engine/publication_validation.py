@@ -27,14 +27,13 @@ from phasesweep.engine.state import (
     _GENERATION_FILE_FILENAMES,
     _MANIFEST_GENERATION_FILE_KINDS,
     GENERATION_CONFIG_SNAPSHOT_FILENAME,
-    GENERATION_SUMMARY_SCHEMA_VERSION,
-    PUBLICATION_POINTER_SCHEMA_VERSION,
     WINNER_FILENAME,
     WinnerSource,
     _parse_winner_source,
     _validate_observed_block,
 )
 from phasesweep.errors import OTHER_FORMAT_STEP, format_mismatch
+from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION, PUBLICATION_POINTER_SCHEMA_VERSION
 from phasesweep.runtime.files import file_sha256
 from phasesweep.runtime.json import JsonObject, json_object
 

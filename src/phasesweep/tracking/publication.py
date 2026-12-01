@@ -22,6 +22,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     operator_step,
 )
+from phasesweep.formats import SOURCE_SCHEMA_VERSION
 from phasesweep.runtime.json import (
     JsonObject,
     json_number,
@@ -42,7 +43,6 @@ from phasesweep.tracking.session import (
     ORIGINAL_TARGET_STEP,
     PENDING_GENERATION_BINDING_FILE,
     SOURCE_FILE,
-    SOURCE_SCHEMA_VERSION,
     SUMMARY_RECORD,
     SYNC_TRACKING_STEP,
     DeliveryTally,

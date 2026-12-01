@@ -43,7 +43,6 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
     TRIAL_OUTCOME_ATTR,
     _trial_attempt_dir,
     _trial_interrupted,
@@ -54,6 +53,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
 )
+from phasesweep.formats import SOURCE_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.runtime import process
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.tracking import mlflow as worker
@@ -1136,7 +1136,7 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     assert pending.read_text(encoding="utf-8") == "{}"
 
     source = tracking_root(experiment) / session.SOURCE_FILE
-    recorded = read_record(source, schema_version=session.SOURCE_SCHEMA_VERSION)
+    recorded = read_record(source, schema_version=SOURCE_SCHEMA_VERSION)
     write_record(source, {**recorded, "schema_version": 1})
     with pytest.raises(ValueError, match="Unsupported MLflow tracking record format"):
         publication.sync_tracking(reopened, "newer")

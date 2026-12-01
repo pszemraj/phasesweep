@@ -70,7 +70,6 @@ from phasesweep.engine.state import (
     RETURN_CODE_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
-    TRIAL_OUTCOME_SCHEMA_VERSION,
     _parsed_trial_outcome,
     _recovered_trial_state,
     _trial_attempt_dir,
@@ -84,6 +83,7 @@ from phasesweep.engine.study_policy import (
 from phasesweep.engine.workers import _await_worker_trials, _WorkerTrials
 from phasesweep.errors import OPERATOR_STEPS, OperatorAction, PhaseSweepError
 from phasesweep.evidence.wandb import WANDB_SDK_MISSING
+from phasesweep.formats import TRIAL_OUTCOME_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object
 from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
 from phasesweep.runtime.reaper import read_boot_id
@@ -646,7 +646,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
         import time
         from pathlib import Path
         original = guardian.write_lifecycle_record
-        def fail_intent(path: Path, *, attempt_id: str, state: str, ended_by: str | None, return_code: int | None, cleanup_confirmed: bool | None, duration_seconds: float | None) -> None:
+        def fail_intent(path: Path, *, schema_version: int, attempt_id: str, state: str, ended_by: str | None, return_code: int | None, cleanup_confirmed: bool | None, duration_seconds: float | None) -> None:
             if state == "terminating" and {intent_write_fails!r}:
                 Path({str(failed)!r}).touch()
                 raise OSError("intent write unavailable")
@@ -654,7 +654,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
                 Path({str(failed)!r}).touch()
                 while not Path({str(publish)!r}).exists():
                     time.sleep(0.01)
-            original(path, attempt_id=attempt_id, state=state, ended_by=ended_by, return_code=return_code, cleanup_confirmed=cleanup_confirmed, duration_seconds=duration_seconds)
+            original(path, schema_version=schema_version, attempt_id=attempt_id, state=state, ended_by=ended_by, return_code=return_code, cleanup_confirmed=cleanup_confirmed, duration_seconds=duration_seconds)
         guardian.write_lifecycle_record = fail_intent
         if not {procfs_available!r}:
             def no_procfs(path):

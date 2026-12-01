@@ -63,7 +63,6 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
     _interrupted_reruns,
     _recovered_trial_state,
     _study_schema_supported,
@@ -76,6 +75,7 @@ from phasesweep.errors import (
     format_found,
     format_reads,
 )
+from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.runtime.files import fsync_directory, journal_file_path, try_flock, unlock_file
 from phasesweep.runtime.shutdown import defer_shutdown_signals
 

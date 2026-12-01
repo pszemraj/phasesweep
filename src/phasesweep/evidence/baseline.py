@@ -28,6 +28,7 @@ from phasesweep.evidence.models import (
     WandbSummaryRequiredGate,
     is_captured_stream,
 )
+from phasesweep.formats import EVIDENCE_BASELINE_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_write_text
 from phasesweep.runtime.json import json_object, json_text, strict_json_loads
 
@@ -36,7 +37,6 @@ if TYPE_CHECKING:
 
     from phasesweep.config.models import Experiment, Phase
 
-EVIDENCE_BASELINE_SCHEMA_VERSION = 8
 EVIDENCE_BASELINE_FILE = "evidence_baseline.json"
 
 

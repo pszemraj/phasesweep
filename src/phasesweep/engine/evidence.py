@@ -27,7 +27,6 @@ from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     TRAINER_INPUT_ATTR,
-    TRAINER_INPUT_SCHEMA_VERSION,
     TRIAL_DIR_ATTR,
     Winner,
     _required_trial_dir,
@@ -49,7 +48,6 @@ from phasesweep.errors import (
 )
 from phasesweep.evidence.baseline import read_evidence_baseline
 from phasesweep.evidence.evaluation import (
-    EVIDENCE_PROVENANCE_SCHEMA_VERSION,
     TrialPathError,
     attempt_file,
     extractor_config_fingerprint,
@@ -68,6 +66,7 @@ from phasesweep.evidence.models import (
     _WandbSummarySource,
     is_captured_stream,
 )
+from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION, TRAINER_INPUT_SCHEMA_VERSION
 from phasesweep.runtime.commands import TRAINER_INPUT_FILENAMES
 from phasesweep.runtime.files import (
     file_sha256,

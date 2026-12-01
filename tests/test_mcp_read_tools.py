@@ -31,9 +31,9 @@ from phasesweep.engine.read import read_result
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
 )
 from phasesweep.evidence.models import JsonEnvelopeExtractor
+from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
     McpToolError,
     RunPersistentStateUnavailableError,

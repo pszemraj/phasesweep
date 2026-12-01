@@ -33,11 +33,11 @@ from phasesweep.engine.state import (
     TRIAL_TARGET_ATTR,
 )
 from phasesweep.engine.trial import _environment_identity
+from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import _RecoveryNeeds
 from phasesweep.runtime.process import _write_process_identity, write_attempt_lifecycle
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
-    PROCESS_IDENTITY_SCHEMA_VERSION,
     StaleProcessIdentity,
     kill_stale_group,
     read_boot_id,

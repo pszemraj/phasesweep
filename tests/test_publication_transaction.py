@@ -61,7 +61,8 @@ from phasesweep.engine.read import read_result, read_status
 from phasesweep.engine.resume import _preflight_skipped_winners, _published_for_resume
 from phasesweep.engine.run import TerminalReport
 from phasesweep.engine.selection import NoFeasibleTrialError
-from phasesweep.engine.state import GENERATION_SUMMARY_SCHEMA_VERSION, Winner
+from phasesweep.engine.state import Winner
+from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
 from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime import files as runtime_files
 from phasesweep.runtime import shutdown as runtime_shutdown

@@ -34,6 +34,7 @@ from phasesweep.evidence.models import (
     best_value_position_reason,
     no_position_reason,
 )
+from phasesweep.formats import CONFOUND_SCHEMA_VERSION
 from phasesweep.runtime.json import finite_nonnegative
 from phasesweep.runtime.terminal import objective_text, param_text, plural
 
@@ -51,8 +52,6 @@ ConfoundCheck = Literal["evaluation_point", "survivorship", "tie", "code_revisio
 """One comparability dimension, in the order every surface reports them."""
 
 CONFOUND_CHECKS: tuple[ConfoundCheck, ...] = get_args(ConfoundCheck)
-
-CONFOUND_SCHEMA_VERSION = 6
 
 
 class PositionGroup(TypedDict):

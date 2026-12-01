@@ -50,7 +50,6 @@ from phasesweep.engine.preview import (
 from phasesweep.engine.selection import _winner_summary_item
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
-    GENERATION_SUMMARY_SCHEMA_VERSION,
     PhaseCounts,
     Winner,
     _interrupted_reruns,
@@ -67,6 +66,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     operator_step,
 )
+from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
 from phasesweep.run_report import duration_text, report, run_totals, skipped_line, winner_line
 from phasesweep.runtime.files import (
     PlatformCapabilityError,

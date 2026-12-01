@@ -22,6 +22,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from phasesweep.config.common import SAFE_NAME_PATTERN, is_sha256_hex
+from phasesweep.formats import CLEANUP_UNCERTAINTY_SCHEMA_VERSION, MCP_STATE_FORMAT_VERSION
 from phasesweep.runtime.files import (
     UnsafePrivatePathError,
     absolute_path,
@@ -95,8 +96,6 @@ _RUN_EVIDENCE_SUFFIXES = (
 )
 #: The operator's step for a state directory in another format, which nothing migrates.
 FRESH_STATE_DIR_STEP = "Point the catalog's `state_dir` at a new directory."
-MCP_STATE_FORMAT_VERSION = 16
-CLEANUP_UNCERTAINTY_SCHEMA_VERSION = 1
 _STATE_FORMAT_MARKER_NAME = ".phasesweep-format.json"
 _STATE_FORMAT_MARKER_PAYLOAD = {"schema_version": MCP_STATE_FORMAT_VERSION}
 

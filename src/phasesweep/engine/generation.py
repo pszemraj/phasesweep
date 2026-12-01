@@ -22,7 +22,8 @@ from phasesweep._metadata import __version__
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import PublicationCommitError, RunRequestError
 from phasesweep.engine.fingerprints import _recorded_config_matches
-from phasesweep.engine.state import PUBLICATION_POINTER_SCHEMA_VERSION, PhaseCounts, Winner
+from phasesweep.engine.state import PhaseCounts, Winner
+from phasesweep.formats import PUBLICATION_POINTER_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_create_text
 from phasesweep.runtime.shutdown import absorb_shutdown_signals, signal_name
 

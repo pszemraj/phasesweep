@@ -29,6 +29,7 @@ from phasesweep.errors import (
     PhaseSweepError,
     operator_step,
 )
+from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.mcp.audit import AuditLogger
 from phasesweep.mcp.errors import CatalogError, ExperimentBusyError, RunNamespaceMismatchError
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
@@ -45,7 +46,6 @@ from phasesweep.runtime.process import (
 from phasesweep.runtime.reaper import (
     INITIAL_PID_NAMESPACE_LINK,
     PROCESS_IDENTITY_FILE,
-    PROCESS_IDENTITY_SCHEMA_VERSION,
     StaleProcessIdentity,
     cleanup_stale_trial_process,
     foreign_pid_namespace_reason,

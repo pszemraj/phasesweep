@@ -29,11 +29,11 @@ from phasesweep.engine.selection import _ranked_code_revisions, _ranked_revision
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
-    REPRODUCIBILITY_SCHEMA_VERSION,
     RERUN_OF_ATTR,
     TRIAL_DIR_ATTR,
 )
 from phasesweep.evidence.models import LogRegexExtractor
+from phasesweep.formats import REPRODUCIBILITY_SCHEMA_VERSION
 from tests.conftest import (
     invoke_cli_boundary,
     make_experiment,

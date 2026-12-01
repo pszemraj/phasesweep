@@ -19,6 +19,7 @@ from threading import Event, Thread
 import pytest
 
 import phasesweep.mcp.runs as mcp_runs
+from phasesweep.formats import CLEANUP_UNCERTAINTY_SCHEMA_VERSION, MCP_STATE_FORMAT_VERSION
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.runs import (
     RunHandle,
@@ -500,7 +501,7 @@ def test_run_store_marks_fresh_scaffolded_state(tmp_path: Path) -> None:
     RunStore(state_dir)
 
     marker = state_dir / ".phasesweep-format.json"
-    assert json.loads(marker.read_text()) == {"schema_version": mcp_runs.MCP_STATE_FORMAT_VERSION}
+    assert json.loads(marker.read_text()) == {"schema_version": MCP_STATE_FORMAT_VERSION}
     assert file_mode(marker) == 0o600
     assert (state_dir / "origin").read_text() == "catalog.yaml\n"
     assert (state_dir / "runs").is_dir()
@@ -512,18 +513,18 @@ def test_run_store_marks_fresh_scaffolded_state(tmp_path: Path) -> None:
     [
         ("not json\n", "format marker is unreadable or malformed"),
         (
-            json.dumps({"schema_version": mcp_runs.MCP_STATE_FORMAT_VERSION, "unexpected": True}),
+            json.dumps({"schema_version": MCP_STATE_FORMAT_VERSION, "unexpected": True}),
             "format marker is unreadable or malformed",
         ),
         (
             '{"schema_version": 0}\n',
             f"format marker declares format 0; this PhaseSweep reads format "
-            f"{mcp_runs.MCP_STATE_FORMAT_VERSION}",
+            f"{MCP_STATE_FORMAT_VERSION}",
         ),
         (
-            json.dumps({"schema_version": mcp_runs.MCP_STATE_FORMAT_VERSION - 1}),
-            f"format marker declares format {mcp_runs.MCP_STATE_FORMAT_VERSION - 1}; "
-            f"this PhaseSweep reads format {mcp_runs.MCP_STATE_FORMAT_VERSION}",
+            json.dumps({"schema_version": MCP_STATE_FORMAT_VERSION - 1}),
+            f"format marker declares format {MCP_STATE_FORMAT_VERSION - 1}; "
+            f"this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
         ),
     ],
 )
@@ -662,9 +663,7 @@ def _under_unsearchable_dir(tmp_path: Path) -> Path:
         (_marker_text("not json\n"), "is malformed"),
         (
             _marker_text(
-                json.dumps(
-                    {"schema_version": mcp_runs.MCP_STATE_FORMAT_VERSION, "unexpected": True}
-                )
+                json.dumps({"schema_version": MCP_STATE_FORMAT_VERSION, "unexpected": True})
             ),
             "is malformed",
         ),
@@ -673,7 +672,7 @@ def _under_unsearchable_dir(tmp_path: Path) -> Path:
         (_symlink_to_state_dir, "is a symlink"),
         (
             _marker_text('{"schema_version": 0}\n'),
-            f"declares format 0; this PhaseSweep reads format {mcp_runs.MCP_STATE_FORMAT_VERSION}",
+            f"declares format 0; this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
         ),
         # No marker and no run handles: the path names some other directory,
         # whatever its layout or permissions, and no chmod turns it into state.
@@ -1236,7 +1235,7 @@ def test_dead_runner_state_does_not_wait_for_confirmed_recovery(tmp_path: Path) 
             pytest.param(
                 {
                     **{
-                        "schema_version": mcp_runs.CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
+                        "schema_version": CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
                         "run_id": "exp-1",
                         "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                         "cleanup_confirmed": False,
@@ -1368,7 +1367,7 @@ def test_cleanup_marker_cannot_override_live_spawned_identity(tmp_path: Path) ->
         store.cleanup_uncertain_path(handle.run_id),
         json.dumps(
             {
-                "schema_version": mcp_runs.CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
+                "schema_version": CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
                 "run_id": handle.run_id,
                 "config_sha256": handle.config_sha256,
                 "pid": handle.pid,

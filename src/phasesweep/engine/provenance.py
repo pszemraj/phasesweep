@@ -18,8 +18,10 @@ from phasesweep._metadata import __version__
 from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import WinnerIntegrityError
-from phasesweep.engine.state import (
-    GENERATION_CONFIG_SNAPSHOT_FILENAME,
+from phasesweep.engine.state import GENERATION_CONFIG_SNAPSHOT_FILENAME
+from phasesweep.formats import (
+    EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
+    FINGERPRINT_SCHEMA_VERSION,
     GENERATION_SUMMARY_SCHEMA_VERSION,
     REPRODUCIBILITY_SCHEMA_VERSION,
     STUDY_SCHEMA_VERSION,
@@ -157,7 +159,7 @@ def _phase_config_fingerprint(phase_payload: JsonObject) -> str:
     :return str: SHA-256 hex digest (64 characters) of the canonicalised payload.
     """
     payload = {
-        "fingerprint_schema_version": fingerprint_ops.EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
+        "fingerprint_schema_version": EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
         **phase_payload,
     }
     return fingerprint_ops._semantic_payload_digest(payload)
@@ -264,8 +266,8 @@ def _write_generation_provenance(
             "reproducibility": REPRODUCIBILITY_SCHEMA_VERSION,
             "generation_summary": GENERATION_SUMMARY_SCHEMA_VERSION,
             "study_storage": STUDY_SCHEMA_VERSION,
-            "experiment_fingerprint": fingerprint_ops.EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
-            "phase_fingerprint": fingerprint_ops.FINGERPRINT_SCHEMA_VERSION,
+            "experiment_fingerprint": EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
+            "phase_fingerprint": FINGERPRINT_SCHEMA_VERSION,
         },
         "config_fingerprint": fingerprint_ops._experiment_semantic_fingerprint(experiment),
         "phase_config_fingerprints": [

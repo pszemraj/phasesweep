@@ -23,12 +23,13 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
 )
 from phasesweep.errors import ProcessCleanupUncertainError
+from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime.process import (
     ATTEMPT_LIFECYCLE_FILE,
     read_attempt_lifecycle,
     write_attempt_lifecycle,
 )
-from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE, PROCESS_IDENTITY_SCHEMA_VERSION
+from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 from tests.conftest import (
     addressed_phase_study,
     make_experiment,

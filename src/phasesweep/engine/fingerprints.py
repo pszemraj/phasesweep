@@ -22,7 +22,6 @@ from phasesweep.engine.growth import _GrowthVerdict, _search_space_growth, descr
 from phasesweep.engine.optuna import _draw_positions, _phase_namespace
 from phasesweep.engine.state import (
     PHASE_IDENTITY_ATTR,
-    PHASE_IDENTITY_SCHEMA_VERSION,
     PhaseIdentityRecord,
     SearchSpaceEntry,
     Winner,
@@ -36,6 +35,11 @@ from phasesweep.errors import (
     short_digest,
 )
 from phasesweep.evidence.models import WANDB_DESTINATION_ENV
+from phasesweep.formats import (
+    EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
+    FINGERPRINT_SCHEMA_VERSION,
+    PHASE_IDENTITY_SCHEMA_VERSION,
+)
 from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.terminal import plural
 
@@ -63,11 +67,8 @@ _RUN_CONTROL_KEYS = frozenset(
 #: The phase's reading settings, each with where W&B read controls sit inside it: a
 #: summary-presence gate carries them, and every dump of a phase leaves them out.
 _PHASE_READ_CONTROLS = {"gates": {"__all__": set(TRACKER_READ_CONTROLS)}}
-# Increment the schema versions when their fingerprint payloads change.
-FINGERPRINT_SCHEMA_VERSION = 14
 #: Where a phase identity payload keeps its reading settings (:func:`reading_settings`).
 READING_KEY = "reading"
-EXPERIMENT_FINGERPRINT_SCHEMA_VERSION = 11
 #: The viability bounds of the metric and each constraint. They judge what a trial measured,
 #: so a phase study's identity excludes them; a published result was selected under them, so
 #: the experiment fingerprint it records includes them.

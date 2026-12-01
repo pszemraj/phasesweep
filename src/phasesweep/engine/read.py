@@ -95,7 +95,6 @@ from phasesweep.engine.state import (
     DURATION_ATTR,
     FAILURE_REASON_ATTR,
     FINISHED_TRIAL_STATES,
-    GENERATION_SUMMARY_SCHEMA_VERSION,
     OBSERVED_PREFIX,
     RERUN_OF_ATTR,
     TRIAL_STATE_NAMES,
@@ -125,6 +124,7 @@ from phasesweep.errors import (
     OperatorAction,
 )
 from phasesweep.evidence.models import EXTRACTOR_KINDS
+from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonObject, JsonValue, float_or_none, json_object
 
 log = logging.getLogger(__name__)

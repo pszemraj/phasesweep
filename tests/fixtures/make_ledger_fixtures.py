@@ -61,11 +61,11 @@ FIXTURE_ENVIRONMENT: dict[str, str | None] = {
 }
 
 #: PhaseSweep study schema this fixture set is asserted against. Mirrors
-#: ``phasesweep.engine.state.STUDY_SCHEMA_VERSION``; kept as a literal so this
+#: ``phasesweep.formats.STUDY_SCHEMA_VERSION``; kept as a literal so this
 #: module names no PhaseSweep import before ``_isolate_environment`` runs.
 TARGET_STUDY_SCHEMA_VERSION = 27
 #: Artifact-root binding schema this fixture set is asserted against. Mirrors
-#: ``phasesweep.engine.artifact_roots.ARTIFACT_ROOT_BINDING_SCHEMA_VERSION``.
+#: ``phasesweep.formats.ARTIFACT_ROOT_BINDING_SCHEMA_VERSION``.
 TARGET_BINDING_SCHEMA_VERSION = 35
 #: Study user attribute holding the PhaseSweep study schema version.
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"

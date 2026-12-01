@@ -14,11 +14,11 @@ from phasesweep.engine.attempts import _attempt_process_resolution, _AttemptReco
 from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.errors import OperatorAction
+from phasesweep.formats import ATTEMPT_LIFECYCLE_SCHEMA_VERSION, PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import reaper
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import (
     ATTEMPT_LIFECYCLE_FILE,
-    ATTEMPT_LIFECYCLE_SCHEMA_VERSION,
     AttemptEnd,
     AttemptLifecycle,
     _write_process_identity,
@@ -27,7 +27,6 @@ from phasesweep.runtime.process import (
 )
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
-    PROCESS_IDENTITY_SCHEMA_VERSION,
     StaleProcessIdentity,
 )
 from tests.conftest import make_experiment, reaped_pid

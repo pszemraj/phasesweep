@@ -11,6 +11,11 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast, get_args
 
 from phasesweep.config.common import _validate_safe_name
 from phasesweep.engine.errors import StudySchemaMismatchError
+from phasesweep.formats import (
+    PHASE_IDENTITY_SCHEMA_VERSION,
+    STUDY_SCHEMA_VERSION,
+    TRIAL_OUTCOME_SCHEMA_VERSION,
+)
 from phasesweep.runtime.json import JsonObject, finite_nonnegative, json_object
 
 if TYPE_CHECKING:
@@ -235,9 +240,7 @@ ATTEMPT_ID_ATTR = "phasesweep_attempt_id"
 # space the study has run under with the draw position each took effect at. One attr, so a
 # crash cannot leave a fingerprint beside a payload or history it does not describe.
 PHASE_IDENTITY_ATTR = "phasesweep_phase_identity"
-PHASE_IDENTITY_SCHEMA_VERSION = 4
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
-STUDY_SCHEMA_VERSION = 27
 TRIAL_TARGET_ATTR = "phasesweep_trial_target"
 # Ordered terminal outcome used to reconstruct the failure circuit breaker
 # after a restart. Every terminal trial in a current-schema study has one. The
@@ -247,7 +250,6 @@ TRIAL_TARGET_ATTR = "phasesweep_trial_target"
 # completed phase. A trial whose values were measured records ``success`` with its metric,
 # whatever the bounds say: the failure policy judges the values when it replays the outcomes.
 TRIAL_OUTCOME_ATTR = "phasesweep_trial_outcome"
-TRIAL_OUTCOME_SCHEMA_VERSION = 4
 TRIAL_OUTCOME_ABORT_KEY = "abort"
 # ``interrupted`` is the one label for a trial whose orchestrator stopped it before it
 # could finish: a signal, a phase or run deadline, or recovery after the orchestrator died.
@@ -262,10 +264,8 @@ RERUN_OF_ATTR = "phasesweep_rerun_of"
 # after an abort. Outcomes through this sequence belong to the aborted attempt;
 # later failures form the new recovery streak.
 PHASE_RECOVERY_ATTR = "phasesweep_phase_recovery"
-PHASE_RECOVERY_SCHEMA_VERSION = 1
 # Accepted partial-timeout decision; replay selects without allocating the remaining trials.
 PHASE_DECISION_ATTR = "phasesweep_phase_decision"
-PHASE_DECISION_SCHEMA_VERSION = 3
 GATES_ATTR = "phasesweep_gates"
 # JSON-encoded frozen objective evidence provenance; written when metric
 # extraction succeeds.
@@ -274,7 +274,6 @@ OBJECTIVE_PROVENANCE_ATTR = "phasesweep_objective_provenance"
 # The record stores only format, trial-relative filename, byte length, and
 # SHA-256; the generated file itself remains the evidence.
 TRAINER_INPUT_ATTR = "phasesweep_trainer_input"
-TRAINER_INPUT_SCHEMA_VERSION = 1
 # The environment cohort key: the SHA-256 of the tracked mapping recorded under
 # ``TRAINER_ENV_ATTR``, so the cohort check, winner.yaml, publication validation, the
 # allocation context and the drift warning compare one string. It is a checksum of that
@@ -875,13 +874,9 @@ def _required_trial_dir(trial: FrozenTrial | Trial) -> Path:
     return Path(stored)
 
 
-GENERATION_SUMMARY_SCHEMA_VERSION = 10
-PUBLICATION_POINTER_SCHEMA_VERSION = 2
 # Configuration and reproducibility files frozen into every generation namespace at claim time.
 GENERATION_CONFIG_SNAPSHOT_FILENAME = "config.snapshot.yaml"
 GENERATION_REPRODUCIBILITY_FILENAME = "reproducibility.json"
-# generation_id_source records whether the caller supplied the generation ID or the engine minted it.
-REPRODUCIBILITY_SCHEMA_VERSION = 4
 
 WINNER_FILENAME = "winner.yaml"
 # Manifest kinds that name a file in the generation namespace root rather than

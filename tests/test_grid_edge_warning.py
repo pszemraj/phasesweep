@@ -44,7 +44,8 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
 )
 from phasesweep.evidence.models import JsonEnvelopeExtractor, LogRegexExtractor
-from phasesweep.mcp.snapshots import RESULT_SNAPSHOT_SCHEMA_VERSION, capture_result_snapshot
+from phasesweep.formats import RESULT_SNAPSHOT_SCHEMA_VERSION
+from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.terminal import significant
 from tests.conftest import (

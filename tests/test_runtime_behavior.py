@@ -59,12 +59,10 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
-    TRIAL_OUTCOME_SCHEMA_VERSION,
     TRIAL_TARGET_ATTR,
     _parsed_trial_outcome,
 )
@@ -93,6 +91,7 @@ from phasesweep.evidence.models import (
     LogRegexExtractor,
     WandbSummaryRequiredGate,
 )
+from phasesweep.formats import STUDY_SCHEMA_VERSION, TRIAL_OUTCOME_SCHEMA_VERSION
 from phasesweep.runtime import process as process_module
 from phasesweep.runtime import remote_worker
 from phasesweep.runtime.process import (

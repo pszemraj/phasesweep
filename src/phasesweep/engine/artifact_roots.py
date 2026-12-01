@@ -39,6 +39,7 @@ from phasesweep.errors import (
     format_mismatch,
     restore_or_new_study,
 )
+from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
 from phasesweep.runtime.files import (
     atomic_write_text,
     canonical_storage_identity,
@@ -52,9 +53,6 @@ log = logging.getLogger(__name__)
 #: a fresh tree that has never recorded a ledger; every other shape either
 #: matches exactly (``"bound"``) or is refused.
 BindingState = Literal["bound", "unbound"]
-
-
-ARTIFACT_ROOT_BINDING_SCHEMA_VERSION = 35
 
 
 def _artifact_root_storage_key(experiment: Experiment) -> str | None:

@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Literal, TypeGuard
 
 from phasesweep.errors import ForeignPidNamespaceError
+from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import supervisor as _supervisor
 from phasesweep.runtime.darwin import ProcessInfo, read_boot_session_uuid, read_process_info
 from phasesweep.runtime.json import strict_json_loads
@@ -40,7 +41,6 @@ _KILL_GRACE_SECONDS = 10.0
 # scans, which a loaded machine stretches to over a second.
 _GUARDIAN_EXIT_MARGIN_SECONDS = 5.0
 PROCESS_IDENTITY_FILE = "process_identity.json"
-PROCESS_IDENTITY_SCHEMA_VERSION = 4
 
 #: The kernel constant ``PROC_PID_INIT_INO``: the ``ns/pid`` link text of the
 #: initial PID namespace, fixed since Linux 3.8. That namespace is never freed.

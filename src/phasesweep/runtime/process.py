@@ -23,13 +23,13 @@ from pathlib import Path
 from typing import IO, Any, Literal, TypeGuard, get_args
 
 from phasesweep.errors import OperatorAction, PhaseSweepError, UnsafeProcessCleanupError
+from phasesweep.formats import ATTEMPT_LIFECYCLE_SCHEMA_VERSION, PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import supervisor as _supervisor
 from phasesweep.runtime.files import atomic_write_text
 from phasesweep.runtime.json import finite_nonnegative, strict_json_loads
 from phasesweep.runtime.reaper import (
     _KILL_GRACE_SECONDS,
     PROCESS_IDENTITY_FILE,
-    PROCESS_IDENTITY_SCHEMA_VERSION,
     StaleProcessIdentity,
     _process_group_alive,
     _terminate_process_groups,
@@ -286,7 +286,6 @@ def _write_process_identity(path: Path, identity: StaleProcessIdentity) -> None:
 
 
 ATTEMPT_LIFECYCLE_FILE = _supervisor.ATTEMPT_LIFECYCLE_FILE
-ATTEMPT_LIFECYCLE_SCHEMA_VERSION = _supervisor.ATTEMPT_LIFECYCLE_SCHEMA_VERSION
 _ATTEMPT_LIFECYCLE_STATES = frozenset({"allocated", "launching", "terminating", "exited"})
 # How an attempt ended. ``trainer``: the root exited by itself, with any status or a signal
 # PhaseSweep did not send. ``cancelled``: PhaseSweep stopped it for a shutdown, a deadline
@@ -366,6 +365,7 @@ def write_attempt_lifecycle(
         raise ValueError(f"Unknown attempt lifecycle state {state!r}.")
     _supervisor.write_lifecycle_record(
         attempt_dir / ATTEMPT_LIFECYCLE_FILE,
+        schema_version=ATTEMPT_LIFECYCLE_SCHEMA_VERSION,
         attempt_id=attempt_id,
         state=state,
         ended_by=ended_by,
@@ -615,7 +615,8 @@ def _spawn_blocked_supervisor(
     :param float | None deadline: Absolute ``time.monotonic()`` launch deadline, or ``None``.
     :param Collection[int] gpu_lease_fds: Host GPU-lock descriptors inherited only by the
         guardian, keeping leases held after an orchestrator exit until cleanup finishes.
-    :param tuple[str, str, str] | tuple[()] lifecycle_args: Optional attempt directory, identity, and monotonic start.
+    :param tuple[str, str, str] | tuple[()] lifecycle_args: Optional attempt directory, identity, and
+        monotonic start. The guardian also gets the lifecycle schema version, which it cannot import.
     :param str label: What the interrupt line calls the registered group.
     :raises _LaunchDeadlineExpired: Readiness exceeded the launch deadline; the group was
         aborted and the exception carries cleanup confirmation.
@@ -631,6 +632,7 @@ def _spawn_blocked_supervisor(
         terminated, or EOF otherwise.
         The settle and cleanup after ``b"X"`` are outside the trainer wallclock budget.
     """
+    lifecycle = (*lifecycle_args, str(ATTEMPT_LIFECYCLE_SCHEMA_VERSION)) if lifecycle_args else ()
     ready_read, ready_write = os.pipe()
     ack_read, ack_write = os.pipe()
     proc: subprocess.Popen[bytes] | None = None
@@ -644,7 +646,7 @@ def _spawn_blocked_supervisor(
                 _SUPERVISOR_SCRIPT_PATH,
                 str(ready_write),
                 str(ack_read),
-                *lifecycle_args,
+                *lifecycle,
             ],
             env=_sanitized_supervisor_env(),
             stdout=stdout,

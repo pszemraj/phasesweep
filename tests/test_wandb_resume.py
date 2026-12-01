@@ -22,9 +22,10 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     _trial_attempt_dir,
 )
-from phasesweep.evidence.baseline import EVIDENCE_BASELINE_FILE, EVIDENCE_BASELINE_SCHEMA_VERSION
+from phasesweep.evidence.baseline import EVIDENCE_BASELINE_FILE
 from phasesweep.evidence.evaluation import locate_objective_position, run_extractor
 from phasesweep.evidence.models import WandbExtractor, WandbSummaryRequiredGate
+from phasesweep.formats import EVIDENCE_BASELINE_SCHEMA_VERSION
 from tests.conftest import (
     make_experiment,
     make_trial_context,

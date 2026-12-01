@@ -39,7 +39,6 @@ from phasesweep.engine.state import (
     OBSERVED_PREFIX,
     OVERRIDES_ATTR,
     RETURN_CODE_ATTR,
-    TRAINER_INPUT_SCHEMA_VERSION,
     constraint_attr,
     observed_attr,
 )
@@ -65,6 +64,7 @@ from phasesweep.evidence.models import (
     compose_wandb_environment,
     is_captured_stream,
 )
+from phasesweep.formats import TRAINER_INPUT_SCHEMA_VERSION
 from phasesweep.runtime.commands import (
     TRAINER_INPUT_FILENAMES,
     compose_trainer_input,

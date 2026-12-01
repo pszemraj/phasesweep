@@ -55,12 +55,9 @@ from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
     PHASE_DECISION_ATTR,
-    PHASE_DECISION_SCHEMA_VERSION,
     PHASE_RECOVERY_ATTR,
-    PHASE_RECOVERY_SCHEMA_VERSION,
     RERUN_OF_ATTR,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
@@ -90,6 +87,12 @@ from phasesweep.errors import (
     timeout_step,
     unreadable_objective_step,
 )
+from phasesweep.formats import (
+    ALLOCATION_CONTEXT_SCHEMA_VERSION,
+    PHASE_DECISION_SCHEMA_VERSION,
+    PHASE_RECOVERY_SCHEMA_VERSION,
+    STUDY_SCHEMA_VERSION,
+)
 from phasesweep.runtime.json import JsonObject, json_text_map
 from phasesweep.runtime.terminal import plural
 
@@ -97,7 +100,6 @@ if typing.TYPE_CHECKING:
     from phasesweep.engine.reread import AdoptionPlan
 
 _ALLOCATION_CONTEXT_ATTR = "phasesweep_allocation_context"
-_ALLOCATION_CONTEXT_SCHEMA_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -858,7 +860,7 @@ def _allocation_contexts(study: optuna.Study) -> list[_AllocationRecord]:
     :return list[_AllocationRecord]: Valid allocation records, ordered by creation.
     """
     raw = study.user_attrs.get(_ALLOCATION_CONTEXT_ATTR)
-    if not isinstance(raw, dict) or raw.get("schema_version") != _ALLOCATION_CONTEXT_SCHEMA_VERSION:
+    if not isinstance(raw, dict) or raw.get("schema_version") != ALLOCATION_CONTEXT_SCHEMA_VERSION:
         return []
     allocations = raw.get("allocations")
     if not isinstance(allocations, list):
@@ -915,7 +917,7 @@ def _record_allocation_context(
     study.set_user_attr(
         _ALLOCATION_CONTEXT_ATTR,
         {
-            "schema_version": _ALLOCATION_CONTEXT_SCHEMA_VERSION,
+            "schema_version": ALLOCATION_CONTEXT_SCHEMA_VERSION,
             "allocations": records,
         },
     )

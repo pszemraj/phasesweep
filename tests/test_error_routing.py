@@ -30,7 +30,6 @@ from phasesweep.engine import fingerprints, guards, study_policy, trial
 from phasesweep.engine.artifact_roots import _write_artifact_root_binding
 from phasesweep.engine.artifacts import _load_winner
 from phasesweep.engine.attempts import (
-    ATTEMPT_REGISTRY_SCHEMA_VERSION,
     _preflight_active_attempts,
     _PreflightCleanupReport,
 )
@@ -67,7 +66,6 @@ from phasesweep.engine.state import (
     CLEANUP_CONFIRMED_ATTR,
     GENERATION_ID_ATTR,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
@@ -86,6 +84,11 @@ from phasesweep.errors import (
 from phasesweep.evidence.evaluation import EvidenceUnreadableError
 from phasesweep.evidence.models import LogRegexExtractor, WandbSummaryRequiredGate
 from phasesweep.evidence.wandb import require_wandb_sdk
+from phasesweep.formats import (
+    ATTEMPT_REGISTRY_SCHEMA_VERSION,
+    PROCESS_IDENTITY_SCHEMA_VERSION,
+    STUDY_SCHEMA_VERSION,
+)
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.runtime import files as runtime_files
 from phasesweep.runtime.files import (
@@ -96,7 +99,6 @@ from phasesweep.runtime.files import (
 )
 from phasesweep.runtime.process import write_attempt_lifecycle
 from phasesweep.runtime.reaper import (
-    PROCESS_IDENTITY_SCHEMA_VERSION,
     StaleProcessIdentity,
     cleanup_stale_trial_process,
 )

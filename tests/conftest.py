@@ -46,7 +46,6 @@ from phasesweep.engine.artifact_roots import (
     _check_artifact_root_binding,
     _write_artifact_root_binding,
 )
-from phasesweep.engine.confound import CONFOUND_SCHEMA_VERSION
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.fingerprints import _verify_fingerprint, phase_study_name
 from phasesweep.engine.ledger import _resolve_storage
@@ -57,18 +56,22 @@ from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     FAILURE_REASON_ATTR,
     PHASE_DECISION_ATTR,
-    PHASE_DECISION_SCHEMA_VERSION,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
-    TRIAL_OUTCOME_SCHEMA_VERSION,
     TRIAL_TARGET_ATTR,
 )
 from phasesweep.engine.study_policy import _recorded_outcome_sequence
 from phasesweep.engine.trial import EnvironmentIdentity
-from phasesweep.evidence.evaluation import EVIDENCE_PROVENANCE_SCHEMA_VERSION, TrialContext
+from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import JsonEnvelopeExtractor, LogRegexExtractor
+from phasesweep.formats import (
+    CONFOUND_SCHEMA_VERSION,
+    EVIDENCE_PROVENANCE_SCHEMA_VERSION,
+    PHASE_DECISION_SCHEMA_VERSION,
+    STUDY_SCHEMA_VERSION,
+    TRIAL_OUTCOME_SCHEMA_VERSION,
+)
 from phasesweep.runtime.darwin import read_process_info
 from phasesweep.runtime.files import file_url_path
 from phasesweep.runtime.json import JsonObject, JsonValue

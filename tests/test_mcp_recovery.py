@@ -49,6 +49,7 @@ from phasesweep.engine.state import (
     CLEANUP_RECOVERED_TRIALS_ATTR,
 )
 from phasesweep.evidence.models import JsonExtractor
+from phasesweep.formats import MCP_STATE_FORMAT_VERSION
 from phasesweep.mcp.errors import (
     NEW_RUN_RESUMES,
     ExperimentBusyError,
@@ -56,7 +57,6 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
-    MCP_STATE_FORMAT_VERSION,
     RunHandle,
     RunStore,
 )

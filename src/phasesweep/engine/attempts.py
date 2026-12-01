@@ -54,6 +54,7 @@ from phasesweep.errors import (
     format_mismatch,
     operator_step,
 )
+from phasesweep.formats import ATTEMPT_REGISTRY_SCHEMA_VERSION, TRACKING_RECEIPT_SCHEMA_VERSION
 from phasesweep.runtime.files import (
     UnsafePrivatePathError,
     canonical_storage_identity,
@@ -267,7 +268,6 @@ def _require_trial_attempt(
     return record
 
 
-ATTEMPT_REGISTRY_SCHEMA_VERSION = 5
 _ATTEMPT_ENTRY_REQUIRED_FIELDS = frozenset(
     {
         "schema_version",
@@ -284,7 +284,6 @@ _ATTEMPT_ENTRY_REQUIRED_FIELDS = frozenset(
         "generation_id",
     }
 )
-_TRACKING_RECEIPT_SCHEMA_VERSION = 1
 _TRACKING_RECEIPT_FIELDS = frozenset(
     {"schema_version", "operation_id", "generation_id", "cleanup_confirmed"}
 )
@@ -333,7 +332,7 @@ def _write_tracking_cleanup_receipt(
     from phasesweep.tracking.session import tracking_root
 
     receipt = {
-        "schema_version": _TRACKING_RECEIPT_SCHEMA_VERSION,
+        "schema_version": TRACKING_RECEIPT_SCHEMA_VERSION,
         "operation_id": operation_id,
         "generation_id": generation_id,
         "cleanup_confirmed": True,
@@ -369,7 +368,7 @@ def _tracking_cleanup_receipts(experiment: Experiment) -> dict[str, str]:
             isinstance(payload, dict)
             and set(payload) == _TRACKING_RECEIPT_FIELDS
             and type(payload["schema_version"]) is int
-            and payload["schema_version"] == _TRACKING_RECEIPT_SCHEMA_VERSION
+            and payload["schema_version"] == TRACKING_RECEIPT_SCHEMA_VERSION
             and payload["operation_id"] == path.stem
             and payload["generation_id"] == generation_id
             and payload["cleanup_confirmed"] is True

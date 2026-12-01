@@ -38,6 +38,7 @@ from phasesweep.engine.state import (
     WinnerSourceKind,
 )
 from phasesweep.evidence.models import ExtractorKind
+from phasesweep.formats import RESULT_SNAPSHOT_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonObject, dump_json
 
 log = logging.getLogger("phasesweep.mcp.snapshots")
@@ -47,8 +48,6 @@ PositiveInt = Annotated[int, Field(ge=1)]
 NonNegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 McpPublicationState = PublicationState | Literal["unknown"]
 """Engine publication verdict plus the MCP snapshot-unavailable state."""
-
-RESULT_SNAPSHOT_SCHEMA_VERSION: Literal[8] = 8
 
 
 class _SnapshotModel(BaseModel):

@@ -55,6 +55,7 @@ from phasesweep.evidence.wandb import (
     locate_wandb_position,
     poll_wandb_summary,
 )
+from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION, RETAINED_EVIDENCE_SCHEMA_VERSION
 from phasesweep.runtime.files import broken_symlink_detail, file_sha256, resolved_file_change_ns
 from phasesweep.runtime.json import (
     NonFiniteJsonConstantError,
@@ -69,10 +70,6 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-# Objective-evidence provenance schema version.
-EVIDENCE_PROVENANCE_SCHEMA_VERSION = 9
-# Retained evidence is indexed by configured path and named by its recorded file digest.
-RETAINED_EVIDENCE_SCHEMA_VERSION = 1
 # Log-regex evaluation revision included in the extractor contract.
 LOG_REGEX_EVALUATION_REVISION = 3
 

@@ -45,9 +45,9 @@ _SURVIVOR_ENTRIES = 4
 # prctl(2) option from <linux/prctl.h>.
 _PR_SET_CHILD_SUBREAPER = 36
 # The lifecycle record both the guardian and the controller write, shared with
-# phasesweep.runtime.process like the wire constants above.
+# phasesweep.runtime.process like the wire constants above. Its schema version lives in
+# phasesweep.formats, which this script cannot import, so the controller passes it in.
 ATTEMPT_LIFECYCLE_FILE = "attempt_lifecycle.json"
-ATTEMPT_LIFECYCLE_SCHEMA_VERSION = 4
 # The controller cancels a trial at its per-trial timeout with this signal instead of
 # SIGTERM, so the guardian can record the timeout apart from a shutdown or a deadline cap.
 TIMEOUT_CANCEL_SIGNAL = signal.SIGUSR1
@@ -64,6 +64,7 @@ _NOT_STARTED_BYTE = b"N"
 def write_lifecycle_record(
     path: Path,
     *,
+    schema_version: int,
     attempt_id: str,
     state: str,
     ended_by: str | None,
@@ -74,6 +75,7 @@ def write_lifecycle_record(
     """Atomically persist lifecycle evidence from either supervisor or orchestrator.
 
     :param Path path: Existing attempt directory's lifecycle file.
+    :param int schema_version: ``phasesweep.formats.ATTEMPT_LIFECYCLE_SCHEMA_VERSION``.
     :param str attempt_id: Immutable attempt identity.
     :param str state: Allocated, launching, terminating, or exited lifecycle state.
     :param str | None ended_by: How the attempt ended, ``None`` until that is known.
@@ -83,7 +85,7 @@ def write_lifecycle_record(
     :raises OSError: The record could not be durably replaced.
     """
     payload = {
-        "schema_version": ATTEMPT_LIFECYCLE_SCHEMA_VERSION,
+        "schema_version": schema_version,
         "attempt_id": attempt_id,
         "state": state,
         "ended_by": ended_by,
@@ -606,9 +608,9 @@ def _become_subreaper() -> bool:
 def main(argv: list[str] | None = None) -> int:
     """Fork a blocked trainer and guard its whole process group.
 
-    :param list[str] | None argv: Optional ``[ready_fd, ack_fd, trial_dir, attempt_id, started]`` argument
-        vector; defaults to ``sys.argv[1:]`` when omitted.
-    :return int: ``64`` if ``argv`` has neither two nor five elements; ``75``
+    :param list[str] | None argv: Optional ``[ready_fd, ack_fd, trial_dir, attempt_id, started,
+        lifecycle_schema_version]`` argument vector; defaults to ``sys.argv[1:]`` when omitted.
+    :return int: ``64`` if ``argv`` has neither two nor six elements; ``75``
         if the acknowledgement pipe does not deliver a well-formed
         ``{"cmd": str, "env": {str: str}}`` payload before EOF or a shape
         violation; ``76`` if the payload's optional working directory cannot
@@ -623,7 +625,7 @@ def main(argv: list[str] | None = None) -> int:
         :data:`TIMEOUT_CANCEL_SIGNAL`, and ``not_started`` when the launch child failed before ``execve``.
     """
     args = sys.argv[1:] if argv is None else argv
-    if len(args) not in {2, 5}:
+    if len(args) not in {2, 6}:
         return 64
     ready_fd = int(args[0])
     ack_fd = int(args[1])
@@ -714,9 +716,10 @@ def main(argv: list[str] | None = None) -> int:
                 ENDED_BY_TIMED_OUT if cancel_signum == TIMEOUT_CANCEL_SIGNAL else ENDED_BY_CANCELLED
             )
             try:
-                if len(args) == 5:
+                if len(args) == 6:
                     write_lifecycle_record(
                         Path(args[2]) / ATTEMPT_LIFECYCLE_FILE,
+                        schema_version=int(args[5]),
                         attempt_id=args[3],
                         state="terminating",
                         ended_by=cancelled_as,
@@ -749,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
                 os.write(ready_fd, _DESCENDANTS_REAPED + survivors.encode("ascii", "replace"))
             # A closed pipe is expected after an orchestrator hard exit: there
             # is no parent left to consume the diagnostic, but cleanup continues.
-        if len(args) == 5:
+        if len(args) == 6:
             ended_by = cancelled_as
             return_code: int | None = None
             if ended_by is None and not _trainer_started(exec_read):
@@ -764,6 +767,7 @@ def main(argv: list[str] | None = None) -> int:
             with contextlib.suppress(OSError):
                 write_lifecycle_record(
                     Path(args[2]) / ATTEMPT_LIFECYCLE_FILE,
+                    schema_version=int(args[5]),
                     attempt_id=args[3],
                     state="exited",
                     ended_by=ended_by,

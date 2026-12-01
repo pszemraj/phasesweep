@@ -23,10 +23,7 @@ from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine import ledger as engine_ledger
-from phasesweep.engine.artifact_roots import (
-    ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
-    _artifact_root_binding_payload,
-)
+from phasesweep.engine.artifact_roots import _artifact_root_binding_payload
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     IncompleteJournalRecordError,
@@ -53,7 +50,6 @@ from phasesweep.engine.read import read_status
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
 )
 from phasesweep.engine.study_policy import _initialize_study_schema, _validate_study_schema
 from phasesweep.errors import (
@@ -62,6 +58,7 @@ from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
 )
+from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import (
     _load_recovery_studies,
 )

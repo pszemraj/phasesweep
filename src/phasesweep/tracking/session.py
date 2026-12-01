@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from phasesweep.engine.errors import TrackingSyncRefusedError, TrackingTargetUnavailableError
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
+from phasesweep.formats import SOURCE_SCHEMA_VERSION
 from phasesweep.runtime.files import (
     UnsafePrivatePathError,
     open_directory_fd,
@@ -65,7 +66,6 @@ _TRACKING_DIR = "tracking"
 _TRACKING_ATTEMPTS_DIR = "attempts"
 # The target and experiment the tree's bound runs live in, under the tracking root.
 SOURCE_FILE = "source.json"
-SOURCE_SCHEMA_VERSION = 2
 # Delivery records live in this directory of their generation's tracking directory. The summary
 # run's is named SUMMARY_RECORD, the others attempt-<attempt id> and winner-<phase>.
 DELIVERY_DIR = "delivery"

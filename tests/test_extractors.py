@@ -14,7 +14,6 @@ import pytest
 from pydantic import ValidationError
 
 from phasesweep.evidence.evaluation import (
-    EVIDENCE_PROVENANCE_SCHEMA_VERSION,
     DeadlineExceededError,
     EvidenceUnreadableError,
     ExtractorError,
@@ -35,6 +34,7 @@ from phasesweep.evidence.models import (
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
+from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from tests.conftest import await_later_tick, make_trial_context
 from tests.tracking_helpers import ManualClock, attach_wandb_transport
 
