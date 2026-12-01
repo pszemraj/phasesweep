@@ -79,7 +79,7 @@ from phasesweep.mcp.errors import (
     relaunch_step,
     runner_stop_step,
 )
-from phasesweep.mcp.failures import operator_failure, response_failure, run_failure_payload
+from phasesweep.mcp.failures import response_failure, run_failure_payload
 from phasesweep.mcp.redaction import (
     ResultSource,
     intersect_visible_params,
@@ -93,7 +93,7 @@ from phasesweep.mcp.registry import (
     VisibleParamsPolicy,
     without_launch,
 )
-from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH, _cleanup_uncertain_payload
+from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH, cleanup_uncertain_payload, operator_failure
 from phasesweep.mcp.runs import (
     LAUNCH_ACK_BYTE,
     LAUNCH_READY_BYTE,
@@ -118,7 +118,7 @@ from phasesweep.mcp.snapshots import (
 )
 from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN, TOOL_LAUNCH_RUN
 from phasesweep.runtime.files import ensure_private_dir, open_private_text
-from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_text
+from phasesweep.runtime.json import JsonObject, JsonValue, json_text
 from phasesweep.runtime.process import fd_ready
 from phasesweep.runtime.reaper import (
     kill_stale_group,
@@ -1475,9 +1475,7 @@ class PhaseSweepMCP:
                             self._runs, handle, view=view, observation=observation
                         )
                         if failure is None:
-                            failure = json_object(
-                                _cleanup_uncertain_payload([], run_id=handle.run_id)
-                            )
+                            failure = cleanup_uncertain_payload([], run_id=handle.run_id)
                             if self._runs.runner_may_be_alive(handle, view=view):
                                 live_step = live_runner_step(
                                     identity.pid, identity.pgid, handle.run_id

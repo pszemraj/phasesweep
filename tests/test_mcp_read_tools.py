@@ -42,7 +42,7 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.redaction import ResultSource
 from phasesweep.mcp.registry import Registry
-from phasesweep.mcp.runner import FailurePayload, _cleanup_uncertain_payload
+from phasesweep.mcp.runner import FailurePayload, cleanup_uncertain_payload
 from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus
 from phasesweep.mcp.server import (
     AwaitRunResult,
@@ -891,7 +891,7 @@ def test_recorded_cleanup_failure_stops_asking_for_recovery_once_recovery_is_con
     """A recorded cleanup_uncertain failure asks for recover-run until recovery is confirmed, then says cleanup is settled, in the failure or beneath its snapshot refusal."""
     if snapshot == "frozen":
         app, _registry, store, handle, terminal = published_run
-        failure = _cleanup_uncertain_payload([], run_id=handle.run_id)
+        failure = cleanup_uncertain_payload([], run_id=handle.run_id)
         write_run_status(
             store,
             **{
@@ -907,7 +907,7 @@ def test_recorded_cleanup_failure_stops_asking_for_recovery_once_recovery_is_con
         handle = stage_dead_run(
             store, "srv-recorded-cleanup", config, registry.get("srv").id, cleanup_uncertain=False
         )
-        failure = _cleanup_uncertain_payload([], run_id=handle.run_id)
+        failure = cleanup_uncertain_payload([], run_id=handle.run_id)
         write_unsafe_cleanup_status(store, handle.run_id, failure=failure)
     run_id = handle.run_id
     stored_status = store.status_path(run_id).read_bytes()

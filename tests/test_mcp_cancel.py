@@ -24,7 +24,7 @@ from phasesweep.mcp.errors import (
     RunLaunchUnsettledError,
 )
 from phasesweep.mcp.registry import Registry
-from phasesweep.mcp.runner import _cleanup_failure_payload, _cleanup_uncertain_payload
+from phasesweep.mcp.runner import _cleanup_failure_payload, cleanup_uncertain_payload
 from phasesweep.mcp.runs import RunHandle, RunnerView, RunObservation, RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import reaper
@@ -663,7 +663,7 @@ def test_terminal_cleanup_failure_precedes_the_cancellation_marker(
         cause_stage="execution",
     )
     store.mark_cleanup_uncertain(
-        handle, failure=_cleanup_uncertain_payload([], run_id=handle.run_id)
+        handle, failure=cleanup_uncertain_payload([], run_id=handle.run_id)
     )
     write_unsafe_cleanup_status(store, handle.run_id, failure=specific)
     if unobservable:

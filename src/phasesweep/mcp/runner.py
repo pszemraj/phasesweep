@@ -123,6 +123,23 @@ class FailurePayload(FailureCausePayload):
     cause: FailureCausePayload | None = None
 
 
+def operator_failure(code: FailureCode, stage: FailureStage, remediation: str) -> JsonObject:
+    """Build a failure only the operator can clear, which the agent must not retry.
+
+    :param FailureCode code: Failure category.
+    :param FailureStage stage: Stage the failure is reported at.
+    :param str remediation: The operator's step, as the agent relays it.
+    :return JsonObject: The failure, with no cause.
+    """
+    return {
+        "code": code,
+        "stage": stage,
+        "retryable": False,
+        "actor": "operator",
+        "remediation": remediation,
+    }
+
+
 _SELF_CONTAINED_STEPS = frozenset({OperatorAction.RUN_RECOVER_RUN, OperatorAction.INSPECT_LOGS})
 
 
@@ -172,12 +189,12 @@ def _operator_remediation(steps: Sequence[OperatorAction], *, run_id: str, befor
     return remediation
 
 
-def _routed_next_steps(error: PhaseSweepError, *, run_id: str) -> dict[str, object]:
+def _routed_next_steps(error: PhaseSweepError, *, run_id: str) -> JsonObject:
     """Return the retryability, actor, and remediation a raise's routed action calls for.
 
     :param PhaseSweepError error: Failure carrying the routed action and its concrete detail.
     :param str run_id: Run the failure is recorded for.
-    :return dict[str, object]: ``retryable``, ``actor``, and ``remediation``
+    :return JsonObject: ``retryable``, ``actor``, and ``remediation``
         payload fields: the agent's retry when the action is ``RETRY``, and
         otherwise the operator's step.
     """
@@ -191,26 +208,20 @@ def _routed_next_steps(error: PhaseSweepError, *, run_id: str) -> dict[str, obje
     return {"retryable": False, "actor": "operator", "remediation": remediation}
 
 
-def _cleanup_uncertain_payload(
-    actions: Sequence[OperatorAction], *, run_id: str
-) -> dict[str, object]:
+def cleanup_uncertain_payload(actions: Sequence[OperatorAction], *, run_id: str) -> JsonObject:
     """Build a cleanup-uncertain failure with required repairs followed by recover-run.
 
     :param Sequence[OperatorAction] actions: Steps the cleanup routes, in order.
     :param str run_id: Run whose cleanup is uncertain, which the recover-run step names.
-    :return dict[str, object]: The ``"cleanup_uncertain"`` payload.
+    :return JsonObject: The ``"cleanup_uncertain"`` payload.
     """
     last = OperatorAction.RUN_RECOVER_RUN
     repairs = [action for action in actions if action not in (OperatorAction.RETRY, last)]
-    return {
-        "code": "cleanup_uncertain",
-        "stage": "cleanup",
-        "retryable": False,
-        "actor": "operator",
-        "remediation": _operator_remediation(
-            [*repairs, last], run_id=run_id, before=" before another launch"
-        ),
-    }
+    return operator_failure(
+        "cleanup_uncertain",
+        "cleanup",
+        _operator_remediation([*repairs, last], run_id=run_id, before=" before another launch"),
+    )
 
 
 # First matching exception type determines the durable failure code.
@@ -236,23 +247,19 @@ _FAILURE_CODES: tuple[tuple[type[PhaseSweepError], FailureCode], ...] = (
 
 
 def _unrouted_failure_payload(
-    error: BaseException, *, run_id: str, stage: str
-) -> dict[str, object]:
+    error: BaseException, *, run_id: str, stage: FailureStage
+) -> JsonObject:
     """Map an exception that carries no operator action to its fixed failure.
 
     :param BaseException error: Exception that is not a :class:`PhaseSweepError`.
     :param str run_id: Run the failure is recorded for, whose log holds its traceback.
-    :param str stage: Stage the failure occurred at.
-    :return dict[str, object]: A ``"timeout"`` or ``"cancelled"`` payload, or
+    :param FailureStage stage: Stage the failure occurred at.
+    :return JsonObject: A ``"timeout"`` or ``"cancelled"`` payload, or
         ``"internal_error"`` for any other exception.
     """
-    payload: dict[str, object] = {
-        "code": "internal_error",
-        "stage": stage,
-        "retryable": False,
-        "actor": "operator",
-        "remediation": f"Ask the operator to inspect {run_log_reference(run_id)}.",
-    }
+    payload = operator_failure(
+        "internal_error", stage, f"Ask the operator to inspect {run_log_reference(run_id)}."
+    )
     if isinstance(error, TimeoutError):
         payload.update(
             code="timeout",
@@ -275,7 +282,7 @@ def _base_failure_payload(
     *,
     run_id: str,
     stage: str | None,
-) -> dict[str, object]:
+) -> JsonObject:
     """Map an operator-facing exception to one stable, path-free agent failure.
 
     The error's type selects ``code``. For a :class:`PhaseSweepError`, ``retryable``,
@@ -288,12 +295,12 @@ def _base_failure_payload(
         ``"preflight"``, ``"execution"``, or ``"cleanup"``, falling back to
         ``"execution"`` for any other value.
         :class:`ProcessCleanupUncertainError` always reports ``"cleanup"``.
-    :return dict[str, object]: Payload with ``code``, ``stage``, ``retryable``,
+    :return JsonObject: Payload with ``code``, ``stage``, ``retryable``,
         ``actor``, and ``remediation`` keys; falls back to ``"internal_error"``
         for any exception type not otherwise recognized.
     """
-    failure_stage = (
-        stage if stage is not None and stage in {"preflight", "cleanup"} else "execution"
+    failure_stage: FailureStage = (
+        "preflight" if stage == "preflight" else "cleanup" if stage == "cleanup" else "execution"
     )
     if not isinstance(error, PhaseSweepError):
         return _unrouted_failure_payload(error, run_id=run_id, stage=failure_stage)
@@ -302,7 +309,7 @@ def _base_failure_payload(
         "internal_error",
     )
     if code == "cleanup_uncertain":
-        return _cleanup_uncertain_payload([error.action], run_id=run_id)
+        return cleanup_uncertain_payload([error.action], run_id=run_id)
     steps = _routed_next_steps(error, run_id=run_id)
     if code == "experiment_busy":
         steps["remediation"] = f"{steps['remediation']} MCP cannot cancel a CLI operation."
@@ -357,7 +364,7 @@ def _cleanup_failure_payload(
         For an existing cleanup error, retain its explicit storage failure when that
         prevents inspection.
     """
-    payload = _cleanup_uncertain_payload(_cleanup_steps(primary, cleanup_error), run_id=run_id)
+    payload = cleanup_uncertain_payload(_cleanup_steps(primary, cleanup_error), run_id=run_id)
     # Preserve the primary cause's policy beneath the authoritative cleanup refusal.
     if isinstance(primary, ProcessCleanupUncertainError):
         if isinstance(primary.__cause__, StudyStorageUnavailableError):

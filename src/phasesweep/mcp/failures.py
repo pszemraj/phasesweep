@@ -25,32 +25,10 @@ from phasesweep.mcp.errors import (
     run_log_reference,
     sync_tracking_command,
 )
-from phasesweep.mcp.runner import (
-    FailureCode,
-    FailurePayload,
-    FailureStage,
-    _cleanup_uncertain_payload,
-)
+from phasesweep.mcp.runner import FailurePayload, cleanup_uncertain_payload, operator_failure
 from phasesweep.mcp.runs import RunHandle, RunnerView, RunObservation, RunStore
 from phasesweep.mcp.snapshots import McpPublicationState, parse_result_snapshot
 from phasesweep.runtime.json import JsonObject, json_object
-
-
-def operator_failure(code: FailureCode, stage: FailureStage, remediation: str) -> JsonObject:
-    """Build a failure only the operator can clear, which the agent must not retry.
-
-    :param FailureCode code: Failure category.
-    :param FailureStage stage: Stage the failure is reported at.
-    :param str remediation: The operator's step, as the agent relays it.
-    :return JsonObject: The failure, with no cause.
-    """
-    return {
-        "code": code,
-        "stage": stage,
-        "retryable": False,
-        "actor": "operator",
-        "remediation": remediation,
-    }
 
 
 def _with_cause(failure: JsonObject, cause: JsonObject | None) -> JsonObject:
@@ -173,8 +151,7 @@ def _recovery_failure(
             f"{_stop_for_recovery(handle.run_id)}",
         )
         return _with_cause(snapshot_unfinished, recorded)
-    cleanup = _cleanup_uncertain_payload([], run_id=handle.run_id)
-    return _with_cause(json_object(cleanup), recorded)
+    return _with_cause(cleanup_uncertain_payload([], run_id=handle.run_id), recorded)
 
 
 def run_failure_payload(

@@ -19,7 +19,7 @@ from phasesweep.mcp.errors import (
     check_catalog_command,
 )
 from phasesweep.mcp.failures import response_failure
-from phasesweep.mcp.runner import FailurePayload, _cleanup_uncertain_payload
+from phasesweep.mcp.runner import FailurePayload, cleanup_uncertain_payload
 from phasesweep.mcp.runs import RunStore, UnreadableRecord
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import reaper
@@ -98,9 +98,7 @@ def _runner_cleanup_unconfirmed(
 ) -> None:
     """The runner recorded that it could not confirm trial cleanup."""
     stage_dead_run(store, RUN_ID, config, "srv", cleanup_uncertain=False)
-    write_unsafe_cleanup_status(
-        store, RUN_ID, failure=_cleanup_uncertain_payload([], run_id=RUN_ID)
-    )
+    write_unsafe_cleanup_status(store, RUN_ID, failure=cleanup_uncertain_payload([], run_id=RUN_ID))
 
 
 def _upload_cleanup_unconfirmed(
@@ -221,7 +219,7 @@ def test_a_recovered_cleanup_failure_without_a_snapshot_keeps_one_level_of_cause
     config, app, _registry, store = side_effect_app(tmp_path)
     handle = stage_dead_run(store, RUN_ID, config, "srv", cleanup_uncertain=False)
     recorded = {
-        **_cleanup_uncertain_payload([], run_id=RUN_ID),
+        **cleanup_uncertain_payload([], run_id=RUN_ID),
         "cause": {
             "code": "storage_unavailable",
             "stage": "execution",
