@@ -113,8 +113,8 @@ def _no_feasible_remedy(
 
     :param Experiment experiment: Config whose storage controls trial retention.
     :param Sequence[optuna.trial.FrozenTrial] trials: Recorded phase attempts.
-    :param Phase | None phase: Phase supplying its trials.csv and accepted trial budget, if known.
-    :return str: Operator steps appropriate to failures, bounds, and storage.
+    :param Phase | None phase: Phase supplying its trials.csv and trial budget, if known.
+    :return str: Operator steps for the failures, bounds and storage.
     """
     evidence = (
         f"Inspect the phase's {TRIALS_CSV_FILENAME}."
@@ -151,10 +151,7 @@ def _no_feasible_remedy(
 
 @dataclass
 class SelectedTrial:
-    """The best feasible trial from a completed phase.
-
-    Does not include effective_overrides — the orchestrator adds those.
-    """
+    """The best feasible trial from a completed phase, without the effective_overrides."""
 
     trial_number: int
     params: JsonObject
@@ -187,10 +184,7 @@ class SelectedTrial:
 
 
 class NoFeasibleTrialError(PhaseSweepError):
-    """Raised when no trial in a completed phase satisfies all constraints.
-
-    Its subclasses name why the phase holds no winner.
-    """
+    """Raised when no trial in a completed phase satisfies all constraints."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
 
@@ -214,7 +208,7 @@ class ReplayWithoutFeasibleTrialError(NoFeasibleTrialError):
 
 
 class PhaseAbortRefusedError(PhaseSweepError):
-    """Raised when a phase's recorded abort or failure streak stops a run before it launches a trial."""
+    """Raised when a phase's recorded abort or failure streak stops a run before any trial."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
@@ -275,18 +269,16 @@ def select_winner(
 ) -> SelectedTrial:
     """Select the best feasible COMPLETE trial, or complete repeat group, and assess its confounds.
 
-    Units rank by their value, or a group by its reduced value, toward the goal; an exact tie
-    goes to the unit with the lowest draw position.
+    An exact tie in the signed value goes to the lowest draw position.
 
     :param optuna.Study study: Study of the phase whose winner is selected.
-    :param Experiment experiment: Parsed experiment, supplying the goal, bounds and constraints.
-    :param str | None phase_name: The phase, which supplies the repeat axis, the advisories and
-        the no-winner remedy's retry step; ``None`` selects without them.
+    :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
+    :param str | None phase_name: Phase supplying repeat axis, advisories and retry step, or
+        ``None`` for none of them.
     :param bool emit_advisories: Whether to log the confound, edge and cost advisories.
-    :raises NoFeasibleTrialError: No trial is COMPLETE within every bound, or with repeats no
-        group is complete; the message names the metric bounds and the best value seen.
-    :raises TrialEvidenceMissingError: A winning trial's gate results, objective provenance or
-        observed values are missing or malformed.
+    :raises NoFeasibleTrialError: No COMPLETE trial within every bound, or no complete group.
+    :raises TrialEvidenceMissingError: A winning trial's gates, provenance or observed values
+        are missing or malformed.
     :return SelectedTrial: The winning trial or group, with the population's confound block.
     """
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
@@ -425,16 +417,14 @@ def _cost_advisory(
 ) -> str | None:
     """Describe a cheaper configuration within one standard error of the winner's mean.
 
-    The standard error is the phase's pooled run-to-run sd over the square root of the
-    winner's group size, from the same noise band the tie check uses
-    (:func:`phasesweep.engine.repeats.noise_band`), so a phase has one noise estimate.
+    The standard error uses the tie check's :func:`phasesweep.engine.repeats.noise_band`.
 
     :param Phase phase: Phase declaring a numeric sampled cost key and mean repeats.
     :param RankedGroup winner: Configuration selected by the objective.
     :param Sequence[RankedGroup] groups: Complete feasible configuration groups.
     :param typing.Literal["minimize", "maximize"] goal: Objective direction for breaking cost ties.
     :raises ValueError: The groups rank by median, which the cost-key validator refuses.
-    :return str | None: Advisory text, or ``None`` without a cheaper eligible group or cost key.
+    :return str | None: Advisory text, or ``None`` without a cheaper group or a cost key.
     """
     key = phase.cost_key
     if key is None:
@@ -446,7 +436,7 @@ def _cost_advisory(
     eligible = [group for group in groups if abs(group.aggregate - winner.aggregate) <= winner_se]
 
     def cost(group: RankedGroup) -> float:
-        """Read the numeric parameter guaranteed by the phase's cost-key validator.
+        """Read the numeric cost parameter the cost-key validator guarantees.
 
         :param RankedGroup group: Configuration group.
         :return float: Its declared cost.
@@ -480,7 +470,7 @@ def _configured_end(param: SearchParam, value: float, *, upper: bool) -> tuple[f
     :param float value: The winner's value.
     :param bool upper: Whether the end is the highest value rather than the lowest.
     :return tuple[float, bool] | None: The end and whether ``value`` is at it, or ``None`` for
-        categorical choices that are not all numbers.
+        non-numeric categorical choices.
     """
     if isinstance(param, CategoricalParam):
         choices = [float_or_none(choice) for choice in param.choices]
@@ -502,22 +492,15 @@ def _edge_advisory(
 ) -> str | None:
     """Say which searched numeric parameters no finished trial tried beyond the winner's value.
 
-    A best value is located only once worse values lie on both sides of it. Every sampler gets
-    the one rule, stated in terms of what was tried: a numeric parameter (an int or float range,
-    or all-numeric categorical choices) with at least three distinct values across the trials
-    that finished, COMPLETE, INFEASIBLE or FAIL, whose winning value is the lowest or highest of
-    them. A failed or infeasible trial beyond the winner counts as tried, and an interrupted one
-    tried nothing. Choices containing booleans or strings have no numeric order. The repeat
-    axis is not searched.
+    A parameter qualifies when its winning value is the lowest or highest of at least three
+    distinct values across finished trials, and a failed or infeasible trial counts as tried.
 
     :param Phase phase: Configured search space.
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :param Mapping[str, object] params: The winning configuration's params; for a repeats
-        phase, the winning group's.
+    :param Mapping[str, object] params: The winning params, the winning group's for repeats.
     :param bool persistent: Whether subsequent runs can keep the finished trials.
-    :return str | None: One clause per such parameter, naming the values tried and whether the
-        winner sits on the configured end, then how to search past each configured end
-        reached; ``None`` when no parameter qualifies.
+    :return str | None: One clause per qualifying parameter plus the remedy for each configured
+        end reached, or ``None`` when none qualifies.
     """
     finished = [trial for trial in trials if _trial_run_state(trial) in FINISHED_TRIAL_STATES]
     clauses: list[str] = []
@@ -557,10 +540,6 @@ def _edge_advisory(
 def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
     """Say how to search beyond the configured end the winner sits on.
 
-    A persistent grid's int or float axis and a range under random or TPE can grow in place.
-    An axis Optuna records as categorical or a CMA-ES range needs a separate phase to keep
-    the earlier trials. An in-memory run can change its original phase and starts over.
-
     :param Phase phase: The phase whose winner sits on the end.
     :param SearchParam param: The parameter at its configured end.
     :param bool persistent: Whether subsequent runs can keep the finished trials.
@@ -594,14 +573,12 @@ def _rank_groups(
     """Group a repeats phase's trials by configuration and keep the complete groups.
 
     A group is complete when it holds one ranked trial (:func:`_ranked_value`) per repeat value.
-    Each draw stands in its group through its latest measurement, including one recovered by
-    re-reading an attempt before an unsuccessful retry.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial in the phase study.
-    :param Experiment experiment: Parsed experiment; supplies the eligibility bounds.
+    :param Experiment experiment: Parsed experiment supplying the eligibility bounds.
     :param RepeatAxis axis: The phase's repeat axis.
-    :return _GroupRanking: The complete groups with their members, the eligible trials left in
-        incomplete groups, and how many groups were incomplete.
+    :return _GroupRanking: The complete groups, the eligible trials in incomplete groups, and
+        the incomplete-group count.
     """
     by_key: dict[str, list[optuna.trial.FrozenTrial]] = {}
     draw_positions = _draw_positions(trials)
@@ -655,9 +632,8 @@ def _repeats_record(
         their values, ascending.
     :param RankedGroup group: The winning group.
     :param RepeatAxis axis: The phase's repeat axis.
-    :param Experiment experiment: Parsed experiment; names the constraints each member recorded.
-    :raises TrialEvidenceMissingError: A member's objective provenance or observed values
-        cannot be read.
+    :param Experiment experiment: Parsed experiment naming the constraints each member recorded.
+    :raises TrialEvidenceMissingError: A member's provenance or observed values are unreadable.
     :return RepeatsRecord: Key, reducer, spread, and every member's evidence identity.
     """
     return {
@@ -690,10 +666,10 @@ def _repeats_record(
 def _observed_values(trial: optuna.trial.FrozenTrial, *, subject: str) -> dict[str, float]:
     """Read the report-only values one trial recorded, from its own attributes.
 
-    The values come from the trial, not the current config, so a later edit to
-    ``observe`` cannot change what an already-run trial reports.
+    The values come from the trial, not the current config, so editing ``observe`` cannot
+    change what a run trial reports.
 
-    :param optuna.trial.FrozenTrial trial: The selected trial, or a member of the winning group.
+    :param optuna.trial.FrozenTrial trial: The selected trial, or a winning-group member.
     :param str subject: How an error names ``trial``, such as ``"Winning trial 3"``.
     :raises TrialEvidenceMissingError: A recorded value is not a finite number.
     :return dict[str, float]: Observed value by observation name, sorted by name.
@@ -717,9 +693,6 @@ def _ranked_revision_sources(
     ranked: Sequence[optuna.trial.FrozenTrial],
 ) -> dict[int, list[str]]:
     """Find the earlier generations that may have trained in each ranked trial's directory.
-
-    The physical launch order includes sibling reading studies that reused the same
-    directory and excludes launches after the ranked attempt.
 
     :param optuna.Study study: The study that ranks the trials.
     :param Sequence[optuna.trial.FrozenTrial] trials: The phase's full trial history.
@@ -758,8 +731,7 @@ def _read_code_revision(artifact_root: Path, generation_id: str) -> RevisionRead
 
     :param Path artifact_root: The experiment's artifact root.
     :param str generation_id: The generation.
-    :return RevisionRead: The revision, ``unknown`` when it recorded none, or ``unreadable`` when
-        its record is missing or invalid.
+    :return RevisionRead: The revision, ``unknown`` if none, or ``unreadable`` if its record is bad.
     """
     try:
         revision = _load_generation_code_revision(artifact_root, generation_id)
@@ -772,7 +744,7 @@ def _ranked_value(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> fl
     """Return the value a trial ranks by, if it is a selection candidate within every bound.
 
     :param optuna.trial.FrozenTrial trial: Persisted trial to classify.
-    :param Experiment experiment: Parsed experiment; supplies the metric and constraint bounds.
+    :param Experiment experiment: Parsed experiment supplying the metric and constraint bounds.
     :return float | None: The trial's value, or ``None`` when it cannot win.
     """
     if _selection_candidate_identity(trial) is None or trial_bound_violations(trial, experiment):
@@ -784,10 +756,9 @@ def _metric_bounds_note(trials: Sequence[optuna.trial.FrozenTrial], experiment: 
     """Name the metric's viability bounds and the best value seen, for an empty ranking.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial in the phase study.
-    :param Experiment experiment: Parsed experiment; supplies the bounds and the goal.
-    :return str: Text naming each set bound, then either the best finite value among the
-        trials Optuna holds COMPLETE, infeasible ones included, with its trial number or that
-        none has one; empty when the metric has no bounds.
+    :param Experiment experiment: Parsed experiment supplying the bounds and the goal.
+    :return str: Each set bound and the best finite COMPLETE value with its trial number, or
+        empty when the metric has no bounds.
     """
     metric = experiment.metric
     named = [
