@@ -50,7 +50,8 @@ from phasesweep.engine.paths import (
     _attempts_dir,
 )
 from phasesweep.engine.phase import _finish_phase
-from phasesweep.engine.resume import _load_winner, _published_for_resume
+from phasesweep.engine.publication import usable_publication
+from phasesweep.engine.resume import _load_winner
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.selection import (
     NoFeasibleTrialError,
@@ -1152,7 +1153,7 @@ def _resume_over_incomplete_winner(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         experiment,
         experiment.phases[0],
         {},
-        publication=_published_for_resume(experiment),
+        publication=usable_publication(experiment),
     )
 
 

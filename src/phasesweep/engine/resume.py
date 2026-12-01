@@ -28,7 +28,7 @@ from phasesweep.engine.errors import (
     phase_timeout,
 )
 from phasesweep.engine.optuna import study_named
-from phasesweep.engine.paths import _experiment_dir, _parse_trial_dir_name
+from phasesweep.engine.paths import _parse_trial_dir_name
 from phasesweep.engine.publication_validation import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
 from phasesweep.engine.state import Winner, _recorded_identity
@@ -95,7 +95,7 @@ def _preflight_skipped_winners(
     # snapshot while checking skipped winners before spawning its runner.
     phase = experiment.phases[0]
     try:
-        publication = _published_for_resume(experiment)
+        publication = publication_ops.usable_publication(experiment)
         if publication is not None:
             required.update(publication.winners)
         for candidate in reversed(experiment.phases):
@@ -119,24 +119,6 @@ def _preflight_skipped_winners(
         if mapped is exc:
             raise
         raise mapped from None
-
-
-def _published_for_resume(experiment: Experiment) -> ValidatedPublication | None:
-    """Resolve the publication a resume builds on, refusing one that does not validate rather than reading it as absent.
-
-    :param Experiment experiment: Experiment being resumed.
-    :raises PublicationAccessError: The pointer, summary, or published manifest
-        cannot be read as the current user.
-    :raises PublicationIntegrityError: The pointer, summary, or published
-        manifest is unreadable, malformed, or fails validation.
-    :return ValidatedPublication | None: Everything the validation read, or
-        ``None`` when nothing was ever published.
-    """
-    pointer = publication_ops._resolve_publication_pointer(experiment)
-    publication_ops.raise_for_unusable_publication(
-        experiment.experiment, pointer.state, pointer.error, _experiment_dir(experiment)
-    )
-    return pointer.validated
 
 
 def bounds_restart(experiment: Experiment, phase_name: str) -> tuple[str | None, str]:

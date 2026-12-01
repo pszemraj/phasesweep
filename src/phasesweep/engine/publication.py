@@ -90,3 +90,20 @@ def _resolve_publication_pointer(experiment: Experiment) -> PublicationPointer:
     except PublicationIntegrityError as exc:
         return PublicationPointer("failed", target.generation_id, str(exc))
     return PublicationPointer("ok", target.generation_id, None, validated)
+
+
+def usable_publication(experiment: Experiment) -> validation_ops.ValidatedPublication | None:
+    """Return the experiment's validated publication, refusing one that does not validate.
+
+    :param Experiment experiment: Experiment whose publication is read.
+    :raises PublicationAccessError: The publication cannot be read as the current user.
+    :raises PublicationIntegrityError: The publication is unreadable, malformed, or fails
+        validation.
+    :return validation_ops.ValidatedPublication | None: Everything the validation read, or
+        ``None`` when nothing was ever published.
+    """
+    pointer = _resolve_publication_pointer(experiment)
+    raise_for_unusable_publication(
+        experiment.experiment, pointer.state, pointer.error, path_ops._experiment_dir(experiment)
+    )
+    return pointer.validated

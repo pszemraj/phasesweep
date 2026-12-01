@@ -33,10 +33,10 @@ from phasesweep.engine.paths import (
     _generation_summary_path,
     _phase_dir,
 )
-from phasesweep.engine.publication import _resolve_publication_pointer
+from phasesweep.engine.publication import _resolve_publication_pointer, usable_publication
 from phasesweep.engine.read import _recorded_winner, read_result, read_status, read_trial_tables
 from phasesweep.engine.repeats import ReduceName, _validate_repeats_block, reduce_values, spread
-from phasesweep.engine.resume import _load_winner, _published_for_resume
+from phasesweep.engine.resume import _load_winner
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import isolated_module_build, make_experiment, write_trainer
 from tests.ledger_fixtures import (
@@ -424,7 +424,7 @@ def test_load_winner_binds_the_repeats_block_to_the_configured_axis(
     experiment, generation_id = _repeats_publication(tmp_path, repeats=_SKEWED_REPEATS)
     winner = winner_payload(experiment, generation_id)
     aggregate = _forge_axis_mismatch(winner, tamper)
-    published = _published_for_resume(experiment)
+    published = usable_publication(experiment)
     confound = _validate_confound_block(
         winner["confound"], winner_trial=published.winners["p"].source.trial_number
     )

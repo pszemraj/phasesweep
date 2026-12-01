@@ -18,8 +18,9 @@ from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import WinnerIntegrityError, phase_timeout
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _last_successful_generation_path
+from phasesweep.engine.publication import usable_publication
 from phasesweep.engine.read import read_status
-from phasesweep.engine.resume import _load_winner, _published_for_resume
+from phasesweep.engine.resume import _load_winner
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import PHASE_DECISION_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.study_policy import _load_phase_policy_state
@@ -267,7 +268,7 @@ def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(
             current,
             current.phases[0],
             {},
-            publication=_published_for_resume(current),
+            publication=usable_publication(current),
         )
     assert refused.value.remediation == (
         "Run from `p` (`--from-phase p`) to run it again in full, or set "

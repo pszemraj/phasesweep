@@ -52,9 +52,10 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.publication import (
     PublicationPointer,
     _resolve_publication_pointer,
+    usable_publication,
 )
 from phasesweep.engine.read import read_result, read_status
-from phasesweep.engine.resume import _load_winner, _preflight_skipped_winners, _published_for_resume
+from phasesweep.engine.resume import _load_winner, _preflight_skipped_winners
 from phasesweep.engine.run import TerminalReport
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import Winner
@@ -921,7 +922,7 @@ def test_load_winner_rejects_unusable_winner_with_current_summary(
             experiment,
             experiment.phases[0],
             {},
-            publication=_published_for_resume(experiment),
+            publication=usable_publication(experiment),
         )
 
 
@@ -1014,7 +1015,7 @@ def test_published_reads_consume_the_bytes_validation_read(
         experiment,
         experiment.phases[0],
         {},
-        publication=_published_for_resume(experiment),
+        publication=usable_publication(experiment),
     )
     assert resumed.metric == validated_metric
     config_path = tmp_path / "experiment.yaml"
@@ -1328,7 +1329,7 @@ def test_resume_refusal_names_the_manifest_error(tmp_path: Path) -> None:
     winner_path.write_text(winner_path.read_text() + "\n# edited after publication\n")
 
     with pytest.raises(PublicationIntegrityError, match="does not match its recorded hash"):
-        _published_for_resume(experiment)
+        usable_publication(experiment)
 
 
 def test_from_phase_preflight_validates_the_published_manifest_once(
@@ -1486,7 +1487,7 @@ def test_summary_anchor_mismatch_fails_the_publication_and_refuses_a_resume(
     verdict = _resolve_publication_pointer(experiment)
     assert verdict.state == "failed" and verdict.error is not None and match in verdict.error
     with pytest.raises(PublicationIntegrityError, match=match):
-        _published_for_resume(experiment)
+        usable_publication(experiment)
 
 
 @pytest.mark.parametrize("damage", ["dangling_pointer", "malformed_pointer", "missing_summary"])
@@ -1506,17 +1507,17 @@ def test_unusable_publication_is_refused_for_resume_never_read_as_absent(
     assert _resolve_publication_pointer(experiment).state == "failed"
 
     with pytest.raises(PublicationIntegrityError):
-        _published_for_resume(experiment)
+        usable_publication(experiment)
     with pytest.raises(PublicationIntegrityError):
         run_experiment(_with_later_phase(experiment), from_phase="q", dry_run=True)
 
 
-def test_absent_publication_is_still_nothing_published_for_resume(tmp_path: Path) -> None:
+def test_absent_publication_is_still_nothingusable_publication(tmp_path: Path) -> None:
     """Only a tree that never published reads as absent."""
     experiment, _ = golden_publication(tmp_path)
     _last_successful_generation_path(experiment).unlink()
 
-    assert _published_for_resume(experiment) is None
+    assert usable_publication(experiment) is None
 
 
 @requires_nonroot
@@ -1529,7 +1530,7 @@ def test_unreadable_pointer_is_an_access_refusal_for_resume(tmp_path: Path) -> N
     try:
         assert _resolve_publication_pointer(experiment).state == "permission_denied"
         with pytest.raises(PublicationAccessError, match="permission denied"):
-            _published_for_resume(experiment)
+            usable_publication(experiment)
         with pytest.raises(PublicationAccessError):
             run_experiment(_with_later_phase(experiment), from_phase="q", dry_run=True)
     finally:

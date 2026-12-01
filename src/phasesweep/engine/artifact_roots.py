@@ -26,10 +26,7 @@ from phasesweep.engine.paths import (
     _artifact_root_identity,
     _experiment_dir,
 )
-from phasesweep.engine.publication import (
-    _resolve_publication_pointer,
-    raise_for_unusable_publication,
-)
+from phasesweep.engine.publication import usable_publication
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
 from phasesweep.errors import (
     FRESH_STUDY,
@@ -310,11 +307,7 @@ def _check_published_phase_studies(
     :raises PublicationIntegrityError: The last publication no longer validates.
     :raises StudyStorageUnavailableError: A published study's trials cannot be read.
     """
-    publication = _resolve_publication_pointer(experiment)
-    raise_for_unusable_publication(
-        experiment.experiment, publication.state, publication.error, _experiment_dir(experiment)
-    )
-    validated = publication.validated
+    validated = usable_publication(experiment)
     if not experiment.persistent or validated is None:
         return
     published_trials = _published_phase_trial_refs(validated.summary, winners=validated.winners)
@@ -334,6 +327,6 @@ def _check_published_phase_studies(
         if missing is None:
             continue
         raise PublishedStudyMissingError(
-            f"Published generation {publication.generation_id!r} records a selected trial for "
+            f"Published generation {validated.generation_id!r} records a selected trial for "
             f"phase {phase_name!r}, but its persistent study {missing}."
         )
