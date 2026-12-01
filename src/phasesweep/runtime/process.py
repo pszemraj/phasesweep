@@ -20,7 +20,7 @@ import time
 from collections.abc import Collection
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import IO, Any, Literal, TypeGuard, get_args
+from typing import IO, Literal, TypeGuard, get_args
 
 from phasesweep.errors import OperatorAction, PhaseSweepError, UnsafeProcessCleanupError
 from phasesweep.formats import ATTEMPT_LIFECYCLE_SCHEMA_VERSION, PROCESS_IDENTITY_SCHEMA_VERSION
@@ -503,7 +503,7 @@ def _encode_launch_payload(cmd: str, env: dict[str, str], cwd: str | None = None
     :return bytes: An ASCII decimal length header (byte length of the UTF-8
         JSON body) immediately followed by that many body bytes.
     """
-    payload: dict[str, Any] = {"cmd": cmd, "env": env}
+    payload: dict[str, str | dict[str, str]] = {"cmd": cmd, "env": env}
     if cwd is not None:
         payload["cwd"] = cwd
     body = json.dumps(payload).encode("utf-8")

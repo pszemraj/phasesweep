@@ -8,7 +8,7 @@ import string
 import sys
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any, ClassVar, Literal, Self
+from typing import ClassVar, Literal, Self
 
 from pydantic import (
     Field,
@@ -22,6 +22,7 @@ from pydantic import (
 from phasesweep.config.common import (
     ConfigFloat,
     ConfigInt,
+    StrictJsonScalar,
     _find_prefix_collisions,
     _Frozen,
     _require_finite,
@@ -1662,7 +1663,7 @@ def _validate_cli_override_values(experiment: Experiment, phase: Phase) -> None:
         axis = (
             f"repeats.key {key!r}" if key == repeat_key else f"categorical search_space key {key!r}"
         )
-        rendered: dict[str, tuple[int, Any]] = {}
+        rendered: dict[str, tuple[int, StrictJsonScalar]] = {}
         for index, choice in enumerate(param.choices):
             try:
                 wire = _render_override_value(choice, override_format)
@@ -1756,7 +1757,7 @@ def _validate_trial_command_template(
     :raises ValueError: The template has unknown fields, accessors, format specs, conversions,
         malformed braces, a missing input placeholder, or trainer configuration that cannot be composed.
     """
-    overrides: dict[str, Any] = {k: "<inherited>" for k in inherited_keys}
+    overrides: JsonObject = {k: "<inherited>" for k in inherited_keys}
     overrides.update(phase.fixed_overrides)
     overrides.update(_placeholder_values_for(sampler_search_space(phase)))
 

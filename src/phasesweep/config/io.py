@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Hashable
 from pathlib import Path
-from typing import Any
 
 import yaml
 from pydantic import ValidationError
@@ -27,16 +27,16 @@ class _StrictMappingLoader(yaml.SafeLoader):
 
 def _construct_mapping_strict(
     loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False
-) -> dict[Any, Any]:
+) -> dict[Hashable, object]:
     """Construct a YAML mapping, rejecting unhashable or duplicate keys.
 
     :param yaml.SafeLoader loader: Active loader for nested values.
     :param yaml.MappingNode node: Mapping node to construct.
     :param bool deep: Whether to construct nested objects deeply.
     :raises yaml.constructor.ConstructorError: A key is unhashable or duplicated.
-    :return dict: Constructed mapping.
+    :return dict[Hashable, object]: Constructed mapping.
     """
-    literal_keys: dict[Any, None] = {}
+    literal_keys: dict[Hashable, None] = {}
     merge_key_seen = False
     for key_node, _value_node in node.value:
         if key_node.tag == "tag:yaml.org,2002:merge":
@@ -112,13 +112,14 @@ def load_yaml_document(text: str) -> object:
     return value
 
 
-def _load_yaml_mapping_from_text(text: str, source: str | Path) -> dict[str, Any]:
+def _load_yaml_mapping_from_text(text: str, source: str | Path) -> dict[object, object]:
     """Load YAML text as a strict mapping.
 
     :param str text: YAML text to parse.
     :param str | Path source: Human-readable source label for errors.
     :raises ConfigError: If parsing fails or the top level is not a mapping.
-    :return dict[str, Any]: Parsed top-level YAML mapping.
+    :return dict[object, object]: Parsed top-level YAML mapping, whose keys a model's
+        validation checks.
     """
     try:
         data = load_yaml_document(text)

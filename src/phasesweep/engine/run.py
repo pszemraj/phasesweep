@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import phasesweep.engine.artifacts as artifact_io
 import phasesweep.engine.attempts as attempt_ops
@@ -134,14 +134,14 @@ class PublicationHook(Protocol):
         experiment: Experiment,
         generation_id: str,
         winners: Mapping[str, Winner],
-        summary: Mapping[str, Any],
+        summary: Mapping[str, object],
     ) -> None:
         """Durably prepare sidecar state before the publication pointer advances.
 
         :param Experiment experiment: Exact experiment configuration being published.
         :param str generation_id: Generation whose validated result is ready to commit.
         :param Mapping[str, Winner] winners: Engine-selected winners for that generation.
-        :param Mapping[str, Any] summary: Validated generation summary awaiting publication.
+        :param Mapping[str, object] summary: Validated generation summary awaiting publication.
         """
         ...
 

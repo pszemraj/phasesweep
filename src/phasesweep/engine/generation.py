@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import yaml
@@ -342,7 +342,7 @@ def _validate_publishable_summary(
     summary_path: Path,
     experiment_name: str,
     generation_id: str,
-) -> tuple[dict[str, Any], bytes]:
+) -> tuple[dict[str, object], bytes]:
     """Read a generation's summary before committing its last-success pointer.
 
     Require a mapping naming the expected experiment and generation, and return it
@@ -353,7 +353,7 @@ def _validate_publishable_summary(
     :param str generation_id: Expected generation id the summary must name.
     :raises PublicationCommitError: The summary cannot be read back as a correctly
         named mapping; the last-success pointer must not advance to it.
-    :return tuple[dict[str, Any], bytes]: Parsed summary and the exact bytes validated.
+    :return tuple[dict[str, object], bytes]: Parsed summary and the exact bytes validated.
     """
     try:
         summary_bytes = summary_path.read_bytes()

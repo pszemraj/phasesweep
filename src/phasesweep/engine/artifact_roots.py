@@ -7,7 +7,7 @@ import json
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import optuna
 
@@ -44,7 +44,7 @@ from phasesweep.runtime.files import (
     atomic_write_text,
     canonical_storage_identity,
 )
-from phasesweep.runtime.json import strict_json_loads
+from phasesweep.runtime.json import JsonObject, strict_json_loads
 from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
@@ -68,11 +68,11 @@ def _artifact_root_storage_key(experiment: Experiment) -> str | None:
     return hashlib.sha256(storage_identity.encode("utf-8")).hexdigest()
 
 
-def _artifact_root_binding_payload(experiment: Experiment) -> dict[str, Any]:
+def _artifact_root_binding_payload(experiment: Experiment) -> JsonObject:
     """Build the format and ownership record for one artifact root.
 
     :param Experiment experiment: Experiment whose artifact root is bound.
-    :return dict[str, Any]: Versioned experiment, root, and optional storage identity record.
+    :return JsonObject: Versioned experiment, root, and optional storage identity record.
     """
     return {
         "schema_version": ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,

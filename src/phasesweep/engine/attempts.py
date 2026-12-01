@@ -9,7 +9,7 @@ import os
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import optuna
 
@@ -64,7 +64,13 @@ from phasesweep.runtime.files import (
     read_private_text_at,
     storage_recovery_locator,
 )
-from phasesweep.runtime.json import finite_nonnegative, json_text, strict_json_loads
+from phasesweep.runtime.json import (
+    JsonObject,
+    finite_nonnegative,
+    json_optional_text,
+    json_text,
+    strict_json_loads,
+)
 from phasesweep.runtime.process import (
     AttemptLifecycle,
     _record_attempt_exited,
@@ -523,12 +529,12 @@ def _entry_removal_step(entry_path: Path) -> str:
     )
 
 
-def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> dict[str, Any]:
+def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
     """Load and validate one attempt registry entry.
 
     :param Path entry_path: Registry entry file to parse.
     :param int directory_fd: Open descriptor for the entry's validated parent directory.
-    :return dict[str, Any]: The validated entry payload.
+    :return JsonObject: The validated entry payload.
     :raises ProcessCleanupUncertainError: The entry is unreadable, malformed or in another
         format — recovery cannot know whether a process from it is still alive.
     """
@@ -575,6 +581,7 @@ def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> dict[str, Any
         or not _ATTEMPT_ENTRY_REQUIRED_FIELDS.issubset(payload)
         or payload.get("kind") != "trial"
         or not isinstance(payload.get("attempt_id"), str)
+        or not isinstance(payload.get("phase"), str)
         or not isinstance(payload.get("trial_dir"), str)
         or not isinstance(payload.get("attempt_dir"), str)
         or not isinstance(payload.get("study_name"), str)
@@ -626,20 +633,20 @@ def _attempt_process_resolution(
     return "identity"
 
 
-def _registry_attempt_record(entry: Mapping[str, Any], entry_path: Path) -> _AttemptRecord:
+def _registry_attempt_record(entry: Mapping[str, object], entry_path: Path) -> _AttemptRecord:
     """Normalize one validated registry entry into the attempt it registered.
 
     The entry alone identifies the attempt, so it resolves without the
     producing phase still existing in the config or the producing storage
     being reachable.
 
-    :param Mapping[str, Any] entry: Validated registry entry payload.
+    :param Mapping[str, object] entry: Validated registry entry payload.
     :param Path entry_path: Entry file, used only for diagnostics.
     :return _AttemptRecord: The registered attempt.
     :raises ProcessCleanupUncertainError: The entry's attempt directory is
         missing, so its process state cannot be verified.
     """
-    attempt_dir = Path(entry["attempt_dir"])
+    attempt_dir = Path(json_text(entry, "attempt_dir"))
     if not attempt_dir.is_dir():
         raise ProcessCleanupUncertainError(
             f"Attempt registry entry {entry_path} points at a missing attempt "
@@ -647,13 +654,16 @@ def _registry_attempt_record(entry: Mapping[str, Any], entry_path: Path) -> _Att
             action=OperatorAction.RESTORE_TREE,
         )
     trial_dir = entry.get("trial_dir")
+    # A trial entry's number is an int; a tracking entry has none.
+    trial_number = entry.get("trial_number")
+    assert trial_number is None or type(trial_number) is int
     return _AttemptRecord(
-        attempt_id=entry["attempt_id"],
+        attempt_id=json_text(entry, "attempt_id"),
         attempt_dir=attempt_dir,
         trial_dir=Path(trial_dir) if isinstance(trial_dir, str) else None,
-        generation_id=entry["generation_id"],
-        phase_name=entry["phase"],
-        trial_number=entry.get("trial_number"),
+        generation_id=json_text(entry, "generation_id"),
+        phase_name=json_text(entry, "phase"),
+        trial_number=trial_number,
     )
 
 
@@ -757,7 +767,7 @@ def _record_recovery_interruption(study: optuna.Study, trial: optuna.trial.Froze
 
 
 def _registry_attempt_fail_stale_trial(
-    entry: dict[str, Any],
+    entry: JsonObject,
     entry_path: Path,
     report: _PreflightCleanupReport,
     experiment: Experiment,
@@ -766,7 +776,7 @@ def _registry_attempt_fail_stale_trial(
 
     Recovery remains independent of current storage and phase configuration.
 
-    :param dict[str, Any] entry: Validated registry entry payload.
+    :param JsonObject entry: Validated registry entry payload.
     :param Path entry_path: Entry file, used only for diagnostics.
     :param _PreflightCleanupReport report: Counts newly recorded trial cleanup actions.
     :param Experiment experiment: Current artifact namespace and polling settings.
@@ -825,7 +835,7 @@ def _registry_attempt_fail_stale_trial(
     if entry["kind"] == "tracking":
         resolve()
         return "recovered"
-    storage_url = entry["storage_locator"]
+    storage_url = json_optional_text(entry, "storage_locator")
     if storage_url is None:
         # The registry cannot reach in-memory storage: it dies with its orchestrator, and the
         # orchestrator's own reconciliation settles its trials through the ledger it holds
@@ -834,7 +844,7 @@ def _registry_attempt_fail_stale_trial(
         resolve()
         return "terminal"
     try:
-        study = open_registry_study(storage_url, entry["study_name"])
+        study = open_registry_study(storage_url, json_text(entry, "study_name"))
         trials = [] if study is None else study.get_trials(deepcopy=False)
     except StudySchemaMismatchError:
         raise
@@ -946,10 +956,11 @@ def _preflight_active_attempts(
             entry = _load_attempt_entry(entry_path, directory_fd=directory_fd)
             if tracking_only and entry["kind"] != "tracking":
                 continue
-            if generation_id is not None and entry["generation_id"] != generation_id:
+            entry_generation = json_text(entry, "generation_id")
+            if generation_id is not None and entry_generation != generation_id:
                 continue
-            attempt_id = entry["attempt_id"]
-            inspected[attempt_id] = entry["generation_id"]
+            attempt_id = json_text(entry, "attempt_id")
+            inspected[attempt_id] = entry_generation
             try:
                 if not confirm:
                     record = _registry_attempt_record(entry, entry_path)
@@ -969,13 +980,13 @@ def _preflight_active_attempts(
                 raise
             if outcome in {"reaped", "recovered"}:
                 report.recovered_attempt_ids.add(attempt_id)
-                report.recovered_attempt_generations[attempt_id] = entry["generation_id"]
+                report.recovered_attempt_generations[attempt_id] = entry_generation
             if entry["kind"] == "tracking" and outcome == "recovered":
                 # The entry is the operation's only cleanup evidence, so no pass
                 # may retire it before the originating generation holds a receipt.
                 try:
                     _write_tracking_cleanup_receipt(
-                        experiment, operation_id=attempt_id, generation_id=entry["generation_id"]
+                        experiment, operation_id=attempt_id, generation_id=entry_generation
                     )
                 except (OSError, UnsafePrivatePathError) as exc:
                     report.unreceipted_attempt_ids.add(attempt_id)
