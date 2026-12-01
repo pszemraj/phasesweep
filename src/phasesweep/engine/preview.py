@@ -18,6 +18,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     _placeholder_values_for,
     retry_target_ceiling,
+    trial_target_refusal,
 )
 from phasesweep.engine.artifact_roots import (
     _check_published_phase_studies,
@@ -75,7 +76,6 @@ from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _pending_rerun_count,
     _reached_study_refusals,
-    _validate_fixed_configuration_target,
     _validate_study_direction,
     _validate_study_schema,
 )
@@ -326,12 +326,14 @@ def validate_trial_targets(experiment: Experiment) -> None:
         plan = plan_adoption(experiment, phase, {}, study, projected.studies, study_name=name)
         judged = study if plan is None else plan.failed
         trials = [] if judged is None else judged.get_trials(deepcopy=False)
-        _validate_fixed_configuration_target(
+        refusal = trial_target_refusal(
             phase,
             finished=_finished_trial_count(trials),
             measured=len(_measured_draw_positions(trials)),
             accepted=0 if study is None else _accepted_trial_target(study),
         )
+        if refusal is not None:
+            raise TrialTargetRefusedError(refusal[0], remediation=refusal[1])
 
 
 def _refuse_as_a_launch_would(

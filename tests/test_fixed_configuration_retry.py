@@ -478,7 +478,7 @@ def test_fixed_configuration_target_rule(
 ) -> None:
     """The whole rule in one table: F failures allow F + 1, and a COMPLETE trial closes it."""
     phase = Phase(name="p", n_trials=n_trials, fixed_overrides={"x": 1})
-    message = trial_target_refusal(phase, finished=finished, measured=measured)
+    message = trial_target_refusal(phase, finished=finished, measured=measured, accepted=0)
     if refusal is None:
         assert message is None
     else:

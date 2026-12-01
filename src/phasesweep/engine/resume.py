@@ -16,12 +16,14 @@ import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.study_policy as study_policy_ops
 from phasesweep.config.io import load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import trial_target_refusal
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import (
     PhaseTimeoutError,
     ResumeBoundsChangedError,
     ResumeWinnerMissingError,
     StudyFingerprintMismatchError,
+    TrialTargetRefusedError,
     WinnerIntegrityError,
     phase_timeout,
 )
@@ -349,14 +351,13 @@ def _reject_fixed_targets_without_study(
         phase name, as returned by :func:`phasesweep.engine.guards._preflight_existing_studies`.
         A phase with any study is left to the check of the study it addresses.
     :raises TrialTargetRefusedError: A reached fixed configuration without a
-        study asks for more than one trial; delegated to
-        :func:`phasesweep.engine.study_policy._validate_fixed_configuration_target`.
+        study asks for more than one trial.
     """
     for _index, phase in experiment.phases_from(from_phase):
         if phase.name not in existing_studies:
-            study_policy_ops._validate_fixed_configuration_target(
-                phase, finished=0, measured=0, accepted=0
-            )
+            refusal = trial_target_refusal(phase, finished=0, measured=0, accepted=0)
+            if refusal is not None:
+                raise TrialTargetRefusedError(refusal[0], remediation=refusal[1])
 
 
 def _preflight_reached_fingerprint(

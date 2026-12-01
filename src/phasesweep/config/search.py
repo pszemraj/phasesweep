@@ -381,22 +381,27 @@ def _repeat_note(phase: Phase, cardinality: int) -> str:
     return f" ({cardinality // repeats} configurations x {repeats} repeats)"
 
 
-def trial_target_refusal(phase: Phase, *, finished: int, measured: int) -> tuple[str, str] | None:
+def trial_target_refusal(
+    phase: Phase, *, finished: int, measured: int, accepted: int
+) -> tuple[str, str] | None:
     """Refuse a fixed-configuration or grid target above :func:`retry_target_ceiling`.
 
     :param Phase phase: Phase whose ``n_trials`` is checked.
     :param int finished: Finished attempts its study already holds, interrupted ones left out.
     :param int measured: Draws that have a COMPLETE attempt, feasible or not.
+    :param int accepted: The target its study already accepted, 0 without one; a ceiling equal
+        to it is the only target the remedy can name.
     :return tuple[str, str] | None: Diagnosis and remedy, or ``None`` when the target is allowed.
     """
     ceiling = retry_target_ceiling(phase, finished=finished, measured=measured)
     name, target = phase.name, phase.n_trials
     if ceiling is None or target <= ceiling:
         return None
+    exact = f"Set phases[{name}].n_trials to {accepted}." if ceiling == accepted else None
     if phase_draws(phase):
         cardinality = grid_cardinality(phase)
         repeat_note = _repeat_note(phase, cardinality)
-        remedy = f"Set phases[{name}].n_trials to at most {ceiling}."
+        remedy = exact or f"Set phases[{name}].n_trials to at most {ceiling}."
         if finished == 0:
             return (
                 f"phases[{name}].n_trials={target} exceeds the grid size "
@@ -420,12 +425,12 @@ def trial_target_refusal(phase: Phase, *, finished: int, measured: int) -> tuple
         return (
             f"phases[{name}].n_trials={target} with an empty search_space would run {target} "
             "identical trials.",
-            "Use n_trials: 1.",
+            exact or "Use n_trials: 1.",
         )
     return (
         f"phases[{name}] is a fixed configuration with {plural(finished, 'failed attempt')} "
         "and no completed one; raising n_trials retries it one attempt at a time.",
-        f"Use n_trials at most {finished + 1}, not {target}.",
+        exact or f"Use n_trials at most {finished + 1}, not {target}.",
     )
 
 
@@ -492,7 +497,9 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
                 f"phases[{name}].sampler.type cmaes needs the cmaes package, which is not "
                 "installed; run `pip install cmaes`."
             ) from exc
-    if not persistent and (refusal := trial_target_refusal(phase, finished=0, measured=0)):
+    if not persistent and (
+        refusal := trial_target_refusal(phase, finished=0, measured=0, accepted=0)
+    ):
         raise ValueError(" ".join(refusal))
     if sampler.type == "grid" and phase_draws(phase):
         cardinality = grid_cardinality(phase)

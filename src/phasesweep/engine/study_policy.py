@@ -737,16 +737,34 @@ def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
     :raises TrialTargetRefusedError: The target is too low for the accepted budget or
         full grown grid, or too high for a fixed configuration or grid.
     """
-    accepted_target = _accepted_trial_target(study)
-    _validate_accepted_trial_target(phase, accepted_target)
+    accepted = _accepted_trial_target(study)
+    name = phase.name
+    if phase.n_trials < accepted:
+        raise TrialTargetRefusedError(
+            f"Phase {name!r} has already accepted a target of "
+            f"{plural(accepted, 'finished trial')}; the config requests {phase.n_trials}.",
+            remediation=f"Set phases[{name}].n_trials to at least {accepted}.",
+        )
     trials = study.get_trials(deepcopy=False)
-    _validate_fixed_configuration_target(
-        phase,
-        finished=_finished_trial_count(trials),
-        measured=len(_measured_draw_positions(trials)),
-        accepted=accepted_target,
+    finished = _finished_trial_count(trials)
+    refusal = trial_target_refusal(
+        phase, finished=finished, measured=len(_measured_draw_positions(trials)), accepted=accepted
     )
-    _validate_grown_grid_target(study, phase, trials)
+    if refusal is not None:
+        raise TrialTargetRefusedError(refusal[0], remediation=refusal[1])
+    # A grid retries failed cells only once every cell is drawn, and a RUNNING attempt takes one
+    # slot whether it recovers as finished or owes a rerun.
+    undrawn = 0 if phase.allow_partial_grid else _undrawn_grid_cells(phase, trials)
+    if not undrawn:
+        return
+    running = sum(trial.state == optuna.trial.TrialState.RUNNING for trial in trials)
+    minimum = finished + running + _pending_rerun_count(study, None) + undrawn
+    if phase.n_trials < minimum:
+        raise TrialTargetRefusedError(
+            f"Phase {name!r}: n_trials={phase.n_trials} leaves too few trials for "
+            f"the enlarged grid's {plural(undrawn, 'undrawn cell')}.",
+            remediation=f"Set phases[{name}].n_trials to at least {minimum}.",
+        )
 
 
 def _validate_recorded_adoption_target(
@@ -780,56 +798,6 @@ def _validate_recorded_adoption_target(
     )
     _validate_trial_target(study if plan is None else plan.failed, phase)
     return plan
-
-
-def _validate_accepted_trial_target(phase: Phase, accepted_target: int) -> None:
-    """Refuse a requested budget below the phase's accepted trial target.
-
-    :param Phase phase: Phase with the configured target.
-    :param int accepted_target: Trial budget already accepted by its study.
-    :raises TrialTargetRefusedError: The requested budget is lower.
-    """
-    if phase.n_trials < accepted_target:
-        raise TrialTargetRefusedError(
-            f"Phase {phase.name!r} has already accepted a target of "
-            f"{plural(accepted_target, 'finished trial')}; the config requests {phase.n_trials}.",
-            remediation=f"Set phases[{phase.name}].n_trials to at least {accepted_target}.",
-        )
-
-
-def _validate_fixed_configuration_target(
-    phase: Phase, *, finished: int, measured: int, accepted: int
-) -> None:
-    """Reject a fixed configuration or grid target that would repeat measured cells.
-
-    A fixed configuration draws nothing, so every attempt runs the same trial.
-    Raising ``n_trials`` retries it only while no attempt is COMPLETE: after
-    ``finished`` failed attempts the target may reach ``finished + 1``, and a
-    COMPLETE attempt, feasible or not, closes it. A grid applies the same rule
-    per cell: its target may add one attempt per cell without a COMPLETE result.
-    Other sampled phases are unrestricted. A missing study counts zero finished
-    and zero measured. When the accepted target equals the largest allowed one, the remedy
-    names that one target, since any lower value falls below the accepted target.
-
-    :param Phase phase: Phase config supplying the requested ``n_trials`` target.
-    :param int finished: Finished attempts the phase's study holds.
-    :param int measured: How many draws have a COMPLETE attempt, feasible or not.
-    :param int accepted: The study's accepted target (:func:`_accepted_trial_target`), 0 for
-        no study; every caller passes it, so run, validate and status give one remedy.
-    :raises TrialTargetRefusedError: The fixed configuration asks for more
-        attempts than it may retry; the message names the largest allowed target.
-    """
-    refusal = trial_target_refusal(phase, finished=finished, measured=measured)
-    if refusal is not None:
-        message, remediation = refusal
-        # A completed fixed configuration's remedy already names its one target.
-        bounded = phase_draws(phase) or measured == 0
-        if (
-            bounded
-            and retry_target_ceiling(phase, finished=finished, measured=measured) == accepted
-        ):
-            remediation = f"Set phases[{phase.name}].n_trials to {accepted}."
-        raise TrialTargetRefusedError(message, remediation=remediation)
 
 
 def _record_trial_target(study: optuna.Study, phase: Phase) -> None:
@@ -915,24 +883,19 @@ def _record_allocation_context(
     )
 
 
-def _rerun_sources(
-    trials: Sequence[optuna.trial.FrozenTrial], *, assumed_complete: frozenset[int] = frozenset()
-) -> list[optuna.trial.FrozenTrial]:
+def _rerun_sources(trials: Sequence[optuna.trial.FrozenTrial]) -> list[optuna.trial.FrozenTrial]:
     """Return interrupted trials that still need a result, in trial-number order.
 
-    A reread may find a COMPLETE result in an earlier attempt of an interrupted retry.
-    That draw is already measured, so its interrupted attempt needs no rerun.
+    A draw an earlier attempt already measured owes no rerun.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :param frozenset[int] assumed_complete: Unread trials that might already provide a
-        result for their draw. Treat them as measured to count only certain reruns.
     :return list[optuna.trial.FrozenTrial]: Interrupted trials without a rerun or a measurement.
     """
     sources = _unreplaced_attempts(trials, interrupted=True)
     if not sources:
         return []
     positions = _draw_positions(trials)
-    measured = _measured_draw_positions(trials, assumed_complete=assumed_complete)
+    measured = _measured_draw_positions(trials)
     return sorted(
         (trial for trial in sources if positions[trial.number] not in measured),
         key=lambda trial: trial.number,
@@ -955,110 +918,51 @@ def _undrawn_grid_cells(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
     return max(0, grid_cardinality(phase) - len(set(_draw_positions(trials).values())))
 
 
-def _validate_grown_grid_target(
-    study: optuna.Study,
-    phase: Phase,
-    trials: Sequence[optuna.trial.FrozenTrial],
-) -> None:
-    """Require enough trial slots for every undrawn cell of a full grid.
-
-    :func:`_scheduled_reruns` retries a failed cell only once every cell is drawn, so a target
-    covers the grid when it holds the finished attempts, the owed reruns and those cells.
-    Only a grid that grew after its study began can fall short; a config check holds any other
-    full grid's target at its size. A RUNNING attempt uses one slot whether it recovers as
-    finished or needs a rerun, so this check also works on the dry run's unrecovered snapshot.
-
-    :param optuna.Study study: Study whose queued and interrupted reruns are counted.
-    :param Phase phase: Phase whose current target is checked.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Existing attempts.
-    :raises TrialTargetRefusedError: The target leaves too few slots for the undrawn cells.
-    """
-    undrawn = 0 if phase.allow_partial_grid else _undrawn_grid_cells(phase, trials)
-    if not undrawn:
-        return
-    running = sum(trial.state == optuna.trial.TrialState.RUNNING for trial in trials)
-    minimum = _finished_trial_count(trials) + running + _pending_rerun_count(study) + undrawn
-    if phase.n_trials < minimum:
-        raise TrialTargetRefusedError(
-            f"Phase {phase.name!r}: n_trials={phase.n_trials} leaves too few trials for "
-            f"the enlarged grid's {plural(undrawn, 'undrawn cell')}.",
-            remediation=f"Set phases[{phase.name}].n_trials to at least {minimum}.",
-        )
-
-
 def _scheduled_reruns(
-    trials: Sequence[optuna.trial.FrozenTrial], phase: Phase | None = None
+    trials: Sequence[optuna.trial.FrozenTrial],
+    phase: Phase | None,
+    *,
+    after_undrawn: bool = False,
 ) -> list[optuna.trial.FrozenTrial]:
-    """Return the trials the next run reruns before any new draw and has not yet queued.
+    """Return the trials a run reruns before any new draw and has not yet queued.
 
-    Interrupted trials without a rerun come first, then failed trials a raised target retries,
-    each in trial-number order. A grid retries a failed cell only once every cell is drawn, so
-    the failed cells are all known before a retry is chosen, and each retry takes one of the
-    slots the target leaves after the finished trials and the reruns already counted. A study
-    filled from kept attempts therefore chooses the same retries, in the same rotation, as the
-    study that ran them, whether its grid was drawn in one run, stopped partway or grew.
+    Interrupted trials come first, then failed trials a raised target retries, each in
+    trial-number order. A grid retries failed cells only once every cell is drawn, in the slots
+    its target leaves after the finished, owed, queued and undrawn trials.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :param Phase | None phase: Phase whose target may retry a failed fixed trial or grid cell.
+    :param Phase | None phase: Phase whose target may retry a failed fixed trial or grid cell,
+        or ``None`` for interrupted trials only.
+    :param bool after_undrawn: Also count the grid retries that wait for undrawn cells.
     :return list[optuna.trial.FrozenTrial]: The trials to rerun, in scheduling order.
     """
     sources = _rerun_sources(trials)
     if phase is None:
         return sources
+    finished = _finished_trial_count(trials)
     if not phase_draws(phase):
-        if (
-            not sources
-            and trials
-            and _trial_run_state(trials[-1]) == "FAIL"
-            and _finished_trial_count(trials) < phase.n_trials
-        ):
+        last_failed = bool(trials) and _trial_run_state(trials[-1]) == "FAIL"
+        if not sources and last_failed and finished < phase.n_trials:
             sources.append(trials[-1])
-    elif not _undrawn_grid_cells(phase, trials):
-        sources.extend(_failed_grid_cells(trials)[: _grid_retry_slots(phase, trials, sources)])
-    return sources
-
-
-def _grid_retry_slots(
-    phase: Phase,
-    trials: Sequence[optuna.trial.FrozenTrial],
-    reruns: Sequence[optuna.trial.FrozenTrial],
-) -> int:
-    """Count the trials a grid's target leaves for failed-cell retries after its other work.
-
-    The other work is the finished trials, the queued and owed reruns and one draw per cell
-    not yet drawn. The target's ceiling (:func:`~phasesweep.config.search.retry_target_ceiling`)
-    allows at most one retry per cell without a result, so every slot finds a failed cell
-    whatever the undrawn cells turn out to be.
-
-    :param Phase phase: Phase whose target applies.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :param Sequence[optuna.trial.FrozenTrial] reruns: Interrupted trials owed a rerun.
-    :return int: The retry slots, zero for any phase but a grid targeted beyond its size.
-    """
-    if phase.sampler.type != "grid" or phase.n_trials <= grid_cardinality(phase):
-        return 0
+        return sources
+    undrawn = _undrawn_grid_cells(phase, trials)
+    if (
+        phase.sampler.type != "grid"
+        or phase.n_trials <= grid_cardinality(phase)
+        or (undrawn and not after_undrawn)
+    ):
+        return sources
     waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
-    return max(
-        0,
-        phase.n_trials
-        - _finished_trial_count(trials)
-        - len(reruns)
-        - waiting
-        - _undrawn_grid_cells(phase, trials),
-    )
+    slots = max(0, phase.n_trials - finished - len(sources) - waiting - undrawn)
+    return [*sources, *_failed_grid_cells(trials)[:slots]]
 
 
-def _pending_rerun_count(study: optuna.Study, phase: Phase | None = None) -> int:
-    """Count the reruns a phase's next run launches.
-
-    That is every WAITING rerun already queued plus each trial :func:`_scheduled_reruns`
-    names: interrupted trials without a rerun and failed trials a raised target retries.
-    A grid with undrawn cells retries its failed cells after drawing them, in the slots
-    :func:`_grid_retry_slots` leaves. All of them are among the trials the target still leaves
-    to run.
+def _pending_rerun_count(study: optuna.Study, phase: Phase | None) -> int:
+    """Count the reruns a phase's next run launches: queued ones plus :func:`_scheduled_reruns`.
 
     :param optuna.Study study: Study holding the trials and grid history.
-    :param Phase | None phase: Phase whose target may retry a failed fixed trial or grid cell.
+    :param Phase | None phase: Phase whose target may retry a failed fixed trial or grid cell,
+        or ``None`` to count interrupted trials only.
     :return int: Reruns the next run that reaches the phase launches.
     """
     trials = study.get_trials(deepcopy=False)
@@ -1067,11 +971,7 @@ def _pending_rerun_count(study: optuna.Study, phase: Phase | None = None) -> int
         for trial in trials
         if trial.state == optuna.trial.TrialState.WAITING and RERUN_OF_ATTR in trial.user_attrs
     )
-    reruns = _scheduled_reruns(trials, phase)
-    if phase is not None and _undrawn_grid_cells(phase, trials):
-        later = min(len(_failed_grid_cells(trials)), _grid_retry_slots(phase, trials, reruns))
-        return len(reruns) + later + waiting
-    return len(reruns) + waiting
+    return waiting + len(_scheduled_reruns(trials, phase, after_undrawn=True))
 
 
 def _settled_trial_count(study: optuna.Study) -> int:
@@ -1313,7 +1213,7 @@ def _recovery_remedies(
     )
 
 
-def _record_reruns(study: optuna.Study, phase: Phase | None = None) -> list[tuple[int, int]]:
+def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[tuple[int, int]]:
     """Schedule interrupted reruns and the grid retries a raised target permits.
 
     Each rerun is created in one storage record carrying its source's params,

@@ -139,7 +139,7 @@ def _interrupt_and_rerun(study: optuna.Study) -> int:
     for trial in [t for t in study.get_trials(deepcopy=False) if t.state.name == "RUNNING"]:
         _record_stale_trial_outcome(study, trial)
         study.tell(trial.number, state=optuna.trial.TrialState.FAIL)
-    reruns = _record_reruns(study)
+    reruns = _record_reruns(study, None)
     trials = study.get_trials(deepcopy=False)
     # A rerun reuses its source's configuration; it never redraws one.
     assert all(trials[rerun].params == trials[source].params for source, rerun in reruns)

@@ -1472,7 +1472,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         and not accepted_partial_timeout
         and not timed_out_incomplete
     ):
-        interrupted = _pending_rerun_count(study)
+        interrupted = _pending_rerun_count(study, None)
         if interrupted:
             # A pass whose every trial PhaseSweep stopped finished none, so the run stops
             # rather than rerun them without end; the next run reruns them in place.

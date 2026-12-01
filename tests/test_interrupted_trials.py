@@ -295,7 +295,7 @@ def test_an_interrupted_trial_is_counted_apart_and_never_toward_the_target() -> 
     study = optuna.create_study()
     _finished(study, 2, "failure")
     study.add_trial(_interrupted())
-    _record_reruns(study)
+    _record_reruns(study, None)
     trials = study.get_trials(deepcopy=False)
 
     assert [_trial_run_state(t) for t in trials] == ["FAIL", "INTERRUPTED", "WAITING"]
@@ -309,8 +309,8 @@ def test_each_interrupted_trial_gets_exactly_one_waiting_rerun_carrying_its_draw
     study.add_trial(_interrupted(2))
     study.add_trial(_interrupted(0))
 
-    assert _record_reruns(study) == [(0, 2), (1, 3)]
-    assert _record_reruns(study) == []
+    assert _record_reruns(study, None) == [(0, 2), (1, 3)]
+    assert _record_reruns(study, None) == []
 
     rerun = study.get_trials(deepcopy=False)[2]
     assert rerun.state == optuna.trial.TrialState.WAITING
@@ -324,12 +324,12 @@ def test_an_interrupted_rerun_gets_its_own_rerun_and_its_source_is_not_reschedul
     """Chains stay linear: only the last interrupted member of a chain is rescheduled."""
     study = optuna.create_study()
     study.add_trial(_interrupted(2))
-    _record_reruns(study)
+    _record_reruns(study, None)
     rerun = study.ask()
     rerun.set_user_attr(TRIAL_OUTCOME_ATTR, trial_outcome(2, "interrupted"))
     study.tell(rerun, state=optuna.trial.TrialState.FAIL)
 
-    assert _record_reruns(study) == [(1, 2)]
+    assert _record_reruns(study, None) == [(1, 2)]
     assert _draw_positions(study.get_trials(deepcopy=False)) == {0: 0, 1: 0, 2: 0}
 
 
@@ -427,7 +427,7 @@ def test_a_trainer_that_fails_while_a_shutdown_is_serviced_keeps_its_own_failure
     assert _trial_run_state(trial) == "FAIL"
     assert _cause(trial) == "non-zero exit code 1; stderr: CUDA error: out of memory"
     assert _load_phase_policy_state(study, make_experiment()).consecutive_failures == 1
-    assert _record_reruns(study) == []
+    assert _record_reruns(study, None) == []
 
 
 @pytest.mark.parametrize("refusing_check", [1, 2], ids=["before-allocation", "inside-the-lease"])
