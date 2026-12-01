@@ -37,6 +37,7 @@ from phasesweep.engine.fingerprints import (
     _verify_recorded_identity,
     capped_listing,
 )
+from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
     _draw_positions,
     _finished_trial_count,
@@ -61,7 +62,6 @@ from phasesweep.engine.state import (
     _failure_reason_starts,
     _ParsedTrialOutcome,
     _recorded_identity,
-    _study_schema_supported,
     _unique_trial_outcomes,
     _unreplaced_attempts,
 )
@@ -73,11 +73,9 @@ from phasesweep.engine.trial import (
 )
 from phasesweep.errors import (
     FRESH_STUDY,
-    OTHER_FORMAT_STEP,
     REJUDGE_BOUNDS_STEP,
     RERUN_CLEANUP_RECOVERY,
     OperatorAction,
-    format_mismatch,
     restore_or_new_study,
     short_digest,
     timeout_step,
@@ -648,19 +646,12 @@ def _validate_study_schema(study: optuna.Study) -> None:
         stamp from an unsupported version, or its durable failure-policy state
         is malformed.
     """
-    trials = study.get_trials(deepcopy=False)
     version = study.user_attrs.get(STUDY_SCHEMA_ATTR)
-    if _study_schema_supported(version, bool(trials)):
-        if version is not None:
-            _recorded_outcome_events(study)
-        return
-
-    trial_numbers = [trial.number for trial in trials]
-    raise StudySchemaMismatchError(
-        f"Study {study.study_name!r} {format_mismatch(version, STUDY_SCHEMA_VERSION)}. "
-        f"Affected trial numbers: {trial_numbers}.",
-        remediation=OTHER_FORMAT_STEP,
+    refuse_unsupported_schemas(
+        [(study.study_name, version, bool(study.get_trials(deepcopy=False)))]
     )
+    if version is not None:
+        _recorded_outcome_events(study)
 
 
 def _initialize_study_schema(study: optuna.Study) -> None:

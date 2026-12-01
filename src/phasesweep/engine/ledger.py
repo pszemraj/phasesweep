@@ -460,7 +460,7 @@ def repair_incomplete_journal_record(ledger: ValidatedLedger) -> None:
         _repair_incomplete_journal_record(ledger.storage_url)
 
 
-def _refuse_unsupported_schemas(studies: Iterable[tuple[str, object, bool]]) -> None:
+def refuse_unsupported_schemas(studies: Iterable[tuple[str, object, bool]]) -> None:
     """Refuse PhaseSweep studies of another format.
 
     :param Iterable[tuple[str, object, bool]] studies: Each study's name, recorded schema
@@ -494,7 +494,7 @@ def _scan_ledger_format(storage_url: str) -> None:
     snapshot = _journal_snapshot(storage_url)
     if snapshot is None:
         return
-    _refuse_unsupported_schemas(
+    refuse_unsupported_schemas(
         (
             study.study_name,
             study.user_attrs.get(STUDY_SCHEMA_ATTR),
@@ -526,7 +526,7 @@ def _load_snapshot_study(
         raise StudyStorageUnavailableError(
             f"Study {study_name!r} could not be read from its storage."
         ) from exc
-    _refuse_unsupported_schemas(
+    refuse_unsupported_schemas(
         [(study.study_name, study.user_attrs.get(STUDY_SCHEMA_ATTR), bool(trials))]
     )
     return study

@@ -318,7 +318,9 @@ def test_float_schema_is_refused_by_live_and_snapshot_checks(tmp_path: Path) -> 
     study.ask()
     before = tree_snapshot(tmp_path)
 
-    with pytest.raises(StudySchemaMismatchError, match=r"t::p.*Affected trial numbers: \[0\]"):
+    with pytest.raises(
+        StudySchemaMismatchError, match=r"unsupported PhaseSweep study state: 't::p'"
+    ):
         _initialize_study_schema(study)
     uses = rf"t::p. uses format {float(STUDY_SCHEMA_VERSION)}"
     with pytest.raises(StudySchemaMismatchError, match=uses):
