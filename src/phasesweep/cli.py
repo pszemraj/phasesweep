@@ -188,16 +188,10 @@ _RUN_LOG: ContextVar[Path | None] = ContextVar("phasesweep_run_log", default=Non
 
 @contextlib.contextmanager
 def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[None]:
-    """Show a run's report and warnings on stderr, and leave the rest to ``run.log``.
+    """Show a run's report and warnings on stderr, leave the rest to ``run.log``, restore on exit.
 
-    The ``phasesweep`` logger takes ``INFO``, or ``DEBUG`` under ``verbose``, which is the level
-    ``run.log`` records at; the console shows the same lines either way. A dry run also shows
-    the package's INFO lines, which are part of the launch contract it prints. Optuna stays at
-    ``ERROR`` in both modes. Everything is restored on exit, so a process that runs several
-    commands, as the tests do, keeps no handler or level behind.
-
-    :param bool verbose: Record ``DEBUG`` messages in ``run.log``.
-    :param bool dry_run: Print the package's INFO lines on the console too.
+    :param bool verbose: Record ``DEBUG`` messages in ``run.log``; the console is unchanged.
+    :param bool dry_run: Print the package's INFO lines, part of the launch contract, too.
     :return Iterator[None]: Context manager for the command's lifetime.
     """
     package = logging.getLogger("phasesweep")
@@ -226,15 +220,7 @@ def cli() -> None:
 
 
 class _StandardStreamFile(io.FileIO):
-    """A standard stream's descriptor that discards what can no longer be written.
-
-    Text for a gone reader is dropped as if written, so the command carries on, no text stays
-    buffered for interpreter shutdown to fail on (which would turn any exit status into 120),
-    and Click's own handling of a broken pipe, which ends a command with status 1, is never
-    reached. Every other write error, such as a full disk, is raised once, so the command ends
-    with it as an operational error and status 1; the stream then drops what it is given, so
-    the flush at interpreter exit neither reports the lost text again nor changes that status.
-    """
+    """A standard stream's descriptor that discards what can no longer be written."""
 
     #: Write errors that mean nobody can read the stream any more: a pipe whose reader exited
     #: (``EPIPE``) and a terminal that hung up, as a dropped SSH session's does (``EIO``). A
@@ -252,6 +238,10 @@ class _StandardStreamFile(io.FileIO):
         :raises OSError: The first write failure other than a gone reader, such as a full disk.
         :return int: The number of bytes the descriptor took, all of them when dropped.
         """
+        # Text for a gone reader is dropped as if written: nothing stays buffered for interpreter
+        # shutdown to fail on (status 120), and Click's broken-pipe handling (status 1) is never
+        # reached. Any other error is raised once, then later text is dropped so the exit flush
+        # neither reports it again nor changes the status.
         if self._failed:
             return memoryview(data).nbytes
         try:
@@ -289,13 +279,7 @@ def _discard_unreadable_output(stream: TextIO | None) -> TextIO:
 
 
 def main() -> None:
-    """Run the CLI behind a process-level error boundary, then name the run's log.
-
-    Click exceptions reach this boundary; explicit ``SystemExit`` statuses pass through. A
-    ``run`` that went past its config prints ``log: <path>`` last, after its error or resume
-    lines, whenever ``run.log`` exists, so the file is named however the command ended. A path
-    wider than the terminal breaks after slashes. Output to a closed stream, a pipe whose reader
-    exited or a terminal that hung up is discarded, so the status stays the command's own.
+    """Run the CLI behind a process-level error boundary, then name ``run.log`` however it ended.
 
     :raises SystemExit: Always, carrying one of ``_USAGE_EXIT`` (bad input),
         ``_FAILURE_EXIT`` (the run failed), ``_RETRY_EXIT`` (the same command can succeed
@@ -394,10 +378,7 @@ def _overwrite_refusal(path: Path) -> str:
 def _template_names() -> list[str]:
     """List the packaged templates: the default first, then the rest by name.
 
-    The catalog is the ``templates`` directory listing, so a template is its file name
-    without ``.yaml``.
-
-    :return list[str]: Template names.
+    :return list[str]: The ``templates`` directory's file names without ``.yaml``.
     """
     entries = resources.files("phasesweep").joinpath("templates").iterdir()
     names = sorted(
@@ -789,10 +770,7 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
 
 
 def _render_experiment_phases(experiment: Experiment) -> None:
-    """Render phase summaries and sampler capability lines for ``validate``.
-
-    The phase header and each contract line wrap to the terminal under their own prefix, later
-    lines hanging two more columns in, and each warning wraps under its ``warning:`` label.
+    """Render phase summaries and sampler capability lines for ``validate``, wrapped and hanging.
 
     :param Experiment experiment: Experiment whose phases should be printed.
     """
@@ -860,12 +838,8 @@ def _render_phase_comment(comment: str | None, *, prefix: str) -> None:
 def explain(key: str | None, notes: bool) -> None:
     """Print the configuration reference for one key, list the top-level keys, or print its notes.
 
-    A key prints the section rules and shared-block descriptions that govern its entries
-    first, then the entries themselves; the broad ``phases`` key prints the rules of its own
-    section and a compact index of its fields.
-
-    :param str | None key: Config key in any spelling the reference accepts, or None to list
-        the top-level keys.
+    :param str | None key: Config key in any spelling the reference accepts, printed after the
+        rules that govern it (``phases`` as a compact index), or None to list the top-level keys.
     :param bool notes: Print the reference's general notes instead of keys.
     :raises click.UsageError: ``notes`` is combined with a ``key``.
     :raises click.exceptions.Exit: With code 2 when ``key`` matches no documented key.
@@ -1155,9 +1129,7 @@ _WinnerDumper.add_representer(float, _WinnerDumper.represent_float)
 
 
 def _status_run_is_active(config: Experiment) -> bool | None:
-    """Probe the experiment's run locks once for status.
-
-    A lock probe that cannot run leaves the trial data and publication verdict readable.
+    """Probe the experiment's run locks once for status, without failing the read.
 
     :param Experiment config: Experiment whose run locks are probed.
     :return bool | None: Whether another operation holds the locks, ``None`` when the probe
@@ -1196,20 +1168,7 @@ _RUN_ACTIVE_COMMENT = (
     ),
 )
 def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> None:
-    """Print read-only run status for ``config_path``.
-
-    The payload is printed first and in full even when it reports a corrupt
-    publication: the operator needs the trial counts and generation identity
-    to decide what to inspect, and the boundary's one-line diagnostic follows
-    on stderr. A phase whose accepted trial target, recorded abort, failure streak or invalid
-    failure-policy state would refuse a run gets a comment with that refusal and its fix, active run or not.
-    While a run holds the experiment's locks, one comment says so and replaces every notice
-    whose fix is a run command. Otherwise an unpublished winner gets a comment explaining how to resume publication,
-    and trials recorded RUNNING while no run holds the experiment's locks get a comment
-    saying that a rerun settles them; both
-    require a successful idle lock probe. ``--trials`` prints the trial tables in its place,
-    from one publication resolution, with each refusal under its phase's heading, styled only
-    on a terminal, and exits the same way.
+    """Print read-only run status for ``config_path``, in full before any publication error.
 
     :param Path config_path: Experiment YAML file to inspect.
     :param bool show_trials: Print per-phase trial tables instead of the YAML status.
@@ -1292,6 +1251,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
             f"# Winner retained but not published{'.' if step.cause is None else f'; {step.cause}'}"
         )
         click.echo(f"# fix: {step.fix}")
+    # The counts and generation print before a publication error, to show what to inspect.
     click.echo(yaml.dump(payload, Dumper=_WinnerDumper, sort_keys=False).rstrip())
     raise_for_unusable_publication(
         str(payload["experiment"]),
@@ -1347,11 +1307,7 @@ def prune(config_path: Path, settings: tuple[str, ...], confirm: bool) -> None:
     help="Retry delivery for this generation, including any shared attempt upload it needs.",
 )
 def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[str, ...]) -> None:
-    """Reconcile pending native MLflow runs and retry result delivery.
-
-    Warnings print on the console as a run's do. Every step that ends with something pending
-    names this command as typed, on a line of its own; a shutdown signal prints how much is
-    still pending before the command exits with the signal's status.
+    """Reconcile pending native MLflow runs and retry result delivery, naming itself while any is left.
 
     :param Path config_path: Matching experiment configuration.
     :param str | None generation_id: Generation to synchronize, or ``None`` for all.
@@ -1490,13 +1446,11 @@ def _catalog_error_text(exc: CatalogError) -> str:
 def mcp_recover_run(state_dir: Path, run_id: str, confirm: bool) -> None:
     """Recover cleanup, interrupted publication, or result finalization.
 
-    A shutdown signal during a confirmed pass stops its workers and prints the command that
-    finishes the recovery, then the command exits with the signal's status.
-
     :param Path state_dir: MCP state directory containing the run metadata.
     :param str run_id: Identifier of the run to recover.
     :param bool confirm: Whether to perform recovery instead of only reporting actions.
-    :raises PhaseSweepShutdown: A shutdown signal stopped a confirmed pass.
+    :raises PhaseSweepShutdown: A shutdown signal stopped a confirmed pass, after its workers
+        stopped and the command that finishes the recovery printed.
     :raises click.ClickException: If the host is not a supported MCP host, the state
         directory or run id is unknown, the launch outcome is still unresolved, no
         immutable terminal snapshot exists, an interrupted publication cannot
@@ -1605,13 +1559,7 @@ def mcp_call(ctx: click.Context, tool: str, json_args: JsonObject, catalog: Path
 @MCP_CATALOG
 @click.pass_context
 def mcp_check(ctx: click.Context, catalog: Path) -> None:
-    """Preflight an MCP catalog for the operator.
-
-    Shares the per-entry validation code path with ``Registry.load`` but
-    collects every entry's verdict instead of failing fast, so a broken
-    catalog is diagnosed here rather than inside an MCP client restart. If every
-    entry passes, provision the state layout as the server does and report run
-    records that block launches. Operator-facing: output may include paths.
+    """Preflight an MCP catalog for the operator, every entry's verdict rather than the first.
 
     :param click.Context ctx: Active Click context used for the exit code.
     :param Path catalog: Operator-authored MCP catalog to validate.
@@ -1626,13 +1574,10 @@ def mcp_check(ctx: click.Context, catalog: Path) -> None:
 
 
 def _echo_catalog_report(report: CatalogCheckReport) -> None:
-    """Print a per-experiment ok/FAIL table for an MCP catalog check.
+    """Print a per-experiment ok/FAIL table for an MCP catalog check, paths included.
 
-    Operator-facing: messages and suggestions may include paths. Each ok line ends with the
-    directory that entry's trainer starts in: its ``execution.cwd``, or the entry's ``cwd``
-    when that is unset.
-
-    :param CatalogCheckReport report: Collected per-entry catalog verdicts.
+    :param CatalogCheckReport report: Collected per-entry catalog verdicts; an ok line ends
+        with the directory the entry's trainer starts in.
     """
     width = max(len(entry.experiment_id) for entry in report.entries)
     for entry in report.entries:
