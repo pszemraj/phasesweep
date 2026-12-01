@@ -213,22 +213,6 @@ def _nvidia_driver_reports_gpus() -> bool:
         return False
 
 
-def _validate_device_token_shapes(devices: list[GpuDevice]) -> None:
-    """Reject device tokens that cannot syntactically name a CUDA device.
-
-    :param list[GpuDevice] devices: Devices built from configured or ambient tokens.
-    :raises GpuConfigurationError: A token is neither numeric nor ``GPU-``/``MIG-`` shaped.
-    """
-    for device in devices:
-        token = device.visible_token
-        if token.isdigit() or token[:4].upper() in ("GPU-", "MIG-"):
-            continue
-        raise GpuConfigurationError(
-            f"CUDA device token {token!r} is not a numeric index, GPU- UUID or MIG- instance ID.",
-            remediation="Fix gpu_ids, gpu_devices or CUDA_VISIBLE_DEVICES.",
-        )
-
-
 def _inventory_unusable(
     source: str, kind: str, tokens: list[str], settings: str
 ) -> GpuConfigurationError:
@@ -295,7 +279,14 @@ def _bind_lock_identities(
     :raises GpuConfigurationError: A token is malformed, or absent from the readable inventory.
     :return list[GpuDevice]: The same devices, in order, with ``lock_token`` set; none dropped.
     """
-    _validate_device_token_shapes(devices)
+    for device in devices:
+        token = device.visible_token
+        if not token.isdigit() and token[:4].upper() not in ("GPU-", "MIG-"):
+            raise GpuConfigurationError(
+                f"CUDA device token {token!r} is not a numeric index, GPU- UUID or "
+                "MIG- instance ID.",
+                remediation="Fix gpu_ids, gpu_devices or CUDA_VISIBLE_DEVICES.",
+            )
     numeric = [device for device in devices if device.visible_token.isdigit()]
     gpu_tokens = [device for device in devices if device.visible_token[:4].upper() == "GPU-"]
     mig_tokens = [device for device in devices if device.visible_token[:4].upper() == "MIG-"]
@@ -517,20 +508,23 @@ class GpuPool:
         detected_uuid_map: dict[str, str] | None = None
         ambient_inventory_failure = False
         if user_cvd is not None:
-            try:
-                devices = _devices_from_cuda_visible_devices(user_cvd)
-            except GpuConfigurationError:
+            tokens = [token.strip() for token in user_cvd.split(",") if token.strip()]
+            if "-1" in tokens and tokens != ["-1"]:
                 if not ambient_cvd:
-                    raise
+                    raise GpuConfigurationError(
+                        "CUDA_VISIBLE_DEVICES=-1 cannot be mixed with visible device tokens."
+                    )
                 _warn_ambient_cvd_unusable(
                     user_cvd, "mixes the '-1' disable sentinel with device tokens"
                 )
-                devices = []
+                tokens = []
                 user_cvd = ""
+            devices = [GpuDevice(token) for token in tokens if token != "-1"]
         else:
             detected_ids, detected_uuid_map = _detect_gpu_inventory()
             devices = [GpuDevice(str(index)) for index in detected_ids]
-        if user_cvd is not None and not devices and not _is_cuda_disable_value(user_cvd):
+        # Only an empty value and '-1' disable CUDA; a value of only commas names nothing.
+        if user_cvd is not None and user_cvd.strip() and not tokens:
             if not ambient_cvd:
                 raise GpuConfigurationError(
                     f"Configured CUDA_VISIBLE_DEVICES value {user_cvd!r} is not the empty "
@@ -710,19 +704,6 @@ class GpuPool:
                 waiting_logged = True
             self._wait_for_retry(deadline)
 
-    def _release(self, acquired: _GpuAcquisition | None) -> None:
-        """Release an assignment's host leases and return its slot to the pool.
-
-        :param _GpuAcquisition | None acquired: What :meth:`_acquire` returned; None does nothing.
-        """
-        if acquired is None:
-            return
-        for lease in acquired.leases:
-            _release_host_gpu_lease(lease)
-        with self._condition:
-            self._available.append(tuple(acquired.devices))
-            self._condition.notify()
-
     @contextmanager
     def acquire(self, *, deadline: float | None = None) -> Generator[GpuAssignment, None, None]:
         """Block until a GPU is available and yield its visibility plus lease FDs.
@@ -747,7 +728,12 @@ class GpuPool:
                 ),
             )
         finally:
-            self._release(acquired)
+            if acquired is not None:
+                for lease in acquired.leases:
+                    _release_host_gpu_lease(lease)
+                with self._condition:
+                    self._available.append(tuple(acquired.devices))
+                    self._condition.notify()
 
 
 # Every pool alive in this process, so a shutdown can wake the threads queued on
@@ -762,45 +748,6 @@ def _wake_live_pools() -> None:
 
 
 register_shutdown_waker(_wake_live_pools)
-
-
-def _devices_from_cuda_visible_devices(value: str) -> list[GpuDevice]:
-    """Parse CUDA_VISIBLE_DEVICES as opaque tokens.
-
-    :param str value: Comma-separated CUDA visibility value to parse.
-    :raises GpuConfigurationError: If ``-1`` is mixed with visible device tokens.
-    :return list[GpuDevice]: One device per token, in order, or an empty list for ``-1``.
-    """
-    raw = _cvd_tokens(value)
-    if raw == ["-1"]:
-        return []
-    if "-1" in raw:
-        raise GpuConfigurationError(
-            "CUDA_VISIBLE_DEVICES=-1 cannot be mixed with visible device tokens."
-        )
-    return [GpuDevice(token) for token in raw]
-
-
-def _cvd_tokens(value: str) -> list[str]:
-    """Split a CUDA visibility string into its non-empty, stripped tokens.
-
-    :param str value: Comma-separated CUDA visibility value.
-    :return list[str]: Tokens in order, without empty entries.
-    """
-    return [token.strip() for token in value.split(",") if token.strip()]
-
-
-def _is_cuda_disable_value(value: str) -> bool:
-    """Return whether a visibility string is an empty or ``-1`` sentinel.
-
-    A value of only commas has no tokens but is not blank, so it is not a sentinel.
-
-    :param str value: CUDA visibility string to classify.
-    :return bool: Whether ``value`` disables CUDA device visibility.
-    """
-    if not value.strip():
-        return True
-    return _cvd_tokens(value) == ["-1"]
 
 
 def _warn_ambient_cvd_unusable(value: str | None, reason: str, *, exc_info: bool = False) -> None:

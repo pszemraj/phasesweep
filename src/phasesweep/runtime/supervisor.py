@@ -417,25 +417,6 @@ def _reap_remaining_group(pgid: int, *, adopts: bool) -> str | None:
     return survivors
 
 
-def _open_fds(exec_fd: int) -> list[int] | None:
-    """List this process's open descriptors from the kernel's per-process directory.
-
-    A listing lacking ``exec_fd`` does not describe this process (``/dev/fd`` without fdescfs)
-    and is rejected.
-
-    :param int exec_fd: A descriptor known to be open, proving the listing is this process's.
-    :return list[int] | None: Every open descriptor, or ``None`` without a trustworthy listing.
-    """
-    for directory in ("/proc/self/fd", "/dev/fd"):
-        try:
-            fds = [int(name) for name in os.listdir(directory) if name.isdigit()]
-        except OSError:
-            continue
-        if exec_fd in fds:
-            return fds
-    return None
-
-
 def _close_trainer_fds(exec_fd: int) -> None:
     """Close every non-stdio descriptor but the exec pipe before executing trainer code.
 
@@ -444,7 +425,16 @@ def _close_trainer_fds(exec_fd: int) -> None:
 
     :param int exec_fd: Close-on-exec write end of the exec pipe, kept open to report a failure.
     """
-    open_fds = _open_fds(exec_fd)
+    open_fds: list[int] | None = None
+    for directory in ("/proc/self/fd", "/dev/fd"):
+        try:
+            fds = [int(name) for name in os.listdir(directory) if name.isdigit()]
+        except OSError:
+            continue
+        # A listing without exec_fd is not this process's (``/dev/fd`` without fdescfs).
+        if exec_fd in fds:
+            open_fds = fds
+            break
     if open_fds is None:
         try:
             max_fd = int(os.sysconf("SC_OPEN_MAX"))
@@ -540,21 +530,6 @@ def _wait_for_root(root: int) -> int:
             return status
 
 
-def _trainer_started(exec_read: int) -> bool:
-    """Say whether the reaped launch child reached ``execve``.
-
-    Every write end is gone once the root is reaped, so the read cannot block. A child killed
-    while awaiting its payload wrote nothing, so an aborted launch reads as not started.
-
-    :param int exec_read: Non-blocking read end of the exec pipe.
-    :return bool: ``True`` when the child reached ``execve``, or the pipe cannot be read.
-    """
-    try:
-        return os.read(exec_read, 2) == _PAYLOAD_BYTE
-    except OSError:
-        return True
-
-
 def _become_subreaper() -> bool:
     """Make the trainer's orphaned descendants re-parent to this process.
 
@@ -594,7 +569,7 @@ def main(argv: list[str] | None = None) -> int:
     # A cancellation request must wait until the guardian can preserve its intent.
     signal.pthread_sigmask(signal.SIG_SETMASK, cancel_signals)
     # Both ends close on exec. The child keeps the write end open until ``execve``, writes one
-    # byte when it holds its payload and another when setup fails (``_trainer_started``), so a
+    # byte when it holds its payload and another when setup fails (read after the root exits), so a
     # trainer that itself exits 75 is not read as unstarted.
     exec_read, exec_write = os.pipe()
 
@@ -713,7 +688,13 @@ def main(argv: list[str] | None = None) -> int:
             # A launch the controller aborted before delivering its payload is a launch
             # failure even when the abort's cancellation reached this guardian first: an
             # interruption is owed a rerun, and scheduling must not decide which one it is.
-            if not _trainer_started(exec_read):
+            # Every write end is gone once the root is reaped, so the read cannot block; a
+            # child killed while awaiting its payload wrote nothing and reads as not started.
+            try:
+                started = os.read(exec_read, 2) == _PAYLOAD_BYTE
+            except OSError:
+                started = True
+            if not started:
                 ended_by = ENDED_BY_NOT_STARTED
             elif ended_by is None:
                 ended_by = ENDED_BY_TRAINER
