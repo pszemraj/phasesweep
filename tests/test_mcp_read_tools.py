@@ -9,7 +9,7 @@ import inspect
 import json
 import shutil
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -57,11 +57,12 @@ from phasesweep.mcp.snapshots import (
 )
 from phasesweep.mcp.tools import PhaseSweepMCP
 from tests.conftest import (
+    isolated_module_build,
     phase_study,
     write_constant_trainer,
     write_experiment_config,
 )
-from tests.ledger_fixtures import tree_snapshot
+from tests.ledger_fixtures import readonly_tree, tree_snapshot
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     call_mcp_tool,
@@ -144,17 +145,63 @@ def test_run_status_and_results_count_the_results_that_reran_an_interrupted_tria
     ) == (1, 0, True)
 
 
-def _published_run_terminal(
-    tmp_path: Path,
-) -> tuple[PhaseSweepMCP, Registry, RunStore, RunHandle, TerminalStatus]:
-    """Load the completed terminal record of a published run through a restarted app."""
-    run_id, _trainer, write_srv_config, catalog = _record_published_run_snapshot(tmp_path)
+PublishedRunTerminal = tuple[PhaseSweepMCP, Registry, RunStore, RunHandle, TerminalStatus]
+
+
+def _restarted_terminal(catalog: Path, run_id: str) -> PublishedRunTerminal:
+    """Load the completed terminal record of ``run_id`` through an app restarted on ``catalog``."""
     app, registry, store = make_mcp_app(catalog)
     handle = store.get(run_id)
     assert handle is not None
     terminal = store.recorded_terminal_status(handle)
     assert terminal is not None
     return app, registry, store, handle, terminal
+
+
+def _published_run_terminal(tmp_path: Path) -> PublishedRunTerminal:
+    """Publish a run of its own for a test that damages or edits the published tree, and load its terminal record."""
+    run_id, _trainer, _config, catalog = _record_published_run_snapshot(tmp_path)
+    return _restarted_terminal(catalog, run_id)
+
+
+@pytest.fixture(scope="module")
+def _shared_published_run(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[tuple[Path, str, Path]]:
+    """Publish the one-trial ``srv`` run once per module (per xdist worker) for tests that only read it.
+
+    :param pytest.TempPathFactory tmp_path_factory: Source of the module's shared directory.
+    :return Iterator[tuple[Path, str, Path]]: Shared tree, run id and cataloged config.
+    """
+    root = tmp_path_factory.mktemp("published-run")
+    tree = root / "tree"
+    tree.mkdir()
+    with isolated_module_build(root / "env"):
+        run_id, _trainer, config, _catalog = _record_published_run_snapshot(tree)
+    with readonly_tree(tree):
+        yield tree, run_id, config
+
+
+@pytest.fixture
+def published_run(
+    _shared_published_run: tuple[Path, str, Path], tmp_path: Path
+) -> Iterator[PublishedRunTerminal]:
+    """Serve the shared published run from a private copy of its MCP state, through a restarted app.
+
+    The test may rewrite its run's status and state files; the published tree,
+    ledger and config stay shared and must stay unchanged, which the guard
+    checks after every test.
+
+    :param tuple[Path, str, Path] _shared_published_run: Shared tree, run id and cataloged config.
+    :param Path tmp_path: Per-test directory receiving the state copy and catalog.
+    :return Iterator[PublishedRunTerminal]: App, registry, store, run handle and terminal record.
+    """
+    tree, run_id, config = _shared_published_run
+    reader = tmp_path / "published-run"
+    reader.mkdir()
+    shutil.copytree(tree / "state", reader / "state")
+    with readonly_tree(tree):
+        yield _restarted_terminal(write_srv_catalog(reader, config), run_id)
 
 
 def _read_run_tool(app: PhaseSweepMCP, read_tool: str, run_id: str) -> dict[str, object]:
@@ -213,13 +260,13 @@ def test_run_status_distinguishes_unknown_trial_counts_from_known_zero(
         assert phase.target_already_satisfied is False
 
 
-@pytest.mark.integration
-def test_run_results_carry_path_free_confound_verdicts(tmp_path: Path) -> None:
+def test_run_results_carry_path_free_confound_verdicts(
+    published_run: PublishedRunTerminal,
+) -> None:
     """Agents get every verdict and its counts; operator evidence stays in winner.yaml."""
-    run_id, _trainer, write_srv_config, catalog = _record_published_run_snapshot(tmp_path)
-    app, _registry, _store = make_mcp_app(catalog)
+    app, _registry, _store, handle, _terminal = published_run
 
-    payload = app.winners(run_id=run_id)
+    payload = app.winners(run_id=handle.run_id)
     confound = GetRunResultsResult.model_validate(payload).phases[0].confound
 
     assert confound.evaluation_point.verdict == "n/a"
@@ -413,14 +460,13 @@ def test_mcp_run_reads_redact_downgraded_persistent_ledger(
 
 
 @pytest.mark.parametrize("integrity", ["failed", "permission_denied"])
-@pytest.mark.integration
 def test_mcp_winners_hide_unusable_frozen_publications_before_and_after_live_read(
-    tmp_path: Path,
+    published_run: PublishedRunTerminal,
     monkeypatch: pytest.MonkeyPatch,
     integrity: str,
 ) -> None:
     """A frozen publication verdict suppresses winners across both snapshot paths."""
-    app, _registry, store, handle, complete = _published_run_terminal(tmp_path)
+    app, _registry, store, handle, complete = published_run
     run_id = handle.run_id
     snapshot = json.loads(json.dumps(complete["result_snapshot"]))
     snapshot["status"]["publication_integrity"] = integrity
@@ -529,12 +575,14 @@ _PUBLICATION_FAILURES = {
 
 @pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
 @pytest.mark.parametrize("integrity", ["failed", "permission_denied"])
-@pytest.mark.integration
 def test_unusable_publication_carries_the_operators_step(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, integrity: str, read_tool: str
+    published_run: PublishedRunTerminal,
+    monkeypatch: pytest.MonkeyPatch,
+    integrity: str,
+    read_tool: str,
 ) -> None:
     """A run with no failure of its own over an unusable publication reports that publication's step, with winners withheld."""
-    app, _registry, store, handle, complete = _published_run_terminal(tmp_path)
+    app, _registry, store, handle, complete = published_run
     snapshot = json.loads(json.dumps(complete["result_snapshot"]))
     snapshot["status"]["publication_integrity"] = integrity
     write_run_status(store, **{**complete, "result_snapshot": snapshot})
@@ -750,13 +798,12 @@ def test_run_scoped_snapshot_survives_artifact_tree_relocation(
 
 
 @pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
-@pytest.mark.integration
 def test_run_scoped_read_keeps_complete_snapshot_under_cleanup_reservation(
-    tmp_path: Path,
+    published_run: PublishedRunTerminal,
     read_tool: str,
 ) -> None:
     """Cleanup uncertainty reserves the run without erasing its frozen result."""
-    app, _registry, store, handle, terminal = _published_run_terminal(tmp_path)
+    app, _registry, store, handle, terminal = published_run
     run_id = handle.run_id
     store.config_snapshot_path(run_id).unlink()
     write_run_status(store, **{**terminal, "cleanup_confirmed": False})
@@ -785,9 +832,8 @@ def test_run_scoped_read_keeps_complete_snapshot_under_cleanup_reservation(
 
 
 @pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
-@pytest.mark.integration
 def test_run_whose_upload_cleanup_is_unconfirmed_names_the_operator_steps(
-    tmp_path: Path,
+    published_run: PublishedRunTerminal,
     read_tool: str,
 ) -> None:
     """A succeeded run with no recorded failure and unconfirmed cleanup reads sync-tracking then recover-run, with winners readable until recovery is confirmed.
@@ -795,7 +841,7 @@ def test_run_whose_upload_cleanup_is_unconfirmed_names_the_operator_steps(
     The step is unscoped: the worker may have been sending an earlier generation's recovered
     outcome, whose record a sync scoped to this run's generation leaves pending.
     """
-    app, _registry, store, handle, terminal = _published_run_terminal(tmp_path)
+    app, _registry, store, handle, terminal = published_run
     run_id = handle.run_id
     assert terminal.get("failure") is None
     write_run_status(store, **{**terminal, "cleanup_confirmed": False})
@@ -837,14 +883,14 @@ def test_run_whose_upload_cleanup_is_unconfirmed_names_the_operator_steps(
 
 
 @pytest.mark.parametrize("snapshot", ["frozen", "unavailable"])
-@pytest.mark.integration
 def test_recorded_cleanup_failure_stops_asking_for_recovery_once_recovery_is_confirmed(
     tmp_path: Path,
+    published_run: PublishedRunTerminal,
     snapshot: str,
 ) -> None:
     """A recorded cleanup_uncertain failure asks for recover-run until recovery is confirmed, then says cleanup is settled, in the failure or beneath its snapshot refusal."""
     if snapshot == "frozen":
-        app, _registry, store, handle, terminal = _published_run_terminal(tmp_path)
+        app, _registry, store, handle, terminal = published_run
         failure = _cleanup_uncertain_payload([], run_id=handle.run_id)
         write_run_status(
             store,
@@ -890,12 +936,11 @@ def test_recorded_cleanup_failure_stops_asking_for_recovery_once_recovery_is_con
 
 
 @pytest.mark.parametrize("read_tool", ["status", "await_run"])
-@pytest.mark.integration
 def test_run_scoped_status_refreshes_state_when_snapshot_finishes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_tool: str
+    published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch, read_tool: str
 ) -> None:
     """A pending-to-complete write cannot pair terminal facts with running state."""
-    app, _registry, store, handle, complete = _published_run_terminal(tmp_path)
+    app, _registry, store, handle, complete = published_run
     run_id = handle.run_id
     write_run_status(store, **{**complete, "result_snapshot_state": "pending"})
     monkeypatch.setattr(store, "runner_may_be_alive", lambda _handle, **_view: True)
@@ -925,12 +970,11 @@ def test_run_scoped_status_refreshes_state_when_snapshot_finishes(
 
 
 @pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
-@pytest.mark.integration
 def test_run_scoped_read_rereads_pending_snapshot_after_runner_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_tool: str
+    published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch, read_tool: str
 ) -> None:
     """A runner's final write during its exit probe remains readable."""
-    app, _registry, store, handle, complete = _published_run_terminal(tmp_path)
+    app, _registry, store, handle, complete = published_run
     run_id = handle.run_id
     write_run_status(store, **{**complete, "result_snapshot_state": "pending"})
     store.config_snapshot_path(run_id).unlink()
@@ -976,12 +1020,14 @@ def test_run_scoped_read_rereads_pending_snapshot_after_runner_exit(
         ("await_run", "no_status_runner_exit"),
     ],
 )
-@pytest.mark.integration
 def test_run_scoped_live_read_uses_snapshot_completed_during_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_tool: str, transition: str
+    published_run: PublishedRunTerminal,
+    monkeypatch: pytest.MonkeyPatch,
+    read_tool: str,
+    transition: str,
 ) -> None:
     """A live read follows final snapshot or recovery state recorded during it."""
-    app, _registry, store, handle, complete = _published_run_terminal(tmp_path)
+    app, _registry, store, handle, complete = published_run
     run_id = handle.run_id
     if transition.startswith("no_status_runner_exit"):
         store.status_path(run_id).unlink()
@@ -1055,12 +1101,11 @@ def test_run_scoped_live_read_uses_snapshot_completed_during_read(
 
 
 @pytest.mark.parametrize("read_tool", ["status", "await_run"])
-@pytest.mark.integration
 def test_run_scoped_status_refreshes_cleanup_added_after_frozen_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_tool: str
+    published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch, read_tool: str
 ) -> None:
     """A frozen result can coexist with cleanup uncertainty added during the read."""
-    app, _registry, store, handle, complete = _published_run_terminal(tmp_path)
+    app, _registry, store, handle, complete = published_run
     run_id = handle.run_id
     original_status_payload = app._snapshot_status_payload
     marked = False

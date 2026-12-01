@@ -76,7 +76,7 @@ pytest -n 2 --dist worksteal -m "not live and not signals_own_pid" \
   --durations=25 --durations-min=1
 ```
 
-`worksteal` balances tests across workers. Test homes, caches, journals and host-lock directories use per-test temporary paths. For a manual CPU smoke test, use a scratch experiment directory, a fresh mode-0700 `PHASESWEEP_LOCK_DIR`, and scratch `XDG_STATE_HOME` and `XDG_CACHE_HOME` directories. Tracker workers write their request files under the cache. Keep the worker count bounded; `-n auto` can overload process-launch and deadline checks. For fast iteration, add `and not integration` to the parallel marker expression.
+`worksteal` balances tests across workers. Test homes, caches, host-lock directories and every journal a test writes use per-test temporary paths; a read-only publication shared within a module lives in that worker's own temporary directory ([Shared test setup](#shared-test-setup)). For a manual CPU smoke test, use a scratch experiment directory, a fresh mode-0700 `PHASESWEEP_LOCK_DIR`, and scratch `XDG_STATE_HOME` and `XDG_CACHE_HOME` directories. Tracker workers write their request files under the cache. Keep the worker count bounded; `-n auto` can overload process-launch and deadline checks. For fast iteration, add `and not integration` to the parallel marker expression.
 
 Run only the complementary self-signalling lane serially, after this checkout's parallel lane exits:
 
@@ -115,6 +115,8 @@ The W&B reader supports `>=0.28,<0.29`. Tests exercise that SDK's summary decodi
 ### Shared test setup
 
 Use `tests/conftest.py` for isolation fixtures, model builders and trial records; `tests/experiments.py` for dictionary-based YAML configuration; `tests/ledger_fixtures.py` for golden publications and journal mutations; `tests/mcp_helpers.py` and `tests/recovery_helpers.py` for MCP and recovery setup; `tests/error_routing_helpers.py` for the case record and assertions the two routing contract modules share; and `tests/tracking_helpers.py` for shared tracking fakes and experiment setup. Import shared setup from these support modules rather than another test module. Keep assertions and scenario-specific malformed input or trainer programs with their tests. Helpers that other modules import have public names.
+
+When many cases of a module read the same published sweep, build it once in a module-scoped fixture (once per xdist worker) instead of once per case: run the build inside `isolated_module_build` from `tests/conftest.py`, which gives it the homes, lock directory, GPU inventory and signal state the autouse fixtures give each test, and serve it inside `readonly_tree` from `tests/ledger_fixtures.py`, which fails the first test that adds, removes, rewrites or re-modes anything below it. A case that damages or edits the publication builds its own. `readonly_repeats_publication` in `tests/test_repeats_runtime.py` shares the tree itself; `published_run` in `tests/test_mcp_read_tools.py` shares the tree and gives each test a private copy of the run's MCP state, which those tests rewrite.
 
 For a persisted format change, follow the [ledger fixture regeneration procedure](../tests/fixtures/ledgers/README.md#regeneration).
 
