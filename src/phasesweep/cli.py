@@ -120,7 +120,7 @@ from phasesweep.run_report import (
     interrupted_clause,
 )
 from phasesweep.runtime.console import ConsoleHandler
-from phasesweep.runtime.files import atomic_create_text, private_atomic_write_text
+from phasesweep.runtime.files import atomic_create_text, entry_exists, private_atomic_write_text
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.json import (
     JsonObject,
@@ -445,7 +445,7 @@ def init(template: str, list_templates: bool, output: str) -> None:
     if expanded.is_dir() or output.endswith(("/", os.sep)):
         expanded = expanded / f"{template}.yaml"
     target = expanded.absolute()
-    if target.exists() or target.is_symlink():
+    if entry_exists(target):
         _refuse("init", _overwrite_refusal(target))
     text, _purpose = _template(template)
     try:
@@ -1624,7 +1624,7 @@ def init_catalog(from_configs: tuple[Path, ...], output: Path) -> None:
     :param tuple[Path, ...] from_configs: Experiment configs to catalog.
     :param Path output: Catalog destination; must not already exist.
     """
-    if output.is_symlink() or output.exists():
+    if entry_exists(output):
         _refuse("mcp init-catalog", _overwrite_refusal(output))
 
     def validate_scaffold(staged: Path) -> None:

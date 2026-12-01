@@ -29,6 +29,7 @@ from phasesweep.runtime.files import (
     UnsafePrivatePathError,
     absolute_path,
     ensure_private_dir,
+    entry_exists,
     open_directory_fd,
     open_lock_file,
     private_atomic_create_text,
@@ -136,19 +137,6 @@ class UnsupportedStateFormatError(ValueError):
         :param str detail: What is wrong with its format.
         """
         super().__init__(f"MCP state directory {state_dir}: {detail}.")
-
-
-def _entry_exists(path: Path) -> bool:
-    """Return whether any entry, including a dangling link, is present at ``path``.
-
-    :param Path path: Entry to inspect without following it.
-    :return bool: Whether ``path`` names a filesystem entry.
-    """
-    try:
-        path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    return True
 
 
 def _read_json_object(path: Path) -> dict[str, object] | None:
@@ -357,9 +345,9 @@ class RunStore:
             self._require_existing_layout(state_dir)
             return
         fresh = True
-        if _entry_exists(state_dir):
+        if entry_exists(state_dir):
             ensure_private_dir(state_dir, create=False)
-            fresh = not _entry_exists(self._format_marker_path)
+            fresh = not entry_exists(self._format_marker_path)
             if not fresh:
                 self._require_current_marker()
             elif self._has_durable_state_evidence():
@@ -465,7 +453,7 @@ class RunStore:
         :return bool: Whether run-store data is present.
         :raises UnsafePrivatePathError: A run or log directory cannot be listed.
         """
-        if _entry_exists(self._format_marker_path.parent / "audit.jsonl"):
+        if entry_exists(self._format_marker_path.parent / "audit.jsonl"):
             return True
         for directory in (self._runs_dir, self._logs_dir):
             if not directory.is_dir():
@@ -630,7 +618,7 @@ class RunStore:
                     cleanup_failed = True
                     log.exception("failed to roll back pre-spawn artifact %s", path)
             unpublished_survivor = not isinstance(exc, FileExistsError) and any(
-                _entry_exists(path)
+                entry_exists(path)
                 for path in (snapshot_path, self._runs_dir / f"{handle.run_id}.json")
             )
             if lease_path in created and not cleanup_failed and not unpublished_survivor:
@@ -742,7 +730,7 @@ class RunStore:
             self._runs_dir / f"{run_id}.json",
             *(self._logs_dir / f"{run_id}{suffix}" for suffix in _RUN_EVIDENCE_SUFFIXES),
         )
-        return any(_entry_exists(path) for path in paths)
+        return any(entry_exists(path) for path in paths)
 
     def launch_inventory(self) -> tuple[list[RunHandle], set[UnreadableRecord]]:
         """Load every readable handle and name the records no handle accounts for.
@@ -811,10 +799,10 @@ class RunStore:
             self.cleanup_uncertain_path(run_id),
             self.cleanup_recovery_path(run_id),
         )
-        invalid = any(_entry_exists(path) for path in terminal_evidence)
-        if _entry_exists(handle_path):
+        invalid = any(entry_exists(path) for path in terminal_evidence)
+        if entry_exists(handle_path):
             invalid = invalid or handle is None or handle.launch_state != "launching"
-        elif _entry_exists(self.log_path(run_id)):
+        elif entry_exists(self.log_path(run_id)):
             # A log without its handle prevents a stale lease from proving abandonment.
             invalid = True
         if invalid:
@@ -875,9 +863,9 @@ class RunStore:
         """
         log_path = self.log_path(run_id)
         archive = log_path.with_suffix(".log.recovered")
-        if _entry_exists(log_path):
+        if entry_exists(log_path):
             return log_path, archive
-        return None, archive if _entry_exists(archive) else None
+        return None, archive if entry_exists(archive) else None
 
     def _load_handle(self, path: Path, *, expected_run_id: str) -> RunHandle | None:
         """Load and normalize one run handle, returning ``None`` when malformed.

@@ -998,6 +998,20 @@ def private_atomic_create_text(path: Path, text: str) -> None:
         os.close(parent_fd)
 
 
+def entry_exists(path: Path) -> bool:
+    """Return whether any entry, a dangling link included, is present at ``path``.
+
+    :param Path path: Entry to inspect without following it.
+    :raises OSError: The entry cannot be inspected for another reason, such as permissions.
+    :return bool: Whether ``path`` names a filesystem entry.
+    """
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def local_storage_url(path: Path) -> str:
     """Encode an absolute journal filename as a local URI URL.
 
