@@ -120,11 +120,7 @@ def _preflight_skipped_winners(
 
 
 def _published_for_resume(experiment: Experiment) -> ValidatedPublication | None:
-    """Resolve the publication a resume builds on, refusing one that does not validate.
-
-    An unusable publication never reads as absent: a pointer, summary, or
-    manifest that cannot be read or fails validation is a refusal, so the
-    callers' "no winner yet" answers only a tree that published nothing.
+    """Resolve the publication a resume builds on, refusing one that does not validate rather than reading it as absent.
 
     :param Experiment experiment: Experiment being resumed.
     :raises PublicationAccessError: The pointer, summary, or published manifest
@@ -147,10 +143,6 @@ def _published_for_resume(experiment: Experiment) -> ValidatedPublication | None
 def bounds_restart(experiment: Experiment, phase_name: str) -> tuple[str | None, str]:
     """Name where to resume after changed bounds refused a skipped winner, and what that does.
 
-    Only a persistent study keeps the trials to reselect from. In memory the phase trains
-    again from :func:`phasesweep.engine.artifacts.resume_start`, which still skips the earlier
-    phases the resume needs no winner of.
-
     :param Experiment experiment: The experiment being resumed.
     :param str phase_name: The skipped phase whose winner the changed bounds refused.
     :return tuple[str | None, str]: The phase to resume from, ``None`` for a run with no resume
@@ -172,8 +164,6 @@ def _load_winner(
     publication: ValidatedPublication | None,
 ) -> Winner:
     """Load one skipped phase's published winner and prove the resume may build on it.
-
-    A recorded environment drift only warns here; ordinary top-ups refuse it.
 
     :param Experiment experiment: Experiment being resumed.
     :param Phase phase: Skipped phase whose winner is loaded.
@@ -306,6 +296,7 @@ def _load_winner(
         raise WinnerIntegrityError(
             f"Winner file {path} is invalid or incomplete for skipped phase {phase.name!r}: {exc}"
         ) from exc
+    # A skipped winner's environment drift only warns; ordinary top-ups refuse it.
     artifact_io._warn_environment_drift(experiment, phase.name, stored_env_digest)
     if publication.bounds != selection_bounds(experiment.metric, experiment.constraints):
         start, purpose = bounds_restart(experiment, phase.name)
@@ -328,14 +319,7 @@ def _preflight_missing_reached_phase_environments(
     *,
     from_phase: str | None,
 ) -> None:
-    """Check that each reached phase with no durable study could start its trials.
-
-    A phase absent from an otherwise bound tree has no completed trial to replay, so it must
-    be able to launch before this invocation tops up an earlier phase. A run calls this before
-    its recovery and its dry run before its study checks, so both refuse it first. Existing
-    studies are checked after recovery
-    (:func:`phasesweep.engine.study_policy._reached_study_refusals`), which can tell new work
-    from an offline-safe no-op.
+    """Check, before recovery, that each reached phase with no durable study could start its trials.
 
     :param Experiment experiment: Parsed experiment supplying phase environments.
     :param Mapping[str, object] existing_studies: Durable studies found under the lock, or in the
@@ -356,14 +340,7 @@ def _reject_fixed_targets_without_study(
     from_phase: str | None,
     existing_studies: Mapping[str, object],
 ) -> None:
-    """Reject a fixed configuration's oversized target before any phase launches.
-
-    A reached phase with no durable study has no failed attempt to replace, so
-    it counts zero finished and zero completed trials. Reached phases that do
-    have a study were already checked against their trials by the recovery
-    preflight (:func:`phasesweep.engine.study_policy._validate_trial_target`).
-    Checking the missing ones here keeps a later phase's refusal from arriving
-    after an earlier phase has already run.
+    """Reject the oversized fixed-configuration target of each reached phase with no study, before any phase launches.
 
     :param Experiment experiment: Parsed experiment whose phase chain is scanned
         from ``from_phase`` (or the start) onward.
