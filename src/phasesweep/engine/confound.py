@@ -1,13 +1,6 @@
 """Advisory confound verdicts over a phase's ranked population.
 
-Without repeats, ranked units are individual trials. With repeats, they are complete groups,
-whose means are also compared against a noise band pooled over every ranked configuration
-(:func:`phasesweep.engine.repeats.noise_band`). Survivorship counts configurations instead: a
-trial's params, or a repeat group.
-
-Verdicts are frozen at selection, carried unchanged with the winner, and excluded from
-fingerprints. Readers validate the block's shape and never re-judge a verdict. They never
-block selection, publication, or top-ups.
+Verdicts are frozen at selection, so readers validate the block's shape and never re-judge one.
 """
 
 from __future__ import annotations
@@ -38,9 +31,7 @@ from phasesweep.runtime.json import finite_nonnegative, json_path
 from phasesweep.runtime.terminal import objective_text, param_text, plural
 
 ConfoundVerdict = Literal["ok", "heterogeneous", "n/a"]
-"""Outcome of one check. ``ok``: the check ran and found nothing.
-``heterogeneous``: the check ran and flagged the population, with evidence.
-``n/a``: the check could not run; it means *not checked*, never *clean*."""
+"""Outcome of one check; ``n/a`` means *not checked*, never *clean*."""
 
 CONFOUND_VERDICTS: tuple[ConfoundVerdict, ...] = get_args(ConfoundVerdict)
 
@@ -82,9 +73,7 @@ class SurvivorshipDetail(TypedDict):
 class TieDetail(TypedDict):
     """Units that tied the winner exactly, and repeat groups within noise of it.
 
-    ``pooled_sd`` and ``df`` are the noise band the groups' means were compared with
-    (:class:`phasesweep.engine.repeats.NoiseBand`). All three noise fields are ``None`` when
-    no band was judged: for single trials, and for groups ranked by median.
+    The three noise fields are ``None`` when no band was judged: single trials, or median ranking.
     """
 
     tied_trials: list[int]
@@ -96,9 +85,7 @@ class TieDetail(TypedDict):
 class GenerationRevision(TypedDict):
     """The trainer revision one generation contributed to ranked trials.
 
-    ``record`` is ``recorded`` with the revision in ``commit``, ``tree`` and ``dirty``,
-    ``unknown`` when the generation found no git work tree to read, or ``unreadable`` when
-    its record could not be read; the three are ``None`` for the last two.
+    ``commit``, ``tree`` and ``dirty`` are ``None`` unless ``record`` is ``recorded``.
     """
 
     generation_id: str
@@ -157,8 +144,7 @@ TieCheck: TypeAlias = TieChecked | NotChecked
 class CodeRevisionNotChecked(NotChecked):
     """A ``code_revision`` check that could not run.
 
-    When it ran out of revisions to compare rather than out of trials, it keeps the
-    generations it listed, so a reader sees which ones recorded none.
+    ``detail`` is kept when it ran out of revisions rather than trials.
     """
 
     detail: NotRequired[CodeRevisionDetail]
@@ -216,28 +202,20 @@ def _assess_population(
 ) -> ConfoundBlock:
     """Classify the population one winner selection compared.
 
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial in the phase study, the
-        population survivorship accounts for.
-    :param Sequence[optuna.trial.FrozenTrial] ranked: Trials selection ranked:
-        candidates that satisfy every constraint, and for a repeats phase every
-        member of a complete group.
-    :param optuna.trial.FrozenTrial winner: The selected trial, one of
-        ``ranked``; for a repeats phase, the last member of the winning group.
-    :param Mapping[int, Mapping[str, object]] provenance: Validated objective
-        provenance keyed by trial number, for every ranked trial whose record
-        could be read.
-    :param Callable[[str], RevisionRead] read_revision: Reads the trainer revision a ranked
-        generation recorded, by generation id.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial in the phase study.
+    :param Sequence[optuna.trial.FrozenTrial] ranked: Trials selection ranked.
+    :param optuna.trial.FrozenTrial winner: The selected trial, one of ``ranked``.
+    :param Mapping[int, Mapping[str, object]] provenance: Validated objective provenance by
+        trial number, for ranked trials whose record could be read.
+    :param Callable[[str], RevisionRead] read_revision: Reads a generation's recorded trainer
+        revision by generation id.
     :param Mapping[int, Sequence[str]] revision_sources: Possible contributing generations per
         ranked trial, before the generation that finished it.
-    :param RepeatAxis | None axis: The phase's repeat axis, which keys configurations by
-        repeat group, or ``None`` for a phase without repeats.
-    :param Sequence[RankedGroup] | None groups: The complete repeat groups
-        selection ranked, or ``None`` for a phase without repeats.
-    :param Collection[int] incomplete_group: Numbers of feasible trials whose
-        repeat group was incomplete, so selection could not rank them.
-    :param str | None best_value_select: The MLflow selector, ``min`` or ``max``, when the
-        objective is the best value of its history, defaults to None.
+    :param RepeatAxis | None axis: The phase's repeat axis, or ``None`` without repeats.
+    :param Sequence[RankedGroup] | None groups: The complete ranked repeat groups, or ``None``.
+    :param Collection[int] incomplete_group: Feasible trials whose repeat group was incomplete.
+    :param str | None best_value_select: The MLflow selector when the objective is the best value
+        of its history, defaults to None.
     :return ConfoundBlock: The ``confound`` block persisted on the winner.
     """
     ordered = sorted(ranked, key=lambda trial: trial.number)
@@ -272,18 +250,13 @@ def _evaluation_point(
 ) -> EvaluationCheck:
     """Compare ranked objectives on their declared training-progress axis.
 
-    JSON envelopes record the position; W&B uses its selected history position and
-    MLflow the selected observation's step. Record all positions and flag those
-    more than ``_POSITION_TOLERANCE`` short of the furthest. Other axes, including
-    checkpoint labels, are excluded from this comparison. An MLflow ``select: min`` or
-    ``max`` objective is not checked: its step is where the best value fell, which says
-    nothing about how far the trial trained.
+    An MLflow ``select: min`` or ``max`` objective is not checked: its step is where the best
+    value fell, not how far the trial trained.
 
     :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials by number.
-    :param Mapping[int, Mapping[str, object]] provenance: Their readable objective
-        provenance.
-    :param str | None best_value_select: The MLflow selector, ``min`` or ``max``, when the
-        objective is the best value of its history, otherwise ``None``.
+    :param Mapping[int, Mapping[str, object]] provenance: Their readable objective provenance.
+    :param str | None best_value_select: The MLflow selector when the objective is the best value
+        of its history.
     :return EvaluationCheck: The check record.
     """
     if len(ranked) < 2:
@@ -336,22 +309,12 @@ def _survivorship(
 ) -> SurvivorshipCheck:
     """Account for every configuration the phase tried, and flag any left without a result.
 
-    A configuration is a trial's params, or with repeats its repeat group, each repeat value
-    a slot (:func:`phasesweep.engine.repeats.configuration_slots`). It is ranked when selection
-    ranked one of its trials; infeasible when a slot was measured outside a bound or
-    constraint; failed when a slot's attempts all failed, with nothing measured and no rerun
-    pending for it. Every other configuration is still waiting for an attempt, which only a
-    phase cut short by an accepted timeout leaves, and the winner's completion record reports
-    that shortfall instead. A grid never leaves a cell unreached under a target that covers
-    it, because it retries a failed cell only once every cell is drawn
-    (:func:`phasesweep.engine.study_policy._scheduled_reruns`). Infeasible configurations
-    never flag: the experiment's own bounds and constraints define what may win. A failed
-    configuration flags the check.
+    Infeasible configurations never flag, since the experiment's own bounds and constraints
+    define what may win.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial in the study.
     :param Collection[int] ranked: Numbers of the ranked trials.
-    :param Collection[int] feasible: Numbers of the trials measured inside every bound,
-        ranked or left in an incomplete repeat group.
+    :param Collection[int] feasible: Numbers of trials measured inside every bound.
     :param RepeatAxis | None axis: The phase's repeat axis, or ``None`` without repeats.
     :return SurvivorshipCheck: The check record.
     """
@@ -396,9 +359,8 @@ def _slot_state(
     :param Sequence[optuna.trial.FrozenTrial] attempts: Every attempt at the slot, at least one.
     :param Collection[int] feasible: Numbers of the trials measured inside every bound.
     :param Collection[int] waiting: Numbers of the interrupted trials no rerun names yet.
-    :return SlotState: ``measured`` or ``infeasible`` once an attempt was measured,
-        ``pending`` while one is queued, running or waiting for its rerun, otherwise the
-        number of the latest failed attempt.
+    :return SlotState: ``measured``, ``infeasible`` or ``pending``, else the latest failed
+        attempt's number.
     """
     states = {trial.number: _trial_run_state(trial) for trial in attempts}
     measured = [number for number, state in states.items() if state == "COMPLETE"]
@@ -464,21 +426,15 @@ def _code_revision_check(
 ) -> CodeRevisionCheck:
     """Compare the trainer revisions of generations that may have trained ranked trials.
 
-    One generation is one recorded code state, so a population from one generation is never
-    flagged. Across generations the check flags more than one tree, any dirty work tree (two
-    dirty work trees at one tree may differ and the record cannot show them equal), and any
-    generation whose revision is unknown or unreadable, unless every generation is unknown:
-    then nothing was recorded to compare, and the check is ``n/a`` with the generations
-    listed. The tree and the dirty state leave out the sweep config
+    The tree and the dirty state leave out the sweep config
     (:func:`phasesweep.engine.provenance._code_revision`), so commits that differ only in it
-    compare equal. A changed commit stays allowed on resume; this only says what the winner
-    was chosen among.
+    compare equal.
 
-    :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials by number; each carries
-        its generation id, which selection requires.
+    :param Sequence[optuna.trial.FrozenTrial] ranked: Ranked trials by number, each carrying
+        its generation id.
     :param Callable[[str], RevisionRead] read_revision: Reads a generation's recorded revision.
-    :param Mapping[int, Sequence[str]] sources: Possible contributing generations per
-        ranked trial, before the generation that finished it.
+    :param Mapping[int, Sequence[str]] sources: Possible contributing generations per ranked
+        trial, before the generation that finished it.
     :return CodeRevisionCheck: The check record.
     """
     if len(ranked) < 2:
@@ -551,13 +507,8 @@ def _not_checked(reason: str) -> NotChecked:
 def _validate_confound_block(data: object, *, winner_trial: int) -> ConfoundBlock:
     """Validate the shape of a persisted ``confound`` block and return a plain copy.
 
-    The verdicts were judged once, at selection, and are read as recorded: the winner file's
-    manifest hash already catches an edited block, so nothing here re-judges a verdict against
-    its evidence or cross-checks counts against the ranked trials. What is checked is what the
-    readers rely on: the keys and schema version, the winner among ``ranked_trials``, the shape
-    of ``ranked_groups`` that the ``repeats`` validation and the group readers index, each
-    verdict's value, a reason on every ``n/a``, and the types of the evidence fields that
-    :func:`_confound_summary` and the MCP snapshot read.
+    Verdicts are read as recorded: the winner file's manifest hash already catches an edited
+    block, so none is re-judged against its evidence.
 
     :param object data: Parsed ``confound`` value from a ``winner.yaml``.
     :param int winner_trial: Trial number of the winner the block sits on.
@@ -635,7 +586,7 @@ def _validate_confound_block(data: object, *, winner_trial: int) -> ConfoundBloc
 def _validate_ranked_groups(value: object) -> list[list[int]] | None:
     """Validate the shape of the ranked repeat groups.
 
-    :param object value: Parsed ``ranked_groups``: ``None``, or a list of member lists.
+    :param object value: Parsed ``ranked_groups``.
     :raises ValueError: The value is neither ``None`` nor a nonempty list of lists of at
         least two ascending trial numbers.
     :return list[list[int]] | None: The groups, or ``None`` for a phase without repeats.
@@ -655,10 +606,10 @@ def _checked_record(name: ConfoundCheck, check: object) -> tuple[CheckedVerdict,
 
     :param ConfoundCheck name: Check the record belongs to.
     :param object check: Parsed record.
-    :raises ValueError: The verdict is unknown, an ``n/a`` record has keys besides its verdict
-        and a nonempty reason, or a checked record carries no evidence.
-    :return tuple[CheckedVerdict, object] | str: The verdict and the unvalidated evidence, or
-        the reason of an ``n/a`` record.
+    :raises ValueError: The verdict is unknown, an ``n/a`` record lacks a nonempty reason or has
+        extra keys, or a checked record carries no evidence.
+    :return tuple[CheckedVerdict, object] | str: The verdict and unvalidated evidence, or the
+        reason of an ``n/a`` record.
     """
     verdict = check.get("verdict") if isinstance(check, Mapping) else None
     if not isinstance(check, Mapping) or verdict not in CONFOUND_VERDICTS:
@@ -840,13 +791,12 @@ def _describe_flagged(
 
     :param ConfoundBlock block: A freshly assessed block.
     :param int winner_trial: The selected trial, one of the block's ranked trials.
-    :param Sequence[optuna.trial.FrozenTrial] trials: The assessed study's trials, whose
-        params name the failed configurations, defaults to none.
-    :param Sequence[RankedGroup] | None groups: The ranked repeat groups the block was assessed
-        over, which a repeats phase's flagged tie needs; defaults to None.
+    :param Sequence[optuna.trial.FrozenTrial] trials: The assessed study's trials, whose params
+        name the failed configurations, defaults to none.
+    :param Sequence[RankedGroup] | None groups: The ranked repeat groups, which a repeats
+        phase's flagged tie needs, defaults to None.
     :raises ValueError: A repeats phase's tie flags groups within noise without ``groups``.
-    :return list[str]: One sentence per flagged check, led by the check's name and without a
-        final period; empty when none flagged.
+    :return list[str]: One sentence per flagged check, led by its name, without a final period.
     """
     checks = block["checks"]
     lines: list[str] = []
@@ -880,8 +830,6 @@ def _describe_flagged(
 def _describe_evaluation_point(detail: EvaluationDetail, *, winner_trial: int) -> str:
     """Say where the winner was measured and which ranked trials fell short of the furthest.
 
-    The ordinary causes are in docs/runtime.md ("Confound verdicts").
-
     :param EvaluationDetail detail: Flagged evaluation-point evidence.
     :param int winner_trial: The selected trial, one of the ranked trials the evidence places.
     :return str: The warning sentence.
@@ -906,7 +854,7 @@ def _listed(entries: Sequence[str]) -> str:
     """Join log entries, counting the ones past the first few instead of spelling them out.
 
     :param Sequence[str] entries: The entries, in order.
-    :return str: Such as ``a, b, c, d, e and 2 more``.
+    :return str: The joined entries, with the overflow counted.
     """
     listed = ", ".join(entries[:_LOGGED_VALUES])
     if len(entries) > _LOGGED_VALUES:
@@ -915,7 +863,7 @@ def _listed(entries: Sequence[str]) -> str:
 
 
 def _describe_code_revision(detail: CodeRevisionDetail) -> str:
-    """Say which distinct trainer revisions the ranked trials ran under, and which trials ran under each.
+    """Say which distinct trainer revisions the ranked trials ran under, and which under each.
 
     Generations that recorded the same tree and dirty state read as one revision, named by
     the first one's commit.
@@ -982,9 +930,7 @@ def _evaluation_point_remedy(kind: str, *, axis: str = "step") -> str:
     """Say how a phase that searches training length compares relative completion instead.
 
     Every branch is for that phase only: when the positions differ for another reason, the
-    trainer is what to fix. The axis and the metric key are extractor config, part of the
-    study's identity, and the fingerprint refusal a changed one meets gives its own step;
-    docs/config.md ("Training-length comparison") has the rest.
+    trainer is what to fix.
 
     :param str kind: Objective extractor kind.
     :param str axis: Recorded evaluation axis, defaults to ``step``.
@@ -1017,11 +963,8 @@ def _evaluation_point_remedy(kind: str, *, axis: str = "step") -> str:
 def _survivorship_remedy(*, persistent: bool, dependents: Sequence[str]) -> str:
     """Say how to give the failed configurations a result, for every sampler.
 
-    The summary holds no phase config or trials, so it cannot name the exact target
-    :func:`phasesweep.engine.study_policy._raised_target_step` names; a raised ``n_trials`` is
-    the one step that is true for every sampler, and docs/runtime.md ("Retry fixed
-    configurations and grids") gives the ceiling. Dependent studies can replay if their
-    inherited values still match. Without storage a rerun tries every configuration again.
+    The summary holds no phase config or trials, so it names a raised ``n_trials``, the one
+    step that is true for every sampler.
 
     :param bool persistent: Whether the display config keeps its trials between runs.
     :param Sequence[str] dependents: Phases that inherit the phase being topped up.
@@ -1048,7 +991,7 @@ def _numbered(noun: str, numbers: Sequence[int], *, ranges: bool = False) -> str
     :param str noun: ``trial`` or ``group``.
     :param Sequence[int] numbers: Their trial numbers, at least one; ascending with ``ranges``.
     :param bool ranges: Write three or more consecutive numbers as ``first-last``.
-    :return str: Such as ``group 5``, ``groups 5, 8`` or, with ``ranges``, ``trials 0-3, 5, 7-9``.
+    :return str: The noun and numbers, with consecutive runs collapsed under ``ranges``.
     """
     runs: list[list[int]] = []
     for number in numbers if ranges else ():
@@ -1107,9 +1050,6 @@ def _confound_summary(
     dependents: Sequence[str] = (),
 ) -> dict[str, object]:
     """Project a validated block onto the enums and numbers agents may see.
-
-    Include the declared evaluation axis and actionable guidance alongside counts.
-    The full trial evidence stays in ``winner.yaml`` for operators.
 
     :param ConfoundBlock block: A validated confound block.
     :param int winner_trial: Trial number of the winner the block belongs to.
