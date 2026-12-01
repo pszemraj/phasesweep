@@ -21,7 +21,6 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
 )
 from phasesweep.engine.fingerprints import (
-    _fresh_identity,
     _identity_payload,
     _phase_fingerprint,
     _render_changed_values,
@@ -37,7 +36,12 @@ from phasesweep.errors import (
     NEW_STUDY_STEP,
     OperatorAction,
 )
-from tests.conftest import cli_refusal_text, fingerprint_refusal, make_experiment
+from tests.conftest import (
+    cli_refusal_text,
+    fingerprint_refusal,
+    fresh_identity,
+    make_experiment,
+)
 from tests.experiments import (
     anchored_phase,
     phase_payload,
@@ -248,7 +252,7 @@ def test_refusal_of_a_digest_its_payload_does_not_explain_names_only_the_hashes(
     experiment = make_experiment()
     study = optuna.create_study()
     _stamp_identity(
-        study, {**_fresh_identity(experiment, experiment.phases[0], {}), "fingerprint": "0" * 64}
+        study, {**fresh_identity(experiment, experiment.phases[0], {}), "fingerprint": "0" * 64}
     )
     study.optimize(lambda trial: 0.0, n_trials=1)
 

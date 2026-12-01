@@ -31,7 +31,6 @@ from phasesweep.engine.errors import (
     TrialTargetRefusedError,
 )
 from phasesweep.engine.fingerprints import (
-    _fresh_identity,
     _inherited_override_payload,
     _stamp_identity,
     phase_study_name,
@@ -62,6 +61,7 @@ from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     addressed_phase_study,
     bounded_metric,
+    fresh_identity,
     invoke_cli_boundary,
     make_experiment,
     new_phase_study,
@@ -168,7 +168,7 @@ def _record(
     recorded_phase = next(item for item in experiment.phases if item.name == phase)
     stand_ins = _stand_ins(experiment, recorded_phase)
     inherited = {name: winner.effective_overrides for name, winner in stand_ins.items()}
-    _stamp_identity(study, _fresh_identity(experiment, recorded_phase, inherited))
+    _stamp_identity(study, fresh_identity(experiment, recorded_phase, inherited))
     identity = _environment_identity(experiment, phase)
     for sequence, state in enumerate(states, 1):
         attrs: dict[str, object] = {

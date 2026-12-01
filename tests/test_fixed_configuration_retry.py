@@ -21,7 +21,7 @@ from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler, trial_target_refusal
 from phasesweep.engine.errors import TrialTargetRefusedError
-from phasesweep.engine.fingerprints import _fresh_identity, _stamp_identity
+from phasesweep.engine.fingerprints import _stamp_identity
 from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.selection import (
     NoFeasibleTrialError,
@@ -39,6 +39,7 @@ from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     assert_advises_target,
     cli_refusal_text,
+    fresh_identity,
     invoke_cli_boundary,
     make_experiment,
     phase_trials,
@@ -317,7 +318,7 @@ def test_stale_recovered_fixed_configuration_attempt_reruns_at_the_same_target(
     study, _trial_dir, _number, attempt_dir = fabricate_stale_trial(
         exp, "p", attempt_id="killed-attempt"
     )
-    _stamp_identity(study, _fresh_identity(exp, exp.phases[0], {}))
+    _stamp_identity(study, fresh_identity(exp, exp.phases[0], {}))
     write_attempt_lifecycle(attempt_dir, attempt_id="killed-attempt", state="allocated")
 
     assert run_experiment(exp)["p"].metric == 1.0

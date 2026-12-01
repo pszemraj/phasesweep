@@ -47,7 +47,7 @@ from phasesweep.engine.artifact_roots import (
     _write_artifact_root_binding,
 )
 from phasesweep.engine.errors import StudyFingerprintMismatchError
-from phasesweep.engine.fingerprints import _verify_fingerprint, phase_study_name
+from phasesweep.engine.fingerprints import _judge_record, _verify_fingerprint, phase_study_name
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.optuna import _finished_trial_count, _measured_trial_count
 from phasesweep.engine.paths import _last_successful_generation_path, _run_log_path
@@ -60,6 +60,7 @@ from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_TARGET_ATTR,
+    PhaseIdentityRecord,
 )
 from phasesweep.engine.study_policy import _recorded_outcome_sequence
 from phasesweep.engine.trial import EnvironmentIdentity, ExecutedTrial
@@ -1148,6 +1149,21 @@ def log_regex_provenance() -> JsonObject:
         "recorded_at": "2026-01-01T00:00:00+00:00",
         "source": {"kind": "file", "path": "stdout.log", "size_bytes": 0, "sha256": "0" * 64},
     }
+
+
+def fresh_identity(
+    experiment: Experiment, phase: Phase, inherited: Mapping[str, object]
+) -> PhaseIdentityRecord:
+    """Return the identity a study with no trials is bound to under ``experiment``.
+
+    :param Experiment experiment: Current experiment config.
+    :param Phase phase: Phase whose identity is built.
+    :param Mapping[str, object] inherited: The parent layer.
+    :return PhaseIdentityRecord: The record.
+    """
+    record = _judge_record(None, (), "fresh", experiment, phase, inherited).record
+    assert record is not None
+    return record
 
 
 def single_trial_confound(trial_number: int) -> ConfoundBlock:

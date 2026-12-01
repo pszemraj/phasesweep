@@ -42,7 +42,7 @@ from phasesweep.engine.errors import (
     TrackingTargetUnavailableError,
     TrialEvidenceMissingError,
 )
-from phasesweep.engine.fingerprints import _fresh_identity, _stamp_identity
+from phasesweep.engine.fingerprints import _stamp_identity
 from phasesweep.engine.guards import _preflight_existing_studies
 from phasesweep.engine.ledger import claim_ledger, validate_ledger
 from phasesweep.engine.optuna import (
@@ -89,6 +89,7 @@ from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lif
 from phasesweep.runtime.reaper import read_boot_id
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownLaunchRefusedError
 from tests.conftest import (
+    fresh_identity,
     invoke_cli_boundary,
     make_experiment,
     phase_study,
@@ -316,7 +317,7 @@ def test_a_stale_trial_reruns_its_own_draw_before_any_new_one(
     study, _trial_dir, _number, attempt_dir = fabricate_stale_trial(
         exp, "p", attempt_id="killed-attempt"
     )
-    _stamp_identity(study, _fresh_identity(exp, exp.phases[0], {}))
+    _stamp_identity(study, fresh_identity(exp, exp.phases[0], {}))
     write_attempt_lifecycle(attempt_dir, attempt_id="killed-attempt", state="allocated")
 
     caplog.set_level(logging.INFO, logger="phasesweep")

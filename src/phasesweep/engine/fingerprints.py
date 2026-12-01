@@ -653,24 +653,6 @@ def _payload_search_space(payload: JsonObject) -> JsonObject:
     return space
 
 
-def _fresh_identity(
-    experiment: Experiment, phase: Phase, inherited: Mapping[str, object]
-) -> PhaseIdentityRecord:
-    """Build the identity a study with no trials is bound to: one search space, from position 0.
-
-    :param Experiment experiment: Current experiment config.
-    :param Phase phase: Phase whose identity is built.
-    :param Mapping[str, object] inherited: The parent layer.
-    :return PhaseIdentityRecord: The record.
-    """
-    payload = _identity_payload(experiment, phase, inherited)
-    return _identity_record(
-        _semantic_payload_digest(payload),
-        payload,
-        [{"search_space": _payload_search_space(payload), "first_position": 0}],
-    )
-
-
 def _stamp_identity(study: optuna.Study, record: PhaseIdentityRecord) -> None:
     """Bind a study to an identity in one write.
 
@@ -761,9 +743,10 @@ def _judge_record(
         continue under.
     :return _IdentityVerdict: The current fingerprint and the record to write, if any.
     """
-    fresh = _fresh_identity(experiment, phase, inherited)
-    payload, fingerprint = fresh["payload"], fresh["fingerprint"]
-    space = fresh["search_spaces"][0]["search_space"]
+    payload = _identity_payload(experiment, phase, inherited)
+    fingerprint = _semantic_payload_digest(payload)
+    space = _payload_search_space(payload)
+    fresh = _identity_record(fingerprint, payload, [{"search_space": space, "first_position": 0}])
     if record is None:
         if trials:
             raise StudyFingerprintMismatchError(

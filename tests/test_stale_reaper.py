@@ -35,7 +35,7 @@ from phasesweep.engine.errors import (
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
 )
-from phasesweep.engine.fingerprints import _fresh_identity, _stamp_identity
+from phasesweep.engine.fingerprints import _stamp_identity
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.guards import _preflight_existing_studies
 from phasesweep.engine.paths import _attempts_dir, _experiment_dir
@@ -78,6 +78,7 @@ from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupRepor
 from tests.conftest import (
     addressed_phase_study,
     cli_refusal_text,
+    fresh_identity,
     make_experiment,
     mark_current_format,
     new_phase_study,
@@ -242,7 +243,7 @@ def test_reap_runs_before_fingerprint_check(tmp_path, monkeypatch):
 
     stamp_artifact_root(study, exp)
     _stamp_identity(
-        study, {**_fresh_identity(exp, exp.phases[0], {}), "fingerprint": "OLD-FINGERPRINT"}
+        study, {**fresh_identity(exp, exp.phases[0], {}), "fingerprint": "OLD-FINGERPRINT"}
     )
     identity = _environment_identity(exp, "a")
     t.set_user_attr(TRAINER_ENV_DIGEST_ATTR, identity.digest)
@@ -320,7 +321,7 @@ def test_run_reaps_later_phase_orphan_before_first_phase_launch(tmp_path: Path) 
             pgid=os.getpgid(stale.pid),
             starttime=starttime,
         )
-        _stamp_identity(study, _fresh_identity(experiment, experiment.phases[1], {}))
+        _stamp_identity(study, fresh_identity(experiment, experiment.phases[1], {}))
         run_experiment(experiment)
 
         marker = next(
@@ -1204,7 +1205,7 @@ def test_prelaunch_allocated_attempt_recovers_without_identity(tmp_path: Path) -
     study, _trial_dir, stale_number, attempt_dir = fabricate_stale_trial(
         exp, "p", attempt_id="queued-attempt"
     )
-    _stamp_identity(study, _fresh_identity(exp, exp.phases[0], {}))
+    _stamp_identity(study, fresh_identity(exp, exp.phases[0], {}))
     write_attempt_lifecycle(attempt_dir, attempt_id="queued-attempt", state="allocated")
 
     winners = run_experiment(exp)
@@ -1700,7 +1701,7 @@ def test_registry_repairs_partial_allocation_before_attempt_attr(tmp_path: Path)
         persist_trial_attempt_id=False,
         persist_trial_generation_id=False,
     )
-    _stamp_identity(study, _fresh_identity(experiment, experiment.phases[0], {}))
+    _stamp_identity(study, fresh_identity(experiment, experiment.phases[0], {}))
     write_attempt_lifecycle(attempt_dir, attempt_id="partial-attempt", state="allocated")
 
     winners = run_experiment(experiment)

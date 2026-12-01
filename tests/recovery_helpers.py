@@ -20,7 +20,7 @@ from phasesweep.cli import main as cli_boundary
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.attempts import _register_active_attempt
-from phasesweep.engine.fingerprints import _fresh_identity, _stamp_identity
+from phasesweep.engine.fingerprints import _stamp_identity
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _trial_dir_for
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
@@ -47,6 +47,7 @@ from tests.conftest import (
     FAKE_TRAIN_METRIC,
     console_script,
     copy_fake_train,
+    fresh_identity,
     make_experiment,
     new_phase_study,
     reaped_pid,
@@ -167,7 +168,7 @@ def stale_trial_rerun_config(tmp_path: Path, *, name: str = "t") -> tuple[Experi
         gpu_policy="none",
     )
     stale = fabricate_stale_trial(experiment, "p", attempt_id="killed-attempt")
-    _stamp_identity(stale.study, _fresh_identity(experiment, experiment.phases[0], {}))
+    _stamp_identity(stale.study, fresh_identity(experiment, experiment.phases[0], {}))
     write_attempt_lifecycle(stale.attempt_dir, attempt_id="killed-attempt", state="allocated")
     return experiment, write_experiment_config(tmp_path / "experiment.yaml", experiment)
 
