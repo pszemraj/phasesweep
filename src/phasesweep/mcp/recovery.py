@@ -11,7 +11,6 @@ from typing import ClassVar
 
 import optuna
 
-from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
 from phasesweep.engine.artifact_roots import (
     _check_published_phase_studies,
@@ -609,12 +608,7 @@ def _load_recovery_config(store: RunStore, handle: RunHandle) -> Experiment:
             action=OperatorAction.RESTORE_TREE,
         )
     try:
-        return load_experiment_snapshot(
-            snapshot,
-            handle.config_sha256,
-            source=f"run snapshot {handle.run_id}",
-            config_dir=Path(handle.config_path).parent,
-        )
+        return store.load_config_snapshot(handle)
     except OSError as exc:
         raise RunRecoveryError(
             f"cannot read run config snapshot: {snapshot}.",

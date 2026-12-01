@@ -24,7 +24,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, NoReturn
 
-from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
 from phasesweep.config.reference import (
     ReferenceEntry,
@@ -1045,14 +1044,8 @@ class PhaseSweepMCP:
             unreadable, not an experiment, or no longer matches the hash
             recorded in the handle.
         """
-        snapshot_path = self._runs.config_snapshot_path(handle.run_id)
         try:
-            return load_experiment_snapshot(
-                snapshot_path,
-                handle.config_sha256,
-                source=f"run snapshot {handle.run_id}",
-                config_dir=Path(handle.config_path).parent,
-            )
+            return self._runs.load_config_snapshot(handle)
         except (OSError, ValueError) as exc:
             log.info("invalid config snapshot for run=%s: %s", handle.run_id, exc)
             raise RunSnapshotUnavailableError(handle.run_id) from None

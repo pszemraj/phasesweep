@@ -22,6 +22,8 @@ from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from phasesweep.config.common import SAFE_NAME_PATTERN, is_sha256_hex
+from phasesweep.config.io import load_experiment_snapshot
+from phasesweep.config.models import Experiment
 from phasesweep.formats import CLEANUP_UNCERTAINTY_SCHEMA_VERSION, MCP_STATE_FORMAT_VERSION
 from phasesweep.runtime.files import (
     UnsafePrivatePathError,
@@ -613,6 +615,23 @@ class RunStore:
         :return Path: Config snapshot YAML path in the store's log directory.
         """
         return self._logs_dir / f"{run_id}.config.yaml"
+
+    def load_config_snapshot(self, handle: RunHandle) -> Experiment:
+        """Load the run's config snapshot, verified against the digest its handle records.
+
+        Relative paths in the snapshot resolve against the cataloged config's directory.
+
+        :param RunHandle handle: Run whose snapshot and digest are read.
+        :raises OSError: If the snapshot cannot be read.
+        :raises ValueError: If the snapshot is not a valid experiment or its digest differs.
+        :return Experiment: Parsed experiment from the verified snapshot bytes.
+        """
+        return load_experiment_snapshot(
+            self.config_snapshot_path(handle.run_id),
+            handle.config_sha256,
+            source=f"run snapshot {handle.run_id}",
+            config_dir=Path(handle.config_path).parent,
+        )
 
     def cleanup_uncertain_path(self, run_id: str) -> Path:
         """Return the operator-only unconfirmed-cleanup marker path.
