@@ -24,10 +24,11 @@ from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.mcp import errors as mcp_errors
 from phasesweep.mcp.recovery import (
     RunRecoveryError,
-    _cleanup_runner,
+    _CleanupEvidence,
     _finalize_stored_terminal_result_snapshot,
     _load_recovery_studies,
     _publication_recovery_action,
+    _require_dead_runner,
     recover_run,
 )
 from phasesweep.mcp.runs import _STATE_FORMAT_MARKER_NAME, RunHandle, RunnerView, RunStore
@@ -187,8 +188,7 @@ def _finalize_complete_snapshot_while(failing: str, error: Exception) -> Trigger
             RunStore(tmp_path / "mcp-state"),
             "wrap-recover",
             terminal_status,
-            confirmed_attempt_ids=set(),
-            confirmed_attempt_locations={},
+            _CleanupEvidence(set(), {}),
         )
 
     return trigger
@@ -310,13 +310,12 @@ def _recover_live_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> obj
 def _recheck_live_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
     """Re-check, as confirmed recovery does under its lock, a runner that is alive."""
     store, handle = _live_uncertain_run(tmp_path / "mcp-state")
-    return _cleanup_runner(
+    return _require_dead_runner(
         store.cleanup_identity(handle),
         handle.run_id,
-        load_only_recovery_needs(),
-        confirm=True,
         view=RunnerView("observable"),
-        cleanup_recorded=False,
+        cleanup_needed=False,
+        stop_group=True,
     )
 
 
@@ -325,17 +324,16 @@ def _recheck_runner_group_that_survives_the_kill(
 ) -> object:
     """Re-check an exited runner whose process group the kill could not confirm gone."""
     store = RunStore(tmp_path / "mcp-state")
-    handle = make_run_handle(run_id="wrap-recover", pid=reaped_pid())
+    handle = make_run_handle(run_id="wrap-recover", pid=reaped_pid(), starttime=1)
     store.create(handle)
     store.mark_cleanup_uncertain(handle)
     monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *_a, **_k: False)
-    return _cleanup_runner(
+    return _require_dead_runner(
         store.cleanup_identity(handle),
         handle.run_id,
-        replace(load_only_recovery_needs(), cleanup_needed=True),
-        confirm=True,
         view=RunnerView("observable"),
-        cleanup_recorded=False,
+        cleanup_needed=True,
+        stop_group=True,
     )
 
 
@@ -484,14 +482,14 @@ CASES = (
         trigger=_recover_with_config_snapshot(Path.unlink),
         raised=RunRecoveryError,
         action=OperatorAction.RESTORE_TREE,
-        message="run config snapshot is missing:",
+        message=".config.yaml: No such file or directory.",
     ),
     RoutingCase(
         id="recover_config_snapshot_unreadable",
         trigger=_recover_with_config_snapshot(lambda path: path.chmod(0o000)),
         raised=RunRecoveryError,
         action=OperatorAction.RESTORE_TREE,
-        message="cannot read run config snapshot:",
+        message=".config.yaml: Permission denied.",
         marks=(requires_nonroot,),
     ),
     RoutingCase(

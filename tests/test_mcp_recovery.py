@@ -511,7 +511,7 @@ def test_recovery_preserves_status_written_after_initial_read(
             result_snapshot=snapshot,
         )
 
-    monkeypatch.setattr(mcp_recovery, "_cleanup_runner", runner_finishes_during_cleanup)
+    monkeypatch.setattr(mcp_recovery, "_require_dead_runner", runner_finishes_during_cleanup)
     result = recover_run_cli(registry.state_dir, run_id, confirm=True)
     assert result.exit_code == 0, result.output
     terminal = store.recorded_terminal_status(handle)
@@ -1355,7 +1355,7 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
     preflight = recover_run_cli(registry.state_dir, run_id)
 
     assert preflight.exit_code == 0, preflight.output
-    planned = "recover 1 cleanup-uncertain trial" if terminal else "settle 1 stale trial"
+    planned = "confirm 1 cleanup-uncertain trial" if terminal else "settle 1 stale trial"
     assert planned in preflight.output
     assert preflight.output.count(f"Attempt {attempt_id} phase=") == 1
     assert "training process group: the recorded process group has exited" in preflight.output
@@ -1388,7 +1388,7 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
         pytest.param(
             partial(write_launched_stale_trial, terminal=True),
             111,
-            "recover 1 cleanup-uncertain trial",
+            "confirm 1 cleanup-uncertain trial",
             "Cleared cleanup uncertainty",
             0,
             1,
@@ -1945,7 +1945,7 @@ def test_operator_recovery_retry_clears_marker_after_terminal_only_recovery(
             "run snapshot hash mismatch",
             id="snapshot-hash-mismatch",
         ),
-        pytest.param(None, False, "run config snapshot is missing", id="snapshot-missing"),
+        pytest.param(None, False, "cannot read run config snapshot", id="snapshot-missing"),
     ],
 )
 def test_operator_recovery_refuses_unverifiable_run(
