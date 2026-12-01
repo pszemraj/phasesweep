@@ -21,6 +21,7 @@ from phasesweep.config.io import load_experiment_snapshot
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.state import GENERATION_CONFIG_SNAPSHOT_FILENAME
+from phasesweep.errors import format_mismatch
 from phasesweep.formats import (
     EXPERIMENT_FINGERPRINT_SCHEMA_VERSION,
     FINGERPRINT_SCHEMA_VERSION,
@@ -165,6 +166,24 @@ def _work_tree_path(cwd: Path, config_file: Path | None) -> str | None:
         return None
 
 
+def _parse_reproducibility_record(text: str) -> JsonObject:
+    """Decode a generation's ``reproducibility.json`` in the format this PhaseSweep writes.
+
+    Every reader parses through here, so none accepts a record another reader calls
+    unreadable. It takes text because publication validation parses the bytes it hashed.
+
+    :param str text: The record's contents.
+    :raises ValueError: The text is not strict JSON (a duplicate key, NaN or an infinity), is
+        not an object, or holds another format's record.
+    :return JsonObject: The record; each reader checks the members it uses.
+    """
+    record = json_object(strict_json_loads(text))
+    version = record.get("schema_version")
+    if version != REPRODUCIBILITY_SCHEMA_VERSION:
+        raise ValueError(f"the record {format_mismatch(version, REPRODUCIBILITY_SCHEMA_VERSION)}")
+    return record
+
+
 def _parse_code_revision(record: Mapping[str, object]) -> CodeRevision | None:
     """Validate the ``code_revision`` member of a published reproducibility record.
 
@@ -223,7 +242,7 @@ def _load_generation_experiment(artifact_root: Path, generation_id: str) -> Expe
     path = path_ops._generation_config_snapshot_path(artifact_root, generation_id)
     record_path = path_ops._generation_reproducibility_path(artifact_root, generation_id)
     try:
-        record = json_object(strict_json_loads(record_path.read_text(encoding="utf-8")))
+        record = _parse_reproducibility_record(record_path.read_text(encoding="utf-8"))
         snapshot = json_object(record.get("config_snapshot"))
         if json_text(snapshot, "path") != GENERATION_CONFIG_SNAPSHOT_FILENAME:
             raise ValueError("reproducibility record does not anchor the configuration snapshot")
@@ -253,7 +272,7 @@ def _load_generation_code_revision(artifact_root: Path, generation_id: str) -> C
     """
     record_path = path_ops._generation_reproducibility_path(artifact_root, generation_id)
     try:
-        record = json_object(strict_json_loads(record_path.read_text(encoding="utf-8")))
+        record = _parse_reproducibility_record(record_path.read_text(encoding="utf-8"))
         return _parse_code_revision(record)
     except (OSError, ValueError) as exc:
         raise WinnerIntegrityError(

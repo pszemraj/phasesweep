@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import optuna
@@ -20,12 +22,21 @@ from phasesweep import run_experiment
 from phasesweep.cli import cli
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, Sampler
+from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_dir,
     _generation_reproducibility_path,
+    _generation_summary_path,
+    _last_successful_generation_path,
 )
-from phasesweep.engine.provenance import CodeRevision, _code_revision
+from phasesweep.engine.provenance import (
+    CodeRevision,
+    _code_revision,
+    _load_generation_code_revision,
+    _load_generation_experiment,
+)
+from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.selection import _ranked_code_revisions, _ranked_revision_sources
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -33,6 +44,7 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     TRIAL_DIR_ATTR,
 )
+from phasesweep.errors import format_mismatch
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.formats import REPRODUCIBILITY_SCHEMA_VERSION
 from phasesweep.mcp.runs import RunStore
@@ -46,7 +58,12 @@ from tests.conftest import (
     write_trial_zero_trainer,
 )
 from tests.experiments import project_directory, write_anchored_config
-from tests.ledger_fixtures import published_generation_id, winner_payload
+from tests.ledger_fixtures import (
+    golden_publication,
+    published_generation_id,
+    reanchor_summary_pointer,
+    winner_payload,
+)
 from tests.mcp_helpers import claim_runner_handle, runner_argv, runner_main
 from tests.recovery_helpers import runner_once
 
@@ -408,6 +425,52 @@ def test_a_ranked_generation_without_a_readable_record_reads_as_unreadable(
         "missing-1": "unreadable",
     }
     assert _ranked_code_revisions(experiment, trials[:1], sources={}) == {}
+
+
+@pytest.mark.parametrize(
+    ("edit", "reason"),
+    [
+        pytest.param(
+            lambda text: text.replace(
+                f'"schema_version": {REPRODUCIBILITY_SCHEMA_VERSION}', '"schema_version": 1', 1
+            ),
+            f"the record {format_mismatch(1, REPRODUCIBILITY_SCHEMA_VERSION)}",
+            id="another-format",
+        ),
+        pytest.param(
+            lambda text: text.replace("{", '{"code_revision": null, ', 1),
+            "duplicate JSON key 'code_revision'",
+            id="duplicate-key",
+        ),
+        pytest.param(
+            lambda text: text.replace("{", '{"extra": NaN, ', 1),
+            "non-standard JSON constant 'NaN'",
+            id="nan",
+        ),
+    ],
+)
+def test_every_reproducibility_reader_refuses_a_record_another_one_refuses(
+    tmp_path: Path, edit: Callable[[str], str], reason: str
+) -> None:
+    """Publication validation, the snapshot loader and the revision reader all refuse a reproducibility record that is not strict JSON or holds another format, even with its manifest hash updated."""
+    experiment, generation_id = golden_publication(tmp_path)
+    root = _experiment_dir(experiment)
+    record = _generation_reproducibility_path(root, generation_id)
+    record.write_text(edit(record.read_text()))
+    summary_path = _generation_summary_path(experiment, generation_id)
+    summary = yaml.safe_load(summary_path.read_text())
+    entry = next(item for item in summary["artifacts"] if item.get("kind") == "reproducibility")
+    entry["sha256"] = hashlib.sha256(record.read_bytes()).hexdigest()
+    summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
+    reanchor_summary_pointer(_last_successful_generation_path(experiment), summary_path)
+
+    pointer = _resolve_publication_pointer(experiment)
+
+    assert pointer.state == "failed"
+    assert f"reproducibility artifact cannot be read ({reason})" in str(pointer.error)
+    for reader in (_load_generation_experiment, _load_generation_code_revision):
+        with pytest.raises(WinnerIntegrityError, match=re.escape(reason)):
+            reader(root, generation_id)
 
 
 def test_ranked_revision_sources_read_every_generation_in_the_rerun_chain(tmp_path: Path) -> None:

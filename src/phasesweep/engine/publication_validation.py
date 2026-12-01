@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import stat
 from collections.abc import Callable, Mapping
@@ -21,7 +20,11 @@ from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.confound import ConfoundBlock, _validate_confound_block
 from phasesweep.engine.errors import PublicationAccessError, PublicationIntegrityError
 from phasesweep.engine.optuna import _belongs_to_phase
-from phasesweep.engine.provenance import CodeRevision, _parse_code_revision
+from phasesweep.engine.provenance import (
+    CodeRevision,
+    _parse_code_revision,
+    _parse_reproducibility_record,
+)
 from phasesweep.engine.repeats import RepeatsRecord, _check_repeats_axis, _validate_repeats_block
 from phasesweep.engine.state import (
     _GENERATION_FILE_FILENAMES,
@@ -517,11 +520,9 @@ def _validate_generation_provenance_files(
         raise fail("config_snapshot artifact names a different experiment")
 
     try:
-        record = json.loads(contents["reproducibility"])
+        record = _parse_reproducibility_record(contents["reproducibility"].decode("utf-8"))
     except ValueError as exc:
-        raise fail("reproducibility artifact is not parseable") from exc
-    if not isinstance(record, Mapping):
-        raise fail("reproducibility artifact is not a mapping")
+        raise fail(f"reproducibility artifact cannot be read ({exc})") from exc
     recorded_identity = (record.get("experiment"), record.get("generation_id"))
     if recorded_identity != (summary.get("experiment"), summary.get("generation_id")):
         raise fail("reproducibility artifact names a different generation")
