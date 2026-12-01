@@ -1117,7 +1117,9 @@ class Experiment(_Frozen):
         """
         fmt = self.override_format
         if fmt in ("yaml_file", "json_file"):
-            _validate_file_config_value(self.trainer_config, position="trainer_config")
+            # A yaml_file base is checked as composed per phase, so an override may replace a bad leaf.
+            if fmt == "json_file":
+                _validate_file_config_value(self.trainer_config, position="trainer_config")
             for phase in self.phases:
                 for key, value in phase.fixed_overrides.items():
                     _validate_file_config_value(

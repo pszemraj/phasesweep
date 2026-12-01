@@ -365,6 +365,23 @@ def test_flatten_trainer_config_keeps_lists_and_empty_mappings_as_leaves() -> No
         flatten_trainer_config({"a": {1: "x"}})
 
 
+def test_yaml_file_base_leaf_is_checked_only_as_composed() -> None:
+    """A yaml_file trainer_config leaf no trainer receives is accepted; one it receives is refused."""
+    base = {"when": datetime.date(2024, 1, 1)}
+    command = "train --config {config_path}"
+    replaced = Phase(name="p", n_trials=1, fixed_overrides={"when": "2024-01-01"})
+    make_experiment(
+        override_format="yaml_file", trial_command=command, trainer_config=base, phases=[replaced]
+    )
+    with pytest.raises(ValidationError, match=r"phases\[p\]: the trainer input cannot be built"):
+        make_experiment(
+            override_format="yaml_file",
+            trial_command=command,
+            trainer_config=base,
+            phases=[Phase(name="p", n_trials=1)],
+        )
+
+
 @pytest.mark.parametrize("override_format", ["argparse", "hydra"])
 @pytest.mark.parametrize(
     ("leaf", "hint"),
