@@ -16,7 +16,6 @@ from phasesweep.mcp.errors import (
     McpToolError,
     RunCapacityUnknownError,
     RunNamespaceMismatchError,
-    check_catalog_command,
 )
 from phasesweep.mcp.failures import FailurePayload, cleanup_uncertain_payload, response_failure
 from phasesweep.mcp.runs import RunStore, UnreadableRecord
@@ -200,15 +199,6 @@ def test_a_blocker_in_another_namespace_ends_with_a_whole_recover_run_step() -> 
 
     assert text.endswith("then repeat it with `--confirm`.")
     assert " for it" not in text
-
-
-def test_the_operators_catalog_check_command_quotes_a_path_for_the_shell() -> None:
-    """A catalog path with a space is one word of the command the operator pastes."""
-    assert (
-        check_catalog_command("/etc/my catalog.yaml")
-        == "phasesweep mcp check --catalog '/etc/my catalog.yaml'"
-    )
-    assert check_catalog_command() == "phasesweep mcp check --catalog CATALOG"
 
 
 def test_a_recovered_cleanup_failure_without_a_snapshot_keeps_one_level_of_cause(

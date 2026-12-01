@@ -65,7 +65,6 @@ from phasesweep.mcp.errors import (
     UnknownExperimentError,
     UnknownRunError,
     UnreadableRunRecordError,
-    check_catalog_command,
     live_runner_step,
     recover_run_step,
     relaunch_step,
@@ -120,6 +119,7 @@ from phasesweep.runtime.reaper import (
     read_pid_namespace,
     read_proc_starttime,
 )
+from phasesweep.runtime.terminal import command_line
 from phasesweep.runtime.time import parse_utc_iso, utc_now_iso
 
 log = logging.getLogger("phasesweep.mcp.server")
@@ -332,7 +332,11 @@ class PhaseSweepMCP:
                     "catalog reload refused; launches are refused until %s: %s",
                     "the MCP server restarts"
                     if refusal.reason == "state_dir_changed"
-                    else f"`{check_catalog_command(str(registry.catalog_path))}` passes",
+                    else (
+                        "`"
+                        + command_line("mcp", "check", "--catalog", str(registry.catalog_path))
+                        + "` passes"
+                    ),
                     refusal.detail,
                     exc_info=None if error is None or isinstance(error, CatalogError) else error,
                 )

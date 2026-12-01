@@ -30,18 +30,12 @@ PUBLICATION_STEPS = {
 }
 
 
-def check_catalog_command(catalog: str = "CATALOG") -> str:
-    """Return the operator's command that shows why a catalog or one of its entries fails.
-
-    :param str catalog: The catalog file; the placeholder for an agent, which never sees the path.
-    :return str: The command, without backticks.
-    """
-    return command_line("mcp", "check", "--catalog", catalog)
-
-
 #: The operator's command for a catalog that does not load, for an agent that never sees the
 #: catalog's path, which the command refuses to run without.
-CHECK_CATALOG_COMMAND = f"`{check_catalog_command()}` (CATALOG is this server's catalog file)"
+CHECK_CATALOG_COMMAND = (
+    f"`{command_line('mcp', 'check', '--catalog', 'CATALOG')}` (CATALOG is this server's "
+    "catalog file)"
+)
 
 
 def recover_run_step(run_id: str, *, outside_sandbox: bool = False) -> str:
@@ -72,36 +66,18 @@ def run_log_reference(run_id: str) -> str:
     return f"`logs/{run_id}.log` under the catalog's `state_dir`"
 
 
-def _host_runner_numbers(pid: int | None, pgid: int | None) -> tuple[int | None, int | None]:
-    """Keep a recorded PID and process group only where a host shell reads them the same.
-
-    A process in a container or sandbox records the PID numbers of its own namespace, and in
-    a host shell the same number can name an unrelated process group. Only the host's
-    initial namespace numbers its processes as the operator's shell does.
-
-    :param int | None pid: The runner's PID as recorded.
-    :param int | None pgid: The runner's process group as recorded.
-    :return tuple[int | None, int | None]: ``(pid, pgid)`` in the host's initial PID
-        namespace, else ``(None, None)``, which the step wording below answers by naming
-        the run for the shell to resolve.
-    """
-    return (pid, pgid) if in_initial_pid_namespace() else (None, None)
-
-
 def live_runner_step(pid: int | None, pgid: int | None, run_id: str) -> str:
     """Return the host step for a runner that cancellation or recovery found still alive.
 
-    ``cancel_run`` and ``recover-run`` give the operator this one step, so neither refusal
-    leaves a runner that survived SIGKILL unnamed. It names the recorded numbers only in
-    the host's initial PID namespace, and the run to find the runner by anywhere else.
+    Recorded numbers mean the same in a host shell only in the host's initial PID namespace,
+    so elsewhere the step names the run to find the runner by.
 
     :param int | None pid: The runner's recorded PID, if any.
     :param int | None pgid: The runner's recorded process group, if any.
     :param str run_id: The run, to find the runner by when no number is named.
     :return str: One sentence naming the runner and what to clear on the host.
     """
-    pid, pgid = _host_runner_numbers(pid, pgid)
-    if pid is not None and pgid is not None:
+    if pid is not None and pgid is not None and in_initial_pid_namespace():
         who = f"runner PID {pid} (process group {pgid})"
     else:
         who = (
@@ -165,16 +141,7 @@ class UnknownExperimentError(McpToolError):
 
         :param str experiment_id: Agent-supplied catalog id that is not served.
         """
-        super().__init__(self._message(experiment_id))
-
-    @staticmethod
-    def _message(experiment_id: str) -> str:
-        """Say why the id is not served and what the agent does next.
-
-        :param str experiment_id: Agent-supplied catalog id.
-        :return str: The tool error text.
-        """
-        return (
+        super().__init__(
             f"unknown experiment id {experiment_id!r}; call "
             "list_experiments and use an id from its response"
         )
@@ -183,20 +150,18 @@ class UnknownExperimentError(McpToolError):
 class CatalogEntryInvalidError(UnknownExperimentError):
     """Raised when a tool references a catalog entry that failed to load.
 
-    A subclass of :class:`UnknownExperimentError` so run reads that fall back to a saved
-    snapshot when an id is not served treat a failed entry the same way.
+    Run reads that fall back to a saved snapshot for an unserved id treat a failed entry alike.
     """
 
-    @staticmethod
-    def _message(experiment_id: str) -> str:
+    def __init__(self, experiment_id: str) -> None:
         """Say that the entry failed to load, without paths or validation detail.
 
         :param str experiment_id: Agent-supplied catalog id whose entry failed to load.
-        :return str: The tool error text.
         """
-        return (
+        McpToolError.__init__(
+            self,
             f"experiment {experiment_id!r} failed to load from the catalog. Ask the operator to "
-            f"run {CHECK_CATALOG_COMMAND} and fix what it reports; do not retry until they do."
+            f"run {CHECK_CATALOG_COMMAND} and fix what it reports; do not retry until they do.",
         )
 
 
