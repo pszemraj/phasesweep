@@ -241,7 +241,6 @@ The [durability invariants](invariants.md) identify the code and tests for stora
 - TODO(mcp): Replace the private FastMCP strict-schema patch when the SDK exposes a tested public closed-input-schema API; keep behavior-level request validation as the safety net until then.
 - TODO(mcp): Resume a study started through the [SSH form](mcp_setup.md#over-ssh) from an interactive shell on the remote machine, to confirm that section's environment note on a real hop. Launching, a dropped connection, reconnecting from a new client and cancelling work between two machines.
 - TODO(runtime): Design an explicit completion-budget mode only if its attempt accounting, failure cap, and timeout semantics are specified separately.
-- TODO(tests): Mark the older tests whose call phase takes a second or more as `integration`, among them families in `tests/test_repeats_runtime.py`, `tests/test_grid_failure_retry.py`, `tests/test_fixed_configuration_retry.py` and `tests/test_mlflow_terminal_delivery.py`.
 
 ## Declined requests
 
