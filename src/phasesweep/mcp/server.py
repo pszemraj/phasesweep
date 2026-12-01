@@ -1018,18 +1018,23 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     return mcp
 
 
-def _open_app(catalog: Path, *, log_level: int, transport: AuditTransport) -> PhaseSweepMCP | None:
+def _open_app(catalog: Path, transport: AuditTransport) -> PhaseSweepMCP | None:
     """Configure stderr logging, load the catalog and build the tools over its run store.
 
     Entries that fail to load are reported on stderr and leave launches refused; a
     catalog-level failure or a missing ``mcp`` package stops startup.
 
     :param Path catalog: Catalog file.
-    :param int log_level: Logging level; served entries are logged at info.
-    :param AuditTransport transport: ``stdio`` when served, ``cli`` for ``phasesweep mcp call``.
+    :param AuditTransport transport: ``stdio`` when served, which also logs served entries
+        at info; ``cli`` for ``phasesweep mcp call``, which logs warnings only.
     :return PhaseSweepMCP | None: The tools, or ``None`` after reporting a startup failure.
     """
-    logging.basicConfig(level=log_level, stream=sys.stderr, format=LOG_FORMAT, datefmt="%H:%M:%S")
+    logging.basicConfig(
+        level=logging.INFO if transport == "stdio" else logging.WARNING,
+        stream=sys.stderr,
+        format=LOG_FORMAT,
+        datefmt="%H:%M:%S",
+    )
     if importlib.util.find_spec("mcp") is None:
         print(
             f"phasesweep mcp: MCP support is not installed; install with "
@@ -1065,7 +1070,7 @@ def serve(catalog: Path) -> int:
     :param Path catalog: Catalog file.
     :return int: Exit code; 2 when startup failed before the server could run.
     """
-    app = _open_app(catalog, log_level=logging.INFO, transport="stdio")
+    app = _open_app(catalog, "stdio")
     if app is None:
         return 2
     build_server(app).run(transport="stdio")
@@ -1081,7 +1086,7 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
     :return int: Exit code: 0 with the result on stdout, 1 with a tool error on stderr, 2
         when startup failed.
     """
-    app = _open_app(catalog, log_level=logging.WARNING, transport="cli")
+    app = _open_app(catalog, "cli")
     if app is None:
         return 2
 
