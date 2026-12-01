@@ -268,6 +268,19 @@ def phase_start(
     )
 
 
+def _configuration_tail(params: dict[str, object], repeat: tuple[str, object] | None) -> list[str]:
+    """Name what a trial runs, for the start of its line's tail: params, then its repeat.
+
+    :param dict[str, object] params: Sampled configuration, repeat key excluded.
+    :param tuple[str, object] | None repeat: Repeat key and value the trial runs, if any.
+    :return list[str]: One ``key=value`` fact per param, then ``repeat key=value``.
+    """
+    tail = [f"{key}={param_text(item)}" for key, item in params.items()]
+    if repeat is not None:
+        tail.append(f"repeat {repeat[0]}={param_text(repeat[1])}")
+    return tail
+
+
 def trial_line(
     experiment: Experiment,
     phase: Phase,
@@ -306,17 +319,17 @@ def trial_line(
         None if seconds is None else f"{seconds:.1f}s",
         f"{finished}/{phase.n_trials}",
     ]
-    notes = [] if repeat is None else [f"repeat {repeat[0]}={param_text(repeat[1])}"]
+    tail = _configuration_tail(params, repeat)
     if rerun_of is not None:
-        notes.append(f"rerun of {rerun_of}")
+        tail.append(f"rerun of {rerun_of}")
     if recovered:
-        notes.append("recovered")
+        tail.append("recovered")
     style = _STATE_STYLES.get(state)
     return FactLine(
         phase.name,
         phase_label_width(experiment),
         head=tuple(fact for fact in facts if fact is not None),
-        tail=(*(f"{key}={param_text(item)}" for key, item in params.items()), *notes),
+        tail=tuple(tail),
         reason=reason,
         marked=None if style is None else (state, style),
     )
@@ -345,14 +358,14 @@ def trial_start_line(
     :return FactLine: The block to log.
     """
     head = [f"trial {number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])]
-    notes = [] if repeat is None else [f"repeat {repeat[0]}={param_text(repeat[1])}"]
+    tail = _configuration_tail(params, repeat)
     if resumes is not None:
-        notes.append(f"resumes trial {resumes}")
+        tail.append(f"resumes trial {resumes}")
     return FactLine(
         phase.name,
         phase_label_width(experiment),
         head=tuple(head),
-        tail=(*(f"{key}={param_text(item)}" for key, item in params.items()), *notes),
+        tail=tuple(tail),
         reason=None,
     )
 
