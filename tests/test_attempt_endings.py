@@ -43,13 +43,19 @@ from phasesweep.runtime.process import (
 from phasesweep.runtime.reaper import read_proc_starttime
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from tests.conftest import (
+    invoke_cli_boundary,
     make_experiment,
     phase_study,
     phase_trials,
     write_experiment_config,
     write_trainer,
 )
-from tests.recovery_helpers import fabricate_stale_trial, runner_once, write_trial_identity
+from tests.recovery_helpers import (
+    fabricate_stale_trial,
+    runner_once,
+    stale_trial_rerun_config,
+    write_trial_identity,
+)
 
 
 def _outcome(trial: FrozenTrial) -> tuple[str, str | None]:
@@ -264,6 +270,37 @@ def test_a_shutdown_after_the_trainer_exits_settles_the_trial_as_recovery_would(
     with pytest.raises((PhaseSweepShutdown, RuntimeError, PhaseSweepError)):
         run_experiment(experiment)
     assert verdicts == [(verdict, verdict)]
+
+
+def test_only_the_recovery_that_settles_a_refused_finished_trainer_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``status`` and ``run --dry-run`` predict silently that a finished trainer without its evidence baseline reruns; the run whose recovery settles it warns once."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    experiment, config = stale_trial_rerun_config(tmp_path)
+    (stale,) = phase_trials(experiment)
+    attempt_dir = _trial_attempt_dir(stale)
+    assert attempt_dir is not None
+    write_attempt_lifecycle(
+        attempt_dir,
+        attempt_id=stale.user_attrs[ATTEMPT_ID_ATTR],
+        state="exited",
+        ended_by="trainer",
+        return_code=0,
+        cleanup_confirmed=True,
+        duration_seconds=5.0,
+    )
+    refusal = f"Attempt {attempt_dir.name} cannot be recovered as finished: Evidence baseline"
+
+    def warnings_logged() -> int:
+        return sum(record.getMessage().startswith(refusal) for record in caplog.records)
+
+    for command in (["status"], ["run", "--dry-run"]):
+        assert invoke_cli_boundary([command[0], str(config), *command[1:]], monkeypatch) == 0
+    assert warnings_logged() == 0
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    assert warnings_logged() == 1
+    assert _outcome(phase_trials(experiment)[0])[0] == "INTERRUPTED"
 
 
 @pytest.mark.integration

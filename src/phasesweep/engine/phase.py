@@ -890,6 +890,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         if signum is None:
             return
         settlement = _stale_trial_settlement(trial, None)
+        if settlement.refused is not None:
+            log.warning(settlement.refused)
         if settlement.state == "EVIDENCE_PENDING":
             raise PhaseSweepShutdown(signum, ShutdownCleanupReport(signum, True, ()))
         if settlement.failure is None:

@@ -1132,6 +1132,7 @@ class _StaleSettlement(NamedTuple):
     state: RecoveredTrialState
     finished: _FinishedTraining | None
     failure: str | None
+    refused: str | None
 
 
 def _stale_trial_settlement(
@@ -1142,18 +1143,19 @@ def _stale_trial_settlement(
     :param optuna.trial.FrozenTrial | optuna.Trial trial: The trial, with the attributes its
         launch recorded.
     :param _ParsedTrialOutcome | None outcome: Its unique committed outcome, if any.
-    :return _StaleSettlement: The state; the finished training to extract and the trainer's
-        failure reason, when the trial recorded no outcome.
+    :return _StaleSettlement: The state; when the trial recorded no outcome, the finished
+        training to extract, the trainer's failure reason, and the warning that finished
+        training was refused, which only a caller that settles the trial logs.
     """
     from phasesweep.engine.trial import _trainer_failure_reason
     from phasesweep.evidence.baseline import read_evidence_baseline
 
     if outcome is not None:
         if outcome.metric is not None:
-            return _StaleSettlement("EVIDENCE_PENDING", None, None)
+            return _StaleSettlement("EVIDENCE_PENDING", None, None, None)
         state: RecoveredTrialState = "INTERRUPTED" if outcome.outcome == "interrupted" else "FAIL"
-        return _StaleSettlement(state, None, None)
-    interrupted = _StaleSettlement("INTERRUPTED", None, None)
+        return _StaleSettlement(state, None, None, None)
+    interrupted = _StaleSettlement("INTERRUPTED", None, None, None)
     try:
         attempt_dir = _trial_attempt_dir(trial)
     except ValueError:
@@ -1179,12 +1181,12 @@ def _stale_trial_settlement(
         except ValueError as exc:
             # Launch writes it before the trainer starts; without it no value file can be shown
             # to be this attempt's own, so the training is not accepted and the trial reruns.
-            log.warning("Attempt %s cannot be recovered as finished: %s", attempt_dir.name, exc)
-        else:
-            finished = _FinishedTraining(generation_id, trial_dir, trainer_duration, baseline)
-            return _StaleSettlement("EVIDENCE_PENDING", finished, None)
+            refused = f"Attempt {attempt_dir.name} cannot be recovered as finished: {exc}"
+            return _StaleSettlement("INTERRUPTED", None, None, refused)
+        finished = _FinishedTraining(generation_id, trial_dir, trainer_duration, baseline)
+        return _StaleSettlement("EVIDENCE_PENDING", finished, None, None)
     failure = _trainer_failure_reason(trial, lifecycle, attempt_dir)
-    return interrupted if failure is None else _StaleSettlement("FAIL", None, failure)
+    return interrupted if failure is None else _StaleSettlement("FAIL", None, failure, None)
 
 
 def _recover_completed_trial(
@@ -1415,7 +1417,9 @@ def _fail_stale_running_trial(
         raise
     except Exception as exc:
         raise _settlement_error(study, trial, "read its recorded outcome", exc) from exc
-    state, finished, _ = _stale_trial_settlement(trial, outcome)
+    state, finished, _, refused = _stale_trial_settlement(trial, outcome)
+    if refused is not None:
+        log.warning(refused)
     if outcome is not None and outcome.metric is not None:
         from phasesweep.engine.evidence import _EvidenceVerification
 
