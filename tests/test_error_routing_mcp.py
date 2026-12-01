@@ -482,14 +482,14 @@ CASES = (
         trigger=_recover_with_config_snapshot(Path.unlink),
         raised=RunRecoveryError,
         action=OperatorAction.RESTORE_TREE,
-        message=".config.yaml: No such file or directory.",
+        message=".config.yaml is unusable: No such file or directory.",
     ),
     RoutingCase(
         id="recover_config_snapshot_unreadable",
         trigger=_recover_with_config_snapshot(lambda path: path.chmod(0o000)),
         raised=RunRecoveryError,
         action=OperatorAction.RESTORE_TREE,
-        message=".config.yaml: Permission denied.",
+        message=".config.yaml is unusable: Permission denied.",
         marks=(requires_nonroot,),
     ),
     RoutingCase(

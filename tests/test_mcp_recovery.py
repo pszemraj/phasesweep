@@ -1945,7 +1945,7 @@ def test_operator_recovery_retry_clears_marker_after_terminal_only_recovery(
             "run snapshot hash mismatch",
             id="snapshot-hash-mismatch",
         ),
-        pytest.param(None, False, "cannot read run config snapshot", id="snapshot-missing"),
+        pytest.param(None, False, "is unusable: No such file or directory", id="snapshot-missing"),
     ],
 )
 def test_operator_recovery_refuses_unverifiable_run(

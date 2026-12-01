@@ -204,7 +204,15 @@ def recover_run(
         )
     # A live runner holds the experiment lock, so it is refused before the lock is taken.
     _require_dead_runner(identity, run_id, view=view, cleanup_needed=needs.cleanup_needed)
-    config = _load_recovery_config(store, handle)
+    try:
+        config = store.load_config_snapshot(handle)
+    except (OSError, ValueError) as exc:
+        # The snapshot is pinned by digest, so a missing or altered one is restored, not rewritten.
+        detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
+        raise RunRecoveryError(
+            f"run config snapshot {store.config_snapshot_path(run_id)} is unusable: {detail}.",
+            action=OperatorAction.RESTORE_TREE,
+        ) from None
     signals = signal_handler_scope() if confirm else contextlib.nullcontext()
     recovery_lock = _experiment_lock(config) if confirm else contextlib.nullcontext()
     transition_lock = store.transition_lock(handle) if confirm else contextlib.nullcontext()
@@ -574,30 +582,6 @@ def _require_dead_runner(
         )
 
 
-def _load_recovery_config(store: RunStore, handle: RunHandle) -> Experiment:
-    """Load and verify the configuration snapshot bound to a run.
-
-    :param RunStore store: Existing run store containing the config snapshot path.
-    :param RunHandle handle: Handle whose run ID and config digest select the snapshot.
-    :raises RunRecoveryError: The snapshot is missing, unreadable, invalid, or digest-mismatched.
-    :return Experiment: Parsed experiment configuration from the verified stored snapshot.
-    """
-    # The snapshot is pinned by digest, so a missing or altered one is restored, not rewritten.
-    try:
-        return store.load_config_snapshot(handle)
-    except OSError as exc:
-        raise RunRecoveryError(
-            f"cannot read run config snapshot {store.config_snapshot_path(handle.run_id)}: "
-            f"{exc.strerror or exc}.",
-            action=OperatorAction.RESTORE_TREE,
-        ) from exc
-    except ValueError as exc:
-        raise RunRecoveryError(
-            f"{exc}; refusing recovery.",
-            action=OperatorAction.RESTORE_TREE,
-        ) from None
-
-
 def _publication_recovery_action(
     config: Experiment, needs: _RecoveryNeeds
 ) -> tuple[str | None, Mapping[str, object] | None]:
@@ -877,25 +861,8 @@ def _recover_trial_evidence(
                     evidence.reaped_attempt_reruns[attempt_id] = _interrupted_reruns(
                         owner.rows.values(), producers=producers, counted={trial.number}
                     )
-    _require_cleanup_evidence(needs, evidence, inspected_studies)
-    return evidence
-
-
-def _require_cleanup_evidence(
-    needs: _RecoveryNeeds, evidence: _CleanupEvidence, inspected_studies: int
-) -> None:
-    """Require evidence before clearing terminal cleanup uncertainty.
-
-    An ownership storage failure may have occurred before a trial was allocated, so it is allowed
-    to proceed without reaped attempts after the applicable registry and study inspection.
-
-    :param _RecoveryNeeds needs: Decisions including terminal uncertainty and storage ownership.
-    :param _CleanupEvidence evidence: Attributable attempts and trial cleanup results observed.
-    :param int inspected_studies: Number of phase studies examined for cleanup evidence.
-    :raises RunRecoveryError: Terminal uncertainty lacks attributable cleanup evidence.
-    """
-    # An ownership read can fail before this run allocates a trial. Successful
-    # registry/study inspection resolves that failure without run-owned trials.
+    # An ownership read can fail before this run allocates a trial, so that failure needs no
+    # run-owned trial once the registry and studies were inspected.
     if (
         needs.terminal_cleanup_uncertain
         and not evidence.reaped_attempt_ids
@@ -912,6 +879,7 @@ def _require_cleanup_evidence(
             "runner status recorded cleanup_confirmed=false, but recovery found no "
             f"trial-level cleanup evidence ({detail}), so cleanup uncertainty stays."
         )
+    return evidence
 
 
 def _cleanup_actions(evidence: _CleanupEvidence, *, trials: bool, done: bool) -> str:
