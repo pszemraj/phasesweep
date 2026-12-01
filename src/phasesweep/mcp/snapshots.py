@@ -396,7 +396,7 @@ def run_result_snapshot(
     :param Iterable[PhaseWinnerView] views: Winner views of the represented generation.
     :param str | None represented_config_fingerprint: Semantic fingerprint of the config
         that produced the result, or ``None`` when unknown.
-    :raises RuntimeError: A view carries no source provenance or no confound verdicts.
+    :raises RuntimeError: A view carries no source provenance.
     :raises ValidationError: The read does not fit the strict snapshot model.
     :return RunResultSnapshot: Validated path-free result.
     """
@@ -405,8 +405,6 @@ def run_result_snapshot(
         source = view.source
         if source is None:
             raise RuntimeError("Current-format winner is missing source provenance.")
-        if view.confound is None:
-            raise RuntimeError("Current-format winner is missing confound verdicts.")
         winners.append(
             WinnerSnapshot(
                 phase=view.phase,
