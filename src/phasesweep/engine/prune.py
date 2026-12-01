@@ -144,9 +144,13 @@ def _tree_size(path: Path) -> int:
     :return int: Allocated bytes of the tree's entries; a vanished entry counts nothing.
     """
     try:
-        total = path.lstat().st_blocks * 512
+        status = path.lstat()
     except FileNotFoundError:
         return 0
+    total = status.st_blocks * 512
+    # ``os.walk`` follows a link given as its top, whatever ``followlinks`` says.
+    if not S_ISDIR(status.st_mode):
+        return total
     for root, directories, files in os.walk(path, followlinks=False):
         for name in (*directories, *files):
             try:
