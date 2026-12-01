@@ -87,18 +87,7 @@ log = logging.getLogger("phasesweep.engine.run")
 class TerminalReport:
     """One engine invocation's primary outcome and independent cleanup evidence.
 
-    ``generation_id`` is the invocation's generation id. A generation namespace
-    exists under it only when the invocation launched a trial or published.
-    ``failure_stage`` is ``"execution"`` for a failure after that claim and
-    ``"preflight"`` for one before it, and ``None`` on success.
-    ``winners`` holds the winners the engine captured under the experiment lock
-    on success, so a terminal-result consumer need not re-read storage. It is
-    ``None`` on every failure path. ``replayed_generation_id`` names the published
-    generation whose winners a successful invocation replayed without writing a
-    generation, and is ``None`` otherwise. ``published_without_launch`` says that a successful
-    invocation wrote its generation only to publish, launching no trial. ``phase_counts`` holds the trial counts of
-    each phase a successful invocation ran, read from its ledger, so a run on in-memory
-    storage reports them too.
+    ``failure_stage`` is ``"execution"`` after the generation is claimed, else ``"preflight"``.
     """
 
     generation_id: str
@@ -116,12 +105,7 @@ class TerminalReport:
 
 
 class PublicationHook(Protocol):
-    """Required sidecar transaction around an experiment publication commit.
-
-    Detached MCP runs use this boundary to persist their exact frozen result
-    before the experiment's last-success pointer can advance. Ordinary engine
-    callers omit the hook and retain the normal single-filesystem transaction.
-    """
+    """Sidecar transaction around an experiment publication commit."""
 
     def prepare(
         self,
@@ -131,12 +115,12 @@ class PublicationHook(Protocol):
         winners: Mapping[str, Winner],
         summary: Mapping[str, object],
     ) -> None:
-        """Durably prepare sidecar state before the publication pointer advances.
+        """Prepare sidecar state before the publication pointer advances.
 
-        :param Experiment experiment: Exact experiment configuration being published.
-        :param str generation_id: Generation whose validated result is ready to commit.
-        :param Mapping[str, Winner] winners: Engine-selected winners for that generation.
-        :param Mapping[str, object] summary: Validated generation summary awaiting publication.
+        :param Experiment experiment: Experiment configuration being published.
+        :param str generation_id: Generation ready to commit.
+        :param Mapping[str, Winner] winners: Winners of that generation.
+        :param Mapping[str, object] summary: Validated generation summary.
         """
         ...
 
@@ -162,16 +146,13 @@ def _terminal_report_from_cleanup(
     """Freeze accumulated cleanup evidence into one terminal report.
 
     :param str generation_id: Generation whose invocation ended.
-    :param attempt_ops._PreflightCleanupReport cleanup: Mutable cleanup evidence to freeze.
+    :param attempt_ops._PreflightCleanupReport cleanup: Cleanup evidence to freeze.
     :param BaseException | None primary_error: Invocation's authoritative error.
     :param str | None failure_stage: Stage where the invocation failed.
-    :param Mapping[str, Winner] | None winners: Successful published winners.
-    :param str | None replayed_generation_id: Published generation whose winners a successful
-        invocation replayed without writing a generation.
-    :param bool published_without_launch: Whether a successful invocation wrote its generation
-        only to publish, launching no trial, defaults to False.
-    :param Mapping[str, PhaseCounts] | None phase_counts: Trial counts of each phase the
-        invocation ran, for a successful one.
+    :param Mapping[str, Winner] | None winners: Winners of a successful invocation.
+    :param str | None replayed_generation_id: Publication a successful invocation replayed.
+    :param bool published_without_launch: Whether it published without a launch, defaults to False.
+    :param Mapping[str, PhaseCounts] | None phase_counts: Per-phase trial counts of a success.
     :return TerminalReport: Immutable terminal outcome snapshot.
     """
     return TerminalReport(
@@ -191,7 +172,7 @@ def _terminal_report_from_cleanup(
 
 
 def _failure_stage(generation: generation_ops.InvocationGeneration) -> str:
-    """Name the stage a failed invocation was in, from whether it claimed its generation.
+    """Name the stage a failed invocation was in.
 
     :param generation_ops.InvocationGeneration generation: The invocation's generation.
     :return str: ``"execution"`` once the generation is claimed, else ``"preflight"``.
@@ -211,29 +192,14 @@ def run_experiment(
 ) -> dict[str, Winner]:
     """Run the ordered phases and return their winners.
 
-    Live runs hold the experiment lock across all phases and install shutdown
-    handlers. Dry runs inspect recorded state and render commands without writes
-    or trainer subprocesses; GPU checks may read local inventory through nvidia-smi.
-    A dry run applies each launching phase's launch preflight, cohort check included, and
-    omits recovery-dependent checks and trial evidence. Fingerprints with placeholder ancestry
-    remain unknown until the parent publishes a winner.
-
     :param Experiment experiment: Parsed experiment config.
-    :param str | None from_phase: Resume phase; validate and load earlier published winners.
-        None starts at the first phase, reusing recorded trials where applicable.
+    :param str | None from_phase: Resume phase, or None to start at the first phase.
     :param bool dry_run: Preview remaining trial counts and one command per phase.
-    :param Callable[[TerminalReport], None] | None terminal_callback: Synchronous diagnostic
-        callback under the experiment lock.
-    :param PublicationHook | None publication_hook: Required sidecar around publication
-        commit, if supplied.
-    :param str | None generation_id: Invocation identity, generated if omitted. Supplied names
-        may contain only alphanumerics, underscores, and dashes.
-    :param Path | None config_file: The sweep config file ``experiment`` was loaded from.
-        Each generation's recorded trainer code revision leaves it out, so a commit that only
-        edits the sweep config does not read as other trainer code. ``None`` (an experiment
-        built in memory) leaves nothing out.
-    :return dict[str, Winner]: Winners in declaration order. Dry runs return
-        replayed winners where available and placeholders elsewhere.
+    :param Callable[[TerminalReport], None] | None terminal_callback: Callback on the outcome.
+    :param PublicationHook | None publication_hook: Sidecar around the publication commit.
+    :param str | None generation_id: Invocation identity, generated if omitted.
+    :param Path | None config_file: Sweep config file, left out of the trainer code revision.
+    :return dict[str, Winner]: Winners in declaration order; a dry run may return placeholders.
     :raises NoFeasibleTrialError: A phase exhausted its failure limit or has no feasible trial.
     :raises UnsafeProcessCleanupError: A trial's process group may still be alive.
     :raises TrialEvidenceMissingError: A candidate's evidence or objective source changed.
@@ -241,10 +207,8 @@ def run_experiment(
     :raises PhaseSweepError: Preflight, storage, publication, or recovery refused the run.
     :raises RuntimeError: An engine invariant failed.
     :raises ValueError: An unsafe generation id or unknown resume phase was supplied.
-    :raises ResumeWinnerMissingError: A skipped phase has no published winner; a fresh
-        artifact tree is refused before anything is written.
+    :raises ResumeWinnerMissingError: A skipped phase has no published winner.
     """
-    # Revalidate copied models while preserving mutable defaults and field-set state.
     experiment = Experiment.model_validate(experiment)
     if from_phase is not None and from_phase not in {phase.name for phase in experiment.phases}:
         raise ValueError(f"Unknown --from-phase value {from_phase!r}.")
@@ -255,12 +219,9 @@ def run_experiment(
             ledger=None,
             generation=None,
         )
-    # Fresh-tree launch checks precede writes; existing trees defer them until work remains.
     binding_path = path_ops._artifact_root_binding_path(experiment)
     environments_preflighted = _artifact_path_mode(binding_path) == 0
     if environments_preflighted:
-        # A fresh tree holds no publication, so a resume that needs earlier winners cannot
-        # succeed; refuse it before the run creates the tree.
         resume_ops._preflight_skipped_winners(experiment, from_phase=from_phase, run_deadline=None)
         resume_ops._preflight_missing_reached_phase_environments(
             experiment, {}, from_phase=from_phase
@@ -274,7 +235,6 @@ def run_experiment(
         config_file=config_file,
         environments_preflighted=environments_preflighted,
     )
-    # Deliver shutdown deferred by the publication commit before returning to the caller.
     try:
         service_pending_shutdown()
     except PhaseSweepShutdown as exc:
@@ -295,36 +255,26 @@ def _run_experiment_outcome(
 ) -> Mapping[str, Winner]:
     """Run the phases and publish their winners while holding the experiment lock.
 
-    The invocation's generation is created only when a phase launches a trial or the
-    winners differ from the current publication. A refusal leaves both pointers untouched.
-    A matching replay restores the current pointer to that publication without a new generation.
-
     :param Experiment experiment: Parsed experiment config.
-    :param str | None from_phase: Optional resume point; see :func:`run_experiment`.
-    :param Callable[[TerminalReport], None] | None terminal_callback: Optional diagnostic
-        callback.
-    :param PublicationHook | None publication_hook: Optional required publication sidecar.
+    :param str | None from_phase: Optional resume point.
+    :param Callable[[TerminalReport], None] | None terminal_callback: Optional callback.
+    :param PublicationHook | None publication_hook: Optional publication sidecar.
     :param str | None generation_id: Optional caller-owned invocation identity.
-    :param Path | None config_file: The sweep config file; see :func:`run_experiment`.
-    :param bool environments_preflighted: Launch environments were checked before any
-        writes to a fresh artifact tree.
-    :return Mapping[str, Winner]: This invocation's winners, captured under the lock.
+    :param Path | None config_file: The sweep config file.
+    :param bool environments_preflighted: Launch environments were checked before any writes.
+    :return Mapping[str, Winner]: This invocation's winners.
     :raises TrialEvidenceMissingError: Candidate evidence failed preflight or winner validation.
-    :raises TrackingTargetUnavailableError: Recovery left completed training pending because
-        its tracker gave no answer, so no new work starts.
-    :raises ProcessCleanupUncertainError: Post-failure cleanup was not confirmed;
-        the original failure is chained.
-    :raises PhaseSweepShutdown: Shutdown during MLflow mirroring; the exception
-        records that the result is already committed.
-    :raises BaseException: The run's failure after recording failed state, or a
-        control-flow exception that interrupted reconciliation, chained from it.
+    :raises TrackingTargetUnavailableError: Completed training is pending because its tracker
+        gave no answer.
+    :raises ProcessCleanupUncertainError: Post-failure cleanup was not confirmed.
+    :raises PhaseSweepShutdown: Shutdown during MLflow mirroring.
+    :raises BaseException: The run's failure, or a control-flow exception during reconciliation.
     """
     require_supported_runtime()
 
     requested_generation_id = (
         None if generation_id is None else _validate_safe_name("generation", generation_id)
     )
-    # Restore signal ownership on every exit, including lock acquisition failures.
     with (
         signal_handler_scope(),
         locking_ops._experiment_lock(experiment),
@@ -335,12 +285,9 @@ def _run_experiment_outcome(
                 ledger_ops.validate_ledger(experiment), from_phase=from_phase
             )
         except StudyStorageUnavailableError as exc:
-            # Unreadable ownership state cannot rule out earlier live attempts.
             unknown = f"Could not check artifact ownership: {exc}"
             for_mcp = f"for an MCP run, then run {MCP_RECOVER_RUN}"
             if isinstance(exc, IncompleteJournalRecordError):
-                # A partial final record's repair did not finish, and it names its
-                # own remedy; restoring the whole ledger instead would be wrong.
                 raise ProcessCleanupUncertainError.rewrap(
                     exc, unknown, remediation=f"{operator_step(exc).rstrip('.')}; {for_mcp}."
                 ) from exc
@@ -350,8 +297,6 @@ def _run_experiment_outcome(
                 remediation=f"Restore or repair the storage ledger; {for_mcp}.",
             ) from exc
         if not environments_preflighted:
-            # Checked before recovery, so a launch that a phase with no study would refuse
-            # changes nothing; the next launch that passes recovers the registered attempts.
             resume_ops._preflight_missing_reached_phase_environments(
                 experiment,
                 claimed.studies,
@@ -359,9 +304,7 @@ def _run_experiment_outcome(
             )
         ensure_artifact_dir(path_ops._experiment_dir(experiment))
         run_stack.enter_context(artifact_io._file_log_handler(path_ops._run_log_path(experiment)))
-        # ``run.log`` is appended to by every run, so this line marks where this one begins.
-        # It carries no command line or ``--set`` value, which can hold a tracking URI with
-        # credentials, and the console prints only the report logger's INFO records.
+        # The line carries no command line or ``--set`` value, which can hold credentials.
         run_started = time.monotonic()
         log.info(
             "Run started: experiment %s, pid %d%s",
@@ -384,8 +327,6 @@ def _run_experiment_outcome(
         if experiment.mlflow is not None:
             from phasesweep.tracking.session import DeliveryTally
 
-            # One for the run, so its closing lines count the pass after its first target
-            # check as well as its closeout.
             tracking = DeliveryTally()
         try:
             run_deadline = (
@@ -399,7 +340,6 @@ def _run_experiment_outcome(
                 from_phase=from_phase,
             )
             if cleanup.unreadable_evidence:
-                # New trials would bury finished training the tracker has yet to report.
                 raise attempt_ops._pending_evidence_refusal(cleanup.unreadable_evidence)
             resume_ops._reject_fixed_targets_without_study(
                 experiment,
@@ -431,12 +371,8 @@ def _run_experiment_outcome(
             terminal_error = exc
             control_error: BaseException | None = None
             if generation.claimed:
-                # Only a claimed generation launched work whose studies need reconciling.
                 reconciliation = attempt_ops._PreflightCleanupReport()
                 if isinstance(exc, (TrackingTargetUnavailableError, PhaseTimeoutError)):
-                    # The run just found its tracker unreadable or spent its budget; keep
-                    # pending training for the next run's read instead of spending another
-                    # read's timeout here, so the close confirms process cleanup only.
                     reconciliation.unreadable_tracker = str(exc)
                 try:
                     guard_ops._reconcile_existing_studies(
@@ -458,13 +394,11 @@ def _run_experiment_outcome(
                 cleanup.uncertain_attempt_ids.update(reconciliation.uncertain_attempt_ids)
                 cleanup.cleanup_confirmed = reconciliation.cleanup_confirmed
                 cleanup.error = reconciliation.error
-            # Preserve prior cleanup uncertainty even if a signal interrupts reconciliation.
             cleanup.mark_uncertain_if_unconfirmed(exc)
             primary_error = control_error or exc
             primary_cleanup_uncertain = cleanup.mark_uncertain_if_unconfirmed(primary_error)
             failed_error_class = type(primary_error).__name__
             if generation.claimed:
-                # Keep a more specific publication_failed record and pointer intact.
                 generation_ops._persist_failed_state_unless_recorded(
                     path_ops._generation_record_path(experiment, generation_id),
                     lambda: generation_ops._write_generation_state(
@@ -487,18 +421,15 @@ def _run_experiment_outcome(
                     cleanup.mark_uncertain(tracking_exc)
                     log.exception("MLflow failure delivery cleanup could not be confirmed")
                 except (PhaseSweepShutdown, KeyboardInterrupt) as tracking_exc:
-                    # The closing count already says what stays pending; the run keeps its error.
                     cleanup.mark_uncertain_if_unconfirmed(tracking_exc)
                     log.info("MLflow failure delivery stopped by a shutdown")
-                except BaseException:  # primary error must survive
+                except BaseException:
                     log.exception(
                         "MLflow failure delivery did not complete; preserving the original error"
                     )
             elif tracking is not None:
                 from phasesweep.tracking.publication import report_delivery
 
-                # Unconfirmed cleanup sends and saves nothing, but the closing count is a local
-                # read, so it still says what the run's earlier pass delivered and what waits.
                 report_delivery(experiment, generation_id, tracking)
             terminal_report = _terminal_report_from_cleanup(
                 generation_id,
@@ -515,7 +446,6 @@ def _run_experiment_outcome(
                 and not primary_cleanup_uncertain
                 and control_error is None
             ):
-                # Cleanup recovery takes precedence; preserve the original failure as the cause.
                 if isinstance(cleanup.error, ProcessCleanupUncertainError):
                     raise ProcessCleanupUncertainError.rewrap(
                         cleanup.error,
@@ -530,8 +460,6 @@ def _run_experiment_outcome(
                 raise control_error from exc
             raise
         else:
-            # Outside the except clause: the pointer has committed, so nothing
-            # the MLflow mirror raises may enter the failure handling above.
             try:
                 if tracking is not None:
                     _mirror_publication(
@@ -539,8 +467,6 @@ def _run_experiment_outcome(
                         generation_id,
                         cleanup,
                         ledger=claimed,
-                        # Success without a claim published nothing: the replay matched the
-                        # publication.
                         published=generation.claimed,
                         tally=tracking,
                     )
@@ -555,7 +481,6 @@ def _run_experiment_outcome(
                     published_without_launch=generation.published_without_launch,
                     phase_counts=generation.phase_counts,
                 )
-            # Pairs with the start line, so a log that holds several runs shows which finished.
             log.info(
                 "Run finished: experiment %s, pid %d, %s, %s",
                 experiment.experiment,
@@ -576,7 +501,6 @@ def _run_experiment_outcome(
                         )
                     terminal_callback(terminal_report)
                 except BaseException:
-                    # Callback failures cannot replace the committed result or the engine error.
                     log.exception("terminal callback failed; the engine outcome is unchanged")
 
 
@@ -591,24 +515,12 @@ def _mirror_publication(
 ) -> None:
     """Mirror a successful run's result to MLflow without changing the run's outcome.
 
-    The mirror sends whatever earlier generations still leave pending, as ``phasesweep
-    sync-tracking`` would, then the published generation's pending records, until MLflow stops
-    answering.
-    Once the last-success pointer has committed, nothing may fail the run. An ordinary
-    failure only leaves the mirror for the next run or ``phasesweep sync-tracking``, which
-    rebuild any record this left unsaved. A tracking worker whose cleanup is uncertain is
-    recorded as cleanup evidence, and a shutdown still ends the run, marked as arriving after
-    the published result.
-
     :param Experiment experiment: MLflow-backed experiment.
     :param str generation_id: This run's generation.
-    :param attempt_ops._PreflightCleanupReport cleanup: Cleanup evidence for the
-        terminal report.
-    :param ledger_ops.ValidatedLedger ledger: The run's ledger, holding the settled trials.
-    :param bool published: Whether this run published ``generation_id``; a replay of an
-        existing publication did not.
-    :param DeliveryTally tally: The run's MLflow delivery, which its pass after its first
-        target check already counts into.
+    :param attempt_ops._PreflightCleanupReport cleanup: Cleanup evidence for the terminal report.
+    :param ledger_ops.ValidatedLedger ledger: The run's ledger.
+    :param bool published: Whether this run published ``generation_id``, not a replay.
+    :param DeliveryTally tally: The run's MLflow delivery tally.
     :raises PhaseSweepShutdown: A shutdown signal arrived during the mirror.
     """
     from phasesweep.tracking.publication import deliver_closeout
@@ -645,19 +557,14 @@ def _phase_counts(
     generation_id: str,
     winner: Winner,
 ) -> PhaseCounts | None:
-    """Count a finished phase's trials by recorded state, and the counted ones an earlier run recorded.
+    """Count a finished phase's trials by recorded state.
 
-    The counts also carry the attempt directory of each trial the phase's winner stands on and
-    the results that reran an interrupted trial, so the summary names them from the same read. Reporting never fails a run whose result is
-    already decided, so a ledger that cannot be read back here costs the summary its counts for
-    the phase and nothing else.
-
-    :param ledger_ops.ValidatedLedger ledger: The run's ledger, memory-backed or journal-backed.
+    :param ledger_ops.ValidatedLedger ledger: The run's ledger.
     :param Experiment experiment: Config whose bounds judge the measured trials.
     :param Phase phase: The phase that just ended.
     :param str study_name: The study the phase ran in.
-    :param str generation_id: This run's generation, which its own trials carry.
-    :param Winner winner: The phase's winner, whose trials' directories the counts carry.
+    :param str generation_id: This run's generation.
+    :param Winner winner: The phase's winner.
     :return PhaseCounts | None: The counts, or ``None`` when the phase's trials cannot be read.
     """
     try:
@@ -703,27 +610,19 @@ def _run_experiment_inner(
 ) -> dict[str, Winner]:
     """Execute the phase sequence under the caller's locks and signal handlers.
 
-    A live run that launched no trial claims its generation and publishes unless the validated
-    publication holds the same winners under a config that matches the current one.
-
     :param Experiment experiment: Parsed experiment config.
     :param str | None from_phase: Resume point whose earlier winners are loaded from disk.
-    :param ledger_ops.ClaimedLedger | None ledger: Claimed ledger, or None for read-only
-        command and trial-count previews.
-    :param generation_ops.InvocationGeneration | None generation: The invocation's
-        unclaimed generation, or None for a dry run.
-    :param dict[str, Winner] | None preloaded_winners: Validated skipped-phase winners captured
-        before generation commit.
-    :param float | None run_deadline: Monotonic deadline including preflight and stale cleanup.
-    :param PublicationHook | None publication_hook: Optional required publication sidecar.
-    :param DeliveryTally | None tracking: The run's MLflow delivery, for the pass after its first
-        target check, or ``None`` for a dry run or a run without MLflow.
+    :param ledger_ops.ClaimedLedger | None ledger: Claimed ledger, or None for a dry run.
+    :param generation_ops.InvocationGeneration | None generation: Unclaimed generation, or None.
+    :param dict[str, Winner] | None preloaded_winners: Validated winners of skipped phases.
+    :param float | None run_deadline: Monotonic deadline for the whole run.
+    :param PublicationHook | None publication_hook: Optional publication sidecar.
+    :param DeliveryTally | None tracking: The run's MLflow delivery tally, if any.
     :return dict[str, Winner]: Phase winners, or dry-run placeholders and replayed winners.
     :raises TimeoutError: The run deadline expired before a phase started.
     :raises PublicationAccessError: A recorded dry-run publication is inaccessible.
     :raises PublicationIntegrityError: A recorded dry-run publication fails validation.
-    :raises PhaseSweepError: Dry-run inspection found a launch refusal; see
-        :func:`phasesweep.engine.preview._preview_ledger`.
+    :raises PhaseSweepError: Dry-run inspection found a launch refusal.
     """
     dry_run = ledger is None
     skip_until = from_phase is not None
@@ -745,7 +644,6 @@ def _run_experiment_inner(
                 "another operation is active. Counts below assume a restart from this "
                 "snapshot. In-flight trials can still finish without a rerun."
             )
-        # A tree this PhaseSweep cannot use refuses before the preview, as a launch would.
         recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
         for _phase, lines in experiment_disclosures(experiment):
             for warning, line in lines:
@@ -775,7 +673,6 @@ def _run_experiment_inner(
         ):
             report.info(skipped_line(experiment, phase, "no published or required winner"))
             continue
-        # Resolve current parents before validating skipped winners or running the phase.
         inherited = {p: winners[p] for p in phase.inherits}
 
         if skip_until and phase.name != from_phase:
@@ -839,7 +736,6 @@ def _run_experiment_inner(
     generation_id = generation.claim()
     summary_path = path_ops._generation_summary_path(experiment, generation_id)
     summary_path.parent.mkdir(parents=True, exist_ok=True)
-    # Freeze artifact hashes and result labels together for generation-consistent reads.
     summary = {
         "schema_version": GENERATION_SUMMARY_SCHEMA_VERSION,
         "experiment": experiment.experiment,
