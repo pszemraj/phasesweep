@@ -79,58 +79,6 @@ log = logging.getLogger(__name__)
 report = logging.getLogger(REPORT_LOGGER)
 
 
-def _deliver(
-    experiment: Experiment,
-    path: Path,
-    environment: Mapping[str, str],
-    *,
-    worker_generation: str | None,
-    newest: Mapping[str, _Shown] | None,
-    deadline: float | None,
-) -> None:
-    """Upload one saved record's projection and mark the record delivered.
-
-    :param Experiment experiment: Configured target.
-    :param Path path: Pending delivery record.
-    :param Mapping[str, str] environment: Composed credentials and transport.
-    :param str | None worker_generation: Generation the upload worker registers under, or
-        ``None`` for the record's own.
-    :param Mapping[str, _Shown] | None newest: Newest reading per attempt, or ``None`` for one
-        live trial's record.
-    :param float | None deadline: Absolute run deadline the upload is cut at.
-    :raises ProcessCleanupUncertainError: The upload worker's cleanup is uncertain.
-    :raises OSError: The upload or the record's update failed.
-    :raises ValueError: The record is malformed, or the upload failed.
-    :raises RuntimeError: The upload failed.
-    """
-    delivery = _read_delivery(path)
-    if delivery.delivered:
-        return
-    attempt_id = delivery.binding.get("attempt_id")
-    reading = newest.get(attempt_id) if newest is not None and isinstance(attempt_id, str) else None
-    action: PublishAction = {
-        "action": "publish",
-        "name": path.stem,
-        "binding": delivery.binding,
-        "projection": delivery.projection,
-        "finish": delivery.finish,
-        "historical": False,
-    }
-    if reading is not None and reading.generation_id != delivery.generation_id:
-        if path.stem.startswith("attempt-") and reading.content == _content(
-            delivery.projection, delivery.finish
-        ):
-            # One pending upload covers both readings. Apply the newest winner verdict.
-            action["current_winner"] = reading.winner
-        else:
-            action["historical"] = True
-    call_tracking(
-        experiment, worker_generation or delivery.generation_id, action, environment, deadline
-    )
-    # The record keeps its original reading for retries and history.
-    write_record(path, {**delivery.record, "state": "delivered"})
-
-
 class _Delivery(NamedTuple):
     """The fields of a delivery record that sending and counting read, each checked."""
 
@@ -200,7 +148,7 @@ def _send(
     newest: Mapping[str, _Shown] | None = None,
     deadline: float | None = None,
 ) -> None:
-    """Send records in order until a request gets no answer or a shutdown starts.
+    """Upload pending records in order, marking each delivered, until a request gets no answer or a shutdown starts.
 
     :param Experiment experiment: Configured target.
     :param list[Path] paths: Delivery records, in sending order.
@@ -210,7 +158,8 @@ def _send(
     :param DeliveryTally tally: The delivery this pass belongs to.
     :param Collection[Path] counted: Records whose delivery adds to ``tally.delivered``,
         defaults to none.
-    :param Mapping[str, _Shown] | None newest: Newest reading per attempt, defaults to None.
+    :param Mapping[str, _Shown] | None newest: Newest reading per attempt, or ``None`` for one
+        live trial's record, defaults to None.
     :param float | None deadline: Absolute run deadline every upload is cut at, defaults to None.
     :raises ProcessCleanupUncertainError: An upload worker's cleanup is uncertain.
     """
@@ -218,14 +167,39 @@ def _send(
         if not tally.sending:
             break
         try:
-            _deliver(
-                experiment,
-                path,
-                environment,
-                worker_generation=worker_generation,
-                newest=newest,
-                deadline=deadline,
-            )
+            delivery = _read_delivery(path)
+            if not delivery.delivered:
+                attempt_id = delivery.binding.get("attempt_id")
+                reading = (
+                    newest.get(attempt_id)
+                    if newest is not None and isinstance(attempt_id, str)
+                    else None
+                )
+                action: PublishAction = {
+                    "action": "publish",
+                    "name": path.stem,
+                    "binding": delivery.binding,
+                    "projection": delivery.projection,
+                    "finish": delivery.finish,
+                    "historical": False,
+                }
+                if reading is not None and reading.generation_id != delivery.generation_id:
+                    if path.stem.startswith("attempt-") and reading.content == _content(
+                        delivery.projection, delivery.finish
+                    ):
+                        # One pending upload covers both readings. Apply the newest winner verdict.
+                        action["current_winner"] = reading.winner
+                    else:
+                        action["historical"] = True
+                call_tracking(
+                    experiment,
+                    worker_generation or delivery.generation_id,
+                    action,
+                    environment,
+                    deadline,
+                )
+                # The record keeps its original reading for retries and history.
+                write_record(path, {**delivery.record, "state": "delivered"})
         except ProcessCleanupUncertainError:
             raise
         except (OSError, ValueError, RuntimeError) as exc:  # every gave_no_answer error included

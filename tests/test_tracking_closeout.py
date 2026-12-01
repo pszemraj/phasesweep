@@ -541,7 +541,7 @@ def test_each_delivery_pass_sends_earlier_records_first_and_stops_at_the_first_u
 
     close = publication.deliver_closeout
     deliver_pass = publication.deliver_ended_generations
-    deliver = publication._deliver
+    call = publication.call_tracking
 
     def closeout(*args: object, **kwargs: object) -> None:
         closing.append(True)
@@ -556,16 +556,25 @@ def test_each_delivery_pass_sends_earlier_records_first_and_stops_at_the_first_u
         finally:
             delivering.clear()
 
-    def recording(experiment: Experiment, path: Path, *args: object, **kwargs: object) -> None:
-        if delivering:
-            sent[-1].append((path.parent.parent.name, path.stem))
-        deliver(experiment, path, *args, **kwargs)
+    read_delivery = publication._read_delivery
+    read: list[Path] = []
+
+    def reading(path: Path) -> object:
+        read.append(path)
+        return read_delivery(path)
+
+    def recording(experiment, generation_id, action, *args, **kwargs):
+        # A record is sent right after it is read.
+        if delivering and action["action"] == "publish":
+            sent[-1].append((read[-1].parent.parent.name, read[-1].stem))
+        return call(experiment, generation_id, action, *args, **kwargs)
 
     monkeypatch.setattr(session, "request_operation", failing)
     monkeypatch.setattr(worker, "request_operation", failing)
     monkeypatch.setattr(publication, "deliver_closeout", closeout)
     monkeypatch.setattr(publication, "deliver_ended_generations", delivery_pass)
-    monkeypatch.setattr(publication, "_deliver", recording)
+    monkeypatch.setattr(publication, "_read_delivery", reading)
+    monkeypatch.setattr(publication, "call_tracking", recording)
     lost = RuntimeError("trainer host lost")
     if ending == "failed":
         run_phase = run_module._run_phase
@@ -1553,14 +1562,14 @@ def test_a_run_killed_before_delivering_a_recovered_outcome_leaves_it_for_sync(
                 lambda *args, **kwargs: (_ for _ in ()).throw(RunnerKilled()),
             )
         else:
-            deliver = publication._deliver
+            call = publication.call_tracking
 
-            def killed_at_send(experiment, path, environment, **kwargs):
-                if path.stem == f"attempt-{attempt}":
+            def killed_at_send(experiment, generation_id, action, *args, **kwargs):
+                if action["action"] == "publish" and action["name"] == f"attempt-{attempt}":
                     raise RunnerKilled()
-                return deliver(experiment, path, environment, **kwargs)
+                return call(experiment, generation_id, action, *args, **kwargs)
 
-            patch.setattr(publication, "_deliver", killed_at_send)
+            patch.setattr(publication, "call_tracking", killed_at_send)
         with pytest.raises(RunnerKilled):
             run_experiment(experiment)
     [recovered] = [

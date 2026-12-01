@@ -1273,12 +1273,16 @@ def test_sync_leaves_superseded_publication_unresolved_when_its_record_cannot_be
     config["phases"][0].update(n_trials=1, gpu_policy="none", sampler={"type": "random", "seed": 1})
     experiment = Experiment.model_validate(config)
 
-    def offline(*args: object, **kwargs: object) -> None:
-        raise OSError("tracker offline")
+    call = publication.call_tracking
+
+    def offline(experiment, generation_id, action, *args, **kwargs):
+        if action["action"] == "publish":
+            raise OSError("tracker offline")
+        return call(experiment, generation_id, action, *args, **kwargs)
 
     with monkeypatch.context() as without_mirror:
         without_mirror.setattr(publication, "deliver_closeout", lambda *args, **kwargs: None)
-        without_mirror.setattr(publication, "_deliver", offline)
+        without_mirror.setattr(publication, "call_tracking", offline)
         run_experiment(experiment, generation_id="older")
     with monkeypatch.context() as older_left_for_sync:
         # The newer run's closeout would otherwise deliver the older generation's records.

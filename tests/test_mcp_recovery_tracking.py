@@ -513,23 +513,23 @@ def test_a_recover_run_killed_before_its_uploads_end_is_settled_by_one_more_pass
     """
     run = _killed_run(tmp_path, monkeypatch, **_STAGINGS[staging])
     run.uploads.clear()
-    deliver = publication._deliver
+    call = publication.call_tracking
 
     def dies(*args: object, **kwargs: object) -> None:
         raise RunnerKilled()
 
     def dies_before_summary(
-        experiment: Experiment, path: Path, environment: dict[str, str], **kwargs: object
-    ) -> None:
-        if path.stem == "generation":
+        experiment: Experiment, generation_id: str, action: Mapping[str, object], *args, **kwargs
+    ) -> JsonObject:
+        if action["action"] == "publish" and action["name"] == "generation":
             raise RunnerKilled()
-        deliver(experiment, path, environment, **kwargs)
+        return call(experiment, generation_id, action, *args, **kwargs)
 
     with monkeypatch.context() as patch:
         if killed_at == "after-cleanup-record":
             patch.setattr("phasesweep.mcp.recovery._finish_result_recovery", dies)
         elif killed_at == "between-uploads":
-            patch.setattr(publication, "_deliver", dies_before_summary)
+            patch.setattr(publication, "call_tracking", dies_before_summary)
         else:
             patch.setattr("phasesweep.mcp.recovery.write_status_file", dies)
         with pytest.raises(RunnerKilled):
