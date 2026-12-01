@@ -1,9 +1,4 @@
-"""The console half of a run's logging: the report and its warnings on stderr, nothing else.
-
-``run.log`` receives every record with its logger name and level. The console receives only what a
-person needs while the sweep runs, drawn for the terminal, with no traceback and no logger name.
-A dry run adds the package's INFO records, which are its launch contract.
-"""
+"""The console half of a run's logging: the report and its warnings on stderr."""
 
 from __future__ import annotations
 
@@ -30,22 +25,13 @@ _PACKAGE_LOGGER = "phasesweep"
 class ConsoleHandler(logging.Handler):
     """Print a run's report lines and its warnings on stderr, and drop every other record.
 
-    A record from the report logger prints as the time and its text, any later line indented
-    under the first. A record at WARNING or above from any other logger prints as
-    ``warning:`` or ``error:`` and its message, wrapped to the terminal with a hanging indent.
-    Neither shows a traceback. A dry run is the launch contract, so there an INFO record from
-    any ``phasesweep`` logger also prints, as the time and its text like a report line; a flush-left
-    line wider than the terminal wraps under its first, and an indented one stays whole. Each
-    record is one write under the handler's lock, so lines from parallel trials never
-    interleave inside a record. The stream, its width and its colour decision are read at each
-    emit, so a swapped ``sys.stderr`` is honoured.
+    Each record is one write under the handler's lock, so parallel trials never interleave lines.
     """
 
     def __init__(self, *, dry_run: bool = False) -> None:
         """Choose whether INFO records of the package print too.
 
-        :param bool dry_run: Print INFO records from every ``phasesweep`` logger, not only the
-            report logger's.
+        :param bool dry_run: Also print INFO records from every ``phasesweep`` logger.
         """
         super().__init__()
         self._dry_run = dry_run
