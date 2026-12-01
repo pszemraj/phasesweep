@@ -1,4 +1,4 @@
-"""Supervised public-client operations for native MLflow tracking."""
+"""Run one PhaseSweep MLflow request: read the JSON request file, write the JSON response file."""
 
 from __future__ import annotations
 
@@ -83,20 +83,11 @@ class OperationRejectedError(RuntimeError):
 
 
 class OperationUnavailableError(OperationRejectedError):
-    """The tracker gave no answer: it was unreachable, refused access, or lacked its SDK.
-
-    No request reached a server that acted on it, so it is a rejection to every caller;
-    an evidence read additionally learns nothing about its run.
-    """
+    """The tracker gave no answer: it was unreachable, refused access, or lacked its SDK."""
 
 
 class ObjectiveMissingError(ValueError):
-    """A finished bound run, managed or trainer-owned, lacks the configured objective metric.
-
-    The trainer logged the objective under another key, into another run, or not at all, and
-    the trial's earlier runs hold no point the objective selects. Only a managed run's reader
-    adds advice on logging into the supplied run.
-    """
+    """A finished run and its trial's earlier runs hold no point the objective selects."""
 
 
 class _SdkExperiment(Protocol):
@@ -461,10 +452,7 @@ def _resolve(client: _SdkClient, settings: MlflowTarget) -> str:
 def _without_sdk_replay() -> Iterator[None]:
     """Disable the SDK's HTTP retries for one non-idempotent request.
 
-    A timed-out POST can have succeeded, so the caller reconciles by identity
-    instead of replaying it. Idempotent reads keep SDK retries.
-    Databricks targets go through the Databricks SDK, whose own retry layer
-    this setting does not reach.
+    Databricks targets go through the Databricks SDK, whose own retries this does not reach.
 
     :return Iterator[None]: Scope in which the SDK sends each request once.
     """
@@ -547,9 +535,6 @@ def _creation_identity(client: _SdkClient, request: CreateRequest | FindRequest)
 def _create(client: _SdkClient, request: CreateRequest) -> RunBinding:
     """Find or create the run carrying an exact identity, without SDK creation retries.
 
-    Unconfirmed creation failures and failed verification of a newly created
-    run report an unknown outcome rather than replaying the request.
-
     :param _SdkClient client: Public MLflow client in the supervised worker.
     :param CreateRequest request: Trusted target and identity.
     :raises ValueError: The configured experiment or matching run contradicts the identity,
@@ -592,10 +577,7 @@ def _create(client: _SdkClient, request: CreateRequest) -> RunBinding:
 
 
 def _find(client: _SdkClient, request: FindRequest) -> FindResult:
-    """Poll for an identity's existing run without creating one.
-
-    Always search once, then poll until just before timeout_at to report absence
-    before the parent deadline stops the worker.
+    """Poll for an identity's existing run until just before ``timeout_at``, never creating one.
 
     :param _SdkClient client: Public MLflow client in the supervised worker.
     :param FindRequest request: Trusted target, identity, and polling bound.
@@ -692,34 +674,22 @@ def _metric_records(client: _SdkClient, run_id: str, key: str) -> list[Mapping[s
 
 
 def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
-    """Fetch finished evidence, sharing complete histories across selectors.
+    """Wait for the bound run to finish, then capture its evidence merged over earlier runs.
 
-    A managed run may carry the failed outcome PhaseSweep delivered after successful training.
-    Its history can still answer a corrected reader. Finished runs fail immediately when required evidence is missing.
-    Unfinished runs are polled until just before ``timeout_at``. Each metric's history is the bound
-    run's merged over the earlier runs of the trial's resumed attempts, whatever their
-    status, so a rerun whose trainer skipped finished training and logged nothing is read from
-    them. A gate's param or tag the bound run lacks can come from the newest earlier run that
-    logged it. A run that lacks the objective left nothing to score when its trainer logged
-    other metrics, since it then ran without reporting the objective, or when the merged
-    history holds no selected point either. A trainer-owned rerun that bound no run is read
-    from its trial's earlier runs alone, the newest one holding trainer metrics standing in as
-    the bound run whatever its status: the rerun's exit 0 says the trial's training is complete, and the selected point
-    must still exist in those runs.
+    Each metric's history is the bound run's merged over the trial's earlier runs; a
+    trainer-owned rerun that bound no run is read from those runs alone, the newest one with
+    trainer metrics standing in as the bound run.
 
     :param _SdkClient client: Public MLflow client in the supervised worker.
-    :param CaptureRequest request: Trusted target, bound run or ``None``, the trial's earlier
-        runs oldest first, and shared query.
-    :raises ObjectiveMissingError: The finished run omitted the objective and either logged
-        other trainer metrics or has no earlier observation the objective can select, or a rerun
-        that bound no run finds no selected point in its trial's earlier runs.
-    :raises ValueError: The run or an earlier run no longer matches its binding, the run ended
-        FAILED or KILLED independently of delivery, restarted during capture, or finished without a required metric,
-        param or tag (the message names it and the keys the run has) or without a metric's
-        history.
+    :param CaptureRequest request: Target, bound run or ``None``, earlier runs oldest first, and
+        query.
+    :raises ObjectiveMissingError: No run of the trial holds a point the objective selects, or
+        the run's trainer logged metrics but not the objective.
+    :raises ValueError: A run no longer matches its binding, ended FAILED or KILLED on its own,
+        restarted during capture, or lacks a required metric, param, tag or history.
     :raises TimeoutError: The run is still not finished when ``timeout_seconds`` runs out.
-    :return JsonObject: The capture with the ID of the run whose history supplied the objective.
-        The reader stores that ID in the objective's source.
+    :return JsonObject: The capture, plus ``objective_run_id`` naming the run whose history
+        supplied the objective.
     """
     from phasesweep.evidence.mlflow import merge_histories, observation_id, select_observation
     from phasesweep.evidence.models import MlflowExtractor, MlflowRequiredGate
@@ -879,17 +849,10 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
 
 
 def _publish(client: _SdkClient, request: PublishRequest) -> JsonObject:
-    """Upload a retained projection and apply its managed run's terminal outcome.
+    """Upload a saved projection to its run and apply a managed run's terminal status.
 
-    The retained outcome takes precedence over the status left by the trainer. An accepted
-    reading finishes a run PhaseSweep had delivered FAILED or KILLED. A run the trainer itself
-    ended unsuccessfully is never finished. An accepted reading drops earlier outcome tags
-    for either ownership mode. An attempt
-    record that does not name its run a winner drops the winner tag an earlier reading set.
-    Projection-specific artifact names keep winner uploads distinct from trial summaries.
-    Historical uploads preserve metric points and generation-specific winner tags. The shared
-    artifacts, tags and status belong to the newest reading, even when an older upload retries.
-    An upload shared by equivalent attempts takes the newest reading's winner verdict.
+    A historical upload sends only metric points and generation winner tags; a run the
+    trainer ended unsuccessfully is never finished.
 
     :param _SdkClient client: Public MLflow client in the supervised worker.
     :param PublishRequest request: Trusted target, bound run, and projection.
@@ -1067,11 +1030,7 @@ class _Arguments(argparse.Namespace):
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run an internal request without leaking SDK error details.
-
-    A missing SDK or dependency, a refused connection, a request with no response, and a
-    server error other than a verdict on the experiment, run or value report ``unavailable``;
-    other failures, a run that ended FAILED or KILLED and missing evidence report ``error``.
+    """Run one request and write its response without the SDK's error text, which may hold secrets.
 
     :param list[str] | None argv: Private request/response paths.
     :return int: Zero after a structured response, 130 on interruption.
