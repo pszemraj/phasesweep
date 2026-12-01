@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import asdict, replace
 from typing import Annotated, Literal
 
@@ -141,22 +141,6 @@ class StatusSnapshot(_SnapshotModel):
 
     result_phase_plan: list[str]
     """Phase plan the represented generation published under."""
-
-
-def status_snapshot(status: EngineStatus) -> StatusSnapshot:
-    """Project an engine status read onto the model frozen reads and redaction share.
-
-    Engine-only keys (the experiment label, the operator-only publication error and the
-    mutable tracking counts) have no snapshot field and are dropped.
-
-    :param EngineStatus status: Path-free status from :func:`phasesweep.engine.read.read_status`
-        or :func:`phasesweep.engine.read.read_result`.
-    :raises ValidationError: The read does not fit the strict snapshot model.
-    :return StatusSnapshot: Validated status.
-    """
-    return StatusSnapshot.model_validate(
-        {key: value for key, value in status.items() if key in StatusSnapshot.model_fields}
-    )
 
 
 class WinnerSourceSnapshot(_SnapshotModel):
@@ -439,51 +423,6 @@ def _engine_winner_view(
     return with_winner_advisories(experiment, view, config_matches=True, ledger=ledger)
 
 
-def winner_snapshot(view: PhaseWinnerView) -> WinnerSnapshot:
-    """Project a winner view onto the model frozen reads and redaction share.
-
-    The execution identity comes from the source trial: a view's own ``generation_id``
-    names the generation that represents it, which differs for a reselected earlier trial.
-
-    :param PhaseWinnerView view: Live read view, or an engine winner's view from
-        :func:`_engine_winner_view`.
-    :raises RuntimeError: The view carries no source provenance or no confound verdicts.
-    :raises ValidationError: The view does not fit the strict snapshot model.
-    :return WinnerSnapshot: Validated path-free winner.
-    """
-    source = view.source
-    if source is None:
-        raise RuntimeError("Current-format winner is missing source provenance.")
-    if view.confound is None:
-        raise RuntimeError("Current-format winner is missing confound verdicts.")
-    return WinnerSnapshot(
-        phase=view.phase,
-        trial_number=view.trial_number,
-        metric=view.metric,
-        params=dict(view.params),
-        gates_passed=view.gates_passed,
-        incomplete=view.incomplete,
-        generation_id=source.generation_id,
-        attempt_id=source.attempt_id,
-        source=WinnerSourceSnapshot.model_validate(asdict(source)),
-        confound=ConfoundSummary.model_validate(view.confound),
-        observed=dict(view.observed),
-        repeats=None if view.repeats is None else RepeatsSpread.model_validate(view.repeats),
-        cost_advisory=view.cost_advisory,
-        cost_advisory_status=view.cost_advisory_status,
-        tie_groups=(
-            None
-            if view.tie_groups is None
-            else [TieGroupSnapshot.model_validate(group) for group in view.tie_groups]
-        ),
-        edge_advisory=view.edge_advisory,
-        edge_advisory_status=view.edge_advisory_status,
-        interrupted_reruns=view.reruns.reruns,
-        interrupted_reruns_earlier_attempt=view.reruns.earlier_attempt,
-        winner_interrupted_rerun=view.reruns.winner,
-    )
-
-
 class RunResultSnapshot(_SnapshotModel):
     """Terminal status and winners frozen for one MCP run id."""
 
@@ -492,6 +431,73 @@ class RunResultSnapshot(_SnapshotModel):
     winners: list[WinnerSnapshot]
     represented_config_fingerprint: str | None = None
     """Represented config's semantic fingerprint, captured using the run's working directory."""
+
+
+def run_result_snapshot(
+    status: EngineStatus,
+    views: Iterable[PhaseWinnerView],
+    *,
+    represented_config_fingerprint: str | None,
+) -> RunResultSnapshot:
+    """Project an engine status and winner views onto the result snapshot model.
+
+    Engine-only status keys are dropped, and each winner takes its execution identity from
+    its source trial, which differs from the view's own generation for a reselected trial.
+
+    :param EngineStatus status: Path-free status from :func:`phasesweep.engine.read.read_status`
+        or :func:`phasesweep.engine.read.read_result`.
+    :param Iterable[PhaseWinnerView] views: Winner views of the represented generation.
+    :param str | None represented_config_fingerprint: Semantic fingerprint of the config
+        that produced the result, or ``None`` when unknown.
+    :raises RuntimeError: A view carries no source provenance or no confound verdicts.
+    :raises ValidationError: The read does not fit the strict snapshot model.
+    :return RunResultSnapshot: Validated path-free result.
+    """
+    winners: list[WinnerSnapshot] = []
+    for view in views:
+        source = view.source
+        if source is None:
+            raise RuntimeError("Current-format winner is missing source provenance.")
+        if view.confound is None:
+            raise RuntimeError("Current-format winner is missing confound verdicts.")
+        winners.append(
+            WinnerSnapshot(
+                phase=view.phase,
+                trial_number=view.trial_number,
+                metric=view.metric,
+                params=dict(view.params),
+                gates_passed=view.gates_passed,
+                incomplete=view.incomplete,
+                generation_id=source.generation_id,
+                attempt_id=source.attempt_id,
+                source=WinnerSourceSnapshot.model_validate(asdict(source)),
+                confound=ConfoundSummary.model_validate(view.confound),
+                observed=dict(view.observed),
+                repeats=(
+                    None if view.repeats is None else RepeatsSpread.model_validate(view.repeats)
+                ),
+                cost_advisory=view.cost_advisory,
+                cost_advisory_status=view.cost_advisory_status,
+                tie_groups=(
+                    None
+                    if view.tie_groups is None
+                    else [TieGroupSnapshot.model_validate(group) for group in view.tie_groups]
+                ),
+                edge_advisory=view.edge_advisory,
+                edge_advisory_status=view.edge_advisory_status,
+                interrupted_reruns=view.reruns.reruns,
+                interrupted_reruns_earlier_attempt=view.reruns.earlier_attempt,
+                winner_interrupted_rerun=view.reruns.winner,
+            )
+        )
+    return RunResultSnapshot(
+        schema_version=RESULT_SNAPSHOT_SCHEMA_VERSION,
+        status=StatusSnapshot.model_validate(
+            {key: value for key, value in status.items() if key in StatusSnapshot.model_fields}
+        ),
+        winners=winners,
+        represented_config_fingerprint=represented_config_fingerprint,
+    )
 
 
 def capture_pre_generation_result_snapshot(experiment: Experiment) -> RunResultSnapshot:
@@ -589,19 +595,14 @@ def capture_result_snapshot(
         status, winner_views = read_result(experiment, generation_id=generation_id, ledger=ledger)
     if not generation_claimed:
         status["represented_generation_id"] = None
-    snapshot = RunResultSnapshot(
-        schema_version=RESULT_SNAPSHOT_SCHEMA_VERSION,
-        status=status_snapshot(status),
-        winners=[winner_snapshot(view) for view in winner_views],
-        represented_config_fingerprint=(
-            _experiment_semantic_fingerprint(
-                experiment, phase_count=len(status["result_phase_plan"])
-            )
-            if status["published_config_matches_current"] is True
-            else None
-        ),
+    fingerprint = (
+        _experiment_semantic_fingerprint(experiment, phase_count=len(status["result_phase_plan"]))
+        if status["published_config_matches_current"] is True
+        else None
     )
-    return dump_json(snapshot)
+    return dump_json(
+        run_result_snapshot(status, winner_views, represented_config_fingerprint=fingerprint)
+    )
 
 
 def mark_result_snapshot_published(

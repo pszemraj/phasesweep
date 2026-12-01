@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Literal, NamedTuple
 
 from phasesweep.config.models import Experiment
 from phasesweep.config.reference import (
@@ -90,7 +90,6 @@ from phasesweep.mcp.registry import (
     CatalogCheckEntry,
     RegisteredExperiment,
     Registry,
-    VisibleParamsPolicy,
     without_launch,
 )
 from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH, cleanup_uncertain_payload, operator_failure
@@ -113,12 +112,11 @@ from phasesweep.mcp.snapshots import (
     WinnerSnapshot,
     capture_pre_generation_result_snapshot,
     parse_result_snapshot,
-    status_snapshot,
-    winner_snapshot,
+    run_result_snapshot,
 )
 from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN, TOOL_LAUNCH_RUN
 from phasesweep.runtime.files import ensure_private_dir, open_private_text
-from phasesweep.runtime.json import JsonObject, JsonValue, json_text
+from phasesweep.runtime.json import JsonObject, JsonValue, json_object, json_text
 from phasesweep.runtime.process import fd_ready
 from phasesweep.runtime.reaper import (
     kill_stale_group,
@@ -298,41 +296,37 @@ def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int 
     return max(0, round((ended - started).total_seconds()))
 
 
-_AwaitFacts = tuple[str, bool, tuple[tuple[str, bool, tuple[tuple[str, int], ...]], ...]]
-"""Run state, recovery requirement, and each phase's winner presence and trial counts."""
+def _await_facts(result: JsonObject) -> tuple[JsonObject, JsonValue, frozenset[str]]:
+    """Reduce a status payload to the facts await_run compares between reads.
 
-
-def _await_snapshot(run: JsonObject, status: StatusSnapshot) -> _AwaitFacts:
-    """Reduce a status read to the comparable facts await_run watches.
-
-    :param JsonObject run: Run state from :meth:`PhaseSweepMCP._run_payload`, whose
-        ``state`` is always a string and ``recovery_required`` a boolean.
-    :param StatusSnapshot status: Live or frozen status of the run.
-    :raises ValueError: ``state`` is not a string, which ``_run_payload`` never writes.
-    :return _AwaitFacts: Hashable snapshot of run state, recovery requirement,
-        and per-phase winner presence and dense trial-state counts.
+    :param JsonObject result: Payload from :meth:`PhaseSweepMCP.status`.
+    :raises ValueError: The payload has no run object or phase list.
+    :return tuple[JsonObject, JsonValue, frozenset[str]]: The run state, the phases, and
+        the names of the phases that have a winner.
     """
-    return (
-        json_text(run, "state"),
-        run["recovery_required"] is True,
-        tuple(
-            (phase.phase, phase.winner_present, tuple(sorted(phase.trials.items())))
-            for phase in status.phases
-        ),
+    phases = result["phases"]
+    if not isinstance(phases, list):
+        raise ValueError("status payload has no phase list")
+    won = frozenset(
+        json_text(phase, "phase")
+        for phase in map(json_object, phases)
+        if phase["winner_present"] is True
     )
+    return json_object(result["run"]), phases, won
 
 
-def _phase_gained_winner(baseline: _AwaitFacts, snapshot: _AwaitFacts) -> bool:
-    """Return whether any phase gained a winner between two await snapshots.
+class _RunRead(NamedTuple):
+    """One run's resolved handle and the status and winners read for it."""
 
-    :param _AwaitFacts baseline: Snapshot taken when the wait began.
-    :param _AwaitFacts snapshot: Snapshot from the latest recheck.
-    :return bool: ``True`` when a phase's winner artifact appeared mid-wait.
-    """
-    had_winner = {phase: winner for phase, winner, _counts in baseline[2]}
-    return any(
-        winner and not had_winner.get(phase, False) for phase, winner, _counts in snapshot[2]
-    )
+    handle: RunHandle
+    view: RunnerView
+    entry: RegisteredExperiment | None
+    """The run's catalog entry, or ``None`` once it is no longer served."""
+    experiment: Experiment | None
+    """The run's own config snapshot, when the read loaded it."""
+    status: StatusSnapshot
+    winners: Sequence[WinnerSnapshot]
+    source: ResultSource
 
 
 @dataclass(frozen=True)
@@ -456,18 +450,6 @@ class PhaseSweepMCP:
                 )
             self._reload_refusal = refusal
             return registry, refusal
-
-    def _serving_registry(self) -> Registry:
-        """Return the registry read tools serve after the edit check.
-
-        Read helpers that run later in the same call read ``self._registry`` again;
-        any registry swapped in meanwhile passed the same validation and keeps the
-        same state directory, so they see a newer valid catalog, never a partial one.
-
-        :return Registry: Current registry, or the last valid one after a refused reload.
-        """
-        registry, _refusal = self._refresh_registry()
-        return registry
 
     def _catalog_status(self) -> JsonObject:
         """Describe whether this response uses a catalog whose reload was refused.
@@ -655,7 +637,7 @@ class PhaseSweepMCP:
         """
         # Only the id and the run store are needed, so an entry that failed to load still answers.
         with contextlib.suppress(CatalogEntryInvalidError):
-            self._serving_registry().get(experiment_id)
+            self._refresh_registry()[0].get(experiment_id)
         handle = self._runs.latest_run_for(experiment_id)
         run = self._run_payload(handle) if handle is not None else None
         return {
@@ -712,21 +694,46 @@ class PhaseSweepMCP:
         }
 
     def status(self, run_id: str) -> JsonObject:
-        """Per-phase trial counts and winner presence plus the run process state.
-
-        Reads are always scoped to one persisted ``run_id``. A live run reads
-        its immutable configuration snapshot against current local storage;
-        a terminal run reads its frozen result snapshot.
+        """Return one run's per-phase progress, winner presence and process state.
 
         :param str run_id: Detached run id returned by ``launch`` or ``latest_run``.
         :return JsonObject: Path-free status payload for the agent.
         """
-        # Config drift and visibility below compare against the reread catalog.
-        self._serving_registry()
-        target_id, status, run, handle, result_source, delivery = self._read_status_target(
-            run_id=run_id
+        read = self._read_result(run_id)
+        handle = read.handle
+        # Derived after the result read, so cleanup and recovery state are at least as new.
+        run = self._run_payload(
+            handle,
+            read.view,
+            force_snapshot_unavailable=read.source == "terminal_snapshot_unavailable",
+            publication_integrity=read.status.publication_integrity,
         )
-        return self._status_result(target_id, status, run, handle, result_source, delivery)
+        experiment = read.experiment
+        if experiment is None:
+            try:
+                experiment = self._load_run_experiment(handle)
+            except RunSnapshotUnavailableError:
+                experiment = None
+        delivery: dict[str, int] | None = None
+        if experiment is not None and experiment.mlflow is not None:
+            from phasesweep.tracking.publication import delivery_counts
+
+            live = (
+                handle.run_id
+                if run["state"] == "running" and not run["recovery_required"]
+                else None
+            )
+            delivery = delivery_counts(experiment, handle.run_id, shared=True, live=live)._asdict()
+        result = status_payload(
+            handle.experiment_id,
+            read.status,
+            run,
+            tracking_delivery=delivery,
+            result_source=read.source,
+            elapsed_seconds=_run_elapsed_seconds(self._runs, handle, json_text(run, "state")),
+        )
+        result["catalog_status"] = self._catalog_status()
+        return result
 
     async def await_run(
         self,
@@ -750,24 +757,20 @@ class PhaseSweepMCP:
             AWAIT_MAX_TIMEOUT_SECONDS, max(AWAIT_MIN_TIMEOUT_SECONDS, int(timeout_seconds))
         )
         deadline = time.monotonic() + timeout
-        await asyncio.to_thread(self._serving_registry)
-        baseline: _AwaitFacts | None = None
-        read_seconds = 0.0
+        baseline: tuple[JsonObject, JsonValue, frozenset[str]] | None = None
         while True:
             read_started = time.monotonic()
-            target_id, status, run, handle, result_source, delivery = await asyncio.to_thread(
-                self._read_status_target,
-                run_id=run_id,
-            )
+            result = await asyncio.to_thread(self.status, run_id)
             read_seconds = time.monotonic() - read_started
-            snapshot = _await_snapshot(run, status)
+            facts = _await_facts(result)
             if baseline is None:
-                baseline = snapshot
+                baseline = facts
+            run = facts[0]
             if run["recovery_required"]:
                 reason = "recovery_required"
             elif run["state"] in ("succeeded", "failed", "cancelled"):
                 reason = "terminal"
-            elif _phase_gained_winner(baseline, snapshot):
+            elif facts[2] - baseline[2]:
                 reason = "phase_completed"
             elif time.monotonic() >= deadline:
                 reason = "timeout"
@@ -782,41 +785,9 @@ class PhaseSweepMCP:
                 await asyncio.sleep(min(AWAIT_RECHECK_SECONDS, remaining_before_next_read))
                 continue
             break
-        result = self._status_result(target_id, status, run, handle, result_source, delivery)
-        result["changed"] = snapshot != baseline
+        result["changed"] = facts != baseline
         result["reason"] = reason
         return result
-
-    def _read_status_target(
-        self,
-        *,
-        run_id: str,
-    ) -> tuple[
-        str,
-        StatusSnapshot,
-        JsonObject,
-        RunHandle,
-        ResultSource,
-        dict[str, int] | None,
-    ]:
-        """Resolve one run-specific status read to its current or frozen status.
-
-        :param str run_id: Persisted run id for the read.
-        :return tuple: Target id, status, run state, handle, result provenance and the
-            run's MLflow delivery counts.
-        """
-        target_id, experiment, status, _winners, handle, view, result_source = (
-            self._read_result_target(run_id)
-        )
-        # Refresh cleanup and recovery state after result acquisition.
-        run = self._run_payload(
-            handle,
-            view,
-            force_snapshot_unavailable=result_source == "terminal_snapshot_unavailable",
-            publication_integrity=status.publication_integrity,
-        )
-        delivery = self._tracking_delivery(handle, experiment, run)
-        return target_id, status, run, handle, result_source, delivery
 
     def _require_run_handle(self, run_id: str) -> RunHandle:
         """Load the exact run or explain why its persisted handle is unavailable.
@@ -833,217 +804,84 @@ class PhaseSweepMCP:
             raise UnknownRunError(run_id)
         return handle
 
-    def _read_result_target(
-        self, run_id: str
-    ) -> tuple[
-        str,
-        Experiment | None,
-        StatusSnapshot,
-        Sequence[WinnerSnapshot],
-        RunHandle,
-        RunnerView,
-        ResultSource,
-    ]:
-        """Read one run's status and winners from the same live or frozen result.
+    def _read_result(self, run_id: str) -> _RunRead:
+        """Read one run's status and winners from its frozen snapshot or one live study read.
 
-        :param str run_id: Persisted run whose immutable configuration selects the read.
+        :param str run_id: Persisted run id.
         :raises UnknownRunError: The run id has no persisted records.
         :raises UnreadableRunRecordError: The run has no readable handle.
-        :return tuple: Target, configuration, status, winners, handle, runner view and source.
+        :raises RunSnapshotUnavailableError: The read needs the run's config snapshot and it
+            is unusable.
+        :raises RunPersistentStateUnavailableError: The live study read failed.
+        :return _RunRead: The read, with winners withheld when publication is not usable.
         """
+        self._refresh_registry()
         handle = self._require_run_handle(run_id)
-        target_id = handle.experiment_id
         view = self._runs.runner_view(handle)
-        # Complete result snapshots are self-contained; only live reads and
-        # unavailable-result placeholders need the sibling configuration.
+        try:
+            entry: RegisteredExperiment | None = self._registry.get(handle.experiment_id)
+        except UnknownExperimentError:
+            entry = None
+        comparison = entry.experiment if entry is not None else None
         experiment: Experiment | None = None
-        result_source: ResultSource = "frozen_run_snapshot"
+        source: ResultSource
         try:
             snapshot = self._terminal_result_snapshot(handle, view)
+            source = "frozen_run_snapshot" if snapshot is not None else "current_shared_study"
         except RunResultSnapshotUnavailableError:
-            # The placeholder keeps the outcome and actionable failure; phase counts stay unknown.
-            experiment = self._load_run_experiment(handle)
-            snapshot = capture_pre_generation_result_snapshot(experiment)
-            result_source = "terminal_snapshot_unavailable"
-        winners: Sequence[WinnerSnapshot]
+            snapshot, source = None, "terminal_snapshot_unavailable"
         if snapshot is None:
             experiment = self._load_run_experiment(handle)
-            status, winners = self._live_result(target_id, experiment, handle)
-            result_source = "current_shared_study"
-            # A live read may span the runner's final snapshot write. Once
-            # durable, the frozen status and winners replace that live view together.
-            try:
-                snapshot = self._terminal_result_snapshot(handle, view)
-                stopped = snapshot is None and (
-                    self._runs.observe(handle, view=view).recovery_required
-                    or not self._runs.runner_may_be_alive(handle, view=view)
-                )
-            except RunResultSnapshotUnavailableError:
-                stopped = True
-            if snapshot is not None:
-                result_source = "frozen_run_snapshot"
-            elif stopped:
-                # No frozen result is available after the runner stopped or cleanup became
-                # uncertain, and nothing keeps the shared study this run's: discard the live view.
+            if source == "current_shared_study":
+                try:
+                    live_status, views = read_result(
+                        experiment, generation_id=handle.run_id, comparison_experiment=comparison
+                    )
+                except (
+                    ArtifactRootConflictError,
+                    StudySchemaMismatchError,
+                    StudyStorageUnavailableError,
+                    WinnerIntegrityError,
+                ) as exc:
+                    log.info("persistent state read failed for run=%s: %s", handle.run_id, exc)
+                    raise RunPersistentStateUnavailableError(handle.run_id) from None
+                # A live read may span the runner's final snapshot write; a durable one wins.
+                try:
+                    snapshot = self._terminal_result_snapshot(handle, view)
+                    stopped = snapshot is None and (
+                        self._runs.observe(handle, view=view).recovery_required
+                        or not self._runs.runner_may_be_alive(handle, view=view)
+                    )
+                except RunResultSnapshotUnavailableError:
+                    stopped = True
+                if snapshot is not None:
+                    source = "frozen_run_snapshot"
+                elif stopped:
+                    # Nothing keeps the shared study this run's once its runner stopped.
+                    source = "terminal_snapshot_unavailable"
+                else:
+                    if comparison is None:
+                        live_status["published_config_matches_current"] = None
+                    snapshot = run_result_snapshot(
+                        live_status, views, represented_config_fingerprint=None
+                    )
+            if snapshot is None:
                 snapshot = capture_pre_generation_result_snapshot(experiment)
-                result_source = "terminal_snapshot_unavailable"
-        if snapshot is not None:
-            status = self._snapshot_status_payload(target_id, snapshot, result_source=result_source)
-            winners = snapshot.winners
-        if status.publication_integrity in {"failed", "permission_denied", "unknown"}:
-            winners = []
-        return target_id, experiment, status, winners, handle, view, result_source
-
-    def _tracking_delivery(
-        self, handle: RunHandle, experiment: Experiment | None, run: JsonObject
-    ) -> dict[str, int] | None:
-        """Count this run's MLflow creations and records, and an older pending upload it shares.
-
-        Delivery records are mutable, so only status reads them; frozen result
-        reads never depend on them. A terminal read loads the run's config
-        snapshot just for this and reports no counts when it is unavailable.
-
-        :param RunHandle handle: Run whose generation owns the records.
-        :param Experiment | None experiment: Launch config, when already loaded.
-        :param JsonObject run: The run's state; a live run saves its own summary run's record.
-        :return dict[str, int] | None: Pending records, unconfirmed creations and delivered
-            counts, or ``None`` when the run uses no MLflow or its config is unavailable.
-        """
-        if experiment is None:
-            try:
-                experiment = self._load_run_experiment(handle)
-            except RunSnapshotUnavailableError:
-                return None
-        if experiment.mlflow is None:
-            return None
-        from phasesweep.tracking.publication import delivery_counts
-
-        live = handle.run_id if run["state"] == "running" and not run["recovery_required"] else None
-        return delivery_counts(experiment, handle.run_id, shared=True, live=live)._asdict()
-
-    def _catalog_comparison_experiment(self, experiment_id: str) -> Experiment | None:
-        """Return the config a future catalog launch would execute, if available.
-
-        :param str experiment_id: Catalog id associated with a current or frozen read.
-        :return Experiment | None: Current catalog config, or ``None`` after removal.
-        """
-        try:
-            return self._registry.get(experiment_id).experiment
-        except UnknownExperimentError:
-            return None
-
-    def _live_result(
-        self,
-        experiment_id: str,
-        experiment: Experiment,
-        handle: RunHandle,
-    ) -> tuple[StatusSnapshot, list[WinnerSnapshot]]:
-        """Read run-pinned generation status and winners using the saved run config.
-
-        After decataloging, that config still locates artifacts but cannot establish current
-        catalog drift; leave the drift verdict unknown.
-
-        :param str experiment_id: Catalog id associated with the read target.
-        :param Experiment experiment: Live run snapshot config.
-        :param RunHandle handle: Live run pinning the represented generation.
-        :return tuple[StatusSnapshot, list[WinnerSnapshot]]: Live status and the represented
-            generation's winners, projected onto the models frozen reads use.
-        """
-        comparison = self._catalog_comparison_experiment(experiment_id)
-        try:
-            status, winners = read_result(
-                experiment,
-                generation_id=handle.run_id,
-                comparison_experiment=comparison,
+        status = snapshot.status
+        if source != "current_shared_study":
+            matches = (
+                _recorded_config_matches(
+                    comparison,
+                    snapshot.represented_config_fingerprint,
+                    phase_count=len(status.result_phase_plan),
+                )
+                if comparison is not None and source == "frozen_run_snapshot"
+                else None
             )
-        except (
-            ArtifactRootConflictError,
-            StudySchemaMismatchError,
-            StudyStorageUnavailableError,
-            WinnerIntegrityError,
-        ) as exc:
-            self._raise_persistent_read_error(handle, exc)
-        if comparison is None:
-            status["published_config_matches_current"] = None
-        return status_snapshot(status), [winner_snapshot(winner) for winner in winners]
-
-    @staticmethod
-    def _raise_persistent_read_error(
-        handle: RunHandle,
-        exc: ArtifactRootConflictError
-        | StudySchemaMismatchError
-        | StudyStorageUnavailableError
-        | WinnerIntegrityError,
-    ) -> NoReturn:
-        """Replace a path-bearing live-study read failure with a safe tool error.
-
-        :param RunHandle handle: Run whose immutable config selected the failed state.
-        :param ArtifactRootConflictError | StudySchemaMismatchError | StudyStorageUnavailableError | WinnerIntegrityError exc: Explicit persistent-state failure to redact.
-        :raises RunPersistentStateUnavailableError: Always, without storage details.
-        """
-        log.info("persistent state read failed for run=%s: %s", handle.run_id, exc)
-        raise RunPersistentStateUnavailableError(handle.run_id) from None
-
-    def _snapshot_status_payload(
-        self,
-        experiment_id: str,
-        snapshot: RunResultSnapshot,
-        *,
-        result_source: ResultSource,
-    ) -> StatusSnapshot:
-        """Return frozen result facts with only config drift recomputed from the current catalog.
-
-        Publication pointers and integrity remain frozen; reads require no mutable result artifacts.
-
-        :param str experiment_id: Catalog id associated with the run.
-        :param RunResultSnapshot snapshot: Validated frozen result snapshot.
-        :param ResultSource result_source: Snapshot provenance, including the
-            unavailable placeholder case.
-        :return StatusSnapshot: Frozen status with a current config-drift verdict.
-        """
-        comparison = self._catalog_comparison_experiment(experiment_id)
-        matches = (
-            _recorded_config_matches(
-                comparison,
-                snapshot.represented_config_fingerprint,
-                phase_count=len(snapshot.status.result_phase_plan),
-            )
-            if comparison is not None and result_source != "terminal_snapshot_unavailable"
-            else None
-        )
-        return snapshot.status.model_copy(update={"published_config_matches_current": matches})
-
-    def _status_result(
-        self,
-        target_id: str,
-        status: StatusSnapshot,
-        run: JsonObject,
-        handle: RunHandle,
-        result_source: ResultSource,
-        tracking_delivery: dict[str, int] | None,
-    ) -> JsonObject:
-        """Build the common path-free response for status and await_run.
-
-        :param str target_id: Experiment id represented by ``status``.
-        :param StatusSnapshot status: Live or frozen status.
-        :param JsonObject run: Derived detached-run state from :meth:`_run_payload`.
-        :param RunHandle handle: Already-resolved detached-run handle.
-        :param ResultSource result_source: Current shared state or frozen run snapshot.
-        :param dict[str, int] | None tracking_delivery: The run's MLflow delivery counts, or
-            ``None`` without MLflow.
-        :return JsonObject: Agent-safe status response.
-        """
-        elapsed_seconds = _run_elapsed_seconds(self._runs, handle, json_text(run, "state"))
-        result = status_payload(
-            target_id,
-            status,
-            run,
-            tracking_delivery=tracking_delivery,
-            result_source=result_source,
-            elapsed_seconds=elapsed_seconds,
-        )
-        result["catalog_status"] = self._catalog_status()
-        return result
+            status = status.model_copy(update={"published_config_matches_current": matches})
+        usable = status.publication_integrity not in {"failed", "permission_denied", "unknown"}
+        winners = snapshot.winners if usable else []
+        return _RunRead(handle, view, entry, experiment, status, winners, source)
 
     def _load_run_experiment(self, handle: RunHandle) -> Experiment:
         """Load the exact config snapshot pinned by the run handle.
@@ -1068,53 +906,37 @@ class PhaseSweepMCP:
         :param str run_id: Detached run id whose snapshot should be read.
         :return JsonObject: Path-free winners payload for the agent.
         """
-        # Config drift and visibility below compare against the reread catalog.
-        self._serving_registry()
-        target_id, _experiment, status, winner_views, handle, view, result_source = (
-            self._read_result_target(run_id)
-        )
-        publication_integrity = status.publication_integrity
-        visible_params = self._effective_visible_params(target_id, handle)
+        read = self._read_result(run_id)
+        status = read.status
         result = winners_payload(
-            target_id,
-            winner_views,
+            read.handle.experiment_id,
+            read.winners,
             metric=status.metric,
             declared_phases=list(status.result_phase_plan),
-            result_source=result_source,
-            publication_integrity=publication_integrity,
+            result_source=read.source,
+            publication_integrity=status.publication_integrity,
             current_generation_id=status.current_generation_id,
             run_id=run_id,
             represented_generation_id=status.represented_generation_id,
-            visible_params=visible_params,
+            visible_params=(
+                "none"
+                if read.entry is None
+                else intersect_visible_params(
+                    read.handle.visible_params_at_launch, read.entry.visible_params
+                )
+            ),
             result_context=status.result_context,
             published_config_matches_current=status.published_config_matches_current,
         )
         result["failure"] = response_failure(
             self._runs,
-            handle,
-            view=view,
-            force_snapshot_unavailable=result_source == "terminal_snapshot_unavailable",
-            publication_integrity=publication_integrity,
+            read.handle,
+            view=read.view,
+            force_snapshot_unavailable=read.source == "terminal_snapshot_unavailable",
+            publication_integrity=status.publication_integrity,
         )
         result["catalog_status"] = self._catalog_status()
         return result
-
-    def _effective_visible_params(
-        self,
-        experiment_id: str,
-        handle: RunHandle,
-    ) -> VisibleParamsPolicy:
-        """Resolve current or launch/current-intersected winner visibility.
-
-        :param str experiment_id: Catalog id associated with the represented results.
-        :param RunHandle handle: MCP run whose generation is represented.
-        :return VisibleParamsPolicy: Effective sampled-parameter visibility.
-        """
-        try:
-            current_policy = self._registry.get(experiment_id).visible_params
-        except UnknownExperimentError:
-            return "none"
-        return intersect_visible_params(handle.visible_params_at_launch, current_policy)
 
     def _terminal_result_snapshot(
         self, handle: RunHandle, view: RunnerView
@@ -1371,7 +1193,7 @@ class PhaseSweepMCP:
         try:
             # Permission below follows the reread catalog, or the last valid one after a
             # refused reread, so a catalog typo cannot leave a live run unstoppable.
-            self._serving_registry()
+            self._refresh_registry()
             handle = self._require_run_handle(run_id)
             resolved = {"experiment_id": handle.experiment_id, "run_id": run_id}
             if not self._cancel_allowed(handle):

@@ -126,7 +126,7 @@ def winners_payload(
 
     :param str experiment_id: Catalog id whose winners are being returned.
     :param Sequence[WinnerSnapshot] views: Live winners projected by
-        :func:`phasesweep.mcp.snapshots.winner_snapshot`, or the frozen ones.
+        :func:`phasesweep.mcp.snapshots.run_result_snapshot`, or the frozen ones.
     :param MetricSnapshot metric: Optimization metric and objective-evidence
         kind the represented generation recorded.
     :param list[str] declared_phases: Phase plan the represented generation
@@ -257,7 +257,7 @@ def status_payload(
 
     :param str experiment_id: Catalog id whose status is being returned.
     :param StatusSnapshot status: Live status projected by
-        :func:`phasesweep.mcp.snapshots.status_snapshot`, or the frozen one.
+        :func:`phasesweep.mcp.snapshots.run_result_snapshot`, or the frozen one.
     :param JsonObject run: Path-free detached-run state.
     :param Mapping[str, int] | None tracking_delivery: This run's MLflow delivery counts,
         or ``None`` when it uses no MLflow or its config is unavailable.

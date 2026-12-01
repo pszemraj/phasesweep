@@ -17,6 +17,7 @@ import pytest
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.reference import reference_notes
+from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.generation import (
     _write_generation_state,
 )
@@ -27,7 +28,7 @@ from phasesweep.engine.paths import (
     _generation_winner_path,
     _last_successful_generation_path,
 )
-from phasesweep.engine.read import read_result
+from phasesweep.engine.read import EngineStatus, PhaseWinnerView, read_result
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
@@ -40,7 +41,6 @@ from phasesweep.mcp.errors import (
     RunSnapshotUnavailableError,
     UnknownRunError,
 )
-from phasesweep.mcp.redaction import ResultSource
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runner import FailurePayload, cleanup_uncertain_payload
 from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus
@@ -51,8 +51,6 @@ from phasesweep.mcp.server import (
 )
 from phasesweep.mcp.snapshots import (
     RunResultSnapshot,
-    StatusSnapshot,
-    WinnerSnapshot,
     capture_result_snapshot,
 )
 from phasesweep.mcp.tools import PhaseSweepMCP
@@ -484,22 +482,19 @@ def test_mcp_winners_hide_unusable_frozen_publications_before_and_after_live_rea
     # the snapshot that replaced that temporary live view.
     write_run_status(store, **{**unusable, "result_snapshot_state": "pending"})
     monkeypatch.setattr(store, "runner_may_be_alive", lambda _handle, **_view: True)
-    original_live_result = app._live_result
     finalized = False
 
     def finalize_during_live_read(
-        experiment_id: str,
-        experiment: Experiment,
-        saved: RunHandle,
-    ) -> tuple[StatusSnapshot, list[WinnerSnapshot]]:
+        experiment: Experiment, **kwargs: object
+    ) -> tuple[EngineStatus, list[PhaseWinnerView]]:
         nonlocal finalized
-        result = original_live_result(experiment_id, experiment, saved)
+        result = read_result(experiment, **kwargs)
         assert not finalized
         finalized = True
         write_run_status(store, **unusable)
         return result
 
-    monkeypatch.setattr(app, "_live_result", finalize_during_live_read)
+    monkeypatch.setattr("phasesweep.mcp.tools.read_result", finalize_during_live_read)
     completed_during_read = app.winners(run_id=run_id)
 
     assert finalized
@@ -1069,14 +1064,13 @@ def test_run_scoped_live_read_uses_snapshot_completed_during_read(
     monkeypatch.setattr(
         "phasesweep.mcp.runs.is_same_live_process", lambda _pid, _starttime: runner_live
     )
-    original_live = app._live_result
     finalized = False
 
     def finish_during_live_read(
-        experiment_id: str, experiment: Experiment, saved: RunHandle
-    ) -> tuple[StatusSnapshot, list[WinnerSnapshot]]:
+        experiment: Experiment, **kwargs: object
+    ) -> tuple[EngineStatus, list[PhaseWinnerView]]:
         nonlocal finalized, runner_live
-        result = original_live(experiment_id, experiment, saved)
+        result = read_result(experiment, **kwargs)
         if not finalized:
             finalized = True
             if transition == "complete":
@@ -1085,7 +1079,7 @@ def test_run_scoped_live_read_uses_snapshot_completed_during_read(
                 runner_live = False
         return result
 
-    monkeypatch.setattr(app, "_live_result", finish_during_live_read)
+    monkeypatch.setattr("phasesweep.mcp.tools.read_result", finish_during_live_read)
     monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
 
     lock = (
@@ -1138,22 +1132,21 @@ def test_run_scoped_status_refreshes_cleanup_added_after_frozen_snapshot(
     """A frozen result can coexist with cleanup uncertainty added during the read."""
     app, _registry, store, handle, complete = published_run
     run_id = handle.run_id
-    original_status_payload = app._snapshot_status_payload
     marked = False
 
-    def reserve_after_snapshot_payload(
-        experiment_id: str, snapshot: RunResultSnapshot, *, result_source: ResultSource
-    ) -> StatusSnapshot:
+    def reserve_after_drift_check(
+        experiment: Experiment, fingerprint: str | None, *, phase_count: int
+    ) -> bool | None:
         nonlocal marked
-        status = original_status_payload(experiment_id, snapshot, result_source=result_source)
+        matches = _recorded_config_matches(experiment, fingerprint, phase_count=phase_count)
         if not marked:
             assert store.observe(handle).state == "succeeded"
             marked = True
             write_run_status(store, **{**complete, "cleanup_confirmed": False})
             store.mark_cleanup_uncertain(handle)
-        return status
+        return matches
 
-    monkeypatch.setattr(app, "_snapshot_status_payload", reserve_after_snapshot_payload)
+    monkeypatch.setattr("phasesweep.mcp.tools._recorded_config_matches", reserve_after_drift_check)
     monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
 
     payload = _read_run_tool(app, read_tool, run_id)

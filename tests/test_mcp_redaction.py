@@ -32,8 +32,7 @@ from phasesweep.mcp.snapshots import (
     ObjectiveEvidenceSnapshot,
     WinnerSnapshot,
     capture_result_snapshot,
-    status_snapshot,
-    winner_snapshot,
+    run_result_snapshot,
 )
 from phasesweep.runtime.json import json_object
 from tests.conftest import (
@@ -66,7 +65,23 @@ def _winner(view: PhaseWinnerView) -> WinnerSnapshot:
         extractor_kind="json",
         persistent=False,
     )
-    return winner_snapshot(replace(view, confound=confound))
+    status = {
+        "current_generation_id": None,
+        "published_generation_id": None,
+        "represented_generation_id": None,
+        "is_published": False,
+        "publication_integrity": "absent",
+        "result_context": "current_config",
+        "published_config_matches_current": None,
+        "result_phase_plan": [],
+        "metric": _METRIC.model_dump(),
+        "phases": [],
+        "summary_present": False,
+    }
+    snapshot = run_result_snapshot(
+        status, [replace(view, confound=confound)], represented_config_fingerprint=None
+    )
+    return snapshot.winners[0]
 
 
 def _winners_payload(
@@ -505,7 +520,7 @@ def test_trial_failure_reasons_and_their_stderr_quote_never_reach_status_or_snap
         status,
         status_payload(
             "srv",
-            status_snapshot(status),
+            run_result_snapshot(status, [], represented_config_fingerprint=None).status,
             {"run_id": "run-1"},
             tracking_delivery=None,
             result_source="current_shared_study",

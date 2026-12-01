@@ -177,11 +177,11 @@ def _journal_experiment(tmp_path: Path, *, published: bool) -> tuple[Experiment,
 def _status_phases(experiment: Experiment, status: EngineStatus) -> list[JsonObject]:
     """Return the first phase of every status surface a journal read feeds."""
     from phasesweep.mcp.redaction import status_payload
-    from phasesweep.mcp.snapshots import status_snapshot
+    from phasesweep.mcp.snapshots import run_result_snapshot
 
     mcp_status = status_payload(
         "exp",
-        status_snapshot(status),
+        run_result_snapshot(status, [], represented_config_fingerprint=None).status,
         {"run_id": "mcp-run"},
         tracking_delivery=None,
         result_source="current_shared_study",
@@ -447,7 +447,7 @@ def test_published_status_distinguishes_absent_history_from_read_failure(
     """The same status flags select the same remedy whatever damaged the ledger."""
     from phasesweep.errors import ProcessCleanupUncertainError
     from phasesweep.mcp.redaction import status_payload
-    from phasesweep.mcp.snapshots import capture_result_snapshot, status_snapshot
+    from phasesweep.mcp.snapshots import capture_result_snapshot, run_result_snapshot
 
     experiment = make_experiment(
         workdir=tmp_path / "runs",
@@ -485,7 +485,7 @@ def test_published_status_distinguishes_absent_history_from_read_failure(
     cli_status = experiment_status(experiment)
     mcp_status = status_payload(
         experiment_id="t",
-        status=status_snapshot(status),
+        status=run_result_snapshot(status, [], represented_config_fingerprint=None).status,
         run={"run_id": "mcp-run"},
         tracking_delivery=None,
         result_source="current_shared_study",
