@@ -41,8 +41,8 @@ from phasesweep.mcp.errors import (
     RunSnapshotUnavailableError,
     UnknownRunError,
 )
+from phasesweep.mcp.failures import FailurePayload, cleanup_uncertain_payload
 from phasesweep.mcp.registry import Registry
-from phasesweep.mcp.runner import FailurePayload, cleanup_uncertain_payload
 from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus
 from phasesweep.mcp.server import (
     AwaitRunResult,

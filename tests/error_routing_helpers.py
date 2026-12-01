@@ -21,7 +21,8 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _register_active_attempt
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
-from phasesweep.mcp import runner as mcp_runner
+from phasesweep.mcp import failures as mcp_failures
+from phasesweep.mcp.errors import run_log_reference
 from tests.conftest import invoke_cli_boundary
 from tests.ledger_fixtures import Materialized, materialize
 
@@ -137,7 +138,7 @@ def assert_routes_declared_action(
         assert rendered.count(error.remediation) == 1
         assert error.remediation not in str(error)
         assert error.remediation not in caplog.text
-        failure = mcp_runner._terminal_failure_payload(
+        failure = mcp_failures.terminal_failure_payload(
             error, run_id="r0", stage="execution", cleanup_confirmed=True
         )
         if isinstance(error, ProcessCleanupUncertainError):
@@ -148,7 +149,7 @@ def assert_routes_declared_action(
             expected = (
                 error.remediation
                 if error.action is OperatorAction.RETRY
-                else f"Ask the operator: {error.remediation} {mcp_runner._run_log_details('r0')}"
+                else f"Ask the operator: {error.remediation} Details: {run_log_reference('r0')}."
             )
             assert failure["remediation"] == expected
         if case.id.startswith("live_abort_with_"):
@@ -218,7 +219,7 @@ def assert_runner_payload_follows_routing(errors: Iterable[PhaseSweepError]) -> 
     :param Iterable[PhaseSweepError] errors: Errors whose routed action the payload must follow.
     """
     for error in errors:
-        failure = mcp_runner._terminal_failure_payload(
+        failure = mcp_failures.terminal_failure_payload(
             error, run_id="r0", stage="preflight", cleanup_confirmed=True
         )
         assert_payload_follows(failure, [error.action])

@@ -36,7 +36,7 @@ from phasesweep.engine.study_policy import (
 )
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
-from phasesweep.mcp import runner as mcp_runner
+from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
@@ -204,7 +204,7 @@ def test_evidence_pending_preview_routes_to_resume(
     )
     assert "correct the experiment configuration" not in _operational_error_text(error)
     assert _operational_error_text(error).count(advice) == 1
-    failure = mcp_runner._terminal_failure_payload(
+    failure = mcp_failures.terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
     assert failure["remediation"].startswith(f"Ask the operator: {advice} ")

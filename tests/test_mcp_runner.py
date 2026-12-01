@@ -68,6 +68,7 @@ from phasesweep.errors import (
 )
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.errors import NEW_RUN_RESUMES, ConcurrencyLimitError
+from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore
 from phasesweep.mcp.snapshots import capture_result_snapshot
@@ -282,7 +283,7 @@ def test_continuation_preflight_failures_have_actionable_mcp_categories(
     toward a new experiment name or archiving a healthy study; falling through to
     ``internal_error`` would report a plain misconfiguration as a bug.
     """
-    failure = mcp_runner._terminal_failure_payload(
+    failure = terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
 
@@ -299,7 +300,7 @@ def test_attempt_registry_failure_routes_the_workdir_repair() -> None:
     Only persistent storage keeps the abort this refusal records, so raising
     n_trials is not a step every such raise requires; the message says when.
     """
-    failure = mcp_runner._terminal_failure_payload(
+    failure = terminal_failure_payload(
         ActiveAttemptPersistenceError("attempt registry is unwritable"),
         run_id="r0",
         stage="execution",
@@ -965,7 +966,9 @@ def test_cleanup_uncertainty_outer_failure_controls_a_cancelled_cause() -> None:
         ),
     )
 
-    failure = mcp_runner._cleanup_failure_payload(shutdown, run_id="r0", cause_stage="execution")
+    failure = terminal_failure_payload(
+        shutdown, run_id="r0", stage="execution", cleanup_confirmed=False
+    )
 
     assert failure["code"] == "cleanup_uncertain"
     assert failure["actor"] == "operator"
@@ -1746,7 +1749,7 @@ def test_runner_persists_spawned_handle_for_restart_recovery(
 @pytest.mark.parametrize(
     ("reader", "match"),
     [
-        pytest.param("read_proc_starttime", "start time is unavailable", id="proc_starttime"),
+        pytest.param("read_proc_starttime", "start time unavailable", id="proc_starttime"),
         pytest.param("read_boot_id", "boot id", id="boot_id"),
     ],
 )

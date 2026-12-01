@@ -29,9 +29,9 @@ from phasesweep.engine.state import TrialStateName, WinnerSourceKind
 from phasesweep.mcp import MCP_EXTRA_INSTALL_COMMAND, agent_prompt_text
 from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger, AuditTransport
 from phasesweep.mcp.errors import CatalogError, McpToolError
+from phasesweep.mcp.failures import FailurePayload
 from phasesweep.mcp.redaction import ResultSource
 from phasesweep.mcp.registry import Registry
-from phasesweep.mcp.runner import FailurePayload
 from phasesweep.mcp.runs import RunState, RunStore
 from phasesweep.mcp.snapshots import (
     ConfoundSummary,

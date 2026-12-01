@@ -71,7 +71,12 @@ from phasesweep.mcp.errors import (
     relaunch_step,
     runner_stop_step,
 )
-from phasesweep.mcp.failures import response_failure, run_failure_payload
+from phasesweep.mcp.failures import (
+    cleanup_uncertain_payload,
+    diagnose,
+    failure_payload,
+    response_failure,
+)
 from phasesweep.mcp.redaction import (
     ResultSource,
     intersect_visible_params,
@@ -84,7 +89,7 @@ from phasesweep.mcp.registry import (
     Registry,
     without_launch,
 )
-from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH, cleanup_uncertain_payload, operator_failure
+from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH
 from phasesweep.mcp.runs import (
     LAUNCH_ACK_BYTE,
     LAUNCH_READY_BYTE,
@@ -1072,9 +1077,9 @@ class PhaseSweepMCP:
                             view.visibility != "observable"
                             or not self._runs.runner_may_be_alive(handle, view=view)
                         ):
-                            failure = run_failure_payload(
+                            failure = diagnose(
                                 self._runs, handle, view=view, observation=observation
-                            )
+                            ).failure
                             if failure is not None:
                                 if observation.terminal_status is None:
                                     self._runs.mark_cleanup_uncertain(handle, failure=failure)
@@ -1125,9 +1130,9 @@ class PhaseSweepMCP:
                     after = observation.state
                     recovery_required = observation.recovery_required
                     if not confirmed:
-                        failure = run_failure_payload(
+                        failure = diagnose(
                             self._runs, handle, view=view, observation=observation
-                        )
+                        ).failure
                         if failure is None:
                             failure = cleanup_uncertain_payload([], run_id=handle.run_id)
                             if self._runs.runner_may_be_alive(handle, view=view):
@@ -1264,7 +1269,7 @@ class PhaseSweepMCP:
                     "ended_at": utc_now_iso(),
                     "result_snapshot_state": "failed",
                     "result_snapshot_error": "LaunchDidNotProduceSnapshot",
-                    "failure": operator_failure(
+                    "failure": failure_payload(
                         "internal_error",
                         "preflight",
                         "Ask the operator to inspect the PhaseSweep server diagnostics "
@@ -1507,7 +1512,7 @@ class PhaseSweepMCP:
         if view.visibility == "observable":
             return runner_stop_step(handle.run_id, handle.pid)
         if observation.recovery_required:
-            failure = run_failure_payload(self._runs, handle, view=view, observation=observation)
+            failure = diagnose(self._runs, handle, view=view, observation=observation).failure
             if failure is not None:
                 return str(failure["remediation"])
         return runner_stop_step(handle.run_id, None)

@@ -88,7 +88,7 @@ from phasesweep.formats import (
     PROCESS_IDENTITY_SCHEMA_VERSION,
     STUDY_SCHEMA_VERSION,
 )
-from phasesweep.mcp import runner as mcp_runner
+from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime import files as runtime_files
 from phasesweep.runtime.files import (
     UnsafeLockPathError,
@@ -349,7 +349,7 @@ def test_trainer_environment_config_refusal_routes_to_fix_config(monkeypatch):
     assert str(excinfo.value) == (
         "W&B evidence requires online logging; remove offline/disabled W&B settings."
     )
-    failure = mcp_runner._terminal_failure_payload(
+    failure = mcp_failures.terminal_failure_payload(
         excinfo.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
     assert (failure["code"], failure["stage"], failure["actor"]) == (
@@ -1524,7 +1524,7 @@ def test_runner_payload_follows_the_routed_steps() -> None:
     errors += [case.raised("boom", action=case.action) for case in CASES]
     assert_runner_payload_follows_routing(errors)
     for primary, recorded, routed in _UNCONFIRMED_CLEANUPS:
-        failure = mcp_runner._terminal_failure_payload(
+        failure = mcp_failures.terminal_failure_payload(
             primary,
             run_id="r0",
             stage="execution",
@@ -1536,7 +1536,7 @@ def test_runner_payload_follows_the_routed_steps() -> None:
         assert "action" not in failure
         assert_payload_follows(failure, routed)
     # A ledger failure with a shared-registry cleanup error composes both repairs, word for word.
-    composed = mcp_runner._terminal_failure_payload(
+    composed = mcp_failures.terminal_failure_payload(
         _LEDGER_LOST,
         run_id="r0",
         stage="execution",

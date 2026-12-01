@@ -54,7 +54,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.trial_dirs import producing_attempts
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.mcp.errors import NEW_RUN_RESUMES, live_runner_step
-from phasesweep.mcp.runner import FailurePayload
+from phasesweep.mcp.failures import failure_payload
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
     RUNNER_STOP_GRACE_SECONDS,
@@ -1114,16 +1114,12 @@ def _finish_result_recovery(
         else:
             terminal_status["returncode"] = 1
             terminal_status["error_class"] = "PublicationNotCommitted"
-            terminal_status["failure"] = FailurePayload(
-                code="publication_not_committed",
-                stage="execution",
-                retryable=True,
-                actor="agent",
-                remediation=(
-                    "Recovery could not confirm this run as the published result; "
-                    f"{NEW_RUN_RESUMES}."
-                ),
-            ).model_dump(mode="json", exclude_none=True)
+            terminal_status["failure"] = failure_payload(
+                "publication_not_committed",
+                "execution",
+                f"Recovery could not confirm this run as the published result; {NEW_RUN_RESUMES}.",
+                agent_retries=True,
+            )
             terminal_status.pop("result_publication_state", None)
             terminal_status.pop("result_publication_generation_id", None)
     if needs.snapshot_finalize_needed:

@@ -1047,7 +1047,7 @@ def test_timeout_remedy_matches_storage_and_budget(
 ) -> None:
     """A deadline names its budget and promises resume only when results persist."""
     from phasesweep.engine.errors import phase_timeout
-    from phasesweep.mcp.runner import _terminal_failure_payload
+    from phasesweep.mcp.failures import terminal_failure_payload
 
     experiment = make_experiment(persistent=tmp_path if persistent else None)
     assert experiment.persistent is persistent
@@ -1058,7 +1058,7 @@ def test_timeout_remedy_matches_storage_and_budget(
     assert f"Raise {key}" in remedy
     assert ("completed trials are kept" in remedy) is persistent
     assert ("storage: null keeps no completed trials" in remedy) is not persistent
-    failure = _terminal_failure_payload(
+    failure = terminal_failure_payload(
         error, run_id="r0", stage="execution", cleanup_confirmed=True
     )
     assert failure["code"] == "timeout"

@@ -35,7 +35,7 @@ from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR, TRIAL_TARGET_
 from phasesweep.engine.study_policy import _validate_trial_target
 from phasesweep.errors import REJUDGE_BOUNDS_STEP
 from phasesweep.evidence.models import LogRegexExtractor
-from phasesweep.mcp import runner as mcp_runner
+from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     assert_advises_target,
@@ -246,7 +246,7 @@ def test_measured_infeasible_fixed_configuration_says_nothing_can_continue(tmp_p
 
 def _failure_code(error: BaseException) -> object:
     """Return the failure code the MCP runner records for ``error``."""
-    return mcp_runner._terminal_failure_payload(
+    return mcp_failures.terminal_failure_payload(
         error, run_id="r0", stage="execution", cleanup_confirmed=True
     )["code"]
 
@@ -356,7 +356,7 @@ def test_fresh_persistent_fixed_configuration_refuses_a_larger_target_before_any
     assert _call_count(calls) == 0
 
     # The MCP runner calls run_experiment, so this is the failure it records for a launch.
-    failure = mcp_runner._terminal_failure_payload(
+    failure = mcp_failures.terminal_failure_payload(
         launched.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
     assert failure["code"] == "trial_target_refused"
