@@ -60,11 +60,11 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.trial_dirs import producing_attempts, reused_checkpoint_warnings
 from phasesweep.errors import (
-    MCP_RECOVER_RUN,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
     operator_step,
+    recover_run_command,
 )
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
 from phasesweep.run_report import duration_text, progress_line, report, run_totals, winner_line
@@ -244,7 +244,7 @@ def run_experiment(
             )
         except StudyStorageUnavailableError as exc:
             unknown = f"Could not check artifact ownership: {exc}"
-            for_mcp = f"for an MCP run, then run {MCP_RECOVER_RUN}"
+            for_mcp = f"for an MCP run, then run {recover_run_command()}"
             if isinstance(exc, IncompleteJournalRecordError):
                 raise ProcessCleanupUncertainError.rewrap(
                     exc, unknown, remediation=f"{operator_step(exc).rstrip('.')}; {for_mcp}."

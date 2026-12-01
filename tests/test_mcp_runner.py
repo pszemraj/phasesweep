@@ -1208,8 +1208,8 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     assert status["failure"]["code"] == "cleanup_uncertain"
     assert status["failure"]["remediation"] == (
         "Ask the operator to restore or repair the storage ledger and access to it, then "
-        f"run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id}` on the "
-        "server host (STATE_DIR is the catalog's `state_dir`), then repeat it with "
+        f"run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id}` (STATE_DIR "
+        "is the MCP catalog's `state_dir`) on the server host, then repeat it with "
         f"`--confirm` before another launch. Details: `logs/{run_id}.log` under the "
         "catalog's `state_dir`."
     )

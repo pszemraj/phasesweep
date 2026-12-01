@@ -43,20 +43,13 @@ CHECK_CATALOG_COMMAND = (
 def recover_run_step(run_id: str, *, outside_sandbox: bool = False) -> str:
     """Return the operator's whole ``recover-run`` step for one run, to follow "ask the operator to".
 
-    The command refuses to run without its state directory and run id, and the agent never
-    sees the state directory's path, so the step names it as the catalog's ``state_dir``.
-
     :param str run_id: Run to recover, or the placeholder ``RUN_ID`` for several.
     :param bool outside_sandbox: The run's processes are in another PID namespace, which only
         a shell outside every sandbox can prove gone.
     :return str: A lower-case clause ending without a full stop.
     """
     where = "on the server host, outside any sandbox" if outside_sandbox else "on the server host"
-    command = recover_run_command(run_id)
-    return (
-        f"run `{command}` {where} (STATE_DIR is the catalog's `state_dir`), then repeat it "
-        "with `--confirm`"
-    )
+    return f"run {recover_run_command(run_id)} {where}, then repeat it with `--confirm`"
 
 
 def run_log_reference(run_id: str) -> str:

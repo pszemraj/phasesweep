@@ -70,21 +70,19 @@ class PhaseSweepError(RuntimeError):
 
 
 def recover_run_command(run_id: str = "RUN_ID") -> str:
-    """Spell the ``phasesweep mcp recover-run`` command with its required options.
+    """Spell the ``phasesweep mcp recover-run`` command in backticks and what its placeholders mean.
 
     :param str run_id: Run to recover, defaults to the placeholder ``RUN_ID``.
-    :return str: The command, with the placeholder ``STATE_DIR``.
+    :return str: The command, then a parenthesis naming ``STATE_DIR`` and any ``RUN_ID``.
     """
-    return command_line("mcp", "recover-run", "--state-dir", "STATE_DIR", "--run-id", run_id)
+    command = command_line("mcp", "recover-run", "--state-dir", "STATE_DIR", "--run-id", run_id)
+    run = ", RUN_ID the run's id" if run_id == "RUN_ID" else ""
+    return f"`{command}` (STATE_DIR is the MCP catalog's `state_dir`{run})"
 
-
-MCP_RECOVER_RUN = (
-    f"`{recover_run_command()}` (STATE_DIR is the MCP catalog's `state_dir`, RUN_ID the run's id)"
-)
 
 RERUN_CLEANUP_RECOVERY = (
     "run `phasesweep run` again with the same config for a CLI run, or for an MCP run "
-    f"{MCP_RECOVER_RUN}"
+    f"{recover_run_command()}"
 )
 
 FRESH_STUDY = "set a new `experiment` name to start a fresh study"

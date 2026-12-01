@@ -1546,7 +1546,7 @@ def test_runner_payload_follows_the_routed_steps() -> None:
     assert composed["remediation"] == (
         "Ask the operator to restore or repair the storage ledger and access to it, and restore "
         "the files and permissions identified in the error, then run `phasesweep mcp "
-        "recover-run --state-dir STATE_DIR --run-id r0` on the server host (STATE_DIR is the "
-        "catalog's `state_dir`), then repeat it with `--confirm` before another launch. "
+        "recover-run --state-dir STATE_DIR --run-id r0` (STATE_DIR is the MCP catalog's "
+        "`state_dir`) on the server host, then repeat it with `--confirm` before another launch. "
         "Details: `logs/r0.log` under the catalog's `state_dir`."
     )

@@ -189,7 +189,7 @@ def test_every_refusal_that_names_recover_run_gives_the_whole_command(
     text = str(refusal)
 
     assert "phasesweep mcp recover-run --state-dir STATE_DIR --run-id " in text
-    assert "STATE_DIR is the catalog's `state_dir`" in text
+    assert "STATE_DIR is the MCP catalog's `state_dir`" in text
     assert BARE_RECOVER_RUN.search(text) is None
 
 
