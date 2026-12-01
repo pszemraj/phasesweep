@@ -8,7 +8,11 @@ from phasesweep import run_experiment
 from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Constraint, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.errors import ResumeWinnerMissingError, StudyFingerprintMismatchError
+from phasesweep.engine.errors import (
+    ResumeBoundsChangedError,
+    ResumeWinnerMissingError,
+    StudyFingerprintMismatchError,
+)
 from phasesweep.engine.read import _read_generation_selection, read_result
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.errors import OperatorAction
@@ -243,6 +247,28 @@ def test_from_phase_names_the_earliest_phase_missing_its_winner(
         "Run with `--from-phase child` so the phase missing its winner runs first."
     )
     assert set(run_experiment(chain, from_phase="child")) == {"parent", "child", "grandchild"}
+
+
+@pytest.mark.integration
+def test_in_memory_bound_change_names_the_skipped_phase_to_run_again(tmp_path: Path) -> None:
+    """In memory the step reruns the refused phase and leaves the unrelated first phase alone."""
+    first = _chained_experiment(tmp_path / "runs").model_copy(update={"storage": None})
+    run_experiment(first.model_copy(update={"phases": first.phases[:1]}))
+    lead = Phase(name="lead", n_trials=1, gpu_policy="none")
+    current = first.model_copy(
+        update={
+            "phases": [lead, *first.phases],
+            "metric": first.metric.model_copy(update={"min": 0.1}),
+        }
+    )
+
+    with pytest.raises(ResumeBoundsChangedError) as refused:
+        run_experiment(current, from_phase="child")
+
+    assert refused.value.remediation == (
+        "Run with `--from-phase parent` to run it and the phases after it again."
+    )
+    assert set(run_experiment(current, from_phase="parent")) == {"parent", "child"}
 
 
 def test_cli_from_phase_into_a_workdir_without_results_names_the_fix(

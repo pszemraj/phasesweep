@@ -409,7 +409,7 @@ def test_resume_rejects_incompatible_winner_before_spawn(
         current = current.model_copy(
             update={"metric": current.metric.model_copy(update={"min": 0.1})}
         )
-        message = "launch_run with from_phase='p' to reselect from recorded trials"
+        message = "Call launch_run with from_phase='p' to reselect from the phase's recorded trials"
     write_experiment_config(config, current)
     app, _registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)

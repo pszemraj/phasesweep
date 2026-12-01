@@ -128,6 +128,26 @@ def _published_for_resume(experiment: Experiment) -> ValidatedPublication | None
     return pointer.validated
 
 
+def bounds_restart(experiment: Experiment, phase_name: str) -> tuple[str | None, str]:
+    """Name where to resume after changed bounds refused a skipped winner, and what that does.
+
+    Only a persistent study keeps the trials to reselect from. In memory the phase trains
+    again from :func:`phasesweep.engine.artifacts.resume_start`, which still skips the earlier
+    phases the resume needs no winner of.
+
+    :param Experiment experiment: The experiment being resumed.
+    :param str phase_name: The skipped phase whose winner the changed bounds refused.
+    :return tuple[str | None, str]: The phase to resume from, ``None`` for a run with no resume
+        point, and a clause saying what that run does.
+    """
+    if experiment.persistent:
+        return phase_name, "to reselect from the phase's recorded trials"
+    start = artifact_io.resume_start(experiment, phase_name)
+    if start is None:
+        return None, "to start every phase again"
+    return start, "to run it and the phases after it again"
+
+
 def _accept_skipped_winner(
     experiment: Experiment,
     phase: Phase,
@@ -156,13 +176,15 @@ def _accept_skipped_winner(
     winner = artifact_io._load_winner(experiment, phase, inherited, publication=publication)
     assert publication is not None
     if publication.bounds != selection_bounds(experiment.metric, experiment.constraints):
+        start, purpose = bounds_restart(experiment, phase.name)
+        step = (
+            f"Run without --from-phase {purpose}."
+            if start is None
+            else f"Run with `--from-phase {start}` {purpose}."
+        )
         raise ResumeBoundsChangedError(
             f"Skipped phase {phase.name!r} was selected under different metric or constraint bounds.",
-            remediation=(
-                f"Run with `--from-phase {phase.name}` to reselect from the phase's recorded trials."
-                if experiment.persistent
-                else "Run without --from-phase to start every phase again."
-            ),
+            remediation=step,
         )
     evidence_ops._verify_winner_evidence(experiment, phase, winner)
     return winner

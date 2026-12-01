@@ -47,7 +47,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.read import read_result
-from phasesweep.engine.resume import _preflight_skipped_winners
+from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart
 from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
@@ -1601,18 +1601,9 @@ class PhaseSweepMCP:
                 step = relaunch_step(resume_start(reg.experiment, phase_name), "so it runs first")
                 return ResumeNotReadyError(reg.id, from_phase, phase_name, step=step)
             if isinstance(exc, ResumeBoundsChangedError):
-                return ResumeNotReadyError(
-                    reg.id,
-                    from_phase,
-                    phase_name,
-                    reason=(
-                        "was selected under different metric or constraint bounds. Call "
-                        f"launch_run with from_phase={phase_name!r} to reselect from recorded trials"
-                        if reg.experiment.persistent
-                        else "was selected under different metric or constraint bounds. Call "
-                        "launch_run without from_phase to restart"
-                    ),
-                )
+                step = relaunch_step(*bounds_restart(reg.experiment, phase_name))
+                reason = "was selected under different metric or constraint bounds"
+                return ResumeNotReadyError(reg.id, from_phase, phase_name, reason, step=step)
             if isinstance(
                 exc, (RuntimeError, KeyError, TypeError, ValueError, AttributeError, OSError)
             ):
