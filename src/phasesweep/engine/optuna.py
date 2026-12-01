@@ -981,18 +981,22 @@ GridAxisKind = Literal["int", "float", "categorical"]
 """How a grid axis of choices is registered with Optuna."""
 
 
-def _grid_axis_kind(values: Sequence[object]) -> GridAxisKind:
-    """Say how a grid axis's choices are registered: as an int or float range, or as choices.
+def _grid_axis_kind(param: SearchParam) -> GridAxisKind:
+    """Say how a grid axis registers with Optuna: as an int or float range, or as choices.
 
     Optuna requires a categorical parameter's choices to be identical across a study's trials
     but lets an int or float range change its bounds, so a numeric axis registered as a range
     can gain values in place. Booleans are not numbers here, and an int past Optuna's exact
     float range stays a choice.
 
-    :param Sequence[object] values: The axis's choices.
-    :return GridAxisKind: ``int`` when every choice is an int within +-2^53, ``float`` when
-        every choice is a float, otherwise ``categorical``.
+    :param SearchParam param: A grid axis.
+    :return GridAxisKind: An int or float range's own type; for choices, ``int`` when every
+        choice is an int within +-2^53, ``float`` when every choice is a float, otherwise
+        ``categorical``.
     """
+    if not isinstance(param, CategoricalParam):
+        return param.type
+    values = param.choices
     if all(type(value) is int and abs(value) <= _OPTUNA_EXACT_INT_LIMIT for value in values):
         return "int"
     if all(type(value) is float for value in values):
@@ -1022,7 +1026,7 @@ def _suggest_all(trial: optuna.Trial, phase: Phase) -> JsonObject:
             sampled[name] = recorded[name]
             continue
         if grid and isinstance(param, CategoricalParam):
-            kind = _grid_axis_kind(param.choices)
+            kind = _grid_axis_kind(param)
             # The kind says every choice has that exact type, so each list holds them all.
             if kind == "int":
                 ints = [choice for choice in param.choices if type(choice) is int]

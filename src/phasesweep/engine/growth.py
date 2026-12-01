@@ -87,17 +87,6 @@ def _text(value: object) -> str:
     return json.dumps(value, separators=(",", ":"))
 
 
-def _grid_kind(param: SearchParam) -> str:
-    """Return how a grid axis registers with Optuna.
-
-    :param SearchParam param: A grid axis.
-    :return str: ``int``, ``float`` or ``categorical``.
-    """
-    if isinstance(param, CategoricalParam):
-        return _grid_axis_kind(param.choices)
-    return param.type
-
-
 def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     """Judge a grid axis by its enumerated values.
 
@@ -110,7 +99,7 @@ def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     dropped = tuple(value for value in old_values if value not in new_values)
     if dropped:
         return _GrowthVerdict(dropped=dropped)
-    if "categorical" in (_grid_kind(old), _grid_kind(new)):
+    if "categorical" in (_grid_axis_kind(old), _grid_axis_kind(new)):
         return _GrowthVerdict(
             refusal="holds choices that are not all ints or all floats, which Optuna fixes for "
             "the life of a study",

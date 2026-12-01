@@ -30,12 +30,13 @@ from phasesweep.engine.evidence import (
     _selection_candidate_identity,
     _trial_objective_provenance,
 )
-from phasesweep.engine.growth import STANDALONE_PHASE, _grid_kind
+from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
     _any_objective_unreadable,
     _any_trial_timed_out,
     _draw_positions,
+    _grid_axis_kind,
     _trial_count_state,
     _trial_run_state,
 )
@@ -709,7 +710,7 @@ def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
             f"extend search_space beyond the bound{target} and rerun; {STORAGE_NULL_KEEPS_NOTHING}"
         )
     kept = "; the study keeps its finished trials"
-    if sampler == "grid" and _grid_kind(param) != "categorical":
+    if sampler == "grid" and _grid_axis_kind(param) != "categorical":
         return f"add values beyond the bound to search_space and raise n_trials to cover the enlarged grid{kept}"
     if sampler == "cmaes":
         return "add a seeded random or TPE phase over the wider range, " + STANDALONE_PHASE.format(
