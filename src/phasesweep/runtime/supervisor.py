@@ -1,9 +1,6 @@
 """Block a trial command until the orchestrator commits its process identity.
 
-Run directly under ``python -I -S`` with a minimal pre-ACK environment and stdlib
-imports only. The blocked child becomes the trainer group leader; the guardian
-stays outside that group, adopts the trainer's orphaned descendants where Linux
-allows, and retains GPU leases until cleanup.
+Runs standalone under ``python -I -S``, so it may import only the standard library.
 """
 
 from __future__ import annotations
@@ -75,10 +72,10 @@ def write_lifecycle_record(
     :param str attempt_id: Immutable attempt identity.
     :param str state: Allocated, launching, terminating, or exited lifecycle state.
     :param str | None ended_by: How the attempt ended, ``None`` until that is known.
-    :param int | None return_code: The trainer root's exit code; set only when ``ended_by`` is ``trainer``.
-    :param bool | None cleanup_confirmed: Whether the whole group and every adopted descendant have exited.
-    :param float | None duration_seconds: Time to the root's own exit, or to cleanup after cancellation.
-    :raises OSError: The record could not be durably replaced.
+    :param int | None return_code: The trainer root's exit code, only when ``ended_by`` is trainer.
+    :param bool | None cleanup_confirmed: Whether the whole group and adopted descendants exited.
+    :param float | None duration_seconds: Time to the root's exit, or to cleanup if cancelled.
+    :raises OSError: when the record could not be durably replaced.
     """
     payload = {
         "schema_version": schema_version,
@@ -143,8 +140,7 @@ def _read_launch_payload(ack_fd: int) -> tuple[str, dict[str, str], str | None] 
     """Read the payload :func:`encode_launch_payload` framed from the acknowledgement pipe.
 
     :param int ack_fd: Read end of the acknowledgement pipe.
-    :return tuple[str, dict[str, str], str | None] | None: ``(cmd, env, cwd)``, or ``None``
-        on end-of-file or a malformed frame.
+    :return tuple[str, dict[str, str], str | None] | None: ``(cmd, env, cwd)``, or ``None``.
     """
     header = read_exact(ack_fd, _HEADER_LEN)
     if header is None or not header.isdigit():
@@ -174,9 +170,8 @@ def _read_launch_payload(ack_fd: int) -> tuple[str, dict[str, str], str | None] 
 def has_exited(pid: int, state: str) -> bool:
     """Return whether a process whose ``stat`` reads ``state`` can no longer run.
 
-    A leader that ends with ``pthread_exit`` reads ``Z`` while ``/proc/<pid>/task`` still
-    lists its running threads, so ``Z`` means exited only once that listing holds the
-    leader alone; a missing listing (a vanished process, or macOS) means exited.
+    A leader ending with ``pthread_exit`` reads ``Z`` while its threads still run, so ``Z`` counts
+    only once ``/proc/<pid>/task`` lists the leader alone.
 
     :param int pid: Process whose ``stat`` was read.
     :param str state: Its one-letter state.
@@ -200,8 +195,8 @@ def stat_fields(pid: int) -> list[bytes]:
 
     :param int pid: Process whose ``stat`` is read.
     :return list[bytes]: The whitespace-separated fields after the last ``)``.
-    :raises FileNotFoundError: The process has vanished.
-    :raises OSError: The ``stat`` file cannot be read.
+    :raises FileNotFoundError: when the process has vanished.
+    :raises OSError: when the ``stat`` file cannot be read.
     """
     with open(f"/proc/{pid}/stat", "rb") as stat_file:
         data = stat_file.read()
@@ -211,12 +206,8 @@ def stat_fields(pid: int) -> list[bytes]:
 def group_alive(pgid: int, members: list[int] | None = None) -> bool:
     """Return whether a process group still has a member that can run, or that is unknown.
 
-    Without a readable ``/proc`` only ``killpg(pgid, 0)`` answers, so an existing group counts
-    as alive.
-
     :param int pgid: Process group to probe.
-    :param list[int] | None members: When given, every live or unreadable member's PID is
-        appended here; the verdict is the same either way.
+    :param list[int] | None members: When given, each live or unreadable member's PID is appended.
     :return bool: ``True`` while a live member exists or absence is uncertain.
     """
     try:
@@ -273,10 +264,6 @@ def group_alive(pgid: int, members: list[int] | None = None) -> bool:
 def _children_remain() -> bool:
     """Reap every exited child of this process and return whether any child is left.
 
-    The kernel answers exactly, without procfs or permission checks: ``waitpid`` with
-    ``WNOHANG`` returns ``0`` while some child has not exited and raises
-    ``ChildProcessError`` once there is none.
-
     :return bool: Whether at least one child has not exited.
     """
     while True:
@@ -290,10 +277,6 @@ def _children_remain() -> bool:
 
 def _adopted_children(root: int) -> list[int]:
     """List this process's children other than the trainer root, from procfs.
-
-    The list only names and signals adopted processes; :func:`_children_remain` decides
-    whether any is left. A child the scan misses, such as one adopted during it, is found by
-    the next poll.
 
     :param int root: The trainer root's PID, which the group scan covers.
     :return list[int]: PIDs whose ``stat`` names this process as their parent.
@@ -320,19 +303,12 @@ def _adopted_children(root: int) -> list[int]:
 def _trainer_alive(pgid: int, members: list[int] | None = None, *, adopts: bool) -> bool:
     """Return whether anything the trainer started can still run.
 
-    Without adoption that is the root's group, by :func:`_trainer_group_alive`. A child
-    subreaper also owns every process that left the group: each is its child or a
-    descendant of one, so after the group check :func:`_children_remain` reaps the exited
-    children and says whether one is left. That order is race-free. A group with no live
-    member cannot gain one, and the kernel re-parents a dying process's children to the
-    guardian before that process reads as exited, so nothing leaves the group unseen
-    between the two checks. The children check also runs while the group lives, so an
-    exited child is reaped before it could be named or signalled as a survivor.
+    Check the group first, then the adopted children: a group with no live member cannot gain
+    one, and the kernel re-parents a dying process's children before it reads as exited, so no
+    process leaves the group unseen between the checks.
 
     :param int pgid: Trainer process group, which is also the root's PID.
-    :param list[int] | None members: When given, every live or unreadable group member and,
-        while adopted children remain, each of them is appended here for naming and
-        signalling; the verdict is the same either way.
+    :param list[int] | None members: When given, live group members and adopted children are added.
     :param bool adopts: Whether this process adopts the trainer's orphaned descendants.
     :return bool: ``True`` while something the trainer started may still run.
     """
@@ -348,13 +324,10 @@ def _trainer_alive(pgid: int, members: list[int] | None = None, *, adopts: bool)
 def _describe_members(pids: list[int]) -> str:
     """Name surviving group members for the trial's failure reason.
 
-    Read only the executable's basename because command arguments can contain credentials.
-    A PID alone identifies a process whose executable could not be read. Printable ASCII
-    keeps every character to one byte of the status frame.
+    Only the executable's basename is read, because command arguments can contain credentials.
 
     :param list[int] pids: Live or unreadable members found by :func:`_trainer_alive`.
-    :return str: Up to ``_SURVIVOR_ENTRIES`` entries joined by ``", "``, then ``+N more``
-        for the rest, or ``""`` when ``pids`` is empty.
+    :return str: Up to ``_SURVIVOR_ENTRIES`` entries, then ``+N more``, or ``""`` if empty.
     """
     entries: list[str] = []
     for pid in pids[:_SURVIVOR_ENTRIES]:
@@ -375,10 +348,8 @@ def _describe_members(pids: list[int]) -> str:
 def _signal_members(pgid: int, members: list[int], signum: int, signalled: set[int]) -> None:
     """Send ``signum`` once to the trainer group and to each member's own group.
 
-    A member outside the trainer group, such as a rank its launcher started in a new
-    session, belongs to a group of its own, and signalling that group reaches the rank's
-    children too. The guardian's own group is never signalled: no trainer process can
-    join it, because the root's session is a different one.
+    A member outside the trainer group, such as a rank in its own session, gets its own group
+    signalled so its children are reached. The guardian's own group is never signalled.
 
     :param int pgid: Trainer process group.
     :param list[int] members: Live members found by :func:`_trainer_alive`.
@@ -403,10 +374,8 @@ def _wait_for_group_exit(
     :param int pgid: Group led by the guardian's child, which may already be reaped.
     :param float | None timeout: Maximum seconds to wait, or ``None`` for no deadline.
     :param bool adopts: Whether this process adopts the trainer's orphaned descendants.
-    :param int | None signum: Signal sent once to the trainer group and to the group of
-        every member outside it, including members adopted while waiting; ``None`` only waits.
-    :return bool: ``True`` once nothing the trainer started is left, or ``False`` when the
-        deadline expires.
+    :param int | None signum: Signal sent once to each member's group; ``None`` only waits.
+    :return bool: ``True`` once nothing the trainer started is left, ``False`` at the deadline.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
     poll_seconds = _GROUP_POLL_SECONDS
@@ -429,14 +398,9 @@ def _wait_for_group_exit(
 def _reap_remaining_group(pgid: int, *, adopts: bool) -> str | None:
     """Terminate everything the trainer started while retaining inherited leases.
 
-    SIGTERM and SIGKILL share one grace, so a member adopted only once its launcher dies
-    is killed at first sight rather than given a grace of its own.
-
     :param int pgid: Trainer process group being cancelled or surviving its root.
     :param bool adopts: Whether this process adopts the trainer's orphaned descendants.
-    :return str | None: ``None`` when no member was left; otherwise the members as
-        :func:`_describe_members` named them before SIGTERM, which is ``""`` when none
-        could be named.
+    :return str | None: ``None`` if no member was left, else the members as named before SIGTERM.
     """
     members: list[int] = []
     if not _trainer_alive(pgid, members, adopts=adopts):
@@ -456,13 +420,11 @@ def _reap_remaining_group(pgid: int, *, adopts: bool) -> str | None:
 def _open_fds(exec_fd: int) -> list[int] | None:
     """List this process's open descriptors from the kernel's per-process directory.
 
-    The listing includes the descriptor the directory read itself used, closed again by
-    the time this returns. A listing that lacks ``exec_fd``, which is open, does not
-    describe this process (``/dev/fd`` without fdescfs shows only stdio) and is rejected.
+    A listing lacking ``exec_fd`` does not describe this process (``/dev/fd`` without fdescfs)
+    and is rejected.
 
     :param int exec_fd: A descriptor known to be open, proving the listing is this process's.
-    :return list[int] | None: Every descriptor open when the directory was read, or ``None``
-        when neither ``/proc/self/fd`` nor ``/dev/fd`` gives a trustworthy listing.
+    :return list[int] | None: Every open descriptor, or ``None`` without a trustworthy listing.
     """
     for directory in ("/proc/self/fd", "/dev/fd"):
         try:
@@ -477,16 +439,10 @@ def _open_fds(exec_fd: int) -> list[int] | None:
 def _close_trainer_fds(exec_fd: int) -> None:
     """Close every non-stdio descriptor but the exec pipe before executing trainer code.
 
-    Only the descriptors actually open are closed. Without the ``close_range`` system
-    call (CPython built against an older libc lacks it) ``os.closerange`` makes one
-    ``close`` per possible descriptor, which costs 0.3 s at a soft ``RLIMIT_NOFILE`` of
-    2**20 and minutes at the 2**30 some container runtimes set, on every trial launch.
-    Without a listing the whole range is closed, so no descriptor reaches the trainer even
-    where ``/proc`` is not mounted. The launch child is the only thread of a fork child, so
-    no descriptor can be opened between the listing and ``execve``.
+    Only open descriptors are closed, because ``os.closerange`` without ``close_range`` costs one
+    ``close`` per possible descriptor, minutes at a 2**30 ``RLIMIT_NOFILE``.
 
-    :param int exec_fd: Close-on-exec write end of the exec pipe, kept open so a failed
-        ``execve`` can still report it; a successful one closes it.
+    :param int exec_fd: Close-on-exec write end of the exec pipe, kept open to report a failure.
     """
     open_fds = _open_fds(exec_fd)
     if open_fds is None:
@@ -510,8 +466,7 @@ def _run_trainer(ready_fd: int, ack_fd: int, exec_fd: int) -> int:
     :param int ready_fd: Descriptor used to publish the trainer process identity.
     :param int ack_fd: Descriptor carrying the committed launch payload.
     :param int exec_fd: Close-on-exec write end of the exec pipe, kept open until ``execve``.
-    :return int: Supervisor error status when setup or ``execve`` fails; a
-        successful call replaces the process and does not return.
+    :return int: Error status when setup or ``execve`` fails; success does not return.
     """
     try:
         os.setsid()
@@ -555,8 +510,7 @@ def _return_child_status(status: int) -> int:
     """Return an exit status or reproduce the trainer root's signal.
 
     :param int status: Raw wait status returned for the trainer root.
-    :return int: Root exit status, conventional signal status if signal delivery
-        returns, or ``70`` for an unrecognized wait state.
+    :return int: Root exit status, signal status if delivery returns, or ``70`` if unrecognized.
     """
     if os.WIFEXITED(status):
         return os.WEXITSTATUS(status)
@@ -575,8 +529,7 @@ def _return_child_status(status: int) -> int:
 def _wait_for_root(root: int) -> int:
     """Block until the trainer root exits, reaping every other child that exits first.
 
-    A child subreaper gains children while the root runs, and each one that exits would
-    otherwise wait as a zombie until the root does.
+    A subreaper gains children while the root runs, which would linger as zombies unreaped.
 
     :param int root: The trainer root, an unreaped child of this process.
     :return int: The root's raw wait status.
@@ -590,16 +543,11 @@ def _wait_for_root(root: int) -> int:
 def _trainer_started(exec_read: int) -> bool:
     """Say whether the reaped launch child reached ``execve``.
 
-    Every write end of the pipe is gone once the root is reaped: the guardian closed its own
-    after the fork, and the child's closed on exec or on exit. So the read cannot block. The
-    trainer started when the child received its payload and reported no failure after it. A
-    child the guardian's cancellation killed while it still waited for its payload wrote
-    nothing, so the controller's abort of a launch it never delivered reads as not started
-    however that abort and the child's end-of-file are scheduled.
+    Every write end is gone once the root is reaped, so the read cannot block. A child killed
+    while awaiting its payload wrote nothing, so an aborted launch reads as not started.
 
     :param int exec_read: Non-blocking read end of the exec pipe.
-    :return bool: ``True`` when the child received its payload and reached ``execve``, or the
-        pipe cannot be read.
+    :return bool: ``True`` when the child reached ``execve``, or the pipe cannot be read.
     """
     try:
         return os.read(exec_read, 2) == _PAYLOAD_BYTE
@@ -610,13 +558,9 @@ def _trainer_started(exec_read: int) -> bool:
 def _become_subreaper() -> bool:
     """Make the trainer's orphaned descendants re-parent to this process.
 
-    A launcher such as torchrun starts each rank in a session of its own, outside the
-    trainer's group; if the launcher dies first, its ranks would re-parent to init and
-    outlive the lease. A child subreaper adopts them instead: ``waitpid`` says whether any
-    is left, and the procfs scan finds their PIDs to signal. The standard library has no
-    ``prctl`` binding, so the call goes through ``ctypes``. An adopted process that cannot
-    be found cannot be signalled, and would hold the lease until it exits by itself, so
-    adoption is skipped when ``/proc`` cannot be listed.
+    Ranks a launcher started in their own sessions would otherwise re-parent to init and outlive
+    the lease. Adoption is skipped when ``/proc`` cannot be listed, since an unfindable process
+    cannot be signalled.
 
     :return bool: Whether the kernel accepted ``PR_SET_CHILD_SUBREAPER``.
     """
@@ -636,22 +580,8 @@ def _become_subreaper() -> bool:
 def main(argv: list[str] | None = None) -> int:
     """Fork a blocked trainer and guard its whole process group.
 
-    :param list[str] | None argv: Optional ``[ready_fd, ack_fd, trial_dir, attempt_id, started,
-        lifecycle_schema_version]`` argument vector; defaults to ``sys.argv[1:]`` when omitted.
-    :return int: ``64`` if ``argv`` has neither two nor six elements; ``75``
-        if the acknowledgement pipe does not deliver a well-formed
-        ``{"cmd": str, "env": {str: str}}`` payload before EOF or a shape
-        violation; ``76`` if the payload's optional working directory cannot
-        be entered. On success, the supervisor remains outside the trainer's
-        process group, adopts the trainer's orphaned descendants where the kernel allows,
-        gives members that outlive the root ``_HELPER_SETTLE_SECONDS`` to exit before
-        terminating them, holds inherited GPU leases until every group member and adopted
-        descendant is gone, and returns the trainer root's exit status or terminating signal.
-        Guardian cancellation preserves SIGTERM as the result even if the trainer handles it by exiting zero.
-        The lifecycle record says how the attempt ended: ``trainer`` with the root's code
-        when it exited by itself, ``cancelled`` for SIGTERM, ``timed_out`` for
-        :data:`TIMEOUT_CANCEL_SIGNAL`, and ``not_started`` when the launch child failed before
-        ``execve`` or never received its payload, even if a cancellation ended it.
+    :param list[str] | None argv: Two or six arguments, defaults to ``sys.argv[1:]``.
+    :return int: ``64`` bad argv, ``75`` bad payload, ``76`` bad cwd, else the root's status.
     """
     args = sys.argv[1:] if argv is None else argv
     if len(args) not in {2, 6}:
@@ -688,18 +618,13 @@ def main(argv: list[str] | None = None) -> int:
     def cancel(signum: int, _frame: FrameType | None) -> None:
         """Interrupt supervision only while the trainer root still runs.
 
-        A request that lands after the root exited but before ``main`` stops listening
-        does not apply: the root is reaped here if ``main`` has not yet, and supervision
-        goes on to the settle and verdict, so a finished trainer is not recorded as cancelled.
-        The handler then ends ``main``'s wait with ``ChildProcessError``, because a wait
-        resumed after a normal return would block on adopted children that still run.
-        Reaping with ``WNOHANG`` works on every supported platform; ``os.waitid``, which
-        could test the zombie without reaping it, is missing on macOS before Python 3.13.
+        A request after the root exited is not a cancellation: the root is reaped here, since
+        ``os.waitid`` is missing on macOS before Python 3.13, and ``main`` ends its wait.
 
         :param int signum: Cancellation request delivered to the guardian.
         :param FrameType | None _frame: Unused signal frame.
-        :raises ChildProcessError: The root had exited and is reaped here, its status kept.
-        :raises SystemExit: A running root needs durably recorded cancellation.
+        :raises ChildProcessError: when the root had exited and is reaped here, its status kept.
+        :raises SystemExit: when a running root needs durably recorded cancellation.
         """
         nonlocal reaped_root_status, cancel_signum
         for cancel_signal in cancel_signals:
