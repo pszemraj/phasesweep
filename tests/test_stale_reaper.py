@@ -566,7 +566,7 @@ def test_mixed_preflight_error_boundary(
         for phase in experiment.phases
     }
 
-    def reject_differently(study: optuna.Study, *, stamp: bool) -> None:
+    def reject_differently(study: optuna.Study) -> None:
         if study.study_name == "a":
             raise StudySchemaMismatchError("schema mismatch")
         raise secondary_error

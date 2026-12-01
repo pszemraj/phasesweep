@@ -321,7 +321,7 @@ def test_float_schema_is_refused_by_live_and_snapshot_checks(tmp_path: Path) -> 
     with pytest.raises(
         StudySchemaMismatchError, match=r"unsupported PhaseSweep study state: 't::p'"
     ):
-        _validate_study_schema(study, stamp=True)
+        _validate_study_schema(study)
     uses = rf"t::p. uses format {float(STUDY_SCHEMA_VERSION)}"
     with pytest.raises(StudySchemaMismatchError, match=uses):
         engine_ledger._load_snapshot_study(study._storage, "t::p")
@@ -331,15 +331,11 @@ def test_float_schema_is_refused_by_live_and_snapshot_checks(tmp_path: Path) -> 
     assert tree_snapshot(tmp_path) == before
 
 
-def test_empty_unmarked_schema_check_is_read_only_and_live_initializer_stamps() -> None:
-    """Only the live initializer stamps a valid empty allocation, using an integer."""
+def test_empty_unmarked_schema_check_is_read_only() -> None:
+    """The schema check accepts an empty unstamped study and writes nothing."""
     study = optuna.create_study()
-    _validate_study_schema(study, stamp=False)
+    _validate_study_schema(study)
     assert STUDY_SCHEMA_ATTR not in study.user_attrs
-
-    _validate_study_schema(study, stamp=True)
-    assert type(study.user_attrs[STUDY_SCHEMA_ATTR]) is int
-    assert study.user_attrs[STUDY_SCHEMA_ATTR] == STUDY_SCHEMA_VERSION
 
 
 @pytest.mark.parametrize("leftover_study", ["t::retired", "other_experiment::phase"])
@@ -761,6 +757,7 @@ def test_empty_unstamped_phase_study_can_resume_in_current_ledger(tmp_path: Path
     run_experiment(resumed)
 
     study = phase_study(resumed, "q")
+    assert type(study.user_attrs[STUDY_SCHEMA_ATTR]) is int
     assert study.user_attrs[STUDY_SCHEMA_ATTR] == STUDY_SCHEMA_VERSION
     assert len(study.trials) == 1
 

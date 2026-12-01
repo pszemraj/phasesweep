@@ -241,7 +241,7 @@ _UNMARKED_STUDY_DIAGNOSTIC_MARKERS = {
     [
         (
             "study schema",
-            lambda: study_policy._validate_study_schema(_populated_study(), stamp=False),
+            lambda: study_policy._validate_study_schema(_populated_study()),
         ),
         (
             "environment cohort",
@@ -273,7 +273,7 @@ def test_unmarked_study_refusals_route_to_fresh_namespace(label, call):
 def test_live_study_schema_refusal_gives_the_ledger_step():
     """A study in another format sits in a ledger, so its fix line is the one the ledger scan gives."""
     with pytest.raises(StudySchemaMismatchError) as excinfo:
-        study_policy._validate_study_schema(_populated_study(), stamp=True)
+        study_policy._validate_study_schema(_populated_study())
 
     assert excinfo.value.remediation == OTHER_FORMAT_STEP
 
@@ -500,7 +500,7 @@ def _scan_registry(
     return trigger
 
 
-def _refuse_mixed_types_same_remedy(study: optuna.Study, *, stamp: bool) -> None:
+def _refuse_mixed_types_same_remedy(study: optuna.Study) -> None:
     """Refuse each phase with a different type that names the same remedy."""
     error_type = (
         StudySchemaMismatchError if study.study_name == "t::a" else StudyFingerprintMismatchError
@@ -544,7 +544,21 @@ def _two_unmarked_studies() -> dict[str, optuna.Study]:
     return {"a": _populated_study("t::a"), "b": _populated_study("t::b")}
 
 
-def _refuse_schema_differently(study: optuna.Study, *, stamp: bool) -> None:
+def test_preflight_leaves_an_empty_unstamped_study_unstamped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The preflight only checks a study's schema; the phase that opens the study stamps it."""
+    empty = {
+        "a": optuna.create_study(study_name="t::a"),
+        "b": optuna.create_study(study_name="t::b"),
+    }
+
+    _preflight(lambda: empty)(tmp_path, monkeypatch)
+
+    assert all(STUDY_SCHEMA_ATTR not in study.user_attrs for study in empty.values())
+
+
+def _refuse_schema_differently(study: optuna.Study) -> None:
     """Refuse each phase with the same type but a different remedy."""
     action = (
         OperatorAction.RESTORE_LEDGER

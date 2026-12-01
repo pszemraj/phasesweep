@@ -165,7 +165,7 @@ def _preflight_existing_studies(
                 _retire_active_attempt(experiment, attempt_id)
         try:
             _validate_known_study_direction(experiment, phase, study)
-            _validate_study_schema(study, stamp=True)
+            _validate_study_schema(study)
         except Exception as exc:
             errors.append(exc)
         else:

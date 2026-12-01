@@ -86,7 +86,6 @@ from phasesweep.formats import (
     ALLOCATION_CONTEXT_SCHEMA_VERSION,
     PHASE_DECISION_SCHEMA_VERSION,
     PHASE_RECOVERY_SCHEMA_VERSION,
-    STUDY_SCHEMA_VERSION,
 )
 from phasesweep.runtime.json import JsonObject, json_text_map
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
@@ -576,11 +575,10 @@ def _record_recovery_boundary(
     )
 
 
-def _validate_study_schema(study: optuna.Study, *, stamp: bool) -> None:
+def _validate_study_schema(study: optuna.Study) -> None:
     """Validate the study's schema stamp and failure-policy state.
 
     :param optuna.Study study: Study whose durable schema attr and policy state are checked.
-    :param bool stamp: Write the current schema onto an unstamped, empty study.
     :raises StudySchemaMismatchError: The schema is unsupported or the policy state malformed.
     """
     version = study.user_attrs.get(STUDY_SCHEMA_ATTR)
@@ -589,8 +587,6 @@ def _validate_study_schema(study: optuna.Study, *, stamp: bool) -> None:
     )
     if version is not None:
         _recorded_outcome_events(study)
-    elif stamp:
-        study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
 
 
 def _validate_study_direction(

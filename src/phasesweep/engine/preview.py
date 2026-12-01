@@ -334,7 +334,7 @@ def _preview_ledger(
         for study in studies.get(phase.name, ()):
             try:
                 _validate_known_study_direction(experiment, phase, study)
-                _validate_study_schema(study, stamp=False)
+                _validate_study_schema(study)
             except Exception as exc:
                 errors.append(exc)
             else:

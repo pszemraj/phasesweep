@@ -86,6 +86,7 @@ from phasesweep.engine.state import (
     PHASE_DECISION_ATTR,
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
+    STUDY_SCHEMA_ATTR,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRAINER_INPUT_ATTR,
@@ -151,6 +152,7 @@ from phasesweep.errors import (
     UnsafeProcessCleanupError,
     as_sentence,
 )
+from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.run_report import phase_start, report
 from phasesweep.runtime.gpu import GpuLeaseCancelledError, GpuLeaseTimeoutError, GpuPool
 from phasesweep.runtime.json import JsonObject
@@ -1255,8 +1257,10 @@ def _run_phase(
     ]
     study = open_phase_study(ledger, phase, study_name)
     _validate_study_direction(study, experiment.metric.goal)
+    _validate_study_schema(study)
+    if study.user_attrs.get(STUDY_SCHEMA_ATTR) is None:
+        study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
     stamp_adoption_identity(experiment, phase, inherited, study, others)
-    _validate_study_schema(study, stamp=True)
     _recover_study_trials(study, experiment, phase.name, confirm=True)
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)

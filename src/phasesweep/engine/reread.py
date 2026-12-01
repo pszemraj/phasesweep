@@ -96,7 +96,6 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _trial_environment,
     _undrawn_grid_cells,
-    _validate_study_schema,
 )
 from phasesweep.engine.trial import TrialResult, _failed_trial, record_trial_result
 from phasesweep.engine.trial_dirs import (
@@ -357,7 +356,6 @@ def stamp_adoption_identity(
         return
     chosen = adoption_identity(experiment, phase, inherited, others)
     if chosen is not None and chosen != _recorded_identity(study):
-        _validate_study_schema(study, stamp=True)
         _stamp_identity(study, chosen)
 
 
