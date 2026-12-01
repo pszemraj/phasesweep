@@ -583,6 +583,28 @@ def _validate_confound_block(data: object, *, winner_trial: int) -> ConfoundBloc
         raise ValueError("confound check 'survivorship' always runs and cannot be n/a")
     evaluation = _checked_record("evaluation_point", checks["evaluation_point"])
     tie = _checked_record("tie", checks["tie"])
+    # A code_revision n/a may keep the generations it listed, all with no recorded revision.
+    revision_check, listed = checks["code_revision"], None
+    if (
+        isinstance(revision_check, Mapping)
+        and revision_check.get("verdict") == "n/a"
+        and "detail" in revision_check
+    ):
+        listed = _validate_code_revision_detail(revision_check["detail"])
+        generations = listed["generations"]
+        if len(generations) < 2 or any(entry["record"] != "unknown" for entry in generations):
+            raise ValueError(
+                "confound code_revision n/a lists a generation that recorded a revision"
+            )
+        revision_check = {key: value for key, value in revision_check.items() if key != "detail"}
+    revision = _checked_record("code_revision", revision_check)
+    code_revision: CodeRevisionCheck = (
+        {"verdict": revision[0], "detail": _validate_code_revision_detail(revision[1])}
+        if isinstance(revision, tuple)
+        else {"verdict": "n/a", "reason": revision}
+        if listed is None
+        else {"verdict": "n/a", "reason": revision, "detail": listed}
+    )
     return {
         "schema_version": CONFOUND_SCHEMA_VERSION,
         "ranked_trials": ranked,
@@ -605,34 +627,9 @@ def _validate_confound_block(data: object, *, winner_trial: int) -> ConfoundBloc
                 if isinstance(tie, str)
                 else {"verdict": tie[0], "detail": _validate_tie_detail(tie[1])}
             ),
-            "code_revision": _validate_code_revision_check(checks["code_revision"]),
+            "code_revision": code_revision,
         },
     }
-
-
-def _validate_code_revision_check(check: object) -> CodeRevisionCheck:
-    """Validate a ``code_revision`` record, whose ``n/a`` may keep the generations it listed.
-
-    :param object check: Parsed record.
-    :raises ValueError: The record is malformed, or an ``n/a`` record that keeps generations
-        lists one that recorded a revision or fewer than two generations.
-    :return CodeRevisionCheck: The validated record.
-    """
-    listed = None
-    if isinstance(check, Mapping) and check.get("verdict") == "n/a" and "detail" in check:
-        listed = _validate_code_revision_detail(check["detail"])
-        generations = listed["generations"]
-        if len(generations) < 2 or any(entry["record"] != "unknown" for entry in generations):
-            raise ValueError(
-                "confound code_revision n/a lists a generation that recorded a revision"
-            )
-        check = {key: value for key, value in check.items() if key != "detail"}
-    revision = _checked_record("code_revision", check)
-    if isinstance(revision, tuple):
-        return {"verdict": revision[0], "detail": _validate_code_revision_detail(revision[1])}
-    if listed is None:
-        return {"verdict": "n/a", "reason": revision}
-    return {"verdict": "n/a", "reason": revision, "detail": listed}
 
 
 def _validate_ranked_groups(value: object) -> list[list[int]] | None:
