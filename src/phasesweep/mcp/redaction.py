@@ -67,26 +67,6 @@ def _visible_winner_params(
     )
 
 
-def _tie_groups_payload(
-    view: WinnerSnapshot, policy: VisibleParamsPolicy
-) -> list[JsonValue] | None:
-    """Apply the winner parameter policy to every overlapping configuration.
-
-    :param WinnerSnapshot view: Live or frozen phase winner.
-    :param VisibleParamsPolicy policy: Catalog parameter visibility.
-    :return list[JsonValue] | None: Redacted comparison objects, or null when trial details
-        are unavailable.
-    """
-    if view.tie_groups is None:
-        return None
-    public: list[JsonValue] = []
-    for group in view.tie_groups:
-        payload = json_object(group.model_dump(mode="json"))
-        payload["params"] = _visible_winner_params(group.params, policy)[0]
-        public.append(payload)
-    return public
-
-
 def _run_wrote_generation(
     result_source: ResultSource, current_generation_id: str | None, run_id: str | None
 ) -> bool | None:
@@ -186,7 +166,17 @@ def winners_payload(
                     "the operator can inspect show-winners for its parameters."
                 ),
                 "cost_advisory_status": view.cost_advisory_status,
-                "tie_groups": _tie_groups_payload(view, visible_params),
+                "tie_groups": (
+                    None
+                    if view.tie_groups is None
+                    else [
+                        {
+                            **json_object(group.model_dump(mode="json")),
+                            "params": _visible_winner_params(group.params, visible_params)[0],
+                        }
+                        for group in view.tie_groups
+                    ]
+                ),
                 "edge_advisory": (
                     view.edge_advisory
                     if visible_params == "all" or view.edge_advisory is None
@@ -215,30 +205,6 @@ def winners_payload(
         "all_phases_have_winners": not missing_phases,
         "phases": phases,
     }
-
-
-def _tracking_delivery_payload(counts: Mapping[str, int], run: Mapping[str, object]) -> JsonObject:
-    """Attach the retry step to a run's tracking counts once sync can acquire the lock.
-
-    :param Mapping[str, int] counts: Pending ``records`` and unconfirmed ``creations``, and
-        ``delivered`` uploads.
-    :param Mapping[str, object] run: Path-free detached-run state.
-    :return JsonObject: ``pending`` (records and creations together), ``delivered`` and
-        ``remedy``, the retry step when anything is pending after the run ended, otherwise
-        ``None``.
-    """
-    from phasesweep.tracking.session import count_text, sync_tracking_command
-
-    pending = counts["records"] + counts["creations"]
-    remedy = None
-    if pending and run["state"] != "running":
-        remedy = (
-            f"MLflow: {count_text(counts['records'], counts['creations'])} pending for this "
-            "run; its scores and winners are unaffected. The operator can send "
-            f"{'it' if pending == 1 else 'them'} with "
-            f"`{sync_tracking_command(str(run['run_id']))}` (the config this run launched with)."
-        )
-    return {"pending": pending, "delivered": counts["delivered"], "remedy": remedy}
 
 
 def status_payload(
@@ -313,14 +279,29 @@ def status_payload(
             }
         )
     run_id = run["run_id"]
+    delivery: JsonObject = {}
+    if tracking_delivery is not None:
+        from phasesweep.tracking.session import count_text, sync_tracking_command
+
+        records, creations = tracking_delivery["records"], tracking_delivery["creations"]
+        pending = records + creations
+        remedy = None
+        if pending and run["state"] != "running":
+            remedy = (
+                f"MLflow: {count_text(records, creations)} pending for this run; its scores "
+                "and winners are unaffected. The operator can send "
+                f"{'it' if pending == 1 else 'them'} with "
+                f"`{sync_tracking_command(str(run_id))}` (the config this run launched with)."
+            )
+        delivery["tracking_delivery"] = {
+            "pending": pending,
+            "delivered": tracking_delivery["delivered"],
+            "remedy": remedy,
+        }
     return {
         "experiment_id": experiment_id,
         "result_source": result_source,
-        **(
-            {"tracking_delivery": _tracking_delivery_payload(tracking_delivery, run)}
-            if tracking_delivery is not None
-            else {}
-        ),
+        **delivery,
         "current_generation_id": status.current_generation_id,
         "published_generation_id": status.published_generation_id,
         "represented_generation_id": status.represented_generation_id,

@@ -21,7 +21,6 @@ from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import WinnerSource
 from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.mcp.redaction import (
-    _tracking_delivery_payload,
     intersect_visible_params,
     status_payload,
     winners_payload,
@@ -533,15 +532,25 @@ def test_trial_failure_reasons_and_their_stderr_quote_never_reach_status_or_snap
         assert_no_sensitive(payload, ["STDERR_SENTINEL", "leaked-credential-123", "non-zero exit"])
 
 
-def test_the_delivery_remedy_counts_records_and_run_creations_apart() -> None:
+def test_the_delivery_remedy_counts_records_and_run_creations_apart(tmp_path: Path) -> None:
     """``pending`` sums the two, and the remedy words them as a run's closing line does, once the run has ended."""
-    ended = {"state": "stopped", "run_id": "run-1"}
+    status = status_snapshot(read_status(make_experiment(persistent=tmp_path)))
 
-    both = _tracking_delivery_payload({"records": 2, "creations": 1, "delivered": 3}, ended)
-    creations = _tracking_delivery_payload({"records": 0, "creations": 1, "delivered": 0}, ended)
-    running = _tracking_delivery_payload(
-        {"records": 2, "creations": 1, "delivered": 3}, {"state": "running", "run_id": "run-1"}
-    )
+    def delivery(counts: dict[str, int], state: str) -> dict[str, object]:
+        payload = status_payload(
+            "srv",
+            status,
+            {"state": state, "run_id": "run-1"},
+            tracking_delivery=counts,
+            result_source="current_shared_study",
+            elapsed_seconds=None,
+        )["tracking_delivery"]
+        assert isinstance(payload, dict)
+        return payload
+
+    both = delivery({"records": 2, "creations": 1, "delivered": 3}, "stopped")
+    creations = delivery({"records": 0, "creations": 1, "delivered": 0}, "stopped")
+    running = delivery({"records": 2, "creations": 1, "delivered": 3}, "running")
 
     assert (both["pending"], both["delivered"]) == (3, 3)
     assert isinstance(both["remedy"], str) and both["remedy"].startswith(
