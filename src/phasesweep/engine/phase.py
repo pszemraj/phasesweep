@@ -31,7 +31,6 @@ from phasesweep.engine.errors import (
     PhaseTimeoutError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
-    WinnerIntegrityError,
     phase_timeout,
     tracker_unreadable,
 )
@@ -141,7 +140,6 @@ from phasesweep.engine.trial_dirs import _trial_dir_for_attempt, earlier_directo
 from phasesweep.engine.workers import _await_worker_trials, _WorkerTrials
 from phasesweep.errors import (
     ABORT_START_AGAIN_STEP,
-    ACCEPT_INCOMPLETE_STEP,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
@@ -197,23 +195,6 @@ def _winner_completion(
         "reason": reason,
         "timeout_scope": timeout_scope,
     }
-
-
-def _require_partial_replay_allowed(phase: Phase, decision: _AcceptedPartialDecision) -> None:
-    """Check that the current phase permits replay at the accepted timeout boundary.
-
-    :param Phase phase: Phase that would replay its accepted partial result.
-    :param _AcceptedPartialDecision decision: Its recorded timeout boundary.
-    :raises WinnerIntegrityError: The current config disallows partial results.
-    """
-    if not phase.allow_incomplete_on_timeout:
-        raise WinnerIntegrityError(
-            f"Phase {phase.name!r} accepted an incomplete result at "
-            f"{decision.finished_trials}/{decision.trial_target} finished "
-            f"trials when its {decision.timeout_scope} deadline expired.",
-            action=OperatorAction.FIX_CONFIG,
-            remediation=ACCEPT_INCOMPLETE_STEP,
-        )
 
 
 def _partial_completion_for_replay(
@@ -410,7 +391,8 @@ def _resume_phase(
     Reaps stale trials, verifies the phase fingerprint, lets ``adopt`` append kept attempts,
     then judges the failure policy and trial target over the result. An accepted
     partial-timeout decision at the current target replays as the phase's
-    winner while the current config still accepts incomplete results. An abort
+    winner while the current config still accepts incomplete results; without
+    that opt-in the phase continues the work the deadline left. An abort
     recorded in the outcome ledger, or a replayed streak that meets the current
     limit while work remains, is refused unless the raised ``n_trials`` or, for
     a streak abort with trials left to run, a ``max_consecutive_failures``
@@ -500,8 +482,6 @@ def _judge_recorded_phase(
         a trial of its unsafe-cleanup abort still awaits cleanup recovery, or its streak
         meets the current limit with work remaining, at an accepted target its current
         ``n_trials`` does not exceed.
-    :raises WinnerIntegrityError: An accepted partial-timeout decision would
-        replay while the current config disables ``allow_incomplete_on_timeout``.
     :raises TimeoutError: An accepted partial-timeout decision replays with no
         feasible trial.
     :raises StudySchemaMismatchError: Durable phase state is malformed or
@@ -514,7 +494,6 @@ def _judge_recorded_phase(
     _validate_trial_target(study, phase)
     partial_decision = _load_accepted_partial_decision(study)
     if _at_accepted_partial_target(partial_decision, phase):
-        _require_partial_replay_allowed(phase, partial_decision)
         completion = _partial_completion_for_replay(
             study,
             partial_decision,
@@ -1742,10 +1721,9 @@ def _run_phase(
         _record_recovery_boundary(study, phase, resume.recovery_abort["completion_sequence"])
         run.resume_from(_load_phase_policy_state(study, experiment))
     _record_trial_target(study, phase)
-    if (
-        resume.partial_decision is not None
-        and phase.n_trials > resume.partial_decision.trial_target
-    ):
+    if resume.partial_decision is not None:
+        # A decision that does not govern this run (a raised target, or the opt-in dropped)
+        # never governs the study again once it launches past the boundary.
         study.set_user_attr(PHASE_DECISION_ATTR, None)
     try:
         try:

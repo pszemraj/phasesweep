@@ -61,7 +61,6 @@ from phasesweep.engine.phase import (
     _judge_recorded_phase,
     _PhaseResume,
     _replay_met_target,
-    _require_partial_replay_allowed,
     _winner_completion,
     _winner_overrides,
 )
@@ -73,7 +72,6 @@ from phasesweep.engine.study_policy import (
     ReachedStudy,
     _accepted_trial_target,
     _launch_preflight,
-    _load_accepted_partial_decision,
     _load_phase_policy_state,
     _pending_rerun_count,
     _reached_study_refusals,
@@ -681,11 +679,7 @@ def _preview_adoption(
     low, high = plan.launches
     high_or_unknown: int | None = high
     placeholder = plan.adoption.rereads > 0
-    if plan.partial:
-        decision = _load_accepted_partial_decision(study)
-        assert decision is not None
-        _require_partial_replay_allowed(phase, decision)
-    else:
+    if not plan.partial:
         # A refusal only one verdict of the re-reads would meet is not one the run is sure to.
         verdicts: list[_PhaseResume | Winner | PhaseSweepError] = []
         for projected in (plan.complete, plan.failed):

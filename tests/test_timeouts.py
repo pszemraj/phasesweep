@@ -230,41 +230,59 @@ def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(tmp_pat
 
 
 @pytest.mark.integration
-def test_rerun_replays_an_accepted_partial_result_only_under_current_opt_in(
+def test_dropping_the_opt_in_continues_a_grid_partial_result_at_its_retry_ceiling(
     tmp_path: Path,
 ) -> None:
-    """A rerun without the opt-in refuses the accepted partial decision it would replay.
+    """A full grid cannot raise ``n_trials``, so a run at the same target without the opt-in
+    reruns the interrupted cell in its own directory, keeps the finished one, and finishes.
 
-    The opt-in is outside the phase fingerprint, so this is the only check
-    between it and a republished incomplete result. The refusal launches no
-    work and leaves the decision and the publication as they were.
+    The accepted partial decision no longer governs once that run launches, so the opt-in
+    restored later replays the complete winner instead of the stale boundary.
     """
-    trainer = write_trial_zero_trainer(tmp_path, otherwise="time.sleep(30.0)")
+    calls = tmp_path / "calls.log"
+    release = tmp_path / "release"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, os, time
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        args, _ = ap.parse_known_args()
+        opener = os.environ["PHASESWEEP_TRIAL_ID"]
+        with open({str(calls)!r}, "a") as log:
+            log.write(opener + " " + os.environ["PHASESWEEP_TRIAL_DIR"] + "\\n")
+        if opener != "0" and not Path({str(release)!r}).exists():
+            time.sleep(30.0)
+        Path(args.out).write_text(json.dumps({{"x": 1.0}}))
+        print("x=1.0")
+        """,
+    )
     exp = make_experiment(
         persistent=tmp_path,
         trainer=trainer,
-        n_trials=5,
+        n_trials=2,
         gpu_policy="none",
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"x": IntParam(type="int", low=0, high=1)},
         timeout_seconds_per_phase=4.0,
         allow_incomplete_on_timeout=True,
     )
     assert run_experiment(exp)["p"].completion["incomplete"] is True
-
-    def load() -> optuna.Study:
-        return phase_study(exp)
-
-    trials_before = len(load().trials)
-    decision_before = load().user_attrs[PHASE_DECISION_ATTR]
-    published_before = _last_successful_generation_path(exp).read_text()
+    release.touch()
     strict = exp.model_copy(
         update={"phases": [exp.phases[0].model_copy(update={"allow_incomplete_on_timeout": False})]}
     )
-    with pytest.raises(WinnerIntegrityError, match="accepted an incomplete result at") as refused:
-        run_experiment(strict)
-    assert refused.value.remediation == ACCEPT_INCOMPLETE_STEP
-    assert len(load().trials) == trials_before
-    assert load().user_attrs[PHASE_DECISION_ATTR] == decision_before
-    assert _last_successful_generation_path(exp).read_text() == published_before
+
+    completion = run_experiment(strict)["p"].completion
+
+    assert (completion["incomplete"], completion["finished_trials"]) == (False, 2)
+    first, interrupted, resumed = calls.read_text().splitlines()
+    assert first.startswith("0 ") and interrupted.startswith("1 ")
+    assert resumed == interrupted
+    assert phase_study(exp).user_attrs[PHASE_DECISION_ATTR] is None
+    assert run_experiment(exp)["p"].completion["incomplete"] is False
+    assert len(calls.read_text().splitlines()) == 3
 
 
 @pytest.mark.parametrize("allow_incomplete_on_timeout", [False, True])

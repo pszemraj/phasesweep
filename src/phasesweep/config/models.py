@@ -732,7 +732,8 @@ class Phase(_Frozen):
             "By default, phase/run wallclock timeouts fail closed before winner "
             "selection if fewer than n_trials finished. Set true to allow a "
             "partial phase winner and persist completion metadata. Reusing a "
-            "stored partial result, by a later run or --from-phase, also requires it."
+            "stored partial result, by a later run or --from-phase, also requires it; "
+            "a run at the same n_trials without it continues the phase instead."
         ),
     )
     allow_partial_grid: bool = Field(

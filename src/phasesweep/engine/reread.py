@@ -692,7 +692,8 @@ def next_slot(study: optuna.Study, phase: Phase, launching: Collection[int] = ()
     A queued rerun runs first, then the reruns :func:`_scheduled_reruns` owes (interrupted trials,
     then failed cells or a failed fixed configuration a raised target retries), then a new draw.
     Every slot spends one trial of the remaining target. A study that accepted a partial result
-    at the requested target replays that result and allocates nothing until ``n_trials`` rises.
+    at the requested target replays that result and allocates nothing while it governs
+    (:func:`~phasesweep.engine.study_policy._at_accepted_partial_target`).
 
     :param optuna.Study study: A live study or an in-memory copy of one.
     :param Phase phase: The phase whose target applies.

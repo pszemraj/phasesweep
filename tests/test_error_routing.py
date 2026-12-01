@@ -107,7 +107,6 @@ from tests.conftest import (
     patch_published_trial_read_failure,
     phase_study,
     reaped_pid,
-    record_accepted_partial_timeout,
     requires_nonroot,
     trial_outcome,
     write_trainer,
@@ -1133,18 +1132,6 @@ def _resume_with_streak_at_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     return run_experiment(experiment.model_copy(update={"phases": [phase]}))
 
 
-def _replay_partial_decision_without_opt_in(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> object:
-    """Re-run a phase whose accepted partial-timeout decision this config does not accept."""
-    experiment = materialize("current-journal", tmp_path, mode="tree").experiment
-    study = phase_study(experiment)
-    target = len(study.get_trials(deepcopy=False)) + 1
-    record_accepted_partial_timeout(study, target)
-    phase = experiment.phases[0].model_copy(update={"n_trials": target})
-    return run_experiment(experiment.model_copy(update={"phases": [phase]}))
-
-
 def _resume_over_incomplete_winner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
     """Skip a phase whose published winner is a partial result this config does not accept."""
     experiment = materialize("current-journal", tmp_path, mode="tree").experiment
@@ -1434,13 +1421,6 @@ ORIGIN_CASES = (
     RoutingCase(
         id="winner_incomplete_without_opt_in",
         trigger=_resume_over_incomplete_winner,
-        raised=WinnerIntegrityError,
-        action=OperatorAction.FIX_CONFIG,
-        message=ACCEPT_INCOMPLETE_STEP,
-    ),
-    RoutingCase(
-        id="partial_decision_without_opt_in",
-        trigger=_replay_partial_decision_without_opt_in,
         raised=WinnerIntegrityError,
         action=OperatorAction.FIX_CONFIG,
         message=ACCEPT_INCOMPLETE_STEP,

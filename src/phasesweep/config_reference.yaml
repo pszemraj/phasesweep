@@ -273,7 +273,7 @@ phases: list[object] (required)
 
     # Accept a feasible winner from fewer than n_trials attempts when a phase or run deadline leaves the phase incomplete, and persist that decision.
     # false fails the run as a timeout. A per-trial timeout alone never enables it.
-    # Reusing a stored partial result, on a replay or through --from-phase, needs it true as well.
+    # Reusing a stored partial result, on a replay or through --from-phase, needs it true as well. A run at the same n_trials with it false continues the phase instead: it reruns the interrupted trials in their own directories and keeps the finished ones.
     allow_incomplete_on_timeout: bool = false
 
     # ---------- Phase gates ----------

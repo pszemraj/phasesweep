@@ -30,7 +30,6 @@ from phasesweep.engine.errors import (
     PublishedStudyMissingError,
     StudyFingerprintMismatchError,
     TrialTargetRefusedError,
-    WinnerIntegrityError,
 )
 from phasesweep.engine.ledger import _resolve_storage, validate_ledger
 from phasesweep.engine.optuna import _PositionCmaEsSampler
@@ -1224,11 +1223,12 @@ def test_reread_keeps_the_partial_timeout_boundary_with_the_new_measurement_coun
         "accepted a partial result at 2 of 3 trials: would select from the re-read evidence "
         "and launch no trials"
     ) in caplog.text
-    refusing = accepting.model_copy(update={"allow_incomplete_on_timeout": False})
-    with pytest.raises(WinnerIntegrityError, match="accepted an incomplete result at 2/3"):
-        run_experiment(
-            _experiment(tmp_path, trainer, _metric("acc"), phases=[refusing]), dry_run=True
-        )
+    caplog.clear()
+    continuing = accepting.model_copy(update={"allow_incomplete_on_timeout": False})
+    run_experiment(
+        _experiment(tmp_path, trainer, _metric("acc"), phases=[continuing]), dry_run=True
+    )
+    assert "phase=p would launch 1 trial" in caplog.text
     assert tree_changes(before, tree_snapshot(tmp_path)) == {}
 
     for _ in range(2):

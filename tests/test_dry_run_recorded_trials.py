@@ -29,7 +29,6 @@ from phasesweep.engine.errors import (
     StudySchemaMismatchError,
     TrialEvidenceMissingError,
     TrialTargetRefusedError,
-    WinnerIntegrityError,
 )
 from phasesweep.engine.fingerprints import (
     _fresh_identity,
@@ -353,10 +352,8 @@ def test_accepted_partial_timeout_previews_a_replay_and_launches_nothing(
     run_experiment(accepting)
     assert _terminal_trials(accepting, "a") == 2
 
-    refusing = _persistent(tmp_path, _phase("a", 4))
-    _refusals_match(
-        refusing, tmp_path, WinnerIntegrityError, "accepted an incomplete result at 2/4 finished"
-    )
+    continuing = _persistent(tmp_path, _phase("a", 4))
+    assert "DRY RUN phase=a would launch 2 trials" in _preview(continuing, tmp_path, caplog)
 
 
 @pytest.mark.integration

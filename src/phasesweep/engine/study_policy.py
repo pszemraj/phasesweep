@@ -294,13 +294,22 @@ class _AcceptedPartialDecision:
 def _at_accepted_partial_target(
     decision: _AcceptedPartialDecision | None, phase: Phase
 ) -> typing.TypeGuard[_AcceptedPartialDecision]:
-    """Check whether the phase is still at its accepted partial target.
+    """Check whether an accepted partial result governs the phase's current target.
+
+    It governs only while the config still accepts incomplete results: without
+    ``allow_incomplete_on_timeout`` the same target continues the work the deadline left, so a
+    grid or fixed configuration at its retry ceiling, which cannot raise ``n_trials``, can still
+    rerun its interrupted trials.
 
     :param _AcceptedPartialDecision | None decision: Recorded decision, if any.
-    :param Phase phase: Phase whose current target is being judged.
+    :param Phase phase: Phase whose current target and opt-in are judged.
     :return bool: Whether the decision governs this target before failure-policy checks.
     """
-    return decision is not None and phase.n_trials == decision.trial_target
+    return (
+        decision is not None
+        and phase.n_trials == decision.trial_target
+        and phase.allow_incomplete_on_timeout
+    )
 
 
 class _AllocationRecord(TypedDict):
