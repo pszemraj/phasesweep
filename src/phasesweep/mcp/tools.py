@@ -1,11 +1,4 @@
-"""SDK-free MCP tools over the catalog, detached runs, and frozen results.
-
-Launch and cancellation write audit records and retain process ownership
-through durable handles and the runner handshake. Read tools expose catalog
-metadata and run-specific status or winners under the visibility policy.
-Each catalog tool call first rereads the catalog when it or a listed config changed.
-The FastMCP adapter in :mod:`phasesweep.mcp.server` wraps each method as a tool.
-"""
+"""SDK-free implementation of the MCP tools over the catalog, detached runs and frozen results."""
 
 from __future__ import annotations
 
@@ -135,10 +128,10 @@ AWAIT_RECHECK_SECONDS = 5
 
 
 class _SpawnBookkeepingError(Exception):
-    """Carry cleanup evidence for a failure after a runner process was created."""
+    """A failure after the runner process was created, with whether its group is gone."""
 
     def __init__(self, original_error: BaseException, *, cleanup_confirmed: bool) -> None:
-        """Create an internal post-spawn ownership failure.
+        """Wrap the failure.
 
         :param BaseException original_error: Failure raised after ``Popen`` succeeded.
         :param bool cleanup_confirmed: Whether the spawned process group is confirmed gone.
@@ -161,19 +154,19 @@ def _runner_protocol_argv(
     launch_ack_fd: int | None = None,
     launch_lease_fd: int | None = None,
 ) -> list[str]:
-    """Build detached-runner identity, handshake and persistence arguments.
+    """Build the detached runner's identity, handshake and persistence arguments.
 
-    :param str run_id: Claimed run identifier.
-    :param Path config_snapshot_path: Immutable config snapshot for the run.
-    :param str config_sha256: Expected digest of the config snapshot.
+    :param str run_id: Claimed run id.
+    :param Path config_snapshot_path: The run's config snapshot.
+    :param str config_sha256: Digest of the config snapshot.
     :param Path status_path: Terminal-status destination.
-    :param Path state_dir: MCP state directory containing the run store.
-    :param str experiment_id: Catalog experiment identifier.
+    :param Path state_dir: MCP state directory.
+    :param str experiment_id: Catalog experiment id.
     :param str started_at: Claimed launch timestamp.
-    :param int | None launch_ready_fd: Child pipe used to report a durable process identity.
-    :param int | None launch_ack_fd: Child pipe blocking work until server acknowledgement.
-    :param int | None launch_lease_fd: Inherited preparation lease closed after acknowledgement.
-    :return list[str]: Runner arguments without interpreter prefix, cwd, or optional grants.
+    :param int | None launch_ready_fd: Pipe the runner reports its persisted identity on.
+    :param int | None launch_ack_fd: Pipe the runner waits on before starting work.
+    :param int | None launch_lease_fd: Inherited preparation lease.
+    :return list[str]: Runner arguments without interpreter, cwd or grants.
     """
     argv = [
         "--run-id",
@@ -201,16 +194,12 @@ def _runner_protocol_argv(
 
 
 def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int | None:
-    """Compute wall seconds for a run: launch-to-now while running, total when terminal.
+    """Return a run's wall seconds: since launch while running, to its ``ended_at`` once ended.
 
-    Terminal runs use the runner-stamped ``ended_at`` in status.json. A
-    terminal run with no readable endpoint reports ``None`` rather than a guess.
-
-    :param RunStore store: Run store used to read the terminal status.
-    :param RunHandle handle: Persisted run whose duration is measured.
-    :param str state: Derived run state for ``handle``.
-    :return int | None: Non-negative whole seconds, or ``None`` when the
-        endpoints cannot be established.
+    :param RunStore store: Run store holding the terminal status.
+    :param RunHandle handle: The run.
+    :param str state: The run's derived state.
+    :return int | None: Whole seconds, or ``None`` when an endpoint is unreadable.
     """
     started = parse_utc_iso(handle.started_at)
     if started is None:
@@ -231,10 +220,8 @@ class _RunRead(NamedTuple):
 
     handle: RunHandle
     view: RunnerView
-    entry: RegisteredExperiment | None
-    """The run's catalog entry, or ``None`` once it is no longer served."""
-    experiment: Experiment | None
-    """The run's own config snapshot, when the read loaded it."""
+    entry: RegisteredExperiment | None  # None once the catalog no longer serves the id
+    experiment: Experiment | None  # the run's config snapshot, when the read loaded it
     status: StatusSnapshot
     winners: Sequence[WinnerSnapshot]
     source: ResultSource
@@ -242,10 +229,7 @@ class _RunRead(NamedTuple):
 
 @dataclass(frozen=True)
 class _CatalogReloadRefusal:
-    """Why launches are refused: a refused reread of an edited catalog, or a start with failed entries.
-
-    Kept until a reread succeeds.
-    """
+    """Why launches are refused until a catalog reread succeeds."""
 
     reason: CatalogReloadRefusal
     detail: str
@@ -253,9 +237,9 @@ class _CatalogReloadRefusal:
 
     @classmethod
     def from_failures(cls, failures: Sequence[CatalogCheckEntry]) -> _CatalogReloadRefusal:
-        """Refuse launches for a catalog whose file loads but some entries do not.
+        """Refuse launches for a catalog some of whose entries fail to load.
 
-        :param Sequence[CatalogCheckEntry] failures: Verdicts of the entries that failed.
+        :param Sequence[CatalogCheckEntry] failures: Verdicts of the failed entries.
         :return _CatalogReloadRefusal: An ``invalid`` refusal naming those entries.
         """
         return cls(
@@ -265,7 +249,7 @@ class _CatalogReloadRefusal:
         )
 
     def error(self) -> CatalogReloadRefusedError:
-        """Return the agent-facing tool error this refusal raises and reports.
+        """Return the tool error for this refusal.
 
         :return CatalogReloadRefusedError: The error, naming the failed entries.
         """
@@ -273,27 +257,22 @@ class _CatalogReloadRefusal:
 
 
 class PhaseSweepMCP:
-    """SDK-free implementation of every tool but ``get_guide``. Methods raise ``McpToolError``."""
+    """The tools other than ``get_guide``; failures an agent may see raise ``McpToolError``."""
 
     def __init__(
         self, registry: Registry, runs: RunStore, audit: AuditLogger | None = None
     ) -> None:
-        """Create the SDK-free MCP implementation.
+        """Bind the tools to a catalog, its run store and an audit log, for this object's life.
 
-        The run store, audit log and runner state directory stay bound to the
-        initial registry's ``state_dir`` for this object's lifetime.
-
-        :param Registry registry: Validated catalog registry.
-        :param RunStore runs: Persistent detached-run store.
-        :param AuditLogger | None audit: Optional audit sink override; defaults to the
-            ``stdio`` log under ``state_dir``.
+        :param Registry registry: Loaded catalog registry, possibly with failed entries.
+        :param RunStore runs: Detached-run store.
+        :param AuditLogger | None audit: Audit log, defaults to the ``stdio`` log under
+            ``state_dir``.
         """
         self._registry = registry
         self._state_dir = registry.state_dir
         # Tool calls run on worker threads; one lock serializes the edit check and swap.
         self._registry_lock = threading.Lock()
-        # A registry started with failed entries is the refused state: launches stay refused
-        # until a reload validates every entry.
         self._reload_refusal: _CatalogReloadRefusal | None = (
             _CatalogReloadRefusal.from_failures(registry.failures) if registry.failures else None
         )
@@ -301,20 +280,13 @@ class PhaseSweepMCP:
         self._audit = audit or AuditLogger(registry.state_dir / AUDIT_LOG_NAME)
 
     def _refresh_registry(self) -> tuple[Registry, _CatalogReloadRefusal | None]:
-        """Reread the catalog when its file or a listed config changed, and return what to serve.
+        """Reread the catalog when it or a listed config changed, and return what to serve.
 
-        The check hashes the catalog file and every config the held registry lists. An
-        unchanged catalog keeps the held registry; a registry that started with failed
-        entries is never unchanged, so each call retries the reload. A changed one is
-        reloaded through :meth:`Registry.load`, bound to this server's state directory and
-        collecting every entry's verdict so the refusal can name each failed entry, and is
-        swapped in whole only when every entry loads. A reload with any failure keeps the
-        held registry, which reads keep serving, and returns the refusal that launch
-        reports. A reload writes nothing, and its failure never escapes this method. Each
-        new refusal and each reload is logged once for the operator, with paths.
+        A reread is swapped in only when every entry loads; otherwise the held registry keeps
+        serving reads and the refusal is returned. It never raises.
 
-        :return tuple[Registry, _CatalogReloadRefusal | None]: Registry to serve, and
-            the refusal of the latest reread or ``None`` when the registry is current.
+        :return tuple[Registry, _CatalogReloadRefusal | None]: Registry to serve, and the
+            latest reread's refusal or ``None``.
         """
         with self._registry_lock:
             registry = self._registry
@@ -363,9 +335,9 @@ class PhaseSweepMCP:
             return registry, refusal
 
     def _catalog_status(self) -> JsonObject:
-        """Describe whether this response uses a catalog whose reload was refused.
+        """Report whether responses come from a catalog whose reread was refused.
 
-        :return JsonObject: Path-free catalog freshness and operator remedy.
+        :return JsonObject: Staleness, refusal reason and the operator's remedy.
         """
         refusal = self._reload_refusal
         return {
@@ -417,12 +389,12 @@ class PhaseSweepMCP:
         limit: int = DEFAULT_LIST_LIMIT,
         cursor: str | None = None,
     ) -> JsonObject:
-        """Return a path-free catalog page (ids, descriptions, phases, metric).
+        """Return one path-free catalog page.
 
-        :param int limit: Maximum catalog entries to return.
-        :param str | None cursor: Optional pagination cursor returned by a prior call.
-        :return JsonObject: Catalog page safe for the agent.
-        :raises McpToolError: If the cursor is not a non-negative integer offset.
+        :param int limit: Maximum entries to return.
+        :param str | None cursor: ``next_cursor`` from a prior page.
+        :raises McpToolError: The cursor is not a non-negative integer.
+        :return JsonObject: The page.
         """
         try:
             offset = 0 if cursor is None else int(cursor)
@@ -446,18 +418,11 @@ class PhaseSweepMCP:
 
     @staticmethod
     def explain_config(key: str | None = None) -> JsonObject:
-        """Describe a packaged config key without reading the catalog or experiment files.
+        """Describe a config key and the keys below it, or the top-level keys when ``key`` is blank.
 
-        A blank key returns top-level keys, their first description sentence and general notes.
-        A supplied key returns full descriptions for it and its descendants, with one entry per
-        discriminator variant, and the section rules and shared-block descriptions that govern
-        them, with no general notes.
-
-        :param str | None key: Config key as the reference spells it, such as ``phases[].sampler``,
-            ``phases.sampler`` or ``phases.0.sampler``.
-        :return JsonObject: The echoed key, whether it matched, the governing rules, the entries,
-            the closest documented keys when it did not, and the general notes when no key was
-            given.
+        :param str | None key: Config key, such as ``phases[].sampler`` or ``phases.0.sampler``.
+        :return JsonObject: The key, whether it matched, its rules and entries, the closest
+            keys when it did not match, and the general notes for a blank key.
         """
         rules: list[JsonValue] = []
         closest: list[JsonValue] = []
@@ -492,13 +457,12 @@ class PhaseSweepMCP:
         }
 
     def validate(self, experiment_id: str) -> JsonObject:
-        """Report an experiment's phase structure (never the command/env/storage).
+        """Report an experiment's metric, permissions and phase structure.
 
-        :param str experiment_id: Catalog experiment id to inspect.
-        :return JsonObject: Path-free validation payload for the agent.
-        :raises CatalogReloadRefusedError: If this experiment's config was edited
-            but the catalog reread that would load it was refused.
-        :raises ConfigChangedError: If the config changed after this call's reread.
+        :param str experiment_id: Catalog experiment id.
+        :raises CatalogReloadRefusedError: The config was edited and its reread was refused.
+        :raises ConfigChangedError: The config changed after this call's reread.
+        :return JsonObject: The path-free inspection payload.
         """
         registry, refusal = self._refresh_registry()
         reg = registry.get(experiment_id)
@@ -527,13 +491,13 @@ class PhaseSweepMCP:
         }
 
     def latest_run(self, experiment_id: str) -> JsonObject:
-        """Return the newest durable MCP run for one catalog experiment.
+        """Return an experiment's newest recorded run.
 
-        :param str experiment_id: Catalog id whose latest run should be resolved.
-        :return JsonObject: Path-free result with one computed run or ``found=false``.
-        :raises UnknownExperimentError: If ``experiment_id`` is not cataloged.
+        :param str experiment_id: Catalog experiment id.
+        :raises UnknownExperimentError: The id is not cataloged.
+        :return JsonObject: The run, or ``found=false``.
         """
-        # Only the id and the run store are needed, so an entry that failed to load still answers.
+        # An entry that failed to load still has runs to report.
         with contextlib.suppress(CatalogEntryInvalidError):
             self._refresh_registry()[0].get(experiment_id)
         handle = self._runs.latest_run_for(experiment_id)
@@ -553,19 +517,15 @@ class PhaseSweepMCP:
         force_snapshot_unavailable: bool = False,
         publication_integrity: McpPublicationState | None = None,
     ) -> JsonObject:
-        """Build one agent-visible run state with explicit recovery metadata.
+        """Build the agent-visible state of one run.
 
-        :param RunHandle handle: Persisted run handle to derive.
-        :param RunnerView | None view: The read's derivation of the runner, or
-            ``None`` to derive it here; every field below uses the same one.
-        :param bool force_snapshot_unavailable: The result response has already
-            reported its terminal snapshot unavailable, so the failure says so too.
+        :param RunHandle handle: The run.
+        :param RunnerView | None view: The read's runner view, or ``None`` to derive one.
+        :param bool force_snapshot_unavailable: The response reports the terminal snapshot
+            unavailable, so the failure must too.
         :param McpPublicationState | None publication_integrity: The response's publication
-            verdict, whose step a run with no failure reports; ``None`` when it reports none.
-        :return JsonObject: Run id, state, launch timestamp, and recovery flag.
-            ``runner_observable`` is False for a running run whose runner is in
-            another PID namespace and cannot be proven gone; ``recovery_required``
-            is then also True once that runner's heartbeat is stale.
+            verdict, whose step a run with no failure reports.
+        :return JsonObject: Run id, state, launch time, recovery flag, observability and failure.
         """
         if view is None:
             view = self._runs.runner_view(handle)
@@ -594,8 +554,8 @@ class PhaseSweepMCP:
     def status(self, run_id: str) -> JsonObject:
         """Return one run's per-phase progress, winner presence and process state.
 
-        :param str run_id: Detached run id returned by ``launch`` or ``latest_run``.
-        :return JsonObject: Path-free status payload for the agent.
+        :param str run_id: Run id.
+        :return JsonObject: The path-free status payload.
         """
         read = self._read_result(run_id)
         handle = read.handle
@@ -638,18 +598,13 @@ class PhaseSweepMCP:
         run_id: str,
         timeout_seconds: int = AWAIT_DEFAULT_TIMEOUT_SECONDS,
     ) -> JsonObject:
-        """Wait for terminal state, required recovery, a new phase winner or the clamped timeout.
+        """Reread a run's status until it ends, needs recovery, gains a phase winner or times out.
 
-        Read-only rechecks resolve durable state every ``AWAIT_RECHECK_SECONDS``. Reserve time
-        for the next estimated read; an already-running blocking read may cross the deadline.
-        Return the current full status on timeout.
+        A read already running when the deadline passes is not interrupted.
 
-        :param str run_id: Detached run id to wait on.
-        :param int timeout_seconds: Requested wait, clamped to
-            [``AWAIT_MIN_TIMEOUT_SECONDS``, ``AWAIT_MAX_TIMEOUT_SECONDS``].
-        :return JsonObject: ``status`` payload plus ``changed`` and
-            ``reason`` (``recovery_required`` / ``terminal`` /
-            ``phase_completed`` / ``timeout``).
+        :param str run_id: Run id.
+        :param int timeout_seconds: Requested wait, clamped to the ``AWAIT_*`` bounds.
+        :return JsonObject: The status payload plus ``changed`` and ``reason``.
         """
         timeout = min(
             AWAIT_MAX_TIMEOUT_SECONDS, max(AWAIT_MIN_TIMEOUT_SECONDS, int(timeout_seconds))
@@ -695,12 +650,12 @@ class PhaseSweepMCP:
         return result
 
     def _require_run_handle(self, run_id: str) -> RunHandle:
-        """Load the exact run or explain why its persisted handle is unavailable.
+        """Load a run's handle.
 
-        :param str run_id: Run id supplied by the caller.
-        :raises UnknownRunError: The run has no persisted records.
-        :raises UnreadableRunRecordError: Persisted records exist but no handle can be read.
-        :return RunHandle: The persisted run handle.
+        :param str run_id: Run id.
+        :raises UnknownRunError: The run has no records.
+        :raises UnreadableRunRecordError: Records exist but no handle can be read.
+        :return RunHandle: The handle.
         """
         handle = self._runs.get(run_id)
         if handle is None:
@@ -712,13 +667,13 @@ class PhaseSweepMCP:
     def _read_result(self, run_id: str) -> _RunRead:
         """Read one run's status and winners from its frozen snapshot or one live study read.
 
-        :param str run_id: Persisted run id.
-        :raises UnknownRunError: The run id has no persisted records.
+        :param str run_id: Run id.
+        :raises UnknownRunError: The run has no records.
         :raises UnreadableRunRecordError: The run has no readable handle.
         :raises RunSnapshotUnavailableError: The read needs the run's config snapshot and it
             is unusable.
         :raises RunPersistentStateUnavailableError: The live study read failed.
-        :return _RunRead: The read, with winners withheld when publication is not usable.
+        :return _RunRead: The read; winners are empty when the publication is not usable.
         """
         self._refresh_registry()
         handle = self._require_run_handle(run_id)
@@ -789,13 +744,12 @@ class PhaseSweepMCP:
         return _RunRead(handle, view, entry, experiment, status, winners, source)
 
     def _load_run_experiment(self, handle: RunHandle) -> Experiment:
-        """Load the exact config snapshot pinned by the run handle.
+        """Load the config snapshot a run was launched with.
 
-        :param RunHandle handle: Persisted run identity whose snapshot should be loaded.
-        :return Experiment: Parsed experiment from the launched per-run snapshot.
-        :raises RunSnapshotUnavailableError: If the snapshot is missing,
-            unreadable, not an experiment, or no longer matches the hash
-            recorded in the handle.
+        :param RunHandle handle: The run.
+        :raises RunSnapshotUnavailableError: The snapshot is missing, invalid or does not match
+            the handle's digest.
+        :return Experiment: The run's config.
         """
         try:
             return self._runs.load_config_snapshot(handle)
@@ -804,12 +758,10 @@ class PhaseSweepMCP:
             raise RunSnapshotUnavailableError(handle.run_id) from None
 
     def winners(self, run_id: str) -> JsonObject:
-        """Return winning sampled hyperparameters under the run's visibility policy.
+        """Return a run's phase winners under its parameter visibility policy.
 
-        Use the run's saved config for live results and its frozen snapshot after termination.
-
-        :param str run_id: Detached run id whose snapshot should be read.
-        :return JsonObject: Path-free winners payload for the agent.
+        :param str run_id: Run id.
+        :return JsonObject: The path-free winners payload.
         """
         read = self._read_result(run_id)
         status = read.status
@@ -846,18 +798,19 @@ class PhaseSweepMCP:
     def _terminal_result_snapshot(
         self, handle: RunHandle, view: RunnerView
     ) -> RunResultSnapshot | None:
-        """Return a live run's current view or require its frozen terminal snapshot.
+        """Return a run's frozen result snapshot, or ``None`` while the run may still be live.
 
-        :param RunHandle handle: Resolved run whose terminal status should be inspected.
-        :param RunnerView view: The read's derivation of the runner.
-        :return RunResultSnapshot | None: Validated snapshot, or ``None`` while
-            the run remains non-terminal.
-        :raises RunResultSnapshotUnavailableError: A terminal run has no
-            terminal status, or its immutable result snapshot is absent or invalid.
+        Each "unavailable" verdict rereads the status after its liveness probe, since the
+        runner may finish its write in between.
+
+        :param RunHandle handle: The run.
+        :param RunnerView view: The read's runner view.
+        :raises RunResultSnapshotUnavailableError: The run ended with no terminal status, or
+            its snapshot is pending, absent or invalid.
+        :return RunResultSnapshot | None: The snapshot, or ``None`` for a live run.
         """
         terminal_status = self._runs.recorded_terminal_status(handle)
         if terminal_status is None:
-            # Ended boots settle cleanup, not historical results. Recheck status after probing.
             if self._runs.runner_may_be_alive(handle, view=view):
                 return None
             terminal_status = self._runs.recorded_terminal_status(handle)
@@ -866,7 +819,6 @@ class PhaseSweepMCP:
         if terminal_status.get("result_snapshot_state") == "pending":
             if self._runs.runner_may_be_alive(handle, view=view):
                 return None
-            # Recheck finalization after the liveness probe.
             latest_status = self._runs.recorded_terminal_status(handle)
             if latest_status is None or latest_status.get("result_snapshot_state") == "pending":
                 raise RunResultSnapshotUnavailableError(handle.run_id, "pending")
@@ -876,7 +828,6 @@ class PhaseSweepMCP:
             return snapshot
         if self._runs.observe(handle, view=view).state == "running":
             return None
-        # Recheck finalization after deriving terminal state.
         latest_status = self._runs.recorded_terminal_status(handle)
         if latest_status is not None:
             terminal_status = latest_status
@@ -894,29 +845,26 @@ class PhaseSweepMCP:
         )
 
     def launch(self, experiment_id: str, from_phase: str | None = None) -> JsonObject:
-        """Start the sweep as a detached background run; return its run_id.
+        """Start an experiment as a detached run.
 
-        :param str experiment_id: Catalog experiment id to launch.
-        :param str | None from_phase: Optional phase to resume from once the earlier phases
-            the remaining phases inherit have winners.
-        :return JsonObject: Launch result containing run id, experiment id, and running state.
-        :raises CatalogReloadRefusedError: If the edited catalog or a config it lists
-            fails validation, or it names another state directory than this server's.
-        :raises UnknownExperimentError: If ``experiment_id`` is not cataloged.
-        :raises PermissionDeniedError: If the entry does not allow launching, or
-            does not allow ``from_phase`` resumes.
-        :raises InvalidPhaseError: If ``from_phase`` names no phase of this experiment.
-        :raises ResumeNotReadyError: If an earlier phase has no compatible winner.
-        :raises ResumePublicationUnusableError: If the recorded publication no longer
-            validates or this server cannot read it.
-        :raises LaunchInProgressError: If another launch currently holds the launch lock.
-        :raises ExperimentBusyError: If this experiment already has a live run.
-        :raises ConcurrencyLimitError: If the server is at ``max_concurrent_runs``.
-        :raises ConfigChangedError: If the cataloged config changed after this call's reread.
-        :raises RunnerExitedBeforeReceiptError: If the spawned runner exited before it
-            recorded its launch receipt.
-        :raises RuntimeError: If no unused run id could be minted, or the spawned
-            runner has no kernel process start time to make cancellation PID-reuse safe.
+        :param str experiment_id: Catalog experiment id.
+        :param str | None from_phase: Phase to resume from.
+        :raises CatalogReloadRefusedError: The catalog does not fully validate.
+        :raises UnknownExperimentError: The id is not cataloged.
+        :raises PermissionDeniedError: The entry allows no launch, or no ``from_phase``.
+        :raises InvalidPhaseError: ``from_phase`` names no phase of the experiment.
+        :raises ResumeNotReadyError: An earlier phase has no compatible winner.
+        :raises ResumePublicationUnusableError: The publication does not validate or cannot
+            be read.
+        :raises LaunchInProgressError: Another launch holds the launch lock.
+        :raises ExperimentBusyError: The experiment already has a live run.
+        :raises ConcurrencyLimitError: The server is at ``max_concurrent_runs``.
+        :raises RunCapacityUnknownError: A run record is unreadable.
+        :raises ConfigChangedError: The config changed after this call's reread.
+        :raises RunnerExitedBeforeReceiptError: The runner exited before its launch receipt.
+        :raises RuntimeError: No unused run id could be minted, or the runner's process
+            identity could not be read.
+        :return JsonObject: The run id, experiment id and ``running`` state.
         """
         args: JsonObject = {"experiment_id": experiment_id, "from_phase": from_phase}
         resolved: JsonObject = {}
@@ -1048,32 +996,26 @@ class PhaseSweepMCP:
         return {"run_id": handle.run_id, "experiment_id": experiment_id, "state": "running"}
 
     def cancel(self, run_id: str) -> JsonObject:
-        """Stop a running sweep: SIGTERM -> grace -> SIGKILL the runner's group.
+        """Stop a running run: SIGTERM, a grace period, then SIGKILL to the runner's group.
 
-        The terminal state is reported as ``cancelled`` only when the runner
-        records its cancellation status. If the runner group is gone but no
-        status was written, cleanup remains uncertain because trial process
-        groups may still be alive.
+        Trial groups are separate from the runner's, so cleanup is confirmed only by the
+        runner's own terminal status or by recovery.
 
-        :param str run_id: Detached run id to cancel.
-        :return JsonObject: Cancellation result containing final state and optional cleanup confirmation.
-        :raises UnknownRunError: If ``run_id`` names no persisted run.
-        :raises UnreadableRunRecordError: If persisted records exist but no handle can be read.
-        :raises PermissionDeniedError: If the run did not allow cancel at launch, or its
-            catalog entry no longer does.
-        :raises RunLaunchUnsettledError: If the launch has not yet persisted a
-            process identity, so there is nothing safe to signal.
-        :raises RunNamespaceMismatchError: If the runner was recorded in another
-            PID namespace, where its PID and process group cannot be signalled.
-        :raises McpToolError: Cleanup needs operator recovery instead of cancellation.
+        :param str run_id: Run id.
+        :raises UnknownRunError: The run has no records.
+        :raises UnreadableRunRecordError: Records exist but no handle can be read.
+        :raises PermissionDeniedError: Cancel was not allowed at launch or is not allowed now.
+        :raises RunLaunchUnsettledError: The launch has no process identity yet.
+        :raises RunNamespaceMismatchError: The runner is in another PID namespace.
+        :raises McpToolError: Cleanup needs operator recovery.
+        :return JsonObject: The final state, cleanup confirmation and recovery flag.
         """
         args: JsonObject = {"run_id": run_id}
         resolved: JsonObject = {}
         state_before: JsonObject | None = None
         result: JsonObject
         try:
-            # Permission below follows the reread catalog, or the last valid one after a
-            # refused reread, so a catalog typo cannot leave a live run unstoppable.
+            # A refused reread keeps the last valid catalog, so a typo cannot strand a live run.
             self._refresh_registry()
             handle = self._require_run_handle(run_id)
             resolved = {"experiment_id": handle.experiment_id, "run_id": run_id}
@@ -1089,7 +1031,6 @@ class PhaseSweepMCP:
             }
             if observation.state == "running":
                 with self._runs.transition_lock(handle):
-                    # Refresh the durable handle and runner view under the transition lock.
                     handle = self._require_run_handle(run_id)
                     view = self._runs.runner_view(handle)
                     observation = self._runs.observe(handle, view=view)
@@ -1099,7 +1040,6 @@ class PhaseSweepMCP:
                     }
                     if observation.state == "running":
                         if handle.launch_state == "launching":
-                            # A pre-spawn handle supplies no process identity to cancel.
                             raise RunLaunchUnsettledError(run_id)
                         if observation.recovery_required and (
                             view.visibility != "observable"
@@ -1113,7 +1053,6 @@ class PhaseSweepMCP:
                                     self._runs.mark_cleanup_uncertain(handle, failure=failure)
                                 raise McpToolError(str(failure["remediation"]))
                         if view.visibility == "unobservable":
-                            # Foreign-namespace numbers cannot be signalled locally.
                             raise RunNamespaceMismatchError(run_id)
                         # Reserve cleanup before releasing the transition lock.
                         self._runs.mark_cleanup_uncertain(handle)
@@ -1122,15 +1061,11 @@ class PhaseSweepMCP:
             confirmed: bool | None = None
             if after == "running":
                 # Signal outside the transition lock; concurrent cancels may find the group gone.
-                # Separate trial groups require runner-reported cleanup evidence.
                 identity = self._runs.cleanup_identity(handle)
                 gone = view.visibility == "gone"
                 same_boot = identity.boot_id is not None and identity.boot_id == read_boot_id()
-                # A prior boot proves the runner and its trials gone without a
-                # signal; a runner proven absent from another PID namespace
-                # proves only its own group gone. An unknown boot cannot make
-                # saved PID/starttime safe to signal after reboot, and another
-                # PID namespace cannot be signalled from here at all.
+                # A prior boot ("gone") proves the trials gone too; "absent" proves only the
+                # runner's own group gone. Only a same-boot, observable PID is safe to signal.
                 runner_group_gone = (
                     gone
                     or view.visibility == "absent"
@@ -1157,8 +1092,7 @@ class PhaseSweepMCP:
                         or cleanup_recovered
                     )
                     if confirmed and not cleanup_recovered:
-                        # Recovery owns any remaining marker after recording
-                        # cleanup; it may still be repairing the frozen result.
+                        # After recovery recorded cleanup, its marker is recovery's to clear.
                         self._runs.clear_cleanup_uncertain(handle)
                     observation = self._runs.observe(handle, view=view)
                     after = observation.state
@@ -1201,27 +1135,23 @@ class PhaseSweepMCP:
         return result
 
     def _require_resume_ready(self, reg: RegisteredExperiment, from_phase: str) -> None:
-        """Apply runner preflight acceptance to all skipped phases before spawning.
+        """Refuse a resume the runner's preflight would refuse for any skipped phase.
 
-        Use one publication resolution for every prerequisite winner.
-
-        :param RegisteredExperiment reg: Registered experiment being resumed.
-        :param str from_phase: Requested phase to resume from.
-        :raises ResumeNotReadyError: If an earlier phase has no published
-            winner, or its winner or source evidence is unusable or
-            incompatible with the current config.
-        :raises ResumePublicationUnusableError: If the recorded publication no
-            longer validates or this server cannot read it.
+        :param RegisteredExperiment reg: Experiment being resumed.
+        :param str from_phase: Phase to resume from.
+        :raises ResumeNotReadyError: A skipped phase has no usable winner for the current config.
+        :raises ResumePublicationUnusableError: The publication does not validate or cannot
+            be read.
         """
         if reg.phase_names.index(from_phase) == 0:
             return
 
         def refusal(phase_name: str, exc: Exception) -> Exception:
-            """Translate a resume refusal without exposing its internal diagnostic.
+            """Map an engine refusal to the path-free MCP refusal.
 
-            :param str phase_name: Earlier phase whose winner was being checked.
-            :param Exception exc: Engine refusal from publication or winner validation.
-            :return Exception: The MCP refusal, or an unexpected exception unchanged.
+            :param str phase_name: Skipped phase whose winner was checked.
+            :param Exception exc: The engine refusal.
+            :return Exception: The MCP refusal, or ``exc`` unchanged when it is unexpected.
             """
             if isinstance(exc, (PublicationIntegrityError, PublicationAccessError)):
                 log.info("resume refused for experiment=%s: %s", reg.id, exc)
@@ -1261,14 +1191,13 @@ class PhaseSweepMCP:
     def _current_config_bytes(
         reg: RegisteredExperiment, refusal: _CatalogReloadRefusal | None = None
     ) -> bytes:
-        """Read a cataloged config only while it still holds the bytes its registry validated.
+        """Read a cataloged config, refusing when it no longer holds the bytes the registry loaded.
 
-        :param RegisteredExperiment reg: Catalog entry to verify.
-        :param _CatalogReloadRefusal | None refusal: Refusal of this call's reread, if any.
-        :return bytes: Current config bytes when their SHA-256 matches the entry.
-        :raises CatalogReloadRefusedError: If the file is unreadable or changed and the
-            reread was refused.
-        :raises ConfigChangedError: If the file is unreadable or changed after the reread.
+        :param RegisteredExperiment reg: Catalog entry.
+        :param _CatalogReloadRefusal | None refusal: This call's reread refusal, if any.
+        :raises CatalogReloadRefusedError: The file changed and the reread was refused.
+        :raises ConfigChangedError: The file changed after the reread.
+        :return bytes: The config bytes.
         """
         try:
             data: bytes | None = reg.config_path.read_bytes()
@@ -1282,11 +1211,11 @@ class PhaseSweepMCP:
         return data
 
     def _pending_handle(self, reg: RegisteredExperiment, run_id: str) -> RunHandle:
-        """Build the pre-spawn handle persisted before ``Popen``.
+        """Build the handle a launch persists before it spawns the runner.
 
         :param RegisteredExperiment reg: Catalog entry being launched.
-        :param str run_id: Server-minted run id for the pending launch.
-        :return RunHandle: Launching-state handle without process identity.
+        :param str run_id: Minted run id.
+        :return RunHandle: A ``launching`` handle with no process identity.
         """
         return RunHandle(
             run_id=run_id,
@@ -1313,15 +1242,14 @@ class PhaseSweepMCP:
         cleanup_confirmed: bool,
         error_class: str,
     ) -> None:
-        """Finalize a known failed launch without masking its original error.
+        """Write a failed launch's terminal status, logging rather than raising on failure.
 
-        :param RunHandle pending: Durable pre-spawn handle to finalize.
+        :param RunHandle pending: The launch's pre-spawn handle.
         :param bool cleanup_confirmed: Whether any spawned runner group is confirmed gone.
-        :param str error_class: Operator-facing class of the original launch failure.
+        :param str error_class: Class name of the launch failure.
         """
         try:
-            # The runner can finish before the server detects its own bookkeeping
-            # failure. Its terminal result is authoritative once cleanup is done.
+            # A runner that already wrote its own terminal status keeps it.
             if self._runs.recorded_terminal_status(pending) is not None:
                 return
             write_status_file_if_absent(
@@ -1353,12 +1281,12 @@ class PhaseSweepMCP:
         *,
         acknowledged: bool,
     ) -> bool:
-        """Terminate a spawned runner whose durable bookkeeping failed.
+        """Kill a spawned runner whose launch bookkeeping failed.
 
-        :param RunHandle handle: Spawned runner identity available in memory.
-        :param BaseException original_error: Launch failure preserved for diagnostics.
+        :param RunHandle handle: The runner's in-memory identity.
+        :param BaseException original_error: The launch failure, for the log.
         :param bool acknowledged: Whether the runner may already have launched trials.
-        :return bool: Whether runner and possible trial groups are confirmed gone.
+        :return bool: Whether the runner and any trial groups are confirmed gone.
         """
         marker_written = False
         try:
@@ -1390,7 +1318,7 @@ class PhaseSweepMCP:
             )
             return False
         if cleanup_confirmed and acknowledged:
-            # Acknowledged runners need terminal cleanup evidence for separate trial groups.
+            # Trial groups are separate, so only the runner's terminal status confirms them gone.
             terminal = self._runs.recorded_terminal_status(handle)
             cleanup_confirmed = terminal is not None and terminal.get("cleanup_confirmed") is True
         if cleanup_confirmed:
@@ -1418,21 +1346,18 @@ class PhaseSweepMCP:
         from_phase: str | None,
         preparation: PreparedRun,
     ) -> RunHandle:
-        """Spawn a blocked runner and acknowledge its durable process receipt.
+        """Spawn the runner blocked, wait for its persisted receipt, then release it.
 
-        :param RegisteredExperiment reg: Registered experiment to run.
-        :param str | None from_phase: Optional phase to resume from.
-        :param PreparedRun preparation: Durable preparation and inherited launch lease.
-        :raises OSError: The log or detached runner cannot be opened before spawn.
-        :raises RuntimeError: If this process's PID namespace is unreadable, so
-            the child's PID could not be tied to the namespace that numbers it.
-        :raises _SpawnBookkeepingError: Post-spawn identity bookkeeping fails; the
-            exception records whether cleanup of the spawned process group was confirmed.
-        :return RunHandle: Runner-validated spawned handle.
+        :param RegisteredExperiment reg: Experiment to run.
+        :param str | None from_phase: Phase to resume from.
+        :param PreparedRun preparation: The launch's preparation and inherited lease.
+        :raises OSError: The log or the runner cannot be opened.
+        :raises RuntimeError: This process's PID namespace is unreadable.
+        :raises _SpawnBookkeepingError: A step after the spawn failed.
+        :return RunHandle: The spawned run's handle, as the runner persisted it.
         """
         pending = preparation.handle
         run_id = pending.run_id
-        # Require the inherited PID namespace before allocating pipes or spawning.
         pid_namespace = read_pid_namespace()
         if pid_namespace is None:
             raise RuntimeError("cannot read this process's PID namespace; launch refused")
@@ -1560,20 +1485,13 @@ class PhaseSweepMCP:
                         os.close(fd)
 
     def _runner_stop_step(self, handle: RunHandle) -> str | None:
-        """Name the operator's route to stop a running run that cancel_run refuses.
+        """Name the operator's way to stop a running run whose cancellation was refused.
 
-        A signal step is given only while the runner may be alive. A runner that exited
-        leaves a run that reads as running until recovery settles it, as a pending result
-        snapshot does; its group no longer exists and the number may now lead another
-        job's group, so the route is the run's recovery step, never a signal.
+        A runner that has exited gets its recovery step, never a signal: its PID may now
+        lead another job's group.
 
-        :param RunHandle handle: Run whose cancellation was refused.
-        :return str | None: Where ``RunStore.runner_may_be_alive`` rules the runner out, the
-            remediation a read of the run reports, else its recover-run step. Otherwise the
-            route naming its PID when this server can probe it and its numbers
-            are the host's, else the run id to find the runner by, or the recorded failure's
-            remediation for an unobservable runner whose run requires recovery. ``None``
-            when the run is not running.
+        :param RunHandle handle: The run.
+        :return str | None: The step, or ``None`` when the run is not running.
         """
         view = self._runs.runner_view(handle)
         observation = self._runs.observe(handle, view=view)
@@ -1593,19 +1511,13 @@ class PhaseSweepMCP:
         return runner_stop_step(handle.run_id, None)
 
     def _cancel_allowed(self, handle: RunHandle) -> bool:
-        """Require both launch-time and current cancellation permission.
+        """Return whether the run allowed cancel at launch and its catalog entry still does.
 
-        A catalog edit may revoke permission but cannot grant it. Decataloged runs retain their
-        launch-time permission. An id whose entry failed to load when the server started keeps
-        ``allow.cancel`` only while every catalog entry with that id declares it, because those
-        blocks parsed, so a live run stays stoppable when its config breaks. An edit made while
-        an entry fails applies, like any other, once every entry loads.
+        A decataloged run keeps its launch-time permission; an entry that failed to load
+        grants it only while every entry with that id declares ``allow.cancel``.
 
-        :param RunHandle handle: Run handle whose cancellation permission should be checked.
-        :return bool: Whether both launch-time and current permission are true, where the
-            current permission for an id that failed to load is granted only by every entry
-            with that id in the held catalog; or the launch-time permission alone when the id
-            is no longer cataloged.
+        :param RunHandle handle: The run.
+        :return bool: Whether cancellation is allowed.
         """
         if not handle.allow_cancel:
             return False
