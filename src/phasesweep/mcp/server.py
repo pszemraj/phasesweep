@@ -86,7 +86,10 @@ ExperimentId = Annotated[
 ]
 RunId = Annotated[
     str,
-    Field(description=f"MCP run id returned by {TOOL_LAUNCH_RUN}.", pattern=SAFE_NAME_JSON_PATTERN),
+    Field(
+        description=f"MCP run id returned by {TOOL_LAUNCH_RUN} or {TOOL_GET_LATEST_RUN}.",
+        pattern=SAFE_NAME_JSON_PATTERN,
+    ),
 ]
 PhaseName = Annotated[
     str,
@@ -183,7 +186,7 @@ MaybePhaseName = Annotated[
 ListLimit = Annotated[
     int,
     Field(
-        description="Maximum catalog entries to return. Use the next_cursor value to fetch more.",
+        description="Maximum catalog entries to return.",
         ge=1,
         le=100,
     ),
@@ -207,11 +210,7 @@ ConfigKey = Annotated[
 AwaitTimeoutSeconds = Annotated[
     int,
     Field(
-        description=(
-            "Seconds to block waiting for the run to change before returning its current status. "
-            f"At most {AWAIT_MAX_TIMEOUT_SECONDS}; to keep waiting longer, call await_run again "
-            "with the same run_id."
-        ),
+        description="Seconds to wait for the run to change before returning its current status.",
         ge=AWAIT_MIN_TIMEOUT_SECONDS,
         le=AWAIT_MAX_TIMEOUT_SECONDS,
     ),
@@ -895,8 +894,7 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         "Get Run Status",
         "Read process state and per-phase progress for exactly one run_id. Use as a single "
         "status check when await_run is unsuitable, never in a polling loop. State is "
-        "run.state; stop if run.recovery_required is true. Read-only: reuse the run_id returned "
-        "by launch_run or get_latest_run.",
+        "run.state; stop if run.recovery_required is true. Read-only.",
     )
     async def get_run_status(run_id: RunId) -> GetRunStatusResult:
         """Read one run's status.
