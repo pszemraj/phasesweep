@@ -506,7 +506,7 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
             assert blocked.exit_code != 0
             assert "could not be" in blocked.output
             assert f"fix: {OPERATOR_STEPS[OperatorAction.RESTORE_LEDGER]}." in blocked.output
-            assert "Retry phasesweep mcp recover-run after repairing" in blocked.output
+            assert "then run the same recover-run command again" in blocked.output
             if damage == "permission-denied":
                 assert ledger.stat().st_mode & 0o777 == 0
             else:
