@@ -70,10 +70,7 @@ def _write_yaml_atomic(path: Path, payload: object) -> None:
 
 @contextlib.contextmanager
 def _file_log_handler(path: Path) -> Iterator[None]:
-    """Capture phasesweep logs, and a routed failure with its advice, in the run log.
-
-    The logger keeps a ``DEBUG`` level a caller set, so a verbose run records debug messages and
-    the traceback of a routed failure; otherwise it records from ``INFO``.
+    """Capture phasesweep logs from ``INFO``, or ``DEBUG`` when a caller set it, and a routed failure with its advice, in the run log.
 
     :param Path path: Log file path to append to.
     :raises PhaseSweepError: The operational failure raised inside the context.
@@ -119,19 +116,7 @@ def _write_trials_csv(
     *,
     repeats: RepeatAxis | None = None,
 ) -> None:
-    """Snapshot every trial in ``study`` to ``path`` as stdlib CSV.
-
-    The ``state`` column is the label run logs and status tables use, so an
-    interrupted trial reads ``INTERRUPTED`` and one outside the current bounds ``INFEASIBLE``.
-    A repeats phase gets a ``repeat_group`` column: the highest trial number
-    in the trial's group so far, grouped by the same key selection uses. An
-    incomplete group's label moves as more members are allocated.
-
-    Every user attribute is a column except the tracked trainer environment, which is
-    ledger provenance: its ``PATH`` and ``HOME`` values are noise in a results table.
-    A rerun's source therefore shows as ``user_attr:phasesweep_rerun_of``. The
-    ``attempt_dir`` column names the directory holding the attempt's own logs and records;
-    ``user_attr:phasesweep_trial_dir`` is the trainer's directory.
+    """Snapshot every trial in ``study`` to ``path`` as stdlib CSV, with run-log state labels and every user attribute but the environment.
 
     :param optuna.Study study: Study whose trials are serialized.
     :param Path path: Destination CSV path.
@@ -142,7 +127,9 @@ def _write_trials_csv(
     if not trials:
         return
     param_names = sorted({n for t in trials for n in t.params})
+    # The tracked environment is ledger provenance; its PATH and HOME are noise in a results table.
     attr_names = sorted({n for t in trials for n in t.user_attrs} - {TRAINER_ENV_ATTR})
+    # The highest trial number in each trial's repeat group so far, grouped as selection groups.
     labels = group_labels_for(trials, repeats)
     fieldnames = [
         "number",
@@ -185,12 +172,7 @@ def _refresh_recovered_trials_csv(
     *,
     settled: Iterable[optuna.Study] = (),
 ) -> None:
-    """Refresh each phase's ``trials.csv`` from the studies recovery opened and settled.
-
-    A configured phase shows the study status addresses. A phase the config no longer names,
-    renamed or removed, shows the study the attempt registry settled a trial in. Each study is
-    grouped by the repeat axis it recorded, so a changed phase never relabels its recorded trials
-    and recovery never leaves a settled trial out of date in the file scripts read.
+    """Refresh each phase's ``trials.csv``, grouped by its recorded repeat axis, from the studies recovery opened and settled.
 
     :param Mapping[str, Sequence[optuna.Study]] studies: Every recovered study by configured
         phase.
@@ -215,6 +197,8 @@ def _refresh_recovered_trials_csv(
                 if study is not None:
                     projected[phase.name] = study
     configured = {phase.name for phase in experiment.phases}
+    # A configured phase shows the study status addresses; a renamed or removed one shows the
+    # study the registry settled a trial in.
     for study in settled:
         owner = _study_phase(study.study_name)
         if owner is not None and owner[0] == experiment.experiment and owner[1] not in configured:
@@ -239,11 +223,7 @@ def _save_winner(
     *,
     generation_id: str,
 ) -> None:
-    """Persist a phase winner into its immutable generation namespace.
-
-    Real winners carry a phase fingerprint for resume validation; dry-run placeholders
-    are never saved. Environment identity excludes ambient values. Evidence
-    provenance remains a winner-only field.
+    """Persist a phase winner, with its fingerprint for resume validation, into its immutable generation namespace.
 
     :param Experiment experiment: Parsed experiment config; supplies the metric name used in
         the persisted payload.
@@ -311,13 +291,7 @@ def _warn_environment_drift(
     stored_digest: str,
     stored_environment: dict[str, str] | None = None,
 ) -> None:
-    """Warn once when result reuse crosses semantic environment cohorts.
-
-    Skipped-phase loading and no-work replay reuse results without allocating trials;
-    ordinary top-ups refuse cohort drift before allocation. The warning names the
-    variables that differ as the cohort refusal does
-    (:func:`phasesweep.engine.study_policy._describe_environment_changes`) when the caller
-    holds the winning trial's recorded mapping, and shows the two digests otherwise.
+    """Warn once when reusing a result without allocating crosses environment cohorts, naming the changes or the digests.
 
     :param Experiment experiment: Parsed experiment supplying the current contract.
     :param str phase_name: Phase whose winner was reused, used in the warn-once key.
@@ -350,10 +324,6 @@ def _warn_environment_drift(
 
 def resume_start(experiment: Experiment, phase_name: str) -> str | None:
     """Name the phase to resume from after a resume refused a skipped phase's winner.
-
-    A resume checks the skipped winners it needs in config order, so every phase it needs
-    before the refused one has passed, and a resume that starts at the refused phase needs
-    none of the winners that failed.
 
     :param Experiment experiment: The experiment being resumed.
     :param str phase_name: The skipped phase whose winner was refused.
