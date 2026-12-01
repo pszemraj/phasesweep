@@ -22,7 +22,6 @@ from phasesweep.engine.paths import (
     _trial_dir_for,
     _trial_dir_name,
     _trial_dir_opener,
-    _valid_trial_dir_name,
 )
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.state import (
@@ -568,9 +567,9 @@ def _owner_directory(phase_dir: Path, owner: FrozenTrial) -> TrialDirectory:
     :return TrialDirectory: The directory, its opener's number and attempt.
     """
     try:
-        name = _valid_trial_dir_name(_required_trial_dir(owner).name, label="trial directory")
-        attempt_id = owner.user_attrs.get(ATTEMPT_ID_ATTR)
-        if not isinstance(attempt_id, str) or name != _trial_dir_name(owner.number, attempt_id):
+        name = _required_trial_dir(owner).name
+        _, attempt_id = _trial_dir_opener(name)
+        if name != _own_directory_name(owner):
             raise ValueError(f"{name!r} does not name the trial and attempt that opened it")
         return TrialDirectory(phase_dir / name, owner.number, attempt_id)
     except ValueError as exc:
