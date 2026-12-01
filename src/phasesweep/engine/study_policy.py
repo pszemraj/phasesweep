@@ -1048,14 +1048,11 @@ def _record_reruns(study: optuna.Study, phase: Phase | None) -> list[tuple[int, 
     return [(source.number, reruns[source.number]) for source in sources]
 
 
-def _trial_environment(
-    study: optuna.Study, trial: optuna.trial.FrozenTrial, *, restore: bool
-) -> str | None:
+def _trial_environment(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> str | None:
     """Return a trial's environment digest, or its allocation's when it never launched.
 
     :param optuna.Study study: Study containing the allocation context.
     :param optuna.trial.FrozenTrial trial: The trial.
-    :param bool restore: Write the allocation's digest onto an unlaunched trial lacking one.
     :return str | None: The digest, or ``None`` when unknown.
     """
     attrs = trial.user_attrs
@@ -1066,10 +1063,6 @@ def _trial_environment(
         return None
     for record in reversed(_allocation_contexts(study)):
         if trial.number >= record["first_trial_number"]:
-            if restore:
-                optuna.Trial(study, trial._trial_id).set_user_attr(
-                    TRAINER_ENV_DIGEST_ATTR, record["trainer_environment"]
-                )
             return record["trainer_environment"]
     return None
 
@@ -1210,7 +1203,7 @@ def _validate_environment_cohort(study: optuna.Study, current: EnvironmentIdenti
     recorded: set[str] = set()
     elsewhere: list[optuna.trial.FrozenTrial] = []
     for trial in trials:
-        environment = _trial_environment(study, trial, restore=False)
+        environment = _trial_environment(study, trial)
         if environment is None:
             missing.append(trial.number)
             continue

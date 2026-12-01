@@ -29,6 +29,7 @@ from phasesweep.engine.paths import _trial_dir_for
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
+    TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
     _trial_outcome_payload,
@@ -82,8 +83,13 @@ def project_stale_trials(
         for trial in mirror.get_trials(deepcopy=False, states=(_RUNNING,)):
             outcome = outcomes.get(trial.number)
             predicted, _ = _stale_trial_settlement(trial, outcome)
-            if TRIAL_DIR_ATTR not in trial.user_attrs:
-                _trial_environment(mirror, trial, restore=True)
+            environment = _trial_environment(mirror, trial)
+            if environment is not None and environment != trial.user_attrs.get(
+                TRAINER_ENV_DIGEST_ATTR
+            ):
+                optuna.Trial(mirror, trial._trial_id).set_user_attr(
+                    TRAINER_ENV_DIGEST_ATTR, environment
+                )
             if predicted == "EVIDENCE_PENDING":
                 evidence_pending = True
                 if not assume_pending_failures:
@@ -182,8 +188,13 @@ def _recover_study_trials(
         if confirm and terminal:
             _record_cleanup_recovery(study, trial)
         elif confirm:
-            if TRIAL_DIR_ATTR not in trial.user_attrs:
-                _trial_environment(study, trial, restore=True)
+            environment = _trial_environment(study, trial)
+            if environment is not None and environment != trial.user_attrs.get(
+                TRAINER_ENV_DIGEST_ATTR
+            ):
+                optuna.Trial(study, trial._trial_id).set_user_attr(
+                    TRAINER_ENV_DIGEST_ATTR, environment
+                )
             if not _fail_stale_running_trial(
                 study, trial, record=record, experiment=experiment, report=report
             ):
