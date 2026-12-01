@@ -27,7 +27,7 @@ from phasesweep.config.common import SAFE_NAME_PATTERN, _validate_safe_name
 from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.artifacts import read_yaml_or_none
-from phasesweep.engine.bounds import trial_outcome_reason
+from phasesweep.engine.bounds import trial_reason
 from phasesweep.engine.confound import (
     ConfoundBlock,
     _confound_summary,
@@ -95,7 +95,6 @@ from phasesweep.engine.selection import (
 )
 from phasesweep.engine.state import (
     DURATION_ATTR,
-    FAILURE_REASON_ATTR,
     FINISHED_TRIAL_STATES,
     OBSERVED_PREFIX,
     RERUN_OF_ATTR,
@@ -1501,20 +1500,6 @@ def _recorded_count(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def _trial_reason(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str | None:
-    """Read the recorded execution failure or outcome cause for a trial, or describe its measurement.
-
-    :param optuna.trial.FrozenTrial trial: Trial whose diagnostic is displayed.
-    :param Experiment experiment: Config whose bounds judge a measured trial.
-    :return str | None: Recorded execution failure, else
-        :func:`~phasesweep.engine.bounds.trial_outcome_reason`.
-    """
-    failure = trial.user_attrs.get(FAILURE_REASON_ATTR)
-    if isinstance(failure, str) and failure:
-        return failure
-    return trial_outcome_reason(trial, experiment)
-
-
 def _trial_dir_text(trial: optuna.trial.FrozenTrial) -> str | None:
     """Read the trial directory a trial recorded, as text.
 
@@ -1580,7 +1565,7 @@ def _trial_table(
         {name for t in trials for name in t.user_attrs if name.startswith(OBSERVED_PREFIX)}
     )
     reruns = any(RERUN_OF_ATTR in t.user_attrs for t in trials)
-    reasons = {trial.number: _trial_reason(trial, experiment) for trial in trials}
+    reasons = {trial.number: trial_reason(trial, experiment) for trial in trials}
     has_reason = any(reasons.values())
     columns = (
         *(header for header, _ in _CORE_TRIAL_COLUMNS),

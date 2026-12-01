@@ -13,7 +13,7 @@ from collections.abc import Hashable, Mapping, Sequence
 import optuna
 
 from phasesweep.config.models import Experiment, Phase, _wandb_query
-from phasesweep.engine.bounds import trial_outcome_reason
+from phasesweep.engine.bounds import trial_reason
 from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, RERUN_OF_ATTR
@@ -217,14 +217,14 @@ def _log_trial_start(
 
 
 def _first_cause_line(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str | None:
-    """Return the first line of a trial's recorded outcome cause, or of its measurement's notes.
+    """Return the first line of the reason the trial table shows for a trial.
 
-    :param optuna.trial.FrozenTrial trial: Trial whose outcome record is read.
+    :param optuna.trial.FrozenTrial trial: Trial whose failure or outcome record is read.
     :param Experiment experiment: Config whose bounds judge a measured trial.
-    :return str | None: The first line of :func:`~phasesweep.engine.bounds.trial_outcome_reason`,
+    :return str | None: The first line of :func:`~phasesweep.engine.bounds.trial_reason`,
         or ``None`` when it supplies no text.
     """
-    cause = trial_outcome_reason(trial, experiment)
+    cause = trial_reason(trial, experiment)
     lines = cause.strip().splitlines() if cause else []
     return lines[0] if lines else None
 

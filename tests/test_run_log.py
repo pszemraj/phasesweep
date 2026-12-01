@@ -15,12 +15,14 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
+from phasesweep.engine import progress
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     DURATION_ATTR,
     FAILURE_REASON_ATTR,
+    RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
@@ -653,3 +655,39 @@ def test_a_dry_run_opens_no_run_log_and_prints_no_start_line(
 
     assert not (_experiment_dir(experiment) / "run.log").exists()
     assert "Run started" not in capsys.readouterr().err
+
+
+def test_rerun_line_names_the_failure_reason_the_trial_table_shows(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stale recovery's generic cause never hides the specific failure the trial recorded."""
+    experiment = make_experiment()
+    study = optuna.create_study(study_name="rerun-reason")
+    specific = "non-zero exit code 3: CUDA out of memory"
+    study.add_trial(
+        optuna.trial.create_trial(
+            state=optuna.trial.TrialState.FAIL,
+            params={"x": 1},
+            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
+            user_attrs={
+                FAILURE_REASON_ATTR: specific,
+                TRIAL_OUTCOME_ATTR: trial_outcome(
+                    1,
+                    "interrupted",
+                    cause="stale RUNNING trial recovered after its orchestrator stopped",
+                ),
+            },
+        )
+    )
+    study.add_trial(
+        optuna.trial.create_trial(
+            state=optuna.trial.TrialState.WAITING, user_attrs={RERUN_OF_ATTR: 0}
+        )
+    )
+    caplog.set_level(logging.INFO)
+
+    progress._log_reruns(experiment, experiment.phases[0], study, [(0, 1)])
+
+    (line,) = (r.getMessage() for r in caplog.records if "RERUN of trial 0" in r.getMessage())
+    assert specific in line
+    assert "stale RUNNING" not in line
