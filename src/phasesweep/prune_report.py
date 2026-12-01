@@ -97,10 +97,11 @@ def _render_prune_plan(
         ]
         for entry in phase.entries:
             params = " ".join(f"{key}={param_text(value)}" for key, value in entry.params.items())
-            action, label, path = "delete", f"{entry.state} {params}".strip(), entry.path
+            shown: Path | None = entry.path
+            action, label = "delete", f"{entry.state} {params}".strip()
             if entry.kept is not None:
-                action, label, path = "keep", entry.kept, None
-            rows.append((action, f"trial {entry.trial}", _size_text(entry.size), label, path))
+                action, label, shown = "keep", entry.kept, None
+            rows.append((action, f"trial {entry.trial}", _size_text(entry.size), label, shown))
         deleted = sum(entry.kept is None for entry in phase.entries)
         heading = f"{phase.phase.name}: no trial directories"
         if phase.entries:
@@ -125,8 +126,8 @@ def _render_prune_plan(
             lines.extend(drawn)
             if path is not None:
                 # The path goes whole under the trial column, so it can be copied.
-                shown = paint(display_path(path), "path", color=color)
-                lines.append(f"{INDENT}{' ' * (_ACTION_WIDTH + len(GAP))}{shown}")
+                dimmed = paint(display_path(path), "path", color=color)
+                lines.append(f"{INDENT}{' ' * (_ACTION_WIDTH + len(GAP))}{dimmed}")
     lines.append("")
     if not every_row or all(row[0] == "keep" for row in every_row):
         lines.append("Nothing to delete.")
