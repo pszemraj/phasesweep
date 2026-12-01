@@ -72,19 +72,12 @@ class WinnerSource:
 
 
 def _parse_winner_source(data: object, *, expected_phase: str) -> WinnerSource:
-    """Parse the exact winner-source key set, recognized kind, and execution identity.
+    """Parse a ``winner.yaml`` ``winner_source`` block that must name ``expected_phase``.
 
-    Require its phase to match ``expected_phase``. Callers apply their own error policy.
-
-    :param object data: Parsed ``winner_source`` block from a persisted
-        ``winner.yaml``.
-    :param str expected_phase: Phase name the caller expects this source to
-        name.
-    :raises ValueError: ``data`` is not a mapping, its ``kind`` is not a
-        recognized :data:`WinnerSourceKind`, it is missing a required key or
-        carries an extra one, a field does not have its expected
-        type, or its ``phase`` disagrees with ``expected_phase``.
-    :return WinnerSource: The reconstructed source.
+    :param object data: The parsed block.
+    :param str expected_phase: Phase the source must name.
+    :raises ValueError: The block is malformed or names another phase.
+    :return WinnerSource: The source.
     """
     if not isinstance(data, Mapping):
         raise ValueError("no valid winner_source; refusing ambiguous provenance")
@@ -178,14 +171,10 @@ class Winner:
 
 @dataclass(frozen=True)
 class InterruptedReruns:
-    """How far a phase's results lean on reruns of interrupted trials (:func:`_interrupted_reruns`).
+    """How far a phase's finished results lean on reruns of interrupted trials; never saved.
 
-    ``results`` counts the trials in a state of :data:`FINISHED_TRIAL_STATES`, ``reruns`` those
-    of them whose :data:`RERUN_OF_ATTR` chain, followed through the study that launched each
-    attempt, reaches an interrupted trial, ``earlier_attempt``
-    those reruns scored from a value an earlier attempt wrote
-    (:data:`EARLIER_ATTEMPT_RESULT_ATTR`), and ``winner`` whether a trial the winner stands on
-    is among the reruns. Computed from the ledger at read time and never saved.
+    ``earlier_attempt`` counts reruns scored from a value an earlier attempt wrote, and ``winner``
+    says whether the winner stands on a rerun.
     """
 
     results: int = 0
@@ -198,12 +187,8 @@ class InterruptedReruns:
 class PhaseCounts:
     """A phase's trials by recorded state when the phase ended, as the run's summary reports them.
 
-    ``earlier`` counts the trials of a state in :data:`FINISHED_TRIAL_STATES` that a previous run
-    recorded, so it is a part of :attr:`counted`. ``winner_dirs`` holds the trial directory of
-    each trial the phase's winner stands on, in trial order, leaving out one that recorded none;
-    it is read for the summary and never saved. ``interrupted`` counts the interrupted trials
-    still waiting for a rerun (:func:`_unreplaced_attempts`), as the status heading does, and
-    ``reruns`` the results that reran one.
+    ``earlier`` is the part of :attr:`counted` a previous run recorded, ``winner_dirs`` the trial
+    directories the winner stands on, and ``interrupted`` the trials still waiting for a rerun.
     """
 
     complete: int = 0
@@ -217,9 +202,6 @@ class PhaseCounts:
     @property
     def counted(self) -> int:
         """Count the trials that count toward ``n_trials``, as the status heading does.
-
-        An interrupted trial is in none of the :data:`FINISHED_TRIAL_STATES`: its rerun counts
-        in its place.
 
         :return int: Trials in a state of :data:`FINISHED_TRIAL_STATES`.
         """
@@ -482,10 +464,7 @@ def _parsed_trial_outcome(value: object) -> _ParsedTrialOutcome | None:
     """Return the ordered outcome fields when a trial attr is well formed.
 
     :param object value: Raw ``TRIAL_OUTCOME_ATTR`` user-attr value to validate.
-    :return _ParsedTrialOutcome | None: Validated outcome, including the fatal
-        policy needed to distinguish cleanup uncertainty from ordinary errors
-        and the abort record a failure, fatal or out-of-bounds success outcome tripped;
-        ``None`` when the payload is malformed.
+    :return _ParsedTrialOutcome | None: The outcome, or ``None`` when the payload is malformed.
     """
     if not isinstance(value, dict):
         return None
@@ -586,18 +565,13 @@ def _completed_trainer_duration(
     *,
     rechecking_evidence: bool = False,
 ) -> float | None:
-    """Return completed trainer time without confusing SDK worker exits with trainer exits.
-
-    Evidence workers reuse the process slot after trainer exit. The ledger records
-    trainer metadata before extraction; the guardian record covers an earlier runner death,
-    and only a record of the trainer's own ending carries its exit.
+    """Return a trainer's duration when it exited 0, from the ledger or its own lifecycle record.
 
     :param FrozenTrial | Trial trial: Trial carrying trainer exit attributes, when committed.
-    :param AttemptLifecycle | None lifecycle: Current process-slot evidence, or None to require trainer ledger attributes.
-    :param bool rechecking_evidence: A committed outcome can record an extraction failure
-        after a successful trainer exit. Count that trainer for a re-read, but skip a trainer
-        interrupted by its per-trial timeout, even if it exited cleanly on termination.
-    :return float | None: Successful trainer duration, or None when exit evidence is incomplete or invalid.
+    :param AttemptLifecycle | None lifecycle: The attempt's lifecycle record, or None.
+    :param bool rechecking_evidence: Count a trainer whose extraction failed, but not one its
+        per-trial timeout stopped.
+    :return float | None: The duration, or None when exit evidence is incomplete or invalid.
     """
     from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 
@@ -622,11 +596,9 @@ def _trial_lifecycle(trial: FrozenTrial | Trial) -> AttemptLifecycle | None:
     """Read the attempt lifecycle record in the directory a trial recorded for its attempt.
 
     :param FrozenTrial | Trial trial: Trial whose directory and attempt id attributes name the record.
-    :raises ValueError: The recorded trial directory is malformed, or the record is
-        unreadable, malformed or belongs to another attempt. A caller that acts on the process
-        treats that as cleanup uncertainty, not as absence.
-    :return AttemptLifecycle | None: The validated record, or ``None`` when the trial recorded
-        no directory or attempt id, or its directory holds no record.
+    :raises ValueError: The trial directory or the record is malformed, or the record belongs
+        to another attempt.
+    :return AttemptLifecycle | None: The record, or ``None`` when there is none to read.
     """
     from phasesweep.runtime.process import read_attempt_lifecycle
 
@@ -656,10 +628,7 @@ def _trial_attempt_dir(trial: FrozenTrial | Trial) -> Path | None:
 def _recovered_trial_state(
     trial: FrozenTrial, outcome: _ParsedTrialOutcome | None
 ) -> RecoveredTrialState:
-    """Predict the recovery disposition of a RUNNING trial.
-
-    A lifecycle record that cannot be read predicts an interruption: this only previews what
-    recovery will settle, and recovery itself refuses the unreadable record.
+    """Predict the state recovery will give a RUNNING trial; an unreadable record predicts an interruption.
 
     :param FrozenTrial trial: Trial whose finished training may await extraction.
     :param _ParsedTrialOutcome | None outcome: Its unique committed outcome, if any.
@@ -685,10 +654,7 @@ def _recovered_trial_state(
 
 
 def _trial_interrupted(trial: FrozenTrial) -> bool:
-    """Return whether a terminal trial was interrupted rather than measured.
-
-    A RUNNING trial whose objective recorded ``interrupted`` is not counted yet;
-    stale recovery makes it terminal before any count is taken.
+    """Return whether a finished trial was interrupted rather than measured.
 
     :param FrozenTrial trial: Trial to classify.
     :return bool: Whether the trial is finished and its recorded outcome is ``interrupted``.
@@ -701,11 +667,6 @@ def _trial_interrupted(trial: FrozenTrial) -> bool:
 
 def _unreplaced_attempts(trials: Iterable[FrozenTrial], *, interrupted: bool) -> list[FrozenTrial]:
     """Return the attempts no rerun names, either the interrupted ones or all the others.
-
-    A rerun names the attempt it replaces (:data:`RERUN_OF_ATTR`): an interrupted trial, or a
-    failed grid cell a raised target retries. Of the attempts no rerun names, an interrupted
-    one still waits for its rerun, and every other one stands for its cell: the cell's
-    measurement, its latest failure, or an attempt still queued or running.
 
     :param Iterable[FrozenTrial] trials: Every trial of one study.
     :param bool interrupted: ``True`` for the interrupted attempts that wait for a rerun,
@@ -728,21 +689,13 @@ def _interrupted_reruns(
     producers: Mapping[str, ProducingAttempt],
     counted: Container[int] | None = None,
 ) -> InterruptedReruns:
-    """Count a phase's results that rerun an interrupted trial, the one rule every report uses.
-
-    A result is a trial that counts toward ``n_trials``. It reran an interrupted trial when
-    any attempt its physical :data:`RERUN_OF_ATTR` chain names was interrupted
-    (:func:`phasesweep.engine.trial_dirs._rerun_chain`), so a failed grid cell's retry of an
-    interrupted cell counts too, and so does an attempt another reading of the phase adopted
-    into a slot that names no rerun. A frozen MCP result that recovery settles adds what its
-    settled trials count here (``counted``).
+    """Count a phase's results whose rerun chain reaches an interrupted attempt.
 
     :param Iterable[FrozenTrial] trials: Every trial of one study.
-    :param Mapping[int, str | None] | None standing: The winner's trials
-        (:func:`_winning_trials`), or ``None`` where the caller has no winner, defaults to None.
-    :param Mapping[str, ProducingAttempt] producers: The phase's launching rows by attempt ID
-        (:func:`phasesweep.engine.trial_dirs.producing_attempts`), from the same capture as
-        ``trials``.
+    :param Mapping[int, str | None] | None standing: The winner's trials, or ``None`` where the
+        caller has no winner, defaults to None.
+    :param Mapping[str, ProducingAttempt] producers: The phase's launching rows by attempt ID,
+        from the same capture as ``trials``.
     :param Container[int] | None counted: The trial numbers to count, defaults to every result.
     :raises ProcessCleanupUncertainError: A rerun link does not name an earlier trial.
     :return InterruptedReruns: The counts, all zero for a phase no interruption touched.
@@ -779,17 +732,12 @@ def _interrupted_reruns(
 def _winning_trials(
     trial_number: int, attempt_id: str | None, repeats: RepeatsRecord | None
 ) -> dict[int, str | None]:
-    """Map the trial numbers a phase winner stands on to the attempt each must carry.
+    """Map the trial numbers a phase winner stands on, every repeats member, to their attempts.
 
-    A repeats winner stands on every member of its group, each with the attempt it was ranked
-    on; any other winner stands on its one trial.
-
-    :param int trial_number: The winner's trial number; for a repeats winner, its
-        highest-numbered member's.
+    :param int trial_number: The winner's trial number.
     :param str | None attempt_id: That trial's attempt, or ``None`` where only the number is known.
     :param RepeatsRecord | None repeats: The winner's repeats block, if its phase has repeats.
-    :return dict[int, str | None]: The attempt id to require by trial number, for
-        :func:`_stands_under_winner`.
+    :return dict[int, str | None]: The attempt id to require by trial number.
     """
     if repeats is None:
         return {trial_number: attempt_id}
@@ -814,8 +762,7 @@ def _recorded_trial_dir(trial: FrozenTrial | Trial) -> Path | None:
     """Return the trial directory a trial recorded when it launched, if it recorded one.
 
     :param FrozenTrial | Trial trial: Trial to read.
-    :raises ValueError: The attribute is present but malformed (:func:`_required_trial_dir`);
-        a damaged record is never read as no record.
+    :raises ValueError: The attribute is present but malformed.
     :return Path | None: The directory, or ``None`` when the attribute is absent.
     """
     if TRIAL_DIR_ATTR not in trial.user_attrs:
@@ -824,10 +771,7 @@ def _recorded_trial_dir(trial: FrozenTrial | Trial) -> Path | None:
 
 
 def _required_trial_dir(trial: FrozenTrial | Trial) -> Path:
-    """Return the trial directory a trial recorded when it launched.
-
-    PhaseSweep records the absolute path of the directory it built, so any other value is a
-    damaged ledger.
+    """Return the absolute trial directory a trial recorded when it launched.
 
     :param FrozenTrial | Trial trial: Trial to read.
     :raises ValueError: The attribute is absent, or not a non-empty absolute path string.
