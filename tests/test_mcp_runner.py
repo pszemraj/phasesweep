@@ -873,9 +873,11 @@ def test_terminal_report_preserves_secondary_cleanup_uncertainty(
     calls = 0
     cleanup_error = ProcessCleanupUncertainError("cleanup could not be proven")
 
-    def preflight(_ledger: engine_ledger.ClaimedLedger, *, cleanup_report, from_phase) -> dict:
+    def preflight(
+        _ledger: engine_ledger.ClaimedLedger, *, cleanup_report, from_phase, after_run=False
+    ) -> dict:
         nonlocal calls
-        del from_phase
+        del from_phase, after_run
         calls += 1
         if calls == 2:
             cleanup_report.mark_uncertain(cleanup_error)

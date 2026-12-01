@@ -1673,8 +1673,9 @@ def test_fresh_run_preflight_consumes_run_deadline(
         *,
         cleanup_report: object,
         from_phase: str | None,
+        after_run: bool = False,
     ) -> dict[str, optuna.Study]:
-        del cleanup_report, from_phase
+        del cleanup_report, from_phase, after_run
         clock["now"] += 2.0
         return {}
 
