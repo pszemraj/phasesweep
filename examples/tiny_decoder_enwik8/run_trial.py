@@ -12,6 +12,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 from types import ModuleType
+from typing import NamedTuple
 
 import yaml
 
@@ -158,11 +159,25 @@ def _evaluate_final_checkpoint(
     }
 
 
+class FinalEvaluation(NamedTuple):
+    """The fields of a validated final evaluation that are logged or reported."""
+
+    val_loss: float
+    step: int
+    device_type: str
+
+
 def _validate_final_evaluation(
     config_sha256: str,
     metric_record: Mapping[str, object],
-) -> None:
-    """Reject a final evaluation that is malformed or from another attempt's config."""
+) -> FinalEvaluation:
+    """Reject a final evaluation that is malformed or from another attempt's config.
+
+    :param str config_sha256: Digest of the config this trainer ran with.
+    :param Mapping[str, object] metric_record: Record from ``_evaluate_final_checkpoint``.
+    :raises ValueError: If a field is missing or mistyped, or the config is another attempt's.
+    :return FinalEvaluation: The record's typed fields.
+    """
     val_loss = metric_record.get("val_loss")
     if (
         isinstance(val_loss, bool)
@@ -185,29 +200,25 @@ def _validate_final_evaluation(
     expected_config_sha256 = os.environ.get("PHASESWEEP_OVERRIDES_SHA256")
     if not expected_config_sha256 or config_sha256 != expected_config_sha256:
         raise ValueError("Trainer config does not match this PhaseSweep attempt")
+    return FinalEvaluation(float(val_loss), step, device_type)
 
 
-def _write_result(metric_record: Mapping[str, object]) -> None:
+def _write_result(evaluation: FinalEvaluation) -> None:
     """Write an attempt-scoped final-checkpoint result artifact.
 
-    :param Mapping[str, object] metric_record: Evaluation that ``_validate_final_evaluation`` accepted.
-    :raises ValueError: The record skipped that validation.
+    :param FinalEvaluation evaluation: Fields ``_validate_final_evaluation`` returned.
     """
-    val_loss = metric_record["val_loss"]
-    step = metric_record["step"]
-    if not isinstance(val_loss, int | float) or not isinstance(step, int):
-        raise ValueError(f"Final evaluation was not validated: {metric_record!r}")
     report_objective(
-        float(val_loss),
+        evaluation.val_loss,
         name="val_loss",
         split="validation",
         policy="final_checkpoint",
         checkpoint="final.pt",
-        step=step,
+        step=evaluation.step,
         extra={
             "runtime": {
-                "device_type": metric_record["device_type"],
-                "accelerated": metric_record["device_type"] in {"cuda", "mps"},
+                "device_type": evaluation.device_type,
+                "accelerated": evaluation.device_type in {"cuda", "mps"},
             }
         },
     )
@@ -273,25 +284,25 @@ def main(argv: list[str] | None = None) -> int:
         trainer = _load_trainer(train_py)
         _train(trainer, template_root, config_path)
         metric_record = _evaluate_final_checkpoint(trainer, template_root, trainer_run_dir)
-        _validate_final_evaluation(config_sha256, metric_record)
+        evaluation = _validate_final_evaluation(config_sha256, metric_record)
         if args.mlflow:
             mlflow.log_metrics(
                 {
-                    "val_loss": metric_record["val_loss"],
-                    "runtime/cuda": float(metric_record["device_type"] == "cuda"),
+                    "val_loss": evaluation.val_loss,
+                    "runtime/cuda": float(evaluation.device_type == "cuda"),
                 },
-                step=metric_record["step"],
+                step=evaluation.step,
             )
             mlflow.set_tags(
                 {
-                    "runtime.device_type": metric_record["device_type"],
+                    "runtime.device_type": evaluation.device_type,
                     "evaluation.policy": metric_record["policy"],
                     "evaluation.checkpoint": metric_record["checkpoint"],
                     "evaluation.split": "validation",
                 }
             )
         else:
-            _write_result(metric_record)
+            _write_result(evaluation)
     return 0
 
 
