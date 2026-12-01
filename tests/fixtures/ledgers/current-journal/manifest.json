@@ -20,9 +20,9 @@
     "p"
   ],
   "produced_by": {
-    "cwd": "/home/pszemraj/workspace/projects/productivity/phasesweep/.claude/worktrees/agent-adb7b5f4c36fad645",
+    "cwd": "/home/pszemraj/workspace/projects/productivity/phasesweep",
     "optuna": "4.9.0",
-    "phasesweep_git": "v0.3.16-26-g0cd570fb-dirty",
+    "phasesweep_git": "v0.3.16-49-g1b55a299-dirty",
     "python": "3.13.16",
     "sqlite": "3.54.0"
   }

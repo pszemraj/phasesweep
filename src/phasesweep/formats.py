@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Literal
 
 # Optuna ledger: study and trial attrs, guarded by STUDY_SCHEMA_VERSION.
-STUDY_SCHEMA_VERSION = 27
+STUDY_SCHEMA_VERSION = 28
 PHASE_IDENTITY_SCHEMA_VERSION = 4
 # Increment the schema versions when their fingerprint payloads change.
 FINGERPRINT_SCHEMA_VERSION = 14
@@ -22,7 +22,7 @@ PHASE_DECISION_SCHEMA_VERSION = 3
 TRAINER_INPUT_SCHEMA_VERSION = 1
 ALLOCATION_CONTEXT_SCHEMA_VERSION = 1
 # Objective-evidence provenance, a trial attr copied into each winner record.
-EVIDENCE_PROVENANCE_SCHEMA_VERSION = 9
+EVIDENCE_PROVENANCE_SCHEMA_VERSION = 10
 
 # Artifact root: generations, winners and trial records, guarded by
 # ARTIFACT_ROOT_BINDING_SCHEMA_VERSION.
