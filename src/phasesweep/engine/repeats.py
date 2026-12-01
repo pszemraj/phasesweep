@@ -178,12 +178,16 @@ class RankedGroup:
 
 @dataclass(frozen=True)
 class NoiseBand:
-    """Run-to-run spread pooled over the groups one selection ranked, for comparing their means.
+    """Run-to-run spread pooled over the configurations one selection ranked, for comparing means.
 
-    ``pooled_sd`` is the square root of the groups' sample variances weighted by each group's
-    ``n - 1``, and ``df``, the sum of those weights, is its degrees of freedom. Pooling assumes
-    run-to-run noise is about the same size at every configuration in the phase; it then gives
-    one estimate on ``df`` degrees of freedom instead of one per group of two or three seeds.
+    ``pooled_sd`` is the square root of the configurations' sample variances weighted by each
+    configuration's ``n - 1``, and ``df``, the sum of those weights, is its degrees of freedom.
+    Pooling assumes run-to-run noise is about the same size at every configuration in the phase;
+    it then gives one estimate on ``df`` degrees of freedom instead of one per group of two or
+    three seeds. A configuration that several seeded-random slots drew ran each seed once per
+    slot, and those are readings of one configuration-seed pair, not further seeds: its variance
+    is the mean of its slots' and it adds ``n - 1`` once, so a deterministic trainer's identical
+    repeat leaves the band unchanged and a nondeterministic one's never adds degrees of freedom.
     """
 
     pooled_sd: float
@@ -454,11 +458,12 @@ def t_critical(df: int) -> float:
 
 
 def noise_band(groups: Sequence[RankedGroup]) -> NoiseBand | None:
-    """Pool the run-to-run spread of every group one selection ranked.
+    """Pool the run-to-run spread of every configuration one selection ranked.
 
     The band compares group means: a median's sampling spread depends on the distribution
     of the member metrics, which two or three seeds cannot show, so groups ranked by their
-    median get no band.
+    median get no band. Groups with equal params are slots of one configuration and count
+    its seeds once (:class:`NoiseBand`); every complete group holds one member per repeat value.
 
     :param Sequence[RankedGroup] groups: Every complete group of the ranked population.
     :raises ValueError: ``groups`` is empty.
@@ -468,8 +473,16 @@ def noise_band(groups: Sequence[RankedGroup]) -> NoiseBand | None:
         raise ValueError("a noise band needs at least one ranked group")
     if any(group.reduce != "mean" for group in groups):
         return None
-    df = sum(group.spread["n"] - 1 for group in groups)
-    pooled = sum((group.spread["n"] - 1) * group.spread["sd"] ** 2 for group in groups)
+    configurations: dict[str, list[RankedGroup]] = {}
+    for group in groups:
+        key = json.dumps(dict(group.params), sort_keys=True)
+        configurations.setdefault(key, []).append(group)
+    df = 0
+    pooled = 0.0
+    for slots in configurations.values():
+        weight = slots[0].spread["n"] - 1
+        df += weight
+        pooled += weight * statistics.fmean(slot.spread["sd"] ** 2 for slot in slots)
     return NoiseBand(pooled_sd=math.sqrt(pooled / df), df=df)
 
 

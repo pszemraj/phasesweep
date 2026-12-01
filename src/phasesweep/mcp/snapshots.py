@@ -281,7 +281,10 @@ class TieSummary(_SnapshotModel):
         )
     )
     df: PositiveInt | None = Field(
-        description="Degrees of freedom of pooled_sd: the sum of n - 1 over the ranked groups."
+        description=(
+            "Degrees of freedom of pooled_sd: the sum of n - 1 over the ranked configurations, "
+            "counting a configuration that several slots drew once."
+        )
     )
 
 
