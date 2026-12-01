@@ -134,7 +134,9 @@ def test_report_only_changes_nothing_and_prints_the_confirm_command(
     assert "current winner" in out
     assert out.rstrip().endswith(f"phasesweep prune {config} --confirm")
     assert invoke_cli_boundary(["prune", str(config), "--set", "storage=null"], monkeypatch) == 1
-    assert "storage: null keeps no ledger" in capsys.readouterr().err
+    refusal = capsys.readouterr().err
+    assert "storage: null keeps no ledger" in refusal
+    assert "reads each published winner's" in refusal
 
 
 def _added(

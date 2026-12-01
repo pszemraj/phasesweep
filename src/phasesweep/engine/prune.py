@@ -427,7 +427,10 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
             f"storage: null keeps no ledger ({STORAGE_NULL_KEEPS_NOTHING}), so prune cannot tell "
             "which trial directories a later run needs.",
             action=OperatorAction.FIX_CONFIG,
-            remediation="Delete the directories by hand; no later run reads them.",
+            remediation=(
+                "Delete by hand the directories of trials that did not win; a `--from-phase` "
+                "run reads each published winner's."
+            ),
         )
     ledger = validate_ledger(experiment)
     studies = read_every_phase_study(ledger, [phase.name for phase in experiment.phases])
