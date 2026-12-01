@@ -104,6 +104,7 @@ def project_stale_trials(
                 _record_unfinished_trial_outcome(
                     mirror,
                     trial,
+                    None,
                     record=_trial_attempt(trial, phase_name) if predicted == "FAIL" else None,
                     experiment=experiment,
                 )

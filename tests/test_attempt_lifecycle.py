@@ -56,7 +56,7 @@ def test_a_crashed_stale_trial_settles_when_the_config_no_longer_has_its_phase(
 
     assert (
         attempts._record_unfinished_trial_outcome(
-            study, trial, record=record, experiment=experiment
+            study, trial, None, record=record, experiment=experiment
         )
         is None
     )

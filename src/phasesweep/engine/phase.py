@@ -57,10 +57,10 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trials_csv_path
 from phasesweep.engine.progress import (
-    _log_finished_trial,
     _log_reruns,
     _log_trial_start,
     _warn_deferred_extraction,
+    log_trial_line,
 )
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.reread import (
@@ -1362,8 +1362,12 @@ def _settle_finished_trial(
     finished = _finished_trial_count(study.get_trials(deepcopy=False))
     # Peers finish while this callback waits, so the study's count here can repeat or skip a
     # value; the ordinal this trial's outcome took is its own.
-    _log_finished_trial(
-        run.experiment, run.phase, trial, run.finished_ordinals.get(trial.number, finished)
+    log_trial_line(
+        run.experiment,
+        run.phase,
+        trial,
+        run.finished_ordinals.get(trial.number, finished),
+        recovered=False,
     )
     outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
     if outcome is not None and outcome.abort is not None:

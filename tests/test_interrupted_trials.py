@@ -1131,7 +1131,9 @@ else:
 
                 with monkeypatch.context() as interrupted:
                     interrupted.setattr(optuna.Study, "tell", lose_terminal_commit)
-                    with pytest.raises(StudyStorageUnavailableError, match="retained evidence"):
+                    with pytest.raises(
+                        StudyStorageUnavailableError, match="could not make it terminal"
+                    ):
                         _reconcile_existing_studies(
                             experiment, cleanup_report=_PreflightCleanupReport()
                         )
@@ -1534,7 +1536,7 @@ def test_recovered_evidence_failure_survives_a_journal_write_failure(
         failed_write = TRIAL_OUTCOME_ATTR
         with monkeypatch.context() as journal:
             journal.setattr(optuna.Trial, "set_user_attr", fail_journal)
-            with pytest.raises(StudyStorageUnavailableError, match="could not be committed"):
+            with pytest.raises(StudyStorageUnavailableError, match="could not record its"):
                 run_experiment(experiment)
         (partial,) = phase_trials(experiment)
         assert OBJECTIVE_PROVENANCE_ATTR in partial.user_attrs
@@ -1545,7 +1547,7 @@ def test_recovered_evidence_failure_survives_a_journal_write_failure(
 
     with monkeypatch.context() as journal:
         journal.setattr(optuna.Trial, "set_user_attr", fail_journal)
-        with pytest.raises(StudyStorageUnavailableError, match="could not be committed"):
+        with pytest.raises(StudyStorageUnavailableError, match="could not record its"):
             run_experiment(experiment)
 
     (pending,) = phase_trials(experiment)

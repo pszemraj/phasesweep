@@ -26,7 +26,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.ledger import open_registry_study
 from phasesweep.engine.optuna import _finished_trial_count
 from phasesweep.engine.paths import _attempt_dir, _attempts_dir, _experiment_dir
-from phasesweep.engine.progress import _log_recovered_trial, _warn_deferred_extraction
+from phasesweep.engine.progress import _warn_deferred_extraction, log_trial_line
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -41,6 +41,7 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
     _completed_trainer_duration,
     _parsed_trial_outcome,
+    _ParsedTrialOutcome,
     _required_trial_dir,
     _trial_outcome_payload,
     _unique_trial_outcomes,
@@ -684,10 +685,7 @@ def _record_stale_trial_outcome(
     except StudySchemaMismatchError:
         raise
     except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"Recovery of stale RUNNING trial {trial.number} in study {study.study_name!r} cannot advance "
-            f"because its durable {outcome} outcome could not be recorded."
-        ) from exc
+        raise _settlement_error(study, trial, f"record its {outcome} outcome", exc) from exc
 
 
 def _record_recovery_interruption(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
@@ -842,11 +840,7 @@ def _registry_attempt_fail_stale_trial(
             if stored_generation_id is None:
                 active_trial.set_user_attr(GENERATION_ID_ATTR, entry["generation_id"])
         except Exception as exc:
-            raise StudyStorageUnavailableError(
-                f"Process cleanup completed for attempt {entry['attempt_id']}, but its trial "
-                f"identity could not be restored in study {entry['study_name']!r}, so the "
-                f"trial stays RUNNING: {exc}"
-            ) from exc
+            raise _settlement_error(study, trial, "restore its attempt identity", exc) from exc
     settled = _fail_stale_running_trial(
         study, trial, record=record, experiment=experiment, report=report
     )
@@ -1262,42 +1256,30 @@ def _recover_completed_trial(
     *,
     record: _AttemptRecord,
     current: Experiment,
-    report: _PreflightCleanupReport | None = None,
+    report: _PreflightCleanupReport,
 ) -> bool | None:
-    """Accept a finished orphan through the producing configuration's extraction path.
+    """Settle a stale trial whose trainer finished, from its evidence read under its producing config.
 
-    An idle process slot and successful trainer exit evidence permit acceptance. The slot
-    is idle once its group's cleanup is confirmed or its last launch never delivered a
-    payload (see :func:`_attempt_process_resolution`). Trainer ledger attributes precede
-    SDK workers and take priority over the reused process slot; the guardian covers a
-    runner death before those attributes commit. A withheld payload carries no exit status,
-    so it proves a finished trainer only through those attributes. Recorded process failures and interruptions remain authoritative; a measured
-    bound violation may still commit as COMPLETE and infeasible. Evidence that answers
-    with a failure commits FAIL with that failure as the trial's outcome, as the live path
-    records it, so finished training is never trained again. Either verdict counts toward the
-    producing phase's failure limit as a live one does. An attempt that left nothing to score in a
-    reused directory commits an interruption instead, whose rerun opens a fresh
-    directory, as the live path records it. Only a ledger study reaches recovery,
-    so training it defers stays retained for a later pass.
+    Evidence that answers with a failure commits that failure, so finished training is never
+    trained again; an attempt that left nothing to score in a reused directory commits an
+    interruption whose rerun opens a fresh directory.
 
     :param optuna.Study study: Owning study whose trial is still RUNNING.
     :param optuna.trial.FrozenTrial trial: Stale trial with retained trainer evidence.
     :param _AttemptRecord record: Attempt identity and original trial directory.
-    :param Experiment current: Recovery invocation supplying the artifact root and MLflow polling controls.
-    :param _PreflightCleanupReport | None report: Collector for newly recovered completed
-        results and for evidence the tracker gave no answer about.
-    :return bool | None: True once the finished trainer's evidence settled the trial as
-        COMPLETE, a failure or an interruption, False without proof the trainer finished, or None when
-        shutdown or an unreadable tracker leaves extraction pending.
+    :param Experiment current: Recovery invocation supplying the artifact root and MLflow
+        polling controls.
+    :param _PreflightCleanupReport report: Collector for retained results and for evidence the
+        tracker gave no answer about.
+    :return bool | None: True once the trial is settled, False without proof the trainer
+        finished, or None when shutdown or an unreadable tracker leaves extraction pending.
     :raises WinnerIntegrityError: The producing configuration snapshot is unavailable or invalid.
     :raises StudySchemaMismatchError: The study's recorded outcomes cannot be replayed to
-        decide the verdict's abort; the trial remains RUNNING.
+        decide the verdict's abort.
     :raises StudyStorageUnavailableError: The extracted evidence or its outcome could not be
-        committed.
-    :raises TrackingTargetUnavailableError: The tracker gave no answer and no report
-        collects the pending attempt for a refusal after the pass.
+        recorded.
     :raises ProcessCleanupUncertainError: The attempt or a source the rerun continued records
-        a malformed directory, so the attempts whose histories it continues cannot be named.
+        a malformed directory.
     """
     from phasesweep.engine.ledger import phase_studies_for
     from phasesweep.engine.trial import _fresh_rerun_reason, record_trial_result
@@ -1323,7 +1305,7 @@ def _recover_completed_trial(
             record.attempt_id, record.phase_name, trial.number, persistent=True
         )
         return None
-    if report is not None and report.unreadable_tracker is not None:
+    if report.unreadable_tracker is not None:
         # This pass already found a tracker unreadable or the run's budget spent; keep the
         # training without spending another read's timeout on it.
         report.unreadable_evidence.setdefault(record.attempt_id, report.unreadable_tracker)
@@ -1345,9 +1327,7 @@ def _recover_completed_trial(
         active_trial.set_user_attr(DURATION_ATTR, trainer_duration)
         active_trial.set_user_attr(RETURN_CODE_ATTR, 0)
     except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"Completed attempt {record.attempt_id} trainer exit evidence could not be recorded; its trial remains RUNNING."
-        ) from exc
+        raise _settlement_error(study, trial, "record its trainer exit", exc) from exc
     history = DirectoryHistory()
     if baseline.reused:
         attempts = producing_attempts(phase_studies_for(study))
@@ -1383,10 +1363,7 @@ def _recover_completed_trial(
         )
         return None
     if result.evidence_unreadable and result.failure_reason is not None:
-        # No answer says nothing about the training. A pass with a report refuses new
-        # work once it is done, since a raise here would strand the registry loop.
-        if report is None:
-            raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
+        # No answer says nothing about the training; the pass refuses new work once it is done.
         report.unreadable_evidence[record.attempt_id] = result.failure_reason
         if report.unreadable_tracker is None:
             report.unreadable_tracker = result.failure_reason
@@ -1418,33 +1395,45 @@ def _recover_completed_trial(
         )
         if cause is not None:
             active_trial.set_user_attr(FAILURE_REASON_ATTR, cause)
-    except StudySchemaMismatchError:
+    except (StudySchemaMismatchError, StudyStorageUnavailableError):
         raise
     except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"Completed attempt {record.attempt_id} could not be committed; its retained evidence permits recovery on retry."
-        ) from exc
-    _tell_recovered_trial(study, trial, record, result.metric, report, producing=experiment)
+        raise _settlement_error(study, trial, "record its extracted result", exc) from exc
+    _tell_recovered_trial(study, trial, result.metric, report, (phase, experiment))
     return True
+
+
+def _settlement_error(
+    study: optuna.Study, trial: optuna.trial.FrozenTrial, step: str, exc: Exception
+) -> StudyStorageUnavailableError:
+    """Refuse a recovery whose write to the study failed; the next recovery retries the trial.
+
+    :param optuna.Study study: Owning study.
+    :param optuna.trial.FrozenTrial trial: Trial being settled.
+    :param str step: What could not be done, such as ``record its outcome``.
+    :param Exception exc: The storage failure.
+    :return StudyStorageUnavailableError: The refusal, for the caller to raise.
+    """
+    return StudyStorageUnavailableError(
+        f"Recovery of trial {trial.number} in study {study.study_name!r} could not {step}: {exc}"
+    )
 
 
 def _tell_recovered_trial(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
-    record: _AttemptRecord,
     metric: float | None,
-    report: _PreflightCleanupReport | None,
-    *,
-    producing: Experiment,
+    report: _PreflightCleanupReport,
+    line: tuple[Phase, Experiment] | None,
 ) -> None:
-    """Finish the Optuna transition for a trial whose outcome is already durable, and report it.
+    """Make a stale trial whose outcome is durable terminal, and print its trial line.
 
     :param optuna.Study study: Owning study.
     :param optuna.trial.FrozenTrial trial: Trial to settle.
-    :param _AttemptRecord record: Attempt that produced the measurement.
-    :param float | None metric: Accepted objective, or None for a failed extraction.
-    :param _PreflightCleanupReport | None report: Collector for newly retained measurements.
-    :param Experiment producing: The configuration that produced the attempt, for its line.
+    :param float | None metric: Accepted objective, or None to mark the trial FAIL.
+    :param _PreflightCleanupReport report: Collector for newly retained measurements.
+    :param tuple[Phase, Experiment] | None line: The phase and configuration the trial line is
+        printed under, or None to print none.
     :raises StudyStorageUnavailableError: The cleanup record or terminal transition failed.
     """
     _record_cleanup_recovery(study, trial)
@@ -1454,33 +1443,20 @@ def _tell_recovered_trial(
         else:
             study.tell(trial.number, metric)
     except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"Completed attempt {record.attempt_id} could not be committed; its retained evidence permits recovery on retry."
-        ) from exc
-    if metric is not None and report is not None:
+        raise _settlement_error(study, trial, "make it terminal", exc) from exc
+    if metric is not None:
         report.retained_results += 1
-    _report_recovered_trial(study, trial, producing.phase(record.phase_name), producing)
-
-
-def _report_recovered_trial(
-    study: optuna.Study, trial: optuna.trial.FrozenTrial, phase: Phase, producing: Experiment
-) -> None:
-    """Print the trial line of a trial recovery just made terminal.
-
-    A line that cannot be built never undoes the settlement already committed.
-
-    :param optuna.Study study: Owning study.
-    :param optuna.trial.FrozenTrial trial: The settled trial, as read before its transition.
-    :param Phase phase: Its phase in the producing configuration.
-    :param Experiment producing: The configuration that produced the attempt.
-    """
+    if line is None:
+        return
     try:
         settled = study._storage.get_trial(trial._trial_id)
         finished = _finished_trial_count(study.get_trials(deepcopy=False))
     except Exception:
+        # The settlement is committed; a line that cannot be read never undoes it.
         log.debug("Recovered trial %d settled; its line could not be read.", trial.number)
         return
-    _log_recovered_trial(producing, phase, settled, finished)
+    phase, producing = line
+    log_trial_line(producing, phase, settled, finished, recovered=True)
 
 
 def _fail_stale_running_trial(
@@ -1522,18 +1498,11 @@ def _fail_stale_running_trial(
     except StudySchemaMismatchError:
         raise
     except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"Recovery of stale RUNNING trial {trial.number} in study {study.study_name!r} could not reload its durable outcome before settlement. The trial remains RUNNING for retry."
-        ) from exc
+        raise _settlement_error(study, trial, "read its recorded outcome", exc) from exc
     if outcome is not None and outcome.metric is not None:
         from phasesweep.engine.evidence import _EvidenceVerification
 
-        if (
-            record is None
-            or record.generation_id is None
-            or record.trial_dir is None
-            or experiment is None
-        ):
+        if record is None or record.generation_id is None or record.trial_dir is None:
             raise TrialEvidenceMissingError(
                 f"Trial {trial.number} in study {study.study_name!r} has a recorded measurement but no producing attempt to verify."
             )
@@ -1554,154 +1523,107 @@ def _fail_stale_running_trial(
             raise TrialEvidenceMissingError.rewrap(
                 exc, str(exc), remediation=f"{operator_step(exc).rstrip('.')}, or {FRESH_STUDY}."
             ) from exc
-        _tell_recovered_trial(study, trial, record, outcome.metric, report, producing=producing)
-        recovered = True
-    elif outcome is None and record is not None and experiment is not None:
+        _tell_recovered_trial(
+            study, trial, outcome.metric, report, (producing.phase(record.phase_name), producing)
+        )
+        return True
+    if outcome is None and record is not None:
         extracted = _recover_completed_trial(
             study, trial, record=record, current=experiment, report=report
         )
         if extracted is None:
             return False
-        recovered = extracted
-    else:
-        recovered = False
-    if not recovered:
-        crashed = None
-        if outcome is None:
-            crashed = _record_unfinished_trial_outcome(
-                study, trial, record=record, experiment=experiment
-            )
-        elif outcome.outcome == "failure" and record is not None:
-            # A run stopped right after recording a crash leaves its settlement here, which
-            # times it and prints its line as for a crash recovery records itself. The line
-            # never blocks the settlement.
-            _save_failed_trainer_duration(study, trial, _attempt_lifecycle(record))
-            with contextlib.suppress(PhaseSweepError, StopIteration):
-                crashed = _producing_phase(record, experiment)
-        _record_cleanup_recovery(study, trial)
-        try:
-            study.tell(trial.number, state=optuna.trial.TrialState.FAIL)
-        except Exception as exc:
-            raise StudyStorageUnavailableError(
-                f"Process cleanup completed, but stale RUNNING trial {trial.number} "
-                f"in study {study.study_name!r} could not be marked FAIL: {exc}"
-            ) from exc
-        if crashed is not None:
-            _report_recovered_trial(study, trial, *crashed)
+        if extracted:
+            return True
+    line = _record_unfinished_trial_outcome(
+        study, trial, outcome, record=record, experiment=experiment
+    )
+    _tell_recovered_trial(study, trial, None, report, line)
     return True
 
 
 def _record_unfinished_trial_outcome(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
+    outcome: _ParsedTrialOutcome | None,
     *,
     record: _AttemptRecord | None,
-    experiment: Experiment | None,
+    experiment: Experiment,
 ) -> tuple[Phase, Experiment] | None:
-    """Record the verdict of a stale trial no outcome and no measurement settled.
+    """Record the verdict of a stale trial no measurement settled.
 
-    A trainer that crashed before its runner died keeps its failure, as on the live path,
-    and counts toward the producing phase's ``max_consecutive_failures``: a deterministic
-    crash must not rerun forever. Anything PhaseSweep stopped or never started, or whose
-    ending is unknown, is interrupted and reruns.
+    A trainer that crashed keeps its failure, timed from its lifecycle record, and counts toward
+    the producing phase's ``max_consecutive_failures``; anything PhaseSweep stopped or never
+    started, or whose ending is unknown, is interrupted and reruns.
 
     :param optuna.Study study: Owning study.
     :param optuna.trial.FrozenTrial trial: Stale trial being settled.
+    :param _ParsedTrialOutcome | None outcome: The outcome the trial already recorded, if any.
     :param _AttemptRecord | None record: Its attempt, whose directory holds the lifecycle record.
-    :param Experiment | None experiment: Recovery invocation supplying the artifact root.
+    :param Experiment experiment: Recovery invocation supplying the artifact root.
     :raises WinnerIntegrityError: A failure's producing configuration snapshot is unavailable.
     :raises StudySchemaMismatchError: The durable completion order is invalid.
     :raises StudyStorageUnavailableError: The verdict could not be recorded.
-    :return tuple[Phase, Experiment] | None: For a recorded failure, the phase and configuration
-        its trial line is printed under once the trial is terminal; ``None`` for an interruption.
+    :return tuple[Phase, Experiment] | None: For a failure, the phase and configuration its
+        trial line is printed under; ``None`` for an interruption.
     """
     from phasesweep.engine.trial import _trainer_failure_reason
 
-    reason = None
-    lifecycle = None
-    if record is not None:
-        lifecycle = _attempt_lifecycle(record)
-        reason = _trainer_failure_reason(trial, lifecycle, record.attempt_dir)
-    if reason is None or record is None:
-        _record_stale_trial_outcome(study, trial)
+    if record is None:
+        if outcome is None:
+            _record_stale_trial_outcome(study, trial)
         return None
-    # The failure counts under its producing phase's policy, known only with its generation.
-    known = record.generation_id is not None
-    crashed = _producing_phase(record, experiment) if known else None
-    _record_stale_trial_outcome(study, trial, "failure", cause=reason, policy=crashed)
-    _save_failed_trainer_duration(study, trial, lifecycle)
-    if FAILURE_REASON_ATTR not in trial.user_attrs:
+    try:
+        lifecycle = read_attempt_lifecycle(
+            record.attempt_dir, expected_attempt_id=record.attempt_id
+        )
+    except ValueError:
+        lifecycle = None
+    line = None
+    if outcome is None:
+        reason = _trainer_failure_reason(trial, lifecycle, record.attempt_dir)
+        if reason is None:
+            _record_stale_trial_outcome(study, trial)
+            return None
+        # The failure counts under its producing phase's policy, known only with its generation.
+        if record.generation_id is not None:
+            line = _producing_phase(record, experiment)
+        _record_stale_trial_outcome(study, trial, "failure", cause=reason, policy=line)
+        if FAILURE_REASON_ATTR not in trial.user_attrs:
+            try:
+                optuna.Trial(study, trial._trial_id).set_user_attr(FAILURE_REASON_ATTR, reason)
+            except Exception as exc:
+                raise _settlement_error(study, trial, "record its failure reason", exc) from exc
+    elif outcome.outcome != "failure":
+        return None
+    seconds = None if lifecycle is None else finite_nonnegative(lifecycle.duration_seconds)
+    if seconds is not None and DURATION_ATTR not in trial.user_attrs:
         try:
-            optuna.Trial(study, trial._trial_id).set_user_attr(FAILURE_REASON_ATTR, reason)
+            optuna.Trial(study, trial._trial_id).set_user_attr(DURATION_ATTR, float(seconds))
         except Exception as exc:
-            raise StudyStorageUnavailableError(
-                f"The failure of stale RUNNING trial {trial.number} in study "
-                f"{study.study_name!r} was recorded, but its reason could not be saved."
-            ) from exc
-    if not known:
+            raise _settlement_error(study, trial, "record its trainer time", exc) from exc
+    if line is None:
         # Without a generation the line is printed under the current config, which may no
         # longer have the phase. The line never blocks the settlement.
         with contextlib.suppress(PhaseSweepError, StopIteration):
-            crashed = _producing_phase(record, experiment)
-    return crashed
+            line = _producing_phase(record, experiment)
+    return line
 
 
-def _attempt_lifecycle(record: _AttemptRecord) -> AttemptLifecycle | None:
-    """Read an attempt's lifecycle record, ``None`` when it is missing or unreadable.
-
-    :param _AttemptRecord record: The attempt, whose directory holds the record.
-    :return AttemptLifecycle | None: The validated record, if one could be read.
-    """
-    try:
-        return read_attempt_lifecycle(record.attempt_dir, expected_attempt_id=record.attempt_id)
-    except ValueError:
-        return None
-
-
-def _producing_phase(
-    record: _AttemptRecord, experiment: Experiment | None
-) -> tuple[Phase, Experiment] | None:
+def _producing_phase(record: _AttemptRecord, experiment: Experiment) -> tuple[Phase, Experiment]:
     """Return the configuration that produced an attempt, and its phase there.
 
     :param _AttemptRecord record: The attempt, naming its generation and phase.
-    :param Experiment | None experiment: Recovery invocation supplying the artifact root.
+    :param Experiment experiment: Recovery invocation supplying the artifact root.
     :raises WinnerIntegrityError: The generation's configuration snapshot is unavailable.
     :raises StopIteration: That configuration has no such phase.
-    :return tuple[Phase, Experiment] | None: The phase and configuration, the invocation's own
-        when the attempt names no generation, or ``None`` without an invocation.
+    :return tuple[Phase, Experiment]: The phase and configuration, the invocation's own when
+        the attempt names no generation.
     """
-    if experiment is None:
-        return None
     producing = experiment
     if record.generation_id is not None:
         producing = _load_generation_experiment(_experiment_dir(experiment), record.generation_id)
     return producing.phase(record.phase_name), producing
-
-
-def _save_failed_trainer_duration(
-    study: optuna.Study, trial: optuna.trial.FrozenTrial, lifecycle: AttemptLifecycle | None
-) -> None:
-    """Save a settled failure's trainer time from its lifecycle record, as a live failure saves it.
-
-    A time the trial already recorded is kept.
-
-    :param optuna.Study study: Owning study.
-    :param optuna.trial.FrozenTrial trial: The stale trial settled as a failure.
-    :param AttemptLifecycle | None lifecycle: Its attempt's lifecycle record, if one was read.
-    :raises StudyStorageUnavailableError: The time could not be saved.
-    """
-    if DURATION_ATTR in trial.user_attrs or lifecycle is None:
-        return
-    seconds = finite_nonnegative(lifecycle.duration_seconds)
-    if seconds is None:
-        return
-    try:
-        optuna.Trial(study, trial._trial_id).set_user_attr(DURATION_ATTR, float(seconds))
-    except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"The failure of stale RUNNING trial {trial.number} in study "
-            f"{study.study_name!r} was recorded, but its trainer time could not be saved."
-        ) from exc
 
 
 def _cleanup_recovered_trial_numbers(study: optuna.Study) -> set[int]:
@@ -1748,7 +1670,4 @@ def _record_cleanup_recovery(study: optuna.Study, trial: optuna.trial.FrozenTria
         recovered = sorted(_cleanup_recovered_trial_numbers(study) | {trial.number})
         study.set_user_attr(CLEANUP_RECOVERED_TRIALS_ATTR, recovered)
     except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"Cleanup was confirmed for trial {trial.number} in study {study.study_name}, "
-            f"but the study's cleanup recovery ledger could not be updated: {exc}"
-        ) from exc
+        raise _settlement_error(study, trial, "record its confirmed cleanup", exc) from exc

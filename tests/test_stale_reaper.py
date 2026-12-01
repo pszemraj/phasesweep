@@ -1049,20 +1049,12 @@ def test_reaper_raises_for_malformed_trial_dir_attr(
 @pytest.mark.parametrize(
     ("failure_site", "match"),
     [
-        pytest.param("outcome", "durable interrupted outcome could not be recorded", id="outcome"),
-        pytest.param(
-            "outcome-read",
-            "could not reload its durable outcome before settlement",
-            id="outcome-read",
-        ),
-        pytest.param(
-            "policy-read", "durable interrupted outcome could not be recorded", id="policy-read"
-        ),
-        pytest.param("ledger", "cleanup recovery ledger could not be updated", id="ledger"),
-        pytest.param(
-            "ledger-read", "cleanup recovery ledger could not be updated", id="ledger-read"
-        ),
-        pytest.param("tell", "could not be marked FAIL", id="tell"),
+        pytest.param("outcome", "could not record its interrupted outcome", id="outcome"),
+        pytest.param("outcome-read", "could not read its recorded outcome", id="outcome-read"),
+        pytest.param("policy-read", "could not record its interrupted outcome", id="policy-read"),
+        pytest.param("ledger", "could not record its confirmed cleanup", id="ledger"),
+        pytest.param("ledger-read", "could not record its confirmed cleanup", id="ledger-read"),
+        pytest.param("tell", "could not make it terminal", id="tell"),
     ],
 )
 def test_reaper_reports_storage_failures_after_cleanup(

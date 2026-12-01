@@ -95,43 +95,6 @@ def _log_phase_header(
     )
 
 
-def _log_finished_trial(
-    experiment: Experiment, phase: Phase, trial: optuna.trial.FrozenTrial, finished: int
-) -> None:
-    """Report one finished trial's state, objective, duration, parameters and first cause line.
-
-    The state is the one :func:`~phasesweep.engine.optuna._trial_count_state` reports, which
-    fixes the trial's recorded outcome: ``COMPLETE`` is a success, ``INFEASIBLE`` and
-    ``FAIL`` are failures, and ``INTERRUPTED`` is an interruption. Repeat values and rerun
-    sources are noted beside the configuration parameters.
-
-    :param Experiment experiment: The experiment the phase belongs to.
-    :param Phase phase: The phase the trial belongs to.
-    :param optuna.trial.FrozenTrial trial: The just-finished trial.
-    :param int finished: Trials of the phase's study that counted toward its target when
-        this trial's outcome was recorded, this one included unless it was interrupted.
-    """
-    seconds = None if trial.duration is None else trial.duration.total_seconds()
-    _report_trial(experiment, phase, trial, finished, seconds=seconds, recovered=False)
-
-
-def _log_recovered_trial(
-    experiment: Experiment, phase: Phase, trial: optuna.trial.FrozenTrial, finished: int
-) -> None:
-    """Report a trial a later run's recovery settled, as its own run would have, marked recovered.
-
-    The seconds are the trainer's recorded duration: Optuna's own spans the recovery too.
-
-    :param Experiment experiment: The producing configuration of the trial's attempt.
-    :param Phase phase: That configuration's phase.
-    :param optuna.trial.FrozenTrial trial: The trial, reloaded after its terminal transition.
-    :param int finished: Trials of the phase's study that count toward its target now.
-    """
-    duration = trial.user_attrs.get(DURATION_ATTR)
-    seconds = float(duration) if isinstance(duration, int | float) else None
-    _report_trial(experiment, phase, trial, finished, seconds=seconds, recovered=True)
-
-
 def _repeat_split(
     phase: Phase, params: Mapping[str, object]
 ) -> tuple[dict[str, object], tuple[str, object] | None]:
@@ -149,24 +112,31 @@ def _repeat_split(
     return {key: value for key, value in params.items() if axis is None or key != axis.key}, repeat
 
 
-def _report_trial(
+def log_trial_line(
     experiment: Experiment,
     phase: Phase,
     trial: optuna.trial.FrozenTrial,
     finished: int,
     *,
-    seconds: float | None,
     recovered: bool,
 ) -> None:
-    """Report one finished trial's line.
+    """Report one finished trial's state, objective, duration, parameters and first cause line.
 
-    :param Experiment experiment: The experiment the phase belongs to.
+    A recovered trial is timed by its trainer's recorded duration, since Optuna's spans the
+    recovery too.
+
+    :param Experiment experiment: The experiment the phase belongs to, for a recovered trial
+        the configuration that produced its attempt.
     :param Phase phase: The phase the trial belongs to.
     :param optuna.trial.FrozenTrial trial: The finished trial.
-    :param int finished: The trial's place in the phase's completion order.
-    :param float | None seconds: Trainer seconds, ``None`` when none were recorded.
-    :param bool recovered: Whether recovery settled the trial.
+    :param int finished: Trials of the phase's study that count toward its target now.
+    :param bool recovered: Whether a later run's recovery settled the trial.
     """
+    if recovered:
+        duration = trial.user_attrs.get(DURATION_ATTR)
+        seconds = float(duration) if isinstance(duration, int | float) else None
+    else:
+        seconds = None if trial.duration is None else trial.duration.total_seconds()
     params, repeat = _repeat_split(phase, trial.params)
     report.info(
         trial_line(
