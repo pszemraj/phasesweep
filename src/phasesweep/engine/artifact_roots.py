@@ -36,10 +36,7 @@ from phasesweep.errors import (
     restore_or_new_study,
 )
 from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
-from phasesweep.runtime.files import (
-    atomic_write_text,
-    canonical_storage_identity,
-)
+from phasesweep.runtime.files import atomic_write_text, storage_locator
 from phasesweep.runtime.json import JsonObject, strict_json_loads
 from phasesweep.runtime.terminal import plural
 
@@ -55,17 +52,17 @@ def _artifact_root_binding_payload(experiment: Experiment) -> JsonObject:
     """Build the ownership record an artifact root holds for this config.
 
     :param Experiment experiment: Experiment whose artifact root is bound.
-    :return JsonObject: The record; ``storage_key`` is the SHA-256 of the canonical ledger
-        identity, or ``None`` for in-memory storage.
+    :return JsonObject: The record; ``storage_key`` is the SHA-256 of the ledger's storage
+        locator, or ``None`` for in-memory storage.
     """
-    storage_identity = canonical_storage_identity(experiment.resolved_storage)
+    locator = storage_locator(experiment.resolved_storage)
     return {
         "schema_version": ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
         "experiment": experiment.experiment,
         "artifact_root": _artifact_root_identity(experiment),
         "storage_key": None
-        if storage_identity is None
-        else hashlib.sha256(storage_identity.encode("utf-8")).hexdigest(),
+        if locator is None
+        else hashlib.sha256(locator.encode("utf-8")).hexdigest(),
     }
 
 

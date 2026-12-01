@@ -18,8 +18,8 @@ from phasesweep.engine.paths import _artifact_root_identity
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
-    canonical_storage_identity,
     lock_dir,
+    storage_locator,
     try_flock,
     try_lock_file,
     unlock_file,
@@ -63,11 +63,11 @@ def _run_lock_paths(experiment: Experiment, *, read_only: bool = False) -> list[
             directory,
         )
     ]
-    storage_identity = canonical_storage_identity(experiment.resolved_storage)
-    if storage_identity is not None:
+    locator = storage_locator(experiment.resolved_storage)
+    if locator is not None:
         material = {
             "kind": "persistent_storage",
-            "storage": storage_identity,
+            "storage": locator,
             "experiment": experiment.experiment,
         }
         paths.append(_lock_path(experiment.experiment, material, "storage", directory))

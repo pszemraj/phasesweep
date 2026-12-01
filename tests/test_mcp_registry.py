@@ -120,7 +120,7 @@ def test_auto_storage_is_absolute_for_mcp(tmp_path: Path) -> None:
 
     from phasesweep.config.io import load_experiment_snapshot
     from phasesweep.config.models import Experiment
-    from phasesweep.runtime.files import canonical_storage_identity, file_sha256
+    from phasesweep.runtime.files import file_sha256, storage_locator
 
     payload = yaml.safe_load(_experiment_yaml(tmp_path))
     payload["storage"] = "auto"
@@ -136,7 +136,7 @@ def test_auto_storage_is_absolute_for_mcp(tmp_path: Path) -> None:
         config, file_sha256(config), source="test", config_dir=config.resolve().parent
     )
     assert isinstance(snapshot, Experiment)
-    assert canonical_storage_identity(snapshot.resolved_storage) == canonical_storage_identity(
+    assert storage_locator(snapshot.resolved_storage) == storage_locator(
         registered.experiment.resolved_storage
     )
 

@@ -1060,29 +1060,13 @@ def journal_file_path(storage: str) -> Path:
     return Path(file_url_path(storage)).expanduser().resolve()
 
 
-def storage_recovery_locator(storage: str | None) -> str | None:
-    """Freeze a storage URL for later recovery from a different working directory.
-
-    Recovery can run from another working directory, so relative paths resolve at registration.
+def storage_locator(storage: str | None) -> str | None:
+    """Spell a storage URL as the one absolute journal URL every spelling of it shares.
 
     :param str | None storage: Configured Optuna storage URL.
-    :return str | None: Equivalent locator with absolute file paths, or ``None`` for in-memory.
+    :return str | None: The locator, or ``None`` for in-memory storage.
     :raises ValueError: ``storage`` does not name a journal file.
     """
     if storage is None:
         return None
     return local_storage_url(journal_file_path(storage))
-
-
-def canonical_storage_identity(storage: str | None) -> str | None:
-    """Return a stable same-host identity string for a storage URL.
-
-    The journal path is absolute so relative and absolute spellings collide on one lock file.
-
-    :param str | None storage: An Optuna storage URL, or ``None`` for in-memory storage.
-    :return str | None: Identity string deriving the storage lock path, or ``None`` if in-memory.
-    :raises ValueError: ``storage`` does not name a journal file.
-    """
-    if storage is None:
-        return None
-    return "journal:///" + str(journal_file_path(storage))

@@ -67,8 +67,8 @@ from phasesweep.runtime.commands import (
 )
 from phasesweep.runtime.files import (
     artifact_root_path,
-    canonical_storage_identity,
     file_url_path,
+    journal_file_path,
     local_storage_url,
 )
 from phasesweep.runtime.json import JsonObject
@@ -1044,7 +1044,7 @@ class Experiment(_Frozen):
                     f"which a journal URL cannot carry; got {anchored_path!r}. Use "
                     "`storage: auto`."
                 )
-        canonical_storage_identity(value)
+        journal_file_path(value)
         return value
 
     @field_validator("env")

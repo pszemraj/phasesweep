@@ -62,12 +62,12 @@ from phasesweep.errors import (
 from phasesweep.formats import ATTEMPT_REGISTRY_SCHEMA_VERSION, TRACKING_RECEIPT_SCHEMA_VERSION
 from phasesweep.runtime.files import (
     UnsafePrivatePathError,
-    canonical_storage_identity,
+    journal_file_path,
     open_directory_fd,
     private_atomic_write_text,
     read_private_text,
     read_private_text_at,
-    storage_recovery_locator,
+    storage_locator,
 )
 from phasesweep.runtime.json import (
     JsonObject,
@@ -322,7 +322,7 @@ def _register_active_attempt(
             "experiment": experiment.experiment,
             "phase": phase_name,
             "study_name": study_name,
-            "storage_locator": storage_recovery_locator(experiment.resolved_storage),
+            "storage_locator": storage_locator(experiment.resolved_storage),
             "trial_number": trial_number,
             "trial_dir": str(trial_dir),
             "attempt_dir": str(attempt_dir),
@@ -458,12 +458,10 @@ def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
         ):
             return payload
         raise _unusable_entry_error(entry_path, "is malformed", kind="Tracking operation")
-    if isinstance(payload, dict) and isinstance(payload.get("storage_locator"), str):
+    if isinstance(payload, dict) and isinstance(locator := payload.get("storage_locator"), str):
         try:
             # Recovery opens the locator, so one that names no journal file is refused here.
-            canonical_storage_identity(
-                json_required(payload["storage_locator"], str, label="storage_locator")
-            )
+            journal_file_path(locator)
         except ValueError as exc:
             raise _unusable_entry_error(entry_path, _PARTIAL_SCHEMA) from exc
     if (

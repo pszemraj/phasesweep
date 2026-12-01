@@ -46,9 +46,10 @@ from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
     UnsafePrivatePathError,
-    canonical_storage_identity,
     file_sha256,
+    journal_file_path,
     require_supported_runtime,
+    storage_locator,
 )
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.reaper import read_pid_namespace, read_proc_starttime
@@ -436,13 +437,13 @@ def _claim_catalog_entry_identity(
         raise _alias_refusal(other, loaded.id, "experiment output", namespace)
     namespace_owners[namespace] = loaded.id
 
-    storage_identity = canonical_storage_identity(loaded.experiment.resolved_storage)
-    if storage_identity is None:
+    storage = loaded.experiment.resolved_storage
+    if storage is None:
         return
-    storage_key = f"{storage_identity}::{loaded.experiment.experiment}"
+    storage_key = f"{storage_locator(storage)}::{loaded.experiment.experiment}"
     other = storage_owners.get(storage_key)
     if other is not None:
-        namespace = f"{loaded.experiment.experiment!r} on {storage_identity}"
+        namespace = f"{loaded.experiment.experiment!r} on {journal_file_path(storage)}"
         raise _alias_refusal(other, loaded.id, "study", namespace)
     storage_owners[storage_key] = loaded.id
 
