@@ -1,9 +1,7 @@
-"""The next steps the CLI prints, each naming a command spelled as the operator typed it.
+"""The next steps the CLI prints: refusals with their fix, and commands spelled as typed.
 
-A run's closing block names ``status`` and ``show-winners``; a stopped run, a stopped
-``sync-tracking`` and pending MLflow work name the command that continues; an idle ``status``
-names ``sync-tracking`` for ended runs that saved none of their outcomes. Every command carries the
-config path and ``--set`` assignments from :func:`config_arguments`, so it pastes as is.
+Every command carries the config path and ``--set`` assignments from :func:`config_command`, so
+it pastes as is.
 """
 
 from __future__ import annotations
@@ -114,13 +112,11 @@ def _output_stamp(path: Path) -> OutputStamp | None:
 def output_stamps(config: Experiment) -> dict[Path, OutputStamp | None]:
     """Stamp the per-phase output files before a run, to tell the files it writes from those it finds.
 
-    Stamps, not the time the run started: a filesystem with one-second timestamps dates a file
-    written in the run's first second before the run's start time. A generation summary needs
-    no stamp, since a run that did not replay its generation is the one that writes it.
-
     :param Experiment config: The config about to run.
     :return dict[Path, OutputStamp | None]: Each phase's ``trials.csv`` with its stamp.
     """
+    # Stamps, not the start time: one-second timestamps date a file written in the run's first
+    # second before its start. The generation summary needs none: a non-replayed run writes it.
     paths = [_trials_csv_path(config, phase.name) for phase in config.phases]
     return {path: _output_stamp(path) for path in paths}
 
@@ -184,11 +180,7 @@ def closing_block(
 
 
 def echo_sync_step(config: Experiment, config_path: Path, settings: tuple[str, ...]) -> None:
-    """Print the ``sync-tracking`` command as typed when a run leaves MLflow work pending.
-
-    The engine's closing warning says in words what that command needs, as it also goes to
-    ``run.log``; this line gives the command itself, whole so it pastes. Nothing is printed when
-    nothing is pending or the count fails, which the engine's closing lines already report.
+    """Print the ``sync-tracking`` command, whole, when a run leaves MLflow work pending.
 
     :param Experiment config: The config the run was started with.
     :param Path config_path: The config path as typed.
@@ -201,6 +193,7 @@ def echo_sync_step(config: Experiment, config_path: Path, settings: tuple[str, .
     try:
         pending = delivery_status(config)["pending"]
     except (OSError, ValueError):
+        # The engine's closing lines already report a count that failed.
         return
     if pending:
         command = config_command("sync-tracking", config_path, settings)
