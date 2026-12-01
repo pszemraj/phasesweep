@@ -748,6 +748,8 @@ def _safe_tool(
                 "and do not retry immediately"
             ) from None
 
+    # FastMCP titles a tool's input schema after the function name, so it must be the tool's.
+    safe.__name__ = safe.__qualname__ = name
     return safe
 
 

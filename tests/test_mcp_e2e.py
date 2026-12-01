@@ -345,6 +345,10 @@ def test_fastmcp_registers_its_tools(tmp_path: Path) -> None:
     # could not call the tools.
     schemas = {t.name: t.inputSchema for t in tools}
     assert all(schema.get("additionalProperties") is False for schema in schemas.values())
+    # Each input schema is titled after its tool, never after the Python function behind it.
+    assert {name: schema["title"] for name, schema in schemas.items()} == {
+        name: f"{name}Arguments" for name in schemas
+    }
     assert sorted(schemas[TOOL_LAUNCH_RUN]["properties"]) == ["experiment_id", "from_phase"]
     assert schemas[TOOL_LAUNCH_RUN]["required"] == ["experiment_id"]
     assert schemas[TOOL_LAUNCH_RUN]["properties"]["experiment_id"]["pattern"] == "^[A-Za-z0-9_-]+$"
