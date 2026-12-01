@@ -441,63 +441,81 @@ def _verify_objective_source_evidence(
     if source["kind"] in {"wandb", "mlflow"}:
         return
     # _validate_objective_provenance refused any path but a trial-relative one.
-    raw_path = str(source["path"])
+    path = str(source["path"])
+    _verify_recorded_file(
+        trial_dir,
+        attempt_dir,
+        path,
+        subject=subject,
+        what=f"its objective evidence in {path!r}",
+        size=int(source["size_bytes"]),
+        digest=str(source["sha256"]),
+        verify_digest=verify_digest,
+    )
+
+
+def _verify_recorded_file(
+    trial_dir: Path,
+    attempt_dir: Path,
+    relative: str,
+    *,
+    subject: str,
+    what: str,
+    size: int,
+    digest: str,
+    verify_digest: bool,
+) -> None:
+    """Refuse a recorded file that is gone, outside its directory, or no longer as recorded.
+
+    :param Path trial_dir: The trial directory.
+    :param Path attempt_dir: The producing attempt's directory.
+    :param str relative: The file's configured path.
+    :param str subject: Trial label for a refusal.
+    :param str what: What the record names, for a refusal.
+    :param int size: Recorded size in bytes.
+    :param str digest: Recorded SHA-256, which also selects a retained copy.
+    :param bool verify_digest: Also hash the file and compare it with ``digest``.
+    :raises TrialEvidenceMissingError: The file is missing, unreadable, outside its
+        directory, or of another size or digest.
+    """
     try:
-        source_path, _ = resolve_evidence_file(
-            trial_dir, attempt_dir, raw_path, digest=str(source["sha256"])
-        )
+        path, _ = resolve_evidence_file(trial_dir, attempt_dir, relative, digest=digest)
     except TrialPathError as exc:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded its objective evidence in {raw_path!r}, but {exc}"
-        ) from exc
+        raise TrialEvidenceMissingError(f"{subject} recorded {what}, but {exc}") from exc
     try:
-        stat_result = source_path.stat()
+        actual_size = path.stat().st_size
+        actual_digest = file_sha256(path) if verify_digest else digest
     except OSError as exc:
         raise TrialEvidenceMissingError(
-            f"{subject} recorded its objective evidence in {raw_path!r}, which is missing or "
-            f"unreadable at {str(source_path)!r}."
+            f"{subject} recorded {what}, which is missing or unreadable at {str(path)!r}."
         ) from exc
-    recorded_size = int(source["size_bytes"])
-    if stat_result.st_size != recorded_size:
+    if actual_size != size:
         raise TrialEvidenceMissingError(
-            f"{subject} recorded its objective evidence in {raw_path!r} as "
-            f"{recorded_size} bytes, but that file is now {stat_result.st_size} bytes at "
-            f"{str(source_path)!r}."
+            f"{subject} recorded {what} as {size} bytes, but that file is now "
+            f"{actual_size} bytes at {str(path)!r}."
         )
-    if not verify_digest:
-        return
-    recorded_digest = str(source["sha256"])
-    try:
-        actual_digest = file_sha256(source_path)
-    except OSError as exc:
+    if actual_digest != digest:
         raise TrialEvidenceMissingError(
-            f"{subject} recorded its objective evidence in {raw_path!r}, which could not be "
-            f"read back for verification at {str(source_path)!r}."
-        ) from exc
-    if actual_digest != recorded_digest:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded its objective evidence in {raw_path!r} with sha256 "
-            f"{short_digest(recorded_digest)}, but that file now hashes to "
-            f"{short_digest(actual_digest)} at {str(source_path)!r}: its bytes have changed."
+            f"{subject} recorded {what} with sha256 {short_digest(digest)}, but that file now "
+            f"hashes to {short_digest(actual_digest)} at {str(path)!r}: its bytes have changed."
         )
 
 
 def _verify_trainer_input_evidence(
     trial_dir: Path,
+    attempt_dir: Path,
     record: object,
     *,
     subject: str,
 ) -> None:
-    """Verify the generated input recorded by a trial, independently of current config.
+    """Verify the generated input a trial recorded, independently of the current config.
 
-    Require the versioned format/filename pair to identify a trial-relative file that
-    resolves inside the attempt directory.
-
-    :param Path trial_dir: Structurally translated trial evidence directory.
+    :param Path trial_dir: The trial directory.
+    :param Path attempt_dir: The producing attempt's directory.
     :param object record: Raw ``TRAINER_INPUT_ATTR`` Optuna user attribute.
-    :param str subject: Caller-built trial label for diagnostics.
-    :raises TrialEvidenceMissingError: The record is absent or malformed, or
-        its exact file bytes are missing, outside the attempt, or changed.
+    :param str subject: Trial label for a refusal.
+    :raises TrialEvidenceMissingError: The record is absent or malformed, or the file is
+        missing, outside the trial, or changed.
     """
     if not isinstance(record, Mapping):
         raise TrialEvidenceMissingError(
@@ -530,42 +548,16 @@ def _verify_trainer_input_evidence(
             f"{subject} has an invalid size or content identity in its "
             f"{TRAINER_INPUT_ATTR!r} record."
         )
-
-    try:
-        input_path = trial_file(trial_dir, trial_dir, filename)
-    except TrialPathError as exc:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded trainer input {filename!r}, but {exc}"
-        ) from exc
-    if not input_path.is_file():
-        raise TrialEvidenceMissingError(
-            f"{subject} is missing its recorded trainer input {filename!r} under "
-            f"{str(trial_dir)!r}."
-        )
-    try:
-        actual_size = input_path.stat().st_size
-    except OSError as exc:
-        raise TrialEvidenceMissingError(
-            f"{subject} cannot read its recorded trainer input {filename!r} at {str(input_path)!r}."
-        ) from exc
-    if actual_size != recorded_size:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded trainer input {filename!r} as {recorded_size} bytes, but "
-            f"that file is now {actual_size} bytes at {str(input_path)!r}."
-        )
-    try:
-        actual_digest = file_sha256(input_path)
-    except OSError as exc:
-        raise TrialEvidenceMissingError(
-            f"{subject} cannot content-verify its recorded trainer input {filename!r} at "
-            f"{str(input_path)!r}."
-        ) from exc
-    if actual_digest != recorded_digest:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded trainer input {filename!r} with sha256 "
-            f"{short_digest(recorded_digest)}, but that file now hashes to "
-            f"{short_digest(actual_digest)} at {str(input_path)!r}: its bytes have changed."
-        )
+    _verify_recorded_file(
+        trial_dir,
+        attempt_dir,
+        filename,
+        subject=subject,
+        what=f"trainer input {filename!r}",
+        size=recorded_size,
+        digest=recorded_digest,
+        verify_digest=True,
+    )
 
 
 class _EvidenceVerification:
@@ -683,7 +675,7 @@ def _verify_trial_evidence_dir(
             raise TrialEvidenceMissingError(
                 f"{subject} is missing its {filename!r} audit artifact under {str(directory)!r}."
             )
-    _verify_trainer_input_evidence(trial_dir, trainer_input, subject=subject)
+    _verify_trainer_input_evidence(trial_dir, attempt_dir, trainer_input, subject=subject)
     _verify_objective_source_evidence(
         trial_dir,
         attempt_dir,
@@ -919,28 +911,11 @@ def _selection_evidence(
             subject=subject,
             verify_digest=False,
         )
-    if pruned:
-        _refuse_a_pruned_winner(experiment, phase, study, pruned)
-    return tuple(sorted(pruned))
-
-
-def _refuse_a_pruned_winner(
-    experiment: Experiment, phase: Phase, study: optuna.Study, pruned: Mapping[int, Path]
-) -> None:
-    """Refuse a phase whose ranking selects a trial whose directory is gone.
-
-    No mechanism measures one finished trial again, so the remedy is the directory itself, or
-    a renamed phase, whose new study trains every trial again while a child whose inherited
-    values it selects again keeps its own study.
-
-    :param Experiment experiment: Parsed experiment whose goal and bounds rank the trials.
-    :param Phase phase: The phase the study belongs to.
-    :param optuna.Study study: The phase study a run would select from.
-    :param Mapping[int, Path] pruned: Each candidate whose directory is gone, by trial number.
-    :raises TrialEvidenceMissingError: The selected trial, or a member of its group, is pruned.
-    """
+    if not pruned:
+        return ()
     from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
 
+    # Only the trial the ranking selects needs its directory.
     try:
         selected = select_winner(
             study,
@@ -950,19 +925,20 @@ def _refuse_a_pruned_winner(
             emit_advisories=False,
         )
     except NoFeasibleTrialError:
-        return
+        return tuple(sorted(pruned))
     for member in evidence_members(selected):
-        trial_dir = pruned.get(member.trial_number)
-        if trial_dir is not None:
+        gone = pruned.get(member.trial_number)
+        if gone is not None:
             raise TrialEvidenceMissingError(
                 f"Study {study.study_name!r} phase {phase.name!r} would select trial "
-                f"{member.trial_number}, whose directory {str(trial_dir)!r} is gone; only a "
+                f"{member.trial_number}, whose directory {str(gone)!r} is gone; only a "
                 "winner needs its directory.",
                 remediation=(
-                    f"Restore {trial_dir}, or rename phase {phase.name!r} to retrain its trials "
+                    f"Restore {gone}, or rename phase {phase.name!r} to retrain its trials "
                     "in a new study (later phases keep theirs if it selects the same values)."
                 ),
             )
+    return tuple(sorted(pruned))
 
 
 def _validate_selection_evidence(
