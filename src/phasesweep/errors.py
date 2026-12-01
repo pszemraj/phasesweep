@@ -277,7 +277,7 @@ OPERATOR_STEPS: dict[OperatorAction, str] = {
     ),
     OperatorAction.RUN_RECOVER_RUN: RERUN_CLEANUP_RECOVERY,
     OperatorAction.FIX_CONFIG: "correct the experiment configuration or the environment it runs in",
-    OperatorAction.RETRY: "Retry once the reported blocker clears",
+    OperatorAction.RETRY: "retry once the reported blocker clears",
     OperatorAction.INSPECT_LOGS: "inspect the PhaseSweep run log and the logs its error points to",
 }
 

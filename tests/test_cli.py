@@ -1750,7 +1750,7 @@ def test_cli_boundary_reports_expected_run_failure(
         ),
         (OperatorAction.RUN_RECOVER_RUN, "again with the same config for a CLI run"),
         (OperatorAction.FIX_CONFIG, "correct the experiment configuration"),
-        (OperatorAction.RETRY, "Retry once the reported blocker clears"),
+        (OperatorAction.RETRY, "retry once the reported blocker clears"),
         (OperatorAction.INSPECT_LOGS, "inspect the PhaseSweep run log"),
     ],
 )

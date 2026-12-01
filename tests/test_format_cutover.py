@@ -1093,7 +1093,7 @@ def test_repair_never_truncates_under_or_releases_a_lock_another_process_took_ov
             repair_incomplete_journal_record(validate_ledger(materialized.experiment))
         assert excinfo.value.action == OperatorAction.RETRY
         rendered = _operational_error_text(excinfo.value)
-        assert "fix: Retry once the reported blocker clears." in rendered
+        assert "fix: retry once the reported blocker clears." in rendered
         assert "start a new run" not in rendered
         assert journal.read_bytes() == (damaged if taken_over == "before truncation" else complete)
         assert successor[0].held()
