@@ -70,7 +70,7 @@ from phasesweep.engine.trial_dirs import (
     started_launches,
 )
 from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING, OperatorAction, PhaseSweepError
-from phasesweep.evidence.baseline import read_paths
+from phasesweep.evidence.baseline import ReadPath, read_paths, walk_directory
 from phasesweep.evidence.evaluation import (
     TrialPathError,
     resolve_evidence_file,
@@ -175,12 +175,12 @@ def _tree_size(path: Path, links: set[Path] | None = None) -> int:
 
 
 def _recorded_winner_directories(
-    experiment: Experiment, artifact_paths: dict[str, set[str]]
+    experiment: Experiment, artifact_paths: dict[str, set[ReadPath]]
 ) -> dict[str, str]:
     """Name every trial directory a winner record of any generation names.
 
     :param Experiment experiment: Config locating the generations.
-    :param dict[str, set[str]] artifact_paths: Collect paths tested by published file and directory gates, by phase.
+    :param dict[str, set[ReadPath]] artifact_paths: Collect paths tested by published file and directory gates, by phase.
     :raises PruneRefusedError: The winner scan is incomplete or a record cannot be read.
     :raises PublicationAccessError: Publication records are unreadable as this user.
     :raises PublicationIntegrityError: A generation with a summary or published state fails validation.
@@ -210,7 +210,7 @@ def _recorded_winner_directories(
                 )
                 for phase in config.phases:
                     artifact_paths.setdefault(phase.name, set()).update(
-                        path.relative
+                        path
                         for path in read_paths(config, phase)
                         if path.kind in {"artifact", "tree"}
                     )
@@ -492,9 +492,7 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
     studies = read_every_phase_study(ledger, [phase.name for phase in experiment.phases])
     artifact_paths = {
         phase.name: {
-            path.relative
-            for path in read_paths(experiment, phase)
-            if path.kind in {"artifact", "tree"}
+            path for path in read_paths(experiment, phase) if path.kind in {"artifact", "tree"}
         }
         for phase in experiment.phases
     }
@@ -520,7 +518,8 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
         phase.phase.name: [entry.path for entry in phase.entries if entry.kept is not None]
         for phase in plan.phases
     }
-    for phase_name, relatives in artifact_paths.items():
+    inspected_trees: set[Path] = set()
+    for phase_name, readers in artifact_paths.items():
         if phase_name not in kept:
             # Removing a phase from the config leaves its trial directories on disk.
             kept[phase_name] = [
@@ -528,9 +527,21 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
             ]
             for directory in kept[phase_name]:
                 _tree_size(directory, kept_links)
-        kept_links.update(
-            directory / relative for directory in kept[phase_name] for relative in relatives
-        )
+        for directory in kept[phase_name]:
+            for reader in readers:
+                path = directory / reader.relative
+                kept_links.add(path)
+                if reader.kind != "tree" or path.is_symlink() or not path.is_dir():
+                    continue
+                tree = path.resolve()
+                # The size scan skips linked directories. Only visit an externally reached
+                # gate tree, and use the gate's own rule for which file links contribute.
+                if tree in inspected_trees or (
+                    not directory.is_symlink() and tree == directory.resolve() / reader.relative
+                ):
+                    continue
+                walk_directory(tree, file_links=kept_links)
+                inspected_trees.add(tree)
     # An intermediate symlink can itself be inside a deletion, even when the final
     # checkpoint is elsewhere. Inspect the links, without walking any linked directory.
     pending = {path: path for path in kept_links}

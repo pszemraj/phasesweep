@@ -35,8 +35,13 @@ from phasesweep.engine.state import (
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
-from phasesweep.evidence.evaluation import TrialPathError, retained_evidence_dir
-from phasesweep.evidence.models import JsonEqualsGate, JsonExtractor, RequiredFileGate
+from phasesweep.evidence.evaluation import TrialPathError, evaluate_gates, retained_evidence_dir
+from phasesweep.evidence.models import (
+    ArtifactSizeGate,
+    JsonEqualsGate,
+    JsonExtractor,
+    RequiredFileGate,
+)
 from phasesweep.prune_report import _size_text
 from phasesweep.runtime.files import file_sha256
 from tests.conftest import (
@@ -46,12 +51,13 @@ from tests.conftest import (
     invoke_cli_boundary,
     killed_while_training,
     make_experiment,
+    make_trial_context,
     requires_nonroot,
     trial_outcome,
     write_experiment_config,
     write_trainer,
 )
-from tests.ledger_fixtures import tree_changes, tree_snapshot
+from tests.ledger_fixtures import materialize, tree_changes, tree_snapshot
 
 pytestmark = pytest.mark.integration
 
@@ -700,6 +706,37 @@ def test_prune_keeps_a_removed_phases_published_checkpoint(tmp_path: Path) -> No
         _prune(current)
 
     assert checkpoint.read_bytes() == b"checkpoint"
+
+
+def test_prune_keeps_file_links_in_an_external_directory_gate(tmp_path: Path) -> None:
+    """A directory gate keeps the checkpoints supplying bytes through file links."""
+    experiment = materialize("current-journal", tmp_path, mode="tree").experiment
+    initial = prune_ops.plan_prune(experiment)
+    (loser,) = initial.deletions
+    (winner,) = [entry.path for entry in initial.phases[0].entries if entry.kept is not None]
+    checkpoint = loser.path / "weights.bin"
+    weights = b"x" * 8192
+    checkpoint.write_bytes(weights)
+    bundle = tmp_path / "shared" / "checkpoints"
+    bundle.mkdir(parents=True)
+    (bundle / checkpoint.name).symlink_to(checkpoint)
+    (winner / "external").symlink_to(bundle.parent, target_is_directory=True)
+    gate = ArtifactSizeGate(
+        type="artifact_size", source="directory", path="external/checkpoints", min_bytes=1
+    )
+    phase = experiment.phases[0].model_copy(update={"gates": [gate]})
+    experiment = experiment.model_copy(update={"phases": [phase]})
+    ctx = make_trial_context(winner)
+
+    (before,) = evaluate_gates(ctx, [gate])
+    assert before.passed
+    assert "directory size 8192 within bounds" in before.detail
+    with pytest.raises(prune_ops.PruneRefusedError, match="kept symlink"):
+        _prune(experiment)
+
+    assert checkpoint.read_bytes() == weights
+    (after,) = evaluate_gates(ctx, [gate])
+    assert after == before
 
 
 def test_prune_reports_directory_size_when_files_stay_on_disk(

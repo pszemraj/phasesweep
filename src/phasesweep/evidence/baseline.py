@@ -84,12 +84,13 @@ class DirectoryWalk(NamedTuple):
     sha256: str
 
 
-def walk_directory(directory: Path) -> DirectoryWalk:
+def walk_directory(directory: Path, file_links: set[Path] | None = None) -> DirectoryWalk:
     """Sum the sizes of the files under a directory and digest every entry's stamps.
 
     Directory links are not followed; a link to a file counts its target. No file is opened.
 
     :param Path directory: Directory to measure.
+    :param set[Path] | None file_links: Collect file symlinks that contribute to the measured size.
     :raises OSError: A directory could not be listed or an entry inspected; the error names it.
     :return DirectoryWalk: The total file size and the tree digest.
     """
@@ -111,6 +112,8 @@ def walk_directory(directory: Path) -> DirectoryWalk:
                     pending.append(path)
                     records.append((relative, link, -1, 0, 0))
                 elif entry.is_file():
+                    if link and file_links is not None:
+                        file_links.add(path)
                     info = path.stat()
                     size += info.st_size
                     records.append(
