@@ -109,6 +109,20 @@ def test_readme_shows_the_phase_diagram_directly_below_the_description() -> None
     )
 
 
+def test_mcp_reboot_guides_account_for_pending_result_snapshots() -> None:
+    """Both recovery guides direct operators to run status after a reboot."""
+    docs = PYPROJECT_PATH.parent / "docs"
+    runtime = (docs / "runtime.md").read_text(encoding="utf-8").splitlines()
+    mcp = (docs / "mcp.md").read_text(encoding="utf-8").splitlines()
+    guidance = (
+        next(line for line in runtime if line.startswith("After a killed runner or reboot")),
+        next(line for line in mcp if line.startswith("Nothing restarts a detached run.")),
+    )
+    for paragraph in guidance:
+        assert "`run.recovery_required`" in paragraph
+        assert "pending result snapshot" in paragraph
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize(
     ("release_tag", "expected_version"),
