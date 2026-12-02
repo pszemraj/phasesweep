@@ -90,7 +90,7 @@ class PruneEntry:
     path: Path
     #: The number of the trial that opened the directory, from its name.
     trial: int
-    #: Bytes the directory takes on disk, counted without following links.
+    #: Sum of allocated bytes of the directory entries, without following symlinks.
     size: int
     #: Why the directory is kept, or ``None`` when prune deletes it.
     kept: str | None
@@ -128,8 +128,8 @@ class PrunePlan:
         return [entry for phase in self.phases for entry in phase.entries if entry.kept is None]
 
     @property
-    def freed(self) -> int:
-        """Count the bytes deleting every directory and leftover frees.
+    def deletion_size(self) -> int:
+        """Sum the measured sizes of the directories and leftovers to delete.
 
         :return int: The sum of their sizes.
         """
@@ -139,7 +139,7 @@ class PrunePlan:
 
 
 def _tree_size(path: Path) -> int:
-    """Measure the disk a directory tree takes, without following links.
+    """Sum the allocated sizes of a directory tree's entries, without following symlinks.
 
     :param Path path: The directory, or a leftover entry of any kind.
     :return int: Allocated bytes of the tree's entries; a vanished entry counts nothing.

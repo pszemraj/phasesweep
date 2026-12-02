@@ -76,7 +76,7 @@ def _render_prune_plan(
     width: int,
     color: bool,
 ) -> str:
-    """Render the plan, and in report mode what deleting frees and the command that does it.
+    """Render the plan, and in report mode the size to delete and the command that deletes it.
 
     :param PrunePlan plan: The plan.
     :param str config: The config path as typed.
@@ -134,7 +134,9 @@ def _render_prune_plan(
         lines.extend(
             wrap(
                 "Deleted trainer files cannot be restored: a run that would select a deleted "
-                f"trial refuses and names it. Deleting these frees {_size_text(plan.freed)}. "
+                f"trial refuses and names it. The directories to delete total "
+                f"{_size_text(plan.deletion_size)}. Retained copies and hard links affect how "
+                "much space is reclaimed. "
                 f"{_KEEPS}",
                 width,
             )
@@ -186,6 +188,8 @@ def prune_command(
     plan = prune_trial_directories(experiment, planned=show, deleted=deleted)
     count = len(plan.deletions) + sum(len(phase.leftovers) for phase in plan.phases)
     if count:
-        click.echo(
-            "\n".join(wrap(f"Freed {_size_text(plan.freed)} from {_directories(count)}.", width))
+        text = (
+            f"Deleted {_directories(count)}. Their total size before deletion was "
+            f"{_size_text(plan.deletion_size)}."
         )
+        click.echo("\n".join(wrap(text, width)))

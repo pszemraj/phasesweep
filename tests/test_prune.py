@@ -36,6 +36,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.evidence.evaluation import TrialPathError, retained_evidence_dir
 from phasesweep.evidence.models import JsonEqualsGate, JsonExtractor, RequiredFileGate
+from phasesweep.prune_report import _size_text
 from phasesweep.runtime.files import file_sha256
 from tests.conftest import (
     addressed_phase_study,
@@ -565,6 +566,36 @@ def test_a_retained_copy_that_is_a_broken_link_refuses_and_keeps_the_directory(
         _prune(experiment)
 
     assert (directory / "r.json").is_file()
+
+
+def test_prune_reports_directory_size_when_files_stay_on_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The preview and confirmation report pre-deletion size even when bytes stay on disk."""
+    experiment = _experiment(tmp_path)
+    loser = _losers(experiment)[0]
+    directory = _directory(loser)
+    shared = tmp_path / "shared.bin"
+    shared.hardlink_to(directory / "ckpt.bin")
+    attempt = _attempt_dir(directory.parent, str(loser.user_attrs[ATTEMPT_ID_ATTR]))
+    retained = retained_evidence_dir(attempt, "r.json") / file_sha256(directory / "r.json")
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    plan = prune_ops.plan_prune(experiment)
+    assert directory in {entry.path for entry in plan.deletions}
+    size = _size_text(sum(entry.size for entry in plan.deletions))
+    capsys.readouterr()
+
+    assert invoke_cli_boundary(["prune", str(config)], monkeypatch) == 0
+    preview = " ".join(capsys.readouterr().out.split())
+    assert f"The directories to delete total {size}." in preview
+    assert "Retained copies and hard links affect how much space is reclaimed." in preview
+
+    assert invoke_cli_boundary(["prune", str(config), "--confirm"], monkeypatch) == 0
+    confirmed = " ".join(capsys.readouterr().out.split())
+    assert f"Their total size before deletion was {size}." in confirmed
+    assert not directory.exists()
+    assert shared.read_bytes() == b"w" * 8192
+    assert retained.is_file()
 
 
 def test_confirm_refuses_while_another_holder_has_the_lock(
