@@ -887,7 +887,10 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         signum = servicing_shutdown_signal()
         if signum is None:
             return
-        settlement = _stale_trial_settlement(trial, None)
+        try:
+            settlement = _stale_trial_settlement(trial, None)
+        except ProcessCleanupUncertainError as exc:
+            raise PhaseSweepShutdown(signum, ShutdownCleanupReport(signum, True, ())) from exc
         if settlement.refused is not None:
             log.warning(settlement.refused)
         if settlement.state == "EVIDENCE_PENDING":
@@ -1018,14 +1021,12 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 # Shutdown can arrive after the durable write and before the phase advances.
                 stored = run.study._storage.get_trial(trial._trial_id)
                 recorded = _parsed_trial_outcome(stored.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                if recorded is None:
-                    _trial_lifecycle(stored)
+                settlement = _stale_trial_settlement(stored, recorded)
             except Exception as read_error:
                 # Leave settlement to recovery when its inputs cannot be read.
                 raise exc from read_error
             attempt_id = stored.user_attrs.get(ATTEMPT_ID_ATTR)
             persistent = run.experiment.persistent
-            settlement = _stale_trial_settlement(stored, recorded)
             if settlement.state == "EVIDENCE_PENDING":
                 if isinstance(attempt_id, str) and (recorded is None or not persistent):
                     _warn_deferred_extraction(

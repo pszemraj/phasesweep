@@ -59,6 +59,7 @@ from phasesweep.errors import (
     OTHER_FORMAT_STEP,
     OperatorAction,
     PhaseSweepError,
+    ProcessCleanupUncertainError,
     format_found,
     format_reads,
 )
@@ -723,12 +724,17 @@ def phase_trial_stats(
             continue
         generation_id = trial.user_attrs.get(GENERATION_ID_ATTR)
         attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
+        try:
+            settlement = _stale_trial_settlement(trial, outcomes.get(trial.number))
+        except ProcessCleanupUncertainError:
+            # Keep the RUNNING count. There is no recovery outcome to predict for this row.
+            continue
         running_attempts.append(
             _TrialRef(
                 trial_number=trial.number,
                 generation_id=generation_id if isinstance(generation_id, str) else None,
                 attempt_id=attempt_id if isinstance(attempt_id, str) else None,
-                recovers_as=_stale_trial_settlement(trial, outcomes.get(trial.number)).state,
+                recovers_as=settlement.state,
             )
         )
     producers = producing_attempts(studies)

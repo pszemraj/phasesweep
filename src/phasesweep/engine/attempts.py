@@ -1143,6 +1143,7 @@ def _stale_trial_settlement(
     :param optuna.trial.FrozenTrial | optuna.Trial trial: The trial, with the attributes its
         launch recorded.
     :param _ParsedTrialOutcome | None outcome: Its unique committed outcome, if any.
+    :raises ProcessCleanupUncertainError: The trial's lifecycle record is unreadable.
     :return _StaleSettlement: The state; when the trial recorded no outcome, the finished
         training to extract, the trainer's failure reason, and the warning that finished
         training was refused, which only a caller that settles the trial logs.
@@ -1164,9 +1165,8 @@ def _stale_trial_settlement(
         return interrupted
     try:
         lifecycle = _trial_lifecycle(trial)
-    except ValueError:
-        # The ledger's exit attributes, when the trial recorded them, still decide.
-        lifecycle = None
+    except ValueError as exc:
+        raise ProcessCleanupUncertainError(str(exc), action=OperatorAction.RESTORE_TREE) from exc
     trial_dir = _recorded_trial_dir(trial)
     generation_id = trial.user_attrs.get(GENERATION_ID_ATTR)
     trainer_duration = _completed_trainer_duration(trial, lifecycle)

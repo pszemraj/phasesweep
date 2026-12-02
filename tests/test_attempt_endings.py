@@ -19,8 +19,10 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine import phase as phase_module
 from phasesweep.engine.attempts import _stale_trial_settlement
 from phasesweep.engine.cleanup import _recover_study_trials
+from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.paths import _run_log_path
+from phasesweep.engine.read import inspect_status
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -33,7 +35,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import _load_phase_policy_state, _record_reruns
 from phasesweep.engine.trial import TrialExecutionError
-from phasesweep.errors import PhaseSweepError
+from phasesweep.errors import PhaseSweepError, ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import EVIDENCE_BASELINE_FILE
 from phasesweep.runtime.process import (
     ATTEMPT_LIFECYCLE_FILE,
@@ -210,11 +212,11 @@ os.kill(os.getpid(), signal.SIGKILL)
         pytest.param(
             _FINISHED,
             ATTEMPT_LIFECYCLE_FILE,
-            "EVIDENCE_PENDING",
+            None,
             id="finished-with-an-unreadable-lifecycle",
         ),
         pytest.param(_FAILED, None, "FAIL", id="failed"),
-        pytest.param(_FAILED, ATTEMPT_LIFECYCLE_FILE, "FAIL", id="failed-unreadable-lifecycle"),
+        pytest.param(_FAILED, ATTEMPT_LIFECYCLE_FILE, None, id="failed-unreadable-lifecycle"),
         pytest.param(_CANCELLED, None, "INTERRUPTED", id="killed-by-its-guardian"),
         pytest.param(_KILLED, None, "FAIL", id="killed-by-another-sender"),
     ],
@@ -224,9 +226,9 @@ def test_a_shutdown_after_the_trainer_exits_settles_the_trial_as_recovery_would(
     monkeypatch: pytest.MonkeyPatch,
     body: str,
     damaged: str | None,
-    verdict: RecoveredTrialState,
+    verdict: RecoveredTrialState | None,
 ) -> None:
-    """The live verdict on a trial whose trainer exited during a shutdown is the stale-trial settlement of the same records: pending only with a finished trainer and its baseline, and the ledger's exit attributes decide when the lifecycle record is unreadable."""
+    """Live shutdown and recovery agree on the verdict, or both defer it if the lifecycle cannot be read."""
     started = tmp_path / "started"
     experiment = _exec_trainer(tmp_path, body, n_trials=1, max_consecutive_failures=5)
     experiment = experiment.model_copy(
@@ -243,27 +245,44 @@ def test_a_shutdown_after_the_trainer_exits_settles_the_trial_as_recovery_would(
 
     monkeypatch.setattr(phase_module, "servicing_shutdown_signal", servicing)
     execute = phase_module._execute_objective
-    verdicts: list[tuple[RecoveredTrialState, RecoveredTrialState]] = []
+    verdicts: list[tuple[RecoveredTrialState | None, RecoveredTrialState | None]] = []
 
     def record_verdicts(run: phase_module._PhaseExecution, trial: optuna.Trial) -> float:
         try:
             return execute(run, trial)
         except (PhaseSweepShutdown, TrialExecutionError) as exc:
-            live: RecoveredTrialState = (
-                "EVIDENCE_PENDING"
+            live: RecoveredTrialState | None = (
+                None
+                if isinstance(exc.__cause__, ProcessCleanupUncertainError)
+                else "EVIDENCE_PENDING"
                 if isinstance(exc, PhaseSweepShutdown)
                 else "INTERRUPTED"
                 if isinstance(exc, phase_module._InterruptedTrialError)
                 else "FAIL"
             )
             recorded = run.study._storage.get_trial(trial._trial_id)
-            verdicts.append((live, _stale_trial_settlement(recorded, None).state))
+            projected: RecoveredTrialState | None
+            try:
+                projected = _stale_trial_settlement(recorded, None).state
+            except ProcessCleanupUncertainError:
+                projected = None
+            verdicts.append((live, projected))
             raise
 
     monkeypatch.setattr(phase_module, "_execute_objective", record_verdicts)
     with pytest.raises((PhaseSweepShutdown, RuntimeError, PhaseSweepError)):
         run_experiment(experiment)
     assert verdicts == [(verdict, verdict)]
+
+    if damaged == ATTEMPT_LIFECYCLE_FILE:
+        with pytest.raises(ProcessCleanupUncertainError, match="Attempt lifecycle record"):
+            run_experiment(experiment, dry_run=True)
+        with pytest.raises(ProcessCleanupUncertainError, match="attempt lifecycle record"):
+            run_experiment(experiment)
+        assert phase_trials(experiment)[0].state == optuna.trial.TrialState.RUNNING
+        status = inspect_status(experiment, validate_ledger(experiment))
+        assert status.unsettled_trials == 1
+        assert isinstance(status.refusals["p"], ProcessCleanupUncertainError)
 
 
 class _Landing:
@@ -290,7 +309,10 @@ class _Landing:
         assert self.live is not None
         run, trial = self.live
         recorded = run.study._storage.get_trial(trial._trial_id)
-        self.settled = _stale_trial_settlement(recorded, None).state
+        try:
+            self.settled = _stale_trial_settlement(recorded, None).state
+        except ProcessCleanupUncertainError:
+            self.settled = None
         raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
 
     def outcome(self) -> tuple[str | None, bool]:
@@ -331,7 +353,7 @@ def _training_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
         pytest.param(
             _FINISHED,
             ATTEMPT_LIFECYCLE_FILE,
-            "EVIDENCE_PENDING",
+            None,
             None,
             False,
             id="finished-unreadable-lifecycle-defers",
@@ -339,7 +361,7 @@ def _training_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
         pytest.param(
             _FAILED,
             ATTEMPT_LIFECYCLE_FILE,
-            "FAIL",
+            None,
             None,
             False,
             id="failed-unreadable-lifecycle-defers",
@@ -352,7 +374,7 @@ def test_a_shutdown_raised_into_the_objective_records_the_stale_trial_settlement
     caplog: pytest.LogCaptureFixture,
     body: str,
     damaged: str | None,
-    settled: RecoveredTrialState,
+    settled: RecoveredTrialState | None,
     recorded: str | None,
     retained: bool,
 ) -> None:

@@ -42,6 +42,7 @@ from phasesweep.errors import (
     START_AGAIN_STEP,
     OperatorAction,
     PhaseSweepError,
+    ProcessCleanupUncertainError,
     operator_step,
 )
 
@@ -68,6 +69,7 @@ PhaseRefusal: TypeAlias = (
     | StudyFingerprintMismatchError
     | PendingRereadNotice
     | PendingParentNotice
+    | ProcessCleanupUncertainError
     | TrialEvidenceMissingError
     | TrialTargetRefusedError
 )
@@ -99,6 +101,7 @@ def _study_diagnostics(
                 return refusal, ()
         return None, _selection_evidence(experiment, phase, study)
     except (
+        ProcessCleanupUncertainError,
         StudyFingerprintMismatchError,
         StudySchemaMismatchError,
         TrialEvidenceMissingError,
@@ -145,7 +148,11 @@ def _pending_study_notices(
             if recovery.evidence_pending:
                 continue
             notice = pending_reread(experiment, phase, name, recovery.studies, unsettled=parents)
-        except (StudyFingerprintMismatchError, StudySchemaMismatchError) as exc:
+        except (
+            ProcessCleanupUncertainError,
+            StudyFingerprintMismatchError,
+            StudySchemaMismatchError,
+        ) as exc:
             if not parents:
                 pending[phase.name] = exc
             continue
