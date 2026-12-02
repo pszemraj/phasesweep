@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import stat
 import uuid
 from pathlib import Path
 
@@ -19,7 +20,12 @@ from phasesweep.engine import phase as phase_ops
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir
+from phasesweep.engine.paths import (
+    _attempt_dir,
+    _experiment_dir,
+    _generation_winner_path,
+    _phase_dir,
+)
 from phasesweep.engine.read import inspect_status
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -38,6 +44,7 @@ from tests.conftest import (
     invoke_cli_boundary,
     killed_while_training,
     make_experiment,
+    requires_nonroot,
     trial_outcome,
     write_experiment_config,
     write_trainer,
@@ -427,6 +434,29 @@ def test_prune_keeps_a_historical_child_studys_winning_repeat_members(
     assert winner.effective_overrides == {"x": 1}
     assert winner.metric == pytest.approx(3.15)
     assert winner.repeats is not None and len(winner.repeats["members"]) == 2
+
+
+@requires_nonroot
+def test_confirm_refuses_when_historical_winners_cannot_be_listed(tmp_path: Path) -> None:
+    """Prune keeps a historical winner when it loses access to its phase records."""
+    experiment = _experiment(tmp_path)
+    directory = _directory(_losers(experiment)[0])
+    winner_path = _generation_winner_path(experiment, "historical", "retired")
+    winner_path.parent.mkdir(parents=True)
+    winner_path.write_text(f"trial_dir: {directory.name}\n")
+    assert directory not in {entry.path for entry in prune_ops.plan_prune(experiment).deletions}
+
+    phases_dir = winner_path.parent.parent
+    original_mode = stat.S_IMODE(phases_dir.stat().st_mode)
+    phases_dir.chmod(0o000)
+    try:
+        with pytest.raises(
+            prune_ops.PruneRefusedError, match="Cannot list historical winner records"
+        ):
+            _prune(experiment)
+        assert (directory / "ckpt.bin").is_file()
+    finally:
+        phases_dir.chmod(original_mode)
 
 
 def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Path) -> None:

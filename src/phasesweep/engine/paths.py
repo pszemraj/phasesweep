@@ -12,7 +12,7 @@ from phasesweep.engine.state import (
     GENERATION_REPRODUCIBILITY_FILENAME,
     WINNER_FILENAME,
 )
-from phasesweep.runtime.files import artifact_root_path
+from phasesweep.runtime.files import artifact_root_path, entry_exists
 
 
 def _experiment_dir(experiment: Experiment) -> Path:
@@ -215,12 +215,32 @@ def _winner_paths(generation_dir: Path) -> Iterator[tuple[str, str, Path]]:
 
     :param Path generation_dir: A generation's namespace, as :func:`_generation_dir` names it,
         or ``_generations_dir(root) / "*"`` for every generation.
+    :raises OSError: An all-generations scan cannot inspect a generation or phase directory.
     :return Iterator[tuple[str, str, Path]]: Generation ID, phase name and path of each entry,
         in generation and then phase-name order.
     """
-    pattern = str(_phase_winner_path(Path(generation_dir.name), "*"))
-    for path in sorted(generation_dir.parent.glob(pattern)):
-        yield path.parents[2].name, path.parent.name, path
+    if generation_dir.name != "*":
+        pattern = str(_phase_winner_path(Path(generation_dir.name), "*"))
+        for path in sorted(generation_dir.parent.glob(pattern)):
+            yield generation_dir.name, path.parent.name, path
+        return
+
+    # Prune needs to account for every winner before deleting anything. Glob can
+    # skip a directory it cannot read, so enumerate the historical layout directly.
+    try:
+        generations = sorted(generation_dir.parent.iterdir())
+    except FileNotFoundError:
+        return
+    for generation in generations:
+        phases_dir = _phase_winner_path(generation, "*").parent.parent
+        try:
+            phases = sorted(phases_dir.iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        for phase in phases:
+            path = _phase_winner_path(generation, phase.name)
+            if entry_exists(path):
+                yield generation.name, phase.name, path
 
 
 def _last_successful_generation_path(experiment: Experiment) -> Path:

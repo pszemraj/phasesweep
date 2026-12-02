@@ -165,12 +165,19 @@ def _recorded_winner_directories(experiment: Experiment) -> dict[str, str]:
     """Name every trial directory a winner record of any generation names.
 
     :param Experiment experiment: Config locating the generations.
-    :raises PruneRefusedError: A winner record cannot be read, so the directories it names are
-        unknown.
+    :raises PruneRefusedError: The winner scan is incomplete or a record cannot be read.
     :return dict[str, str]: The generation of the first record naming each directory, by name.
     """
+    generations = _generations_dir(_experiment_dir(experiment))
+    try:
+        paths = list(_winner_paths(generations / "*"))
+    except OSError as exc:
+        raise PruneRefusedError(
+            f"Cannot list historical winner records under {generations}: {exc}",
+            remediation="Restore access to the generation and phase directories, then rerun prune.",
+        ) from exc
     named: dict[str, str] = {}
-    for generation, _, path in _winner_paths(_generations_dir(_experiment_dir(experiment)) / "*"):
+    for generation, _, path in paths:
         record = read_yaml_or_none(path)
         repeats = record.get("repeats") if isinstance(record, dict) else None
         members = repeats.get("members") if isinstance(repeats, dict) else []
@@ -407,8 +414,8 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
     """Judge every trial directory of every configured phase from one lock-free ledger capture, writing nothing.
 
     :param Experiment experiment: Current config.
-    :raises PruneRefusedError: The experiment keeps no ledger, a winner record is unreadable, or a
-        phase's ``.pruning`` is not a directory.
+    :raises PruneRefusedError: The experiment keeps no ledger, the historical winner scan cannot
+        complete, or a phase's ``.pruning`` is not a directory.
     :raises StudyStorageUnavailableError: The ledger could not be read completely.
     :return PrunePlan: Every phase's entries and leftovers.
     """
