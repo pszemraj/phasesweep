@@ -77,6 +77,17 @@ def test_package_data_covers_shipped_resources() -> None:
             )
 
 
+def test_mcp_ssh_guide_checks_logind_user_overrides() -> None:
+    """The SSH logout-policy check shows both account overrides with the global setting."""
+    guide = (PYPROJECT_PATH.parent / "docs" / "mcp_setup.md").read_text(encoding="utf-8")
+    (command,) = re.findall(r"`(loginctl show-session [^`]+)`", guide)
+    assert {
+        "--property=KillUserProcesses",
+        "--property=KillOnlyUsers",
+        "--property=KillExcludeUsers",
+    } <= set(shlex.split(command))
+
+
 def test_readme_links_do_not_depend_on_a_checkout_path() -> None:
     """Packaged README links and images retain their targets when rendered on PyPI."""
     readme = PYPROJECT_PATH.parent / _pyproject()["project"]["readme"]
