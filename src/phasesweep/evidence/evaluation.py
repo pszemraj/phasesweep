@@ -261,7 +261,9 @@ def _require_before_next_launch(
     trial_root = ctx.trial_dir.resolve()
     resolved = target.resolve()
     current = (
-        resolved.relative_to(trial_root).as_posix() if resolved.is_relative_to(trial_root) else None
+        resolved.relative_to(trial_root).as_posix()
+        if resolved.is_relative_to(trial_root)
+        else resolved.as_posix()
     )
     if isinstance(recorded, FileStamp):
         info = target.stat()

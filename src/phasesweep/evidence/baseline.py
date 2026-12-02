@@ -141,9 +141,9 @@ class EvidenceBaseline(NamedTuple):
     wandb_destination: WandbDestination | None = None
 
 
-#: How a configured reader uses a trial path: ``value`` parses the file for a value,
-#: ``artifact`` tests the file without parsing it, ``tree`` sums the file sizes of a directory.
-ReadKind = Literal["value", "artifact", "tree"]
+#: How a configured reader uses a trial path: ``value`` parses the file, ``digest`` hashes it,
+#: ``artifact`` checks file presence or size, and ``tree`` sums the file sizes of a directory.
+ReadKind = Literal["value", "digest", "artifact", "tree"]
 
 
 class ReadPath(NamedTuple):
@@ -168,8 +168,10 @@ def _read_path(reader: ObjectiveExtractor | Gate) -> ReadPath | None:
     if isinstance(reader, ArtifactSizeGate):
         kinds: dict[str, ReadKind] = {"json": "value", "file": "artifact", "directory": "tree"}
         return ReadPath(reader.path, kinds[reader.source])
-    if isinstance(reader, RequiredFileGate | Sha256Gate):
+    if isinstance(reader, RequiredFileGate):
         return ReadPath(reader.path, "artifact")
+    if isinstance(reader, Sha256Gate):
+        return ReadPath(reader.path, "digest")
     if isinstance(
         reader, WandbExtractor | MlflowExtractor | WandbSummaryRequiredGate | MlflowRequiredGate
     ):
@@ -223,12 +225,16 @@ def write_evidence_baseline(
     root = trial_dir.resolve()
     paths = read_paths(experiment, phase) if reused else set()
     trees = {path.relative for path in paths if path.kind == "tree"}
+    link_targets = {path.relative for path in paths if path.kind in ("artifact", "tree")}
     for relative in sorted({path.relative for path in paths}):
         try:
             path = (root / relative).resolve()
-            if not path.is_relative_to(root):
+            if path.is_relative_to(root):
+                resolved = path.relative_to(root).as_posix()
+            elif relative in link_targets:
+                resolved = path.as_posix()
+            else:
                 continue
-            resolved = path.relative_to(root).as_posix()
             files[relative] = resolved
             info = path.stat()
             if stat.S_ISREG(info.st_mode):

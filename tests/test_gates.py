@@ -4,23 +4,67 @@ from __future__ import annotations
 
 import hashlib
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from phasesweep import load_experiment
-from phasesweep.evidence.evaluation import evaluate_gates
+from phasesweep.config.models import Phase
+from phasesweep.evidence.baseline import read_evidence_baseline, write_evidence_baseline
+from phasesweep.evidence.evaluation import ExtractorError, evaluate_gates, run_extractor
 from phasesweep.evidence.models import (
     ArtifactSizeGate,
     JsonEqualsGate,
+    JsonExtractor,
+    RequiredFileGate,
     Sha256Gate,
 )
 from tests.conftest import (
+    make_experiment,
     make_trial_context,
     patch_path_method_failure,
     requires_nonroot,
     write_yaml,
 )
+
+
+def test_reread_presence_and_size_gates_follow_unchanged_external_links(tmp_path: Path) -> None:
+    """A re-read applies the same link policy as a live read and checks the next launch's stamps."""
+    trial_dir, attempt_dir = tmp_path / "trial", tmp_path / "attempt"
+    trial_dir.mkdir()
+    attempt_dir.mkdir()
+    checkpoints = tmp_path / "outside" / "checkpoints"
+    checkpoints.mkdir(parents=True)
+    payload = b'{"value": 1}'
+    result_file = checkpoints / "result.json"
+    result_file.write_bytes(payload)
+    (trial_dir / "external").symlink_to(checkpoints.parent, target_is_directory=True)
+    relative = "external/checkpoints/result.json"
+    gates = [
+        RequiredFileGate(type="required_file", path=relative),
+        ArtifactSizeGate(type="artifact_size", source="file", path=relative, min_bytes=1),
+        ArtifactSizeGate(
+            type="artifact_size", source="directory", path="external/checkpoints", min_bytes=1
+        ),
+        Sha256Gate(type="sha256", path=relative, sha256=hashlib.sha256(payload).hexdigest()),
+    ]
+    phase = Phase(name="p", n_trials=1, gpu_policy="none", gates=gates)
+    experiment = make_experiment(persistent=tmp_path, phases=[phase])
+    write_evidence_baseline(experiment, phase, trial_dir, attempt_dir, reused=True)
+    ctx = replace(
+        make_trial_context(tmp_path),
+        trial_dir=trial_dir,
+        attempt_dir=attempt_dir,
+        next_launch=read_evidence_baseline(attempt_dir),
+    )
+
+    assert [result.passed for result in evaluate_gates(ctx, gates)] == [True, True, True, False]
+    with pytest.raises(ExtractorError, match="outside the trial"):
+        run_extractor(ctx, JsonExtractor(type="json", path=relative, key="value"))
+    result_file.write_bytes(b'{"value": 10}')
+    for result in evaluate_gates(ctx, gates[:3]):
+        assert not result.passed and "another attempt reused" in result.detail
 
 
 def test_artifact_size_gate_supports_file_directory_and_json_estimate(tmp_path: Path) -> None:
