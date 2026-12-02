@@ -22,6 +22,8 @@ OUTCOME_TAG = "phasesweep.outcome"
 # Marks the run the newest reading that names it selected as a phase winner.
 WINNER_TAG = "phasesweep.winner"
 WINNER_GENERATION_TAG_PREFIX = "phasesweep.winner_generation."
+# The full generation ID must fit in MLflow's 250-character tag key.
+MLFLOW_GENERATION_ID_MAX_LENGTH = 250 - len(WINNER_GENERATION_TAG_PREFIX)
 
 
 def readable_run_state(

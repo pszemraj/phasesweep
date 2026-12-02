@@ -76,6 +76,7 @@ from phasesweep.runtime.shutdown import (
     signal_handler_scope,
 )
 from phasesweep.runtime.terminal import ReportFields
+from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
 if TYPE_CHECKING:
     from phasesweep.tracking.session import DeliveryTally
@@ -209,7 +210,8 @@ def run_experiment(
     :raises RunRequestError: The supplied generation id already exists.
     :raises PhaseSweepError: Preflight, storage, publication, or recovery refused the run.
     :raises RuntimeError: An engine invariant failed.
-    :raises ValueError: An unsafe generation id or unknown resume phase was supplied.
+    :raises ValueError: The generation ID is unsafe or too long for MLflow, or the resume
+        phase is unknown.
     :raises ResumeWinnerMissingError: A skipped phase has no published winner.
     """
     experiment = Experiment.model_validate(experiment)
@@ -234,6 +236,14 @@ def run_experiment(
     requested_generation_id = (
         None if generation_id is None else _validate_safe_name("generation", generation_id)
     )
+    if (
+        experiment.mlflow is not None
+        and requested_generation_id is not None
+        and len(requested_generation_id) > MLFLOW_GENERATION_ID_MAX_LENGTH
+    ):
+        raise ValueError(
+            f"MLflow generation IDs can have at most {MLFLOW_GENERATION_ID_MAX_LENGTH} characters."
+        )
     with (
         signal_handler_scope(),
         locking_ops._experiment_lock(experiment),

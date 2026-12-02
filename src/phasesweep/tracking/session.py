@@ -75,6 +75,8 @@ _PENDING_SUFFIX = ".pending.json"
 PENDING_ATTEMPT_BINDING_FILE = Path(BINDING_FILE).with_suffix(_PENDING_SUFFIX).name
 PENDING_GENERATION_BINDING_FILE = Path(GENERATION_BINDING_FILE).with_suffix(_PENDING_SUFFIX).name
 _PARENT_LOCK = threading.RLock()
+# MLflow stores the display name in a 250-character SQL column.
+_MLFLOW_RUN_NAME_MAX_LENGTH = 250
 # Failures that say nothing about a request's subject: MLflow gave no answer, or the worker's
 # answer was lost.
 _NO_ANSWER = (TimeoutError, OperationUnavailableError, OperationOutcomeUnknownError)
@@ -520,7 +522,8 @@ def _create_bound(
     :param RunIdentity identity: Exact creation identity.
     :param Path path: Durable binding destination.
     :param Mapping[str, str] environment: Composed credentials and transport.
-    :param str run_name: Display name for a newly created run.
+    :param str run_name: Display name for a newly created run, shortened from the front
+        to fit the MLflow run name column.
     :param float | None deadline: Existing execution deadline.
     :param str | None worker_generation: Invocation registering the workers, defaulting to the
         identity's own generation.
@@ -530,6 +533,8 @@ def _create_bound(
     """
     if path.exists():
         return read_binding(path.parent, path.name)
+    # Keep the attempt or generation suffix in the display name.
+    run_name = run_name[-_MLFLOW_RUN_NAME_MAX_LENGTH:]
     pending = path.with_suffix(_PENDING_SUFFIX)
     stop = operation_deadline(experiment, deadline)
     # Set once this call's own request is unconfirmed; from then on the call only searches.

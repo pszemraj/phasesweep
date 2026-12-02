@@ -8,9 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from phasesweep.engine.run import run_experiment
 from phasesweep.mcp.errors import CatalogEntryInvalidError, CatalogError, UnknownExperimentError
 from phasesweep.mcp.registry import RegisteredExperiment, Registry
 from phasesweep.mcp.runs import _MAX_RUN_ID_LENGTH, RunStore
+from phasesweep.tracking import session
+from phasesweep.tracking.records import WINNER_GENERATION_TAG_PREFIX
 from tests.conftest import REPO
 from tests.mcp_helpers import make_run_handle, mcp_experiment_config_text, write_mcp_catalog
 
@@ -579,6 +582,43 @@ def test_unsafe_catalog_id_rejected(tmp_path: Path) -> None:
     config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
     with pytest.raises(CatalogError):
         Registry.load(_catalog(tmp_path, config, entry_id="bad-id.evil"))
+
+
+def test_mlflow_generation_names_fit_tracking_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An MLflow-backed run admits only IDs it can tag and keeps the full ID in its display name."""
+    config = _write(
+        tmp_path / "exp.yaml",
+        (REPO / "src/phasesweep/templates/mlflow.yaml")
+        .read_text()
+        .replace("experiment: native_mlflow", "experiment: long-experiment-name"),
+    )
+    entry_id = "a" * 188
+    experiment = (
+        Registry.load(_catalog(tmp_path, config, entry_id=entry_id)).get(entry_id).experiment
+    )
+    generation_id = RunStore.new_run_id(entry_id)
+    assert len(WINNER_GENERATION_TAG_PREFIX + generation_id) == 250
+    with pytest.raises(CatalogError, match="at most 188.*MLflow"):
+        Registry.load(_catalog(tmp_path, config, entry_id=entry_id + "a"))
+
+    def create(_experiment, _generation_id, request, _environment, _deadline):
+        assert request["action"] == "create"
+        assert len(request["run_name"]) == 250
+        assert request["run_name"].endswith(f"-generation-{generation_id}")
+        assert request["binding"]["generation_id"] == generation_id
+        return {**request["binding"], "run_id": "summary"}
+
+    monkeypatch.setattr(session, "call_tracking", create)
+    with pytest.raises(ValueError, match="MLflow generation IDs.*at most 221"):
+        run_experiment(experiment, generation_id=generation_id + "a")
+    assert not Path(experiment.workdir).exists()
+
+    binding = session.prepare_generation(
+        experiment, generation_id=generation_id, environment={}, deadline=None, experiment_id="1"
+    )
+    assert binding["run_id"] == "summary"
 
 
 def test_catalog_id_limit_fits_launch_and_cleanup_records(tmp_path: Path) -> None:

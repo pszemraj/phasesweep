@@ -55,6 +55,7 @@ from phasesweep.runtime.files import (
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.reaper import read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.terminal import command_line, shell_word
+from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
 VisibleParamsPolicy: TypeAlias = Literal["none", "all"] | list[str]
 
@@ -349,7 +350,8 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
     :param _Entry entry: Schema-validated catalog entry to load.
     :return RegisteredExperiment: Frozen entry with resolved paths and config hash.
     :raises CatalogError: If the config path or ``cwd`` does not exist, the
-        config cannot be parsed, or its storage is not persistent.
+        config cannot be parsed, its storage is not persistent, or the ID would mint an
+        MLflow generation ID too long to publish.
     """
     cfg_path = _resolve_catalog_relative_path(base, entry.config, label=f"{entry.id!r}: config")
     if not cfg_path.is_file():
@@ -388,6 +390,13 @@ def _load_entry(base: Path, entry: _Entry) -> RegisteredExperiment:
             f"{entry.id!r}: storage must be persistent",
             suggestion="set storage: auto (a ledger at <workdir>/<experiment>/study.journal)",
         )
+    if config.mlflow is not None:
+        limit = MLFLOW_GENERATION_ID_MAX_LENGTH - len(RunStore.new_run_id(""))
+        if len(entry.id) > limit:
+            raise CatalogError(
+                f"{entry.id!r}: at most {limit} characters fit in catalog IDs for MLflow",
+                suggestion=f"Shorten the catalog ID to {limit} characters or fewer.",
+            )
     if config.execution.cwd is None:
         # Server fingerprints use the runner's effective trainer cwd.
         config = config.model_copy(
