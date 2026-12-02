@@ -289,11 +289,16 @@ def compose_trainer_input(
                 raise ValueError(
                     f"Cannot expand override {key!r}: a parent key is also overridden."
                 )
-    composed = (
-        _substitute_trainer_config_placeholders(trainer_config, substitutions)
-        if substitutions
-        else deepcopy(trainer_config)
-    )
+    try:
+        composed = (
+            _substitute_trainer_config_placeholders(trainer_config, substitutions)
+            if substitutions
+            else deepcopy(trainer_config)
+        )
+    except RecursionError:
+        # Placeholder expansion can reach a cycle before the composed config is validated.
+        _validate_file_config_value(trainer_config, position="trainer_config")
+        raise
     assert isinstance(composed, dict)  # a mapping expands to a mapping
     for key, value in overrides.items():
         current = composed

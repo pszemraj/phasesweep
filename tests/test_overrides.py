@@ -25,6 +25,7 @@ from tests.conftest import (
     FAKE_TRAIN_METRIC,
     assert_invalid_experiment_yaml,
     copy_fake_train,
+    invoke_cli_boundary,
     make_experiment,
     write_yaml,
 )
@@ -196,6 +197,31 @@ def test_yaml_file_is_the_default_and_requires_config_path(tmp_path: Path) -> No
     invalid.write_text(valid.read_text().replace("{config_path}", "--fixed"))
     with pytest.raises(ValidationError, match=r"trial_command lacks \{config_path\}"):
         load_experiment(invalid)
+
+
+def test_validate_refuses_a_recursive_yaml_trainer_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A recursive base list gets a config error even when command validation expands placeholders."""
+    config = write_yaml(
+        tmp_path,
+        """
+        experiment: t
+        storage: null
+        trial_command: "echo {config_path}"
+        trainer_config:
+          values: &loop ["{phase}", *loop]
+        metric:
+          extractor: {type: log_regex, pattern: "loss=(?P<value>.*)"}
+        phases:
+          - {name: p, n_trials: 1}
+        """,
+    )
+
+    assert invoke_cli_boundary(["validate", str(config)], monkeypatch) == 2
+    diagnostic = capsys.readouterr().err
+    assert "trainer_config.values" in diagnostic
+    assert "contains a recursive YAML container" in diagnostic
 
 
 @pytest.mark.parametrize(
