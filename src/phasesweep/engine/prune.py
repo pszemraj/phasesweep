@@ -35,18 +35,22 @@ from phasesweep.engine.evidence import (
     _shared_measurements,
     _SharedMeasurement,
 )
+from phasesweep.engine.generation import _recorded_generation
 from phasesweep.engine.ledger import read_every_phase_study, resolved_ledger_path, validate_ledger
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
 from phasesweep.engine.paths import (
     _attempt_dir,
     _experiment_dir,
+    _generation_record_path,
+    _generation_summary_path,
     _generations_dir,
     _parse_trial_dir_name,
     _phase_dir,
     _winner_paths,
 )
 from phasesweep.engine.provenance import _load_generation_experiment
+from phasesweep.engine.publication_validation import _read_pointer_target, _validate_generation
 from phasesweep.engine.repeats import evidence_members, recorded_repeat_axis, repeat_axis
 from phasesweep.engine.selection import NoFeasibleTrialError, _rank_groups, select_winner
 from phasesweep.engine.state import (
@@ -167,11 +171,29 @@ def _recorded_winner_directories(experiment: Experiment) -> dict[str, str]:
 
     :param Experiment experiment: Config locating the generations.
     :raises PruneRefusedError: The winner scan is incomplete or a record cannot be read.
+    :raises PublicationAccessError: Publication records are unreadable as this user.
+    :raises PublicationIntegrityError: A generation with a summary or published state fails validation.
     :return dict[str, str]: The generation of the first record naming each directory, by name.
     """
     generations = _generations_dir(_experiment_dir(experiment))
+    pointer = _read_pointer_target(experiment)
+    generation_ids = {pointer.generation_id} if pointer is not None else set()
     try:
         paths = list(_winner_paths(generations / "*"))
+        with contextlib.suppress(FileNotFoundError):
+            generation_ids.update(path.name for path in generations.iterdir())
+        for generation in sorted(generation_ids):
+            anchor = (
+                pointer if pointer is not None and pointer.generation_id == generation else None
+            )
+            # A summary lists winners even if their files no longer appear in the scan.
+            if (
+                anchor is not None
+                or entry_exists(_generation_summary_path(experiment, generation))
+                or _recorded_generation(_generation_record_path(experiment, generation)).state
+                == "published"
+            ):
+                _validate_generation(experiment, generation, anchor=anchor)
     except OSError as exc:
         raise PruneRefusedError(
             f"Cannot list historical winner records under {generations}: {exc}",

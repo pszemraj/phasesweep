@@ -18,7 +18,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
-from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.engine.errors import PublicationIntegrityError, TrialEvidenceMissingError
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
@@ -459,6 +459,35 @@ def test_confirm_refuses_when_historical_winners_cannot_be_listed(tmp_path: Path
         assert (directory / "ckpt.bin").is_file()
     finally:
         phases_dir.chmod(original_mode)
+
+
+def test_prune_refuses_a_missing_historical_winner_record(tmp_path: Path) -> None:
+    """Prune refuses to delete a former winner when its summary names a missing winner record."""
+    experiment = _experiment(
+        tmp_path,
+        n_trials=1,
+        allow_partial_grid=True,
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"x": IntParam(type="int", low=0, high=1)},
+    )
+    earlier = run_experiment(experiment, generation_id="earlier")["p"]
+    grown = experiment.model_copy(
+        update={"phases": [experiment.phases[0].model_copy(update={"n_trials": 2})]}
+    )
+    current = run_experiment(grown, generation_id="current")["p"]
+    assert earlier.metric == 1 and current.metric == 0
+    assert earlier.trial_dir is not None
+    checkpoint = _phase_dir(experiment, "p") / earlier.trial_dir / "ckpt.bin"
+    _generation_winner_path(experiment, "earlier", "p").unlink()
+
+    with pytest.raises(
+        PublicationIntegrityError,
+        match=r"Generation 'earlier' manifest validation failed: "
+        r"winner artifact for phase 'p' is missing or unreadable",
+    ):
+        _prune(grown)
+
+    assert checkpoint.is_file()
 
 
 def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Path) -> None:
