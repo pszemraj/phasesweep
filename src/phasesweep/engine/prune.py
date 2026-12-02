@@ -28,6 +28,7 @@ from stat import S_ISDIR, S_ISLNK
 
 import optuna
 
+from phasesweep.config.io import load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.evidence import (
@@ -173,10 +174,13 @@ def _tree_size(path: Path, links: set[Path] | None = None) -> int:
     return total
 
 
-def _recorded_winner_directories(experiment: Experiment) -> dict[str, str]:
+def _recorded_winner_directories(
+    experiment: Experiment, artifact_paths: dict[str, set[str]]
+) -> dict[str, str]:
     """Name every trial directory a winner record of any generation names.
 
     :param Experiment experiment: Config locating the generations.
+    :param dict[str, set[str]] artifact_paths: Collect paths tested by published file and directory gates, by phase.
     :raises PruneRefusedError: The winner scan is incomplete or a record cannot be read.
     :raises PublicationAccessError: Publication records are unreadable as this user.
     :raises PublicationIntegrityError: A generation with a summary or published state fails validation.
@@ -200,14 +204,24 @@ def _recorded_winner_directories(experiment: Experiment) -> dict[str, str]:
                 or _recorded_generation(_generation_record_path(experiment, generation)).state
                 == "published"
             ):
-                _validate_generation(experiment, generation, anchor=anchor)
+                published = _validate_generation(experiment, generation, anchor=anchor)
+                config = load_experiment_bytes(
+                    published.config_snapshot, config_dir=generations / generation
+                )
+                for phase in config.phases:
+                    artifact_paths.setdefault(phase.name, set()).update(
+                        path.relative
+                        for path in read_paths(config, phase)
+                        if path.kind in {"artifact", "tree"}
+                    )
     except OSError as exc:
         raise PruneRefusedError(
             f"Cannot list historical winner records under {generations}: {exc}",
             remediation="Restore access to the generation and phase directories, then rerun prune.",
         ) from exc
     named: dict[str, str] = {}
-    for generation, _, path in paths:
+    for generation, phase_name, path in paths:
+        artifact_paths.setdefault(phase_name, set())
         record = read_yaml_or_none(path)
         repeats = record.get("repeats") if isinstance(record, dict) else None
         members = repeats.get("members") if isinstance(repeats, dict) else []
@@ -476,7 +490,15 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
         )
     ledger = validate_ledger(experiment)
     studies = read_every_phase_study(ledger, [phase.name for phase in experiment.phases])
-    winners = _recorded_winner_directories(experiment)
+    artifact_paths = {
+        phase.name: {
+            path.relative
+            for path in read_paths(experiment, phase)
+            if path.kind in {"artifact", "tree"}
+        }
+        for phase in experiment.phases
+    }
+    winners = _recorded_winner_directories(experiment, artifact_paths)
     kept_links: set[Path] = set()
     plan = PrunePlan(
         tuple(
@@ -492,24 +514,41 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
             f"Prune would remove the study journal {journal}.",
             remediation="Keep the journal outside directories that prune removes.",
         )
+    if not removed:
+        return plan
+    kept = {
+        phase.phase.name: [entry.path for entry in phase.entries if entry.kept is not None]
+        for phase in plan.phases
+    }
+    for phase_name, relatives in artifact_paths.items():
+        if phase_name not in kept:
+            # Removing a phase from the config leaves its trial directories on disk.
+            kept[phase_name] = [
+                path for path, _ in _trial_directories(_phase_dir(experiment, phase_name))
+            ]
+            for directory in kept[phase_name]:
+                _tree_size(directory, kept_links)
+        kept_links.update(
+            directory / relative for directory in kept[phase_name] for relative in relatives
+        )
     # An intermediate symlink can itself be inside a deletion, even when the final
     # checkpoint is elsewhere. Inspect the links, without walking any linked directory.
+    pending = {path: path for path in kept_links}
     inspected: set[Path] = set()
-    while removed and kept_links:
-        link = kept_links.pop()
-        if link in inspected or not link.exists():
+    while pending:
+        target, origin = pending.popitem()
+        if target in inspected or not target.exists():
             continue
-        inspected.add(link)
-        target = link.parent / link.readlink()
+        inspected.add(target)
         for component in (target, *target.parents):
             location = component.parent.resolve() / component.name
             if location in removed:
                 raise PruneRefusedError(
-                    f"The kept symlink {link} depends on {location}, which prune would remove.",
+                    f"A kept symlink used by {origin} depends on {location}, which prune would remove.",
                     remediation="Move the linked artifact outside the deletion and update the link.",
                 )
-            if location.is_symlink() and location not in inspected:
-                kept_links.add(location)
+            if location.is_symlink():
+                pending.setdefault(location.parent / location.readlink(), origin)
     return plan
 
 

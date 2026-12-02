@@ -262,7 +262,7 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
         experiment,
         experiment.phases[0],
         [study, sibling],
-        prune_ops._recorded_winner_directories(experiment),
+        prune_ops._recorded_winner_directories(experiment, {}),
         set(),
     )
 
@@ -649,6 +649,57 @@ def test_prune_keeps_the_target_of_a_winners_checkpoint_link(tmp_path: Path) -> 
         _prune(experiment)
 
     assert checkpoint.read_bytes() == b"w" * 8192
+
+
+def test_prune_keeps_a_removed_phases_published_checkpoint(tmp_path: Path) -> None:
+    """A published gate path still protects its checkpoint when its phase leaves the config."""
+    write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from pathlib import Path
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--out", type=Path, required=True)
+        parser.add_argument("--x", type=int, default=0)
+        args = parser.parse_args()
+        args.out.write_text(json.dumps({"loss": args.x}))
+        checkpoints = args.out.parent / "checkpoints"
+        checkpoints.mkdir()
+        (checkpoints / "ckpt.bin").write_bytes(b"checkpoint")
+        """,
+    )
+    current = _experiment(
+        tmp_path,
+        n_trials=2,
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"x": IntParam(type="int", low=0, high=1)},
+    )
+    q = Phase(
+        name="q",
+        n_trials=1,
+        gpu_policy="none",
+        gates=[RequiredFileGate(type="required_file", path="checkpoints/ckpt.bin")],
+    )
+    original = current.model_copy(update={"phases": [*current.phases, q]})
+    winners = run_experiment(original, generation_id="with-q")
+    assert winners["q"].trial_dir is not None
+    checkpoint = _phase_dir(original, "q") / winners["q"].trial_dir / "checkpoints" / "ckpt.bin"
+    (loser,) = [row for row in _rows(current) if row.number != winners["p"].trial_number]
+    source = _directory(loser) / "checkpoints" / "ckpt.bin"
+
+    shared = tmp_path / "shared-checkpoints"
+    shared.mkdir()
+    (shared / checkpoint.name).symlink_to(source)
+    checkpoint.unlink()
+    checkpoint.parent.rmdir()
+    checkpoint.parent.symlink_to(shared, target_is_directory=True)
+    assert checkpoint.read_bytes() == b"checkpoint"
+
+    with pytest.raises(prune_ops.PruneRefusedError, match="kept symlink"):
+        _prune(current)
+
+    assert checkpoint.read_bytes() == b"checkpoint"
 
 
 def test_prune_reports_directory_size_when_files_stay_on_disk(
