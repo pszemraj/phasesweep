@@ -835,6 +835,27 @@ def test_an_accepted_partial_result_replays_until_its_target_rises(
 
 
 @pytest.mark.integration
+def test_adopting_the_remaining_cells_retires_an_accepted_partial_timeout(tmp_path: Path) -> None:
+    """Restoring the opt-in replays a complete result after an adoption-only continuation."""
+    trainer, launches = _trainer(tmp_path)
+    short = _phase("grid", 1)
+    run_experiment(_config(tmp_path, trainer, short))
+    strict = short.model_copy(update={"n_trials": 2})
+    accepting = strict.model_copy(update={"allow_incomplete_on_timeout": True})
+    original = _config(tmp_path, trainer, accepting)
+    record_accepted_partial_timeout(addressed_phase_study(original), strict.n_trials)
+    run_experiment(_config(tmp_path, trainer, strict, "acc"))
+
+    continued = run_experiment(_config(tmp_path, trainer, strict))["p"]
+    replayed = run_experiment(original)["p"]
+
+    assert not continued.completion["incomplete"]
+    assert not replayed.completion["incomplete"]
+    assert replayed.completion["finished_trials"] == strict.n_trials
+    assert _launches(launches) == strict.n_trials
+
+
+@pytest.mark.integration
 def test_a_grown_grid_is_judged_with_the_cells_its_growth_adds(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

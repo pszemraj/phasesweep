@@ -69,6 +69,7 @@ from phasesweep.engine.state import (
     FAILURE_REASON_ATTR,
     FINISHED_TRIAL_STATES,
     OVERRIDES_ATTR,
+    PHASE_DECISION_ATTR,
     RERUN_OF_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_OUTCOME_ATTR,
@@ -1186,6 +1187,9 @@ def _write_adopted(
     :raises PhaseTimeoutError: The deadline passed before the row was written.
     """
     _require_reread_time(experiment, phase, deadline)
+    if study.user_attrs.get(PHASE_DECISION_ATTR) is not None:
+        # Adoption only gets a slot after the old decision stops governing the target.
+        study.set_user_attr(PHASE_DECISION_ATTR, None)
     if step.waiting is not None:
         _settle_waiting(study, step.waiting.number)
     study.add_trial(_with_abort(step) if launch_follows else step.row)
