@@ -13,7 +13,7 @@ import pytest
 
 import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Metric, Phase
+from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
 from phasesweep.engine.errors import TrialEvidenceMissingError
@@ -29,7 +29,7 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
 )
 from phasesweep.evidence.evaluation import TrialPathError, retained_evidence_dir
-from phasesweep.evidence.models import JsonExtractor, RequiredFileGate
+from phasesweep.evidence.models import JsonEqualsGate, JsonExtractor, RequiredFileGate
 from phasesweep.runtime.files import file_sha256
 from tests.conftest import (
     addressed_phase_study,
@@ -473,6 +473,50 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Pat
     )
     with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)):
         run_experiment(bounded)
+
+
+def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -> None:
+    """A later reading can still read the producing config's JSON gate and observation."""
+    write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json
+        from pathlib import Path
+
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", type=Path, required=True)
+        ap.add_argument("--x", type=int, required=True)
+        args = ap.parse_args()
+        args.out.write_text(json.dumps({"loss": args.x, "double": 2 * args.x}))
+        (args.out.parent / "earlier.json").write_text(json.dumps({"ok": True, "x": args.x}))
+        (args.out.parent / "current.json").write_text(json.dumps({"ok": True}))
+        """,
+    )
+    earlier_gate = JsonEqualsGate(type="json_equals", path="earlier.json", key="ok", value=True)
+    observation = Observation(
+        name="reported", extractor=JsonExtractor(type="json", path="earlier.json", key="x")
+    )
+    experiment = _experiment(tmp_path, n_trials=2, gates=[earlier_gate], observe=[observation])
+    (loser,) = _losers(experiment)
+    attempt = loser.user_attrs[ATTEMPT_ID_ATTR]
+    current_gate = JsonEqualsGate(type="json_equals", path="current.json", key="ok", value=True)
+    current = _experiment(tmp_path, n_trials=2, gates=[current_gate])
+
+    plan = _prune(current)
+
+    assert [entry.path for entry in plan.deletions] == [_directory(loser)]
+    assert not _directory(loser).exists()
+    corrected = _experiment(
+        tmp_path, key="double", n_trials=2, gates=[earlier_gate], observe=[observation]
+    )
+    run_experiment(corrected)
+
+    (reread,) = [
+        trial for trial in _rows(corrected) if trial.user_attrs[ATTEMPT_ID_ATTR] == attempt
+    ]
+    assert reread.state == optuna.trial.TrialState.COMPLETE
+    assert reread.value == 2 * loser.params["x"]
+    assert reread.user_attrs["observed:reported"] == loser.params["x"]
 
 
 def test_a_retained_copy_that_is_a_broken_link_refuses_and_keeps_the_directory(

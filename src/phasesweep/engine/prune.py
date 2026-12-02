@@ -46,6 +46,7 @@ from phasesweep.engine.paths import (
     _phase_dir,
     _winner_paths,
 )
+from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.repeats import evidence_members, recorded_repeat_axis, repeat_axis
 from phasesweep.engine.selection import NoFeasibleTrialError, _rank_groups, select_winner
 from phasesweep.engine.state import (
@@ -56,6 +57,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import _scheduled_reruns
 from phasesweep.engine.trial_dirs import (
+    DirectoryLaunch,
     ProducingAttempt,
     _expected_trial_dir_name,
     directory_launches,
@@ -97,9 +99,8 @@ class PruneEntry:
     params: Mapping[str, object] = field(default_factory=dict)
     #: Measured files the ledger records for attempts that trained here.
     recorded: tuple[_SharedMeasurement, ...] = ()
-    #: The attempt that trained here last when it is a measured one, whose files a reading
-    #: reads now are copied too.
-    last_measured: str | None = None
+    #: The last launch here if measured, whose current and producing value files are copied.
+    last_measured: DirectoryLaunch | None = None
 
 
 @dataclass(frozen=True)
@@ -368,7 +369,7 @@ def _phase_plan(
         launches = started_launches(
             directory_launches(found.attempts, directory=Path(name)).get(name, ())
         )
-        last = launches[-1].attempt_id if launches else None
+        last = launches[-1] if launches else None
         measured = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in complete}
         entries.append(
             PruneEntry(
@@ -383,7 +384,7 @@ def _phase_plan(
                         measurements.get(name, ()), key=lambda item: (item.attempt_id, item.path)
                     )
                 ),
-                last_measured=last if last in measured else None,
+                last_measured=last if last is not None and last.attempt_id in measured else None,
             )
         )
     pruning = phase_dir / PRUNING_DIR
@@ -443,21 +444,34 @@ def _remove_tree(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _retain_results(experiment: Experiment, phase: Phase, entry: PruneEntry) -> None:
+def _retain_results(
+    experiment: Experiment,
+    phase: Phase,
+    entry: PruneEntry,
+    producing_configs: dict[str, Experiment],
+) -> None:
     """Copy into the attempts' retained evidence what a later reading reads from a directory.
 
     :param Experiment experiment: Current config, whose readers name the files.
     :param Phase phase: The phase, whose gates name files too.
     :param PruneEntry entry: A directory to delete.
+    :param dict[str, Experiment] producing_configs: Generation configs already read for this prune.
     :raises PhaseSweepError: A file the last attempt's reading reads could not be kept.
     :raises OSError: A file could not be read or copied.
     """
     _preserve_shared_measurements(entry.path, entry.recorded)
-    if entry.last_measured is None:
+    launch = entry.last_measured
+    if launch is None:
         return
-    attempt_dir = _attempt_dir(entry.path.parent, entry.last_measured)
+    if launch.generation not in producing_configs:
+        producing_configs[launch.generation] = _load_generation_experiment(
+            _experiment_dir(experiment), launch.generation
+        )
+    producing = producing_configs[launch.generation]
+    attempt_dir = _attempt_dir(entry.path.parent, launch.attempt_id)
     # Gates that test artifacts without reading a value from them stay with the directory.
-    values = {path.relative for path in read_paths(experiment, phase) if path.kind == "value"}
+    paths = read_paths(experiment, phase) | read_paths(producing, producing.phase(phase.name))
+    values = {path.relative for path in paths if path.kind == "value"}
     for relative in sorted(values):
         try:
             source = trial_file(entry.path, attempt_dir, relative)
@@ -469,9 +483,7 @@ def _retain_results(experiment: Experiment, phase: Phase, entry: PruneEntry) -> 
         # A reader takes the one copy a path has, so another retained copy wins.
         if retained_evidence_digests(attempt_dir, relative) - {digest}:
             continue
-        measurement = _SharedMeasurement(
-            entry.last_measured, relative, digest, source.stat().st_size
-        )
+        measurement = _SharedMeasurement(launch.attempt_id, relative, digest, source.stat().st_size)
         _preserve_shared_measurements(entry.path, [measurement])
         if digest not in retained_evidence_digests(attempt_dir, relative):
             raise PruneRefusedError(
@@ -504,12 +516,13 @@ def prune_trial_directories(
             for path, size in phase.leftovers:
                 _remove_tree(path)
                 deleted(path, size)
+        producing_configs: dict[str, Experiment] = {}
         for phase in plan.phases:
             pruning = _phase_dir(experiment, phase.phase.name) / PRUNING_DIR
             for entry in phase.entries:
                 if entry.kept is not None:
                     continue
-                _retain_results(experiment, phase.phase, entry)
+                _retain_results(experiment, phase.phase, entry, producing_configs)
                 pruning.mkdir(exist_ok=True)
                 moved = pruning / entry.path.name
                 entry.path.rename(moved)
