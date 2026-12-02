@@ -10,6 +10,7 @@ import shutil
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from stat import S_ISREG
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, NoReturn, TypeGuard
 
@@ -213,7 +214,8 @@ def _preserve_shared_measurements(
             continue
         try:
             original = trial_file(trial_dir, attempt_dir, measurement.path)
-            if original.stat().st_size != measurement.size:
+            info = original.stat()
+            if not S_ISREG(info.st_mode) or info.st_size != measurement.size:
                 continue
             source = original.open("rb")
         except (FileNotFoundError, TrialPathError):
@@ -461,25 +463,29 @@ def _verify_recorded_file(
     :param int size: Recorded size in bytes.
     :param str digest: Recorded SHA-256, which also selects a retained copy.
     :param bool verify_digest: Also hash the file and compare it with ``digest``.
-    :raises TrialEvidenceMissingError: The file is missing, unreadable, outside its
-        directory, or of another size or digest.
+    :raises TrialEvidenceMissingError: The file is missing, not regular, unreadable,
+        outside its directory, or of another size or digest.
     """
     try:
         path, _ = resolve_evidence_file(trial_dir, attempt_dir, relative, digest=digest)
     except TrialPathError as exc:
         raise TrialEvidenceMissingError(f"{subject} recorded {what}, but {exc}") from exc
     try:
-        actual_size = path.stat().st_size
+        info = path.stat()
+        if not S_ISREG(info.st_mode):
+            raise TrialEvidenceMissingError(
+                f"{subject} recorded {what}, but {str(path)!r} is not a regular file."
+            )
+        if info.st_size != size:
+            raise TrialEvidenceMissingError(
+                f"{subject} recorded {what} as {size} bytes, but that file is now "
+                f"{info.st_size} bytes at {str(path)!r}."
+            )
         actual_digest = file_sha256(path) if verify_digest else digest
     except OSError as exc:
         raise TrialEvidenceMissingError(
             f"{subject} recorded {what}, which is missing or unreadable at {str(path)!r}."
         ) from exc
-    if actual_size != size:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded {what} as {size} bytes, but that file is now "
-            f"{actual_size} bytes at {str(path)!r}."
-        )
     if actual_digest != digest:
         raise TrialEvidenceMissingError(
             f"{subject} recorded {what} with sha256 {short_digest(digest)}, but that file now "

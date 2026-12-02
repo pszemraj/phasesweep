@@ -193,7 +193,9 @@ def retained_evidence_digests(attempt_dir: Path, relative: str) -> set[str]:
     except FileNotFoundError:
         return set()
     for name in held:
-        trial_file(attempt_dir, attempt_dir, (directory / name).relative_to(attempt_dir))
+        retained = trial_file(attempt_dir, attempt_dir, (directory / name).relative_to(attempt_dir))
+        if not retained.is_file():
+            raise TrialPathError(f"Retained evidence at {retained} is not a regular file.")
     return held
 
 
