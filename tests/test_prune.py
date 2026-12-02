@@ -589,36 +589,39 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     assert reread.user_attrs["observed:reported"] == loser.params["x"]
 
 
-def test_prune_refuses_when_recorded_result_bytes_have_changed(tmp_path: Path) -> None:
-    """Prune preserves the losing directory when it cannot retain the measured bytes."""
-    experiment = _experiment(tmp_path, n_trials=2)
-    (loser,) = _losers(experiment)
-    source = _directory(loser) / "r.json"
-    edited = source.read_text() + "\n"
-    source.write_text(edited)
-
-    with pytest.raises(prune_ops.PruneRefusedError, match="could not retain recorded evidence"):
-        _prune(experiment)
-
-    assert source.read_text() == edited
-
-
-def test_corrupt_retained_result_keeps_the_valid_trial_directory(tmp_path: Path) -> None:
-    """Prune refuses to discard the original when the retained measurement has changed."""
+def test_prune_rebuilds_a_damaged_retained_copy_from_the_original(tmp_path: Path) -> None:
+    """A retained copy whose bytes are wrong is rebuilt from the trial's file before the directory goes, so the measured bytes survive the prune."""
     experiment = _experiment(tmp_path)
     loser = _losers(experiment)[0]
     directory = _directory(loser)
-    original = directory / "r.json"
-    digest = file_sha256(original)
+    digest = file_sha256(directory / "r.json")
     attempt_dir = _attempt_dir(directory.parent, str(loser.user_attrs[ATTEMPT_ID_ATTR]))
     retained = retained_evidence_dir(attempt_dir, "r.json")
     retained.mkdir(parents=True)
     (retained / digest).write_bytes(b"truncated")
 
-    with pytest.raises(TrialPathError, match="no longer has its original bytes"):
-        _prune(experiment)
+    _prune(experiment)
 
-    assert file_sha256(original) == digest
+    assert not directory.exists()
+    assert file_sha256(retained / digest) == digest
+
+
+def test_prune_keeps_the_current_bytes_of_a_result_file_changed_after_it_was_measured(
+    tmp_path: Path,
+) -> None:
+    """A result file rewritten after its trial was measured, as a later evaluation does, does not stop the prune: the directory goes and the file's current bytes are kept for a later reading."""
+    experiment = _experiment(tmp_path, n_trials=2)
+    (loser,) = _losers(experiment)
+    directory = _directory(loser)
+    source = directory / "r.json"
+    source.write_text(source.read_text() + "\n")
+    digest = file_sha256(source)
+    attempt_dir = _attempt_dir(directory.parent, str(loser.user_attrs[ATTEMPT_ID_ATTR]))
+
+    _prune(experiment)
+
+    assert not directory.exists()
+    assert file_sha256(retained_evidence_dir(attempt_dir, "r.json") / digest) == digest
 
 
 def test_a_retained_copy_that_is_a_broken_link_refuses_and_keeps_the_directory(

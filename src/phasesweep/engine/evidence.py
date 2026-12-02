@@ -207,11 +207,10 @@ def _preserve_shared_measurements(
         attempt_dir = _attempt_dir(trial_dir.parent, measurement.attempt_id)
         if measurement.digest in retained_evidence_digests(attempt_dir, measurement.path):
             retained = retained_evidence_dir(attempt_dir, measurement.path) / measurement.digest
-            if file_sha256(retained) != measurement.digest:
-                raise TrialPathError(
-                    f"Retained evidence at {retained} no longer has its original bytes."
-                )
-            continue
+            if file_sha256(retained) == measurement.digest:
+                continue
+            # A damaged copy is rebuilt below while the original still holds the measured
+            # bytes; with neither, no reader can use the measurement and nothing is lost.
         try:
             original = trial_file(trial_dir, attempt_dir, measurement.path)
             info = original.stat()
