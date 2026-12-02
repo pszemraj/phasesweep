@@ -97,6 +97,14 @@ def test_readme_links_do_not_depend_on_a_checkout_path() -> None:
         assert target.startswith("#") or urlsplit(target).scheme, target
 
 
+def test_mcp_state_guide_distinguishes_marker_damage_from_a_format_change() -> None:
+    """The MCP guide gives the restore path for a damaged state marker."""
+    guide = (PYPROJECT_PATH.parent / "docs" / "mcp.md").read_text(encoding="utf-8")
+    state = guide.split("## Fresh MCP state\n", maxsplit=1)[1].partition("\n## ")[0]
+    assert re.search(r"\brestore\b[^.]*\bmarker\b[^.]*\bbackup\b", state, re.IGNORECASE)
+    assert "fresh path" in state
+
+
 def test_readme_shows_the_phase_diagram_directly_below_the_description() -> None:
     """The phase diagram is the first block after the title and description paragraph."""
     readme = PYPROJECT_PATH.parent / _pyproject()["project"]["readme"]
