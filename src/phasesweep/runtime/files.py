@@ -738,7 +738,7 @@ def _new_exclusive_temp_fd(
 ) -> tuple[int, Path]:
     """Create a random exclusive staging file beside a destination.
 
-    :param Path path: Destination used to name the staging file.
+    :param Path path: Destination whose directory receives the staging file.
     :param int mode: Requested creation mode, subject to the process umask.
     :param int | None directory_fd: Validated parent descriptor for private paths.
     :return tuple[int, Path]: Open descriptor and staging path.
@@ -746,10 +746,13 @@ def _new_exclusive_temp_fd(
     """
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
     leaf = path.name if directory_fd is None else leaf_name(path)
+    prefix = f".{leaf}."
     if directory_fd is not None:
         flags |= os.O_NOFOLLOW
+        # A private record can already use the full filename length.
+        prefix = ".phasesweep-"
     for _ in range(10):
-        temporary = path.with_name(f".{leaf}.{secrets.token_hex(8)}.tmp")
+        temporary = path.with_name(f"{prefix}{secrets.token_hex(8)}.tmp")
         try:
             target = temporary if directory_fd is None else temporary.name
             return os.open(target, flags, mode, dir_fd=directory_fd), temporary
@@ -770,7 +773,7 @@ def _staged_text(
 ) -> Iterator[tuple[IO[str], Path]]:
     """Write and fsync staging bytes, retaining the file only on success.
 
-    :param Path path: Destination used to name the staging file.
+    :param Path path: Destination whose directory receives the staging file.
     :param int | None directory_fd: Validated parent descriptor for private paths.
     :param int mode: Requested creation mode, subject to the process umask.
     :param int | None file_mode: Exact staging mode applied before writing.
