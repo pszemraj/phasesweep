@@ -550,6 +550,24 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     assert reread.user_attrs["observed:reported"] == loser.params["x"]
 
 
+def test_corrupt_retained_result_keeps_the_valid_trial_directory(tmp_path: Path) -> None:
+    """Prune refuses to discard the original when the retained measurement has changed."""
+    experiment = _experiment(tmp_path)
+    loser = _losers(experiment)[0]
+    directory = _directory(loser)
+    original = directory / "r.json"
+    digest = file_sha256(original)
+    attempt_dir = _attempt_dir(directory.parent, str(loser.user_attrs[ATTEMPT_ID_ATTR]))
+    retained = retained_evidence_dir(attempt_dir, "r.json")
+    retained.mkdir(parents=True)
+    (retained / digest).write_bytes(b"truncated")
+
+    with pytest.raises(TrialPathError, match="no longer has its original bytes"):
+        _prune(experiment)
+
+    assert file_sha256(original) == digest
+
+
 def test_a_retained_copy_that_is_a_broken_link_refuses_and_keeps_the_directory(
     tmp_path: Path,
 ) -> None:

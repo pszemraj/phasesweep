@@ -68,6 +68,7 @@ from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING, OperatorAction, PhaseS
 from phasesweep.evidence.baseline import read_paths
 from phasesweep.evidence.evaluation import (
     TrialPathError,
+    resolve_evidence_file,
     retained_evidence_digests,
     trial_file,
 )
@@ -489,6 +490,8 @@ def _retain_results(
         digest = file_sha256(source)
         # A reader takes the one copy a path has, so another retained copy wins.
         if retained_evidence_digests(attempt_dir, relative) - {digest}:
+            # The retained version is authoritative only while it is readable and intact.
+            resolve_evidence_file(entry.path, attempt_dir, relative)
             continue
         measurement = _SharedMeasurement(launch.attempt_id, relative, digest, source.stat().st_size)
         _preserve_shared_measurements(entry.path, [measurement])
