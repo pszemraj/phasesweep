@@ -1185,7 +1185,7 @@ def status(config_path: Path, show_trials: bool, settings: tuple[str, ...]) -> N
         tables = read_trial_tables(config, latest=True)
         running = tables.unsettled_trials
     else:
-        inspection = inspect_status(config, validate_ledger(config), run_active=active is not False)
+        inspection = inspect_status(config, validate_ledger(config), run_active=active is True)
         running = inspection.unsettled_trials
 
     def kept(refusal: PhaseRefusal | None) -> PhaseRefusal | None:

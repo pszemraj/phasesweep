@@ -1563,6 +1563,14 @@ def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_p
         "# MLflow: 1 ended run saved none of its outcomes, so its runs may still show RUNNING. "
         f"Save and send them:\n# phasesweep sync-tracking {config}\n"
     ) in shown.output
+    with monkeypatch.context() as broken_probe:
+        missing_locks = tmp_path / "missing-locks"
+        broken_probe.setenv("PHASESWEEP_LOCK_DIR", str(missing_locks))
+        shown = CliRunner().invoke(cli, ["status", str(config)])
+        assert shown.exit_code == 0, shown.output
+        assert yaml.safe_load(shown.stdout)["tracking_delivery"]["pending"] == 1
+        assert "# A run is active" not in shown.stdout
+        assert not missing_locks.exists()
     publication.sync_tracking(experiment)
     assert "# MLflow:" not in CliRunner().invoke(cli, ["status", str(config)]).output
 
