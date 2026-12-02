@@ -14,6 +14,7 @@ from pathlib import Path
 import click
 
 from phasesweep.config.models import Experiment
+from phasesweep.engine.errors import PublicationAccessError
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_summary_path,
@@ -210,13 +211,16 @@ def unsaved_tracking_comment(
     :param Experiment config: The config status reads.
     :param Path config_path: The config path as typed.
     :param tuple[str, ...] settings: The ``--set`` assignments as typed.
-    :return str | None: The comment and its command, or ``None`` when every ended run saved them.
+    :return str | None: The comment and its command, or ``None`` when no unsaved run can be shown.
     """
     if config.mlflow is None:
         return None
     from phasesweep.tracking.publication import owed_summaries
 
-    count = len(owed_summaries(config)[0])
+    try:
+        count = len(owed_summaries(config)[0])
+    except (OSError, PublicationAccessError):
+        return None
     if not count:
         return None
     its = "its" if count == 1 else "their"
