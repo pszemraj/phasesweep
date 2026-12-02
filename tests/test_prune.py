@@ -666,6 +666,21 @@ def test_a_pruning_entry_that_is_a_link_refuses_and_a_vanished_listing_is_skippe
     assert (elsewhere / "kept").is_dir()
 
 
+def test_prune_refuses_unowned_staging_directory_with_the_journal(tmp_path: Path) -> None:
+    """A trial-shaped staging entry without a ledger row cannot authorize deletion."""
+    experiment = _experiment(tmp_path, n_trials=1)
+    staging = _phase_dir(experiment, "p") / prune_ops.PRUNING_DIR
+    journal = staging / "trial_99999__unowned" / "study.journal"
+    experiment = experiment.model_copy(update={"storage": f"journal:///{journal}"})
+    run_experiment(experiment)
+    original = journal.read_bytes()
+
+    with pytest.raises(prune_ops.PruneRefusedError, match="unrecognized staging entry"):
+        _prune(experiment)
+
+    assert journal.read_bytes() == original
+
+
 def test_a_prune_stopped_after_its_rename_reads_as_pruned_and_the_next_finishes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

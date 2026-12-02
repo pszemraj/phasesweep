@@ -35,7 +35,7 @@ from phasesweep.engine.evidence import (
     _shared_measurements,
     _SharedMeasurement,
 )
-from phasesweep.engine.ledger import read_every_phase_study, validate_ledger
+from phasesweep.engine.ledger import read_every_phase_study, resolved_ledger_path, validate_ledger
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.optuna import _trial_count_state, _trial_run_state
 from phasesweep.engine.paths import (
@@ -72,7 +72,7 @@ from phasesweep.evidence.evaluation import (
     retained_evidence_digests,
     trial_file,
 )
-from phasesweep.runtime.files import file_sha256, fsync_directory
+from phasesweep.runtime.files import entry_exists, file_sha256, fsync_directory
 
 #: Where a confirmed prune moves a trial directory before removing it, inside its phase directory.
 PRUNING_DIR = ".pruning"
@@ -406,7 +406,21 @@ def _phase_plan(
                 "directory of that name before removing it.",
                 remediation=f"Move {pruning} away, then rerun prune.",
             )
-        leftovers = tuple((path, _tree_size(path)) for path in sorted(pruning.iterdir()))
+        staged: list[tuple[Path, int]] = []
+        for path in sorted(pruning.iterdir()):
+            # The recorded names already passed the trial-directory parser. An interrupted
+            # prune leaves a directory whose live path was removed by the rename.
+            if (
+                path.name not in found.rows
+                or not S_ISDIR(path.lstat().st_mode)
+                or entry_exists(phase_dir / path.name)
+            ):
+                raise PruneRefusedError(
+                    f"Prune found an unrecognized staging entry at {path}.",
+                    remediation=f"Move {path} away, then rerun prune.",
+                )
+            staged.append((path, _tree_size(path)))
+        leftovers = tuple(staged)
     return PhasePrune(phase, tuple(sorted(entries, key=lambda entry: entry.trial)), leftovers)
 
 
@@ -432,12 +446,23 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
     ledger = validate_ledger(experiment)
     studies = read_every_phase_study(ledger, [phase.name for phase in experiment.phases])
     winners = _recorded_winner_directories(experiment)
-    return PrunePlan(
+    plan = PrunePlan(
         tuple(
             _phase_plan(experiment, phase, studies[phase.name], winners)
             for phase in experiment.phases
         )
     )
+    journal = resolved_ledger_path(experiment)
+    if journal is not None:
+        removed_paths = [entry.path for entry in plan.deletions]
+        removed_paths.extend(path for phase in plan.phases for path, _ in phase.leftovers)
+        for path in removed_paths:
+            if journal.is_relative_to(path.resolve()):
+                raise PruneRefusedError(
+                    f"Prune would remove the study journal {journal} inside {path}.",
+                    remediation="Keep the journal outside directories that prune removes.",
+                )
+    return plan
 
 
 def _remove_tree(path: Path) -> None:
