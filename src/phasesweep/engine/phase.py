@@ -1015,32 +1015,31 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             raise
         except PhaseSweepShutdown as exc:
             try:
-                _trial_lifecycle(trial)
-            except ValueError as lifecycle_error:
-                # The trainer's exit may not have reached the ledger; recovery reads it again.
-                raise exc from lifecycle_error
-            attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
+                # Shutdown can arrive after the durable write and before the phase advances.
+                stored = run.study._storage.get_trial(trial._trial_id)
+                recorded = _parsed_trial_outcome(stored.user_attrs.get(TRIAL_OUTCOME_ATTR))
+                if recorded is None:
+                    _trial_lifecycle(stored)
+            except Exception as read_error:
+                # Leave settlement to recovery when its inputs cannot be read.
+                raise exc from read_error
+            attempt_id = stored.user_attrs.get(ATTEMPT_ID_ATTR)
             persistent = run.experiment.persistent
-            recorded = run.recorded_outcomes.get(trial.number)
-            if recorded is not None:
-                if recorded == "success" and not persistent and isinstance(attempt_id, str):
+            settlement = _stale_trial_settlement(stored, recorded)
+            if settlement.state == "EVIDENCE_PENDING":
+                if isinstance(attempt_id, str) and (recorded is None or not persistent):
                     _warn_deferred_extraction(
-                        attempt_id, run.phase.name, trial.number, persistent=False
+                        attempt_id, run.phase.name, trial.number, persistent=persistent
                     )
-                raise
-            settlement = _stale_trial_settlement(trial, None)
-            if settlement.finished is not None:
-                _warn_deferred_extraction(
-                    str(attempt_id), run.phase.name, trial.number, persistent=persistent
-                )
-            elif settlement.failure is not None:
-                _record_outcome(run, trial, "failure", cause=settlement.failure)
-                with contextlib.suppress(Exception):
-                    trial.set_user_attr(FAILURE_REASON_ATTR, settlement.failure)
-            else:
-                if settlement.refused is not None:
-                    log.warning(settlement.refused)
-                _record_outcome(run, trial, "interrupted", cause=interruption_cause(exc.signum))
+            elif recorded is None:
+                if settlement.failure is not None:
+                    _record_outcome(run, trial, "failure", cause=settlement.failure)
+                    with contextlib.suppress(Exception):
+                        trial.set_user_attr(FAILURE_REASON_ATTR, settlement.failure)
+                else:
+                    if settlement.refused is not None:
+                        log.warning(settlement.refused)
+                    _record_outcome(run, trial, "interrupted", cause=interruption_cause(exc.signum))
             raise
         except BaseException as exc:
             run.record_fatal(exc)

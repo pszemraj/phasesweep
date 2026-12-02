@@ -409,35 +409,20 @@ def test_a_shutdown_after_a_recorded_success_changes_nothing(
         update={"trial_command": f"{experiment.trial_command} {started}"}
     )
     landing = _Landing(monkeypatch)
-    record = phase_module._record_outcome
+    set_attr = optuna.Trial.set_user_attr
 
-    def record_then_shut_down(
-        run: phase_module._PhaseExecution,
-        trial: optuna.Trial,
-        outcome: str,
-        *,
-        metric: float | None = None,
-        cause: str | None = None,
-        fatal_policy: str | None = None,
-        within_bounds: bool = True,
-    ) -> None:
-        record(
-            run,
-            trial,
-            outcome,
-            metric=metric,
-            cause=cause,
-            fatal_policy=fatal_policy,
-            within_bounds=within_bounds,
-        )
-        if outcome != "success":
+    def record_then_shut_down(trial: optuna.Trial, key: str, value: object) -> None:
+        set_attr(trial, key, value)
+        outcome = _parsed_trial_outcome(value) if key == TRIAL_OUTCOME_ATTR else None
+        if outcome is None or outcome.outcome != "success":
             return
         if damaged is not None:
             for baseline in tmp_path.rglob(damaged):
                 baseline.write_text("{")
+        # The study has the outcome, but _record_outcome has yet to advance the live phase.
         landing.shut_down()
 
-    monkeypatch.setattr(phase_module, "_record_outcome", record_then_shut_down)
+    monkeypatch.setattr(optuna.Trial, "set_user_attr", record_then_shut_down)
     with pytest.raises((PhaseSweepShutdown, RuntimeError, PhaseSweepError)):
         run_experiment(experiment)
     assert landing.outcome() == ("success", False)
