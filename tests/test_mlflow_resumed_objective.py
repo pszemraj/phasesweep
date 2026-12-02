@@ -267,3 +267,31 @@ def test_a_trainer_owned_rerun_is_scored_from_an_earlier_run_its_trainer_never_e
     capture = provenance["remote_capture"]
     assert isinstance(capture, dict)
     assert capture["binding"]["run_id"] == ("native-id" if bound else "stopped")
+
+
+def test_an_unbound_rerun_reads_an_earlier_run_that_finishes_during_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A borrowed run's transition to FINISHED leaves its retry's evidence readable."""
+    import mlflow
+
+    _, ctx = _rerun(
+        tmp_path,
+        monkeypatch,
+        earlier_steps=[(100, 0.25)],
+        run_mode="trainer",
+        earlier_status="RUNNING",
+    )
+    directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
+    (directory / session.BINDING_FILE).unlink()
+    client = mlflow.MlflowClient(tracking_uri="http://localhost:5000")
+    earlier = client.get_run("stopped")
+    get_history = client.get_metric_history
+
+    def history(run_id: str, key: str):
+        earlier.info.status = "FINISHED"
+        return get_history(run_id, key)
+
+    monkeypatch.setattr(client, "get_metric_history", history)
+    assert run_extractor(ctx, _OBJECTIVE) == 0.25
+    assert ctx.mlflow_capture["run_state"] == "FINISHED"
