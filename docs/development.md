@@ -247,6 +247,7 @@ The [durability invariants](invariants.md) identify the code and tests for stora
 These have been requested and declined. Check this list before proposing one again, and reopen an item only with a reason its entry does not already answer.
 
 - **Rejecting a touched result file on a retry.** A trainer can legitimately rewrite identical bytes in place, and a value file in the trial directory is the trial's result whichever attempt wrote it.
+- **Scoring a rerun from an older tracker run past a newer run that trained without the objective.** A run that logged trainer metrics and not the objective did not report its result, so the older point may be a mid-training value. The attempt has nothing to score and reruns once, for its own run and for the run standing in for a rerun that bound none ([invariant 39](invariants.md#39-a-run-that-trained-without-reporting-the-objective-is-never-scored-from-an-older-run)).
 
 - **Extending pooled noise calculations to objectives near `1e155`.** These values fall outside the numerical range targeted for sweep advice.
 - **Distinguishing integers past `2**53` in numeric edge advice.** Sweep reporting does not require that precision for integer hyperparameters.

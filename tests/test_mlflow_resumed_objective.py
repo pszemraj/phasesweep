@@ -217,13 +217,13 @@ def test_an_unbound_rerun_keeps_required_metadata_from_the_newest_earlier_run(
     )
 
 
-def test_an_unbound_rerun_borrows_the_binding_and_objective_from_different_runs(
+def test_an_unbound_rerun_is_not_scored_past_a_newer_run_that_trained_without_the_objective(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An unbound retry borrows the latest run with trainer metrics and can score an older run."""
+    """A trainer-owned rerun that bound no run stands on its trial's newest earlier run with trainer metrics; when that run trained without reporting the objective, the point an older run holds is not the trial's result and the rerun leaves nothing to score."""
     import mlflow
 
-    prior, ctx = _rerun(
+    _, ctx = _rerun(
         tmp_path,
         monkeypatch,
         earlier_steps=[(100, 0.25)],
@@ -235,14 +235,13 @@ def test_an_unbound_rerun_borrows_the_binding_and_objective_from_different_runs(
     client = mlflow.MlflowClient(tracking_uri="http://localhost:5000")
     client.get_run("empty").data.metrics["train/loss"] = 0.4
 
-    provenance: JsonObject = {}
-    assert run_extractor(ctx, _OBJECTIVE, provenance=provenance) == 0.25
-    source = provenance["source"]
-    assert isinstance(source, dict) and source["run_id"] == prior["run_id"]
-    assert ctx.earlier_files == ["mlflow:stopped"]
-    capture = provenance["remote_capture"]
-    assert isinstance(capture, dict) and capture["binding"]["run_id"] == "empty"
-    assert capture["earlier_bindings"] == [prior]
+    expected = (
+        "The rerun bound no MLflow run, and its trial's newest earlier run is without metric "
+        "'eval/loss' though its trainer logged train/loss,"
+    )
+    with pytest.raises(NothingToScoreError, match=expected):
+        run_extractor(ctx, _OBJECTIVE)
+    assert ctx.earlier_files == []
 
 
 def test_a_trainer_owned_rerun_without_the_point_anywhere_leaves_nothing_to_score(
