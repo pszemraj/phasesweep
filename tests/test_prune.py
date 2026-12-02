@@ -553,6 +553,20 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     assert reread.user_attrs["observed:reported"] == loser.params["x"]
 
 
+def test_prune_refuses_when_recorded_result_bytes_have_changed(tmp_path: Path) -> None:
+    """Prune preserves the losing directory when it cannot retain the measured bytes."""
+    experiment = _experiment(tmp_path, n_trials=2)
+    (loser,) = _losers(experiment)
+    source = _directory(loser) / "r.json"
+    edited = source.read_text() + "\n"
+    source.write_text(edited)
+
+    with pytest.raises(prune_ops.PruneRefusedError, match="could not retain recorded evidence"):
+        _prune(experiment)
+
+    assert source.read_text() == edited
+
+
 def test_corrupt_retained_result_keeps_the_valid_trial_directory(tmp_path: Path) -> None:
     """Prune refuses to discard the original when the retained measurement has changed."""
     experiment = _experiment(tmp_path)

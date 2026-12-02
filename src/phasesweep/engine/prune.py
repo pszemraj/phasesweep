@@ -492,6 +492,14 @@ def _retain_results(
     :raises OSError: A file could not be read or copied.
     """
     _preserve_shared_measurements(entry.path, entry.recorded)
+    for measurement in entry.recorded:
+        attempt_dir = _attempt_dir(entry.path.parent, measurement.attempt_id)
+        if measurement.digest not in retained_evidence_digests(attempt_dir, measurement.path):
+            raise PruneRefusedError(
+                f"Prune could not retain recorded evidence {measurement.path!r} for attempt "
+                f"{measurement.attempt_id!r}; trial directory {entry.path} was kept.",
+                remediation="Restore the result file's original bytes, then rerun prune.",
+            )
     launch = entry.last_measured
     if launch is None:
         return
