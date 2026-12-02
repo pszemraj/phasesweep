@@ -459,22 +459,23 @@ def _spawn_blocked_supervisor(
         ready_deadline = time.monotonic() + _SUPERVISOR_READY_TIMEOUT_SECONDS
         if deadline is not None:
             ready_deadline = min(ready_deadline, deadline)
-        # The guardian writes its ready frame in one write, under PIPE_BUF, so a readable
-        # pipe holds all of it or is at end-of-file.
-        ready_frame = (
-            _supervisor.read_exact(ready_read, 1 + _supervisor._READY_PID_WIDTH)
+        ready_tag = (
+            os.read(ready_read, 1)
             if fd_ready(ready_read, timeout=ready_deadline - time.monotonic())
             and time.monotonic() < ready_deadline
             else None
         )
-        if ready_frame is None and deadline is not None and time.monotonic() >= deadline:
+        if ready_tag is None and deadline is not None and time.monotonic() >= deadline:
             raise _LaunchDeadlineExpired(
                 "trial launch deadline expired while waiting for the supervisor",
                 pid=proc.pid,
             )
-        if ready_frame is None or not ready_frame.startswith(_supervisor._READY_TAG):
+        if ready_tag != _supervisor._READY_TAG:
             raise RuntimeError("trial supervisor did not become ready before launch")
-        trainer_pid = int(ready_frame[1:]) if ready_frame[1:].isdigit() else 0
+        # The status pipe can carry an exit tag before readiness, but the readiness tag
+        # and PID are written atomically. Only read the PID after seeing the readiness tag.
+        pid_field = _supervisor.read_exact(ready_read, _supervisor._READY_PID_WIDTH)
+        trainer_pid = int(pid_field) if pid_field is not None and pid_field.isdigit() else 0
         if trainer_pid <= 0:
             raise RuntimeError("trial supervisor reported an invalid trainer PID")
         pgid = trainer_pid

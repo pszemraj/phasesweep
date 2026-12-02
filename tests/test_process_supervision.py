@@ -796,6 +796,45 @@ def test_spawn_blocked_supervisor_invalidates_pipe_fd_before_close(
     assert close_calls
 
 
+def test_supervisor_exit_before_readiness_needs_no_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A root-exit tag without a PID fails launch even while the guardian keeps the pipe open."""
+    import phasesweep.runtime.process as process
+
+    fake_proc = object()
+    held_ready_writer: int | None = None
+
+    def exit_before_ready(argv: list[str], **kwargs: object) -> object:
+        nonlocal held_ready_writer
+        held_ready_writer = os.dup(int(argv[4]))
+        os.write(held_ready_writer, supervisor._TRAINER_ROOT_EXITED)
+        return fake_proc
+
+    real_pipe = os.pipe
+
+    def nonblocking_test_pipe() -> tuple[int, int]:
+        read_fd, write_fd = real_pipe()
+        # Expose a read that would block on missing PID bytes while the guardian still owns it.
+        os.set_blocking(read_fd, False)
+        return read_fd, write_fd
+
+    monkeypatch.setattr(process.os, "pipe", nonblocking_test_pipe)
+    monkeypatch.setattr(process.subprocess, "Popen", exit_before_ready)
+    monkeypatch.setattr(process, "_kill_group", lambda proc, pgid=None: True)
+
+    try:
+        with (
+            (tmp_path / "out.log").open("w") as stdout,
+            (tmp_path / "err.log").open("w") as stderr,
+            pytest.raises(RuntimeError, match="trial supervisor did not become ready"),
+        ):
+            process._spawn_blocked_supervisor(stdout=stdout, stderr=stderr, label="trial")
+    finally:
+        if held_ready_writer is not None:
+            os.close(held_ready_writer)
+
+
 def _frame(body: bytes) -> bytes:
     """Build one length-prefixed supervisor payload frame for test fixtures."""
     return f"{len(body):0{supervisor._HEADER_LEN}d}".encode("ascii") + body
