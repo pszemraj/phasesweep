@@ -343,6 +343,7 @@ def _phase_plan(
     phase_dir = _phase_dir(experiment, phase.name)
     found = _read_rows(experiment, phase, studies)
     measurements = _shared_measurements(studies)
+    launches_by_directory = directory_launches(found.attempts)
     entries: list[PruneEntry] = []
     for path, opener in _trial_directories(phase_dir):
         name = path.name
@@ -374,9 +375,7 @@ def _phase_plan(
         shown = complete[-1] if complete else rows[-1]
         # Only the last attempt that trained here still owns its files; an earlier measured
         # attempt's files were saved in its records before the later one launched.
-        launches = started_launches(
-            directory_launches(found.attempts, directory=Path(name)).get(name, ())
-        )
+        launches = started_launches(launches_by_directory.get(name, ()))
         last = launches[-1] if launches else None
         measured = {row.user_attrs.get(ATTEMPT_ID_ATTR) for row in complete}
         entries.append(

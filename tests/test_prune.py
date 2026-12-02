@@ -8,6 +8,7 @@ import re
 import stat
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import optuna
 import pytest
@@ -471,8 +472,10 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Pat
     losers = _losers(experiment)
     winner = run_experiment(experiment)["p"].trial_number
 
-    plan = _prune(experiment)
+    with patch.object(prune_ops, "directory_launches", wraps=prune_ops.directory_launches) as index:
+        plan = _prune(experiment)
 
+    index.assert_called_once()
     assert {entry.path for entry in plan.deletions} == {_directory(trial) for trial in losers}
     assert not any(_directory(trial).exists() for trial in losers)
     assert not (_phase_dir(experiment, "p") / prune_ops.PRUNING_DIR).exists()
