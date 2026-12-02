@@ -343,6 +343,20 @@ def test_code_revision_warning_lists_each_distinct_revision_once_with_its_trials
     )
 
 
+def test_code_revision_keeps_one_clean_commit_comparable_across_sweep_config_paths() -> None:
+    """Excluding different tracked sweep configs changes the digests without changing trainer code."""
+    pair = _generation_trials("g1", "g2")
+    revisions = {
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_A, "tree": _TREE_B, "dirty": False},
+    }
+
+    block = _assess(pair, pair, revisions=revisions)
+
+    assert block["checks"]["code_revision"]["verdict"] == "ok"
+    assert "code_revision" not in _flagged_checks(block)
+
+
 def test_code_revision_compares_trees_so_commits_to_the_sweep_config_alone_agree() -> None:
     """Commits with one tree are one code state; the warning names a tree by its first commit."""
     pair = _generation_trials("g1", "g2")

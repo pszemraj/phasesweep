@@ -455,10 +455,12 @@ def _code_revision_check(
             "reason": "no ranked generation recorded a code revision to compare",
             "detail": {"generations": generations},
         }
-    trees = {entry["tree"] for entry in generations if entry["tree"] is not None}
-    # A dirty flag of None is a generation with no revision to compare.
+    commits = {entry["commit"] for entry in generations}
+    trees = {entry["tree"] for entry in generations}
+    # Excluding different tracked sweep configs changes the digest of one clean commit.
     flagged = len(generations) > 1 and (
-        len(trees) > 1 or any(entry["dirty"] is not False for entry in generations)
+        any(entry["dirty"] is not False for entry in generations)
+        or (len(commits) > 1 and len(trees) > 1)
     )
     return {
         "verdict": "heterogeneous" if flagged else "ok",
