@@ -1162,6 +1162,42 @@ def test_run_scoped_status_refreshes_cleanup_added_after_frozen_snapshot(
         assert payload["reason"] == "recovery_required"
 
 
+def test_in_flight_winners_apply_a_reloaded_visibility_policy(
+    published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A catalog revocation during a frozen result read redacts the response."""
+    app, registry, store, handle, complete = published_run
+    config = Path(handle.config_path)
+    catalog_dir = registry.catalog_path.parent
+    write_srv_catalog(catalog_dir, config, visible_params="all")
+    run_id = "srv-visibility-replay"
+    stage_live_run(store, run_id, config, handle.experiment_id, visible_params_at_launch="all")
+    write_run_status(
+        store,
+        run_id,
+        returncode=0,
+        result_snapshot_state="complete",
+        result_snapshot=complete["result_snapshot"],
+    )
+    before = GetRunResultsResult.model_validate(app.winners(run_id))
+    assert before.phases[0].params["lr"] != "<redacted>"
+
+    def revoke_during_comparison(
+        experiment: Experiment, fingerprint: str | None, *, phase_count: int
+    ) -> bool | None:
+        write_srv_catalog(catalog_dir, config, visible_params="none")
+        listed = app.list_experiments()
+        assert listed["catalog_status"]["stale"] is False
+        return _recorded_config_matches(experiment, fingerprint, phase_count=phase_count)
+
+    monkeypatch.setattr("phasesweep.mcp.tools._recorded_config_matches", revoke_during_comparison)
+
+    results = GetRunResultsResult.model_validate(app.winners(run_id))
+
+    assert results.result_source == "frozen_run_snapshot"
+    assert results.phases[0].params == {"lr": "<redacted>"}
+
+
 @pytest.mark.integration
 def test_published_results_keep_their_objective_evidence_after_an_extractor_swap(
     tmp_path: Path,

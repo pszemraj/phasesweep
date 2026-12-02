@@ -86,6 +86,7 @@ from phasesweep.mcp.registry import (
     CatalogCheckEntry,
     RegisteredExperiment,
     Registry,
+    VisibleParamsPolicy,
     without_launch,
 )
 from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH
@@ -176,7 +177,6 @@ class _RunRead(NamedTuple):
 
     handle: RunHandle
     view: RunnerView
-    entry: RegisteredExperiment | None  # None once the catalog no longer serves the id
     experiment: Experiment | None  # the run's config snapshot, when the read loaded it
     status: StatusSnapshot
     winners: Sequence[WinnerSnapshot]
@@ -641,10 +641,9 @@ class PhaseSweepMCP:
         handle = self._require_run_handle(run_id)
         view = self._runs.runner_view(handle)
         try:
-            entry: RegisteredExperiment | None = self._registry.get(handle.experiment_id)
+            comparison: Experiment | None = self._registry.get(handle.experiment_id).experiment
         except UnknownExperimentError:
-            entry = None
-        comparison = entry.experiment if entry is not None else None
+            comparison = None
         experiment: Experiment | None = None
         source: ResultSource
         try:
@@ -703,7 +702,7 @@ class PhaseSweepMCP:
             status = status.model_copy(update={"published_config_matches_current": matches})
         usable = status.publication_integrity not in {"failed", "permission_denied", "unknown"}
         winners = snapshot.winners if usable else []
-        return _RunRead(handle, view, entry, experiment, status, winners, source)
+        return _RunRead(handle, view, experiment, status, winners, source)
 
     def _load_run_experiment(self, handle: RunHandle) -> Experiment:
         """Load the config snapshot a run was launched with.
@@ -727,18 +726,21 @@ class PhaseSweepMCP:
         """
         read = self._read_result(run_id)
         status = read.status
+        # A concurrent catalog reload can tighten the policy while the result is being read.
+        try:
+            current_policy: VisibleParamsPolicy = self._registry.get(
+                read.handle.experiment_id
+            ).visible_params
+        except UnknownExperimentError:
+            current_policy = "none"
         result = winners_payload(
             read.handle.experiment_id,
             status,
             read.winners,
             result_source=read.source,
             run_id=run_id,
-            visible_params=(
-                "none"
-                if read.entry is None
-                else intersect_visible_params(
-                    read.handle.visible_params_at_launch, read.entry.visible_params
-                )
+            visible_params=intersect_visible_params(
+                read.handle.visible_params_at_launch, current_policy
             ),
         )
         result["failure"] = response_failure(
