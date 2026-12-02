@@ -1461,7 +1461,7 @@ def delivery_counts(
 ) -> DeliveryCounts:
     """Count pending delivery records and run creations, and delivered records.
 
-    An ended run that saved none of its outcomes counts as one record, its summary run's.
+    An ended run whose bound summary run has no delivery record adds one pending record.
 
     :param Experiment experiment: Local namespace.
     :param str | None generation_id: Optional generation filter.

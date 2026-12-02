@@ -1546,6 +1546,30 @@ def test_a_killed_in_memory_sweeps_attempt_runs_end_with_its_summary_run(
     assert [entry for entry in _summaries(uploads) if entry[0] == killed] == []
 
 
+def test_idle_status_reports_a_missing_summary_when_an_attempt_was_delivered(
+    tmp_path: Path,
+) -> None:
+    """A missing summary record does not imply that the run saved no attempt outcomes."""
+    from phasesweep.next_steps import unsaved_tracking_comment
+
+    experiment = native_experiment(tmp_path)
+    binding = mlflow_binding()
+    generation_id = binding["generation_id"]
+    write_record(
+        session.summary_binding_path(experiment, generation_id),
+        {**binding, "phase": "generation", "attempt_id": generation_id, "run_id": "summary"},
+    )
+    write_record(
+        session.delivery_record_path(experiment, generation_id, f"attempt-{binding['attempt_id']}"),
+        delivery_record(generation_id, state="delivered", binding=binding),
+    )
+    config = tmp_path / "sweep.yaml"
+    assert unsaved_tracking_comment(experiment, config, ()) == (
+        "# MLflow: 1 ended run has no summary-run delivery record.\n"
+        f"# phasesweep sync-tracking {config}"
+    )
+
+
 def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_path, monkeypatch):
     """Idle status counts and names a run killed outright that saved no MLflow outcomes."""
     from click.testing import CliRunner
@@ -1560,8 +1584,8 @@ def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_p
     assert shown.exit_code == 0, shown.output
     assert "tracking_delivery:\n  pending: 1\n" in shown.output
     assert (
-        "# MLflow: 1 ended run saved none of its outcomes, so its runs may still show RUNNING. "
-        f"Save and send them:\n# phasesweep sync-tracking {config}\n"
+        "# MLflow: 1 ended run has no summary-run delivery record.\n"
+        f"# phasesweep sync-tracking {config}\n"
     ) in shown.output
     with monkeypatch.context() as broken_probe:
         missing_locks = tmp_path / "missing-locks"
