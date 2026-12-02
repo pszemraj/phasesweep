@@ -223,10 +223,12 @@ def unsaved_tracking_comment(
         return None
     if not count:
         return None
-    has = "has" if count == 1 else "have"
+    its, runs = ("its", "run") if count == 1 else ("their", "runs")
     command = config_command("sync-tracking", config_path, settings)
     return (
-        f"# MLflow: {plural(count, 'ended run')} {has} no summary-run delivery record.\n# {command}"
+        f"# MLflow: {plural(count, 'run')} ended before saving {its} MLflow summary, so MLflow "
+        f"may still show {its} summary {runs} as RUNNING, without winner tags. Save and send:\n"
+        f"# {command}"
     )
 
 

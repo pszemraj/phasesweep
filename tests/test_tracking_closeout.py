@@ -1430,7 +1430,7 @@ def test_a_run_with_another_mlflow_target_saves_no_recovered_outcome(
     assert sorted(delivery.glob("*.json")) == recorded
     assert uploads == []
     # The warning and the refusal give one step, which names the overrides as well as the file.
-    assert f"those runs used. {session.ORIGINAL_TARGET_STEP}" in caplog.text
+    assert f'-> "http://moved:5000". {session.ORIGINAL_TARGET_STEP}' in caplog.text
     with pytest.raises(TrackingSyncRefusedError, match="not the one those runs used") as refused:
         publication.sync_tracking(moved)
     assert refused.value.remediation == session.ORIGINAL_TARGET_STEP

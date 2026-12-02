@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import signal
 import sys
@@ -1565,7 +1566,8 @@ def test_idle_status_reports_a_missing_summary_when_an_attempt_was_delivered(
     )
     config = tmp_path / "sweep.yaml"
     assert unsaved_tracking_comment(experiment, config, ()) == (
-        "# MLflow: 1 ended run has no summary-run delivery record.\n"
+        "# MLflow: 1 run ended before saving its MLflow summary, so MLflow may still show its "
+        "summary run as RUNNING, without winner tags. Save and send:\n"
         f"# phasesweep sync-tracking {config}"
     )
 
@@ -1584,7 +1586,8 @@ def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_p
     assert shown.exit_code == 0, shown.output
     assert "tracking_delivery:\n  pending: 1\n" in shown.output
     assert (
-        "# MLflow: 1 ended run has no summary-run delivery record.\n"
+        "# MLflow: 1 run ended before saving its MLflow summary, so MLflow may still show its "
+        "summary run as RUNNING, without winner tags. Save and send:\n"
         f"# phasesweep sync-tracking {config}\n"
     ) in shown.output
     with monkeypatch.context() as broken_probe:
@@ -1641,7 +1644,11 @@ def test_sync_refuses_a_changed_target_when_a_late_bound_attempt_has_no_record(
     monkeypatch.setattr(worker, "require_mlflow_sdk", lambda: None)
     monkeypatch.setattr(publication, "call_tracking", publish)
     record = session.delivery_record_path(experiment, generation_id, f"attempt-{attempt_id}")
-    with pytest.raises(TrackingSyncRefusedError, match="not the one those runs used"):
+    changed = (
+        f'not the one those runs used. Changed: tracking_uri: "{experiment.mlflow.tracking_uri}" '
+        '-> "http://moved:5000".'
+    )
+    with pytest.raises(TrackingSyncRefusedError, match=re.escape(changed)):
         publication.sync_tracking(moved, generation_id)
     assert not record.exists()
     assert uploads == []

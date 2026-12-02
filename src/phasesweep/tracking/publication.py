@@ -57,6 +57,7 @@ from phasesweep.tracking.session import (
     read_inherits,
     read_record,
     record_generation,
+    recorded_target,
     require_tracking_target,
     resolve_pending_creations,
     send_pending_text,
@@ -1193,9 +1194,25 @@ def _deliver_outstanding(
             for generation_id in _delivery_generations(experiment, scope, skip)
             for _, binding in _unrecorded_attempts(experiment, generation_id)
         ):
+            from phasesweep.engine.fingerprints import format_changed_keys
+
+            used: Mapping[str, object] | None = recorded_target(experiment)
+            if used is None or used == source:
+                # The tree's target matches, so a saved record names the other one.
+                used = next(
+                    saved
+                    for path in _records(experiment, scope, skip=skip)
+                    if (saved := _read_delivery(path).source) != source
+                )
+            changes = [
+                (key, used.get(key), value)
+                for key, value in source.items()
+                if used.get(key) != value
+            ]
             raise TrackingSyncRefusedError(
                 "MLflow: records of earlier runs were neither saved nor sent: this config's "
-                "MLflow target is not the one those runs used.",
+                "MLflow target is not the one those runs used. Changed: "
+                f"{format_changed_keys(changes)}.",
                 remediation=ORIGINAL_TARGET_STEP,
             )
         return
