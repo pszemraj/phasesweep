@@ -46,9 +46,14 @@ from phasesweep.engine.paths import (
     _phase_dir,
     _winner_paths,
 )
-from phasesweep.engine.repeats import evidence_members, repeat_axis
+from phasesweep.engine.repeats import evidence_members, recorded_repeat_axis, repeat_axis
 from phasesweep.engine.selection import NoFeasibleTrialError, _rank_groups, select_winner
-from phasesweep.engine.state import ATTEMPT_ID_ATTR, _recorded_trial_dir, _unreplaced_attempts
+from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
+    _recorded_identity,
+    _recorded_trial_dir,
+    _unreplaced_attempts,
+)
 from phasesweep.engine.study_policy import _scheduled_reruns
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
@@ -245,8 +250,13 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
         directory.
     """
     found = _PhaseRows(producing_attempts(studies))
-    axis = repeat_axis(phase.repeats, phase.sampler.type)
     for study in studies:
+        identity = _recorded_identity(study)
+        axis = (
+            repeat_axis(phase.repeats, phase.sampler.type)
+            if identity is None
+            else recorded_repeat_axis(identity)
+        )
         trials = study.get_trials(deepcopy=False)
         numbered = {trial.number: trial for trial in trials}
         names: dict[int, str] = {}

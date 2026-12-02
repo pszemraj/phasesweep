@@ -13,8 +13,9 @@ import pytest
 
 import phasesweep.engine.prune as prune_ops
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Metric
+from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
+from phasesweep.engine import phase as phase_ops
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import _experiment_lock
@@ -357,6 +358,75 @@ def test_an_accepted_partial_result_keeps_its_cut_trial_for_a_run_without_the_op
     assert run_experiment(strict)["p"].completion["finished_trials"] == 2
     *_, interrupted, resumed = calls.read_text().splitlines()
     assert resumed == interrupted == f"1 {_directory(cut)}"
+
+
+def test_prune_keeps_a_historical_child_studys_winning_repeat_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A child whose parent changes can later replay an older study's unpublished repeat group."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse, json, os
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", type=Path)
+        ap.add_argument("--x", type=int)
+        ap.add_argument("--seed", type=int, default=0)
+        args = ap.parse_args()
+        loss = args.x
+        if os.environ["PHASESWEEP_PHASE"] == "child":
+            loss += 2 + args.seed / 10
+        args.out.write_text(json.dumps({"loss": loss}))
+        """,
+    )
+    parent = Phase(
+        name="parent",
+        n_trials=1,
+        allow_partial_grid=True,
+        gpu_policy="none",
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"x": IntParam(type="int", low=0, high=1)},
+    )
+    child = Phase(
+        name="child",
+        inherits=["parent"],
+        n_trials=2,
+        repeats=Repeats(key="seed", values=[1, 2]),
+        sampler=Sampler(type="grid"),
+        gpu_policy="none",
+    )
+    metric = Metric(extractor=JsonExtractor(type="json", path="r.json", key="loss"))
+    original = make_experiment(
+        persistent=tmp_path, trainer=trainer, phases=[parent, child], metric=metric
+    )
+    select = phase_ops._select_phase_winner
+
+    def stop_before_child_winner(experiment, phase, *args, **kwargs):
+        """Stop after the child measured both trials and before it writes a winner."""
+        if phase.name == "child":
+            raise RuntimeError("stopped before child winner")
+        return select(experiment, phase, *args, **kwargs)
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(phase_ops, "_select_phase_winner", stop_before_child_winner)
+        with pytest.raises(RuntimeError, match="stopped before child winner"):
+            run_experiment(original)
+
+    grown_parent = parent.model_copy(update={"n_trials": 2})
+    single_child = child.model_copy(update={"n_trials": 1, "repeats": None})
+    current = original.model_copy(update={"phases": [grown_parent, single_child]})
+    assert run_experiment(current)["child"].effective_overrides == {"x": 0}
+    restored = original.model_copy(
+        update={"phases": [grown_parent, child], "metric": metric.model_copy(update={"min": 0.5})}
+    )
+
+    _prune(current)
+
+    winner = run_experiment(restored)["child"]
+    assert winner.effective_overrides == {"x": 1}
+    assert winner.metric == pytest.approx(3.15)
+    assert winner.repeats is not None and len(winner.repeats["members"]) == 2
 
 
 def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Path) -> None:

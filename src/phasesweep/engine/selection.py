@@ -50,6 +50,7 @@ from phasesweep.engine.repeats import (
     noise_band,
     observed_means,
     ranked_group,
+    recorded_repeat_axis,
     repeat_axis,
     standing_repeat_attempts,
 )
@@ -66,6 +67,7 @@ from phasesweep.engine.state import (
     TRIAL_DIR_ATTR,
     _failure_reason_starts,
     _finished_trials,
+    _recorded_identity,
     _recorded_trial_dir,
     _validate_observed_block,
     constraint_attr,
@@ -254,7 +256,8 @@ def select_winner(
 ) -> SelectedTrial:
     """Select the best feasible COMPLETE trial, or complete repeat group, and assess its confounds.
 
-    An exact tie in the signed value goes to the lowest draw position.
+    An exact tie in the signed value goes to the lowest draw position. A study with a
+    recorded identity ranks its own repeat groups, so a sibling's new config cannot regroup it.
 
     :param optuna.Study study: Study of the phase whose winner is selected.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
@@ -267,7 +270,14 @@ def select_winner(
     :return SelectedTrial: The winning trial or group, with the population's confound block.
     """
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
-    repeats = None if phase is None else repeat_axis(phase.repeats, phase.sampler.type)
+    repeats = None
+    if phase is not None:
+        identity = _recorded_identity(study)
+        repeats = (
+            repeat_axis(phase.repeats, phase.sampler.type)
+            if identity is None
+            else recorded_repeat_axis(identity)
+        )
     trials = study.get_trials(deepcopy=False)
     ranking = None if repeats is None else _rank_groups(trials, experiment, repeats)
     scored = (
