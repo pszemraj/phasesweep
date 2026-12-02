@@ -1575,6 +1575,59 @@ def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_p
     assert "# MLflow:" not in CliRunner().invoke(cli, ["status", str(config)]).output
 
 
+def test_sync_refuses_a_changed_target_when_a_late_bound_attempt_has_no_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sync still owes an attempt outcome after reconciliation saved the binding."""
+    experiment = native_experiment(tmp_path)
+    assert experiment.mlflow is not None
+    moved = experiment.model_copy(
+        update={
+            "mlflow": experiment.mlflow.model_copy(update={"tracking_uri": "http://moved:5000"})
+        }
+    )
+    original = experiment.mlflow.evidence_identity()
+    write_record(
+        tracking_root(experiment) / session.SOURCE_FILE,
+        {"schema_version": SOURCE_SCHEMA_VERSION, "source": original, "experiment_id": "1"},
+    )
+    attempt = {
+        **mlflow_binding(),
+        "tracking_uri": experiment.mlflow.tracking_uri,
+        "experiment": experiment.experiment,
+        "phase": experiment.phases[0].name,
+    }
+    generation_id, attempt_id = attempt["generation_id"], attempt["attempt_id"]
+    directory = session.attempt_tracking_dir(_experiment_dir(experiment), generation_id, attempt_id)
+    write_record(directory / BINDING_FILE, attempt)
+    write_record(
+        session.summary_binding_path(experiment, generation_id),
+        {**attempt, "phase": "generation", "attempt_id": generation_id, "run_id": "summary"},
+    )
+    write_record(
+        session.delivery_record_path(experiment, generation_id, session.SUMMARY_RECORD),
+        delivery_record(generation_id, state="delivered", source=original),
+    )
+    uploads = []
+
+    def publish(_experiment, _generation_id, request, _environment, _deadline):
+        uploads.append(request)
+        return {}
+
+    monkeypatch.setattr(worker, "require_mlflow_sdk", lambda: None)
+    monkeypatch.setattr(publication, "call_tracking", publish)
+    record = session.delivery_record_path(experiment, generation_id, f"attempt-{attempt_id}")
+    with pytest.raises(TrackingSyncRefusedError, match="not the one those runs used"):
+        publication.sync_tracking(moved, generation_id)
+    assert not record.exists()
+    assert uploads == []
+
+    assert publication.sync_tracking(experiment, generation_id)["pending"] == 0
+    [upload] = uploads
+    assert upload["binding"] == attempt
+    assert read_record(record)["state"] == "delivered"
+
+
 @pytest.mark.parametrize(
     ("storage", "recorded", "finish"),
     [

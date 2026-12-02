@@ -1188,7 +1188,11 @@ def _deliver_outstanding(
     if not target_recorded(experiment) or any(
         _read_delivery(path).source != source for path in _records(experiment, scope, skip=skip)
     ):
-        if delivery_counts(experiment, scope, live=skip).pending:
+        if delivery_counts(experiment, scope, live=skip).pending or any(
+            binding["run_mode"] == "managed"
+            for generation_id in _delivery_generations(experiment, scope, skip)
+            for _, binding in _unrecorded_attempts(experiment, generation_id)
+        ):
             raise TrackingSyncRefusedError(
                 "MLflow: records of earlier runs were neither saved nor sent: this config's "
                 "MLflow target is not the one those runs used.",
