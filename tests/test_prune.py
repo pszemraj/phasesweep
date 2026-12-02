@@ -263,6 +263,7 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
         experiment.phases[0],
         [study, sibling],
         prune_ops._recorded_winner_directories(experiment),
+        set(),
     )
 
     kept = {entry.path.name: entry.kept for entry in plan.entries}
@@ -630,6 +631,24 @@ def test_a_retained_copy_that_is_a_broken_link_refuses_and_keeps_the_directory(
         _prune(experiment)
 
     assert (directory / "r.json").is_file()
+
+
+def test_prune_keeps_the_target_of_a_winners_checkpoint_link(tmp_path: Path) -> None:
+    """A checkpoint shared through a winner's relative symlink survives a confirmed prune."""
+    experiment = _experiment(
+        tmp_path, n_trials=2, gates=[RequiredFileGate(type="required_file", path="ckpt.bin")]
+    )
+    (loser,) = _losers(experiment)
+    (winner,) = [row for row in _rows(experiment) if row.number != loser.number]
+    checkpoint = _directory(winner) / "ckpt.bin"
+    source = _directory(loser) / "ckpt.bin"
+    checkpoint.unlink()
+    checkpoint.symlink_to(Path("..") / source.parent.name / source.name)
+
+    with pytest.raises(prune_ops.PruneRefusedError, match="kept symlink"):
+        _prune(experiment)
+
+    assert checkpoint.read_bytes() == b"w" * 8192
 
 
 def test_prune_reports_directory_size_when_files_stay_on_disk(

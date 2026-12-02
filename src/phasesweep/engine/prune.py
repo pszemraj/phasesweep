@@ -143,10 +143,11 @@ class PrunePlan:
         )
 
 
-def _tree_size(path: Path) -> int:
+def _tree_size(path: Path, links: set[Path] | None = None) -> int:
     """Sum the allocated sizes of a directory tree's entries, without following symlinks.
 
     :param Path path: The directory, or a leftover entry of any kind.
+    :param set[Path] | None links: Collect symlinks in a kept entry during the same walk.
     :return int: Allocated bytes of the tree's entries; a vanished entry counts nothing.
     """
     try:
@@ -156,13 +157,19 @@ def _tree_size(path: Path) -> int:
     total = status.st_blocks * 512
     # ``os.walk`` follows a link given as its top, whatever ``followlinks`` says.
     if not S_ISDIR(status.st_mode):
+        if links is not None and S_ISLNK(status.st_mode):
+            links.add(path)
         return total
     for root, directories, files in os.walk(path, followlinks=False):
         for name in (*directories, *files):
             try:
-                total += (Path(root) / name).lstat().st_blocks * 512
+                child = Path(root) / name
+                status = child.lstat()
             except FileNotFoundError:
                 continue
+            total += status.st_blocks * 512
+            if links is not None and S_ISLNK(status.st_mode):
+                links.add(child)
     return total
 
 
@@ -353,6 +360,7 @@ def _phase_plan(
     phase: Phase,
     studies: Sequence[optuna.Study],
     winners: Mapping[str, str],
+    kept_links: set[Path],
 ) -> PhasePrune:
     """Judge each trial directory of one phase.
 
@@ -360,6 +368,7 @@ def _phase_plan(
     :param Phase phase: The phase.
     :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
     :param Mapping[str, str] winners: Generation of a winner record naming each directory.
+    :param set[Path] kept_links: Links whose targets must survive deletions in every phase.
     :return PhasePrune: The phase's entries and leftovers.
     """
     phase_dir = _phase_dir(experiment, phase.name)
@@ -374,7 +383,6 @@ def _phase_plan(
         except FileNotFoundError:
             # This reading holds no lock, so a confirmed prune may remove an entry it listed.
             continue
-        size = _tree_size(path)
         rows = found.rows.get(name, [])
         if S_ISLNK(mode):
             kept: str | None = "a symlink, which prune never follows"
@@ -390,6 +398,7 @@ def _phase_plan(
             kept = "not a directory"
         else:
             kept = None
+        size = _tree_size(path, kept_links if kept is not None else None)
         if kept is not None:
             entries.append(PruneEntry(path, opener, size, kept))
             continue
@@ -468,22 +477,39 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
     ledger = validate_ledger(experiment)
     studies = read_every_phase_study(ledger, [phase.name for phase in experiment.phases])
     winners = _recorded_winner_directories(experiment)
+    kept_links: set[Path] = set()
     plan = PrunePlan(
         tuple(
-            _phase_plan(experiment, phase, studies[phase.name], winners)
+            _phase_plan(experiment, phase, studies[phase.name], winners, kept_links)
             for phase in experiment.phases
         )
     )
     journal = resolved_ledger_path(experiment)
-    if journal is not None:
-        removed_paths = [entry.path for entry in plan.deletions]
-        removed_paths.extend(path for phase in plan.phases for path, _ in phase.leftovers)
-        for path in removed_paths:
-            if journal.is_relative_to(path.resolve()):
+    removed = {entry.path.resolve() for entry in plan.deletions}
+    removed.update(path.resolve() for phase in plan.phases for path, _ in phase.leftovers)
+    if journal is not None and any(path in removed for path in (journal, *journal.parents)):
+        raise PruneRefusedError(
+            f"Prune would remove the study journal {journal}.",
+            remediation="Keep the journal outside directories that prune removes.",
+        )
+    # An intermediate symlink can itself be inside a deletion, even when the final
+    # checkpoint is elsewhere. Inspect the links, without walking any linked directory.
+    inspected: set[Path] = set()
+    while removed and kept_links:
+        link = kept_links.pop()
+        if link in inspected or not link.exists():
+            continue
+        inspected.add(link)
+        target = link.parent / link.readlink()
+        for component in (target, *target.parents):
+            location = component.parent.resolve() / component.name
+            if location in removed:
                 raise PruneRefusedError(
-                    f"Prune would remove the study journal {journal} inside {path}.",
-                    remediation="Keep the journal outside directories that prune removes.",
+                    f"The kept symlink {link} depends on {location}, which prune would remove.",
+                    remediation="Move the linked artifact outside the deletion and update the link.",
                 )
+            if location.is_symlink() and location not in inspected:
+                kept_links.add(location)
     return plan
 
 
