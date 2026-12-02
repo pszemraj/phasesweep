@@ -758,17 +758,10 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                     raise ObjectiveMissingError(lacking)
                 raise ValueError(lacking)
             logged = _trainer_metrics(run.data)
-            if objective_key not in run.data.metrics and logged:
-                # A trainer that logged metrics ran and did not report the objective, so an
-                # earlier run's point is not its result; only a run that logged nothing
-                # skipped finished training.
-                subject = (
-                    f"{_NO_RUN_BOUND}, and its trial's newest earlier run is"
-                    if borrowed
-                    else _RUN_FINISHED
-                )
+            if not borrowed and objective_key not in run.data.metrics and logged:
+                # The retry logged metrics without reporting its own objective.
                 raise ObjectiveMissingError(
-                    f"{subject} without metric {objective_key!r} though its trainer logged "
+                    f"{_RUN_FINISHED} without metric {objective_key!r} though its trainer logged "
                     f"{', '.join(logged)}, so its trial's earlier runs do not score it."
                 )
             observations: dict[str, Observation] = {}

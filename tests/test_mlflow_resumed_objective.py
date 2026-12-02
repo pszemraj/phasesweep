@@ -217,6 +217,34 @@ def test_an_unbound_rerun_keeps_required_metadata_from_the_newest_earlier_run(
     )
 
 
+def test_an_unbound_rerun_borrows_the_binding_and_objective_from_different_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unbound retry borrows the latest run with trainer metrics and can score an older run."""
+    import mlflow
+
+    prior, ctx = _rerun(
+        tmp_path,
+        monkeypatch,
+        earlier_steps=[(100, 0.25)],
+        run_mode="trainer",
+        empty_newer=True,
+    )
+    directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
+    (directory / session.BINDING_FILE).unlink()
+    client = mlflow.MlflowClient(tracking_uri="http://localhost:5000")
+    client.get_run("empty").data.metrics["train/loss"] = 0.4
+
+    provenance: JsonObject = {}
+    assert run_extractor(ctx, _OBJECTIVE, provenance=provenance) == 0.25
+    source = provenance["source"]
+    assert isinstance(source, dict) and source["run_id"] == prior["run_id"]
+    assert ctx.earlier_files == ["mlflow:stopped"]
+    capture = provenance["remote_capture"]
+    assert isinstance(capture, dict) and capture["binding"]["run_id"] == "empty"
+    assert capture["earlier_bindings"] == [prior]
+
+
 def test_a_trainer_owned_rerun_without_the_point_anywhere_leaves_nothing_to_score(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
