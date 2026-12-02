@@ -733,12 +733,15 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
             gate_params = {key for gate in gates for key in gate.params}
             gate_tags = {key for gate in gates for key in gate.tags}
             earlier_metrics: set[str] = set()
-            # A newer run's value wins; the bound run's own values win over every earlier one.
+            # The borrowed run contributes metadata in its actual position in the attempt order.
             params: dict[str, str] = {}
             tags: dict[str, str] = {}
-            for prior in earlier:
-                prior_run = client.get_run(prior["run_id"])
-                verify_remote(prior_run, prior)
+            for prior in request["earlier"]:
+                if prior == binding:
+                    prior_run = run
+                else:
+                    prior_run = client.get_run(prior["run_id"])
+                    verify_remote(prior_run, prior)
                 earlier_metrics.update(prior_run.data.metrics)
                 params.update((k, v) for k, v in prior_run.data.params.items() if k in gate_params)
                 tags.update((k, v) for k, v in prior_run.data.tags.items() if k in gate_tags)
@@ -821,8 +824,9 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 final_status, binding["run_mode"], final.data.tags, borrowed=borrowed
             ):
                 raise ValueError("MLflow run restarted during evidence capture.")
-            params.update(final.data.params)
-            tags.update(final.data.tags)
+            if not borrowed:
+                params.update(final.data.params)
+                tags.update(final.data.tags)
             tag_keys = set(gate_tags)
             if final_status != "FINISHED" and binding["run_mode"] == "managed":
                 tag_keys.update((STATUS_BEFORE_DELIVERY, OUTCOME_TAG))

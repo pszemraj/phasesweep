@@ -187,6 +187,36 @@ def test_an_empty_rerun_meets_its_gate_from_the_earlier_runs_metric_param_and_ta
     assert capture["observations"][observation_id(n_params)]["value"] == 42.0
 
 
+def test_an_unbound_rerun_keeps_required_metadata_from_the_newest_earlier_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A newer run's required metadata wins even when an older run supplies the score."""
+    import mlflow
+
+    gate = MlflowRequiredGate(type="mlflow_required", params=["lr"], tags=["dataset"])
+    prior, ctx = _rerun(
+        tmp_path,
+        monkeypatch,
+        earlier_steps=[(100, 0.25)],
+        run_mode="trainer",
+        gate=gate,
+        empty_newer=True,
+    )
+    directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
+    (directory / session.BINDING_FILE).unlink()
+    client = mlflow.MlflowClient(tracking_uri="http://localhost:5000")
+    newer = client.get_run("empty")
+    newer.data.params["lr"] = "0.2"
+    newer.data.tags["dataset"] = "v3"
+
+    assert run_extractor(ctx, _OBJECTIVE) == 0.25
+    assert ctx.mlflow_capture["binding"] == prior
+    assert (ctx.mlflow_capture["params"], ctx.mlflow_capture["tags"]) == (
+        {"lr": "0.2"},
+        {"dataset": "v3"},
+    )
+
+
 def test_a_trainer_owned_rerun_without_the_point_anywhere_leaves_nothing_to_score(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
