@@ -727,71 +727,65 @@ def test_unbound_known_phasesweep_state_names_the_blocking_entry(
     assert not _artifact_root_binding_path(experiment).exists()
 
 
-def test_artifact_tree_rejects_a_second_storage_ledger(tmp_path: Path) -> None:
-    """One tree cannot mix publication files from one DB with counts from another."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    owner = materialized.experiment
+@pytest.mark.integration
+@pytest.mark.parametrize("relative", [True, False], ids=["different-cwd", "different-ledger"])
+def test_relative_storage_identity_is_bound_to_the_invocation_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative: bool,
+) -> None:
+    """A second storage address cannot reinterpret one published artifact tree."""
+    if relative:
+        registration_cwd = tmp_path / "registration"
+        foreign_cwd = tmp_path / "foreign"
+        registration_cwd.mkdir()
+        foreign_cwd.mkdir()
+        foreign_ledger = foreign_cwd / "ledger.journal"
+        trainer = write_constant_trainer(tmp_path)
+        owner = make_experiment(
+            persistent=tmp_path, storage="journal:///ledger.journal", trainer=trainer, n_trials=1
+        )
+        monkeypatch.chdir(registration_cwd)
+        run_experiment(owner)
+        foreign = owner
+    else:
+        owner = materialize("current-journal", tmp_path, mode="tree").experiment
+        foreign_cwd = Path.cwd()
+        foreign_ledger = tmp_path / "foreign.journal"
+        foreign = owner.model_copy(update={"storage": f"journal:///{foreign_ledger}"})
+
     published = published_generation_id(owner)
     assert published is not None
     generation_dir = _experiment_dir(owner) / "generations"
     generations_before = {path.name for path in generation_dir.iterdir()}
-    binding = json.loads(_artifact_root_binding_path(owner).read_text())
+    binding_path = _artifact_root_binding_path(owner)
+    binding_before = binding_path.read_bytes()
+    binding = json.loads(binding_before)
     assert set(binding) == {"schema_version", "experiment", "artifact_root", "storage_key"}
-    assert len(binding["storage_key"]) == 64
-    assert all(character in "0123456789abcdef" for character in binding["storage_key"])
+    assert re.fullmatch(r"[0-9a-f]{64}", binding["storage_key"])
 
-    foreign = owner.model_copy(update={"storage": f"journal:///{tmp_path / 'foreign.journal'}"})
-    with pytest.raises(ArtifactRootConflictError, match="different storage ledger") as excinfo:
-        run_experiment(foreign)
-    assert type(excinfo.value) is ArtifactRootConflictError
-    assert excinfo.value.action is OperatorAction.FIX_CONFIG
-    assert "was created with a different storage ledger than this config names" in str(
-        excinfo.value
-    )
-    with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
-        read_status(foreign)
-    with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
-        read_result(foreign)
-    with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
-        read_result(foreign, generation_id=published)
+    with monkeypatch.context() as cwd:
+        cwd.chdir(foreign_cwd)
+        with pytest.raises(ArtifactRootConflictError, match="different storage ledger") as caught:
+            run_experiment(foreign)
+        assert type(caught.value) is ArtifactRootConflictError
+        assert caught.value.action is OperatorAction.FIX_CONFIG
+        assert "was created with a different storage ledger than this config names" in str(
+            caught.value
+        )
+        for read in (read_status, read_result):
+            with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
+                read(foreign)
+        with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
+            read_result(foreign, generation_id=published)
 
-    assert not (tmp_path / "foreign.journal").exists()
+    assert not foreign_ledger.exists()
+    assert binding_path.read_bytes() == binding_before
     assert published_generation_id(owner) == published
     assert {path.name for path in generation_dir.iterdir()} == generations_before
     owner_status = read_status(owner)
     assert owner_status["publication_integrity"] == "ok"
-    assert owner_status["phases"][0]["trials"]["COMPLETE"] == 2
-
-
-@pytest.mark.integration
-def test_relative_storage_identity_is_bound_to_the_invocation_cwd(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A Python-built experiment's relative URL from another cwd cannot reinterpret one tree."""
-    trainer = write_constant_trainer(tmp_path)
-    registration_cwd = tmp_path / "registration"
-    foreign_cwd = tmp_path / "foreign"
-    registration_cwd.mkdir()
-    foreign_cwd.mkdir()
-    experiment = make_experiment(
-        workdir=tmp_path / "runs", storage="journal:///ledger.journal", trainer=trainer, n_trials=1
-    )
-    monkeypatch.chdir(registration_cwd)
-    run_experiment(experiment)
-    binding_path = _artifact_root_binding_path(experiment)
-    binding_before = binding_path.read_bytes()
-    generation_before = published_generation_id(experiment)
-
-    monkeypatch.chdir(foreign_cwd)
-    with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
-        run_experiment(experiment)
-    with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
-        read_status(experiment)
-
-    assert not (foreign_cwd / "ledger.journal").exists()
-    assert binding_path.read_bytes() == binding_before
-    assert published_generation_id(experiment) == generation_before
+    assert owner_status["phases"][0]["trials"]["COMPLETE"] == (1 if relative else 2)
 
 
 @pytest.mark.integration
