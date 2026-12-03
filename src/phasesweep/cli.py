@@ -1631,7 +1631,7 @@ def init_catalog(from_configs: tuple[Path, ...], output: Path) -> None:
     except CatalogError as exc:
         _refuse("mcp init-catalog", with_fix(exc, exc.suggestion))
     except OSError as exc:
-        _refuse("mcp init-catalog", f"cannot write {output}: {exc}")
+        _refuse("mcp init-catalog", f"cannot write {output}: {exc}", status=_FAILURE_EXIT)
     if not written:
         _refuse("mcp init-catalog", _overwrite_refusal(output))
     click.echo(f"wrote {output}")

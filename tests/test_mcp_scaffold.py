@@ -88,6 +88,23 @@ def test_init_catalog_writes_read_only_catalog(tmp_path: Path) -> None:
     assert entry.description == ""
 
 
+def test_init_catalog_write_failure_exits_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A catalog publish failure exits with the general failure status."""
+    monkeypatch.setenv("PHASESWEEP_HOME", str(tmp_path / "home"))
+    config = _write_config(tmp_path, "srv.yaml")
+    output = tmp_path / "catalog.yaml"
+
+    def fail(*_args: object) -> None:
+        raise PermissionError("hard links are not supported")
+
+    monkeypatch.setattr("phasesweep.runtime.files.os.link", fail)
+    result = _init_catalog(config, output)
+    assert result.exit_code == 1
+    assert "phasesweep mcp init-catalog: cannot write" in result.output
+
+
 def test_init_catalog_pins_runner_cwd_to_catalog_directory(tmp_path: Path) -> None:
     project = tmp_path / "project"
     configs = project / "configs"
