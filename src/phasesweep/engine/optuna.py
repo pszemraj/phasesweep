@@ -25,7 +25,6 @@ from phasesweep.config.search import (
     Repeats,
     Sampler,
     SearchParam,
-    grid_search_space,
     sampler_search_space,
 )
 from phasesweep.engine.bounds import trial_bound_violations
@@ -49,7 +48,7 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _trial_interrupted,
 )
-from phasesweep.runtime.json import JsonObject, dump_json, json_object
+from phasesweep.runtime.json import JsonObject, dump_json
 
 if TYPE_CHECKING:
     from optuna.samplers._cmaes import CmaClass
@@ -389,24 +388,19 @@ class _PositionGridSampler(optuna.samplers.BaseSampler):
     ) -> None:
         """Keep configurations shuffled and their repeat values consecutive.
 
-        :param Mapping[str, SearchParam] search_space: The phase's sampler search space,
-            repeat axis included.
+        :param Mapping[str, SearchParam] search_space: The phase's search space, excluding the repeat axis.
         :param int | None seed: Seed for the configuration shuffle; None uses zero.
-        :param Repeats | None repeats: Repeat axis to group in its configured value order.
-        :raises ValueError: A parameter cannot be represented as a grid or the grid is too large.
+        :param Repeats | None repeats: The separate repeat axis, grouped in its configured value order.
         """
-        grid_search_space(search_space)
         self._seed = seed
         self._repeats = repeats
-        own = {
-            name: dump_json(param)
-            for name, param in search_space.items()
-            if repeats is None or name != repeats.key
-        }
         self._own_history: list[SearchSpaceEntry] = [
-            {"search_space": json_object(own), "first_position": 0}
+            {
+                "search_space": {name: dump_json(param) for name, param in search_space.items()},
+                "first_position": 0,
+            }
         ]
-        self._names = grid_axis_names(list(own), repeats)
+        self._names = grid_axis_names(list(search_space), repeats)
         self._orders: dict[str, list[GridCell]] = {}
 
     def cell_order(self, study: optuna.Study) -> list[GridCell]:
@@ -708,16 +702,14 @@ def _build_sampler(
     """Construct the Optuna sampler for a phase from its YAML ``sampler`` block.
 
     :param Sampler cfg: Parsed sampler config (type, seed, startup-trials, etc.).
-    :param dict[str, SearchParam] search_space: The sampler axes, including repeats
-        (:func:`phasesweep.config.search.sampler_search_space`).
+    :param dict[str, SearchParam] search_space: The phase's own search space, excluding the repeat axis.
     :param int n_jobs: Phase parallelism; enables TPE's ``constant_liar`` heuristic when
         ``n_jobs > 1``.
     :param Repeats | None repeats: The phase's repeats block.
-    :raises ValueError: The validated grid search space cannot be enumerated.
     :return optuna.samplers.BaseSampler: A position-seeded sampler when seeded, Optuna's own
-        when not, and a never-consulted random sampler for an empty search space.
+        when not, and a never-consulted random sampler for an empty search space without repeats.
     """
-    if not search_space:
+    if not search_space and repeats is None:
         return optuna.samplers.RandomSampler(seed=cfg.seed)
     if cfg.type == "tpe":
         with warnings.catch_warnings():

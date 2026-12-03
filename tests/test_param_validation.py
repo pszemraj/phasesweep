@@ -914,7 +914,9 @@ def test_grid_repeat_axis_visits_each_configuration_once_per_value() -> None:
     )
     space = sampler_search_space(phase.search_space, phase.repeats)
     assert list(space) == ["x", "seed"]
-    study = optuna.create_study(sampler=_build_sampler(phase.sampler, space, repeats=phase.repeats))
+    study = optuna.create_study(
+        sampler=_build_sampler(phase.sampler, phase.search_space, repeats=phase.repeats)
+    )
     study.optimize(
         lambda trial: float(sum(hash(_suggest(trial, k, p)) % 7 for k, p in space.items())),
         n_trials=phase.n_trials,

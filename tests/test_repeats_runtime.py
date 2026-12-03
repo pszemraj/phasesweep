@@ -94,7 +94,7 @@ def test_seeded_random_repeats_share_draws_per_slot_across_batches_and_workers(
             study = optuna.create_study(
                 study_name="slots::p",
                 storage=resolved,
-                sampler=_build_sampler(phase.sampler, space, repeats=phase.repeats),
+                sampler=_build_sampler(phase.sampler, phase.search_space, repeats=phase.repeats),
                 load_if_exists=True,
             )
             study.optimize(

@@ -196,8 +196,8 @@ def test_grid_covers_every_point_once_across_interruptions(
         space[repeats.key] = CategoricalParam(type="categorical", choices=repeats.values)
     count = 6 if repeats is None else 18
     cfg = Sampler(type="grid", seed=3)
-    sampler = _build_sampler(cfg, space, repeats=repeats)
-    control = _study(_build_sampler(cfg, space, repeats=repeats))
+    sampler = _build_sampler(cfg, _GRID_SPACE, repeats=repeats)
+    control = _study(_build_sampler(cfg, _GRID_SPACE, repeats=repeats))
     _run(control, space, count)
     if repeats is not None:
         trials = control.get_trials()
@@ -212,7 +212,7 @@ def test_grid_covers_every_point_once_across_interruptions(
 
     study = _study(sampler)
     _run(study, space, count, interrupt_at=frozenset({1}))
-    study = _reopen(study, cfg, space, n_jobs, repeats=repeats)
+    study = _reopen(study, cfg, _GRID_SPACE, n_jobs, repeats=repeats)
     _resume(study, space, count, n_jobs=n_jobs)
 
     assert _finished_draws(study) == _finished_draws(control)
@@ -276,10 +276,10 @@ def test_seeded_random_draws_the_same_set_however_it_is_interrupted(
     if repeats is not None:
         space["seed"] = CategoricalParam(type="categorical", choices=[0, 1])
     cfg = Sampler(type="random", seed=11)
-    control = _study(_build_sampler(cfg, space, repeats=repeats))
+    control = _study(_build_sampler(cfg, _RANDOM_SPACE, repeats=repeats))
     _run(control, space, 8)
 
-    study = _study(_build_sampler(cfg, space, repeats=repeats))
+    study = _study(_build_sampler(cfg, _RANDOM_SPACE, repeats=repeats))
     _run(study, space, 8, interrupt_at=frozenset({2}))
     _resume(study, space, 8, interrupt_at=frozenset({6}), n_jobs=1)
     _resume(study, space, 8, n_jobs=n_jobs)

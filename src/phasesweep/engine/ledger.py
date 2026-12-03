@@ -22,7 +22,6 @@ from optuna.storages.journal import BaseJournalBackend
 from optuna.storages.journal._file import BaseJournalFileLock
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import sampler_search_space
 from phasesweep.engine.artifact_roots import (
     BindingState,
     _check_artifact_root_binding,
@@ -140,7 +139,7 @@ def _build_phase_study(
     """
     sampler = _build_sampler(
         phase.sampler,
-        sampler_search_space(phase.search_space, phase.repeats),
+        phase.search_space,
         n_jobs=phase.n_jobs,
         repeats=phase.repeats,
     )
