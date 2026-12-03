@@ -974,6 +974,21 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     return result.metric
 
 
+def _snapshot_trials_csv(experiment: Experiment, phase: Phase, study: optuna.Study) -> None:
+    """Write the phase's trial table with its configured repeat axis.
+
+    :param Experiment experiment: Experiment whose trial table is written.
+    :param Phase phase: Phase supplying the destination and repeat axis.
+    :param optuna.Study study: Study whose trials are captured.
+    """
+    _write_trials_csv(
+        study,
+        _trials_csv_path(experiment, phase.name),
+        experiment,
+        repeats=repeat_axis(phase.repeats, phase.sampler.type),
+    )
+
+
 def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     """Run one trial and record its outcome, including failures and interruptions.
 
@@ -1087,12 +1102,7 @@ def _after_trial(
             now = time.monotonic()
             if not experiment.persistent or run.csv_throttle.should_write(finished, now):
                 with contextlib.suppress(Exception):
-                    _write_trials_csv(
-                        study,
-                        _trials_csv_path(experiment, phase.name),
-                        experiment,
-                        repeats=repeat_axis(phase.repeats, phase.sampler.type),
-                    )
+                    _snapshot_trials_csv(experiment, phase, study)
                     run.csv_throttle.mark_written(finished, now)
         complete = trial.state == optuna.trial.TrialState.COMPLETE
         if experiment.mlflow is not None and (complete or cleaned):
@@ -1290,12 +1300,7 @@ def _run_phase(
         _validate_selection_evidence(experiment, {phase.name: study})
     if others:
         with contextlib.suppress(Exception):
-            _write_trials_csv(
-                study,
-                _trials_csv_path(experiment, phase.name),
-                experiment,
-                repeats=repeat_axis(phase.repeats, phase.sampler.type),
-            )
+            _snapshot_trials_csv(experiment, phase, study)
     if isinstance(resumed, Winner):
         return resumed
     resume = resumed
@@ -1453,12 +1458,7 @@ def _run_phase(
                 run.record_fatal(exc)
         finally:
             with contextlib.suppress(Exception):
-                _write_trials_csv(
-                    study,
-                    _trials_csv_path(experiment, phase.name),
-                    experiment,
-                    repeats=repeat_axis(phase.repeats, phase.sampler.type),
-                )
+                _snapshot_trials_csv(experiment, phase, study)
 
         run.raise_if_fatal()
     except _TrialLeftRunning as exc:
