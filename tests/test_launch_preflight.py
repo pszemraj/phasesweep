@@ -67,16 +67,6 @@ def test_program_on_the_path_is_found(tmp_path: Path, program: str) -> None:
     )
 
 
-def test_program_missing_from_a_path_the_config_sets_is_sent_to_the_config(tmp_path: Path) -> None:
-    """When the config's ``env`` sets ``PATH``, the fix line names that, not the shell or client."""
-    refusal = _trial_program_refusal(
-        f"{_MISSING} --lr 1", path="/nowhere", cwd=tmp_path, path_from_config=True
-    )
-
-    assert refusal is not None
-    assert refusal[1] == f"Put {_MISSING!r} on the PATH the config's `env` sets."
-
-
 def test_relative_path_entry_resolves_against_the_trainer_directory(tmp_path: Path) -> None:
     """A relative PATH entry is searched from the trainer's directory even when it contains a colon."""
     cwd = tmp_path / "trainer:project"
@@ -283,7 +273,7 @@ def test_resume_reports_an_experiment_wide_refusal_once_with_its_fix(tmp_path: P
         assert str(error).count("is not on the trainer's PATH") == 1
         assert "multiple unsafe studies" not in str(error)
         assert error.action is OperatorAction.FIX_CONFIG
-        assert error.remediation is not None
+        assert error.remediation == "Put 'trainer' on the PATH the config's `env` sets."
         assert cli_refusal_text(error).endswith(f"\nfix: {error.remediation}")
     assert len(phase_trials(experiment, "a")) == len(phase_trials(experiment, "b")) == 1
 
