@@ -746,7 +746,14 @@ def test_wandb_worker_polls_until_shortly_before_its_deadline(wandb_worker_sdk, 
 
 @pytest.mark.parametrize(
     ("server", "unreadable"),
-    [("refused", True), ("denied", True), ("failed-run", False), ("deleted-run", False)],
+    [
+        ("refused", True),
+        ("refused-cause", True),
+        ("refused-context", True),
+        ("denied", True),
+        ("failed-run", False),
+        ("deleted-run", False),
+    ],
 )
 def test_mlflow_capture_is_unreadable_only_when_mlflow_gave_no_answer(
     tmp_path, monkeypatch, server, unreadable
@@ -757,8 +764,10 @@ def test_mlflow_capture_is_unreadable_only_when_mlflow_gave_no_answer(
     import mlflow
     from mlflow.exceptions import MlflowException
     from mlflow.protos import databricks_pb2
+    from requests.exceptions import ConnectionError as RequestsConnectionError
 
     from phasesweep.evidence.evaluation import _capture_mlflow
+    from phasesweep.tracking.mlflow import OperationUnavailableError
     from tests.tracking_helpers import bind_mlflow_attempt, mlflow_run, run_mlflow_worker_in_process
 
     binding, ctx = bind_mlflow_attempt(tmp_path)
@@ -768,6 +777,13 @@ def test_mlflow_capture_is_unreadable_only_when_mlflow_gave_no_answer(
             raise MlflowException("private") from ConnectionRefusedError(
                 errno.ECONNREFUSED, "private"
             )
+        if server in {"refused-cause", "refused-context"}:
+            try:
+                raise RequestsConnectionError("private wrapper") from ConnectionRefusedError(
+                    errno.ECONNREFUSED, "private endpoint"
+                )
+            except RequestsConnectionError as exc:
+                raise MlflowException("private") from (exc if server == "refused-cause" else None)
         if server == "denied":
             raise MlflowException("private", error_code=databricks_pb2.PERMISSION_DENIED)
         if server == "deleted-run":
@@ -783,6 +799,10 @@ def test_mlflow_capture_is_unreadable_only_when_mlflow_gave_no_answer(
         _capture_mlflow(ctx, deadline=None)
     assert isinstance(refused.value, EvidenceUnreadableError) is unreadable
     assert "private" not in str(refused.value)
+    if server.startswith("refused"):
+        assert isinstance(refused.value.__cause__, OperationUnavailableError)
+        assert "connection" in str(refused.value).lower()
+        assert "refused" in str(refused.value).lower()
 
 
 @pytest.mark.parametrize("definite_gate", [False, True], ids=["unreadable-only", "with-definite"])
