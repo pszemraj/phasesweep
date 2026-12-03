@@ -52,9 +52,10 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import _record_reruns
 from phasesweep.engine.trial import _environment_identity
-from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.models import JsonExtractor
+from phasesweep.mcp import failures as mcp_failures
 from phasesweep.run_report import ProgressLine
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
@@ -62,6 +63,7 @@ from tests.conftest import (
     add_synthetic_trial,
     addressed_phase_study,
     bounded_metric,
+    cli_refusal_text,
     fresh_identity,
     invoke_cli_boundary,
     make_experiment,
@@ -893,8 +895,24 @@ def test_validate_counts_pending_evidence_as_the_failure_a_run_may_record(tmp_pa
     validate_trial_targets(_two_cell_grid(tmp_path, 4))
     with pytest.raises(TrialTargetRefusedError, match="allow at most 4"):
         validate_trial_targets(_two_cell_grid(tmp_path, 5))
-    with pytest.raises(PhaseSweepError, match="completed trainer evidence awaiting recovery"):
+    with pytest.raises(
+        PhaseSweepError, match="completed trainer evidence awaiting recovery"
+    ) as caught:
         run_experiment(_two_cell_grid(tmp_path, 3), dry_run=True)
+
+    error = caught.value
+    assert error.action is OperatorAction.RUN_RECOVER_RUN
+    advice = operator_step(error)
+    assert advice == (
+        "Run `phasesweep run` with the same config, without --dry-run, to recover the pending "
+        "trial of `g`."
+    )
+    assert "correct the experiment configuration" not in cli_refusal_text(error)
+    assert cli_refusal_text(error).count(advice) == 1
+    failure = mcp_failures.terminal_failure_payload(
+        error, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    assert failure["remediation"].startswith(f"Ask the operator: {advice} ")
 
 
 def test_dry_run_during_a_live_read_asks_to_retry_instead_of_starting_a_run(

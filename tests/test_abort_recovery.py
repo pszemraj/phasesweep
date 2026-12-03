@@ -15,15 +15,11 @@ from phasesweep.config.models import Experiment
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import StudySchemaMismatchError, TrialTargetRefusedError
 from phasesweep.engine.ledger import _resolve_storage
-from phasesweep.engine.paths import _attempt_dir, _last_successful_generation_path, _run_log_path
-from phasesweep.engine.preview import _read_recorded_phases
+from phasesweep.engine.paths import _last_successful_generation_path, _run_log_path
 from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
 from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
-    GENERATION_ID_ATTR,
     PHASE_RECOVERY_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
-    TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
 )
@@ -33,11 +29,7 @@ from phasesweep.engine.study_policy import (
     _PhasePolicyState,
 )
 from phasesweep.engine.trial import _environment_identity
-from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
-from phasesweep.evidence.baseline import write_evidence_baseline
-from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.gpu import GpuPool
-from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     add_synthetic_trial,
     cli_refusal_text,
@@ -167,52 +159,6 @@ def test_cli_abort_advice_is_logged_once_per_invocation(
         assert (output.err + output.out + caplog.text).count(advice) == 1
         assert run_log.read_text(encoding="utf-8").count(advice) == invocation + 1
     assert len(phase_study(experiment).trials) == 1
-
-
-def test_evidence_pending_preview_routes_to_resume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Completed trainer evidence makes dry-run request recovery rather than a config edit."""
-    directory = tmp_path / "trial"
-    directory.mkdir()
-    attempt_dir = _attempt_dir(directory.parent, "attempt")
-    attempt_dir.mkdir(parents=True)
-    write_attempt_lifecycle(
-        attempt_dir,
-        attempt_id="attempt",
-        state="exited",
-        ended_by="trainer",
-        return_code=0,
-        duration_seconds=1.0,
-    )
-    experiment = make_experiment(persistent=tmp_path)
-    write_evidence_baseline(experiment, experiment.phases[0], directory, attempt_dir)
-    study = optuna.create_study()
-    running = study.ask()
-    running.set_user_attr(ATTEMPT_ID_ATTR, "attempt")
-    running.set_user_attr(GENERATION_ID_ATTR, "generation")
-    running.set_user_attr(TRIAL_DIR_ATTR, str(directory))
-    monkeypatch.setattr(
-        "phasesweep.engine.preview.read_every_phase_study", lambda *_: {"p": [study]}
-    )
-    with pytest.raises(
-        PhaseSweepError, match="completed trainer evidence awaiting recovery"
-    ) as caught:
-        _read_recorded_phases(experiment, active=False)
-
-    error = caught.value
-    assert error.action is OperatorAction.RUN_RECOVER_RUN
-    advice = operator_step(error)
-    assert advice == (
-        "Run `phasesweep run` with the same config, without --dry-run, to recover the pending "
-        "trial of `p`."
-    )
-    assert "correct the experiment configuration" not in cli_refusal_text(error)
-    assert cli_refusal_text(error).count(advice) == 1
-    failure = mcp_failures.terminal_failure_payload(
-        error, run_id="r0", stage="preflight", cleanup_confirmed=True
-    )
-    assert failure["remediation"].startswith(f"Ask the operator: {advice} ")
 
 
 @pytest.mark.integration
