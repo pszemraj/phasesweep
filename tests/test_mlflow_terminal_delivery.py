@@ -1100,6 +1100,21 @@ def test_scoped_sync_reads_only_its_generations_attempt_records(
     assert not experiment.persistent
 
     (older_binding,) = session.attempt_tracking_records(experiment, BINDING_FILE, "older")
+    older_attempt = read_record(older_binding)["attempt_id"]
+    broken = session.delivery_record_path(experiment, "older", f"attempt-{older_attempt}")
+    write_record(broken, {**read_record(broken), "state": "garbage"})
+    with pytest.raises(ValueError, match=f"{broken} has a malformed 'state'"):
+        publication._read_delivery(broken)
+    (newer_binding,) = session.attempt_tracking_records(experiment, BINDING_FILE, "newer")
+    name = f"attempt-{read_record(newer_binding)['attempt_id']}"
+    selected = session.delivery_record_path(experiment, "newer", name)
+    write_record(selected, {**read_record(selected), "state": "pending"})
+    uploads.clear()
+    assert publication.sync_tracking(experiment, "newer") == {"pending": 0, "delivered": 3}
+    assert [request["name"] for request in uploads] == [name]
+    assert read_record(selected)["state"] == "delivered"
+    assert read_record(broken)["state"] == "garbage"
+
     older_binding.write_text("{}", encoding="utf-8")
     summary = session.delivery_record_path(experiment, "newer", session.SUMMARY_RECORD)
     write_record(summary, {**read_record(summary), "state": "pending"})
@@ -1194,35 +1209,6 @@ def test_scoped_sync_confirms_workers_from_other_generations_before_retrying(
     assert read_record(record)["state"] == "delivered"
     assert publication.sync_tracking(experiment, "older") == {"pending": 0, "delivered": 1}
     assert len(uploads) == 2
-
-
-def test_scoped_sync_is_not_blocked_by_another_attempts_malformed_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A scoped sync reads only the records of the attempts it sends, wherever they are saved."""
-    experiment = native_experiment(tmp_path)
-    claim_ledger(validate_ledger(experiment))
-    empty = publication._projection(metrics={}, params={}, tags={}, summary={})
-    binding = {**mlflow_binding(), "generation_id": "older"}
-    record = publication._save_intent(experiment, "older", "attempt-probe", binding, empty)
-    other = {**mlflow_binding(), "generation_id": "newer", "attempt_id": "other"}
-    broken = publication._save_intent(experiment, "newer", "attempt-other", other, empty)
-    write_record(broken, {**read_record(broken), "state": "garbage"})
-    # The damage is one the record reader refuses by name, so only reading it fails the sync.
-    with pytest.raises(ValueError, match=f"{broken} has a malformed 'state'"):
-        publication._read_delivery(broken)
-    uploads: list[str] = []
-
-    def upload(request: Mapping[str, object], **_: object) -> dict[str, object]:
-        uploads.append(str(request["name"]))
-        return {}
-
-    monkeypatch.setattr(worker, "require_mlflow_sdk", lambda: None)
-    monkeypatch.setattr(session, "request_operation", upload)
-    assert publication.sync_tracking(experiment, "older") == {"pending": 0, "delivered": 1}
-    assert uploads == ["attempt-probe"]
-    assert read_record(record)["state"] == "delivered"
-    assert read_record(broken)["state"] == "garbage"
 
 
 @pytest.mark.integration
