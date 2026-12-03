@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+import phasesweep.evidence.evaluation as evidence_eval
+import phasesweep.evidence.wandb as wandb_reader
 from phasesweep.config.models import Phase
 from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.evaluation import (
@@ -37,8 +39,8 @@ from phasesweep.evidence.models import (
     WandbSummaryRequiredGate,
 )
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
-from tests.conftest import make_experiment, make_trial_context
-from tests.tracking_helpers import ManualClock, attach_wandb_transport
+from tests.conftest import ClockFactory, make_experiment, make_trial_context
+from tests.tracking_helpers import attach_wandb_transport
 
 
 def _wandb_poll(**kwargs):
@@ -369,11 +371,9 @@ def _history_position(
     timeout_seconds=1,
     value=None,
 ):
-    from phasesweep.evidence.wandb import _locate_wandb_position
-
     public = pytest.importorskip("wandb.apis.public")
     monkeypatch.setattr(public, "Api", lambda **_: SimpleNamespace(run=lambda path: run))
-    return _locate_wandb_position(
+    return wandb_reader._locate_wandb_position(
         base_url="https://example.test",
         entity="entity",
         project="project",
@@ -382,7 +382,7 @@ def _history_position(
         metric_key=metric_key,
         axis=axis,
         value=run.summary_metrics[metric_key] if value is None else value,
-        deadline=time.monotonic() + timeout_seconds,
+        deadline=wandb_reader.time.monotonic() + timeout_seconds,
     )
 
 
@@ -618,9 +618,11 @@ def test_wandb_history_that_never_settles_stops_at_the_deadline(monkeypatch):
     assert run.reads == []
 
 
-def test_wandb_transient_history_failure_retries_until_the_deadline(monkeypatch):
+def test_wandb_transient_history_failure_retries_until_the_deadline(
+    monkeypatch, manual_clock: ClockFactory
+):
     """A history read that fails in transport after a long wait is read again within the deadline."""
-    clock = _fake_wandb_clock(monkeypatch)
+    clock = manual_clock(wandb_reader)
 
     class FlakyRun(_HistoryRun):
         failures = 1
@@ -637,10 +639,11 @@ def test_wandb_transient_history_failure_retries_until_the_deadline(monkeypatch)
 
 
 @pytest.mark.parametrize(("timeout", "expected"), [(120, 400), (70, None)])
-def test_wandb_history_read_is_bounded_by_the_deadline(monkeypatch, timeout, expected):
+def test_wandb_history_read_is_bounded_by_the_deadline(
+    monkeypatch, manual_clock: ClockFactory, timeout, expected
+):
     """A slow history read is used when it ends before the deadline."""
-    clock = ManualClock()
-    monkeypatch.setattr("phasesweep.evidence.wandb.time.monotonic", clock.monotonic)
+    clock = manual_clock(wandb_reader, sleep="real")
     monkeypatch.setattr("phasesweep.evidence.wandb._HISTORY_SAMPLES", 1)
 
     class SlowScanRun(_HistoryRun):
@@ -958,7 +961,7 @@ def test_wandb_consumers_retry_uncached_failures(tmp_path, monkeypatch, failure_
 @pytest.mark.parametrize("stopped_at", [1.0, 0.25], ids=["at-deadline", "in-reserve"])
 @pytest.mark.parametrize("answer", ["unanswered", "reached", "missing-run"])
 def test_wandb_consumers_retry_capture_cut_short_by_deadline(
-    tmp_path, monkeypatch, answer, stopped_at
+    tmp_path, monkeypatch, manual_clock: ClockFactory, answer, stopped_at
 ):
     """A capture the execution deadline cut short is the phase interruption and can be retried.
 
@@ -971,7 +974,7 @@ def test_wandb_consumers_retry_capture_cut_short_by_deadline(
         type="wandb_summary_required", entity="entity", project="project", keys=["done"]
     )
     ctx = make_trial_context(tmp_path, wandb=gate)
-    clock = ManualClock()
+    clock = manual_clock(evidence_eval, sleep="real")
     calls = 0
 
     def capture(**kwargs):
@@ -986,7 +989,6 @@ def test_wandb_consumers_retry_capture_cut_short_by_deadline(
             )
         return {"values": {}, "present_keys": ["done"]}
 
-    monkeypatch.setattr("phasesweep.evidence.evaluation.time.monotonic", clock.monotonic)
     monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", capture)
     first = evaluate_gates(ctx, [gate], deadline=1.0)[0]
     assert not first.passed
@@ -999,7 +1001,7 @@ def test_wandb_consumers_retry_capture_cut_short_by_deadline(
 @pytest.mark.parametrize("stopped_at", [118.0, 120.0], ids=["in-reserve", "at-timeout"])
 @pytest.mark.parametrize("answer", ["unanswered", "reached", "missing-run"])
 def test_wandb_capture_stopped_by_the_source_timeout_is_an_ordinary_failure(
-    tmp_path, monkeypatch, answer, stopped_at
+    tmp_path, monkeypatch, manual_clock: ClockFactory, answer, stopped_at
 ):
     """A poll that ends under the source's own timeout, before the execution deadline, is no phase stop."""
     from phasesweep.evidence.wandb import WandbPollTimeout, WandbRunMissingError
@@ -1008,7 +1010,7 @@ def test_wandb_capture_stopped_by_the_source_timeout_is_an_ordinary_failure(
         type="wandb_summary_required", entity="entity", project="project", keys=["done"]
     )
     ctx = make_trial_context(tmp_path, wandb=gate)
-    clock = ManualClock()
+    clock = manual_clock(evidence_eval, sleep="real")
 
     def capture(**kwargs):
         clock.now = stopped_at
@@ -1016,7 +1018,6 @@ def test_wandb_capture_stopped_by_the_source_timeout_is_an_ordinary_failure(
             raise WandbRunMissingError(ctx.attempt_id)
         raise WandbPollTimeout(ctx.attempt_id, gate.timeout_seconds, reached=answer == "reached")
 
-    monkeypatch.setattr("phasesweep.evidence.evaluation.time.monotonic", clock.monotonic)
     monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", capture)
     (result,) = evaluate_gates(ctx, [gate], deadline=gate.timeout_seconds + 1.0)
     assert not result.passed
@@ -1049,13 +1050,14 @@ def test_wandb_gate_only_missing_key_fails_first_finished_capture(tmp_path, monk
 
 
 @pytest.mark.parametrize("stage", ["constructor", "lookup"])
-def test_wandb_late_lookup_answer_is_kept_but_no_lookup_starts_late(monkeypatch, stage):
+def test_wandb_late_lookup_answer_is_kept_but_no_lookup_starts_late(
+    monkeypatch, manual_clock: ClockFactory, stage
+):
     """A lookup answered after the polling deadline is used; none starts once it has passed."""
     public = pytest.importorskip("wandb.apis.public")
     from phasesweep.evidence.wandb import WandbPollTimeout
 
-    clock = ManualClock()
-    monkeypatch.setattr("phasesweep.evidence.wandb.time.monotonic", clock.monotonic)
+    clock = manual_clock(wandb_reader, sleep="real")
     lookups = []
 
     class Api:
@@ -1216,18 +1218,6 @@ def test_wandb_finished_summary_can_gain_a_required_key(wandb_worker_sdk, tmp_pa
     )
 
     assert run_extractor(make_trial_context(tmp_path, wandb=extractor), extractor) == 0.25
-
-
-def _fake_wandb_clock(monkeypatch: pytest.MonkeyPatch) -> ManualClock:
-    """Advance fake monotonic time by the poller's sleeps.
-
-    :param pytest.MonkeyPatch monkeypatch: Fixture that replaces the poller's clock functions.
-    :return ManualClock: The clock shared by the poller and test assertions.
-    """
-    clock = ManualClock()
-    monkeypatch.setattr("phasesweep.evidence.wandb.time.monotonic", clock.monotonic)
-    monkeypatch.setattr("phasesweep.evidence.wandb.time.sleep", clock.sleep)
-    return clock
 
 
 @pytest.mark.parametrize("request_kind", ["summary", "position"])
@@ -1776,13 +1766,13 @@ def test_log_regex_first_hashes_invalid_utf8_suffix_without_decoding_it(tmp_path
 
 
 def test_wandb_real_sdk_missing_run_polls_until_the_visibility_deadline(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
 ) -> None:
     """The SDK's wrapped missing-run error remains visible after all allowed polls."""
     public = pytest.importorskip("wandb.apis.public")
     from phasesweep.evidence.wandb import WandbRunMissingError
 
-    clock = _fake_wandb_clock(monkeypatch)
+    clock = manual_clock(wandb_reader)
     lookups: list[object] = []
 
     class Transport:
@@ -1804,14 +1794,16 @@ def test_wandb_real_sdk_missing_run_polls_until_the_visibility_deadline(
     assert len(lookups) == 3
 
 
-def test_wandb_missing_run_is_recognized_from_the_sdk_wrapper_alone(monkeypatch) -> None:
+def test_wandb_missing_run_is_recognized_from_the_sdk_wrapper_alone(
+    monkeypatch, manual_clock: ClockFactory
+) -> None:
     """The service's ``CommError: Could not find run`` answers the lookup without its cause."""
     public = pytest.importorskip("wandb.apis.public")
     from wandb.errors import CommError
 
     from phasesweep.evidence.wandb import WandbRunMissingError
 
-    _fake_wandb_clock(monkeypatch)
+    manual_clock(wandb_reader)
 
     def lookup(path: str) -> None:
         raise CommError(f"Could not find run <Run {path} (None)>")
@@ -1825,7 +1817,7 @@ def test_wandb_missing_run_is_recognized_from_the_sdk_wrapper_alone(monkeypatch)
     "last_observation", ["missing", "running", "network", "summary", "permission"]
 )
 def test_wandb_missing_run_diagnostic_follows_the_last_observation(
-    monkeypatch: pytest.MonkeyPatch, last_observation: str
+    monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory, last_observation: str
 ) -> None:
     """A later successful lookup, transport fault, or denial supersedes an earlier absence."""
     public = pytest.importorskip("wandb.apis.public")
@@ -1838,7 +1830,7 @@ def test_wandb_missing_run_diagnostic_follows_the_last_observation(
         WandbSetupError,
     )
 
-    _fake_wandb_clock(monkeypatch)
+    manual_clock(wandb_reader)
     calls = 0
 
     class Api:

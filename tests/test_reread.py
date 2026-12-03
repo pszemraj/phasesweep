@@ -71,6 +71,7 @@ from tests.conftest import (
     addressed_phase_study,
     announce_start,
     cut_trial_at_phase_deadline,
+    install_manual_clock,
     invoke_cli_boundary,
     killed_while_training,
     make_experiment,
@@ -1440,22 +1441,19 @@ def test_reread_keeps_rows_committed_before_its_run_deadline(
     run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
     changed = _experiment(tmp_path, trainer, _metric("acc"))
     bounded = changed.model_copy(update={"timeout_seconds_per_run": 60.0})
-    real_time = time.monotonic
-    late_by = 0.0
     reads: list[int] = []
 
     def observe(
         ctx: TrialContext, observations: list[Observation], *, deadline: float | None
     ) -> dict[str, float]:
-        nonlocal late_by
         reads.append(ctx.trial_id)
         if len(reads) == 2 and deadline is not None:
-            late_by = deadline - real_time() + 1
+            clock.now = deadline - time.monotonic() + 1
         return {}
 
-    with monkeypatch.context() as clock:
-        clock.setattr(time, "monotonic", lambda: real_time() + late_by)
-        clock.setattr(trial_ops, "_observe", observe)
+    with monkeypatch.context() as during_read:
+        clock = install_manual_clock(during_read, reread_ops, base="real", sleep="real")
+        during_read.setattr(trial_ops, "_observe", observe)
         with pytest.raises(PhaseTimeoutError, match="run deadline while re-reading kept evidence"):
             run_experiment(bounded)
         assert reads == [0, 1]

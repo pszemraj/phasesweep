@@ -22,6 +22,7 @@ from phasesweep.errors import UnsafeProcessCleanupError
 from phasesweep.evidence.mlflow import observation_id, select_observation
 from phasesweep.evidence.models import MlflowExtractor, MlflowRequiredGate
 from phasesweep.runtime.shutdown import ShutdownLaunchRefusedError
+from phasesweep.tracking import mlflow as mlflow_worker
 from phasesweep.tracking.mlflow import (
     ObjectiveMissingError,
     OperationOutcomeUnknownError,
@@ -32,9 +33,9 @@ from phasesweep.tracking.mlflow import (
     _find,
 )
 from phasesweep.tracking.models import MlflowSettings
+from tests.conftest import ClockFactory
 from tests.tracking_helpers import (
     FakeWorkerProcess,
-    ManualClock,
     attempt_identity,
     bind_mlflow_attempt,
     delivery_record,
@@ -1148,20 +1149,6 @@ def test_trainer_run_is_never_finished_by_controller():
         _capture(client, _capture_request(binding, timeout_seconds=0, timeout_at=0))
 
 
-@pytest.fixture
-def clock(monkeypatch: pytest.MonkeyPatch) -> ManualClock:
-    """Replace the capture worker's clock without waiting for polling deadlines.
-
-    :param pytest.MonkeyPatch monkeypatch: Fixture that replaces the worker's clock.
-    :return ManualClock: Fake time and recorded poll sleeps.
-    """
-    from phasesweep.tracking import mlflow as worker
-
-    fake = ManualClock()
-    monkeypatch.setattr(worker, "time", SimpleNamespace(monotonic=fake.monotonic, sleep=fake.sleep))
-    return fake
-
-
 def _capture_request(binding, *, gates=(), timeout_seconds=120, timeout_at=100.0):
     """Build a capture of metric ``loss`` plus the given presence gates, on the fake clock."""
     return {
@@ -1209,7 +1196,8 @@ def _finished_failure(clock, *, gates=(), metrics=None, params=None, tags=None):
     return str(failure.value)
 
 
-def test_missing_metric_is_not_replaced_by_result_metric(clock):
+def test_missing_metric_is_not_replaced_by_result_metric(manual_clock: ClockFactory):
+    clock = manual_clock(mlflow_worker)
     message = _finished_failure(clock, metrics={"phasesweep.objective": 1, "accuracy": 0.9})
     assert message.startswith(
         "MLflow run finished without metric 'loss'; "
@@ -1217,7 +1205,8 @@ def test_missing_metric_is_not_replaced_by_result_metric(clock):
     )
 
 
-def test_finished_run_missing_a_param_fails_at_once(clock):
+def test_finished_run_missing_a_param_fails_at_once(manual_clock: ClockFactory):
+    clock = manual_clock(mlflow_worker)
     gate = MlflowRequiredGate(type="mlflow_required", params=["lr"])
     message = _finished_failure(clock, gates=[gate], params={"seed": "1", "batch": "8"})
     assert message == (
@@ -1225,14 +1214,16 @@ def test_finished_run_missing_a_param_fails_at_once(clock):
     )
 
 
-def test_finished_run_missing_a_tag_fails_at_once(clock):
+def test_finished_run_missing_a_tag_fails_at_once(manual_clock: ClockFactory):
+    clock = manual_clock(mlflow_worker)
     gate = MlflowRequiredGate(type="mlflow_required", tags=["dataset"])
     message = _finished_failure(clock, gates=[gate], tags={"stage": "dev"})
     available = sorted({*mlflow_run(mlflow_binding()).data.tags, "stage"})
     assert message == f"MLflow run finished without tag 'dataset'; available tag keys: {available}."
 
 
-def test_finished_run_missing_every_kind_names_each_once(clock):
+def test_finished_run_missing_every_kind_names_each_once(manual_clock: ClockFactory):
+    clock = manual_clock(mlflow_worker)
     gates = [
         MlflowRequiredGate(type="mlflow_required", params=["lr", "warmup"], tags=["dataset"]),
         MlflowRequiredGate(type="mlflow_required", params=["lr"]),
@@ -1247,7 +1238,8 @@ def test_finished_run_missing_every_kind_names_each_once(clock):
     )
 
 
-def test_finished_run_with_an_empty_metric_history_fails_at_once(clock):
+def test_finished_run_with_an_empty_metric_history_fails_at_once(manual_clock: ClockFactory):
+    clock = manual_clock(mlflow_worker)
     binding = mlflow_binding()
     client = _states_client(binding, "FINISHED")
     client.get_metric_history = lambda run_id, key: []
@@ -1257,7 +1249,8 @@ def test_finished_run_with_an_empty_metric_history_fails_at_once(clock):
     assert clock.sleeps == []
 
 
-def test_item_logged_before_finishing_is_accepted_without_polling(clock):
+def test_item_logged_before_finishing_is_accepted_without_polling(manual_clock: ClockFactory):
+    clock = manual_clock(mlflow_worker)
     binding = mlflow_binding()
     gate = MlflowRequiredGate(type="mlflow_required", params=["lr"], tags=["dataset"])
     client = _states_client(binding, "FINISHED", params={"lr": "0.1"}, tags={"dataset": "v2"})
@@ -1297,8 +1290,11 @@ def test_finished_without_a_required_metric_reaches_the_trial_as_the_extractor_e
     )
 
 
-def test_managed_missing_objective_is_a_diagnostic_without_advice(clock: ManualClock) -> None:
+def test_managed_missing_objective_is_a_diagnostic_without_advice(
+    manual_clock: ClockFactory,
+) -> None:
     """A missing managed objective names the key and the keys the run has, on one line, and carries no advice."""
+    manual_clock(mlflow_worker)
     client = _states_client(mlflow_binding(), "FINISHED", metrics={"other": 0.9})
     with pytest.raises(ObjectiveMissingError) as failure:
         _capture(client, _capture_request(mlflow_binding()))
@@ -1308,9 +1304,10 @@ def test_managed_missing_objective_is_a_diagnostic_without_advice(clock: ManualC
 
 
 def test_missing_param_in_a_managed_run_that_has_its_objective_is_a_plain_failure(
-    clock: ManualClock,
+    manual_clock: ClockFactory,
 ) -> None:
     """A managed run that logged the objective but lacks a required param is not an objective-missing case."""
+    manual_clock(mlflow_worker)
     gate = MlflowRequiredGate(type="mlflow_required", params=["lr"])
     client = _states_client(mlflow_binding(), "FINISHED", metrics={"loss": 0.1})
     with pytest.raises(ValueError, match="finished without param 'lr'") as failure:
@@ -1318,8 +1315,11 @@ def test_missing_param_in_a_managed_run_that_has_its_objective_is_a_plain_failur
     assert not isinstance(failure.value, ObjectiveMissingError)
 
 
-def test_trainer_owned_missing_objective_keeps_the_key_diagnostic(clock: ManualClock) -> None:
+def test_trainer_owned_missing_objective_keeps_the_key_diagnostic(
+    manual_clock: ClockFactory,
+) -> None:
     """A trainer-owned run is judged without managed environment advice."""
+    manual_clock(mlflow_worker)
     binding = {**mlflow_binding(), "run_mode": "trainer"}
     client = _states_client(binding, "FINISHED", metrics={"other": 0.9})
     with pytest.raises(ValueError) as failure:
@@ -1329,7 +1329,10 @@ def test_trainer_owned_missing_objective_keeps_the_key_diagnostic(clock: ManualC
     )
 
 
-def test_running_run_is_polled_until_it_finishes_and_then_judged_at_once(clock):
+def test_running_run_is_polled_until_it_finishes_and_then_judged_at_once(
+    manual_clock: ClockFactory,
+):
+    clock = manual_clock(mlflow_worker)
     binding = {**mlflow_binding(), "run_mode": "trainer"}
     accepted = _states_client(binding, "RUNNING", "RUNNING", "FINISHED")
     assert _capture(accepted, _capture_request(binding))["run_state"] == "FINISHED"
@@ -1343,7 +1346,8 @@ def test_running_run_is_polled_until_it_finishes_and_then_judged_at_once(clock):
     assert clock.sleeps == [2, 2]
 
 
-def test_running_run_times_out_at_the_deadline(clock):
+def test_running_run_times_out_at_the_deadline(manual_clock: ClockFactory):
+    clock = manual_clock(mlflow_worker)
     binding = {**mlflow_binding(), "run_mode": "trainer"}
     client = _states_client(binding, "RUNNING")
     request = _capture_request(binding, timeout_seconds=120, timeout_at=100.0)

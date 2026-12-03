@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import phasesweep.evidence.wandb as wandb_reader
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Metric
 from phasesweep.engine.errors import TrackingTargetUnavailableError
@@ -31,6 +32,8 @@ from phasesweep.evidence.history import merge_attempt_histories
 from phasesweep.evidence.mlflow import select_observation
 from phasesweep.evidence.models import MlflowExtractor, WandbExtractor, WandbSummaryRequiredGate
 from tests.conftest import (
+    ManualClock,
+    install_manual_clock,
     make_experiment,
     make_trial_context,
     phase_study,
@@ -38,7 +41,6 @@ from tests.conftest import (
     write_trainer,
 )
 from tests.tracking_helpers import (
-    ManualClock,
     attach_wandb_transport,
     serve_wandb_runs,
     switchable_wandb,
@@ -242,9 +244,7 @@ def _serve(
     :return tuple[ManualClock, list[str]]: The clock and the paths looked up.
     """
     public = pytest.importorskip("wandb.apis.public")
-    clock = ManualClock()
-    monkeypatch.setattr("phasesweep.evidence.wandb.time.monotonic", clock.monotonic)
-    monkeypatch.setattr("phasesweep.evidence.wandb.time.sleep", clock.sleep)
+    clock = install_manual_clock(monkeypatch, wandb_reader)
     paths: list[str] = []
 
     class Api:

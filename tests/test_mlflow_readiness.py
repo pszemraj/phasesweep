@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -20,8 +19,8 @@ from phasesweep.tracking.mlflow import (
     OperationUnavailableError,
 )
 from phasesweep.tracking.records import TrackingAction
+from tests.conftest import ClockFactory
 from tests.tracking_helpers import (
-    ManualClock,
     attempt_identity,
     mlflow_binder,
     mlflow_binding,
@@ -113,16 +112,18 @@ def test_a_target_that_gives_no_answer_gets_the_retry_step(
 
 @pytest.mark.parametrize(("failure", "spent"), [("timeout", 30.0), ("unknown", 10.0)])
 def test_creation_and_its_search_share_one_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, spent: float
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    manual_clock: ClockFactory,
+    failure: str,
+    spent: float,
 ) -> None:
     """An unconfirmed creation and the search for its run finish within one ``timeout_seconds``.
 
     A creation that used the whole budget leaves the intent for the next call or ``sync-tracking``
     without a search; one that failed early searches only for the time left.
     """
-    clock = ManualClock()
-    clock.now = 1000.0
-    monkeypatch.setattr(session, "time", SimpleNamespace(monotonic=clock.monotonic, time=time.time))
+    clock = manual_clock(session, now=1000.0, sleep="real")
     experiment = native_experiment(tmp_path)
     assert experiment.mlflow is not None
     experiment = experiment.model_copy(

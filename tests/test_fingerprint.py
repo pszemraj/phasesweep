@@ -9,7 +9,6 @@ import re
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
-from types import SimpleNamespace
 
 import optuna
 import pytest
@@ -77,6 +76,7 @@ from phasesweep.runtime.files import (
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     FAKE_TRAIN_METRIC,
+    ClockFactory,
     add_synthetic_trial,
     addressed_phase_study,
     copy_fake_train,
@@ -1621,6 +1621,7 @@ def test_from_phase_ignores_lower_trial_target_on_skipped_phase(tmp_path: Path) 
 def test_from_phase_preflight_consumes_run_deadline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    manual_clock: ClockFactory,
 ) -> None:
     trainer = write_constant_trainer(tmp_path)
     storage = f"journal:///{tmp_path / 'studies.journal'}"
@@ -1634,20 +1635,14 @@ def test_from_phase_preflight_consumes_run_deadline(
 
     run_module = importlib.import_module("phasesweep.engine.run")
     resume_ops = importlib.import_module("phasesweep.engine.resume")
-    clock = {"now": 100.0}
+    clock = manual_clock(run_module, resume_ops, now=100.0, sleep="noop")
     original_load_winner = resume_ops._load_winner
 
     def delayed_load_winner(*args: object, **kwargs: object) -> Winner:
         winner = original_load_winner(*args, **kwargs)
-        clock["now"] += 2.0
+        clock.now += 2.0
         return winner
 
-    monkeypatch.setattr(
-        run_module,
-        "time",
-        SimpleNamespace(monotonic=lambda: clock["now"]),
-    )
-    monkeypatch.setattr(resume_ops, "time", run_module.time)
     monkeypatch.setattr(resume_ops, "_load_winner", delayed_load_winner)
 
     with pytest.raises(TimeoutError, match="before phase 'lr' could start") as refused:
@@ -1662,12 +1657,13 @@ def test_from_phase_preflight_consumes_run_deadline(
 def test_fresh_run_preflight_consumes_run_deadline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    manual_clock: ClockFactory,
 ) -> None:
     experiment = make_experiment(workdir=tmp_path / "runs").model_copy(
         update={"timeout_seconds_per_run": 1.0}
     )
     run_module = importlib.import_module("phasesweep.engine.run")
-    clock = {"now": 100.0}
+    clock = manual_clock(run_module, now=100.0, sleep="noop")
 
     def delayed_preflight(
         _ledger: ClaimedLedger,
@@ -1677,14 +1673,9 @@ def test_fresh_run_preflight_consumes_run_deadline(
         after_run: bool = False,
     ) -> dict[str, optuna.Study]:
         del cleanup_report, from_phase, after_run
-        clock["now"] += 2.0
+        clock.now += 2.0
         return {}
 
-    monkeypatch.setattr(
-        run_module,
-        "time",
-        SimpleNamespace(monotonic=lambda: clock["now"]),
-    )
     monkeypatch.setattr("phasesweep.engine.guards._preflight_existing_studies", delayed_preflight)
 
     with pytest.raises(TimeoutError, match="before phase 'p' could start"):

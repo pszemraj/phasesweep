@@ -32,6 +32,7 @@ from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import ProcessResult
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
+    ClockFactory,
     addressed_phase_study,
     announce_start,
     bounded_metric,
@@ -40,7 +41,6 @@ from tests.conftest import (
     killed_while_training,
     make_experiment,
     make_trial_context,
-    offset_clock,
     phase_study,
     phase_trials,
     study_name,
@@ -86,7 +86,9 @@ def _sleeping_score_experiment(
     ).model_copy(update={"timeout_seconds_per_run": timeout_seconds_per_run})
 
 
-def _evidence_read_outlasts_the_deadline(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
+def _evidence_read_outlasts_the_deadline(
+    monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
+) -> list[float | None]:
     """Make the first evidence read outlast the phase deadline, without waiting it out.
 
     Before the read starts, the clock of the phase loop, the trial's extraction and the
@@ -94,14 +96,15 @@ def _evidence_read_outlasts_the_deadline(monkeypatch: pytest.MonkeyPatch) -> lis
     reader's own deadline check then refuses it. The trainer before it ran on the real clock,
     and a later run in the test gets a whole budget on the shifted one.
 
-    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the patched modules.
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the patched evidence reader.
+    :param ClockFactory manual_clock: Factory for clock shared by phase, trial and evidence reader.
     :return list[float | None]: Filled with the deadline the slowed read was given.
     """
     import phasesweep.engine.phase as phase_mod
     import phasesweep.engine.trial as trial_mod
     import phasesweep.evidence.evaluation as evaluation_mod
 
-    offset = offset_clock(monkeypatch, phase_mod, trial_mod, evaluation_mod)
+    clock = manual_clock(phase_mod, trial_mod, evaluation_mod, base="real", sleep="noop")
     real_extractor = trial_mod.run_extractor
     read_under: list[float | None] = []
 
@@ -114,7 +117,7 @@ def _evidence_read_outlasts_the_deadline(monkeypatch: pytest.MonkeyPatch) -> lis
     ) -> float:
         if not read_under:
             read_under.append(deadline)
-            offset["seconds"] = 10_000.0
+            clock.now = 10_000.0
         return real_extractor(ctx, cfg, deadline=deadline, provenance=provenance)
 
     monkeypatch.setattr(trial_mod, "run_extractor", slow_once)
@@ -448,7 +451,10 @@ def test_timeout_winner_is_not_masked_by_consecutive_failure_abort(
 @pytest.mark.parametrize("clock_elapses", [True, False])
 @pytest.mark.integration
 def test_scheduler_deadline_decides_partial_winner_versus_failure_abort(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clock_elapses: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    manual_clock: ClockFactory,
+    clock_elapses: bool,
 ) -> None:
     """Only an elapsed clock lets a failure-aborted phase publish a partial winner.
 
@@ -495,7 +501,7 @@ def test_scheduler_deadline_decides_partial_winner_versus_failure_abort(
     # Only the phase module's clock is virtualised: the real clock still bounds
     # Optuna's own timeout, GPU leases, and extraction, so no other code path
     # can attribute a deadline here.
-    offset = offset_clock(monkeypatch, phase_mod)
+    clock = manual_clock(phase_mod, base="real", sleep="noop")
     real_launch_trial = phase_mod.launch_trial
     launched_trials: list[int] = []
 
@@ -503,7 +509,7 @@ def test_scheduler_deadline_decides_partial_winner_versus_failure_abort(
         launched_trials.append(int(kwargs["trial_id"]))
         executed = real_launch_trial(**kwargs)
         if clock_elapses and kwargs["trial_id"] == 1:
-            offset["seconds"] = 10_000.0
+            clock.now = 10_000.0
         return executed
 
     monkeypatch.setattr(phase_mod, "launch_trial", launch_and_burn_the_budget)
@@ -557,7 +563,7 @@ def test_scheduler_deadline_decides_partial_winner_versus_failure_abort(
 
 @pytest.mark.integration
 def test_group_completed_after_partial_timeout_publishes_from_completing_generation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
 ) -> None:
     """A group split across generations names the generation that ran its last member.
 
@@ -588,17 +594,17 @@ def test_group_completed_after_partial_timeout_publishes_from_completing_generat
     )
     exp = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
 
-    offset = offset_clock(monkeypatch, phase_mod)
+    clock = manual_clock(phase_mod, base="real", sleep="noop")
     real_after_trial = phase_mod._after_trial
 
     def deadline_between_trials_four_and_five(
         run: phase_mod._PhaseExecution, study: optuna.Study, trial: optuna.trial.FrozenTrial
     ) -> None:
         real_after_trial(run, study, trial)
-        if trial.number == 4 and not offset["seconds"]:
+        if trial.number == 4 and not clock.now:
             # The deadline passes before Optuna creates trial 5, which is where
             # its own timeout check stops the loop.
-            offset["seconds"] = 10_000.0
+            clock.now = 10_000.0
             study.stop()
 
     monkeypatch.setattr(phase_mod, "_after_trial", deadline_between_trials_four_and_five)
@@ -627,7 +633,7 @@ def test_group_completed_after_partial_timeout_publishes_from_completing_generat
 
 @pytest.mark.integration
 def test_refused_partial_timeout_consumes_simultaneous_failure_abort(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
 ) -> None:
     """Raising the timeout must remain a valid retry after timeout wins a race."""
     import phasesweep.engine.phase as phase_mod
@@ -646,13 +652,13 @@ def test_refused_partial_timeout_consumes_simultaneous_failure_abort(
         sampler=Sampler(type="random", seed=7),
     )
 
-    offset = offset_clock(monkeypatch, phase_mod)
+    clock = manual_clock(phase_mod, base="real", sleep="noop")
     real_launch_trial = phase_mod.launch_trial
 
     def launch_and_expire(**kwargs: object) -> object:
         executed = real_launch_trial(**kwargs)
         if kwargs["trial_id"] == 1:
-            offset["seconds"] = 10_000.0
+            clock.now = 10_000.0
         return executed
 
     monkeypatch.setattr(phase_mod, "launch_trial", launch_and_expire)
@@ -665,7 +671,7 @@ def test_refused_partial_timeout_consumes_simultaneous_failure_abort(
 
     # With a fresh, larger budget the remaining attempt runs; no failure abort
     # is recorded to block it at phase startup.
-    offset["seconds"] = 0.0
+    clock.now = 0.0
     # Overwrites the failing trainer at the same path the experiment already names.
     write_constant_trainer(tmp_path)
     monkeypatch.setattr(phase_mod, "launch_trial", real_launch_trial)
@@ -815,7 +821,11 @@ def test_extraction_past_deadline_fails_the_trial(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(("read_seconds", "position"), [(1.0, 400), (60.0, None)])
 def test_slow_wandb_position_read_never_costs_an_accepted_trial(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_seconds: float, position: int | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    manual_clock: ClockFactory,
+    read_seconds: float,
+    position: int | None,
 ) -> None:
     """A W&B objective captured in time is accepted however long its history read runs.
 
@@ -826,12 +836,12 @@ def test_slow_wandb_position_read_never_costs_an_accepted_trial(
     from types import SimpleNamespace
 
     public = pytest.importorskip("wandb.apis.public")
+    from phasesweep.engine import trial as trial_ops
+    from phasesweep.evidence import evaluation
     from phasesweep.evidence import wandb as wandb_evidence
     from phasesweep.evidence.models import WandbExtractor
 
-    clock = [100.0]
-    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    clock = manual_clock(trial_ops, evaluation, wandb_evidence, now=100.0)
 
     class Run:
         state = "finished"
@@ -845,7 +855,7 @@ def test_slow_wandb_position_read_never_costs_an_accepted_trial(
             pass
 
         def history(self, keys: list[str], samples: int, pandas: bool) -> list[dict]:
-            clock[0] += read_seconds
+            clock.now += read_seconds
             return [{"_step": 1, "eval/loss": 0.2, "eval/step": 400}]
 
     monkeypatch.setattr(public, "Api", lambda **_: SimpleNamespace(run=lambda path: Run()))
@@ -863,7 +873,7 @@ def test_slow_wandb_position_read_never_costs_an_accepted_trial(
                 "status": "position",
                 "value": wandb_evidence._locate_wandb_position(**request),
             }
-        return SimpleNamespace(timed_out=clock[0] >= deadline), response, None
+        return SimpleNamespace(timed_out=clock.now >= deadline), response, None
 
     monkeypatch.setattr(wandb_evidence, "run_worker", in_process_worker)
     objective = WandbExtractor(
@@ -987,7 +997,7 @@ def test_unrelated_launch_timeout_is_not_relabelled_as_phase_deadline(
 
 @pytest.mark.integration
 def test_slow_extraction_cannot_publish_complete_past_phase_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
 ) -> None:
     """A quick trainer with slow extraction times out and publishes nothing.
 
@@ -1002,7 +1012,7 @@ def test_slow_extraction_cannot_publish_complete_past_phase_timeout(
         n_trials=1,
         timeout_seconds_per_phase=60.0,
     )
-    read_under = _evidence_read_outlasts_the_deadline(monkeypatch)
+    read_under = _evidence_read_outlasts_the_deadline(monkeypatch, manual_clock)
 
     started = time.monotonic()
     with pytest.raises(TimeoutError):
@@ -1016,7 +1026,7 @@ def test_slow_extraction_cannot_publish_complete_past_phase_timeout(
 
 @pytest.mark.integration
 def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
 ) -> None:
     """A phase deadline that cuts the evidence read of a trainer that exited 0 stops the run as a timeout with the trial pending, and the trainer never runs again."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=0)
@@ -1030,7 +1040,7 @@ def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
             search_space={"x": IntParam(type="int", low=0, high=10)},
         )
 
-    read_under = _evidence_read_outlasts_the_deadline(monkeypatch)
+    read_under = _evidence_read_outlasts_the_deadline(monkeypatch, manual_clock)
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(3.0)])
     with pytest.raises(TimeoutError, match="while reading the evidence of trial 0, which finished"):
         run_experiment(short)

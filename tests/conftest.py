@@ -19,9 +19,10 @@ import time
 import tty
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Literal, NoReturn, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Literal, NoReturn, ParamSpec, Protocol, TypeVar
 
 import optuna
 import pytest
@@ -1460,25 +1461,100 @@ def write_trial_zero_trainer(tmp_path: Path, *, otherwise: str) -> Path:
     )
 
 
-def offset_clock(monkeypatch: pytest.MonkeyPatch, *modules: ModuleType) -> dict[str, float]:
-    """Give ``modules`` one clock that runs ``offset["seconds"]`` ahead of the real one.
+class ManualClock:
+    """Control module-local monotonic time and record requested sleeps."""
 
-    Raising the offset passes a deadline those modules check without waiting for it. Every
-    other module keeps the real clock.
+    def __init__(
+        self,
+        now: float = 0.0,
+        *,
+        base: Literal["manual", "real"] = "manual",
+        sleep: Literal["advance", "noop", "real"] = "advance",
+    ) -> None:
+        """Set the clock's base and sleep behavior.
 
-    :param pytest.MonkeyPatch monkeypatch: Fixture that restores each module's ``time``.
-    :param ModuleType modules: Modules whose ``time.monotonic`` reads the shifted clock.
-    :return dict[str, float]: The offset, under ``"seconds"``, for the test to raise.
+        :param float now: Manual time or offset from the real monotonic clock.
+        :param Literal["manual", "real"] base: Source of the monotonic base.
+        :param Literal["advance", "noop", "real"] sleep: Whether sleeps advance, return immediately or wait.
+        """
+        self.now = now
+        self.sleeps: list[float] = []
+        self._base = base
+        self._sleep_mode = sleep
+        self._real_monotonic = time.monotonic
+        self._real_sleep = time.sleep
+
+    def monotonic(self) -> float:
+        """Read manual time or real time plus the mutable offset.
+
+        :return float: Monotonic time in seconds.
+        """
+        return self.now + (self._real_monotonic() if self._base == "real" else 0.0)
+
+    def sleep(self, seconds: float) -> None:
+        """Record the requested pause and apply the chosen sleep behavior.
+
+        :param float seconds: Requested pause in seconds.
+        """
+        self.sleeps.append(seconds)
+        if self._sleep_mode == "advance":
+            self.now += seconds
+        elif self._sleep_mode == "real":
+            self._real_sleep(seconds)
+
+
+def install_manual_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    *modules: ModuleType,
+    now: float = 0.0,
+    base: Literal["manual", "real"] = "manual",
+    sleep: Literal["advance", "noop", "real"] = "advance",
+) -> ManualClock:
+    """Replace named modules' time objects with one controllable clock.
+
+    :param pytest.MonkeyPatch monkeypatch: Patch scope restoring the module clocks.
+    :param ModuleType modules: Modules that share this clock.
+    :param float now: Manual time or offset from the real monotonic clock.
+    :param Literal["manual", "real"] base: Source of the monotonic base.
+    :param Literal["advance", "noop", "real"] sleep: Whether sleeps advance, return immediately or wait.
+    :return ManualClock: Mutable time and recorded sleep durations.
     """
-    offset = {"seconds": 0.0}
-    real_monotonic = time.monotonic
-    clock = SimpleNamespace(
-        monotonic=lambda: real_monotonic() + offset["seconds"],
-        sleep=lambda _seconds: None,
-    )
+    clock = ManualClock(now, base=base, sleep=sleep)
+    replacement = SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep, time=time.time)
     for module in modules:
-        monkeypatch.setattr(module, "time", clock)
-    return offset
+        monkeypatch.setattr(module, "time", replacement)
+    return clock
+
+
+class ClockFactory(Protocol):
+    """A module clock installer bound to a test's monkeypatch scope."""
+
+    def __call__(
+        self,
+        *modules: ModuleType,
+        now: float = 0.0,
+        base: Literal["manual", "real"] = "manual",
+        sleep: Literal["advance", "noop", "real"] = "advance",
+    ) -> ManualClock:
+        """Install a shared module-local clock.
+
+        :param ModuleType modules: Modules that share this clock.
+        :param float now: Manual time or real-clock offset.
+        :param Literal["manual", "real"] base: Source of the monotonic base.
+        :param Literal["advance", "noop", "real"] sleep: Sleep behavior.
+        :return ManualClock: Mutable time and recorded sleep durations.
+        """
+        ...
+
+
+@pytest.fixture
+def manual_clock(monkeypatch: pytest.MonkeyPatch) -> ClockFactory:
+    """Supply the shared clock installer in the test's patch scope.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture restoring module-local clocks.
+    :return ClockFactory: Clock installer bound to the fixture's patch scope.
+    """
+    return partial(install_manual_clock, monkeypatch)
 
 
 def announce_start(started: Path) -> str:
@@ -1520,7 +1596,7 @@ def cut_trial_at_phase_deadline(
     import phasesweep.engine.phase as phase_mod
     import phasesweep.runtime.process as process_mod
 
-    offset = offset_clock(monkeypatch, phase_mod)
+    clock = install_manual_clock(monkeypatch, phase_mod, base="real", sleep="noop")
     real_launch_trial = phase_mod.launch_trial
     cut: list[ProcessResult] = []
 
@@ -1544,7 +1620,7 @@ def cut_trial_at_phase_deadline(
             during_launch.setattr(process_mod, "_POLL_MAX_MILLISECONDS", _CUT_POLL_MILLISECONDS)
             executed = real_launch_trial(**kwargs)
         cut.append(executed.process)
-        offset["seconds"] = 10_000.0
+        clock.now = 10_000.0
         return executed
 
     monkeypatch.setattr(phase_mod, "launch_trial", launch)

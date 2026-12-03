@@ -36,6 +36,7 @@ from phasesweep.runtime.process import ProcessResult, read_attempt_lifecycle, ru
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE, StaleProcessIdentity
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from tests.conftest import (
+    ClockFactory,
     assert_descendant_dies,
     console_script,
     make_experiment,
@@ -796,14 +797,10 @@ def test_the_guarded_shutdown_window_covers_the_settle(
 
 def test_the_guarded_shutdown_window_allows_what_the_guardian_exit_wait_allows(
     monkeypatch: pytest.MonkeyPatch,
+    manual_clock: ClockFactory,
 ) -> None:
     """A guardian that never exits is waited for as long as a trial's own wait for its guardian allows, and an MCP runner's stop grace outlasts that."""
-    clock = [0.0]
-
-    def sleep(seconds: float) -> None:
-        clock[0] += seconds
-
-    monkeypatch.setattr(reaper, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    clock = manual_clock(reaper)
     monkeypatch.setattr(supervisor, "group_alive", lambda pgid: True)
     signalled: list[int] = []
     guardian = SimpleNamespace(pid=4321, poll=lambda: None, send_signal=signalled.append)
@@ -819,7 +816,7 @@ def test_the_guarded_shutdown_window_allows_what_the_guardian_exit_wait_allows(
 
     allowance = reaper.guardian_exit_timeout()
     assert (verdict, signalled, waited) == ({1234: False}, [signal.SIGTERM], [allowance])
-    assert allowance <= clock[0] < allowance + 0.5
+    assert allowance <= clock.now < allowance + 0.5
     assert allowance < RUNNER_STOP_GRACE_SECONDS
 
 

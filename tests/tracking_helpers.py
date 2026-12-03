@@ -1,4 +1,4 @@
-"""Shared polling clocks, MLflow bindings, workers and experiment setup for tracking tests."""
+"""Shared tracking fakes, bindings, workers and experiment setup."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import phasesweep.engine.cleanup as cleanup_module
 import phasesweep.engine.generation as generation_module
 import phasesweep.engine.guards as guards_module
 import phasesweep.engine.phase as phase_module
+import phasesweep.evidence.wandb as wandb_reader
 from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers
 from phasesweep.engine.paths import _experiment_dir
@@ -38,27 +39,7 @@ from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationOutcomeUnknownError, _capture
 from phasesweep.tracking.records import RunBinding, RunIdentity
-from tests.conftest import addressed_phase_study
-
-
-class ManualClock:
-    """A monotonic clock whose sleeps advance instantly and record their durations."""
-
-    def __init__(self) -> None:
-        self.now = 0.0
-        self.sleeps: list[float] = []
-
-    def monotonic(self) -> float:
-        """Return the current simulated monotonic time in seconds."""
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        """Record a requested sleep and advance time without waiting.
-
-        :param float seconds: Simulated sleep duration.
-        """
-        self.sleeps.append(seconds)
-        self.now += seconds
+from tests.conftest import ManualClock, addressed_phase_study, install_manual_clock
 
 
 def mlflow_binding():
@@ -601,9 +582,7 @@ def serve_wandb_runs(
     :return tuple[ManualClock, list[str]]: The clock and the paths looked up.
     """
     public = pytest.importorskip("wandb.apis.public")
-    clock = ManualClock()
-    monkeypatch.setattr("phasesweep.evidence.wandb.time.monotonic", clock.monotonic)
-    monkeypatch.setattr("phasesweep.evidence.wandb.time.sleep", clock.sleep)
+    clock = install_manual_clock(monkeypatch, wandb_reader)
     paths: list[str] = []
 
     class Api:
