@@ -23,34 +23,6 @@ def _in_memory_config(tmp_path: Path, name: str) -> str:
     return mcp_experiment_config_text(tmp_path, name=name, with_storage=False)
 
 
-def test_check_catalog_reports_every_entry_ok(tmp_path: Path) -> None:
-    catalog = write_mcp_config_catalog(
-        tmp_path,
-        {
-            "alpha": mcp_experiment_config_text(tmp_path, name="alpha"),
-            "beta": mcp_experiment_config_text(tmp_path, name="beta"),
-        },
-        allow={"launch": True, "cancel": True},
-    )
-    report = check_catalog(catalog)
-    assert report.ok
-    assert [entry.experiment_id for entry in report.entries] == ["alpha", "beta"]
-    assert all(entry.actions == ("launch", "cancel") for entry in report.entries)
-    assert all(entry.trainer_cwd == tmp_path.resolve() for entry in report.entries)
-    assert (tmp_path / "state" / "runs").is_dir()
-    assert (tmp_path / "state" / "logs").is_dir()
-    Registry.load(catalog)
-
-
-def test_check_catalog_read_only_entry_has_no_actions(tmp_path: Path) -> None:
-    catalog = write_mcp_config_catalog(
-        tmp_path, {"quiet": mcp_experiment_config_text(tmp_path, name="quiet")}
-    )
-    report = check_catalog(catalog)
-    assert report.ok
-    assert report.entries[0].actions == ()
-
-
 def test_check_catalog_schema_errors_name_fields_without_library_dump(tmp_path: Path) -> None:
     """Catalog schema failures expose concise field messages without raw input or help URLs."""
     catalog = tmp_path / "catalog.yaml"
@@ -354,18 +326,33 @@ def test_check_catalog_reports_state_write_probe_failure(
         check_catalog(catalog)
 
 
-def test_mcp_check_cli_exit_codes_and_table(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "actions", [(), ("launch",), ("launch", "cancel")], ids=["read-only", "launch", "launch-cancel"]
+)
+def test_mcp_check_cli_exit_codes_and_table(tmp_path: Path, actions: tuple[str, ...]) -> None:
+    """Catalog checks list permitted actions, provision state, and report a failed sibling."""
     runner = CliRunner()
+    names = ["tiny", "tiny-other"]
     good = write_mcp_config_catalog(
         tmp_path,
-        {"tiny": mcp_experiment_config_text(tmp_path, name="tiny")},
-        allow={"launch": True},
+        {name: mcp_experiment_config_text(tmp_path, name=name) for name in names},
+        allow=dict.fromkeys(actions, True) if actions else None,
         filename="good.yaml",
     )
+    if actions != ("launch",):
+        report = check_catalog(good)
+        assert report.ok
+        assert [entry.experiment_id for entry in report.entries] == names
+        assert all(entry.actions == actions for entry in report.entries)
+        assert all(entry.trainer_cwd == tmp_path.resolve() for entry in report.entries)
+        assert (tmp_path / "state" / "runs").is_dir()
+        assert (tmp_path / "state" / "logs").is_dir()
+        Registry.load(good)
+
     ok_result = invoke_cli(["mcp", "check", "--catalog", str(good)], runner=runner)
     assert "tiny" in ok_result.output
     assert "ok" in ok_result.output
-    assert "(launch)" in ok_result.output
+    assert f"({', '.join(actions) or 'read-only'})" in ok_result.output
     assert f"trainer cwd {tmp_path.resolve()}" in ok_result.output
     assert (tmp_path / "state" / "runs").is_dir()
     assert (tmp_path / "state" / "logs").is_dir()
