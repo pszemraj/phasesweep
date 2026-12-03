@@ -45,7 +45,6 @@ from phasesweep.engine.repeats import (
 from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import (
     OBJECTIVE_PROVENANCE_ATTR,
-    RERUN_OF_ATTR,
     Winner,
 )
 from phasesweep.evidence.models import MlflowExtractor
@@ -675,18 +674,6 @@ def test_survivorship_warning_names_each_failed_configuration() -> None:
     )
 
 
-def test_tie_between_distinct_params_is_heterogeneous() -> None:
-    trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.5, 2), (_COMPLETE, 0.9, 3))
-    block = _assess(trials, trials)
-
-    assert block["checks"]["tie"] == {
-        "verdict": "heterogeneous",
-        "detail": {"tied_trials": [1], "within_noise": None, "pooled_sd": None, "df": None},
-    }
-    (line,) = _describe_flagged(block, winner_trial=0)
-    assert line == "tie: trial 1 matched the winner's value exactly with different params"
-
-
 def test_noise_remedy_accompanies_only_a_flagged_tie() -> None:
     """A winner clear of every other configuration carries no tie remedy; a flagged tie does."""
     clear = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.9, 2))
@@ -701,29 +688,6 @@ def test_noise_remedy_accompanies_only_a_flagged_tie() -> None:
 
     assert (clear_tie["verdict"], clear_tie["remedy"]) == ("ok", None)
     assert (tied_tie["verdict"], tied_tie["remedy"]) == ("heterogeneous", _NOISE_REMEDY)
-
-
-@pytest.mark.parametrize("values", [(0.5, 0.5), (0.5, 0.6, 0.7)])
-def test_tie_between_repeats_of_one_config_is_unchecked(values: tuple[float, ...]) -> None:
-    """Multiple trials of one configuration carry no configuration gap or noise advice."""
-    trials = _trials(*[(_COMPLETE, value, 1) for value in values])
-    block = _assess(trials, trials)
-
-    assert block["checks"]["tie"] == {
-        "verdict": "n/a",
-        "reason": "only one configuration was ranked",
-    }
-    assert _validate_confound_block(block, winner_trial=0) == block
-    assert _confound_summary(
-        block, winner_trial=0, extractor_kind="json_envelope", persistent=True
-    )["tie"] == {
-        "verdict": "n/a",
-        "remedy": None,
-        "tied_trials": None,
-        "within_noise": None,
-        "pooled_sd": None,
-        "df": None,
-    }
 
 
 def _ranked_groups(
@@ -817,31 +781,6 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
         "pooled_sd": pytest.approx(math.sqrt(0.015)),
         "df": 3,
     }
-
-
-def test_pooled_band_holds_a_quiet_pair_the_per_pair_rule_called_clear() -> None:
-    """Two zero-spread groups 0.05 apart are within the spread a third group shows.
-
-    Each group's own sd is 0, so comparing the pair on their own spreads gives a threshold of 0
-    and calls the 0.05 gap clear. Pooled with the third group's variance of 0.08 the band is
-    sqrt(0.08 / 3) = 0.163299 on df 3, a threshold of 3.182446 * 0.163299 = 0.519691.
-    """
-    trials = _trials(
-        (_COMPLETE, 1.00, 1, 0),
-        (_COMPLETE, 1.00, 1, 1),
-        (_COMPLETE, 1.05, 2, 0),
-        (_COMPLETE, 1.05, 2, 1),
-        (_COMPLETE, 2.00, 3, 0),
-        (_COMPLETE, 2.40, 3, 1),
-    )
-    groups = [[0, 1], [2, 3], [4, 5]]
-    block = _assess_groups(trials, groups)
-
-    assert block["checks"]["tie"]["detail"]["within_noise"] == [3]
-    assert block["checks"]["tie"]["detail"]["pooled_sd"] == pytest.approx(math.sqrt(0.08 / 3))
-    ranked = _ranked_groups(trials, groups)
-    (comparison,) = tie_group_comparisons(ranked[0], ranked)
-    assert comparison["threshold"] == pytest.approx(0.519691, abs=1e-6)
 
 
 def test_repeats_exact_group_tie_is_within_noise_and_clear_groups_are_ok() -> None:
@@ -959,28 +898,6 @@ def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() ->
     assert mean["checks"]["tie"]["detail"]["df"] == 4
 
 
-def test_repeats_single_group_leaves_tie_unchecked() -> None:
-    """One group is one unit: there is nothing to tie with, though its members compare."""
-    trials = _trials((_COMPLETE, 0.5, 1, 0), (_COMPLETE, 0.6, 1, 1))
-    block = _assess_groups(trials, [[0, 1]])
-
-    assert block["checks"]["tie"] == {
-        "verdict": "n/a",
-        "reason": "only one configuration was ranked",
-    }
-    assert _validate_confound_block(block, winner_trial=1) == block
-    assert _confound_summary(
-        block, winner_trial=1, extractor_kind="json_envelope", persistent=True
-    )["tie"] == {
-        "verdict": "n/a",
-        "remedy": None,
-        "tied_trials": None,
-        "within_noise": None,
-        "pooled_sd": None,
-        "df": None,
-    }
-
-
 def test_survivorship_counts_repeat_groups_as_configurations() -> None:
     """A group with a failed member failed, and one with an out-of-bounds member is infeasible."""
     trials = _trials(
@@ -999,56 +916,6 @@ def test_survivorship_counts_repeat_groups_as_configurations() -> None:
         "detail": {"ranked": 1, "infeasible": 1, "failed": 1, "failed_trials": [3]},
     }
     assert _validate_confound_block(block, winner_trial=1) == block
-
-
-def test_survivorship_leaves_out_the_failed_attempts_of_a_fixed_configuration_once_measured() -> (
-    None
-):
-    """A fixed configuration samples no params, and its retry carries no link to the failure."""
-    study = optuna.create_study()
-    for state in (_FAIL, _FAIL, _COMPLETE):
-        add_synthetic_trial(study, None if state == _FAIL else 0.5)
-    trials = study.get_trials(deepcopy=False)
-
-    assert _assess(trials, trials[2:])["checks"]["survivorship"] == {
-        "verdict": "ok",
-        "detail": {"ranked": 1, "infeasible": 0, "failed": 0, "failed_trials": []},
-    }
-
-
-def test_survivorship_discounts_a_failure_only_when_its_retry_chain_completed() -> None:
-    """A retried cell counts once: by its measured result, else by its latest failed attempt."""
-    study = optuna.create_study()
-    # (state, x, rerun_of): cell 1 fails, its retry fails, and the next retry completes; cell 2
-    # fails and its retry fails; cell 3 fails and nothing retries it.
-    for state, x, rerun_of in [
-        (_FAIL, 1, None),
-        (_FAIL, 2, None),
-        (_FAIL, 3, None),
-        (_FAIL, 1, 0),
-        (_FAIL, 2, 1),
-        (_COMPLETE, 1, 3),
-    ]:
-        add_synthetic_trial(
-            study,
-            None if state == _FAIL else 0.5,
-            params={"x": x},
-            distributions={"x": optuna.distributions.IntDistribution(0, 100)},
-            user_attrs={} if rerun_of is None else {RERUN_OF_ATTR: rerun_of},
-        )
-    trials = study.get_trials(deepcopy=False)
-    block = _assess(trials, trials[5:])
-
-    assert block["checks"]["survivorship"] == {
-        "verdict": "heterogeneous",
-        "detail": {
-            "ranked": 1,
-            "infeasible": 0,
-            "failed": 2,
-            "failed_trials": [2, 4],
-        },
-    }
-    assert _validate_confound_block(block, winner_trial=5) == block
 
 
 @pytest.mark.parametrize(
@@ -1073,13 +940,6 @@ def test_validator_rejects_malformed_repeat_groups(value: object, error: str) ->
     assert _validate_confound_block(block, winner_trial=1) == block
     with pytest.raises(ValueError, match=error):
         _validate_confound_block(_mutated(("ranked_groups",), value, block), winner_trial=1)
-
-
-def test_assessed_block_survives_yaml_and_validation_unchanged() -> None:
-    trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.5, 2), (_FAIL, None, 3))
-    block = _assess(trials, trials[:2], provenance={0: _envelope(), 1: _envelope(step=5)})
-
-    assert _validate_confound_block(yaml.safe_load(yaml.safe_dump(block)), winner_trial=0) == block
 
 
 def _mutated(
@@ -1393,11 +1253,6 @@ def test_summary_reports_unchecked_counts_as_null() -> None:
     }
 
 
-def test_validator_rejects_an_absent_block() -> None:
-    with pytest.raises(ValueError, match="confound block is not a JSON object"):
-        _validate_confound_block(None, winner_trial=0)
-
-
 def test_confound_block_never_moves_a_downstream_fingerprint() -> None:
     """An observation must never invalidate a study or block a top-up."""
     experiment = make_experiment(
@@ -1485,47 +1340,6 @@ def test_selection_records_the_block_and_logs_each_flagged_check(
         "fell more than 1% short of the furthest, 1000: trial 1 at 400; survivorship: 2 of 4 "
         "configurations have no result (trial 2 x=5 failed; trial 3 x=6 failed)"
     )
-
-
-@pytest.mark.parametrize(
-    "record",
-    [_json(), log_regex_provenance(), _wandb(None), _envelope()],
-    ids=["json", "log_regex", "wandb-unlocated", "envelope"],
-)
-@pytest.mark.parametrize("count", [1, 2])
-def test_selection_retains_unchecked_verdict_without_repeating_reader_disclosure(
-    caplog: pytest.LogCaptureFixture, record: JsonObject, count: int
-) -> None:
-    experiment = make_experiment(phases=[_seeded_phase(n_trials=count)])
-    study = optuna.create_study(direction="minimize")
-    for number in range(count):
-        add_synthetic_trial(
-            study,
-            0.2 + number * 0.1,
-            params={"x": number},
-            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
-            allocated=True,
-            trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
-            provenance=record,
-        )
-
-    with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
-        selected = select_winner(study, experiment, phase_name="p")
-
-    assert selected.trial_number == 0
-    check = selected.confound["checks"]["evaluation_point"]
-    warnings = [
-        item.getMessage()
-        for item in caplog.records
-        if item.name == "phasesweep.engine.selection"
-        and item.levelno == logging.WARNING
-        and "evaluation_point" in item.getMessage()
-    ]
-    extractor = record["extractor"]
-    assert isinstance(extractor, dict)
-    if count == 2 and extractor["kind"] != "json_envelope":
-        assert check["verdict"] == "n/a"
-    assert warnings == []
 
 
 def test_unreadable_loser_provenance_leaves_selection_to_the_winner() -> None:

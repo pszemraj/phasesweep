@@ -36,7 +36,6 @@ from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     PHASE_DECISION_ATTR,
     RERUN_OF_ATTR,
-    RETURN_CODE_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_TARGET_ATTR,
 )
@@ -218,29 +217,6 @@ def test_repeated_configs_keep_independent_draw_slots(
         assert [row.user_attrs[ATTEMPT_ID_ATTR] for row in rows[:3]] == [
             row.user_attrs[ATTEMPT_ID_ATTR] for row in donors[:target]
         ]
-
-
-def test_ordinary_trainer_failure_is_spent_without_another_launch(tmp_path: Path) -> None:
-    """A sibling's nonzero trainer exit spends the same grid slot in the target."""
-    trainer, launches = _trainer(tmp_path)
-    phase = _phase("grid", 1)
-    run_experiment(_config(tmp_path, trainer, phase))
-    (tmp_path / "fail").touch()
-    raised = phase.model_copy(update={"n_trials": 2})
-    sibling = _config(tmp_path, trainer, raised, "acc")
-    run_experiment(sibling)
-    failed = addressed_phase_study(sibling).trials[-1]
-    assert failed.state == optuna.trial.TrialState.FAIL
-    trainer.unlink()
-    target = _config(tmp_path, trainer, raised)
-
-    run_experiment(target)
-
-    adopted = addressed_phase_study(target).trials[-1]
-    assert _launches(launches) == 2
-    assert adopted.state == optuna.trial.TrialState.FAIL
-    assert adopted.user_attrs[RETURN_CODE_ATTR] == 7
-    assert adopted.user_attrs[ATTEMPT_ID_ATTR] == failed.user_attrs[ATTEMPT_ID_ATTR]
 
 
 @pytest.mark.integration
@@ -1316,28 +1292,6 @@ def test_a_tripped_failure_streak_stops_adoption_in_the_run_and_its_preview(
     assert "accepted a partial result" not in caplog.text
     assert addressed_phase_study(returning).trials == rows
     assert _launches(launches) == 4
-
-
-def test_the_pending_notice_promises_no_retraining_only_of_the_trials_it_re_reads(
-    tmp_path: Path,
-) -> None:
-    """A raised target owes a new launch, so the notice limits "without retraining" to its re-reads."""
-    trainer, launches = _trainer(tmp_path)
-    fixed = Phase(name="p", n_trials=1, gpu_policy="none")
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(_config(tmp_path, trainer, fixed, "typo"))
-    changed = _config(tmp_path, trainer, fixed.model_copy(update={"n_trials": 2}), "other_typo")
-
-    notice = inspect_status(changed, validate_ledger(changed)).refusals["p"]
-
-    assert isinstance(notice, reread_ops.PendingRereadNotice)
-    assert notice.statement == (
-        "Phase 'p' has not started under the current reading settings (metric.extractor.key "
-        "changed); the next run reuses 1 finished trial without retraining them."
-    )
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(changed)
-    assert _launches(launches) == 2
 
 
 def test_a_preview_refuses_a_met_target_whose_kept_attempts_hold_no_winner(

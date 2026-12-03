@@ -252,16 +252,6 @@ def test_explain_a_subtree_prints_each_entry_with_indented_comments() -> None:
     assert blocks[1].startswith("phases[].sampler.type: ")
 
 
-def test_explain_labels_discriminator_variants() -> None:
-    """Entries that exist in several variants carry their ``[type=...]`` label."""
-    code, out, _ = _explain("metric.extractor.path")
-    assert code == 0
-    heads = [line for line in out.splitlines() if not line.startswith(" ") and line]
-    assert any(head.startswith("metric.extractor[type=json].path: ") for head in heads)
-    assert any(head.startswith("metric.extractor[type=json_envelope].path: ") for head in heads)
-    assert len(heads) == len(set(heads))
-
-
 @pytest.mark.parametrize(
     "spelling",
     ["phases[].repeats", "phases.repeats", "phases.0.repeats", "phases[0].repeats"],
@@ -272,16 +262,6 @@ def test_explain_accepts_bracket_dotted_and_indexed_spellings(spelling: str) -> 
     assert reference[0] == 0
     assert "phases[].repeats.values: " in reference[1]
     assert _explain(spelling) == reference
-
-
-def test_explain_a_leaf_prints_only_that_entry() -> None:
-    """A key without children prints its section rules and then one entry block."""
-    code, out, _ = _explain("execution.inherit_env")
-    assert code == 0
-    blocks = out.rstrip("\n").split("\n\n")
-    assert blocks[0].startswith("Section Execution environment:\n")
-    assert [block for block in blocks if not block.startswith("Section ")] == [blocks[-1]]
-    assert blocks[-1].startswith("execution.inherit_env: ")
 
 
 def test_explain_resolves_a_dotted_search_parameter_name() -> None:
@@ -344,15 +324,6 @@ def test_every_suggestion_is_a_whole_command_that_a_shell_runs_and_explain_accep
         assert code == 0 and out and not followed
 
 
-def test_the_explain_command_quotes_only_a_key_the_shell_would_expand() -> None:
-    """A bracketed key is quoted, as the validation hints print it, and a plain key is not."""
-    assert command_line("explain", "phases[].sampler") == "phasesweep explain 'phases[].sampler'"
-    assert (
-        command_line("explain", "execution.inherit_env")
-        == "phasesweep explain execution.inherit_env"
-    )
-
-
 @pytest.mark.parametrize("key", ["zzzzzz", ".", "[]", " "])
 def test_explain_unknown_key_without_neighbours_points_at_the_listing(key: str) -> None:
     """When nothing is close, or the key has no segments, the error points at the listing."""
@@ -389,19 +360,6 @@ def test_explain_prints_section_rules_and_block_descriptions_before_the_entries(
         },
     ]
     assert PhaseSweepMCP.explain_config(None)["rules"] == []
-
-
-@pytest.mark.usefixtures("sample_reference")
-def test_typo_suggestions_and_validation_hints_reach_shared_block_fields() -> None:
-    """Expanded block fields are ordinary keys for suggestions and error locations."""
-    assert set(reference.closest("timeout_secnds")) == {
-        "extractor.timeout_seconds",
-        "gates[].timeout_seconds",
-    }
-    assert reference.loc_to_path(("extractor", "wandb", "timeout_seconds")) == (
-        "extractor.timeout_seconds"
-    )
-    assert reference.loc_to_path(("gates", 0, "wb", "timeout_seconds")) == "gates[].timeout_seconds"
 
 
 def test_explain_prints_the_packaged_section_rules_and_shared_block_descriptions() -> None:

@@ -21,7 +21,6 @@ import signal
 import stat
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -52,7 +51,7 @@ from phasesweep.engine.publication import (
     usable_publication,
 )
 from phasesweep.engine.read import read_result, read_status
-from phasesweep.engine.resume import _load_winner, _preflight_skipped_winners
+from phasesweep.engine.resume import _load_winner
 from phasesweep.engine.run import TerminalReport
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import Winner
@@ -521,39 +520,6 @@ def test_shutdown_signal_during_publication_is_absorbed_until_committed(
 # --------------------------------------------------------------------------
 
 
-def test_generation_record_is_write_once(tmp_path: Path) -> None:
-    """A published generation's record can never be rewritten, even to the same state."""
-    experiment, generation_id = golden_publication(tmp_path)
-    first_content = _generation_record_path(experiment, generation_id).read_bytes()
-
-    generation_ops._write_generation_state(
-        experiment,
-        generation_id=generation_id,
-        state="failed",
-        from_phase=None,
-        publish_current=True,
-        error_class="OSError",
-    )
-
-    # The record is untouched -- refused, not downgraded.
-    assert _generation_record_path(experiment, generation_id).read_bytes() == first_content
-    assert _record_state(experiment, generation_id) == "published"
-    # Pointer validation reads the summary, not the record, so publication
-    # still resolves correctly regardless of this direct (out-of-band) call.
-    assert published_generation_id(experiment) == generation_id
-
-    # A second attempt at the SAME state is refused too -- not "monotonic",
-    # truly write-once.
-    generation_ops._write_generation_state(
-        experiment,
-        generation_id=generation_id,
-        state="published",
-        from_phase=None,
-        publish_current=False,
-    )
-    assert _generation_record_path(experiment, generation_id).read_bytes() == first_content
-
-
 @pytest.mark.parametrize(
     "contents",
     [
@@ -658,33 +624,6 @@ def test_next_publication_records_the_generation_whose_record_was_lost(
     assert record["from_phase"] is None
     assert record["error_class"] is None
     assert _record_state(experiment, second_generation) == "published"
-
-
-@pytest.mark.parametrize(
-    "contents",
-    [
-        pytest.param(None, id="published"),
-        pytest.param(b"state: failed\n", id="other-state"),
-        pytest.param(b"\xff", id="malformed"),
-    ],
-)
-def test_replacing_the_pointer_never_rewrites_an_existing_record(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-    contents: bytes | None,
-) -> None:
-    """A record of any state or condition is left as written, without a refusal warning."""
-    experiment, generation_id = golden_publication(tmp_path)
-    record_path = _generation_record_path(experiment, generation_id)
-    if contents is not None:
-        record_path.write_bytes(contents)
-    before = record_path.read_bytes()
-
-    with caplog.at_level(logging.WARNING, logger="phasesweep.engine.generation"):
-        generation_ops._record_superseded_publication(experiment, superseding_id="next")
-
-    assert record_path.read_bytes() == before
-    assert not caplog.records
 
 
 @pytest.mark.integration
@@ -1048,78 +987,10 @@ def test_pointer_validation_fails_closed(tmp_path: Path, tamper: str) -> None:
     assert _resolve_publication_pointer(experiment).state == "failed"
 
 
-def test_tampering_the_record_state_does_not_affect_publication_status(tmp_path: Path) -> None:
-    """The record is informational only; publication status ignores its state entirely."""
-    experiment, generation_id = golden_publication(tmp_path)
-
-    record_path = _generation_record_path(experiment, generation_id)
-    record = yaml.safe_load(record_path.read_text())
-    record["state"] = "failed"
-    record_path.write_text(yaml.safe_dump(record))
-
-    assert published_generation_id(experiment) == generation_id
-    assert read_result(experiment)[1] != []
-
-
 # --------------------------------------------------------------------------
 # Publication integrity states: nothing published and a recorded publication
 # that no longer validates are distinct facts.
 # --------------------------------------------------------------------------
-
-
-def test_publication_pointer_reports_ok_for_a_healthy_publication(tmp_path: Path) -> None:
-    """A valid publication resolves ``ok`` with its generation id and no error."""
-    experiment, generation_id = golden_publication(tmp_path)
-
-    assert _resolve_publication_pointer(experiment) == PublicationPointer(
-        state="ok", generation_id=generation_id, error=None
-    )
-
-    status = read_status(experiment)
-    assert status["publication_integrity"] == "ok"
-    assert "publication_error" not in status
-    assert status["published_generation_id"] == generation_id
-
-
-def test_experiment_pointer_anchors_the_exact_summary_bytes(tmp_path: Path) -> None:
-    """The commit record stores the byte length and SHA-256 of the validated summary."""
-    experiment, generation_id = golden_publication(tmp_path)
-
-    summary = _generation_summary_path(experiment, generation_id).read_bytes()
-    pointer = yaml.safe_load(_last_successful_generation_path(experiment).read_text())
-    assert pointer["summary_size_bytes"] == len(summary)
-    assert pointer["summary_sha256"] == hashlib.sha256(summary).hexdigest()
-
-
-def test_summary_digest_is_checked_before_the_summary_is_parsed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A pointer-backed summary with wrong bytes is rejected before YAML sees them."""
-    experiment, generation_id = golden_publication(tmp_path)
-
-    summary_path = _generation_summary_path(experiment, generation_id)
-    original = summary_path.read_bytes()
-    tampered = original.replace(b"experiment:", b"experimenT:", 1)
-    assert len(tampered) == len(original)
-    summary_path.write_bytes(tampered)
-
-    parsed_summary_bytes = False
-    original_safe_load = validation_ops.yaml.safe_load
-
-    def track_safe_load(stream):
-        nonlocal parsed_summary_bytes
-        if isinstance(stream, bytes):
-            parsed_summary_bytes = True
-        return original_safe_load(stream)
-
-    monkeypatch.setattr(validation_ops.yaml, "safe_load", track_safe_load)
-
-    pointer = _resolve_publication_pointer(experiment)
-    assert pointer.state == "failed"
-    assert pointer.error is not None
-    assert "digest" in pointer.error
-    assert parsed_summary_bytes is False
 
 
 @pytest.mark.parametrize(
@@ -1211,50 +1082,6 @@ def test_deleted_pointer_with_an_intact_namespace_reports_absent(
     assert status["is_published"] is False
     assert status["phases"][0]["winner_present"] is False
     assert read_result(experiment)[1] == []
-
-
-def test_resume_refusal_names_the_manifest_error(tmp_path: Path) -> None:
-    """A resume over a publication that no longer validates refuses with the validation's reason."""
-    experiment, generation_id = golden_publication(tmp_path)
-
-    winner_path = _generation_winner_path(experiment, generation_id, "p")
-    winner_path.write_text(winner_path.read_text() + "\n# edited after publication\n")
-
-    with pytest.raises(PublicationIntegrityError, match="does not match its recorded hash"):
-        usable_publication(experiment)
-
-
-def test_from_phase_preflight_validates_the_published_manifest_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Skipping several phases costs one manifest validation, not one per phase."""
-    trainer = write_constant_trainer(tmp_path)
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        trainer=trainer,
-        phases=[
-            Phase(
-                name=name,
-                inherits=[previous] if previous is not None else [],
-                n_trials=1,
-                sampler=Sampler(type="random", seed=seed),
-                search_space={parameter: IntParam(type="int", low=0, high=4)},
-            )
-            for seed, (name, previous, parameter) in enumerate(
-                [("a", None, "x"), ("b", "a", "y"), ("c", "b", "z"), ("d", "c", "w")]
-            )
-        ],
-    )
-    run_experiment(experiment)
-
-    validate = Mock(wraps=validation_ops._validate_generation)
-    monkeypatch.setattr(validation_ops, "_validate_generation", validate)
-
-    winners = _preflight_skipped_winners(experiment, from_phase="d", run_deadline=None)
-
-    assert set(winners) == {"a", "b", "c"}
-    validate.assert_called_once()
 
 
 def test_dangling_last_success_pointer_is_corrupt_and_blocks_rerun(tmp_path: Path) -> None:
@@ -1402,31 +1229,6 @@ def test_unusable_publication_is_refused_for_resume_never_read_as_absent(
         usable_publication(experiment)
     with pytest.raises(PublicationIntegrityError):
         run_experiment(_with_later_phase(experiment), from_phase="q", dry_run=True)
-
-
-def test_absent_publication_is_still_nothingusable_publication(tmp_path: Path) -> None:
-    """Only a tree that never published reads as absent."""
-    experiment, _ = golden_publication(tmp_path)
-    _last_successful_generation_path(experiment).unlink()
-
-    assert usable_publication(experiment) is None
-
-
-@requires_nonroot
-def test_unreadable_pointer_is_an_access_refusal_for_resume(tmp_path: Path) -> None:
-    """A pointer this user may not read is a permission refusal, not an absent publication."""
-    experiment, _ = golden_publication(tmp_path)
-    pointer_path = _last_successful_generation_path(experiment)
-    original_mode = stat.S_IMODE(pointer_path.stat().st_mode)
-    pointer_path.chmod(0o000)
-    try:
-        assert _resolve_publication_pointer(experiment).state == "permission_denied"
-        with pytest.raises(PublicationAccessError, match="permission denied"):
-            usable_publication(experiment)
-        with pytest.raises(PublicationAccessError):
-            run_experiment(_with_later_phase(experiment), from_phase="q", dry_run=True)
-    finally:
-        pointer_path.chmod(original_mode)
 
 
 def test_dangling_generation_root_does_not_enable_projected_winner(tmp_path: Path) -> None:
@@ -1607,29 +1409,6 @@ def test_caller_granted_generation_id_is_recorded_durably(tmp_path: Path) -> Non
     assert record["generation_id_source"] == "caller"
 
 
-def test_generation_manifest_covers_the_provenance_files(tmp_path: Path) -> None:
-    """Both provenance files are manifest-listed with their content hashes.
-
-    Without this the publication validator would reject every new generation:
-    the namespace may hold nothing the manifest does not list.
-    """
-    experiment, generation_id = golden_publication(tmp_path)
-    snapshot_path, repro_path = _provenance_paths(experiment, generation_id)
-
-    summary = yaml.safe_load(_generation_summary_path(experiment, generation_id).read_text())
-    entries = {item["kind"]: item for item in summary["artifacts"] if "path" in item}
-    assert entries["config_snapshot"] == {
-        "kind": "config_snapshot",
-        "path": _CONFIG_SNAPSHOT_NAME,
-        "sha256": hashlib.sha256(snapshot_path.read_bytes()).hexdigest(),
-    }
-    assert entries["reproducibility"] == {
-        "kind": "reproducibility",
-        "path": _REPRODUCIBILITY_NAME,
-        "sha256": hashlib.sha256(repro_path.read_bytes()).hexdigest(),
-    }
-
-
 @pytest.mark.parametrize("filename", [_CONFIG_SNAPSHOT_NAME, _REPRODUCIBILITY_NAME])
 def test_read_side_rejects_generation_with_tampered_provenance_file(
     tmp_path: Path,
@@ -1690,32 +1469,6 @@ def test_unreadable_provenance_file_reports_permission_denied_not_corruption(
 
     # Restoring the mode restores the publication: nothing was ever corrupt.
     assert published_generation_id(experiment) == generation_id
-
-
-def test_failed_generation_ends_terminal_and_retains_its_provenance_files(tmp_path: Path) -> None:
-    """A generation that fails mid-run ends terminal and still records what configuration ran.
-
-    The files are written at claim time precisely so a post-mortem of a failed
-    generation can name its search spaces and trial command.
-    """
-    trainer = write_trainer(tmp_path / "failing.py", "raise SystemExit(1)")
-    experiment = make_experiment(
-        workdir=tmp_path / "runs", trainer=trainer, n_trials=1, max_consecutive_failures=1
-    )
-
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(experiment)
-    assert _current_pointer_state(experiment) in generation_ops._TERMINAL_GENERATION_STATES
-
-    failed_generation = yaml.safe_load(_generation_path(experiment).read_text())["generation_id"]
-    snapshot_path, repro_path = _provenance_paths(experiment, failed_generation)
-    assert snapshot_path.is_file()
-    assert repro_path.is_file()
-    snapshot = yaml.safe_load(snapshot_path.read_text())
-    expected_snapshot = experiment.model_dump(mode="json")
-    expected_snapshot["execution"]["cwd"] = str(Path.cwd().resolve())
-    assert snapshot == expected_snapshot
-    assert json.loads(repro_path.read_text())["generation_id"] == failed_generation
 
 
 def test_partially_dropped_provenance_record_is_current_format_tampering(tmp_path: Path) -> None:

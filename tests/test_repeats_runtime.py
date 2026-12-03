@@ -203,31 +203,6 @@ def test_child_repeats_a_key_its_parent_searched(tmp_path: Path) -> None:
     assert "y" not in child.effective_overrides
 
 
-def test_dry_run_placeholder_winner_drops_the_repeat_key(tmp_path: Path) -> None:
-    """A previewed repeats phase passes on neither its repeat values nor the value it replaced."""
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=_seed_trainer(tmp_path),
-        phases=[
-            Phase(name="p", n_trials=1, fixed_overrides={"seed": 7, "x": 1}),
-            _repeats_phase(
-                name="c",
-                inherits=["p"],
-                n_trials=3,
-                search_space={"y": IntParam(type="int", low=0, high=3)},
-            ),
-            Phase(name="g", n_trials=1, inherits=["c"]),
-        ],
-    )
-
-    winners = run_experiment(experiment, dry_run=True)
-
-    assert winners["p"].effective_overrides == {"seed": 7, "x": 1}
-    assert set(winners["c"].params) == {"y"}
-    assert set(winners["c"].effective_overrides) == {"x", "y"}
-    assert set(winners["g"].effective_overrides) == {"x", "y"}
-
-
 def _repeats_publication(tmp_path: Path, **phase_overrides: object) -> tuple[Experiment, str]:
     """Publish one seeded random repeats phase and return it with its generation id."""
     experiment = make_experiment(

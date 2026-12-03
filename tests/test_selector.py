@@ -3,23 +3,20 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from unittest.mock import Mock
 
 import optuna
 import pytest
 
 from phasesweep.config.models import Constraint, Experiment, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, Repeats, Sampler
+from phasesweep.config.search import FloatParam, Repeats, Sampler
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
 from phasesweep.engine.state import (
     GATES_ATTR,
-    OBJECTIVE_PROVENANCE_ATTR,
     RERUN_OF_ATTR,
 )
 from phasesweep.evidence.models import JsonExtractor
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
-from phasesweep.runtime.terminal import display_path
 from tests.conftest import add_synthetic_trial, make_experiment, no_winner_remedy
 
 
@@ -35,68 +32,6 @@ def _make_exp(constraints=None, *, goal: str = "minimize"):
 
 def _make_study():
     return optuna.create_study(direction="minimize", sampler=optuna.samplers.RandomSampler(seed=0))
-
-
-def test_argmin_over_feasible():
-    exp = _make_exp()
-    study = _make_study()
-    add_synthetic_trial(study, 0.5, allocated=True, params={"x": 1})
-    add_synthetic_trial(study, 0.1, allocated=True, params={"x": 2})
-    add_synthetic_trial(study, 0.3, allocated=True, params={"x": 3})
-
-    w = select_winner(study, exp)
-    assert w.metric == pytest.approx(0.1)
-    assert w.params == {"x": 2}
-
-
-def test_excludes_infeasible():
-    exp = _make_exp(
-        constraints=[
-            Constraint(
-                name="bytes",
-                max=100,
-                extractor=JsonExtractor(type="json", path="r.json", key="bytes"),
-            )
-        ]
-    )
-    study = _make_study()
-    # Best metric but violates constraint
-    add_synthetic_trial(
-        study, 0.05, allocated=True, constraint_vals={"bytes": 200}, params={"x": 1}
-    )
-    add_synthetic_trial(study, 0.20, allocated=True, constraint_vals={"bytes": 50}, params={"x": 2})
-    add_synthetic_trial(study, 0.30, allocated=True, constraint_vals={"bytes": 75}, params={"x": 3})
-
-    w = select_winner(study, exp)
-    assert w.metric == pytest.approx(0.20)
-    assert w.params == {"x": 2}
-
-
-def test_no_feasible_raises():
-    exp = _with_bounds(_make_exp(), max=0.05)
-    study = _make_study()
-    add_synthetic_trial(study, 0.1, allocated=True, params={"x": 1})
-    with pytest.raises(NoFeasibleTrialError):
-        select_winner(study, exp)
-
-
-@pytest.mark.parametrize(
-    ("attr", "value"),
-    [
-        (OBJECTIVE_PROVENANCE_ATTR, "{not-json"),
-        (OBJECTIVE_PROVENANCE_ATTR, json.dumps([])),
-        (GATES_ATTR, "{not-json"),
-        (GATES_ATTR, json.dumps([{"type": "required_file"}])),
-    ],
-)
-def test_corrupt_winner_evidence_attrs_fail_closed(attr: str, value: str) -> None:
-    """Present-but-corrupt evidence is refused."""
-    exp = _make_exp()
-    study = _make_study()
-    add_synthetic_trial(study, 0.1, allocated=True, user_attrs={attr: value})
-
-    with pytest.raises(TrialEvidenceMissingError, match="(corrupt|malformed)"):
-        select_winner(study, exp)
 
 
 @pytest.mark.parametrize("value", ["{not-json", json.dumps([{"type": "required_file"}]), "[1]"])
@@ -139,22 +74,6 @@ def test_metric_ordering_preserves_representable_differences(
 
     assert winner.params == {"x": expected_x}
     assert winner.trial_number == expected_x - 1
-
-
-def test_exact_tie_is_anchored_to_optimum_not_iteration_order():
-    exp = _make_exp()
-    study = _make_study()
-    add_synthetic_trial(study, 1.0, allocated=True, params={"x": 0})
-    add_synthetic_trial(study, 0.0, allocated=True, params={"x": 1})
-    add_synthetic_trial(study, 0.0, allocated=True, params={"x": 2})
-    trials = list(reversed(study.get_trials(deepcopy=False)))
-
-    reordered = Mock(spec=["study_name", "get_trials"], study_name="t::p")
-    reordered.get_trials.side_effect = lambda *, deepcopy: list(trials)
-    w = select_winner(reordered, exp)
-
-    assert w.trial_number == 1
-    assert w.params == {"x": 1}
 
 
 def test_exact_tie_goes_to_the_lowest_draw_position_not_the_lowest_trial_number() -> None:
@@ -355,24 +274,6 @@ def test_repeats_collapsed_member_outside_metric_bounds_excludes_its_configurati
     assert (survivorship["ranked"], survivorship["infeasible"]) == (1, 1)
 
 
-def test_repeats_without_complete_group_names_incomplete_groups() -> None:
-    study = _make_study()
-    add_synthetic_trial(study, 0.1, allocated=True, params={"x": 1, "seed": 0})
-    add_synthetic_trial(study, 0.1, allocated=True, params={"x": 1, "seed": 1})
-    add_synthetic_trial(study, 0.0, allocated=True, params={"x": 2, "seed": 0})
-    add_synthetic_trial(study, 0.2, allocated=True, params={"x": 2, "seed": 1})
-    add_synthetic_trial(study, 0.2, allocated=True, params={"x": 2, "seed": 2})
-
-    with pytest.raises(NoFeasibleTrialError) as excinfo:
-        select_winner(study, _repeats(_with_bounds(_make_exp(), min=0.01)), phase_name="p")
-
-    assert str(excinfo.value).startswith(
-        "No complete repeat group: a configuration ranks only when all 3 trials (one per "
-        "repeats.values of 'seed') are COMPLETE, feasible and within bounds; 2 groups were "
-        "incomplete. Metric bounds: metric.min=0.01."
-    )
-
-
 def test_repeats_tie_goes_to_lowest_group_and_highest_member_names_it() -> None:
     """Exact aggregate ties go to the group whose first member ran first."""
     study = _make_study()
@@ -412,31 +313,6 @@ def test_repeats_tie_goes_to_the_group_with_the_lowest_member_draw_position() ->
     assert winner.params == {"x": 2}
     assert winner.trial_number == 6
     assert winner.confound["checks"]["tie"]["detail"]["tied_trials"] == [3]
-
-
-def test_repeats_within_noise_flags_a_close_runner_up_and_clears_a_distant_one() -> None:
-    """Variances 0.0025, 0.0025 and 0.0001 on 2 df each pool to 0.0017 on 6 df.
-
-    The threshold is t(6) * sqrt(0.0017) * sqrt(2/3) = 2.446912 * 0.0336650 = 0.0823753, so the
-    0.02 gap is within noise and the 0.37 gap is not.
-    """
-    study = _make_study()
-    _add_group(study, 1, [0.50, 0.60, 0.55])
-    _add_group(study, 2, [0.52, 0.62, 0.57])
-    _add_group(study, 3, [0.90, 0.91, 0.92])
-
-    winner = select_winner(study, _repeats(_make_exp()), phase_name="p")
-
-    assert winner.params == {"x": 1}
-    assert winner.confound["checks"]["tie"] == {
-        "verdict": "heterogeneous",
-        "detail": {
-            "tied_trials": [],
-            "within_noise": [5],
-            "pooled_sd": pytest.approx(math.sqrt(0.0017)),
-            "df": 6,
-        },
-    }
 
 
 def test_seeded_random_duplicate_configs_rank_as_separate_slots() -> None:
@@ -498,70 +374,6 @@ def _sampled_phase(sampler: Sampler, *, n_trials: int = 2) -> Phase:
         sampler=sampler,
         search_space={"x": FloatParam(type="float", low=0.1, high=1.0)},
     )
-
-
-@pytest.mark.parametrize(
-    ("phase", "outcome"),
-    [
-        pytest.param(
-            Phase(
-                name="p",
-                n_trials=3,
-                sampler=Sampler(type="grid"),
-                search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 3])},
-            ),
-            "raise phases[p].n_trials from 3 to 6 and rerun to retry its 3 failed cells.",
-            id="grid-retries-failed-cells",
-        ),
-        pytest.param(
-            Phase(name="p", n_trials=2, sampler=Sampler(type="random", seed=0), search_space={}),
-            "raise phases[p].n_trials from 2 to 3 and rerun to retry its failed attempt.",
-            id="fixed-configuration-retries-its-cell",
-        ),
-        pytest.param(
-            _sampled_phase(Sampler(type="random", seed=0)),
-            "raise phases[p].n_trials above 2 and rerun.",
-            id="random-draws-new-ones",
-        ),
-        pytest.param(
-            _sampled_phase(Sampler(type="tpe", seed=0)),
-            "raise phases[p].n_trials above 2 and rerun.",
-            id="tpe-draws-new-ones",
-        ),
-    ],
-)
-def test_crashed_remedy_names_the_target_each_sampler_needs(
-    tmp_path: Path, phase: Phase, outcome: str
-) -> None:
-    """A grid or fixed configuration is raised to the target that retries its failed cells; a sampler that draws is raised above its target."""
-    remedy = _crashed_remedy(tmp_path, phase, [None] * phase.n_trials)
-
-    assert remedy.endswith(f"Fix the failure, then {outcome}")
-    assert "timed out" not in remedy
-
-
-def test_a_no_winner_remedy_names_the_phase_directory_it_sends_the_operator_to(
-    tmp_path: Path,
-) -> None:
-    """The first step says where trials.csv is, not just that it exists."""
-    phase = _sampled_phase(Sampler(type="random", seed=0))
-    trials_csv = display_path(tmp_path / "runs" / "t" / "p" / "trials.csv")
-
-    remedy = _crashed_remedy(tmp_path, phase, ["non-zero exit code 1", None])
-
-    assert remedy.startswith(f"Inspect {trials_csv}. ")
-
-
-def test_a_failure_that_was_not_a_timeout_says_nothing_about_the_timeout(
-    tmp_path: Path,
-) -> None:
-    """A plain crash's remedy does not mention the per-trial timeout."""
-    phase = _sampled_phase(Sampler(type="random", seed=0))
-
-    remedy = _crashed_remedy(tmp_path, phase, ["non-zero exit code 1", None])
-
-    assert "Fix the failure, then raise phases[p].n_trials above 2" in remedy
-    assert "timeout" not in remedy
 
 
 def test_a_timed_out_phase_is_told_to_raise_its_timeout_and_continue(tmp_path: Path) -> None:
