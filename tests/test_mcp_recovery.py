@@ -301,11 +301,13 @@ def _stage_terminal_uncertain_run(
     return store, handle, trial_number, config, registry.state_dir, recover
 
 
-@pytest.mark.parametrize("interrupted_recovery", [False, True])
+@pytest.mark.parametrize(
+    "interrupted_recovery", [False, True, None], ids=["free-lease", "interrupted", "no-lease"]
+)
 def test_operator_recovery_clears_abandoned_transactional_preparation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted_recovery: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted_recovery: bool | None
 ) -> None:
-    """A free launch lease makes a persisted launch recoverable without losing its log."""
+    """Only a free recorded launch lease proves a pending launch can be cleared."""
     config, app, registry, store = side_effect_app(tmp_path)
     reg = registry.get("srv")
     run_id = "srv-abandoned-preparation"
@@ -314,32 +316,54 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
         launch_state="launching",
-        allow_cancel=True,
+        allow_cancel=interrupted_recovery is not None,
     )
-    preparation = store.prepare_launch(pending, config.read_bytes())
-    with pytest.raises(RunLaunchUnsettledError, match="its runner identity"):
-        app.cancel(run_id)
     log_path = store.log_path(run_id)
     recovered_log = log_path.with_suffix(".log.recovered")
     log_bytes = b"runner failed before persisting its process identity\n"
-    log_path.write_bytes(log_bytes)
-    # The runner starts its heartbeat before it persists its process identity.
-    heartbeat_path = write_runner_heartbeat(store, run_id)
-    artifacts = (
-        registry.state_dir / "runs" / f"{run_id}.json",
-        store.config_snapshot_path(run_id),
-        store.launch_lease_path(run_id),
-        store._logs_dir / f"{run_id}.transition.lock",
-        heartbeat_path,
-        log_path,
-    )
+    artifacts = [registry.state_dir / "runs" / f"{run_id}.json", store.config_snapshot_path(run_id)]
+    if interrupted_recovery is None:
+        preparation = None
+        store.create(pending)
+        store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+    else:
+        preparation = store.prepare_launch(pending, config.read_bytes())
+        with pytest.raises(RunLaunchUnsettledError, match="its runner identity"):
+            app.cancel(run_id)
+        log_path.write_bytes(log_bytes)
+        # The runner starts its heartbeat before it persists its process identity.
+        artifacts.extend(
+            [
+                store.launch_lease_path(run_id),
+                store._logs_dir / f"{run_id}.transition.lock",
+                write_runner_heartbeat(store, run_id),
+                log_path,
+            ]
+        )
     original = {path: path.read_bytes() for path in artifacts}
 
-    held = recover_run_cli(registry.state_dir, run_id, confirm=True)
+    cleanup = Mock(side_effect=AssertionError("an unresolved launch cannot identify a process"))
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_recovery, "kill_stale_group", cleanup)
+        held = recover_run_cli(registry.state_dir, run_id, confirm=True)
+    cleanup.assert_not_called()
 
     assert held.exit_code != 0
     assert "launch outcome is unresolved" in held.output
+    assert "stays reserved" in held.output
+    assert "look for its runner on the host" in held.output
+    assert "fix: retry once the reported blocker clears." in held.output
+    assert "start a new run" not in held.output
+    assert not store.cleanup_recovery_path(run_id).exists()
+    assert not store.status_path(run_id).exists()
+    observation = store.observe(pending)
+    assert observation.state == "running"
+    assert observation.recovery_required
+    with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
+        app.launch("srv")
     assert {path: path.read_bytes() for path in artifacts} == original
+    if preparation is None:
+        return
 
     preparation.close()
 
@@ -678,44 +702,6 @@ def test_operator_recovery_finalizes_orphaned_pending_snapshot(tmp_path: Path) -
     assert unavailable["result_source"] == "terminal_snapshot_unavailable"
     assert unavailable["run"]["state"] == "succeeded"
     assert unavailable["run"]["failure"]["code"] == "result_snapshot_unavailable"
-
-
-def test_operator_recovery_keeps_unresolved_launch_reserved(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config, app, registry, store = side_effect_app(tmp_path)
-    reg = registry.get("srv")
-    run_id = "srv-launch-failed"
-    handle = make_run_handle(
-        run_id=run_id,
-        experiment_id=reg.id,
-        config_sha256=reg.config_sha256,
-        launch_state="launching",
-    )
-    store.create(handle)
-    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
-
-    def unexpected_cleanup(*args: object, **kwargs: object) -> bool:
-        raise AssertionError("pre-spawn launch failure must not run process cleanup")
-
-    monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", unexpected_cleanup)
-
-    result = recover_run_cli(registry.state_dir, run_id, confirm=True)
-
-    assert result.exit_code != 0
-    assert "launch outcome is unresolved" in result.output
-    assert "stays reserved" in result.output
-    assert "look for its runner on the host" in result.output
-    assert "fix: retry once the reported blocker clears." in result.output
-    assert "start a new run" not in result.output
-    assert not store.cleanup_recovery_path(run_id).exists()
-    assert not store.status_path(run_id).exists()
-    observation = store.observe(handle)
-    assert observation.state == "running"
-    assert observation.recovery_required
-    with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
-        app.launch("srv")
 
 
 class _TrackingRun(NamedTuple):
