@@ -304,8 +304,6 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
 
 def _unblock_shutdown_signals() -> None:
     """Ensure the owned shutdown signals can reach the main-thread handler."""
-    if threading.current_thread() is not threading.main_thread():
-        return
     signal.pthread_sigmask(signal.SIG_UNBLOCK, _owned_shutdown_signals())
 
 

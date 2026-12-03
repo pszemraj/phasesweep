@@ -132,16 +132,14 @@ def _try_host_gpu_lease(device: GpuDevice) -> IO[str] | None:
     return handle
 
 
-def _release_host_gpu_lease(lease: IO[str] | None) -> None:
+def _release_host_gpu_lease(lease: IO[str]) -> None:
     """Close this process's lease copy without unlocking guardian copies.
 
     ``flock(LOCK_UN)`` acts on the shared open-file description and would release the guardian's
     inherited lock too; the lock stays held until the last descriptor closes.
 
-    :param IO[str] | None lease: This process's lease handle, or None for no lease.
+    :param IO[str] lease: This process's lease handle.
     """
-    if lease is None:
-        return
     with suppress(OSError):
         lease.close()
 
