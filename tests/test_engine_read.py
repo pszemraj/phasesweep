@@ -474,16 +474,6 @@ def test_published_phase_rejects_a_restored_partial_ledger(tmp_path: Path) -> No
     } == generation_dirs_before
 
 
-def test_read_status_untouched_workdir_is_not_published(tmp_path: Path) -> None:
-    """An untouched workdir has no published generation."""
-    exp = _experiment(tmp_path)
-
-    status = read_status(exp)
-
-    assert status["is_published"] is False
-    assert status["phases"][0]["winner_present"] is False
-
-
 # --------------------------------------------------------------------------
 # Published results are rendered under their own historical semantics, never
 # reinterpreted through whatever config is loaded today. The golden fixture
@@ -659,6 +649,8 @@ def test_catalog_drift_leaves_advice_equal_to_the_frozen_snapshot(tmp_path: Path
 def test_read_status_without_any_publication_uses_current_config(tmp_path: Path) -> None:
     """With nothing published there is no historical context to render."""
     status = read_status(_experiment(tmp_path))
+    assert status["is_published"] is False
+    assert status["phases"][0]["winner_present"] is False
     assert status["result_context"] == "current_config"
     assert status["published_config_matches_current"] is None
     assert status["result_phase_plan"] == ["p"]
