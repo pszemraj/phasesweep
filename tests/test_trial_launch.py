@@ -1060,14 +1060,6 @@ def test_environment_digest_ignores_tmpdir_only(
     assert third.digest != second.digest
 
 
-def test_configured_tmpdir_stays_digested_beside_the_builtin_passthrough() -> None:
-    """An ``env`` value for ``TMPDIR`` is semantic even though ``TMPDIR`` is passed through."""
-    first = _environment_identity(make_experiment(env={"TMPDIR": "/scratch/a"}), "p")
-    second = _environment_identity(make_experiment(env={"TMPDIR": "/scratch/b"}), "p")
-
-    assert first.digest != second.digest
-
-
 def test_skipped_phase_drift_uses_that_phases_remote_bindings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1111,14 +1103,16 @@ def test_launch_trial_preserves_configured_and_passthrough_wandb_environment(
     assert captured["WANDB_RUN_ID"] == "operator-run-id"
 
 
-def test_configured_env_value_cannot_be_exempted_as_passthrough() -> None:
-    execution = ExecutionContext(inherit_env="none", passthrough_env=["WANDB_API_KEY"])
-    first = _environment_identity(
-        make_experiment(execution=execution, env={"WANDB_API_KEY": "configured-a"}), "p"
-    )
-    second = _environment_identity(
-        make_experiment(execution=execution, env={"WANDB_API_KEY": "configured-b"}), "p"
-    )
+@pytest.mark.parametrize(
+    ("name", "passthrough"), [("TMPDIR", []), ("WANDB_API_KEY", ["WANDB_API_KEY"])]
+)
+def test_configured_env_value_cannot_be_exempted_as_passthrough(
+    name: str, passthrough: list[str]
+) -> None:
+    """Configured values affect the digest even for built-in and explicit pass-through names."""
+    execution = ExecutionContext(passthrough_env=passthrough)
+    first = _environment_identity(make_experiment(execution=execution, env={name: "first"}), "p")
+    second = _environment_identity(make_experiment(execution=execution, env={name: "second"}), "p")
 
     assert first.digest != second.digest
 
