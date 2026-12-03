@@ -230,7 +230,7 @@ def _recover_after_a_silent_preview(
     confirmed = run.recover()
 
     assert confirmed.exit_code == 0, confirmed.output
-    assert f"MLflow: delivered {delivered} left pending by earlier runs." in confirmed.output
+    assert f"MLflow: delivered {delivered} left pending." in confirmed.output
     assert _PENDING_STEP not in confirmed.output
     assert not run.store.observe(run.handle).recovery_required
     delivery = run.app.status(_RUN_ID)["tracking_delivery"]
@@ -350,7 +350,7 @@ def test_recover_run_distinguishes_a_creation_miss_from_an_upload_failure(
     assert result.exit_code == 0, result.output
     # The summary record went out; the attempt's creation, inside its window, stays unconfirmed.
     output = " ".join(result.output.split())
-    assert "MLflow: delivered 1 record left pending by earlier runs." in output
+    assert "MLflow: delivered 1 record left pending." in output
     assert (
         "warning: MLflow: 1 unconfirmed run creation pending; results are saved locally. Send "
         "it with `phasesweep sync-tracking CONFIG`." in output
@@ -423,7 +423,7 @@ def test_recover_run_and_mcp_status_say_what_keeps_a_refused_record_pending(
     assert (run.sent(), run.summaries()) == ([], ["KILLED"])
     assert read_record(run.record)["state"] == "pending"
     output = " ".join(confirmed.output.split())
-    assert "MLflow: delivered 1 record left pending by earlier runs." in output
+    assert "MLflow: delivered 1 record left pending." in output
     assert (
         "warning: MLflow: 1 record pending; results are saved locally. Send it with "
         "`phasesweep sync-tracking CONFIG`. MLflow refused 1 record; its cause is in its "
