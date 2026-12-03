@@ -35,6 +35,7 @@ from phasesweep.engine.state import (
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
+from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.evaluation import TrialPathError, evaluate_gates, retained_evidence_dir
 from phasesweep.evidence.models import (
     ArtifactSizeGate,
@@ -709,6 +710,47 @@ def test_prune_keeps_a_removed_phases_published_checkpoint(tmp_path: Path) -> No
         _prune(current)
 
     assert checkpoint.read_bytes() == b"checkpoint"
+
+
+def test_prune_refuses_to_break_a_link_from_a_removed_phase_that_never_published(
+    tmp_path: Path,
+) -> None:
+    """A phase removed from the config before it published keeps its trial directories on disk, so a checkpoint link from one of them into a directory prune would delete refuses the prune."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import os, signal
+        from pathlib import Path
+        trial_dir = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
+        number = int(os.environ["PHASESWEEP_TRIAL_ID"])
+        if trial_dir.parent.name == "p":
+            (trial_dir / "weights").write_bytes(b"model")
+        elif number == 0:
+            source = next((trial_dir.parent.parent / "p").glob("trial_00000__*/weights"))
+            (trial_dir / "checkpoint").symlink_to(source)
+        else:
+            os.kill(os.getpid(), signal.SIGKILL)
+        print("x=" + str(1 - number))
+        """,
+    )
+    p = Phase(
+        name="p",
+        n_trials=2,
+        gpu_policy="none",
+        sampler=Sampler(type="grid"),
+        search_space={"x": IntParam(type="int", low=0, high=1)},
+    )
+    q = p.model_copy(update={"name": "q", "max_consecutive_failures": 1})
+    experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[p, q])
+    with pytest.raises(PhaseSweepError):
+        run_experiment(experiment)
+    checkpoint = next(tmp_path.glob("runs/t/q/trial_00000__*/checkpoint"))
+    assert checkpoint.read_bytes() == b"model"
+
+    with pytest.raises(prune_ops.PruneRefusedError, match="kept symlink"):
+        _prune(experiment.model_copy(update={"phases": [p]}))
+
+    assert checkpoint.read_bytes() == b"model"
 
 
 def test_prune_keeps_file_links_in_an_external_directory_gate(tmp_path: Path) -> None:

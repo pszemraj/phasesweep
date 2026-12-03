@@ -518,6 +518,12 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
         phase.phase.name: [entry.path for entry in phase.entries if entry.kept is not None]
         for phase in plan.phases
     }
+    # A phase no config or winner record names any more, such as one removed before it
+    # published, still has its trial directories on disk.
+    with contextlib.suppress(FileNotFoundError):
+        for entry in _experiment_dir(experiment).iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                artifact_paths.setdefault(entry.name, set())
     inspected_trees: set[Path] = set()
     for phase_name, readers in artifact_paths.items():
         if phase_name not in kept:
