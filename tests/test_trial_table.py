@@ -281,7 +281,7 @@ def test_a_recorded_refusal_and_its_fix_print_under_the_heading() -> None:
 
 
 def test_each_search_space_growth_prints_under_the_heading_after_the_refusal() -> None:
-    """A grown phase names each growth's first draw position and added values, after any refusal and its fix."""
+    """Growth notes follow the refusal and its fix, with hanging indents where they wrap."""
     phase = _phase("search", n_trials=16, lr=CategoricalParam(type="categorical", choices=[0.001]))
     refusal = PhaseAbortRefusedError(
         "Phase 'search' previously aborted.",
@@ -306,23 +306,16 @@ def test_each_search_space_growth_prints_under_the_heading_after_the_refusal() -
         "  search_space grew at draw position 14: lr +0.03",
     ]
 
-
-def test_a_wrapped_growth_note_hangs_under_its_first_line() -> None:
-    """A growth note too long for the width continues on lines indented past the note, so it never reads as another item."""
-    phase = _phase("search", n_trials=16, lr=CategoricalParam(type="categorical", choices=[0.001]))
-    growth = ((12, "lr " + ", ".join(f"+{n / 1000}" for n in range(3, 12))),)
-    tables = _tables(
-        _table("search", [_row(0, 0.5, {"lr": 0.001})], growth=growth),
+    long_growth = ((12, "lr " + ", ".join(f"+{n / 1000}" for n in range(3, 12))),)
+    unrefused = _tables(
+        _table("search", rows[:1], growth=long_growth),
         represented=None,
         published=None,
         winners={},
     )
-
-    lines = _render(tables, phase, width=40).splitlines()
-
-    start = next(i for i, line in enumerate(lines) if "search_space grew" in line)
-    assert lines[start].startswith("  search_space grew at draw position 12:")
-    assert lines[start + 1].startswith("    ") and not lines[start + 1].startswith("     ")
+    narrow = _render(unrefused, phase, width=40).splitlines()
+    start = narrow.index("  search_space grew at draw position 12:")
+    assert narrow[start + 1].startswith("    ") and not narrow[start + 1].startswith("     ")
 
 
 def test_a_renamed_metric_relabels_the_heading_of_the_same_study(tmp_path: Path) -> None:
