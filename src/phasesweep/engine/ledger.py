@@ -86,14 +86,6 @@ class ValidatedLedger:
     #: Why a bound tree's format scan could not read the ledger, or ``None`` when it completed.
     format_scan_failure: StudyStorageUnavailableError | None
 
-    @property
-    def format_verified(self) -> bool:
-        """Say whether the ledger-wide format scan completed.
-
-        :return bool: ``True`` when the scan completed.
-        """
-        return self.format_scan_failure is None
-
 
 @dataclass(frozen=True, slots=True)
 class ClaimedLedger(ValidatedLedger):
@@ -458,7 +450,7 @@ def repair_incomplete_journal_record(ledger: ValidatedLedger) -> None:
     :raises IncompleteJournalRecordError: The record could not be repaired.
     :raises StudyStorageUnavailableError: The journal could not be read or replayed.
     """
-    if ledger.storage_url is not None and ledger.format_verified:
+    if ledger.storage_url is not None and ledger.format_scan_failure is None:
         _repair_incomplete_journal_record(ledger.storage_url)
 
 

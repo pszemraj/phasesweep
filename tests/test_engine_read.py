@@ -291,7 +291,7 @@ def test_journal_partial_final_record_reads_as_optuna_does_and_is_repaired_befor
     assert len(backups) == 1
     assert backups[0].read_bytes() == damaged
     assert ledger.read_bytes().startswith(prefix)
-    assert engine_ledger.validate_ledger(experiment).format_verified is True
+    assert engine_ledger.validate_ledger(experiment).format_scan_failure is None
 
 
 @pytest.mark.parametrize("change", ["append", "finish-partial", "truncate"])
@@ -314,7 +314,7 @@ def test_journal_status_uses_one_bounded_snapshot_during_file_changes(
     # the one capture the file changes under is the phase snapshot's. A handle
     # scanned over the partial record would report every read unavailable.
     handle = engine_ledger.validate_ledger(experiment)
-    assert handle.format_verified
+    assert handle.format_scan_failure is None
     study_names = {"p": study_name(experiment)}
     if change == "finish-partial":
         ledger.write_bytes(complete[:-1])

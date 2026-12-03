@@ -660,7 +660,7 @@ def test_unverified_handle_records_the_gap_and_opens_nothing_live(
     ledger = validate_ledger(experiment)
 
     assert ledger.binding_state == "bound"
-    assert ledger.format_verified is False
+    assert ledger.format_scan_failure is not None
     with pytest.raises(StudyStorageUnavailableError, match="briefly locked"):
         open_existing_studies(ledger)
 
@@ -704,8 +704,8 @@ def test_verified_handle_reads_and_claims_after_one_scan(
     status = read_status(experiment)
     claimed = claim_ledger(ledger)
 
-    assert ledger.format_verified is True
-    assert claimed.format_verified is True
+    assert ledger.format_scan_failure is None
+    assert claimed.format_scan_failure is None
     assert status["phases"][0]["trial_data_available"] is True
     assert status["phases"][0]["trials"]["COMPLETE"] == 1
     assert len(scans) == 2  # one for this handle, one for read_status's own; none in claim
