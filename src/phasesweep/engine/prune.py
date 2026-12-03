@@ -588,14 +588,11 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
 
 
 def _remove_tree(path: Path) -> None:
-    """Remove a directory tree, or a single entry, without following links.
+    """Remove a directory tree without following links.
 
-    :param Path path: Entry to remove.
+    :param Path path: Directory tree to remove.
     """
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    else:
-        path.unlink(missing_ok=True)
+    shutil.rmtree(path)
 
 
 def _retain_results(

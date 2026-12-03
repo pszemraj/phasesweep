@@ -68,7 +68,6 @@ class GenerationProvenance(NamedTuple):
 class ValidatedWinner:
     """One published winner artifact exactly as manifest validation read it."""
 
-    content: bytes
     payload: Mapping[str, object]
     study_name: str
     study_outcome_sequence: int
@@ -450,7 +449,6 @@ def _validate_generation(
         except ValueError as exc:
             raise fail(f"winner for phase {name!r} has no valid repeats block ({exc})") from exc
         winners[name] = ValidatedWinner(
-            content=content,
             payload=payload,
             study_name=study_name,
             study_outcome_sequence=study_outcome_sequence,

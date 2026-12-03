@@ -517,7 +517,7 @@ def _refuse_launch_after_deadline(run: _PhaseExecution) -> None:
     if run.optimize_deadline is not None and run.optimize_deadline - time.monotonic() <= 0.0:
         run.stop_for_deadline()
         raise _DeadlineTrialExecutionError(
-            f"{run.timeout_source or 'wallclock'} deadline reached before trial launch."
+            f"{run.timeout_source} deadline reached before trial launch."
         )
 
 
@@ -935,7 +935,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             _warn_deferred_extraction(attempt_id, phase.name, trial.number, persistent=True)
             left_running = _TrialLeftRunning(
                 phase_timeout(
-                    f"Phase {phase.name!r} timed out via {run.timeout_source or 'wallclock'} "
+                    f"Phase {phase.name!r} timed out via {run.timeout_source} "
                     f"guard while reading the evidence of trial {trial.number}, which finished "
                     "training.",
                     scope=run.timeout_source,
@@ -1192,7 +1192,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             _trial_count_state(trial, experiment) == "COMPLETE" for trial in trials_after
         )
         raise phase_timeout(
-            f"Phase {phase.name!r} timed out via {run.timeout_source or 'wallclock'} guard "
+            f"Phase {phase.name!r} timed out via {run.timeout_source} guard "
             f"after {finished_after}/{phase.n_trials} finished trials "
             f"({completed_after} completed).",
             scope=run.timeout_source,
@@ -1213,7 +1213,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             timeout_scope=run.timeout_source if accepted_partial_timeout else None,
         ),
         study_outcome_sequence=current_policy_state.max_sequence,
-        deadline_scope=(run.timeout_source or "wallclock") if run.deadline_exhausted else None,
+        deadline_scope=run.timeout_source if run.deadline_exhausted else None,
     )
 
 

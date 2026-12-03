@@ -89,7 +89,7 @@ def _file_log_handler(path: Path) -> Iterator[None]:
     )
     handler.setLevel(logging.DEBUG)
     old_level = logger.level
-    if old_level in (logging.NOTSET, 0) or old_level > logging.INFO:
+    if old_level == logging.NOTSET or old_level > logging.INFO:
         logger.setLevel(logging.INFO)
     logger.addHandler(handler)
     try:

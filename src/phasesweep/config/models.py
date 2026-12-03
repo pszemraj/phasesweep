@@ -1186,7 +1186,7 @@ class Experiment(_Frozen):
                 rule = "characters outside alphanumerics, underscores, periods, dashes, slashes, colons and spaces"
             elif len(key) > 250:
                 rule = f"length {len(key)}, exceeding the 250-character limit"
-            elif posixpath.normpath(key) != key or key == "." or key.startswith(("..", "/")):
+            elif posixpath.normpath(key) != key:
                 rule = "path form that is not a normalized relative path"
             else:
                 continue

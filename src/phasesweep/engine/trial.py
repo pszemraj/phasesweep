@@ -707,7 +707,6 @@ def launch_trial(
     # query, the trainer keeps its own WANDB_RUN_ID.
     if wandb_query is not None:
         wandb_destination = wandb_query.source.destination
-        env.update(wandb_destination.environment())
         env["WANDB_RUN_ID"] = attempt_id
         env["WANDB_RESUME"] = "never"
     if experiment.mlflow is not None:
@@ -1082,7 +1081,7 @@ def extract_trial_result(
         duration_seconds=duration,
         failure_reason=None,
         gate_results=gate_results,
-        objective_provenance=objective_provenance or None,
+        objective_provenance=objective_provenance,
         observed=observed,
         earlier_attempt_result=earlier,
     )

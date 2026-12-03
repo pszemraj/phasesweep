@@ -119,22 +119,17 @@ _MOVED_TREE_STEP = f"Use the tree at the recorded path, or {FRESH_STUDY}."
 
 
 def _binding_mismatch(
-    path: Path, raw: object, expected: Mapping[str, object], experiment: Experiment
+    path: Path, raw: JsonObject, expected: Mapping[str, object], experiment: Experiment
 ) -> ArtifactRootConflictError:
     """Name which recorded field of an artifact root's binding differs, the root first and alone.
 
     :param Path path: Binding file that was read.
-    :param object raw: The parsed binding.
+    :param JsonObject raw: The parsed binding.
     :param Mapping[str, object] expected: The binding this config would write.
     :param Experiment experiment: Config whose root, experiment and storage are checked.
     :return ArtifactRootConflictError: The refusal, with the step that fits its cause.
     """
     root = expected["artifact_root"]
-    if not isinstance(raw, dict):
-        return ArtifactRootConflictError(
-            f"Artifact-root binding {path} is malformed: it is not a JSON object.",
-            action=OperatorAction.RESTORE_TREE,
-        )
     if raw.get("artifact_root") != root:
         return ArtifactRootConflictError(
             f"The artifact tree at {root!r} was created at {raw.get('artifact_root')!r}.",

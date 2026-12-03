@@ -144,12 +144,12 @@ EdgeAdvisoryStatus: TypeAlias = Literal["unavailable", "not_at_edge", "available
 class EngineStatus(typing.TypedDict):
     """Path-free status facts for one experiment."""
 
-    experiment: typing.NotRequired[str]
+    experiment: str
     current_generation_id: str | None
     published_generation_id: str | None
     represented_generation_id: str | None
     is_published: bool
-    publication_integrity: PublicationState | Literal["unknown"]
+    publication_integrity: PublicationState
     publication_error: typing.NotRequired[str | None]
     result_context: ResultContext
     published_config_matches_current: bool | None
@@ -157,7 +157,6 @@ class EngineStatus(typing.TypedDict):
     metric: JsonObject
     phases: list[JsonObject]
     summary_present: bool
-    tracking_delivery: typing.NotRequired[dict[str, int]]
 
 
 @dataclass(frozen=True)
