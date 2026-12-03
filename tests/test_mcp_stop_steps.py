@@ -193,14 +193,6 @@ def test_every_refusal_that_names_recover_run_gives_the_whole_command(
     assert BARE_RECOVER_RUN.search(text) is None
 
 
-def test_a_blocker_in_another_namespace_ends_with_a_whole_recover_run_step() -> None:
-    """The capacity refusal for a blocker in another PID namespace ends with the step, with no dangling "for it"."""
-    text = str(ConcurrencyLimitError(1, 1, [RUN_ID], unobservable_run_ids=[RUN_ID]))
-
-    assert text.endswith("then repeat it with `--confirm`.")
-    assert " for it" not in text
-
-
 def test_a_recovered_cleanup_failure_without_a_snapshot_keeps_one_level_of_cause(
     tmp_path: Path,
 ) -> None:

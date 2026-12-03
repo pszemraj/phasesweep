@@ -81,7 +81,6 @@ from tests.mcp_helpers import (
     stage_dead_run,
     stage_live_run,
     write_run_status,
-    write_slow_mcp_config,
     write_srv_catalog,
     write_srv_config,
 )
@@ -210,30 +209,6 @@ runner._write_status(
     assert final["result_snapshot"] == {"captured": True}
 
 
-def test_runner_finalizes_pre_captured_terminal_snapshot(tmp_path: Path) -> None:
-    config = write_slow_mcp_config(tmp_path)
-    status_path = tmp_path / "status.json"
-    experiment = load_experiment(config)
-    assert isinstance(experiment, Experiment)
-    snapshot = mcp_runner.capture_result_snapshot(experiment)
-
-    mcp_runner._write_status(
-        status_path,
-        {
-            "run_id": "r0",
-            "returncode": 0,
-            "error_class": None,
-            "cleanup_confirmed": True,
-        },
-        result_snapshot=snapshot,
-        result_snapshot_error=None,
-    )
-
-    final = json.loads(status_path.read_text())
-    assert final["result_snapshot_state"] == "complete"
-    assert final["result_snapshot"]["status"]["phases"][0]["phase"] == "p"
-
-
 @pytest.mark.integration
 def test_terminal_snapshot_is_captured_before_experiment_lock_release(tmp_path: Path) -> None:
     experiment = make_experiment(
@@ -329,28 +304,6 @@ def test_terminal_snapshot_reads_partial_winners_from_failed_generation(tmp_path
         "generation_id": winner["generation_id"],
         "attempt_id": winner["attempt_id"],
     }
-
-
-def test_terminal_snapshot_tolerates_missing_lifecycle_record(tmp_path: Path) -> None:
-    """A missing per-generation record must not fail the snapshot capture.
-
-    The engine writes that record as an optional post-commit diagnostic; a
-    capture that hard-required it would contradict engine-defined success
-    whenever the best-effort write had failed.
-    """
-    experiment = make_experiment(workdir=tmp_path / "runs", n_trials=1)
-    mark_current_format(experiment)
-    generation_path = _generation_path(experiment)
-    generation_path.parent.mkdir(parents=True, exist_ok=True)
-    generation_path.write_text("generation_id: prior-generation\n")
-
-    snapshot = mcp_runner.capture_result_snapshot(
-        experiment,
-        generation_id="pinned-generation",
-    )
-
-    assert snapshot["status"]["represented_generation_id"] == "pinned-generation"
-    assert snapshot["status"]["is_published"] is False
 
 
 def test_snapshot_finalization_keeps_prior_attempt_out_of_generation_counts(

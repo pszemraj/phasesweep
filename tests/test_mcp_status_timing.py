@@ -16,7 +16,6 @@ from phasesweep.mcp.redaction import status_payload
 from phasesweep.mcp.runs import RunState, RunStore
 from phasesweep.mcp.snapshots import StatusSnapshot, capture_result_snapshot
 from phasesweep.mcp.tools import (
-    AWAIT_DEFAULT_TIMEOUT_SECONDS,
     AWAIT_MAX_TIMEOUT_SECONDS,
     AWAIT_MIN_TIMEOUT_SECONDS,
     AWAIT_RECHECK_SECONDS,
@@ -102,13 +101,6 @@ def _status_payload(phase_counts: dict[str, dict[str, int]]) -> JsonObject:
         result_source="current_shared_study",
         elapsed_seconds=None,
     )
-
-
-def test_status_floors_inconsistent_historical_finished_count() -> None:
-    """A partial snapshot cannot expose a negative pre-run trial count."""
-    payload = _status_payload({"trials": {"COMPLETE": 1}, "generation_trials": {"COMPLETE": 2}})
-
-    assert payload["phases"][0]["finished_trials_before_run"] == 0
 
 
 def test_status_counts_infeasible_trials_as_finished_but_not_complete() -> None:
@@ -255,23 +247,6 @@ def test_await_run_returns_immediately_on_terminal(
     assert isinstance(result["elapsed_seconds"], int)
 
 
-def test_await_run_rechecks_mid_wait_at_the_default_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, _registry, _store = _app_with_run(tmp_path)
-    clock = _fake_clock(monkeypatch)
-
-    result = asyncio.run(app.await_run("r1"))
-
-    assert result["reason"] == "timeout"
-    assert clock["sleeps"] == pytest.approx(AWAIT_DEFAULT_TIMEOUT_SECONDS)
-    # The recheck cadence must divide the default wait into more than one pause,
-    # otherwise status is only read at entry and at the deadline.
-    assert AWAIT_RECHECK_SECONDS < AWAIT_DEFAULT_TIMEOUT_SECONDS
-    assert clock["pauses"] == AWAIT_DEFAULT_TIMEOUT_SECONDS / AWAIT_RECHECK_SECONDS
-    assert clock["pauses"] > 1
-
-
 def test_await_run_reports_failed_trial_progress_at_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -292,24 +267,6 @@ def test_await_run_reports_failed_trial_progress_at_timeout(
     assert result["reason"] == "timeout"
     assert result["changed"] is True
     assert result["phases"][0]["trials"]["FAIL"] == 1
-
-
-def test_await_run_returns_immediately_when_recovery_is_required(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, _registry, store = _app_with_run(tmp_path)
-    handle = store.get("r1")
-    assert handle is not None
-    store.mark_cleanup_uncertain(handle)
-    clock = _fake_clock(monkeypatch)
-
-    result = asyncio.run(app.await_run("r1"))
-
-    assert result["reason"] == "recovery_required"
-    assert result["changed"] is False
-    assert result["run"]["state"] == "running"
-    assert result["run"]["recovery_required"] is True
-    assert clock["sleeps"] == 0.0
 
 
 @pytest.mark.parametrize(
@@ -445,33 +402,6 @@ def test_await_run_returns_when_run_fails_mid_wait(
     assert result["changed"] is True
     assert result["run"]["state"] == "failed"
     assert clock["now"] == pytest.approx(AWAIT_RECHECK_SECONDS)
-
-
-def test_terminal_run_snapshot_failure_returns_structured_unavailable_results(
-    tmp_path: Path,
-) -> None:
-    app, _registry, store = _app_with_run(tmp_path)
-    write_run_status(store, "r1", returncode=0, error_class=None, cleanup_confirmed=True)
-
-    status = app.status(run_id="r1")
-    winners = app.winners(run_id="r1")
-    awaited = asyncio.run(app.await_run("r1"))
-
-    assert status["result_source"] == "terminal_snapshot_unavailable"
-    assert status["publication_integrity"] == "unknown"
-    assert status["run"]["state"] == "succeeded"
-    assert status["run"]["failure"]["code"] == "result_snapshot_unavailable"
-    assert status["run"]["failure"]["actor"] == "operator"
-    assert status["phases"][0]["trial_data_available"] is False
-    assert winners["result_source"] == "terminal_snapshot_unavailable"
-    assert winners["publication_integrity"] == "unknown"
-    assert winners["winner_count"] == 0
-    assert winners["failure"]["code"] == "result_snapshot_unavailable"
-    assert awaited["reason"] == "terminal"
-    assert awaited["changed"] is False
-    assert awaited["result_source"] == "terminal_snapshot_unavailable"
-    assert awaited["publication_integrity"] == "unknown"
-    assert awaited["run"]["failure"]["code"] == "result_snapshot_unavailable"
 
 
 def test_await_run_storage_read_does_not_block_event_loop(

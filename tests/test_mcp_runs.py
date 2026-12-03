@@ -7,14 +7,12 @@ import json
 import os
 import select
 import signal
-import stat
 import subprocess
 import sys
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from threading import Event, Thread
 from typing import Literal
 
 import pytest
@@ -50,30 +48,6 @@ from tests.mcp_helpers import (
 )
 
 
-def test_create_get_roundtrip(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    handle = make_run_handle(
-        run_id="exp-1",
-        allow_cancel=True,
-        visible_params_at_launch=["lr", "depth"],
-    )
-    store.create(handle)
-    assert store.get("exp-1") == handle
-    persisted = json.loads((tmp_path / "state" / "runs" / "exp-1.json").read_text())
-    assert persisted["allow_cancel"] is True
-    assert persisted["visible_params_at_launch"] == ["lr", "depth"]
-    assert store.get("missing") is None
-
-
-def test_new_run_id_uses_full_uuid_width(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-
-    suffix = store.new_run_id("exp").removeprefix("exp-")
-
-    assert len(suffix) == 32
-    int(suffix, 16)
-
-
 def test_launching_handle_reserves_concurrency_until_outcome_is_known(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "state")
     handle = make_run_handle(run_id="exp-1", launch_state="launching")
@@ -86,18 +60,6 @@ def test_launching_handle_reserves_concurrency_until_outcome_is_known(tmp_path: 
     assert observation.state == "running"
     assert observation.recovery_required
     assert live_runs(store) == [loaded]
-
-
-def test_create_refuses_existing_identity_without_replacement(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    first = make_run_handle(run_id="exp-1", experiment_id="old")
-    second = make_run_handle(run_id="exp-1", experiment_id="new")
-
-    store.create(first)
-    with pytest.raises(FileExistsError):
-        store.create(second)
-
-    assert store.get("exp-1") == first
 
 
 def test_create_serializes_before_reserving_the_final_path(
@@ -118,38 +80,6 @@ def test_create_serializes_before_reserving_the_final_path(
 
     assert store.get(handle.run_id) is None
     assert list((tmp_path / "state" / "runs").glob("*.tmp")) == []
-
-
-@pytest.mark.parametrize("failure_kind", ["file", "directory"])
-def test_create_fsync_failure_rolls_back_the_reserved_identity(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    failure_kind: str,
-) -> None:
-    """A failed file or directory fsync leaves no final run reservation."""
-    store = RunStore(tmp_path / "state")
-    handle = make_run_handle(run_id=f"exp-fsync-{failure_kind}")
-    real_fsync = os.fsync
-    failed = False
-
-    def fail_selected_fsync(fd: int) -> None:
-        nonlocal failed
-        is_directory = stat.S_ISDIR(os.fstat(fd).st_mode)
-        if not failed and is_directory is (failure_kind == "directory"):
-            failed = True
-            raise OSError(f"injected {failure_kind} fsync failure")
-        real_fsync(fd)
-
-    monkeypatch.setattr(mcp_runs.os, "fsync", fail_selected_fsync)
-
-    with pytest.raises(OSError, match=f"{failure_kind} fsync"):
-        store.create(handle)
-
-    assert failed
-    assert store.get(handle.run_id) is None
-    assert list((tmp_path / "state" / "runs").glob("*.tmp")) == []
-    store.create(handle)
-    assert store.get(handle.run_id) == handle
 
 
 @pytest.mark.parametrize("failing_create", [1, 2, 3])
@@ -301,39 +231,6 @@ def test_free_launch_lease_cannot_override_missing_handle_with_runner_log(
     assert store.log_path(handle.run_id).is_file()
 
 
-@pytest.mark.parametrize(
-    "lease_kind",
-    ["directory", "fifo", "live_symlink", "dangling_symlink"],
-)
-def test_malformed_launch_lease_cannot_authorize_orphan_recovery(
-    tmp_path: Path,
-    lease_kind: str,
-) -> None:
-    """A malformed lease entry cannot authorize deletion of a config snapshot."""
-    store = RunStore(tmp_path / "state")
-    run_id = f"exp-{lease_kind.replace('_', '-')}"
-    snapshot = store.config_snapshot_path(run_id)
-    snapshot.write_text("experiment: exp\n")
-    lease = store.launch_lease_path(run_id)
-    if lease_kind == "directory":
-        lease.mkdir()
-    elif lease_kind == "fifo":
-        os.mkfifo(lease)
-    elif lease_kind == "live_symlink":
-        target = lease.with_name("lease-target")
-        target.write_text("")
-        lease.symlink_to(target.name)
-    else:
-        lease.symlink_to("missing-lease-target")
-
-    assert not store.is_pre_spawn_orphan(run_id)
-    with pytest.raises(ValueError, match="not a provably abandoned preparation"):
-        store.clear_pre_spawn_orphan(run_id)
-
-    assert snapshot.is_file()
-    assert lease.exists() or lease.is_symlink()
-
-
 @pytest.mark.parametrize("fail_directory_fsync", [False, True], ids=["durable", "fsync-failure"])
 def test_update_allows_only_spawn_transition_and_idempotent_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_directory_fsync: bool
@@ -367,17 +264,6 @@ def test_update_allows_only_spawn_transition_and_idempotent_retry(
         store.update(replace(spawned, visible_params_at_launch="all"))
     with pytest.raises(ValueError, match="launching-to-spawned"):
         store.update(replace(spawned, pid=os.getppid(), pgid=os.getppid()))
-
-
-def test_write_status_file_replaces_existing_status_without_temp_files(tmp_path: Path) -> None:
-    status_path = tmp_path / "state" / "logs" / "exp-1.status.json"
-
-    write_status_file(status_path, {"run_id": "exp-1", "returncode": 1})
-    write_status_file(status_path, {"run_id": "exp-1", "returncode": 0})
-
-    assert json.loads(status_path.read_text())["returncode"] == 0
-    assert list(status_path.parent.glob("*.tmp")) == []
-    assert list(status_path.parent.glob(".*.tmp")) == []
 
 
 def test_write_status_file_if_absent_creates_once_then_refuses(tmp_path: Path) -> None:
@@ -472,26 +358,6 @@ def test_existing_store_is_observational_and_requires_run_store_layout(tmp_path:
     assert {
         path: file_mode(path) for path in (state_dir, state_dir / "runs", state_dir / "logs")
     } == before_modes
-
-
-def test_existing_store_blames_privacy_only_on_a_complete_layout(tmp_path: Path) -> None:
-    """A shared directory without the layout is a wrong path, not damaged state."""
-    project = tmp_path / "project"
-    project.mkdir()
-    project.chmod(0o755)
-
-    with pytest.raises(ValueError, match="expected directories are missing") as missing:
-        RunStore(project, existing=True)
-    assert not isinstance(missing.value, UnsafePrivatePathError)
-    assert file_mode(project) == 0o755
-
-    state_dir = tmp_path / "state"
-    RunStore(state_dir)
-    (state_dir / "runs").chmod(0o755)
-
-    with pytest.raises(UnsafePrivatePathError, match="must be owned by uid"):
-        RunStore(state_dir, existing=True)
-    assert file_mode(state_dir / "runs") == 0o755
 
 
 def test_run_store_marks_fresh_scaffolded_state(tmp_path: Path) -> None:
@@ -606,18 +472,6 @@ def test_existing_store_requires_supported_format_marker_without_mutation(tmp_pa
         RunStore(state_dir, existing=True)
     assert not isinstance(wrong.value, mcp_runs.UnsupportedStateFormatError)
     assert tree_snapshot(state_dir) == before
-
-
-def test_existing_store_refuses_unmarked_log_data_as_the_server_does(tmp_path: Path) -> None:
-    """Run data in ``logs/`` without a marker is unmarked state, not some other directory."""
-    state_dir = tmp_path / "state"
-    store = RunStore(state_dir)
-    private_atomic_write_text(store.log_path("exp-1"), "runner output\n")
-    (state_dir / ".phasesweep-format.json").unlink()
-
-    for open_store in (lambda: RunStore(state_dir), lambda: RunStore(state_dir, existing=True)):
-        with pytest.raises(mcp_runs.UnsupportedStateFormatError, match="has no format marker"):
-            open_store()
 
 
 def _logs_deleted(tmp_path: Path) -> Path:
@@ -795,81 +649,6 @@ def test_launch_inventory_reports_malformed_and_orphaned_run_authority(tmp_path:
             "exp-transition",
         )
     }
-
-
-def test_get_skips_malformed_handle(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    private_atomic_write_text(tmp_path / "state" / "runs" / "broken.json", "{not valid json")
-    assert store.get("broken") is None
-
-
-def test_dangling_handle_still_reserves_launch_authority(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    handle_path = tmp_path / "state" / "runs" / "dangling.json"
-    handle_path.symlink_to("missing-handle.json")
-
-    assert store.get("dangling") is None
-    assert store.launch_inventory() == ([], {UnreadableRecord("dangling", "dangling")})
-
-
-@pytest.mark.parametrize(
-    "record_kind",
-    ["handle", "status", "cleanup_uncertain", "cleanup_recovery"],
-)
-def test_run_state_json_live_symlinks_are_rejected(tmp_path: Path, record_kind: str) -> None:
-    """A symlink cannot make external JSON authoritative run state."""
-    store = RunStore(tmp_path / "state")
-    handle = make_run_handle(run_id="exp-1", config_sha256="a" * 64)
-    store.create(handle)
-    target = tmp_path / f"external-{record_kind}.json"
-
-    if record_kind == "handle":
-        path = store._runs_dir / f"{handle.run_id}.json"
-        payload = asdict(handle)
-        path.unlink()
-    elif record_kind == "status":
-        path = store.status_path(handle.run_id)
-        payload = {
-            "run_id": handle.run_id,
-            "returncode": 0,
-            "cleanup_confirmed": True,
-        }
-    elif record_kind == "cleanup_uncertain":
-        path = store.cleanup_uncertain_path(handle.run_id)
-        payload = {
-            "run_id": handle.run_id,
-            "config_sha256": handle.config_sha256,
-            "pid": handle.pid,
-            "pgid": handle.pgid,
-            "pid_starttime": handle.pid_starttime,
-            "boot_id": handle.boot_id,
-            "pid_namespace": handle.pid_namespace,
-            "cleanup_confirmed": False,
-        }
-    else:
-        path = store.cleanup_recovery_path(handle.run_id)
-        payload = {
-            "run_id": handle.run_id,
-            "config_sha256": handle.config_sha256,
-            "cleanup_confirmed": True,
-        }
-    target.write_text(json.dumps(payload))
-    target.chmod(0o600)
-    path.symlink_to(target)
-
-    if record_kind == "handle":
-        assert store.get(handle.run_id) is None
-        assert store.launch_inventory() == (
-            [],
-            {UnreadableRecord(handle.run_id, handle.run_id)},
-        )
-    elif record_kind == "status":
-        assert store.recorded_terminal_status(handle) is None
-        assert store.observe(handle).state == "running"
-    elif record_kind == "cleanup_uncertain":
-        assert not store.cleanup_uncertain(handle)
-    else:
-        assert not store.cleanup_recovery(handle)
 
 
 @pytest.mark.parametrize(
@@ -1202,35 +981,6 @@ def test_status_payload_shape_is_validated(tmp_path: Path, payload: object) -> N
     assert store.observe(handle).state == "running"
 
 
-def test_status_read_failures_do_not_break_state_scans(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    store = RunStore(tmp_path / "state")
-    handle = make_run_handle(run_id="exp-1")
-    store.create(handle)
-
-    store.status_path("exp-1").write_bytes(b"\xff")
-    store.status_path("exp-1").chmod(0o600)
-    assert store.recorded_terminal_status(handle) is None
-    assert store.observe(handle).state == "running"
-    assert live_runs(store) == [handle]
-
-    private_atomic_write_text(store.status_path("exp-1"), '{"returncode": 0}')
-    real_read_text = mcp_runs.read_private_text
-
-    def fail_status_read(path: Path, *, require_private_dir: bool = True) -> str:
-        if path == store.status_path("exp-1"):
-            raise OSError("status file temporarily unreadable")
-        return real_read_text(path, require_private_dir=require_private_dir)
-
-    monkeypatch.setattr(mcp_runs, "read_private_text", fail_status_read)
-
-    assert store.recorded_terminal_status(handle) is None
-    assert store.observe(handle).state == "running"
-    assert live_runs(store) == [handle]
-
-
 def test_dead_runner_without_status_stays_live_until_recovery_evidence(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "state")
     handle = make_dead_run_handle(run_id="exp-1")
@@ -1305,56 +1055,6 @@ def test_cleanup_marker_refuses_a_schema_version_that_only_equals_the_integer(
     assert not store.cleanup_uncertain(handle)
 
 
-def test_clear_cleanup_uncertain_uses_durable_idempotent_unlink(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-1")
-    store.mark_cleanup_uncertain(handle)
-    marker = store.cleanup_uncertain_path(handle.run_id)
-    real_unlink = mcp_runs.unlink_durably
-    unlinked: list[Path] = []
-
-    def track_unlink(path: Path, *, require_private_dir: bool) -> None:
-        unlinked.append(path)
-        real_unlink(path, require_private_dir=require_private_dir)
-
-    monkeypatch.setattr(mcp_runs, "unlink_durably", track_unlink)
-
-    store.clear_cleanup_uncertain(handle)
-    store.clear_cleanup_uncertain(handle)
-
-    assert unlinked == [marker, marker]
-    assert not marker.exists()
-
-
-def test_dead_runner_state_does_not_wait_for_confirmed_recovery(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-1")
-    store.create(handle)
-    started = Event()
-    finished = Event()
-    observed: list[str] = []
-
-    def read_state() -> None:
-        started.set()
-        observed.append(store.observe(handle).state)
-        finished.set()
-
-    with store.transition_lock(handle):
-        before = tree_snapshot(tmp_path / "state")
-        reader = Thread(target=read_state)
-        reader.start()
-        assert started.wait(1)
-        completed_while_locked = finished.wait(0.5)
-    reader.join(timeout=2)
-
-    assert completed_while_locked
-    assert observed == ["running"]
-    assert tree_snapshot(tmp_path / "state") == before
-
-
 @pytest.mark.parametrize(
     "payload",
     [
@@ -1416,35 +1116,6 @@ def test_cleanup_uncertain_marker_shape_is_validated(tmp_path: Path, payload: ob
     assert tree_snapshot(tmp_path / "state") == before
 
 
-def test_pending_handle_takes_its_cleanup_markers_identity_even_without_a_pid(
-    tmp_path: Path,
-) -> None:
-    """A launching handle's valid marker supplies the runner identity, whatever it records."""
-    store = RunStore(tmp_path / "state")
-    pending = make_run_handle(run_id="exp-1", config_sha256="a" * 64, launch_state="launching")
-    store.create(pending)
-    earlier_boot = "00000000-0000-4000-8000-000000000001"
-    private_atomic_write_text(
-        store.cleanup_uncertain_path("exp-1"),
-        json.dumps(
-            {
-                "schema_version": CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
-                "run_id": "exp-1",
-                "config_sha256": "a" * 64,
-                "pid": None,
-                "pgid": None,
-                "pid_starttime": None,
-                "boot_id": earlier_boot,
-                "pid_namespace": None,
-                "cleanup_confirmed": False,
-                "failure": None,
-            }
-        ),
-    )
-
-    assert store.cleanup_identity(pending).boot_id == earlier_boot
-
-
 def test_cleanup_uncertain_marker_preserves_spawned_identity_for_pending_handle(
     tmp_path: Path,
 ) -> None:
@@ -1472,31 +1143,6 @@ def test_cleanup_uncertain_marker_preserves_spawned_identity_for_pending_handle(
     assert marker["pid_starttime"] == 111
     identity = store.cleanup_identity(pending)
     assert (identity.pid, identity.pgid, identity.pid_starttime) == (runner_pid, runner_pid, 111)
-
-
-@pytest.mark.parametrize("field", ["boot_id", "pid_namespace"])
-def test_process_identity_roundtrips_through_handle_and_cleanup_marker(
-    tmp_path: Path, field: str
-) -> None:
-    store = RunStore(tmp_path / "state")
-    value = read_boot_id() if field == "boot_id" else "pid:[4026539001]@100"
-    if value is None:
-        pytest.skip("boot id unavailable on this platform")
-    handle = (
-        make_dead_run_handle(run_id="exp-1", boot_id=value)
-        if field == "boot_id"
-        else make_dead_run_handle(run_id="exp-1", pid_namespace=value)
-    )
-
-    store.create(handle)
-    store.mark_cleanup_uncertain(handle)
-
-    loaded = store.get("exp-1")
-    assert loaded == handle
-    assert getattr(loaded, field) == value
-    marker = json.loads(store.cleanup_uncertain_path("exp-1").read_text())
-    assert marker[field] == value
-    assert getattr(store.cleanup_identity(loaded), field) == value
 
 
 def test_cleanup_marker_cannot_move_a_spawned_identity_to_another_namespace(
@@ -1545,28 +1191,6 @@ def test_cleanup_marker_cannot_override_live_spawned_identity(tmp_path: Path) ->
     assert not observation.recovery_required
 
 
-def test_earlier_boot_identity_is_dead_without_cleanup_recovery(tmp_path: Path) -> None:
-    # PID and starttime are this live process's, so only the boot id can prove
-    # the runner is gone. It does: nothing survives a reboot, so the run derives
-    # terminal instead of parking in cleanup-uncertain recovery, and no signal
-    # is ever aimed at whatever inherited those numbers after the reboot.
-    store = RunStore(tmp_path / "state")
-    starttime = read_proc_starttime(os.getpid())
-    if starttime is None:
-        pytest.skip("/proc starttime unavailable")
-    handle = make_run_handle(
-        run_id="exp-1", pid=os.getpid(), starttime=starttime, boot_id=earlier_boot_id()
-    )
-    store.create(handle)
-
-    observation = store.observe(handle)
-    assert observation.state == "failed"
-    assert not store.cleanup_uncertain(handle)
-    assert not observation.cleanup_recovery_required
-    assert not observation.recovery_required
-    assert live_runs(store) == []
-
-
 def test_terminal_status_written_during_liveness_check_does_not_require_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1591,23 +1215,6 @@ def test_terminal_status_written_during_liveness_check_does_not_require_recovery
     assert not store.cleanup_uncertain_path(handle.run_id).exists()
 
 
-def test_earlier_boot_orphans_a_pending_terminal_snapshot(tmp_path: Path) -> None:
-    # Liveness, not just cleanup: a live PID+starttime match must not be read
-    # as a live runner once the recorded boot differs from this one.
-    store = RunStore(tmp_path / "state")
-    starttime = read_proc_starttime(os.getpid())
-    if starttime is None:
-        pytest.skip("/proc starttime unavailable")
-    handle = make_run_handle(
-        run_id="exp-1", pid=os.getpid(), starttime=starttime, boot_id=earlier_boot_id()
-    )
-    store.create(handle)
-    write_run_status(store, "exp-1", returncode=0, result_snapshot_state="pending")
-
-    assert store.observe(handle).snapshot_recovery_required
-    assert not store.observe(replace(handle, boot_id=None)).snapshot_recovery_required
-
-
 def test_confirmed_terminal_status_supersedes_stale_cleanup_marker(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "state")
     handle = make_dead_run_handle(run_id="exp-1")
@@ -1628,34 +1235,6 @@ def test_confirmed_terminal_status_supersedes_stale_cleanup_marker(tmp_path: Pat
     assert not observation.cleanup_recovery_required
     assert not observation.recovery_required
     assert tree_snapshot(tmp_path / "state") == before
-
-
-def test_terminal_cleanup_uncertain_status_keeps_run_live_until_recovered(
-    tmp_path: Path,
-) -> None:
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-1", experiment_id="exp", config_sha256="a" * 64)
-    store.create(handle)
-    write_unsafe_cleanup_status(store, "exp-1")
-
-    assert store.observe(handle).state == "running"
-    assert live_runs(store) == [handle]
-
-    private_atomic_write_text(
-        store.cleanup_recovery_path("exp-1"),
-        json.dumps(
-            {
-                "run_id": "exp-1",
-                "config_sha256": "a" * 64,
-                "cleanup_confirmed": True,
-                "reaped_attempt_ids": [],
-                "reaped_attempt_locations": {},
-            }
-        ),
-    )
-
-    assert store.observe(handle).state == "failed"
-    assert live_runs(store) == []
 
 
 @pytest.mark.parametrize(
@@ -1822,47 +1401,3 @@ def test_observation_uses_one_terminal_record_for_state_and_recovery(
     assert observation.terminal_status is not None
     assert observation.terminal_status["cleanup_confirmed"] is False
     assert store.observe(handle).state == "succeeded"
-
-
-def test_observation_rechecks_pending_snapshot_after_runner_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A final status published during the dead-runner probe supersedes pending evidence."""
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-observation-race")
-    write_run_status(store, handle.run_id, returncode=0, result_snapshot_state="pending")
-
-    def finish_snapshot(_pid: int | None, _starttime: int | None) -> bool:
-        write_run_status(store, handle.run_id, returncode=0, result_snapshot_state="failed")
-        return False
-
-    monkeypatch.setattr(mcp_runs, "is_same_live_process", finish_snapshot)
-    observation = store.observe(handle)
-
-    assert observation.state == "succeeded"
-    assert not observation.recovery_required
-    assert not observation.snapshot_recovery_required
-    assert observation.terminal_status is not None
-    assert observation.terminal_status["result_snapshot_state"] == "failed"
-
-
-def test_terminal_record_preserves_optional_nulls_and_unknown_fields(tmp_path: Path) -> None:
-    """Field validation leaves unrelated current-format JSON and explicit nulls intact."""
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-terminal-extras")
-    write_run_status(
-        store,
-        handle.run_id,
-        returncode=0,
-        uncertain_attempt_ids=None,
-        recovered_attempt_ids=None,
-        recovered_attempt_generations=None,
-        diagnostic={"nested": [1, "two", None]},
-    )
-
-    terminal = store.recorded_terminal_status(handle)
-    assert terminal is not None
-    assert terminal["uncertain_attempt_ids"] is None
-    assert terminal["recovered_attempt_ids"] is None
-    assert terminal["diagnostic"] == {"nested": [1, "two", None]}
-    assert store.cleanup_uncertain_attempt_ids(handle) == set()

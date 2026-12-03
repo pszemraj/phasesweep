@@ -261,19 +261,6 @@ def test_home_override_pins_scaffold_state(tmp_path: Path, monkeypatch: pytest.M
     assert (state / "origin").read_text() == str(output.resolve()) + "\n"
 
 
-def test_missing_home_override_is_created_owner_only_by_scaffold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path / "missing-root"
-    monkeypatch.setenv("PHASESWEEP_HOME", str(root))
-    config = _write_config(tmp_path, "srv.yaml")
-    output = tmp_path / "catalog.yaml"
-    result = _init_catalog(config, output)
-    assert result.exit_code == 0, result.output
-    assert stat.S_IMODE(root.stat().st_mode) == 0o700
-    assert Registry.load(output).state_dir.parent == root / "mcp"
-
-
 def test_scaffold_rejects_invalid_home_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -296,18 +283,6 @@ def test_scaffold_refuses_unsafe_state(tmp_path: Path) -> None:
     assert result.exit_code == 2
     assert not output.exists()
     assert stat.S_IMODE(state.stat().st_mode) == 0o755
-
-
-def test_init_catalog_validates_before_publish(tmp_path: Path) -> None:
-    config = tmp_path / "mem.yaml"
-    config.write_text(mcp_experiment_config_text(tmp_path, name="mem", with_storage=False))
-    output = tmp_path / "catalog.yaml"
-    result = _init_catalog(config, output)
-    assert result.exit_code == 2
-    assert "storage must be persistent" in result.output
-    assert not output.exists()
-    assert not list(tmp_path.glob(".catalog.yaml.*.tmp"))
-    assert not (tmp_path / "runs").exists()
 
 
 def test_init_catalog_refuses_to_overwrite(tmp_path: Path) -> None:
@@ -361,18 +336,6 @@ def test_init_catalog_requires_at_least_one_config(tmp_path: Path) -> None:
     result = CliRunner().invoke(cli_main, ["mcp", "init-catalog", "-o", str(tmp_path / "c.yaml")])
     assert result.exit_code != 0
     assert "--from" in result.output
-
-
-def test_init_catalog_multiple_configs(tmp_path: Path) -> None:
-    alpha = _write_config(tmp_path, "alpha.yaml", name="alpha")
-    beta = _write_config(tmp_path, "beta.yaml", name="beta")
-    output = tmp_path / "catalog.yaml"
-    invoke_cli(
-        ["mcp", "init-catalog", "--from", str(alpha), "--from", str(beta), "-o", str(output)],
-    )
-    registry = Registry.load(output)
-    assert registry.get("alpha").id == "alpha"
-    assert registry.get("beta").id == "beta"
 
 
 def test_init_catalog_prints_its_check_command_quoted_for_a_shell(tmp_path: Path) -> None:

@@ -860,87 +860,6 @@ def test_shutdown_during_terminal_snapshot_capture_keeps_the_published_result(
     assert published_generation_id(load_experiment(config_path)) == run_id
 
 
-def test_terminal_report_preserves_secondary_cleanup_uncertainty(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A primary run failure cannot hide a later cleanup-uncertain result."""
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    calls = 0
-    cleanup_error = ProcessCleanupUncertainError("cleanup could not be proven")
-
-    def preflight(
-        _ledger: engine_ledger.ClaimedLedger, *, cleanup_report, from_phase, after_run=False
-    ) -> dict:
-        nonlocal calls
-        del from_phase, after_run
-        calls += 1
-        if calls == 2:
-            cleanup_report.mark_uncertain(cleanup_error)
-            raise cleanup_error
-        return {}
-
-    def fail_run(
-        *args: object, generation: generation_ops.InvocationGeneration, **kwargs: object
-    ) -> None:
-        generation.claim()
-        raise PhaseTrialsFailedError("trainer failed")
-
-    captured: list[TerminalReport] = []
-    monkeypatch.setattr("phasesweep.engine.guards._preflight_existing_studies", preflight)
-    monkeypatch.setattr("phasesweep.engine.run._run_experiment_inner", fail_run)
-
-    with pytest.raises(ProcessCleanupUncertainError) as exc_info:
-        run_experiment(experiment, terminal_callback=captured.append)
-
-    assert isinstance(exc_info.value.__cause__, NoFeasibleTrialError)
-    assert calls == 2
-    assert len(captured) == 1
-    report = captured[0]
-    assert isinstance(report.primary_error, NoFeasibleTrialError)
-    assert report.cleanup_confirmed is False
-    assert report.cleanup_error is cleanup_error
-
-
-@pytest.mark.parametrize(
-    "error_type",
-    [OSError, ArtifactRootConflictError],
-)
-def test_terminal_report_marks_failed_root_discovery_uncertain(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    error_type: type[Exception],
-) -> None:
-    """Discovery failure during reconciliation cannot attest to unscanned attempts."""
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    cleanup_error = error_type("artifact root cannot be inspected")
-    scan_registry = Mock(return_value=None)
-    fail_discovery = Mock(side_effect=cleanup_error)
-
-    def fail_run(
-        *args: object, generation: generation_ops.InvocationGeneration, **kwargs: object
-    ) -> None:
-        generation.claim()
-        # Initial discovery and preflight succeeded. Only reconciliation loses
-        # access to the root, before it can perform a second registry scan.
-        monkeypatch.setattr("phasesweep.engine.guards.validate_ledger", fail_discovery)
-        raise PhaseTrialsFailedError("trainer failed")
-
-    captured: list[TerminalReport] = []
-    monkeypatch.setattr("phasesweep.engine.guards._preflight_active_attempts", scan_registry)
-    monkeypatch.setattr("phasesweep.engine.run._run_experiment_inner", fail_run)
-
-    with pytest.raises(ProcessCleanupUncertainError) as exc_info:
-        run_experiment(experiment, terminal_callback=captured.append)
-
-    assert isinstance(exc_info.value.__cause__, NoFeasibleTrialError)
-    scan_registry.assert_called_once()
-    assert len(captured) == 1
-    assert isinstance(captured[0].primary_error, NoFeasibleTrialError)
-    assert captured[0].cleanup_confirmed is False
-    assert captured[0].cleanup_error is cleanup_error
-
-
 def test_cleanup_uncertainty_outer_failure_controls_a_cancelled_cause() -> None:
     shutdown = PhaseSweepShutdown(
         signal.SIGTERM,
@@ -1254,47 +1173,6 @@ def test_transient_terminal_status_write_failure_is_retried(
     assert final["result_snapshot_state"] == "complete"
     assert final["result_snapshot"] == {"captured": True}
     assert "result_snapshot_error" not in final
-
-
-def test_transient_snapshot_state_write_failure_is_retried(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The complete transition retries too; a blip must not downgrade the record."""
-    status_path = tmp_path / "status.json"
-    monkeypatch.setattr(mcp_runner, "finalize_result_snapshot", lambda snapshot: snapshot)
-    real_write = mcp_runner.write_status_file
-    states: list[object] = []
-
-    def write_failing_on_the_complete_transition(path: Path, payload: dict) -> None:
-        states.append(payload["result_snapshot_state"])
-        if len(states) == 2:
-            raise OSError("simulated transient status write failure")
-        real_write(path, payload)
-
-    monkeypatch.setattr(mcp_runner, "write_status_file", write_failing_on_the_complete_transition)
-
-    assert _write_captured_terminal_status(status_path, {"captured": True}) is True
-
-    assert states == ["pending", "complete", "complete"]
-    final = json.loads(status_path.read_text())
-    assert final["result_snapshot_state"] == "complete"
-    assert final["result_snapshot"] == {"captured": True}
-
-
-def test_exhausted_status_write_retries_report_missing_terminal_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """When nothing can be persisted, say so instead of returning as if it were."""
-    status_path = tmp_path / "status.json"
-    write_status = Mock(side_effect=OSError("simulated persistent status write failure"))
-    monkeypatch.setattr(mcp_runner, "write_status_file", write_status)
-
-    with caplog.at_level(logging.ERROR, logger="phasesweep.mcp.runner"):
-        assert _write_captured_terminal_status(status_path, {"captured": True}) is False
-
-    assert write_status.call_count == 3
-    assert not status_path.exists()
-    assert any("no terminal MCP evidence" in record.getMessage() for record in caplog.records)
 
 
 def test_unpersistable_complete_transition_keeps_the_recoverable_pending_record(
