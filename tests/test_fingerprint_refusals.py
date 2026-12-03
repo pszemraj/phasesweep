@@ -14,7 +14,6 @@ from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.artifact_roots import (
     _check_artifact_root_binding,
-    _check_study_artifact_root,
 )
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
@@ -28,7 +27,7 @@ from phasesweep.engine.fingerprints import (
     _verify_fingerprint,
 )
 from phasesweep.engine.paths import _artifact_root_binding_path, _experiment_dir
-from phasesweep.engine.state import ARTIFACT_ROOT_ATTR, Winner, _recorded_identity
+from phasesweep.engine.state import Winner, _recorded_identity
 from phasesweep.errors import (
     FRESH_STUDY,
     NEW_STUDY_STEP,
@@ -325,21 +324,6 @@ def test_a_binding_of_another_shape_is_malformed_not_a_mismatch(tmp_path: Path, 
 
     assert caught.value.action is OperatorAction.RESTORE_TREE
     assert caught.value.remediation is None
-
-
-def test_a_study_bound_to_another_root_gets_a_step_that_fits(tmp_path: Path) -> None:
-    """A study that publishes elsewhere is told to restore the root's inputs or start fresh."""
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    study = optuna.create_study(study_name="t::p")
-    study.set_user_attr(ARTIFACT_ROOT_ATTR, "/old/place/runs/t")
-
-    with pytest.raises(ArtifactRootConflictError, match="publishes into artifact root") as caught:
-        _check_study_artifact_root(study, experiment)
-
-    assert caught.value.remediation == (
-        "Restore the `workdir` and `experiment` that give the recorded artifact root, or "
-        f"{FRESH_STUDY}."
-    )
 
 
 def test_a_renamed_parent_that_supplies_the_same_values_keeps_the_childs_study() -> None:

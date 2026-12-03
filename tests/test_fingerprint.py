@@ -59,6 +59,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import (
+    FRESH_STUDY,
     OperatorAction,
     ProcessCleanupUncertainError,
     operator_step,
@@ -649,6 +650,10 @@ def test_second_workdir_is_rejected_and_leaves_the_bound_root_untouched(tmp_path
     assert str(bound_root) in message
     assert str(_experiment_dir(moved)) in message
     assert excinfo.value.action is OperatorAction.FIX_CONFIG
+    assert excinfo.value.remediation == (
+        "Restore the `workdir` and `experiment` that give the recorded artifact root, or "
+        f"{FRESH_STUDY}."
+    )
     assert tree_snapshot(bound_root) == before
     for phase in bound.phases:
         assert phase_study(bound, phase.name).user_attrs[ARTIFACT_ROOT_ATTR] == str(bound_root)
