@@ -210,22 +210,19 @@ def test_cpu_work_needs_no_gpu_detection_opt_in(monkeypatch, pool_kwargs, visibl
             assert gid.visible_devices == visible
 
 
-def test_single_job_fails_when_nvidia_smi_is_broken_on_gpu_host(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
-
-    with pytest.raises(GpuConfigurationError, match="could not enumerate GPUs.*no GPU locks"):
-        GpuPool.create(n_jobs=1)
-
-
+@pytest.mark.parametrize(("ambient", "visible"), [("0,1", ""), (None, None)])
 def test_ambient_cuda_visibility_fails_when_nvidia_smi_is_broken_on_gpu_host(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    ambient: str | None,
+    visible: str | None,
 ) -> None:
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
+    """A GPU host with a failed inventory probe refuses unless fail-open is explicit."""
+    if ambient is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ambient)
+        monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
 
     with pytest.raises(GpuConfigurationError, match="could not enumerate GPUs.*no GPU locks"):
@@ -234,25 +231,13 @@ def test_ambient_cuda_visibility_fails_when_nvidia_smi_is_broken_on_gpu_host(
     with caplog.at_level(logging.WARNING, logger="phasesweep.runtime.gpu"):
         pool = GpuPool.create(n_jobs=1, allow_no_gpu=True)
     with pool.acquire() as assignment:
-        assert assignment.visible_devices == ""
-    assert "trials run without GPU host locks and with CUDA_VISIBLE_DEVICES=''" in caplog.text
-    assert "or CUDA isolation" not in caplog.text
-
-
-def test_broken_nvidia_smi_requires_explicit_fail_open_opt_in(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
-
-    with caplog.at_level(logging.WARNING, logger="phasesweep.runtime.gpu"):
-        pool = GpuPool.create(n_jobs=1, allow_no_gpu=True)
-
-    with pool.acquire() as assignment:
-        assert assignment.visible_devices is None
-    assert pool._devices == []
-    assert any("allow_no_gpu_isolation: true" in record.message for record in caplog.records)
+        assert assignment.visible_devices == visible
+    if ambient is None:
+        assert pool._devices == []
+        assert any("allow_no_gpu_isolation: true" in record.message for record in caplog.records)
+    else:
+        assert "trials run without GPU host locks and with CUDA_VISIBLE_DEVICES=''" in caplog.text
+        assert "or CUDA isolation" not in caplog.text
 
 
 @pytest.mark.parametrize(
