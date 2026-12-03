@@ -35,6 +35,4 @@ The generator keeps the fixture independent of the generating host:
 - `execution.inherit_env: none` uses the pinned `FIXTURE_ENVIRONMENT` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py): `PATH=/usr/bin:/bin`, `HOME=/home/phasesweep`, `USER=LOGNAME=phasesweep`, `LANG=C.UTF-8`, `TZ=UTC`, and `LC_ALL` unset. These values are stored in the ledger under the [trainer contract](../../../docs/config.md#trainer-contract). The trainer uses the shell's `printf` builtin.
 - `execution.cwd: /` keeps the experiment fingerprints independent of the generating checkout and invocation directory.
 
-A test that resumes the fixture and allocates trials calls `pin_fixture_environment(monkeypatch)` from [`ledger_fixtures.py`](../../ledger_fixtures.py) to match the recorded environment.
-
 Generated identities, timestamps, paths and SCM metadata vary between regenerations; the pinned trainer environment and its checksum stay fixed.

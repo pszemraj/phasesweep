@@ -41,7 +41,6 @@ from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
 from phasesweep.runtime.json import JsonObject, json_list, json_object
 from tests.fixtures.make_ledger_fixtures import (
-    FIXTURE_ENVIRONMENT,
     LEDGER_FILENAME,
     experiment_payload,
     storage_url,
@@ -241,22 +240,6 @@ def copy_fixture(name: str, dest: Path) -> Path:
     return dest
 
 
-def pin_fixture_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give this process the base environment the fixture's trials were generated under.
-
-    A test that resumes a fixture study and allocates new trials passes the environment
-    cohort check only from that environment, since each recorded trial holds its tracked
-    values.
-
-    :param pytest.MonkeyPatch monkeypatch: The test's monkeypatch, which undoes the pin.
-    """
-    for name, value in FIXTURE_ENVIRONMENT.items():
-        if value is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, value)
-
-
 def write_fixture_config(config_path: Path, *, ledger_dir: Path, workdir: Path) -> Experiment:
     """Write and load the fixture experiment config for a materialized copy.
 
@@ -424,23 +407,6 @@ def winner_payload(experiment: Experiment, generation_id: str, phase: str = "p")
     return loaded
 
 
-def published_survivorship(experiment: Experiment) -> JsonObject:
-    """Read the survivorship check that phase ``p``'s published winner records.
-
-    :param Experiment experiment: Experiment holding the publication.
-    :return JsonObject: The check's verdict and counts.
-    """
-    generation_id = published_generation_id(experiment)
-    assert generation_id is not None
-    confound = winner_payload(experiment, generation_id)["confound"]
-    assert isinstance(confound, dict)
-    checks = confound["checks"]
-    assert isinstance(checks, dict)
-    survivorship = checks["survivorship"]
-    assert isinstance(survivorship, dict)
-    return survivorship
-
-
 def reseal_winner(
     experiment: Experiment,
     generation_id: str,
@@ -476,22 +442,6 @@ def reseal_winner(
         phase_item["winner_source"] = dict(winner_source)
     summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
     reanchor_summary_pointer(_last_successful_generation_path(experiment), summary_path)
-
-
-def republish_as_incomplete(experiment: Experiment, phase: str = "p") -> None:
-    """Reseal the last-success publication so ``phase``'s winner is a partial result that still validates."""
-    generation = published_generation_id(experiment)
-    assert generation is not None
-    winner = winner_payload(experiment, generation, phase)
-    completion = winner["completion"]
-    assert isinstance(completion, dict)
-    completion["incomplete"] = True
-    summary_path = _generation_summary_path(experiment, generation)
-    summary = yaml.safe_load(summary_path.read_text())
-    (mirrored,) = [entry for entry in summary["phases"] if entry["name"] == phase]
-    mirrored["completion"]["incomplete"] = True
-    summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
-    reseal_winner(experiment, generation, winner, phase=phase)
 
 
 def forbid_file_backed_storage(

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import errno
-import json
 import os
 import shlex
 import sys
@@ -69,20 +67,6 @@ def mlflow_run(binding, *, status="FINISHED", metrics=None):
             tags=worker.identity_tags(binding), params={}, metrics=metrics or {"loss": 2.0}
         ),
     )
-
-
-def delivery_record(generation_id, *, state="pending", **fields):
-    """Return a delivery record holding every field delivery reads, for a test that writes one."""
-    return {
-        "schema_version": 1,
-        "generation_id": generation_id,
-        "state": state,
-        "source": {},
-        "binding": {},
-        "projection": {"timestamp": 0},
-        "finish": None,
-        **fields,
-    }
 
 
 def attempt_identity(generation_id="a" * 32, attempt_id="b" * 32):
@@ -167,14 +151,6 @@ def run_mlflow_worker_in_process(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(process, "run_supervised", run_in_process)
 
 
-def scripted_response(script, request):
-    """Consume the next response for an action, evaluating deferred responses."""
-    if not script.get(request["action"]):
-        pytest.fail(f"Unscripted {request['action']} request.")
-    response = script[request["action"]].pop(0)
-    return response() if callable(response) else response
-
-
 def mlflow_binder(
     tmp_path: Path,
     slot: str,
@@ -204,48 +180,6 @@ def mlflow_binder(
     return partial(
         session._create_bound, experiment, identity, path, {}, run_name="r", deadline=None
     ), path
-
-
-class FakeWorkerProcess:
-    """A stand-in for the worker process behind the real controller and its response reader.
-
-    Each request is answered with the next scripted response for its action. The controller's
-    first read of the response to an action named in ``unreadable`` fails with EIO.
-    Callable responses are evaluated when requested; non-MLflow processes run normally.
-    """
-
-    def __init__(self, monkeypatch, *, unreadable=(), **script):
-        self.script = {action: list(responses) for action, responses in script.items()}
-        self.unreadable = set(unreadable)
-        self.requests = []
-        self.real_supervised = process.run_supervised
-        real_read = Path.read_text
-
-        def read_text(path, *args, **kwargs):
-            if path.name == "response.json" and self.requests:
-                action = self.requests[-1]["action"]
-                if action in self.unreadable:
-                    self.unreadable.discard(action)
-                    raise OSError(errno.EIO, "injected response read failure", str(path))
-            return real_read(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "read_text", read_text)
-        monkeypatch.setattr(process, "run_supervised", self)
-
-    @property
-    def actions(self):
-        return [request["action"] for request in self.requests]
-
-    def __call__(self, command, **kwargs):
-        parts = shlex.split(command)
-        if not any(part.endswith("/tracking/mlflow.py") for part in parts):
-            return self.real_supervised(command, **kwargs)
-        request_path, response_path = (Path(part) for part in parts[-2:])
-        request = json.loads(request_path.read_text(encoding="utf-8"))
-        self.requests.append(request)
-        response = scripted_response(self.script, request)
-        response_path.write_text(json.dumps(response), encoding="utf-8")
-        return process.ProcessResult(return_code=0, timed_out=False, pid=0, duration_seconds=0)
 
 
 def leave_cleanup_uncertain_attempt(experiment, monkeypatch, **run_kwargs):

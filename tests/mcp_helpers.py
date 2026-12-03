@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import json
 import os
 import subprocess
 import sys
@@ -31,7 +30,7 @@ from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.registry import Registry, VisibleParamsPolicy
 from phasesweep.mcp.runs import RunHandle, RunLaunchState, RunStore, write_status_file
 from phasesweep.mcp.tools import PhaseSweepMCP
-from phasesweep.runtime.files import open_private_text, private_atomic_write_text
+from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import REPO, make_experiment, reaped_pid, restored_signal_ownership
@@ -539,26 +538,6 @@ def write_runner_heartbeat(store: RunStore, run_id: str, *, age_seconds: float =
     return path
 
 
-def record_confirmed_recovery(store: RunStore, handle: RunHandle) -> None:
-    """Write the evidence a confirmed ``recover-run`` leaves, settling the run's process cleanup.
-
-    :param RunStore store: Store owning the run.
-    :param RunHandle handle: Run whose cleanup recovery settled.
-    """
-    private_atomic_write_text(
-        store.cleanup_recovery_path(handle.run_id),
-        json.dumps(
-            {
-                "run_id": handle.run_id,
-                "config_sha256": handle.config_sha256,
-                "cleanup_confirmed": True,
-                "reaped_attempt_ids": [],
-                "reaped_attempt_locations": {},
-            }
-        ),
-    )
-
-
 def _stage_run(
     store: RunStore,
     config: Path,
@@ -632,18 +611,6 @@ def stage_live_run(
         run_id=run_id,
         experiment_id=experiment_id,
         visible_params_at_launch=visible_params_at_launch,
-    )
-
-
-def stage_launching_run(store: RunStore, run_id: str, config: Path) -> RunHandle:
-    """Persist the launch handle and config snapshot a server saves before it spawns the runner."""
-    return _stage_run(
-        store,
-        config,
-        make_run_handle,
-        run_id=run_id,
-        experiment_id="srv",
-        launch_state="launching",
     )
 
 

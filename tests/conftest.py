@@ -22,18 +22,15 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Literal, NoReturn, ParamSpec, Protocol, TypeVar
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol
 
 import optuna
 import pytest
 import yaml
 from click.testing import CliRunner, Result
-from pydantic import ValidationError
 
 import phasesweep.engine.artifacts as artifact_io
 import phasesweep.engine.generation as generation_ops
-import phasesweep.engine.ledger as engine_ledger
-from phasesweep import load_experiment
 from phasesweep.cli import cli
 from phasesweep.cli import main as cli_boundary
 from phasesweep.config.models import (
@@ -54,11 +51,9 @@ from phasesweep.engine.fingerprints import _judge_record, _verify_fingerprint, p
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.optuna import _measured_trial_count
 from phasesweep.engine.paths import _last_successful_generation_path, _run_log_path
-from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     ATTEMPT_ID_ATTR,
-    FAILURE_REASON_ATTR,
     GENERATION_ID_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     PHASE_DECISION_ATTR,
@@ -105,35 +100,12 @@ if TYPE_CHECKING:
 # Repository root, derived from the conftest location. Tests that copy/edit
 # the example experiment.yaml read this so they don't hard-code paths.
 REPO = Path(__file__).resolve().parent.parent
-_P = ParamSpec("_P")
-_R = TypeVar("_R")
-
-# A support module's asserts keep pytest's failure introspection only when registered here, before
-# any test module imports it.
-pytest.register_assert_rewrite("tests.error_routing_helpers")
 
 #: Skip marker for a test or parametrized case that needs the kernel to deny a
 #: permission. Root bypasses file modes, so there the denial never happens.
 requires_nonroot = pytest.mark.skipif(
     os.geteuid() == 0, reason="root bypasses file permissions, so no denial can be provoked"
 )
-
-
-def raise_after_first_successful_call(
-    callback: Callable[_P, _R],
-    error: BaseException,
-) -> tuple[Callable[_P, _R], list[None]]:
-    """Wrap ``callback`` so its first successful call raises ``error`` afterward."""
-    calls: list[None] = []
-
-    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-        result = callback(*args, **kwargs)
-        calls.append(None)
-        if len(calls) == 1:
-            raise error
-        return result
-
-    return wrapped, calls
 
 
 def patch_directory_fsync_failure(
@@ -212,36 +184,6 @@ def fail_pointer_commit(
         original_write(path, payload)
 
     monkeypatch.setattr(artifact_io, "_write_yaml_atomic", flaky_write)
-
-
-def patch_published_trial_read_failure(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
-    """Fail trial reads only during the published-study check, after study opening.
-
-    :param pytest.MonkeyPatch monkeypatch: Patch scope for the published check.
-    :param Exception error: Error raised by the check's trial reads.
-    """
-    real_check = engine_ledger._check_published_phase_studies
-
-    def fail_trial_read(*_args: object, **_kwargs: object) -> NoReturn:
-        raise error
-
-    def check_while_reads_fail(
-        experiment: Experiment,
-        loaded: Mapping[str, optuna.Study],
-        *,
-        from_phase: str | None = None,
-    ) -> None:
-        with monkeypatch.context() as reads:
-            reads.setattr(optuna.Study, "get_trials", fail_trial_read)
-            real_check(experiment, loaded, from_phase=from_phase)
-
-    monkeypatch.setattr(engine_ledger, "_check_published_phase_studies", check_while_reads_fail)
-
-
-def assert_advises_target(message: str, before: int, after: int, action: str) -> None:
-    """Assert phase p's retry target and what it retries."""
-    assert f"phases[p].n_trials from {before} to {after} and rerun" in message
-    assert action in message
 
 
 def patch_rejected_trial_user_attr(
@@ -558,37 +500,6 @@ def fingerprint_refusal(
     with pytest.raises(StudyFingerprintMismatchError) as caught:
         _verify_fingerprint(study, experiment, experiment.phases[0], {})
     return caught.value
-
-
-def no_winner_remedy(
-    experiment: Experiment,
-    reasons: list[str | None],
-    *,
-    phase_name: str = "p",
-    grid: bool = False,
-) -> str:
-    """Return the step selection gives when every trial of a phase failed with ``reasons``.
-
-    :param Experiment experiment: Experiment that holds the phase.
-    :param list[str | None] reasons: One failure reason per failed trial; ``None`` records none.
-    :param str phase_name: Phase whose trials failed.
-    :param bool grid: Give each trial its own grid point, as the grid sampler assigns them.
-    :return str: The remediation of the refusal selection raises.
-    """
-    study = optuna.create_study()
-    for index, reason in enumerate(reasons):
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=optuna.trial.TrialState.FAIL,
-                user_attrs={} if reason is None else {FAILURE_REASON_ATTR: reason},
-                system_attrs={"grid_id": index} if grid else {},
-            )
-        )
-    with pytest.raises(NoFeasibleTrialError) as refused:
-        select_winner(study, experiment, phase_name=phase_name)
-    remedy = refused.value.remediation
-    assert remedy is not None
-    return remedy
 
 
 def record_accepted_partial_timeout(study: optuna.Study, target: int) -> None:
@@ -1094,12 +1005,6 @@ def write_yaml(tmp_path: Path, body: str) -> Path:
     p = tmp_path / "exp.yaml"
     p.write_text(textwrap.dedent(body))
     return p
-
-
-def assert_invalid_experiment_yaml(tmp_path: Path, body: str, match: str) -> None:
-    """Assert that one YAML experiment fails model validation."""
-    with pytest.raises(ValidationError, match=match):
-        load_experiment(write_yaml(tmp_path, body))
 
 
 def after_banner(console: str) -> str:
