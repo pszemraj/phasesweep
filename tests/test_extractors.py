@@ -98,18 +98,6 @@ def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_pat
     assert "reading settings that do not read it" in unrecorded.detail
 
 
-def test_json_float_overflow_is_invalid_evidence(tmp_path):
-    from phasesweep.runtime.json import json_float
-
-    with pytest.raises(ValueError, match="not a number a float can hold"):
-        json_float(10**400, label="objective")
-    (tmp_path / "result.json").write_text(json.dumps({"x": 10**400}))
-    with pytest.raises(ExtractorError, match="not a number a float can hold"):
-        run_extractor(
-            make_trial_context(tmp_path), JsonExtractor(type="json", path="result.json", key="x")
-        )
-
-
 @pytest.mark.parametrize("backend", ["wandb", "mlflow"])
 @pytest.mark.parametrize("consumer", ["extractor", "gate"])
 @pytest.mark.parametrize("failure", [ExtractorError, DeadlineExceededError])
@@ -1298,12 +1286,18 @@ def _assert_log_regex_provenance(
         ("result.json", "x", {"x": "abc"}, r"\(str\) is not a number"),
         ("result.json", "x", {"x": "1.25"}, r"\(str\) is not a number"),
         ("result.json", "x", {"x": True}, r"\(bool\) is not a number"),
+        ("result.json", "x", {"x": 10**400}, "not a number a float can hold"),
     ],
-    ids=["missing_file", "missing_key", "non_numeric", "numeric_string", "boolean"],
+    ids=["missing_file", "missing_key", "non_numeric", "numeric_string", "boolean", "overflow"],
 )
 def test_json_extractor_reports_missing_or_nonnumeric_values(
     tmp_path, filename, key, payload, match
 ):
+    if payload == {"x": 10**400}:
+        from phasesweep.runtime.json import json_float
+
+        with pytest.raises(ValueError, match=match):
+            json_float(payload["x"], label="objective")
     if payload is not None:
         (tmp_path / filename).write_text(json.dumps(payload))
     cfg = JsonExtractor(type="json", path=filename, key=key)
