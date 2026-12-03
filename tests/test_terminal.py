@@ -99,12 +99,21 @@ def test_wrap_never_cuts_a_word_at_a_hyphen_or_a_slash() -> None:
     ]
 
 
-def test_fit_lines_hangs_every_later_line_and_paragraph_under_the_label() -> None:
-    """The label leads the first line only, and a path wider than the line stays whole."""
-    path = "/data/" + "x" * 40
-    lines = fit_lines(f"Open {path} and rerun the failed trial.\nThen check it.", 30, label="fix:")
+def test_fit_lines_indents_the_label_and_every_later_line_alike() -> None:
+    """Wrapped text hangs under its label, and paths and indented commands stay whole."""
+    assert fit_lines(
+        "exited with code 3 before the metric file was written", 34, label="reason:", indent="    "
+    ) == [
+        "    reason: exited with code 3",
+        "            before the metric file",
+        "            was written",
+    ]
+    assert fit_lines("", 34, label="reason:", indent="    ") == ["    reason:"]
 
-    assert lines == [
+    path = "/data/" + "x" * 40
+    assert fit_lines(
+        f"Open {path} and rerun the failed trial.\nThen check it.", 30, label="fix:"
+    ) == [
         "fix: Open",
         f"     {path}",
         "     and rerun the failed",
@@ -113,26 +122,8 @@ def test_fit_lines_hangs_every_later_line_and_paragraph_under_the_label() -> Non
     ]
     assert fit_lines("", 30, label="fix:") == ["fix:"]
 
-
-def test_fit_lines_indents_the_label_and_every_later_line_alike() -> None:
-    """An indent precedes the label and the text it hangs under, and counts toward the width."""
-    lines = fit_lines(
-        "exited with code 3 before the metric file was written", 34, label="reason:", indent="    "
-    )
-
-    assert lines == [
-        "    reason: exited with code 3",
-        "            before the metric file",
-        "            was written",
-    ]
-    assert fit_lines("", 34, label="reason:", indent="    ") == ["    reason:"]
-
-
-def test_fit_lines_keeps_an_indented_command_whole_under_a_label() -> None:
-    """A command line indented in the message is never wrapped, labelled or not."""
     command = "  phasesweep run ./sweep.yaml --set storage=null --from-phase depth"
     message = f"The run stopped before its first trial. Rerun it:\n{command}"
-
     assert fit_lines(message, 40) == [
         "The run stopped before its first trial.",
         "Rerun it:",
