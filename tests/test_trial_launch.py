@@ -1009,57 +1009,6 @@ def test_recorded_environment_resolves_mlflow_name_and_run_bindings(
     assert recorded["env"]["MLFLOW_RUN_ID"] == "native-id"
 
 
-def test_passthrough_value_rotation_preserves_semantic_environment_digest(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    execution = ExecutionContext(inherit_env="none", passthrough_env=["WANDB_API_KEY"])
-    experiment = make_experiment(execution=execution)
-
-    monkeypatch.setenv("WANDB_API_KEY", "first-secret")
-    first = _environment_identity(experiment, "p")
-    monkeypatch.setenv("WANDB_API_KEY", "rotated-secret")
-    second = _environment_identity(experiment, "p")
-
-    assert first.digest == second.digest
-    assert first.values["WANDB_API_KEY"] == "first-secret"
-    assert second.values["WANDB_API_KEY"] == "rotated-secret"
-
-
-@pytest.mark.parametrize(
-    "execution",
-    [
-        pytest.param(ExecutionContext(), id="default"),
-        pytest.param(ExecutionContext(inherit_env="all"), id="all"),
-        pytest.param(ExecutionContext(inherit_env=["HF_HOME"]), id="list"),
-        pytest.param(ExecutionContext(passthrough_env=["SOME_TOKEN"]), id="written-token"),
-        pytest.param(ExecutionContext(passthrough_env=["TMPDIR"]), id="written-tmpdir"),
-        pytest.param(
-            ExecutionContext(inherit_env=["HF_HOME"], passthrough_env=["SOME_TOKEN"]),
-            id="list-and-written-token",
-        ),
-    ],
-)
-def test_environment_digest_ignores_tmpdir_only(
-    monkeypatch: pytest.MonkeyPatch, execution: ExecutionContext
-) -> None:
-    """``TMPDIR`` is built-in pass-through, so a sandbox's scratch path never splits a cohort."""
-    experiment = make_experiment(execution=execution)
-
-    monkeypatch.setenv("TMPDIR", "/sandbox/tmp")
-    first = _environment_identity(experiment, "p")
-    monkeypatch.setenv("TMPDIR", "/tmp")
-    second = _environment_identity(experiment, "p")
-    monkeypatch.setenv("PATH", "/another/bin")
-    third = _environment_identity(experiment, "p")
-
-    assert first.digest == second.digest
-    assert first.values["TMPDIR"] == "/sandbox/tmp"
-    assert second.values["TMPDIR"] == "/tmp"
-    assert "TMPDIR" in first.values
-    assert "TMPDIR" not in first.tracked
-    assert third.digest != second.digest
-
-
 def test_skipped_phase_drift_uses_that_phases_remote_bindings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

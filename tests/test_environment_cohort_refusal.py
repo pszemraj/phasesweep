@@ -320,27 +320,59 @@ def test_the_remediation_names_every_variable_though_the_message_counts_the_rest
         assert f"`{name}`" in refusal.remediation
 
 
+@pytest.mark.parametrize(
+    "execution",
+    [
+        pytest.param(ExecutionContext(), id="default"),
+        pytest.param(ExecutionContext(inherit_env="all"), id="all"),
+        pytest.param(ExecutionContext(inherit_env=["HF_HOME"]), id="list"),
+        pytest.param(ExecutionContext(passthrough_env=["SOME_TOKEN"]), id="written-token"),
+        pytest.param(ExecutionContext(passthrough_env=["TMPDIR"]), id="written-tmpdir"),
+        pytest.param(
+            ExecutionContext(inherit_env=["HF_HOME"], passthrough_env=["SOME_TOKEN"]),
+            id="list-and-written-token",
+        ),
+        pytest.param(
+            ExecutionContext(inherit_env="none", passthrough_env=["WANDB_API_KEY"]),
+            id="rotating-credential",
+        ),
+    ],
+)
 def test_inherit_all_does_not_split_the_cohort_on_an_untracked_ambient_variable(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, execution: ExecutionContext
 ) -> None:
-    """Shell state outside the base names is inherited untracked, so two shells share one cohort."""
-    experiment = make_experiment(execution=ExecutionContext(inherit_env="all"))
+    """Pass-through and untracked ambient changes preserve the cohort, but a changed PATH splits it."""
+    experiment = make_experiment(execution=execution)
     monkeypatch.setenv("SHLVL", "1")
     monkeypatch.setenv("OLDPWD", "/home/alice/earlier")
+    monkeypatch.setenv("TMPDIR", "/sandbox/tmp")
+    monkeypatch.setenv("WANDB_API_KEY", "first-secret")
     before = _identity(experiment)
     study = study_with_stamped_environment(before)
     monkeypatch.setenv("SHLVL", "3")
     monkeypatch.setenv("OLDPWD", "/home/alice/later")
     monkeypatch.setenv("PS_COHORT_EXTRA", "only-in-the-second-shell")
+    monkeypatch.setenv("TMPDIR", "/tmp")
+    monkeypatch.setenv("WANDB_API_KEY", "rotated-secret")
 
     after = _identity(experiment)
 
     assert after.digest == before.digest
     assert after.tracked == before.tracked
-    assert after.values["SHLVL"] == "3"
-    assert after.values["PS_COHORT_EXTRA"] == "only-in-the-second-shell"
-    assert not {"SHLVL", "OLDPWD", "PS_COHORT_EXTRA"} & set(after.tracked)
+    assert before.values["TMPDIR"] == "/sandbox/tmp"
+    assert after.values["TMPDIR"] == "/tmp"
+    assert "TMPDIR" not in before.tracked
+    if execution.inherit_env == "all":
+        assert after.values["SHLVL"] == "3"
+        assert after.values["PS_COHORT_EXTRA"] == "only-in-the-second-shell"
+        assert not {"SHLVL", "OLDPWD", "PS_COHORT_EXTRA"} & set(after.tracked)
+    if "WANDB_API_KEY" in execution.passthrough_env:
+        assert before.values["WANDB_API_KEY"] == "first-secret"
+        assert after.values["WANDB_API_KEY"] == "rotated-secret"
     _validate_environment_cohort(study, after)
+
+    monkeypatch.setenv("PATH", "/another/bin")
+    assert _identity(experiment).digest != after.digest
 
 
 def test_inherit_all_has_the_cohort_of_inherit_none(monkeypatch: pytest.MonkeyPatch) -> None:
