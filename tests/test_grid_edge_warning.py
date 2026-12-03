@@ -19,7 +19,6 @@ from phasesweep.config.search import (
     Sampler,
     SearchParam,
     grid_search_space,
-    sampler_warnings,
 )
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _generation_winner_path, _last_successful_generation_path
@@ -867,22 +866,3 @@ def test_overlap_warning_keeps_threshold_with_groups_and_leaves_the_remedy_to_sh
     assert payload["confound"]["evaluation_point"]["remedy"].startswith(
         "For a phase that searches training length, report progress="
     )
-
-
-@pytest.mark.parametrize("sampler", ["grid", "random"])
-@pytest.mark.parametrize("sampled", [False, True])
-def test_one_configuration_repeat_phase_has_no_failure_streak_advice(
-    sampler: str, sampled: bool
-) -> None:
-    """An unrankable single group cannot benefit from more failed repeat attempts."""
-    phase = Phase(
-        name="audit",
-        n_trials=3,
-        max_consecutive_failures=2,
-        repeats=Repeats(key="seed", values=[1, 2, 3]),
-        sampler=Sampler(type=sampler, seed=0),
-        search_space={"epochs": CategoricalParam(type="categorical", choices=[16])}
-        if sampled
-        else {},
-    )
-    assert not any("max_consecutive_failures" in warning for warning in sampler_warnings(phase))

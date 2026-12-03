@@ -31,7 +31,6 @@ from phasesweep.config.search import (
     FloatParam,
     Repeats,
     Sampler,
-    sampler_warnings,
 )
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
@@ -580,84 +579,6 @@ def _write_validation_config(tmp_path: Path, phases: str, *, persistent: bool = 
     if persistent:
         fields["storage"] = f"journal:///{tmp_path}/phases.journal"
     return write_experiment(tmp_path / "exp.yaml", **fields)
-
-
-_TPE_STARTUP_WARNING = (
-    "Phase 'lr': tpe with n_trials={budget} <= n_startup_trials=10 samples every trial at "
-    "random; set sampler.n_startup_trials below n_trials."
-)
-
-
-def _lr_phase(n_trials: int, **fields: object) -> dict[str, object]:
-    """Build a learning-rate search with the requested trial budget.
-
-    :param int n_trials: Trial budget.
-    :param object fields: Phase fields overriding the search defaults.
-    :return dict[str, object]: Raw phase for validation or dry-run configuration.
-    """
-    return {
-        "name": "lr",
-        "n_trials": n_trials,
-        "search_space": {"lr": {"type": "float", "low": 0.1, "high": 1.0}},
-        **fields,
-    }
-
-
-_TPE_SHARED_CASES = [
-    pytest.param(_lr_phase(5), [_TPE_STARTUP_WARNING.format(budget=5)], id="startup-only-budget"),
-    pytest.param(_lr_phase(11), [], id="budget-exceeds-startup"),
-    pytest.param(
-        {"name": "lr", "n_trials": 1, "fixed_overrides": {"lr": 0.1}},
-        [],
-        id="empty-search-space",
-    ),
-]
-_TPE_VALIDATE_CASES = [
-    pytest.param(_lr_phase(10), [_TPE_STARTUP_WARNING.format(budget=10)], id="startup-boundary"),
-    pytest.param(
-        _lr_phase(5, sampler={"type": "tpe", "n_startup_trials": 4}), [], id="startup-below-budget"
-    ),
-    pytest.param(_lr_phase(5, sampler={"type": "random"}), [], id="unseeded-random"),
-]
-_TPE_DRY_RUN_CASES = [
-    pytest.param(_lr_phase(5, sampler={"type": "random", "seed": 0}), [], id="seeded-random"),
-]
-
-
-@pytest.mark.parametrize(
-    ("phase", "warnings"), _TPE_SHARED_CASES + _TPE_VALIDATE_CASES + _TPE_DRY_RUN_CASES
-)
-def test_tpe_startup_warning(phase: dict[str, object], warnings: list[str]) -> None:
-    """A TPE search warns when every draw falls within its startup budget."""
-    assert sampler_warnings(Phase.model_validate(phase)) == warnings
-
-
-@pytest.mark.parametrize(("phase", "warnings"), _TPE_SHARED_CASES + _TPE_VALIDATE_CASES)
-def test_validate_reports_tpe_startup_warnings(
-    tmp_path: Path, phase: dict[str, object], warnings: list[str]
-) -> None:
-    """A startup warning appears immediately after the phase's sampler capability."""
-    path = write_experiment(tmp_path / "exp.yaml", phases=[phase])
-    result = invoke_cli(["validate", str(path)])
-    lines = [line.strip() for line in result.output.splitlines()]
-    expected = [f"warning: {message}" for message in warnings]
-    assert [line for line in lines if "warning:" in line] == expected
-    if expected:
-        capability = lines.index("phase 'lr': sampler=tpe (not resumable: in-memory storage)")
-        assert lines[capability + 1] == expected[0]
-
-
-@pytest.mark.parametrize(("phase", "warnings"), _TPE_SHARED_CASES + _TPE_DRY_RUN_CASES)
-def test_dry_run_reports_tpe_startup_warnings(
-    caplog: pytest.LogCaptureFixture, phase: dict[str, object], warnings: list[str]
-) -> None:
-    """The dry run logs every startup warning at WARNING level."""
-    caplog.set_level(logging.INFO)
-    run_experiment(make_experiment(phases=[Phase.model_validate(phase)]), dry_run=True)
-    records = [r for r in caplog.records if r.getMessage().startswith("DRY RUN warning:")]
-    assert [(r.levelno, r.getMessage()) for r in records] == [
-        (logging.WARNING, f"DRY RUN warning: {message}") for message in warnings
-    ]
 
 
 def test_validate_labels_boolean_repeat_values_as_repeats(tmp_path: Path) -> None:

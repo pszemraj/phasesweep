@@ -18,6 +18,7 @@ from phasesweep.config.search import (
     FloatParam,
     Repeats,
     Sampler,
+    sampler_warnings,
 )
 from tests.conftest import invoke_cli, make_experiment, write_experiment_config
 from tests.experiments import write_experiment
@@ -104,6 +105,7 @@ class WarningInput:
     path: Path
     experiment: Experiment
     match: str = ""
+    check_sampler: bool = False
 
 
 def _boolean_input(override_format: str, trial_command: str, tmp_path: Path) -> WarningInput:
@@ -183,7 +185,76 @@ def _choice_input(choices: str, tmp_path: Path) -> WarningInput:
     return WarningInput(path, experiment)
 
 
+_TPE_STARTUP_WARNING = (
+    "Phase 'lr': tpe with n_trials={budget} <= n_startup_trials=10 samples every trial at "
+    "random; set sampler.n_startup_trials below n_trials."
+)
+
+
+def _sampler_input(phase: Phase, match: str, tmp_path: Path) -> WarningInput:
+    """Run the same sampler phase through both preview surfaces."""
+    experiment = make_experiment(phases=[phase])
+    path = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    return WarningInput(path, experiment, match, check_sampler=True)
+
+
+def _startup_input(n_trials: int, sampler: Sampler, tmp_path: Path) -> WarningInput:
+    """Choose between a real floating-point search and one fixed value."""
+    phase = Phase(
+        name="lr",
+        n_trials=n_trials,
+        sampler=sampler,
+        search_space={"lr": FloatParam(type="float", low=0.1, high=1.0)} if n_trials > 1 else {},
+        fixed_overrides={"lr": 0.1} if n_trials == 1 else {},
+    )
+    return _sampler_input(phase, "", tmp_path)
+
+
 _WARNING_CASES = [
+    *(
+        pytest.param(
+            partial(_startup_input, budget, Sampler(type="tpe")),
+            [_TPE_STARTUP_WARNING.format(budget=budget)] if budget <= 10 else [],
+            id=case,
+        )
+        for budget, case in (
+            (5, "startup-only-budget"),
+            (10, "startup-boundary"),
+            (11, "budget-exceeds-startup"),
+        )
+    ),
+    pytest.param(partial(_startup_input, 1, Sampler(type="tpe")), [], id="empty-search-space"),
+    pytest.param(
+        partial(_startup_input, 5, Sampler(type="tpe", n_startup_trials=4)),
+        [],
+        id="startup-below-budget",
+    ),
+    pytest.param(partial(_startup_input, 5, Sampler(type="random")), [], id="unseeded-random"),
+    pytest.param(
+        partial(_startup_input, 5, Sampler(type="random", seed=0)), [], id="seeded-random"
+    ),
+    *(
+        pytest.param(
+            partial(
+                _sampler_input,
+                Phase(
+                    name="audit",
+                    n_trials=3,
+                    max_consecutive_failures=2,
+                    sampler=Sampler(type=sampler, seed=0),
+                    repeats=Repeats(key="seed", values=[1, 2, 3]),
+                    search_space={"epochs": CategoricalParam(type="categorical", choices=[16])}
+                    if sampled
+                    else {},
+                ),
+                "max_consecutive_failures",
+            ),
+            [],
+            id=f"{sampler}-{'one-choice' if sampled else 'fixed'}",
+        )
+        for sampler in ("grid", "random")
+        for sampled in (False, True)
+    ),
     pytest.param(
         partial(_boolean_input, "argparse", "echo {overrides}"),
         [_ARGPARSE_BOOLEAN_WARNING],
@@ -235,13 +306,20 @@ def test_preview_renders_config_warnings(
 ) -> None:
     """Validate prints the applicable warning and dry-run logs it at WARNING level."""
     case = build(tmp_path)
+    if case.check_sampler:
+        assert [
+            warning
+            for warning in sampler_warnings(case.experiment.phases[0])
+            if case.match in warning
+        ] == warnings
     if surface == "validate":
         result = invoke_cli(["validate", str(case.path)])
-        assert [
-            line.strip()
-            for line in result.output.splitlines()
-            if "warning:" in line and case.match in line
-        ] == [f"warning: {message}" for message in warnings]
+        lines = [line.strip() for line in result.output.splitlines()]
+        expected = [f"warning: {message}" for message in warnings]
+        assert [line for line in lines if "warning:" in line and case.match in line] == expected
+        if case.check_sampler and expected:
+            capability = lines.index("phase 'lr': sampler=tpe (not resumable: in-memory storage)")
+            assert lines[capability + 1] == expected[0]
     else:
         caplog.set_level(logging.INFO)
         run_experiment(case.experiment, dry_run=True)
