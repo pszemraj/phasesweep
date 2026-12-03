@@ -770,7 +770,9 @@ def test_dry_run_names_the_placeholder_keys_by_parent(tmp_path, caplog, fixed_pa
 
 
 @pytest.mark.integration
-def test_status_cli_reports_phase_counts(tmp_path: Path) -> None:
+def test_status_cli_reports_phase_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """``phasesweep status`` is read-only and reports study trial state counts."""
     experiment = make_experiment(
         experiment="status_test",
@@ -778,17 +780,25 @@ def test_status_cli_reports_phase_counts(tmp_path: Path) -> None:
         trainer=write_constant_trainer(tmp_path, value=1.0),
         n_trials=1,
     )
-    p = tmp_path / "exp.yaml"
-    write_experiment_config(p, experiment)
-    run_experiment(load_experiment(p))
+    p = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    assert invoke_cli_boundary(["status", str(p)], monkeypatch) == 1
+    fresh = capsys.readouterr()
+    assert "No study directory at" in fresh.err
+    assert "fix: Use the same config and --set overrides" in fresh.err
+    assert fresh.err.count("Use the same config and --set overrides") == 1
+    assert invoke_cli_boundary(["show-winners", str(p)], monkeypatch) == 1
+    capsys.readouterr()
 
+    run_experiment(load_experiment(p))
     result = invoke_cli(["status", str(p)])
     assert "status_test" in result.output
     assert "COMPLETE: 1" in result.output
+    assert "trial_number" in invoke_cli(["show-winners", str(p)]).output
 
     # The published generation now backs the phase's winner; current and
     # published identity must both be shown explicitly, never one unlabeled id.
     status_obj = yaml.safe_load(result.output)
+    assert status_obj["publication_integrity"] == "ok"
     assert status_obj["current_generation_id"] is not None
     assert status_obj["published_generation_id"] == status_obj["current_generation_id"]
     # The ledger file Optuna's own CLI and dashboard are pointed at.
@@ -964,33 +974,6 @@ def test_status_reports_an_unreadable_snapshot_as_permission_denied(
     assert "missing or unreadable" not in payload["publication_error"]
     assert "permission denied" in captured.err
     assert "Re-read it as the publishing user" in captured.err
-
-
-def test_status_and_show_winners_stay_successful_without_corruption(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Absent studies fail clearly while a healthy publication remains readable."""
-    fresh_config = tmp_path / "fresh.yaml"
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    write_experiment_config(fresh_config, experiment)
-
-    assert invoke_cli_boundary(["status", str(fresh_config)], monkeypatch) == 1
-    fresh = capsys.readouterr()
-    assert "No study directory at" in fresh.err
-    assert "fix: Use the same config and --set overrides" in fresh.err
-    assert fresh.err.count("Use the same config and --set overrides") == 1
-    assert invoke_cli_boundary(["show-winners", str(fresh_config)], monkeypatch) == 1
-    capsys.readouterr()
-
-    config_path = materialize("current-journal", tmp_path, mode="tree").config_path
-
-    assert invoke_cli_boundary(["status", str(config_path)], monkeypatch) == 0
-    published = capsys.readouterr()
-    assert yaml.safe_load(published.out)["publication_integrity"] == "ok"
-    assert invoke_cli_boundary(["show-winners", str(config_path)], monkeypatch) == 0
-    assert "trial_number" in capsys.readouterr().out
 
 
 def test_status_trials_renders_rows_per_phase_and_keeps_publication_exit(
