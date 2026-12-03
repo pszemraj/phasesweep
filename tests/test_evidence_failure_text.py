@@ -128,19 +128,6 @@ def test_a_missing_objective_file_says_what_the_trainer_must_write(
     assert str(missing.value).split(" not found: ")[1].startswith(f"{tmp_path / file} (")
 
 
-def test_no_log_match_ends_on_the_path_it_searched(tmp_path: Path) -> None:
-    """The log path ends the message, so nothing sticks to it when a reader copies it."""
-    (tmp_path / "train.log").write_text("nothing here\n")
-    extractor = LogRegexExtractor(
-        type="log_regex", file="train.log", pattern=r"loss=(?P<value>\S+)"
-    )
-
-    with pytest.raises(ExtractorError) as missing:
-        run_extractor(make_trial_context(tmp_path), extractor)
-
-    assert str(missing.value).endswith(f" in {tmp_path / 'train.log'}")
-
-
 @pytest.mark.parametrize(
     ("content", "key", "found"),
     [

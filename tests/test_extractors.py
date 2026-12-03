@@ -1523,10 +1523,13 @@ def test_log_regex_min_max_fails_on_any_non_finite_match(
     [("nothing here", "No matches"), ("eval_loss=0.5,", r"was numeric\..*'0\.5,' on line 1")],
 )
 def test_log_regex_reports_no_matches(tmp_path: Path, line: str, message: str) -> None:
+    """A log with no match names the searched path at the end of its error."""
     (tmp_path / "stdout.log").write_text(line, encoding="utf-8")
     cfg = LogRegexExtractor(type="log_regex", pattern=r"eval_loss=(?P<value>\S+)")
-    with pytest.raises(ExtractorError, match=message):
+    with pytest.raises(ExtractorError, match=message) as caught:
         run_extractor(make_trial_context(tmp_path), cfg)
+    if line == "nothing here":
+        assert str(caught.value).endswith(f" in {tmp_path / 'stdout.log'}")
 
 
 def test_provenance_freezes_file_digest_and_extractor_identity(tmp_path):
