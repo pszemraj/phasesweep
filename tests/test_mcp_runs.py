@@ -27,7 +27,11 @@ from phasesweep.mcp.runs import (
     TerminalStatus,
     write_status_file,
 )
-from phasesweep.runtime.files import UnsafePrivatePathError, private_atomic_write_text
+from phasesweep.runtime.files import (
+    UnsafePrivatePathError,
+    open_directory_fd,
+    private_atomic_write_text,
+)
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from tests.conftest import (
     file_mode,
@@ -594,6 +598,15 @@ def test_recovery_tells_a_wrong_state_dir_from_a_damaged_one(
     try:
         with pytest.raises(RunRecoveryError) as excinfo:
             recover_run(state_dir, "exp-1", confirm=False, emit=lambda _message: None)
+        if build is _under_unsearchable_dir:
+            diagnostic = f"Private path component {locked} cannot be accessed"
+            assert diagnostic in str(excinfo.value)
+            assert "Permission denied" in str(excinfo.value)
+            with pytest.raises(UnsafePrivatePathError, match="cannot be accessed") as caught:
+                open_directory_fd(state_dir, create=False, private_final=False)
+            assert diagnostic in str(caught.value)
+            assert "Permission denied" in str(caught.value)
+            assert isinstance(caught.value.__cause__, PermissionError)
     finally:
         if locked.exists():
             locked.chmod(0o700)

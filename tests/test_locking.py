@@ -401,23 +401,6 @@ def test_lock_dir_rejects_missing_or_unsafe_override(
     assert issubclass(runtime_files.UnsafeLockPathError, PhaseSweepError)
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root opens any directory")
-def test_a_path_component_the_os_refuses_to_open_names_the_os_error(tmp_path: Path) -> None:
-    """A permission failure on a private path component says so rather than 'not a real directory'."""
-    blocked = tmp_path / "blocked"
-    blocked.mkdir()
-    blocked.chmod(0)
-    try:
-        with pytest.raises(runtime_files.UnsafePrivatePathError) as caught:
-            runtime_files.open_directory_fd(blocked / "inner", create=False, private_final=False)
-    finally:
-        blocked.chmod(0o700)
-
-    assert f"Private path component {blocked} cannot be accessed" in str(caught.value)
-    assert "Permission denied" in str(caught.value)
-    assert isinstance(caught.value.__cause__, PermissionError)
-
-
 def test_a_lock_directory_under_a_symlinked_parent_names_the_parent_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
