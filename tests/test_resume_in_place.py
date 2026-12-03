@@ -16,10 +16,8 @@ from types import SimpleNamespace
 
 import optuna
 import pytest
-from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import cli
 from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import _verify_winner_evidence
@@ -75,6 +73,7 @@ from phasesweep.tracking import publication, session
 from tests.conftest import (
     addressed_phase_study,
     await_later_tick,
+    invoke_cli,
     make_experiment,
     make_trial_context,
     phase_trials,
@@ -595,11 +594,9 @@ run_experiment(load_experiment(sys.argv[1]))
         line for line in run_log_text(experiment).splitlines() if "trial 1  COMPLETE" in line
     ]
     assert f"reason: {note}" in line
-    shown = CliRunner().invoke(cli, ["status", str(config), "--trials"])
-    assert shown.exit_code == 0, shown.output
+    shown = invoke_cli(["status", str(config), "--trials"])
     assert " ".join(shown.output.split()).count(note) == 1
-    shown = CliRunner().invoke(cli, ["show-winners", str(config)])
-    assert shown.exit_code == 0, shown.output
+    invoke_cli(["show-winners", str(config)])
     replayed = run_experiment(experiment)["p"]
     assert (replayed.trial_number, replayed.metric) == (rerun.number, 0.5)
     assert (tmp_path / "launches.txt").read_text() == "launch\n"

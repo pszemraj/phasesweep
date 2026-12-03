@@ -23,6 +23,7 @@ from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import Winner
 from phasesweep.mcp.registry import Registry
 from phasesweep.runtime.files import file_url_path
+from tests.conftest import invoke_cli
 
 TEMPLATES = _template_names()
 
@@ -59,23 +60,20 @@ def _init_and_run(tmp_path: Path, template: str) -> dict[str, Winner]:
     """
     runner = CliRunner()
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        written = runner.invoke(cli_main, ["init", "--template", template])
-        assert written.exit_code == 0, written.output
+        invoke_cli(["init", "--template", template], runner=runner)
         config = f"{template}.yaml"
         experiment = load_experiment(Path(config).resolve())
         winners = run_experiment(experiment)
         assert list(winners) == [phase.name for phase in experiment.phases]
-        shown = runner.invoke(cli_main, ["show-winners", config])
-        assert shown.exit_code == 0, shown.output
+        invoke_cli(["show-winners", config], runner=runner)
     return winners
 
 
 def test_init_list_prints_every_template_with_a_purpose(tmp_path: Path) -> None:
     runner = CliRunner()
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        result = runner.invoke(cli_main, ["init", "--list"])
+        result = invoke_cli(["init", "--list"], runner=runner)
 
-        assert result.exit_code == 0, result.output
         assert list(Path().iterdir()) == []
     listed = [line.split(maxsplit=1) for line in result.output.splitlines()]
     assert [name for name, _purpose in listed] == TEMPLATES
@@ -88,9 +86,8 @@ def test_init_list_prints_every_template_with_a_purpose(tmp_path: Path) -> None:
 def test_init_default_writes_starter_yaml_in_cwd(tmp_path: Path) -> None:
     runner = CliRunner()
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        result = runner.invoke(cli_main, ["init"])
+        invoke_cli(["init"], runner=runner)
 
-        assert result.exit_code == 0, result.output
         assert [path.name for path in Path().iterdir()] == ["starter.yaml"]
 
 
@@ -99,16 +96,10 @@ def test_init_into_directory_writes_template_named_file(tmp_path: Path) -> None:
     existing.mkdir()
     created = tmp_path / "new" / "configs"
 
-    into_existing = CliRunner().invoke(
-        cli_main, ["init", "--template", "noisy", "-o", str(existing)]
-    )
-    into_created = CliRunner().invoke(
-        cli_main, ["init", "--template", "chained", "-o", f"{created}{os.sep}"]
-    )
+    into_existing = invoke_cli(["init", "--template", "noisy", "-o", str(existing)])
+    invoke_cli(["init", "--template", "chained", "-o", f"{created}{os.sep}"])
 
-    assert into_existing.exit_code == 0, into_existing.output
     assert (existing / "noisy.yaml").is_file()
-    assert into_created.exit_code == 0, into_created.output
     assert (created / "chained.yaml").is_file()
     assert f"phasesweep validate {existing / 'noisy.yaml'}" in into_existing.output
 
@@ -138,9 +129,8 @@ def test_init_preserves_template_except_documentation_links(tmp_path: Path, temp
     """Generated templates retain their content while pinning project documentation links."""
     output = tmp_path / "out" / "chosen.yaml"
 
-    result = CliRunner().invoke(cli_main, ["init", "--template", template, "-o", str(output)])
+    invoke_cli(["init", "--template", template, "-o", str(output)])
 
-    assert result.exit_code == 0, result.output
     assert output.read_text(encoding="utf-8") == reference.pin_documentation_links(
         _template_bytes(template).decode("utf-8")
     )
@@ -164,9 +154,8 @@ def test_init_pins_template_documentation_links(
     monkeypatch.setattr(reference, "_editable_install", lambda: editable)
     output = tmp_path / "noisy.yaml"
 
-    result = CliRunner().invoke(cli_main, ["init", "--template", "noisy", "-o", str(output)])
+    invoke_cli(["init", "--template", "noisy", "-o", str(output)])
 
-    assert result.exit_code == 0, result.output
     text = output.read_text(encoding="utf-8")
     assert (
         f"https://github.com/pszemraj/phasesweep/blob/{ref}/"
@@ -183,8 +172,7 @@ def test_init_template_loads_validates_and_scaffolds_a_catalog(
     runner = CliRunner()
     with runner.isolated_filesystem(temp_dir=tmp_path):
         config = f"{template}.yaml"
-        result = runner.invoke(cli_main, ["init", "--template", template])
-        assert result.exit_code == 0, result.output
+        result = invoke_cli(["init", "--template", template], runner=runner)
         assert f"Wrote the {template} template to" in result.output
         assert f"phasesweep validate {config}" in result.output
         assert f"phasesweep run {config} --dry-run" in result.output
@@ -205,21 +193,16 @@ def test_init_template_loads_validates_and_scaffolds_a_catalog(
         else:
             assert experiment.trial_command.startswith("phasesweep-fake-train ")
 
-        validated = runner.invoke(cli_main, ["validate", config])
-        assert validated.exit_code == 0, validated.output
-        dry_run = runner.invoke(cli_main, ["run", config, "--dry-run"])
-        assert dry_run.exit_code == 0, dry_run.output
-        scaffolded = runner.invoke(
-            cli_main, ["mcp", "init-catalog", "--from", config, "-o", "catalog.yaml"]
-        )
-        assert scaffolded.exit_code == 0, scaffolded.output
+        invoke_cli(["validate", config], runner=runner)
+        invoke_cli(["run", config, "--dry-run"], runner=runner)
+        invoke_cli(["mcp", "init-catalog", "--from", config, "-o", "catalog.yaml"], runner=runner)
         assert Registry.load(Path("catalog.yaml")).get(template).allow_launch is False
 
 
 def test_starter_template_shape(tmp_path: Path) -> None:
     runner = CliRunner()
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        assert runner.invoke(cli_main, ["init"]).exit_code == 0
+        invoke_cli(["init"], runner=runner)
 
         config_path = Path("starter.yaml").resolve()
         # The template is written verbatim; its relative workdir anchors at load.
@@ -245,7 +228,7 @@ def test_argparse_template_renders_trainer_config_leaves_as_flags(
 ) -> None:
     runner = CliRunner()
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        assert runner.invoke(cli_main, ["init", "--template", "argparse"]).exit_code == 0
+        invoke_cli(["init", "--template", "argparse"], runner=runner)
         experiment = load_experiment(Path("argparse.yaml").resolve())
 
         with caplog.at_level(logging.INFO):
@@ -285,7 +268,7 @@ def test_noisy_template_winner_comes_from_single_trials_and_records_the_observat
 def test_noisy_template_is_a_dense_single_seed_learning_rate_grid(tmp_path: Path) -> None:
     runner = CliRunner()
     with runner.isolated_filesystem(temp_dir=tmp_path):
-        assert runner.invoke(cli_main, ["init", "--template", "noisy"]).exit_code == 0
+        invoke_cli(["init", "--template", "noisy"], runner=runner)
         experiment = load_experiment(Path("noisy.yaml").resolve())
 
     (phase,) = experiment.phases
@@ -299,9 +282,8 @@ def test_noisy_template_is_a_dense_single_seed_learning_rate_grid(tmp_path: Path
 def test_init_creates_parent_directories_for_custom_output(tmp_path: Path) -> None:
     output = tmp_path / "project" / "configs" / "starter.yaml"
 
-    result = CliRunner().invoke(cli_main, ["init", "-o", str(output)])
+    invoke_cli(["init", "-o", str(output)])
 
-    assert result.exit_code == 0, result.output
     assert output.is_file()
     experiment = load_experiment(output)
     assert Path(experiment.workdir) == output.parent / "runs"
@@ -319,9 +301,8 @@ def test_init_round_trips_non_bmp_destination_path(tmp_path: Path) -> None:
     project.mkdir()
     output = project / "starter.yaml"
 
-    result = CliRunner().invoke(cli_main, ["init", "-o", str(output)])
+    invoke_cli(["init", "-o", str(output)])
 
-    assert result.exit_code == 0, result.output
     workdir = Path(load_experiment(output).workdir)
     workdir.mkdir(parents=True)
     assert workdir == project / "runs"
@@ -331,9 +312,8 @@ def test_init_preserves_question_mark_in_journal_path(tmp_path: Path) -> None:
     project = tmp_path / "local?sweeps"
     output = project / "starter.yaml"
 
-    result = CliRunner().invoke(cli_main, ["init", "-o", str(output)])
+    invoke_cli(["init", "-o", str(output)])
 
-    assert result.exit_code == 0, result.output
     experiment = load_experiment(output)
     database = project / "runs" / experiment.experiment / "study.journal"
     resolved_path = file_url_path(experiment.resolved_storage)
@@ -356,9 +336,8 @@ def test_init_prints_next_commands_with_the_expanded_path(
     """
     monkeypatch.setenv("HOME", str(tmp_path))
 
-    result = CliRunner().invoke(cli_main, ["init", "-o", "~/experiments/starter.yaml"])
+    result = invoke_cli(["init", "-o", "~/experiments/starter.yaml"])
 
-    assert result.exit_code == 0, result.output
     written = tmp_path / "experiments" / "starter.yaml"
     assert written.is_file()
     assert f"phasesweep validate {written}" in result.output
@@ -448,8 +427,7 @@ def test_init_losing_publish_race_preserves_other_writer(
 
 def test_init_points_to_template_prerequisites_and_adaptation(tmp_path: Path) -> None:
     """The generated header owns setup and adaptation advice before launch commands."""
-    result = CliRunner().invoke(cli_main, ["init", "--template", "mlflow", "-o", str(tmp_path)])
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["init", "--template", "mlflow", "-o", str(tmp_path)])
     assert "read the template header for prerequisites and trainer adaptation" in result.output
     assert result.output.index("template header") < result.output.index("phasesweep validate")
     assert "Before running:" not in result.output
@@ -461,8 +439,7 @@ def test_init_points_to_template_prerequisites_and_adaptation(tmp_path: Path) ->
 
 def test_init_help_identifies_mlflow_prerequisites() -> None:
     """MLflow help names its server and experiment prerequisites."""
-    result = CliRunner().invoke(cli_main, ["init", "--help"])
-    assert result.exit_code == 0
+    result = invoke_cli(["init", "--help"])
     text = " ".join(result.output.split())
     assert "mlflow needs a tracking server and an existing experiment" in text
     assert "Every one runs as written" not in text

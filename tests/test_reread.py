@@ -761,10 +761,9 @@ def test_older_winner_warns_about_its_reused_checkpoint_directory(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Warn before overwriting a shared checkpoint and identify the older winner's own model on read."""
-    from click.testing import CliRunner
 
-    from phasesweep.cli import cli
     from phasesweep.engine import read
+    from tests.conftest import invoke_cli
 
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -818,8 +817,7 @@ def test_older_winner_warns_about_its_reused_checkpoint_directory(
     assert any(warning in message for message in caplog.messages)
     path = write_experiment_config(tmp_path / "sweep.yaml", original)
     for args in (["show-winners", str(path)], ["status", str(path), "--trials"]):
-        shown = CliRunner().invoke(cli, args, env={"COLUMNS": "300"})
-        assert shown.exit_code == 0, shown.output
+        shown = invoke_cli(args, env={"COLUMNS": "300"})
         assert warning in " ".join(shown.output.split())
 
 

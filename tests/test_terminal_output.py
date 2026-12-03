@@ -12,16 +12,15 @@ import time
 from pathlib import Path
 
 import pytest
-from click.testing import CliRunner
 
 from phasesweep import load_experiment
-from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Experiment
 from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.selection import PhaseTrialsFailedError
 from tests.conftest import (
     console_script,
+    invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     study_name,
@@ -246,9 +245,7 @@ def test_launch_contract_keeps_extractor_literals_whole(
     monkeypatch.setenv("COLUMNS", "40")
 
     command = ["run", str(config), "--dry-run"] if dry_run else ["validate", str(config)]
-    result = CliRunner().invoke(cli_main, command)
-
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(command)
     assert f'pattern="{pattern}"' in result.output
     assert 'pattern="say \\"hi\\" (?P<value>\\d+)"' in result.output
     assert f"pattern={multiline!r}" in result.output
@@ -350,9 +347,7 @@ def test_validate_names_inherited_phases_without_list_syntax(
     )
     monkeypatch.setenv("COLUMNS", "500")
 
-    result = CliRunner().invoke(cli_main, ["validate", str(config)])
-
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["validate", str(config)])
     assert "- c: n_trials=1 (fixed configuration) inherits=a\n" in result.output
     assert "- d: n_trials=1 (fixed configuration) inherits=a,b\n" in result.output
     assert "[" not in result.output

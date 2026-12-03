@@ -16,10 +16,8 @@ from pathlib import Path
 import optuna
 import pytest
 import yaml
-from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import cli
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.engine.confound import _code_revision_check
@@ -52,6 +50,7 @@ from phasesweep.formats import REPRODUCIBILITY_SCHEMA_VERSION
 from phasesweep.mcp.runs import RunStore
 from tests.conftest import (
     add_synthetic_trial,
+    invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     phase_trials,
@@ -361,8 +360,7 @@ def test_show_winners_names_the_code_revision_of_the_publishing_generation(
         (cwd / "tracked.txt").write_text("v3\n")
         _git(cwd, "commit", "-q", "-am", "later")
 
-    result = CliRunner().invoke(cli, ["show-winners", str(config_path)])
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["show-winners", str(config_path)])
     expected = {
         "clean": f"# publication code revision: {head}\n",
         "dirty": f"# publication code revision: {head} (dirty)\n",
@@ -731,8 +729,7 @@ def test_a_top_up_under_another_commit_is_disclosed_on_the_winner(
         (first_head, [0]),
         (second_head, [1]),
     ]
-    shown = CliRunner().invoke(cli, ["show-winners", str(config), *top_up])
-    assert shown.exit_code == 0, shown.output
+    shown = invoke_cli(["show-winners", str(config), *top_up])
     summary = yaml.safe_load(shown.output.split("=== p ===", 1)[1])["confound"]["code_revision"]
     assert summary["verdict"] == "heterogeneous"
     assert (summary["generations"], summary["trees"], summary["dirty"]) == (2, 2, 0)
@@ -824,8 +821,7 @@ def test_show_winners_names_a_carried_winners_own_code_revision(
         _carried_winner_study(tmp_path)
     )
 
-    result = CliRunner().invoke(cli, ["show-winners", str(config_path)])
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["show-winners", str(config_path)])
     assert f"# publication code revision: {second_head}\n" in result.output
     assert (
         f"# winner generation: {second_generation} (published); "
@@ -843,8 +839,7 @@ def test_show_winners_carries_on_when_the_source_generation_record_is_gone(
     )
     shutil.rmtree(_generation_dir(_experiment_dir(experiment), first_generation))
 
-    result = CliRunner().invoke(cli, ["show-winners", str(config_path)])
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["show-winners", str(config_path)])
     assert f"# publication code revision: {second_head}\n" in result.output
     assert (
         f"# winner generation: {second_generation} (published); "

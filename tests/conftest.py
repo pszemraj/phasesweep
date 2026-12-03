@@ -26,12 +26,14 @@ from typing import TYPE_CHECKING, Literal, NoReturn, ParamSpec, TypeVar
 import optuna
 import pytest
 import yaml
+from click.testing import CliRunner, Result
 from pydantic import ValidationError
 
 import phasesweep.engine.artifacts as artifact_io
 import phasesweep.engine.generation as generation_ops
 import phasesweep.engine.ledger as engine_ledger
 from phasesweep import load_experiment
+from phasesweep.cli import cli
 from phasesweep.cli import main as cli_boundary
 from phasesweep.config.models import (
     Constraint,
@@ -1107,6 +1109,28 @@ def after_banner(console: str) -> str:
 def cli_refusal_text(refusal: PhaseSweepError) -> str:
     """Return a refusal as the CLI prints it redirected, without the ``phasesweep:`` label."""
     return "\n".join(refusal_lines(refusal, None))
+
+
+def invoke_cli(
+    argv: list[str],
+    *,
+    expected_exit_code: int = 0,
+    runner: CliRunner | None = None,
+    terminal_width: int | None = None,
+    env: Mapping[str, str | None] | None = None,
+) -> Result:
+    """Invoke the Click CLI and include its output when the exit status differs.
+
+    :param list[str] argv: CLI arguments without the program name.
+    :param int expected_exit_code: Expected command exit status.
+    :param CliRunner | None runner: Existing runner, including its isolated filesystem.
+    :param int | None terminal_width: Width used to render command output.
+    :param Mapping[str, str | None] | None env: Environment overrides for the invocation.
+    :return Result: Captured output, exception and exit status.
+    """
+    result = (runner or CliRunner()).invoke(cli, argv, terminal_width=terminal_width, env=env)
+    assert result.exit_code == expected_exit_code, result.output
+    return result
 
 
 def invoke_cli_boundary(argv: list[str], monkeypatch: pytest.MonkeyPatch) -> int:

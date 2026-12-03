@@ -36,6 +36,7 @@ from phasesweep.evidence.models import JsonExtractor, LogRegexExtractor
 from phasesweep.runtime.json import JsonValue
 from phasesweep.tracking.session import tracking_root
 from tests.conftest import (
+    invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     new_phase_study,
@@ -163,8 +164,7 @@ def test_inspection_uses_one_current_pointer_capture(
     generation = published_generation_id(experiment)
     assert generation is not None
     with _claim_after_pointer_read(experiment):
-        result = CliRunner().invoke(cli, [*arguments, str(materialized.config_path)])
-        assert result.exit_code == 0, result.output
+        result = invoke_cli([*arguments, str(materialized.config_path)])
     if arguments == ("status",):
         payload = yaml.safe_load(result.output)
         assert (
@@ -211,8 +211,7 @@ def test_status_counts_a_child_in_the_study_its_parents_latest_winner_addresses(
     run_experiment(grown)
     config = write_experiment_config(tmp_path / "grown.yaml", grown)
     with _claim_after_pointer_read(grown):
-        result = CliRunner().invoke(cli, ["status", str(config)])
-        assert result.exit_code == 0, result.output
+        result = invoke_cli(["status", str(config)])
     assert "different config" not in result.output
     child = yaml.safe_load(result.output)["phases"][1]
     assert child["name"] == "child"
@@ -272,10 +271,8 @@ def test_status_uses_the_parent_winner_the_current_reader_replays(tmp_path: Path
     assert alternate_winners["parent"].params == {"x": 2}
     config = write_experiment_config(tmp_path / "original.yaml", original)
 
-    status = CliRunner().invoke(cli, ["status", str(config)])
-    table = CliRunner().invoke(cli, ["status", str(config), "--trials"])
-
-    assert status.exit_code == table.exit_code == 0, (status.output, table.output)
+    status = invoke_cli(["status", str(config)])
+    table = invoke_cli(["status", str(config), "--trials"])
     assert "was created with a different config" not in status.output
     assert "was created with a different config" not in table.output
     child = yaml.safe_load(status.output)["phases"][1]
@@ -285,8 +282,7 @@ def test_status_uses_the_parent_winner_the_current_reader_replays(tmp_path: Path
 
     conflict = write_experiment_config(tmp_path / "conflict.yaml", plan("score", 7))
     for options in ([], ["--trials"]):
-        diagnosed = CliRunner().invoke(cli, ["status", str(conflict), *options])
-        assert diagnosed.exit_code == 0, diagnosed.output
+        diagnosed = invoke_cli(["status", str(conflict), *options])
         assert "was created with a different config" in " ".join(diagnosed.output.split())
 
 
@@ -340,8 +336,7 @@ def test_status_waits_for_a_parent_top_up_before_applying_a_child_abort(tmp_path
     current = plan([3, 5, 1, 0])
     config = write_experiment_config(tmp_path / "current.yaml", current)
     for options in ([], ["--trials"]):
-        shown = CliRunner().invoke(cli, ["status", str(config), *options])
-        assert shown.exit_code == 0, shown.output
+        shown = invoke_cli(["status", str(config), *options])
         assert "shows counts using the last recorded values from 'parent'" in " ".join(
             shown.output.split()
         )
@@ -394,9 +389,8 @@ def test_status_combines_a_replayed_parent_with_a_parent_still_training(tmp_path
     assert run_experiment(plan("alt", [3, 5], 1))["a"].params == {"x": 2}
     current = plan("score", [3, 5, 6], 2)
     config = write_experiment_config(tmp_path / "current.yaml", current)
-    status = CliRunner().invoke(cli, ["status", str(config)])
-    table = CliRunner().invoke(cli, ["status", str(config), "--trials"])
-    assert status.exit_code == table.exit_code == 0, (status.output, table.output)
+    status = invoke_cli(["status", str(config)])
+    table = invoke_cli(["status", str(config), "--trials"])
     assert yaml.safe_load(status.output)["phases"][-1]["trials"] == {"COMPLETE": 2}
     assert "child: 2 of 2 trials" in table.output
     assert "last recorded values from 'b'" in status.output
@@ -482,12 +476,10 @@ def test_status_names_an_active_run_instead_of_a_command_that_would_start_anothe
     config = write_experiment_config(tmp_path / "grown.yaml", grown)
     notice = "Run the current configuration to select the parent winners."
     for options in ([], ["--trials"]):
-        idle = CliRunner().invoke(cli, ["status", str(config), *options])
-        assert idle.exit_code == 0, idle.output
+        idle = invoke_cli(["status", str(config), *options])
         assert notice in " ".join(idle.output.split())
         with _experiment_lock(grown):
-            live = CliRunner().invoke(cli, ["status", str(config), *options])
-        assert live.exit_code == 0, live.output
+            live = invoke_cli(["status", str(config), *options])
         assert live.output.startswith(
             "# A run is active on this experiment; counts and winners are as of this read.\n"
         )
@@ -543,8 +535,7 @@ def test_a_child_behind_a_refused_parent_is_given_the_parents_fix(
     config = write_experiment_config(tmp_path / "lowered.yaml", lowered)
     parent_fix = "Set phases[parent].n_trials to at least 4."
     for options in ([], ["--trials"]):
-        shown = CliRunner().invoke(cli, ["status", str(config), *options])
-        assert shown.exit_code == 0, shown.output
+        shown = invoke_cli(["status", str(config), *options])
         text = " ".join(shown.output.replace("# ", " ").split())
         assert waiting in text
         assert text.count(f"fix: {parent_fix}") == 2
@@ -654,12 +645,9 @@ def test_status_gives_the_refusal_a_run_gives_for_a_lowered_target(tmp_path: Pat
 
     with pytest.raises(PhaseSweepError, match=re.escape(message)):
         run_experiment(lowered)
-    status = CliRunner().invoke(cli, ["status", str(config)])
-    trials = CliRunner().invoke(cli, ["status", str(config), "--trials"])
-
-    assert status.exit_code == 0, status.output
+    status = invoke_cli(["status", str(config)])
+    trials = invoke_cli(["status", str(config), "--trials"])
     assert status.output.startswith(f"# {message}\n# fix: {fix}\n")
-    assert trials.exit_code == 0, trials.output
     assert " ".join(trials.output.split()).count(f"{message} fix: {fix}") == 1
 
 
@@ -804,10 +792,8 @@ def test_in_memory_trial_table_keeps_parent_forecast(tmp_path: Path) -> None:
     config = write_experiment_config(tmp_path / "config.yaml", experiment)
     notice = "Phase 'child' shows counts using the last recorded values from 'parent'."
 
-    status = CliRunner().invoke(cli, ["status", str(config)])
-    table = CliRunner().invoke(cli, ["status", str(config), "--trials"])
-
-    assert status.exit_code == table.exit_code == 0, (status.output, table.output)
+    status = invoke_cli(["status", str(config)])
+    table = invoke_cli(["status", str(config), "--trials"])
     assert notice not in status.output
     assert "child: no trial ledger (storage: null)" in table.output
     assert notice in " ".join(table.output.split())

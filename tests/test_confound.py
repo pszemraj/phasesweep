@@ -12,10 +12,8 @@ from pathlib import Path
 import optuna
 import pytest
 import yaml
-from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import cli
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.confound import (
@@ -56,6 +54,7 @@ from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
     add_synthetic_trial,
+    invoke_cli,
     log_regex_provenance,
     make_experiment,
     phase_study,
@@ -1350,8 +1349,7 @@ def test_published_survivorship_remedy_keeps_compatible_dependent_studies(
     remedy_part = "Dependent studies keep their trials if their inherited values still match."
 
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    shown = CliRunner().invoke(cli, ["show-winners", str(config)])
-    assert shown.exit_code == 0, shown.exception
+    shown = invoke_cli(["show-winners", str(config)])
     parent_output = shown.output.split("=== parent ===", 1)[1].split("=== child ===", 1)[0]
     cli_remedy = yaml.safe_load(parent_output)["confound"]["survivorship"]["remedy"]
     assert remedy_part in cli_remedy

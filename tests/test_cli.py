@@ -57,6 +57,7 @@ from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupRepor
 from tests.conftest import (
     after_banner,
     console_script,
+    invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     requires_nonroot,
@@ -176,8 +177,7 @@ def test_validate_and_dry_run_explain_scoring_without_sdk(
         experiment = make_experiment(workdir=tmp_path / "runs", n_trials=1, metric=metric)
     config = tmp_path / "experiment.yaml"
     write_experiment_config(config, experiment)
-    result = CliRunner().invoke(cli_main, ["validate", str(config)])
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["validate", str(config)])
     assert "goal=minimize" in result.output
     assert all(detail in result.output for detail in details)
     with caplog.at_level(logging.INFO):
@@ -208,9 +208,8 @@ def test_validate_does_not_preflight_ambient_wandb_environment(
     write_experiment_config(config_path, experiment)
     monkeypatch.setenv("WANDB_MODE", "offline")
 
-    result = CliRunner().invoke(cli_main, ["validate", str(config_path)])
+    result = invoke_cli(["validate", str(config_path)])
 
-    assert result.exit_code == 0, result.output
     assert "goal=minimize" in result.output
 
 
@@ -287,9 +286,8 @@ def test_validate_discloses_environment_contract(
     config = tmp_path / "experiment.yaml"
     write_experiment_config(config, experiment)
 
-    result = CliRunner().invoke(cli_main, ["validate", str(config)])
+    result = invoke_cli(["validate", str(config)])
 
-    assert result.exit_code == 0, result.output
     lines = [line.strip() for line in result.output.splitlines() if "environment:" in line]
     assert lines == [expected]
     assert "leak" not in result.output
@@ -330,11 +328,10 @@ def test_validate_and_dry_run_disclose_the_trainer_cwd(
     config = tmp_path / "experiment.yaml"
     write_experiment_config(config, experiment)
 
-    result = CliRunner().invoke(cli_main, ["validate", str(config)])
+    result = invoke_cli(["validate", str(config)])
     with caplog.at_level(logging.INFO):
         run_experiment(experiment, dry_run=True)
 
-    assert result.exit_code == 0, result.output
     artifact_root = f"artifact root: {_experiment_dir(experiment)}"
     assert [line.strip() for line in result.output.splitlines() if "artifact root:" in line] == [
         artifact_root
@@ -354,29 +351,25 @@ def test_validate_and_dry_run_disclose_the_trainer_cwd(
 
 def test_help_registers_commands_and_options() -> None:
     runner = CliRunner()
-    result = runner.invoke(cli_main, ["--help"], terminal_width=120)
+    result = invoke_cli(["--help"], terminal_width=120, runner=runner)
 
-    assert result.exit_code == 0
     assert "-h, --help" in result.output
     assert "recover-run" not in result.output
     for command in ("explain", "init", "mcp", "run", "show-winners", "status", "validate"):
         assert command in result.output
 
     for command in ("run", "validate", "show-winners", "status"):
-        result = runner.invoke(cli_main, [command, "--help"], terminal_width=120)
-        assert result.exit_code == 0
+        result = invoke_cli([command, "--help"], terminal_width=120, runner=runner)
         assert "Usage:" in result.output
         assert "CONFIG" in result.output
         assert "-h, --help" in result.output
 
-    init_help = runner.invoke(cli_main, ["init", "--help"], terminal_width=120)
-    assert init_help.exit_code == 0
+    init_help = invoke_cli(["init", "--help"], terminal_width=120, runner=runner)
     assert "-o, --output PATH" in init_help.output
     assert "--template [starter|architectures|argparse|chained|mlflow|noisy]" in init_help.output
     assert "--list" in init_help.output
 
-    recovery_help = runner.invoke(cli_main, ["mcp", "recover-run", "--help"], terminal_width=120)
-    assert recovery_help.exit_code == 0
+    recovery_help = invoke_cli(["mcp", "recover-run", "--help"], terminal_width=120, runner=runner)
     for flag in ("--state-dir", "--run-id", "--confirm", "-h, --help"):
         assert flag in recovery_help.output
     assert (
@@ -390,8 +383,7 @@ def test_help_registers_commands_and_options() -> None:
     assert "--dry-run" in run_help
     assert "-v, --verbose" in run_help
 
-    mcp_help = runner.invoke(cli_main, ["mcp", "--help"], terminal_width=120)
-    assert mcp_help.exit_code == 0
+    mcp_help = invoke_cli(["mcp", "--help"], terminal_width=120, runner=runner)
     assert "Manage the optional MCP server, catalog, and operator recovery." in mcp_help.output
     assert "integrations" not in mcp_help.output
     for command in ("call", "check", "init-catalog", "recover-run", "serve"):
@@ -400,21 +392,17 @@ def test_help_registers_commands_and_options() -> None:
         assert command not in mcp_help.output
     assert "--catalog PATH" not in mcp_help.output
 
-    serve_help = runner.invoke(cli_main, ["mcp", "serve", "--help"], terminal_width=120)
-    assert serve_help.exit_code == 0
+    serve_help = invoke_cli(["mcp", "serve", "--help"], terminal_width=120, runner=runner)
     assert "--catalog PATH" in serve_help.output
 
-    call_help = runner.invoke(cli_main, ["mcp", "call", "--help"], terminal_width=120)
-    assert call_help.exit_code == 0
+    call_help = invoke_cli(["mcp", "call", "--help"], terminal_width=120, runner=runner)
     assert "call [OPTIONS] TOOL [JSON_ARGS]" in call_help.output
     assert "--catalog PATH" in call_help.output
 
-    check_help = runner.invoke(cli_main, ["mcp", "check", "--help"], terminal_width=120)
-    assert check_help.exit_code == 0
+    check_help = invoke_cli(["mcp", "check", "--help"], terminal_width=120, runner=runner)
     assert "--catalog PATH" in check_help.output
 
-    init_help = runner.invoke(cli_main, ["mcp", "init-catalog", "--help"], terminal_width=120)
-    assert init_help.exit_code == 0
+    init_help = invoke_cli(["mcp", "init-catalog", "--help"], terminal_width=120, runner=runner)
     assert "--from PATH" in init_help.output
     compact_init_help = "".join(init_help.output.split())
     assert "PHASESWEEP_HOME/mcp/<catalog-digest>" in compact_init_help
@@ -515,9 +503,8 @@ def test_run_installs_signal_handlers_before_config_load(
     if expected_dry_run:
         args.append("--dry-run")
 
-    result = CliRunner().invoke(cli_main, args)
+    invoke_cli(args)
 
-    assert result.exit_code == 0, result.output
     assert events == expected_events
 
 
@@ -538,9 +525,7 @@ def test_validate_cli_renders_comment(tmp_path: Path) -> None:
             }
         ],
     )
-    runner = CliRunner()
-    result = runner.invoke(cli_main, ["validate", str(p)])
-    assert result.exit_code == 0
+    result = invoke_cli(["validate", str(p)])
     assert "first phase: figure out the depth." in result.output
     assert "grid because we want every choice" in result.output
     for line in result.output.splitlines():
@@ -580,9 +565,8 @@ def test_validate_cli_discloses_sampler_capability(tmp_path: Path) -> None:
         phase_name=None,
     )
 
-    result = CliRunner().invoke(cli_main, ["validate", str(p)])
+    result = invoke_cli(["validate", str(p)])
 
-    assert result.exit_code == 0, result.output
     # Grid shuffles with a fixed seed when none is set, so it reproduces unseeded.
     assert "phase 'depth': sampler=grid (resumable, reproducible)" in result.output
     assert (
@@ -617,9 +601,8 @@ def test_validate_says_an_in_memory_phase_cannot_resume(tmp_path: Path) -> None:
         phase_name=None,
     )
 
-    result = CliRunner().invoke(cli_main, ["validate", str(p)])
+    result = invoke_cli(["validate", str(p)])
 
-    assert result.exit_code == 0, result.output
     assert "phase 'lr': sampler=tpe (not resumable: in-memory storage)" in result.output
     assert (
         "phase 'wd': sampler=random seed=3 (reproducible, not resumable: in-memory storage)"
@@ -669,9 +652,8 @@ def test_validate_warns_when_tpe_never_leaves_startup(tmp_path: Path) -> None:
     """A tpe budget at or below its startup trials is random search; validate says so."""
     path = _write_validation_config(tmp_path, f"n_trials: 5\nsearch_space: {_LR_SPACE}")
 
-    result = CliRunner().invoke(cli_main, ["validate", str(path)])
+    result = invoke_cli(["validate", str(path)])
 
-    assert result.exit_code == 0, result.output
     lines = [line.strip() for line in result.output.splitlines()]
     capability = lines.index("phase 'lr': sampler=tpe (not resumable: in-memory storage)")
     assert lines[capability + 1] == _TPE_STARTUP_WARNING
@@ -687,11 +669,8 @@ def test_validate_warns_at_the_startup_boundary(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("phase_body", _QUIET_TPE_BUDGETS)
 def test_validate_does_not_warn_when_tpe_leaves_startup(tmp_path: Path, phase_body: str) -> None:
-    result = CliRunner().invoke(
-        cli_main, ["validate", str(_write_validation_config(tmp_path, phase_body))]
-    )
+    result = invoke_cli(["validate", str(_write_validation_config(tmp_path, phase_body))])
 
-    assert result.exit_code == 0, result.output
     assert "warning:" not in result.output
 
 
@@ -785,9 +764,8 @@ def test_validate_and_dry_run_warn_when_argparse_renders_a_boolean(
     config = tmp_path / "experiment.yaml"
     write_experiment_config(config, experiment)
 
-    result = CliRunner().invoke(cli_main, ["validate", str(config)])
+    result = invoke_cli(["validate", str(config)])
 
-    assert result.exit_code == 0, result.output
     assert [line.strip() for line in result.output.splitlines() if "warning:" in line] == [
         _ARGPARSE_BOOLEAN_WARNING
     ]
@@ -813,9 +791,8 @@ def test_validate_labels_boolean_repeat_values_as_repeats(tmp_path: Path) -> Non
     config = tmp_path / "experiment.yaml"
     write_experiment_config(config, experiment)
 
-    result = CliRunner().invoke(cli_main, ["validate", str(config)])
+    result = invoke_cli(["validate", str(config)])
 
-    assert result.exit_code == 0, result.output
     assert "--seed (phase 'p' repeats)" in result.output
     assert "--seed (phase 'p' search_space)" not in result.output
 
@@ -838,9 +815,8 @@ def test_boolean_warning_is_only_for_argparse(
     config = tmp_path / "experiment.yaml"
     write_experiment_config(config, experiment)
 
-    result = CliRunner().invoke(cli_main, ["validate", str(config)])
+    result = invoke_cli(["validate", str(config)])
 
-    assert result.exit_code == 0, result.output
     assert "warning:" not in result.output
     caplog.set_level(logging.INFO)
     run_experiment(experiment, dry_run=True)
@@ -883,9 +859,8 @@ def test_validate_and_dry_run_warn_about_a_credential_in_inherit_env(
     write_experiment_config(config, experiment)
     expected = [] if named is None else [_CREDENTIAL_WARNING.format(names=named)]
 
-    result = CliRunner().invoke(cli_main, ["validate", str(config)])
+    result = invoke_cli(["validate", str(config)])
 
-    assert result.exit_code == 0, result.output
     printed = [line.strip() for line in result.output.splitlines() if "warning:" in line]
     assert [line for line in printed if "inherit_env" in line] == expected
     caplog.set_level(logging.INFO)
@@ -914,11 +889,8 @@ def test_validate_warns_when_one_configuration_can_exhaust_the_failure_budget(
 ) -> None:
     """A warning, never a refusal: the run is still the operator's call."""
     body = _REPEATS_BODY + f"max_consecutive_failures: {limit}"
-    result = CliRunner().invoke(
-        cli_main, ["validate", str(_write_validation_config(tmp_path, body))]
-    )
+    result = invoke_cli(["validate", str(_write_validation_config(tmp_path, body))])
 
-    assert result.exit_code == 0, result.output
     warnings = [line.strip() for line in result.output.splitlines() if "warning:" in line]
     expected = _REPEATS_BUDGET_WARNING.replace("=3 <=", f"={limit} <=")
     assert warnings == ([expected] if warns else [])
@@ -970,13 +942,10 @@ def test_show_winners_renders_comment_before_winner(
         write_experiment_config(cfg, experiment)
         return cfg
 
-    runner = CliRunner()
-
     # With a winner: comment must come BEFORE the winner block.
     config_with = make_cfg(tmp_path / "wd")
     run_experiment(load_experiment(config_with))
-    result_with = runner.invoke(cli_main, ["show-winners", str(config_with)])
-    assert result_with.exit_code == 0
+    result_with = invoke_cli(["show-winners", str(config_with)])
     comment_line = "# settle the depth before anything else."
     metric_line = "trial_number: 0"
     assert comment_line in result_with.output
@@ -1012,9 +981,8 @@ def test_show_winners_says_how_many_results_reran_an_interrupted_trial(
     experiment, config = stale_trial_rerun_config(tmp_path)
     run_experiment(experiment)
 
-    result = CliRunner().invoke(cli_main, ["show-winners", str(config)])
+    result = invoke_cli(["show-winners", str(config)])
 
-    assert result.exit_code == 0, result.output
     assert "\n# interrupted: 1 of 2 results came from a rerun, the winner among them\n" in (
         result.output
     )
@@ -1286,8 +1254,7 @@ def test_status_cli_reports_phase_counts(tmp_path: Path) -> None:
     write_experiment_config(p, experiment)
     run_experiment(load_experiment(p))
 
-    result = CliRunner().invoke(cli_main, ["status", str(p)])
-    assert result.exit_code == 0
+    result = invoke_cli(["status", str(p)])
     assert "status_test" in result.output
     assert "COMPLETE: 1" in result.output
 
@@ -1364,8 +1331,7 @@ def test_show_winners_renders_historical_annotations_on_config_drift(tmp_path: P
     # Semantic drift (metric rename) plus a new comment on the same phase.
     write_config("new hypothesis", "y")
 
-    result = CliRunner().invoke(cli_main, ["show-winners", str(config_path)])
-    assert result.exit_code == 0
+    result = invoke_cli(["show-winners", str(config_path)])
     assert "Historical experiment result" in result.output
     assert "# original hypothesis" in result.output
     assert "new hypothesis" not in result.output
@@ -1670,8 +1636,7 @@ def test_config_error_appends_explain_hint(
     hint = "see: phasesweep explain 'phases[].sampler.type'"
     assert err.rstrip().splitlines()[-1] == hint
     # The hint is a command the operator can paste.
-    explained = CliRunner().invoke(cli_main, shlex.split(hint.removeprefix("see: phasesweep ")))
-    assert explained.exit_code == 0
+    explained = invoke_cli(shlex.split(hint.removeprefix("see: phasesweep ")))
     assert explained.output.startswith("Section Phases:\n")
     assert "\n\nphases[].sampler.type: " in explained.output
 

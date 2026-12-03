@@ -7,10 +7,8 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
-from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import cli
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.engine.errors import TrialEvidenceMissingError
@@ -18,6 +16,7 @@ from phasesweep.engine.state import TRIAL_DIR_ATTR
 from phasesweep.evidence.models import JsonExtractor
 from tests.conftest import (
     addressed_phase_study,
+    invoke_cli,
     make_experiment,
     write_experiment_config,
     write_trainer,
@@ -137,8 +136,7 @@ def test_status_names_the_missing_directory_of_a_carried_winner(tmp_path: Path) 
     )
 
     for flags in ([], ["--trials"]):
-        status = CliRunner().invoke(cli, ["status", str(config), *flags])
-        assert status.exit_code == 0, status.output
+        status = invoke_cli(["status", str(config), *flags])
         text = " ".join(status.output.split())
         assert "would select trial" in text
         assert str(directory) in text

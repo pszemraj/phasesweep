@@ -11,6 +11,7 @@ from click.testing import CliRunner
 from phasesweep import load_experiment, run_experiment
 from phasesweep.cli import cli
 from phasesweep.errors import GpuConfigurationError, operator_step
+from tests.conftest import invoke_cli
 from tests.experiments import phase_payload, write_experiment
 
 
@@ -102,8 +103,7 @@ def test_gpu_preflight_warns_when_workers_exceed_devices(
 
     with caplog.at_level(logging.WARNING):
         if command == "validate":
-            result = CliRunner().invoke(cli, ["validate", str(config)])
-            assert result.exit_code == 0, result.output
+            invoke_cli(["validate", str(config)])
         else:
             run_experiment(load_experiment(config), dry_run=True)
 

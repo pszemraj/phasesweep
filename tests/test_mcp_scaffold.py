@@ -16,6 +16,7 @@ from phasesweep.config import reference
 from phasesweep.mcp.errors import CatalogError
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.scaffold import derive_experiment_id, scaffold_catalog_text
+from tests.conftest import invoke_cli
 from tests.mcp_helpers import mcp_experiment_config_text
 
 
@@ -116,13 +117,10 @@ def test_init_catalog_leaves_cwd_to_each_config_outside_the_catalog_directory(
     catalogs.mkdir()
     output = catalogs / "catalog.yaml"
 
-    result = CliRunner().invoke(
-        cli_main,
+    result = invoke_cli(
         ["mcp", "init-catalog", "-o", str(output)]
         + [arg for config in configs for arg in ("--from", str(config))],
     )
-
-    assert result.exit_code == 0, result.output
     text = output.read_text()
     assert "\n    cwd:" not in text
     assert text.count("# cwd unset: the detached runner starts in the config's directory") == 2
@@ -335,11 +333,9 @@ def test_init_catalog_multiple_configs(tmp_path: Path) -> None:
     alpha = _write_config(tmp_path, "alpha.yaml", name="alpha")
     beta = _write_config(tmp_path, "beta.yaml", name="beta")
     output = tmp_path / "catalog.yaml"
-    result = CliRunner().invoke(
-        cli_main,
+    invoke_cli(
         ["mcp", "init-catalog", "--from", str(alpha), "--from", str(beta), "-o", str(output)],
     )
-    assert result.exit_code == 0, result.output
     registry = Registry.load(output)
     assert registry.get("alpha").id == "alpha"
     assert registry.get("beta").id == "beta"

@@ -11,10 +11,8 @@ from pathlib import Path
 import optuna
 import pytest
 import yaml
-from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import cli
 from phasesweep.config.models import Observation, Phase
 from phasesweep.config.search import Repeats, Sampler
 from phasesweep.engine.errors import TrialEvidenceMissingError
@@ -40,6 +38,7 @@ from phasesweep.evidence.evaluation import GateResult
 from phasesweep.evidence.models import JsonEnvelopeExtractor, JsonExtractor, LogRegexExtractor
 from phasesweep.tracking.publication import _accepted_projection
 from tests.conftest import (
+    invoke_cli,
     log_regex_provenance,
     make_experiment,
     phase_trials,
@@ -222,8 +221,7 @@ def test_validate_and_dry_run_name_each_observation(
         "policy=final evaluation_axis=step (report-only)",
     ]
 
-    result = CliRunner().invoke(cli, ["validate", str(config)], env={"COLUMNS": "500"})
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["validate", str(config)], env={"COLUMNS": "500"})
     assert all(f"  {line}\n" in result.output for line in expected)
 
     with caplog.at_level(logging.INFO, logger="phasesweep"):

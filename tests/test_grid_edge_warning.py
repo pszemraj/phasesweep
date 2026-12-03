@@ -10,10 +10,8 @@ from pathlib import Path
 import optuna
 import pytest
 import yaml
-from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import cli
 from phasesweep.config.models import Metric, Phase, Repeats
 from phasesweep.config.search import (
     CategoricalParam,
@@ -51,6 +49,7 @@ from phasesweep.runtime.terminal import significant
 from tests.conftest import (
     add_synthetic_trial,
     bounded_metric,
+    invoke_cli,
     log_regex_provenance,
     make_experiment,
     phase_study,
@@ -304,8 +303,7 @@ def test_grown_parent_keeps_trials_and_checks_the_winner_before_child_work(
     child_study = phase_study(experiment, child.name).study_name
     grandchild_study = phase_study(experiment, grandchild.name).study_name
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    shown = CliRunner().invoke(cli, ["show-winners", str(config)])
-    assert shown.exit_code == 0, shown.output
+    shown = invoke_cli(["show-winners", str(config)])
     assert "add values beyond the bound to search_space and raise n_trials" in " ".join(
         shown.output.split()
     )
@@ -493,8 +491,7 @@ def test_edge_advisory_is_recomputed_at_read_over_the_trials_selection_saw(
         assert snapshot["winners"][0]["edge_advisory"] == expected
         assert snapshot["winners"][0]["edge_advisory_status"] == "available"
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    shown = CliRunner().invoke(cli, ["show-winners", str(config)])
-    assert shown.exit_code == 0, shown.exception
+    shown = invoke_cli(["show-winners", str(config)])
     payload = yaml.safe_load(shown.output.split("=== p ===", 1)[1])
     assert (payload["edge_advisory"], payload["edge_advisory_status"]) == (expected, "available")
 
@@ -670,8 +667,7 @@ def test_cost_key_added_after_publication_is_visible_on_reads_and_replay(
     )
     config_path = tmp_path / "experiment.yaml"
     write_experiment_config(config_path, changed)
-    displayed = CliRunner().invoke(cli, ["show-winners", str(config_path)])
-    assert displayed.exit_code == 0, displayed.exception
+    displayed = invoke_cli(["show-winners", str(config_path)])
     shown = yaml.safe_load(displayed.output.split("=== epochs ===", 1)[1])
     assert shown["cost_advisory"].startswith(
         "cost advisory: epochs=8 is cheaper than the winner's epochs=16"
@@ -797,8 +793,7 @@ def test_float_displays_share_precision_without_changing_recorded_values(
     sampled = phase_trials(experiment)[0].params["lr"]
     assert f"{sampled:.4g}" != f"{sampled:.12g}"
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    result = CliRunner().invoke(cli, ["show-winners", str(config)])
-    assert result.exit_code == 0, result.exception
+    result = invoke_cli(["show-winners", str(config)])
     base_text, phase_text = result.output.split("=== p ===", 1)
     payload = yaml.safe_load(phase_text)
     assert payload["metric"]["x"] == displayed
@@ -806,8 +801,7 @@ def test_float_displays_share_precision_without_changing_recorded_values(
     assert yaml.safe_load(base_text)["trainer_config"]["precise"] == displayed
     assert winner.metric == value
     assert capture_result_snapshot(experiment)["winners"][0]["metric"] == value
-    table = CliRunner().invoke(cli, ["status", str(config), "--trials"])
-    assert table.exit_code == 0, table.output
+    table = invoke_cli(["status", str(config), "--trials"])
     cells = next(line for line in table.output.splitlines() if "COMPLETE" in line).split()
     assert cells[-4:-1] == [significant(value, 6), f"{sampled:.4g}", "COMPLETE"]
     assert f"{sampled:.12g}" not in table.output
@@ -880,8 +874,7 @@ def test_overlap_warning_keeps_threshold_with_groups_and_leaves_the_remedy_to_sh
     _, views = read_result(experiment)
     assert views[0].cost_advisory_status == "no_cheaper_configuration"
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    result = CliRunner().invoke(cli, ["show-winners", str(config)])
-    assert result.exit_code == 0, result.exception
+    result = invoke_cli(["show-winners", str(config)])
     payload = yaml.safe_load(result.output.split("=== epochs ===", 1)[1])
     assert payload["repeats"]["sd"] == 0.02
     assert payload["tie_groups"][0]["gap"] == 0.03

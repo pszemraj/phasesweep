@@ -15,7 +15,7 @@ from phasesweep.mcp.errors import CatalogError
 from phasesweep.mcp.registry import Registry, check_catalog
 from phasesweep.mcp.runs import FRESH_STATE_DIR_STEP, RunStore
 from phasesweep.runtime.files import PlatformCapabilityError, private_atomic_write_text
-from tests.conftest import patch_path_method_failure
+from tests.conftest import invoke_cli, patch_path_method_failure
 from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_config_catalog
 
 
@@ -390,8 +390,7 @@ def test_mcp_check_cli_exit_codes_and_table(tmp_path: Path) -> None:
         allow={"launch": True},
         filename="good.yaml",
     )
-    ok_result = runner.invoke(cli_main, ["mcp", "check", "--catalog", str(good)])
-    assert ok_result.exit_code == 0
+    ok_result = invoke_cli(["mcp", "check", "--catalog", str(good)], runner=runner)
     assert "tiny" in ok_result.output
     assert "ok" in ok_result.output
     assert "(launch)" in ok_result.output

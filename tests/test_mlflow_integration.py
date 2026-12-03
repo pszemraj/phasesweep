@@ -770,14 +770,11 @@ def test_managed_failed_trial_overrides_the_trainer_run_status(
     """A failed managed trial closes its bound run as FAILED, including a trainer's FINISHED run."""
     import csv
 
-    from click.testing import CliRunner
-
-    from phasesweep.cli import cli
     from phasesweep.engine.paths import _experiment_dir
     from phasesweep.engine.selection import NoFeasibleTrialError
     from phasesweep.engine.state import FAILURE_REASON_ATTR
     from phasesweep.tracking.session import BINDING_FILE, attempt_tracking_records, read_binding
-    from tests.conftest import phase_trials, write_experiment_config
+    from tests.conftest import invoke_cli, phase_trials, write_experiment_config
 
     monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
     uri, client, experiment_id, _process = local_server
@@ -813,8 +810,7 @@ def test_managed_failed_trial_overrides_the_trainer_run_status(
     assert row[f"user_attr:{FAILURE_REASON_ATTR}"] == reason
     config = tmp_path / "sweep.yaml"
     write_experiment_config(config, experiment)
-    shown = CliRunner().invoke(cli, ["status", str(config), "--trials"], env={"COLUMNS": "80"})
-    assert shown.exit_code == 0, shown.output
+    shown = invoke_cli(["status", str(config), "--trials"], env={"COLUMNS": "80"})
     lines = shown.output.splitlines()
     assert " ".join(shown.output.split()).count(reason) == 1
     assert any(line.lstrip().startswith("reason: ") for line in lines)
@@ -864,13 +860,11 @@ def test_managed_missing_objective_hint_is_logged_once_per_phase(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A phase of managed trials that never log the objective states the one-run hint once in the log, and each stored reason keeps only the key diagnostic."""
-    from click.testing import CliRunner
 
-    from phasesweep.cli import cli
     from phasesweep.engine.paths import _experiment_dir
     from phasesweep.engine.selection import NoFeasibleTrialError
     from phasesweep.engine.state import FAILURE_REASON_ATTR
-    from tests.conftest import phase_trials, write_experiment_config
+    from tests.conftest import invoke_cli, phase_trials, write_experiment_config
 
     monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
     uri, _client, experiment_id, _process = local_server
@@ -887,8 +881,7 @@ def test_managed_missing_objective_hint_is_logged_once_per_phase(
     reasons = [str(t.user_attrs[FAILURE_REASON_ATTR]) for t in phase_trials(experiment, "p")]
     config = tmp_path / "sweep.yaml"
     write_experiment_config(config, experiment)
-    shown = CliRunner().invoke(cli, ["status", str(config), "--trials"])
-    assert shown.exit_code == 0, shown.output
+    shown = invoke_cli(["status", str(config), "--trials"])
     run_log = (_experiment_dir(experiment) / "run.log").read_text(encoding="utf-8")
     assert {
         "captured log": caplog.text.count(_OBJECTIVE_HINT),

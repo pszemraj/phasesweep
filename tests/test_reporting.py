@@ -13,7 +13,7 @@ from phasesweep import report_objective
 from phasesweep.cli import cli as cli_main
 from phasesweep.evidence.evaluation import ExtractorError, run_extractor
 from phasesweep.evidence.models import JsonEnvelopeExtractor
-from tests.conftest import make_trial_context
+from tests.conftest import invoke_cli, make_trial_context
 
 
 @pytest.fixture
@@ -250,11 +250,9 @@ _CLI_OBJECTIVE = [
 def test_report_objective_cli_uses_the_same_envelope_writer(
     reporting_environment: Path,
 ) -> None:
-    result = CliRunner().invoke(
-        cli_main, [*_CLI_OBJECTIVE, "--progress", "tokens=2048000", "--progress", "epochs=1.5"]
+    result = invoke_cli(
+        [*_CLI_OBJECTIVE, "--progress", "tokens=2048000", "--progress", "epochs=1.5"]
     )
-
-    assert result.exit_code == 0, result.output
     assert str(reporting_environment) in result.output
     payload = json.loads(reporting_environment.read_text())
     assert payload["objective"] == {

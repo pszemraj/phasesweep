@@ -10,10 +10,8 @@ from types import SimpleNamespace
 import optuna
 import pytest
 import yaml
-from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import cli
 from phasesweep.config.models import Experiment
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import StudySchemaMismatchError, TrialTargetRefusedError
@@ -44,6 +42,7 @@ from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     add_synthetic_trial,
     cli_refusal_text,
+    invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     phase_study,
@@ -594,13 +593,11 @@ def test_status_prints_the_refusal_the_next_run_prints(tmp_path: Path, kind: str
     expected = cli_refusal_text(refused.value).splitlines()
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
 
-    shown = CliRunner().invoke(cli, ["status", str(config)])
-    assert shown.exit_code == 0, shown.output
+    shown = invoke_cli(["status", str(config)])
     comments = [line for line in shown.output.splitlines() if line.startswith("# ")]
     assert comments == [f"# {line}" for line in expected]
 
-    table = CliRunner().invoke(cli, ["status", str(config), "--trials"], env={"COLUMNS": "500"})
-    assert table.exit_code == 0, table.output
+    table = invoke_cli(["status", str(config), "--trials"], env={"COLUMNS": "500"})
     assert "\n".join(f"  {line}" for line in expected) in table.output
 
 

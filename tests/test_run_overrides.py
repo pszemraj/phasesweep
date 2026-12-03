@@ -7,12 +7,10 @@ from pathlib import Path
 
 import pytest
 import yaml
-from click.testing import CliRunner
 
 import phasesweep.cli as cli_module
 import phasesweep.engine.read as read_module
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import cli
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.run_overrides import SET_SYNTAX, SetPathError, apply_set
 from phasesweep.config.search import IntParam, Sampler
@@ -33,6 +31,7 @@ from phasesweep.engine.state import PHASE_DECISION_ATTR, PHASE_RECOVERY_ATTR, Wi
 from phasesweep.errors import ABORT_START_AGAIN_STEP, START_AGAIN_STEP, operator_step
 from phasesweep.runtime.files import file_sha256
 from tests.conftest import (
+    invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     phase_study,
@@ -106,8 +105,7 @@ def test_derived_run_writes_its_overrides_to_the_config_snapshot(tmp_path: Path)
         metric={"extractor": {"type": "log_regex", "pattern": r"x=(?P<value>[0-9.]+)"}},
     )
     original = path.read_bytes()
-    result = CliRunner().invoke(
-        cli,
+    invoke_cli(
         [
             "run",
             str(path),
@@ -119,8 +117,6 @@ def test_derived_run_writes_its_overrides_to_the_config_snapshot(tmp_path: Path)
             "phases.0.gpu_policy=none",
         ],
     )
-
-    assert result.exit_code == 0, result.output
     snapshots = list(
         (tmp_path / "derived" / "smoke" / "generations").glob("*/config.snapshot.yaml")
     )
@@ -132,10 +128,9 @@ def test_derived_run_writes_its_overrides_to_the_config_snapshot(tmp_path: Path)
     assert not (tmp_path / "original").exists()
 
     for command in ("validate", "status", "show-winners"):
-        inspected = CliRunner().invoke(
-            cli, [command, str(path), "--set", "workdir=derived", "--set", "experiment=smoke"]
+        inspected = invoke_cli(
+            [command, str(path), "--set", "workdir=derived", "--set", "experiment=smoke"]
         )
-        assert inspected.exit_code == 0, inspected.output
         assert "smoke" in inspected.output or "trial_number: 0" in inspected.output
 
 
@@ -285,8 +280,7 @@ def test_published_winner_survives_a_failed_later_generation(
             run_experiment(changed)
     path = tmp_path / "sweep.yaml"
     write_experiment_config(path, changed)
-    winners = CliRunner().invoke(cli, ["show-winners", str(path)])
-    assert winners.exit_code == 0, winners.exception
+    winners = invoke_cli(["show-winners", str(path)])
     assert "trial_number: 0" in winners.output
     status = experiment_status(changed)
     expected_generation = (
@@ -319,8 +313,7 @@ def test_published_winner_survives_a_failed_later_generation(
         assert "changed-base" not in winners.output
         lead_payload = next(phase for phase in phases_payload if phase["name"] == "lead")
         assert lead_payload["trials"] == {}, lead_payload
-    table = CliRunner().invoke(cli, ["status", str(path), "--trials"])
-    assert table.exit_code == 0, table.exception
+    table = invoke_cli(["status", str(path), "--trials"])
     assert f"{expected_label} generation {expected_generation}" in table.output
 
 
@@ -331,8 +324,7 @@ def test_show_winners_distinguishes_appended_phases_from_historical_results(tmp_
     payload = yaml.safe_load(path.read_text(encoding="utf-8"))
     payload["phases"].append({"name": "next", "inherits": ["p"], "n_trials": 1})
     path.write_text(yaml.safe_dump(payload), encoding="utf-8")
-    result = CliRunner().invoke(cli, ["show-winners", str(path)])
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["show-winners", str(path)])
     assert "appended phases have not run yet" in result.output
     assert "Historical experiment result" not in result.output
     assert "=== next === (no winner yet)" in result.output
@@ -341,14 +333,12 @@ def test_show_winners_distinguishes_appended_phases_from_historical_results(tmp_
     assert result_status["published_config_matches_current"] is True
     assert winner.config_matches_current is True
     _last_successful_generation_path(materialized.experiment).unlink()
-    status = CliRunner().invoke(cli, ["status", str(path)])
-    assert status.exit_code == 0, status.output
+    status = invoke_cli(["status", str(path)])
     payload = yaml.safe_load(status.output)
     assert payload["is_published"] is False
     assert payload["phases"][0]["winner_config_matches_current"] is True
     assert payload["phases"][0]["winner"].endswith("/phases/p/winner.yaml")
-    table = CliRunner().invoke(cli, ["status", str(path), "--trials"])
-    assert table.exit_code == 0, table.output
+    table = invoke_cli(["status", str(path), "--trials"])
     assert "\nunpublished generation " in table.output
 
 
@@ -361,13 +351,11 @@ def test_unpublished_winner_discloses_semantic_config_drift(tmp_path: Path) -> N
     payload["provenance"]["revision"] = "changed-revision"
     path.write_text(yaml.safe_dump(payload), encoding="utf-8")
 
-    result = CliRunner().invoke(cli, ["show-winners", str(path)])
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["show-winners", str(path)])
     assert "# Historical experiment result: unpublished generation" in result.output
     assert "does not match the current config" in result.output
     assert "objective: 0.5" in result.output
-    inspected = CliRunner().invoke(cli, ["status", str(path)])
-    assert inspected.exit_code == 0, inspected.output
+    inspected = invoke_cli(["status", str(path)])
     status = yaml.safe_load(inspected.output)
     assert status["phases"][0]["winner_config_matches_current"] is False
     comparison = load_experiment(path)
@@ -486,9 +474,7 @@ def test_show_winners_reads_unpublished_phase_results(
     generation_path = _generation_dir(_experiment_dir(experiment), generation_id)
     _generation_path(experiment).write_text("generation_id: interrupted\n")
 
-    published = CliRunner().invoke(cli, ["show-winners", str(config_path)])
-
-    assert published.exit_code == 0
+    published = invoke_cli(["show-winners", str(config_path)])
     assert "trial_number: 0" in published.output
     assert f"# generation: {generation_path}" in published.output
     assert (generation_path / "summary.yaml").is_file()
@@ -496,15 +482,12 @@ def test_show_winners_reads_unpublished_phase_results(
 
     _last_successful_generation_path(experiment).unlink()
     _generation_path(experiment).write_text(f"generation_id: {generation_id}\n")
-    unpublished = CliRunner().invoke(cli, ["show-winners", str(config_path)])
-
-    assert unpublished.exit_code == 0
+    unpublished = invoke_cli(["show-winners", str(config_path)])
     assert "trial_number: 0" in unpublished.output
     assert "(unpublished)" in unpublished.output
     assert "ranked_trials:" not in unpublished.output
 
-    status = CliRunner().invoke(cli, ["status", str(config_path)])
-    assert status.exit_code == 0, status.output
+    status = invoke_cli(["status", str(config_path)])
     assert (
         "# Winner retained but not published.\n"
         "# fix: Rerun the same config to resume and publish; completed trials are kept.\n"
@@ -521,18 +504,16 @@ def test_show_winners_reads_unpublished_phase_results(
 
     monkeypatch.setattr(cli_module, "validate_ledger", counting_validate)
     monkeypatch.setattr(read_module, "validate_ledger", counting_validate)
-    assert CliRunner().invoke(cli, ["status", str(config_path)]).exit_code == 0
+    invoke_cli(["status", str(config_path)])
     assert validations == [experiment.experiment]
 
     with _experiment_lock(experiment):
-        live = CliRunner().invoke(cli, ["status", str(config_path)])
-        assert live.exit_code == 0, live.output
+        live = invoke_cli(["status", str(config_path)])
         assert "Winner retained but not published" not in live.output
 
     missing_locks = tmp_path / "missing-locks"
     monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(missing_locks))
-    unavailable = CliRunner().invoke(cli, ["status", str(config_path)])
-    assert unavailable.exit_code == 0, unavailable.output
+    unavailable = invoke_cli(["status", str(config_path)])
     assert "Winner retained but not published" not in unavailable.output
     assert yaml.safe_load(unavailable.output) == yaml.safe_load(status.output)
     assert not missing_locks.exists()
@@ -566,8 +547,7 @@ def test_unpublished_status_prints_the_recorded_failure_remedy_once(
     config = write_experiment_config(tmp_path / "config.yaml", experiment)
     with pytest.raises(NoFeasibleTrialError) as refused:
         run_experiment(experiment)
-    shown = CliRunner().invoke(cli, ["status", str(config)])
-    assert shown.exit_code == 0, shown.output
+    shown = invoke_cli(["status", str(config)])
     # A recorded abort is a refusal, which status prints in place of the retained-winner comment.
     assert shown.output.count("Winner retained but not published") == (0 if streak_abort else 1)
     assert ("# Phase 'c' previously aborted at its accepted n_trials=2" in shown.output) is (
@@ -576,8 +556,7 @@ def test_unpublished_status_prints_the_recorded_failure_remedy_once(
     assert f"\n# fix: {operator_step(refused.value)}\n" in shown.output
     assert "fix:" not in shown.output.replace("# fix:", "")
     assert "phases[c].n_trials" in shown.output
-    authorized = CliRunner().invoke(cli, ["status", str(config), "--set", "phases[2].n_trials=3"])
-    assert authorized.exit_code == 0, authorized.output
+    authorized = invoke_cli(["status", str(config), "--set", "phases[2].n_trials=3"])
     assert "Rerun the same config to resume and publish" in authorized.output
     assert "raise phases[c].n_trials" not in authorized.output
 
@@ -612,8 +591,7 @@ def test_unreadable_unpublished_ledger_keeps_status_yaml_and_exit_code(tmp_path:
     ledger.chmod(0)
     try:
         expected = experiment_status(experiment)
-        shown = CliRunner().invoke(cli, ["status", str(config)])
-        assert shown.exit_code == 0, shown.output
+        shown = invoke_cli(["status", str(config)])
         assert shown.stdout == yaml.safe_dump(expected, sort_keys=False)
         phases = yaml.safe_load(shown.stdout)["phases"]
         assert phases[0]["winner"] is not None
@@ -657,17 +635,13 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
     ledger = Path(str(expected["ledger_path"]))
     original = ledger.read_bytes()
 
-    shown = CliRunner().invoke(cli, ["status", str(config)])
-
-    assert shown.exit_code == 0, shown.output
+    shown = invoke_cli(["status", str(config)])
     assert diagnostic in shown.stdout
     assert "# Phase 'next' previously aborted at its accepted n_trials=1" in shown.stdout
     assert yaml.safe_load(shown.stdout) == expected
     assert expected["publication_integrity"] == "ok"
 
-    tables = CliRunner().invoke(cli, ["status", str(config), "--trials"])
-
-    assert tables.exit_code == 0, tables.output
+    tables = invoke_cli(["status", str(config), "--trials"])
     assert "p: 1 of 1 trial, objective" in tables.stdout
     assert diagnostic in " ".join(tables.stdout.split())
     assert "next: 1 of 1 trial, objective" in tables.stdout
@@ -713,8 +687,7 @@ def test_in_memory_unpublished_status_describes_a_full_restart(tmp_path: Path) -
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(experiment)
 
-    shown = CliRunner().invoke(cli, ["status", str(config)])
-    assert shown.exit_code == 0, shown.output
+    shown = invoke_cli(["status", str(config)])
     # Nothing is recorded about why the run stopped, so status gives the plain rerun; the
     # abort's own step leads with fixing its cause.
     assert f"# fix: {START_AGAIN_STEP}" in shown.output
@@ -734,8 +707,7 @@ def test_unpublished_winners_keep_the_producing_config_metadata(tmp_path: Path) 
     materialized = materialize("current-journal", tmp_path, mode="tree")
     _last_successful_generation_path(materialized.experiment).unlink()
 
-    result = CliRunner().invoke(
-        cli,
+    result = invoke_cli(
         [
             "show-winners",
             str(materialized.config_path),
@@ -749,8 +721,6 @@ def test_unpublished_winners_keep_the_producing_config_metadata(tmp_path: Path) 
             "trainer_config={changed_base: 17}",
         ],
     )
-
-    assert result.exit_code == 0, result.output
     assert "(unpublished)" in result.output
     assert "metric:\n  objective: 0.5" in result.output
     assert "=== p ===" in result.output
@@ -798,8 +768,7 @@ def _derived(path: Path, monkeypatch: pytest.MonkeyPatch, *settings: str) -> Exp
     arguments = ["run", str(path), "--dry-run"]
     for setting in settings:
         arguments += ["--set", setting]
-    result = CliRunner().invoke(cli, arguments)
-    assert result.exit_code == 0, result.output
+    invoke_cli(arguments)
     (experiment,) = received
     return experiment
 

@@ -26,12 +26,10 @@ from unittest.mock import Mock
 
 import pytest
 import yaml
-from click.testing import CliRunner
 
 import phasesweep.engine.generation as generation_ops
 import phasesweep.engine.publication_validation as validation_ops
 from phasesweep import run_experiment
-from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
@@ -66,6 +64,7 @@ from phasesweep.runtime import shutdown as runtime_shutdown
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from tests.conftest import (
     fail_pointer_commit,
+    invoke_cli,
     lose_record_writes,
     make_experiment,
     patch_directory_fsync_failure,
@@ -1020,8 +1019,7 @@ def test_published_reads_consume_the_bytes_validation_read(
     assert resumed.metric == validated_metric
     config_path = tmp_path / "experiment.yaml"
     write_experiment_config(config_path, experiment)
-    result = CliRunner().invoke(cli_main, ["show-winners", str(config_path)])
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["show-winners", str(config_path)])
     rendered = yaml.safe_load(result.output.split("=== p ===\n", 1)[1])
     assert rendered["metric"][experiment.metric.name] == validated_metric
 

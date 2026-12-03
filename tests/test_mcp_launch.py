@@ -62,6 +62,7 @@ from phasesweep.runtime.reaper import (
 )
 from tests.conftest import (
     file_mode,
+    invoke_cli,
     requires_nonroot,
     write_constant_trainer,
     write_experiment_config,
@@ -588,8 +589,7 @@ def test_launch_names_unreadable_run_records_and_passes_once_they_are_moved_away
     if run_id is not None:
         assert store.get(run_id) is None
 
-    check = CliRunner().invoke(cli_main, check_args)
-    assert check.exit_code == 0, check.output
+    invoke_cli(check_args)
 
     result = app.launch("srv")
 

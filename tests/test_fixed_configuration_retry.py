@@ -14,10 +14,8 @@ from pathlib import Path
 
 import optuna
 import pytest
-from click.testing import CliRunner
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler, trial_target_refusal
 from phasesweep.engine.errors import TrialTargetRefusedError
@@ -41,6 +39,7 @@ from tests.conftest import (
     assert_advises_target,
     cli_refusal_text,
     fresh_identity,
+    invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     phase_trials,
@@ -435,8 +434,7 @@ def test_validate_and_cli_dry_run_refuse_a_persistent_fixed_target_alike(
         validate_trial_targets(load_experiment(two))
 
     one = _fixed_config(tmp_path, 1)
-    clean = CliRunner().invoke(cli_main, ["validate", str(one)])
-    assert clean.exit_code == 0, clean.output
+    clean = invoke_cli(["validate", str(one)])
     assert "warning:" not in clean.output
 
 

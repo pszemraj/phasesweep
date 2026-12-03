@@ -34,6 +34,7 @@ from phasesweep.engine.trial import _environment_identity, _missing_trainer_cwd
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from tests.conftest import (
     cli_refusal_text,
+    invoke_cli,
     make_experiment,
     phase_trials,
     study_with_stamped_environment,
@@ -364,8 +365,7 @@ def test_validate_checks_the_trainer_directory_but_not_the_program(tmp_path: Pat
         config,
         make_experiment(workdir=tmp_path / "runs", trial_command=f"{_MISSING} {{overrides}}"),
     )
-    result = CliRunner().invoke(cli_main, ["validate", str(config)])
-    assert result.exit_code == 0, result.output
+    invoke_cli(["validate", str(config)])
 
     write_experiment_config(
         config,

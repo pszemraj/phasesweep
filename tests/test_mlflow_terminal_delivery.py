@@ -66,6 +66,7 @@ from phasesweep.tracking.session import (
 )
 from tests.conftest import (
     addressed_phase_study,
+    invoke_cli,
     lose_record_writes,
     patch_path_method_failure,
     study_name,
@@ -1582,8 +1583,7 @@ def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_p
         tmp_path, monkeypatch, n_jobs=2, persistent=False
     )
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    shown = CliRunner().invoke(cli, ["status", str(config)])
-    assert shown.exit_code == 0, shown.output
+    shown = invoke_cli(["status", str(config)])
     assert "tracking_delivery:\n  pending: 1\n" in shown.output
     assert (
         "# MLflow: 1 run ended before saving its MLflow summary, so MLflow may still show its "
@@ -1593,8 +1593,7 @@ def test_status_names_a_killed_runs_unsaved_outcomes_until_sync_saves_them(tmp_p
     with monkeypatch.context() as broken_probe:
         missing_locks = tmp_path / "missing-locks"
         broken_probe.setenv("PHASESWEEP_LOCK_DIR", str(missing_locks))
-        shown = CliRunner().invoke(cli, ["status", str(config)])
-        assert shown.exit_code == 0, shown.output
+        shown = invoke_cli(["status", str(config)])
         assert yaml.safe_load(shown.stdout)["tracking_delivery"]["pending"] == 1
         assert "# A run is active" not in shown.stdout
         assert not missing_locks.exists()

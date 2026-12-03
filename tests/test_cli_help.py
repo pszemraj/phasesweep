@@ -15,7 +15,7 @@ from click.testing import CliRunner
 from phasesweep.cli import cli, main
 from phasesweep.config.models import Phase
 from phasesweep.config.search import IntParam
-from tests.conftest import console_script, make_experiment, write_experiment_config
+from tests.conftest import console_script, invoke_cli, make_experiment, write_experiment_config
 
 
 def test_top_level_help_shows_the_whole_sync_tracking_summary() -> None:
@@ -68,9 +68,7 @@ def test_validate_counts_its_phases_in_the_singular_for_one(
     experiment = make_experiment(workdir=tmp_path / "runs", phases=phases)
     config = write_experiment_config(tmp_path / "sweep.yaml", experiment)
 
-    result = CliRunner().invoke(cli, ["validate", str(config)])
-
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["validate", str(config)])
     assert result.output.splitlines()[0] == f"OK: {experiment.experiment} ({count})"
 
 

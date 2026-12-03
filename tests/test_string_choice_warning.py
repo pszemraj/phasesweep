@@ -7,10 +7,9 @@ import textwrap
 from pathlib import Path
 
 import pytest
-from click.testing import CliRunner
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import cli as cli_main
+from tests.conftest import invoke_cli
 
 _STRING_CHOICES_WARNING = (
     "Phase 'wd_sweep': search_space 'lr' has categorical choices that load as strings, not "
@@ -55,9 +54,7 @@ def test_validate_and_dry_run_warn_about_numeric_looking_string_choices(
     """YAML 1.1 loads 1e-4 as a string, so both previews say so before every trial fails on it."""
     path = _write_choices_config(tmp_path, "[1e-4, 3e-4, 1e-3, 3e-3]")
 
-    result = CliRunner().invoke(cli_main, ["validate", str(path)])
-
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["validate", str(path)])
     assert [line.strip() for line in result.output.splitlines() if "warning:" in line] == [
         f"warning: {_STRING_CHOICES_WARNING}"
     ]
@@ -75,8 +72,7 @@ def test_extreme_exponent_warning_keeps_its_compact_spelling(
 ) -> None:
     """Validation and dry runs warn without expanding enormous decimal alternatives."""
     path = _write_choices_config(tmp_path, f"[1e-{exponent}, adam, sgd, rmsprop]")
-    result = CliRunner().invoke(cli_main, ["validate", str(path)])
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["validate", str(path)])
     spelling = f"Write 1e-{exponent} as 1.0e-{exponent},"
     assert spelling in result.output
     run_experiment(load_experiment(path), dry_run=True)
@@ -94,9 +90,5 @@ def test_extreme_exponent_warning_keeps_its_compact_spelling(
 def test_validate_does_not_warn_about_choices_that_are_not_numeric_strings(
     tmp_path: Path, choices: str
 ) -> None:
-    result = CliRunner().invoke(
-        cli_main, ["validate", str(_write_choices_config(tmp_path, choices))]
-    )
-
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["validate", str(_write_choices_config(tmp_path, choices))])
     assert "warning:" not in result.output
