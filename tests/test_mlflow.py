@@ -1365,7 +1365,6 @@ def test_failed_trainer_never_reads_remote_metrics(tmp_path, monkeypatch):
 
     experiment = native_experiment(tmp_path)
     ctx = TrialContext(
-        experiment="test",
         phase="p",
         trial_id=0,
         generation_id="a" * 32,
@@ -1373,9 +1372,6 @@ def test_failed_trainer_never_reads_remote_metrics(tmp_path, monkeypatch):
         overrides_sha256="c" * 64,
         trial_dir=tmp_path,
         attempt_dir=tmp_path,
-        run_name="test",
-        return_code=1,
-        duration_seconds=1,
     )
 
     def remote(*args, **kwargs):

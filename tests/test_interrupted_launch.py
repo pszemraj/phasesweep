@@ -90,7 +90,7 @@ def extract_with_worker(ctx, cfg, **kwargs):
         "experiment_id": "1",
         "run_id": "native-id",
         "run_mode": settings.run_mode,
-        "experiment": ctx.experiment,
+        "experiment": experiment.experiment,
         "phase": ctx.phase,
         "generation_id": ctx.generation_id,
         "attempt_id": ctx.attempt_id,

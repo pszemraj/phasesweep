@@ -519,7 +519,6 @@ def _trial_json_read_errors(
 class TrialContext:
     """Everything an extractor might need to find a trial's result."""
 
-    experiment: str
     phase: str
     trial_id: int
     generation_id: str
@@ -528,9 +527,6 @@ class TrialContext:
     # The trainer's directory, and beside it the attempt's own records and process slot.
     trial_dir: Path
     attempt_dir: Path
-    run_name: str  # "{experiment}-{phase}-{trial_id}-{attempt_id}"
-    return_code: int
-    duration_seconds: float
     wandb_environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
     wandb_query: WandbQuery | None = None
     wandb_capture: JsonObject = field(default_factory=dict, compare=False)

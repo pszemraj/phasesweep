@@ -1679,10 +1679,8 @@ def await_later_tick(directory: Path) -> None:
 def make_trial_context(
     tmp_path: Path,
     *,
-    experiment: str = "t",
     phase: str = "p",
     trial_id: int = 0,
-    run_name: str | None = None,
     wandb: WandbExtractor | WandbSummaryRequiredGate | None = None,
 ) -> TrialContext:
     """Build a minimal extractor trial context for unit tests.
@@ -1699,7 +1697,6 @@ def make_trial_context(
         query = WandbQuery(wandb, (), tuple(sorted(set(wandb.keys))))
     return TrialContext(
         wandb_query=query,
-        experiment=experiment,
         phase=phase,
         trial_id=trial_id,
         generation_id="generation-test",
@@ -1707,9 +1704,6 @@ def make_trial_context(
         overrides_sha256="a" * 64,
         trial_dir=tmp_path,
         attempt_dir=tmp_path,
-        run_name=run_name or f"{experiment}-{phase}-{trial_id}-attempt-test",
-        return_code=0,
-        duration_seconds=0.0,
     )
 
 

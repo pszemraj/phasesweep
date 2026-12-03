@@ -77,7 +77,7 @@ def test_artifact_size_gate_supports_file_directory_and_json_estimate(tmp_path: 
     (artifact_dir / "a.bin").write_bytes(b"abc")
     (nested / "b.bin").write_bytes(b"defg")
     (tmp_path / "result.json").write_text('{"artifact_estimate_bytes": 7}')
-    ctx = make_trial_context(tmp_path, experiment="e")
+    ctx = make_trial_context(tmp_path)
 
     results = evaluate_gates(
         ctx,
@@ -257,7 +257,7 @@ def test_json_equals_gate_accepts_quoted_date(tmp_path: Path) -> None:
 
 def test_artifact_size_gate_reports_bad_sources(tmp_path: Path) -> None:
     (tmp_path / "result.json").write_text('{"artifact_estimate_bytes": "7"}')
-    ctx = make_trial_context(tmp_path, experiment="e")
+    ctx = make_trial_context(tmp_path)
 
     results = evaluate_gates(
         ctx,

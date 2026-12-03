@@ -1044,7 +1044,6 @@ def read_finished_attempt(
         ExecutedTrial,
         _environment_identity,
         extract_trial_result,
-        trial_run_name,
     )
     from phasesweep.evidence.evaluation import TrialContext
     from phasesweep.evidence.mlflow import compile_query as compile_mlflow_query
@@ -1074,7 +1073,6 @@ def read_finished_attempt(
         )
     gates = reading.phase(record.phase_name).gates
     ctx = TrialContext(
-        experiment=producing.experiment,
         phase=record.phase_name,
         trial_id=trial.number,
         generation_id=record.generation_id,
@@ -1082,9 +1080,6 @@ def read_finished_attempt(
         overrides_sha256=trainer_input["sha256"],
         trial_dir=record.trial_dir,
         attempt_dir=record.attempt_dir,
-        run_name=trial_run_name(producing, record.phase_name, trial.number, record.attempt_id),
-        return_code=0,
-        duration_seconds=trainer_duration,
         mlflow_settings=(
             None if producing.mlflow is None else producing.mlflow.target(polling=current.mlflow)
         ),

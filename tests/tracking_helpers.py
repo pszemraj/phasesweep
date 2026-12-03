@@ -124,7 +124,6 @@ def mlflow_trial_context(tmp_path: Path) -> TrialContext:
     """
     experiment = native_experiment(tmp_path)
     return TrialContext(
-        experiment="test",
         phase="p",
         trial_id=0,
         generation_id="a" * 32,
@@ -132,9 +131,6 @@ def mlflow_trial_context(tmp_path: Path) -> TrialContext:
         overrides_sha256="c" * 64,
         trial_dir=tmp_path / "p" / "trial_00000__test",
         attempt_dir=tmp_path,
-        run_name="test",
-        return_code=0,
-        duration_seconds=1,
         mlflow_settings=experiment.mlflow.model_dump(),
         mlflow_query=compile_query(experiment, []),
     )

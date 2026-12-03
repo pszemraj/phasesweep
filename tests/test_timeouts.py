@@ -130,8 +130,6 @@ def _executed_trial(tmp_path: Path, process: ProcessResult) -> ExecutedTrial:
         ctx=replace(
             make_trial_context(tmp_path),
             overrides_sha256="0" * 64,
-            return_code=process.return_code,
-            duration_seconds=process.duration_seconds,
         ),
         process=process,
     )

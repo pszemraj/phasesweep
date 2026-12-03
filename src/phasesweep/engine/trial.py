@@ -805,7 +805,6 @@ def launch_trial(
         )
 
     ctx = TrialContext(
-        experiment=experiment.experiment,
         phase=phase_name,
         trial_id=trial_id,
         generation_id=generation_id,
@@ -813,9 +812,6 @@ def launch_trial(
         overrides_sha256=overrides_sha256,
         trial_dir=workdir,
         attempt_dir=attempt_dir,
-        run_name=run_name,
-        return_code=proc_result.return_code,
-        duration_seconds=proc_result.duration_seconds,
         wandb_environment=env if wandb_query is not None else None,
         wandb_query=wandb_query,
         mlflow_settings=None if experiment.mlflow is None else experiment.mlflow.target(),
