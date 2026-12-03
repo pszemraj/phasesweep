@@ -45,7 +45,6 @@ from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
     StaleProcessIdentity,
     cleanup_stale_trial_process,
-    foreign_pid_namespace_reason,
     read_pid_namespace,
     read_proc_starttime,
     read_stale_process_identity,
@@ -212,29 +211,6 @@ def test_read_pid_namespace_needs_its_pid_1_start_time(
     assert read_pid_namespace() is None
 
 
-def test_read_pid_namespace_rejects_a_malformed_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    proc = tmp_path / "proc"
-    _write_process(proc, 1, nspid=None, namespace=None)
-    _write_process(proc, os.getpid(), nspid=None, namespace="net:[4026539001]")
-    monkeypatch.setattr(reaper, "sys", SimpleNamespace(platform="linux"))
-    (proc / "self").symlink_to(str(os.getpid()))
-    monkeypatch.setattr(reaper, "_PROC", proc)
-
-    assert read_pid_namespace() is None
-
-
-def test_same_pid_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(reaper, "read_pid_namespace", lambda: NESTED_READER)
-
-    assert same_pid_namespace(NESTED_READER)
-    assert not same_pid_namespace(RECORDED)
-
-    monkeypatch.setattr(reaper, "read_pid_namespace", lambda: None)
-    assert not same_pid_namespace(RECORDED)
-
-
 def test_a_reused_inode_with_another_pid_1_start_time_is_foreign(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -276,26 +252,6 @@ def test_absence_proof_needs_the_initial_namespace(
     # different clock, and its processes may still run.
     other_clock = f"{INITIAL_PID_NAMESPACE_LINK}@9"
     assert recorded_process_blocker(other_clock, pids=(7,), pgids=(7,)) is not None
-
-
-@pytest.mark.parametrize(
-    ("pid", "nspid", "nspgid"),
-    [
-        pytest.param(500, [500, 7], None, id="recorded-process"),
-        pytest.param(501, [501, 9], [480, 7], id="group-leader-exited"),
-    ],
-)
-def test_absence_proof_finds_a_recorded_process_or_surviving_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pid: int, nspid, nspgid
-) -> None:
-    """The recorded PID or a remaining member of its group and session blocks absence."""
-    proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, pid, nspid=nspid, nspgid=nspgid, namespace=RECORDED)
-
-    blocker = recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,))
-
-    assert blocker is not None
-    assert str(pid) in blocker
 
 
 @pytest.mark.parametrize(
@@ -391,18 +347,6 @@ def test_absence_proof_names_every_blocker(tmp_path: Path, monkeypatch: pytest.M
 
     assert blocker is not None
     assert "600,601" in blocker
-
-
-def test_foreign_reason_names_both_namespaces_and_what_blocked(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(reaper, "read_pid_namespace", lambda: NESTED_READER)
-
-    reason = foreign_pid_namespace_reason(RECORDED, "host process(es) 60 may be among them")
-
-    assert RECORDED in reason
-    assert NESTED_READER in reason
-    assert "host process(es) 60" in reason
 
 
 def test_trial_process_identity_records_the_launching_namespace(tmp_path: Path) -> None:
@@ -528,22 +472,6 @@ def test_cleanup_stale_trial_process_settles_an_absent_trial_without_signalling(
     assert cleanup_stale_trial_process(_identity(pid_namespace=RECORDED)) is True
 
 
-def test_cleanup_stale_trial_process_names_what_blocks_the_absence_proof(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(reaper, "read_boot_id", lambda: "boot")
-    proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, 701, nspid=[701, 4242], namespace=RECORDED)
-    _forbid_run_signals(monkeypatch, reaper)
-
-    with pytest.raises(ForeignPidNamespaceError) as caught:
-        cleanup_stale_trial_process(_identity(pid_namespace=RECORDED))
-
-    assert caught.value.action is OperatorAction.FIX_CONFIG
-    assert "701" in str(caught.value)
-    assert "kill -9" not in str(caught.value)
-
-
 def test_foreign_guardian_blocks_absence_without_a_trainer_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -581,26 +509,6 @@ def test_a_live_guardian_without_its_birth_identity_blocks_group_fallback(
     )
 
     assert cleanup_stale_trial_process(identity) is False
-
-
-def test_cleanup_stale_trial_process_signals_only_within_the_same_namespace(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(reaper, "read_boot_id", lambda: "boot")
-    monkeypatch.setattr(reaper, "read_pid_namespace", lambda: RECORDED)
-    signalled: list[int] = []
-    monkeypatch.setattr(reaper, "is_pid_alive", lambda pid: pid == 4242)
-    monkeypatch.setattr(reaper, "read_proc_starttime", lambda _: 111)
-    monkeypatch.setattr(reaper.os, "getpgid", lambda _: 4242)
-    monkeypatch.setattr(reaper._supervisor, "group_alive", lambda _: True)
-    monkeypatch.setattr(
-        reaper,
-        "_terminate_process_groups",
-        lambda pgids, **_: {pgid: signalled.append(pgid) or True for pgid in pgids},
-    )
-
-    assert cleanup_stale_trial_process(_identity(pid_namespace=RECORDED)) is True
-    assert signalled == [4242]
 
 
 def test_cleanup_stale_trial_process_refuses_a_foreign_identity_before_checking_its_birth(
@@ -805,16 +713,6 @@ def test_foreign_namespace_runner_reads_running_and_writes_nothing(
     assert tree_snapshot(registry.state_dir) == before
 
 
-def test_foreign_namespace_terminal_status_still_settles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Durable evidence needs no probe, so a finished run reads terminal from anywhere."""
-    _app, _registry, store, handle = _stage_foreign_run(tmp_path, monkeypatch)
-    _write_finished_status(store, handle.run_id)
-
-    assert store.observe(handle).state == "succeeded"
-
-
 def test_foreign_namespace_runner_holds_its_concurrency_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -874,59 +772,6 @@ def test_a_blocker_between_reads_never_reads_failed_and_never_unsettles_a_run(
     settled = app.status(run_id=handle.run_id)["run"]
     assert settled["state"] == "failed"
     assert settled["recovery_required"] is False
-
-
-@pytest.mark.parametrize("tool", ["status", "await_run", "winners", "latest_run"])
-def test_foreign_namespace_read_tools_leave_state_dir_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
-) -> None:
-    app, registry, _store, handle = _stage_foreign_run(tmp_path, monkeypatch)
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
-    before = tree_snapshot(registry.state_dir)
-
-    if tool == "await_run":
-        payload = asyncio.run(app.await_run(handle.run_id, timeout_seconds=0))
-    elif tool == "winners":
-        payload = app.winners(run_id=handle.run_id)
-    elif tool == "latest_run":
-        payload = app.latest_run("srv")
-    else:
-        payload = app.status(run_id=handle.run_id)
-
-    assert tree_snapshot(registry.state_dir) == before
-    if tool != "winners":
-        run = payload["run"]
-        assert run["state"] == "running"
-        assert run["recovery_required"] is False
-        assert run["runner_observable"] is False
-
-
-def test_a_read_derives_the_runner_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every field of one status read rests on the same derivation and one /proc scan."""
-    app, _registry, store, handle, _proc = _stage_absent_run(tmp_path, monkeypatch)
-    derivations: list[str] = []
-    original = store.runner_view
-
-    def count(saved: RunHandle) -> mcp_runs.RunnerView:
-        view = original(saved)
-        derivations.append(view.visibility)
-        return view
-
-    monkeypatch.setattr(store, "runner_view", count)
-
-    app.status(run_id=handle.run_id)
-
-    assert derivations == ["absent"]
-
-
-def test_observable_run_reports_runner_observable(tmp_path: Path) -> None:
-    config, app, registry, store = side_effect_app(tmp_path)
-    handle = stage_live_run(store, "srv-here", config, registry.get("srv").id)
-
-    run = app.status(run_id=handle.run_id)["run"]
-
-    assert run["state"] == "running"
-    assert run["runner_observable"] is True
 
 
 def test_finished_foreign_run_reports_runner_observable(

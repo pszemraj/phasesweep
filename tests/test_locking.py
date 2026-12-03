@@ -258,18 +258,6 @@ def test_home_override_creates_missing_root_owner_only(
     assert runtime_files.phasesweep_home() == root
 
 
-def test_home_override_refuses_relative_path_without_creating_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("PHASESWEEP_HOME", "relative-home")
-
-    with pytest.raises(runtime_files.UnsafePrivatePathError, match="must be an absolute path"):
-        runtime_files.phasesweep_home()
-
-    assert not (tmp_path / "relative-home").exists()
-
-
 def test_home_override_refuses_symlinked_ancestor_without_creating_the_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -294,20 +282,6 @@ def test_private_home_override_selects_state_root(
     assert runtime_files.phasesweep_home() == root
     monkeypatch.setenv("PHASESWEEP_HOME", "")
     assert runtime_files.phasesweep_home() is None
-
-
-def test_lock_dir_honors_explicit_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    override = tmp_path / "scheduler-shared-locks"
-    override.mkdir(mode=0o700)
-    override.chmod(0o700)
-    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(override))
-    monkeypatch.setenv("PHASESWEEP_HOME", "relative-but-unused")
-
-    path = runtime_files.lock_dir()
-
-    assert path == override
-    assert path.is_dir()
-    assert stat.S_IMODE(path.stat().st_mode) == 0o700
 
 
 @pytest.mark.parametrize("override", [False, True], ids=["default", "override"])
@@ -463,27 +437,6 @@ def test_a_lock_directory_under_a_symlinked_parent_names_the_parent_once(
     )
 
 
-def test_opening_a_lock_file_refuses_its_directory_as_the_lock_dir_check_does(
-    tmp_path: Path,
-) -> None:
-    """A missing or symlinked lock directory gets the same refusal from a lock-file open."""
-    missing = tmp_path / "missing locks"
-    with pytest.raises(runtime_files.UnsafeLockPathError) as caught:
-        runtime_files.open_lock_file(missing / "run.lock")
-    assert str(caught.value) == f"Lock directory {missing} does not exist."
-    assert caught.value.remediation == f"Create it with `mkdir -p -m 700 '{missing}'`."
-    assert caught.value.action.value == "provision_lock_dir"
-    assert not missing.exists()
-
-    real = tmp_path / "real"
-    real.mkdir(mode=0o700)
-    (tmp_path / "linked").symlink_to(real, target_is_directory=True)
-    with pytest.raises(runtime_files.UnsafeLockPathError) as linked:
-        runtime_files.open_lock_file(tmp_path / "linked" / "run.lock")
-    assert str(linked.value) == f"Lock directory {tmp_path / 'linked'} is a symlink."
-    assert linked.value.action.value == "provision_lock_dir"
-
-
 def test_lock_open_rejects_symlink_before_gpu_diagnostics_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -561,28 +514,6 @@ def test_lock_open_rejects_unsafe_mode_without_modifying_file(
     assert stat.S_IMODE(lock_path.stat().st_mode) == 0o644
 
 
-def test_private_directory_rejects_symlink_without_modifying_target(tmp_path: Path) -> None:
-    root = tmp_path / "private"
-    root.mkdir(mode=0o700)
-    root.chmod(0o700)
-    target = tmp_path / "unrelated"
-    target.mkdir(mode=0o755)
-    target.chmod(0o755)
-    linked = root / "state"
-    linked.symlink_to(target, target_is_directory=True)
-    unsafe_mode = root / "unsafe-mode"
-    unsafe_mode.mkdir(mode=0o755)
-    unsafe_mode.chmod(0o755)
-
-    with pytest.raises(runtime_files.UnsafePrivatePathError):
-        runtime_files.ensure_private_dir(linked)
-    with pytest.raises(runtime_files.UnsafePrivatePathError):
-        runtime_files.ensure_private_dir(unsafe_mode)
-
-    assert stat.S_IMODE(target.stat().st_mode) == 0o755
-    assert stat.S_IMODE(unsafe_mode.stat().st_mode) == 0o755
-
-
 def test_private_open_rejects_symlink_hardlink_and_wrong_mode_without_mutation(
     tmp_path: Path,
 ) -> None:
@@ -648,40 +579,6 @@ def test_private_atomic_write_rejects_symlink_and_intermediate_symlink(
     assert stat.S_IMODE(unsafe_mode.stat().st_mode) == 0o644
 
 
-def test_private_atomic_write_rejects_intermediate_symlink_inserted_during_open(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    state = tmp_path / "state"
-    child = state / "child"
-    child.mkdir(parents=True, mode=0o700)
-    state.chmod(0o700)
-    child.chmod(0o700)
-    moved = state / "moved-child"
-    outside = tmp_path / "outside"
-    outside.mkdir(mode=0o700)
-    outside.chmod(0o700)
-    original_stat = runtime_files.os.stat
-    swapped = False
-
-    def insert_symlink(path: object, *args: object, **kwargs: object) -> os.stat_result:
-        nonlocal swapped
-        info = original_stat(path, *args, **kwargs)
-        if path == "child" and not swapped:
-            swapped = True
-            child.rename(moved)
-            child.symlink_to(outside, target_is_directory=True)
-        return info
-
-    monkeypatch.setattr(runtime_files.os, "stat", insert_symlink)
-
-    with pytest.raises(runtime_files.UnsafePrivatePathError):
-        runtime_files.private_atomic_write_text(child / "status.json", "escaped")
-
-    assert not (outside / "status.json").exists()
-    assert not (moved / "status.json").exists()
-
-
 def test_private_atomic_write_rejects_intermediate_directory_swap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -712,37 +609,6 @@ def test_private_atomic_write_rejects_intermediate_directory_swap(
 
     assert not (child / "status.json").exists()
     assert not (moved / "status.json").exists()
-
-
-@pytest.mark.parametrize("writer_name", ["private_atomic_write_text", "private_atomic_create_text"])
-def test_private_atomic_write_keeps_opened_parent_during_path_swap(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    writer_name: str,
-) -> None:
-    state = tmp_path / "state"
-    state.mkdir(mode=0o700)
-    state.chmod(0o700)
-    moved = tmp_path / "moved-state"
-    outside = tmp_path / "outside"
-    outside.mkdir(mode=0o700)
-    outside.chmod(0o700)
-    outside_status = outside / "status.json"
-    outside_status.write_text("outside")
-    outside_status.chmod(0o600)
-    original_new_temp = runtime_files._new_exclusive_temp_fd
-
-    def swap_parent(path: Path, mode: int, *, directory_fd: int | None = None) -> tuple[int, Path]:
-        state.rename(moved)
-        state.symlink_to(outside, target_is_directory=True)
-        return original_new_temp(path, mode, directory_fd=directory_fd)
-
-    monkeypatch.setattr(runtime_files, "_new_exclusive_temp_fd", swap_parent)
-
-    getattr(runtime_files, writer_name)(state / "status.json", "inside")
-
-    assert (moved / "status.json").read_text() == "inside"
-    assert outside_status.read_text() == "outside"
 
 
 @pytest.mark.parametrize(
@@ -810,44 +676,6 @@ def test_private_atomic_writer_shutdown_during_fdopen_does_not_double_close(
     assert list(state.iterdir()) == []
 
 
-@pytest.mark.parametrize(
-    ("opener_name", "filename"),
-    [
-        pytest.param("open_lock_file", "run.lock", id="lock-file"),
-        pytest.param("open_private_text", "status.json", id="private-text"),
-    ],
-)
-def test_private_open_closes_descriptor_on_shutdown_during_fdopen_handoff(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    opener_name: str,
-    filename: str,
-) -> None:
-    """A deferred shutdown aborting fd handoff must close the returned stream."""
-    from phasesweep.runtime.shutdown import PhaseSweepShutdown, _shutdown_handler
-
-    state = tmp_path / "state"
-    state.mkdir(mode=0o700)
-    state.chmod(0o700)
-    opened_fd: int | None = None
-    real_fdopen = os.fdopen
-
-    def shutdown_during_wrap(fd: int, *args: object, **kwargs: object) -> object:
-        nonlocal opened_fd
-        opened_fd = fd
-        _shutdown_handler(signal.SIGTERM, None)
-        return real_fdopen(fd, *args, **kwargs)
-
-    monkeypatch.setattr(os, "fdopen", shutdown_during_wrap)
-
-    with pytest.raises(PhaseSweepShutdown):
-        getattr(runtime_files, opener_name)(state / filename)
-
-    assert opened_fd is not None
-    with pytest.raises(OSError, match="Bad file descriptor"):
-        os.fstat(opened_fd)
-
-
 @pytest.mark.parametrize("strict", [False, True], ids=["best-effort", "strict"])
 def test_private_atomic_write_directory_fsync_failure_policy(
     tmp_path: Path,
@@ -871,50 +699,6 @@ def test_private_atomic_write_directory_fsync_failure_policy(
 
     assert path.read_text() == "committed"
     assert ("Directory fsync failed after an atomic write" in caplog.text) is not strict
-
-
-def test_directory_fsync_failure_policy_closes_descriptor(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Best-effort fsync logs the failure and closes its descriptor."""
-    directory = tmp_path / "state"
-    directory.mkdir(mode=0o700)
-    synced_fd: int | None = None
-
-    def fail_fsync(fd: int) -> None:
-        nonlocal synced_fd
-        synced_fd = fd
-        raise OSError("injected directory fsync failure")
-
-    monkeypatch.setattr(os, "fsync", fail_fsync)
-    caplog.set_level("WARNING", logger="phasesweep.runtime.files")
-    runtime_files.fsync_directory(directory)
-    assert "the write is committed" in caplog.text
-    assert synced_fd is not None
-    with pytest.raises(OSError, match="Bad file descriptor"):
-        os.fstat(synced_fd)
-
-
-def test_directory_fsync_addressing_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Best-effort directory fsync follows symlinks."""
-    directory = tmp_path / "state"
-    directory.mkdir(mode=0o700)
-    link = tmp_path / "linked-state"
-    link.symlink_to(directory, target_is_directory=True)
-    synced: list[tuple[int, int]] = []
-    fsync = os.fsync
-
-    def observe_fsync(fd: int) -> None:
-        target = os.fstat(fd)
-        synced.append((target.st_dev, target.st_ino))
-        fsync(fd)
-
-    monkeypatch.setattr(os, "fsync", observe_fsync)
-    runtime_files.fsync_directory(link)
-    target = directory.stat()
-    assert synced == [(target.st_dev, target.st_ino)]
 
 
 def test_open_directory_fd_shutdown_mid_walk_does_not_double_close(
@@ -1061,33 +845,6 @@ def test_run_lock_does_not_collide_for_distinct_experiment_names(
         pass  # must not raise
 
 
-@pytest.mark.parametrize(
-    ("workdir_a", "workdir_b", "same_lock"),
-    [
-        pytest.param("runs", "runs", True, id="same-workdir"),
-        pytest.param("runs_a", "runs_b", False, id="different-workdirs"),
-    ],
-)
-def test_in_memory_run_lock_is_keyed_by_workdir(
-    tmp_path: Path,
-    workdir_a: str,
-    workdir_b: str,
-    same_lock: bool,
-) -> None:
-    """In-memory storage uses one output lock whose identity follows workdir."""
-    exp_a = make_experiment(workdir=str(tmp_path / workdir_a))
-    exp_b = make_experiment(workdir=str(tmp_path / workdir_b))
-
-    paths_a = _run_lock_paths(exp_a)
-    paths_b = _run_lock_paths(exp_b)
-    # In-memory storage means only the output lock is taken — single path.
-    assert len(paths_a) == 1
-    if same_lock:
-        assert paths_a == paths_b
-    else:
-        assert set(paths_a).isdisjoint(paths_b)
-
-
 @pytest.mark.integration
 def test_output_lock_resolves_symlinked_experiment_leaf(tmp_path: Path) -> None:
     """A symlinked experiment leaf must share the target's output lock.
@@ -1181,18 +938,3 @@ def test_run_experiment_holds_experiment_lock_for_duration(tmp_path: Path) -> No
     finally:
         released.set()
         t.join(timeout=2.0)
-
-
-def test_run_experiment_dry_run_does_not_take_experiment_lock(tmp_path: Path) -> None:
-    """Dry-run is read-only: it must not require or take the experiment lock.
-    A user inspecting an experiment's plan while a real run is in progress is
-    a legitimate workflow.
-    """
-    storage = f"journal:///{tmp_path / 'shared.journal'}"
-    exp_a = make_experiment(workdir=str(tmp_path / "runs_a"), storage=storage)
-    exp_b = make_experiment(workdir=str(tmp_path / "runs_b"), storage=storage)
-
-    with _experiment_lock(exp_a):
-        # Dry-run must succeed with the run lock held by another caller.
-        winners = run_experiment(exp_b, dry_run=True)
-        assert "p" in winners

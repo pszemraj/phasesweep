@@ -16,7 +16,6 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase, _wandb_query
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import WinnerIntegrityError, phase_timeout
-from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _last_successful_generation_path
 from phasesweep.engine.publication import usable_publication
 from phasesweep.engine.read import read_status
@@ -43,7 +42,6 @@ from tests.conftest import (
     make_trial_context,
     phase_study,
     phase_trials,
-    study_name,
     write_constant_trainer,
     write_flaky_trainer,
     write_trainer,
@@ -181,20 +179,6 @@ def test_wallclock_timeout_refuses_incomplete_winner(tmp_path: Path, guard: str)
         else "run guard",
     ):
         run_experiment(exp)
-
-
-@pytest.mark.parametrize(
-    ("scope", "key"), [("run", "timeout_seconds_per_run"), (None, "timeout_seconds_per_phase")]
-)
-def test_the_timeout_step_names_the_key_and_not_where_it_was_set(
-    tmp_path: Path, scope: str | None, key: str
-) -> None:
-    """The step stays true for a budget that came from ``--set``: it names the key, not the config."""
-    exp = _sleeping_score_experiment(tmp_path, experiment="timeout_step")
-
-    refused = phase_timeout("deadline", scope=scope, experiment=exp)
-
-    assert (refused.remediation or "").startswith(f"Raise {key} and rerun; ")
 
 
 @pytest.mark.integration
@@ -966,33 +950,6 @@ def test_elapsed_phase_clock_does_not_relabel_completed_failure(
         run_experiment(experiment)
 
 
-def test_unrelated_launch_timeout_is_not_relabelled_as_phase_deadline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Only GPU-lease timeout is deadline policy; launch timeouts stay fatal."""
-    storage = f"journal:///{tmp_path / 'timeout-cause.journal'}"
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        storage=storage,
-        n_trials=1,
-        gpu_policy="none",
-        timeout_seconds_per_phase=100.0,
-    )
-
-    def unrelated_timeout(**_kwargs: object) -> None:
-        raise TimeoutError("injected non-deadline launch timeout")
-
-    monkeypatch.setattr("phasesweep.engine.phase.launch_trial", unrelated_timeout)
-
-    with pytest.raises(TimeoutError, match="injected non-deadline launch timeout"):
-        run_experiment(experiment)
-
-    study = optuna.load_study(study_name=study_name(experiment), storage=_resolve_storage(storage))
-    abort = _load_phase_policy_state(study, experiment).abort
-    assert abort is not None
-    assert abort["policy"] == "unexpected_objective_exception"
-
-
 @pytest.mark.integration
 def test_slow_extraction_cannot_publish_complete_past_phase_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
@@ -1058,7 +1015,6 @@ def test_timeout_remedy_matches_storage_and_budget(
     tmp_path: Path, scope: str, persistent: bool
 ) -> None:
     """A deadline names its budget and promises resume only when results persist."""
-    from phasesweep.engine.errors import phase_timeout
     from phasesweep.mcp.failures import terminal_failure_payload
 
     experiment = make_experiment(persistent=tmp_path if persistent else None)

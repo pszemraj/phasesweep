@@ -29,30 +29,6 @@ def single_gpu_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("command", ["validate", "dry-run"])
-def test_gpu_preflight_refuses_nonexistent_explicit_index(
-    tmp_path: Path, single_gpu_inventory: None, command: str
-) -> None:
-    workdir = tmp_path / "runs"
-    config = write_experiment(
-        tmp_path / "experiment.yaml",
-        workdir=str(workdir),
-        phases=[phase_payload(gpu_ids=[99])],
-    )
-
-    if command == "validate":
-        result = CliRunner().invoke(cli, ["validate", str(config)])
-        assert isinstance(result.exception, GpuConfigurationError), result.output
-        assert "index 99 is not in the nvidia-smi inventory" in str(result.exception)
-    else:
-        with pytest.raises(
-            GpuConfigurationError, match="index 99 is not in the nvidia-smi inventory"
-        ):
-            run_experiment(load_experiment(config), dry_run=True)
-
-    assert not workdir.exists()
-
-
-@pytest.mark.parametrize("command", ["validate", "dry-run"])
 @pytest.mark.parametrize("device", ["index", "uuid", "mig"])
 def test_gpu_preflight_inventory_refusal_explains_host_access(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str, device: str

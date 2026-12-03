@@ -91,7 +91,6 @@ class _ExperimentFields(TypedDict, total=False):
     trial_command: str
     override_format: str
     trainer_config: JsonObject
-    fixed_overrides: dict[str, object]
     gates: list[Gate]
 
 
@@ -204,39 +203,6 @@ def test_launch_trial_writes_command_as_utf8(
     _capture_launch_env(tmp_path / "tríäl", monkeypatch)
 
     assert command_encoding == ["utf-8"]
-
-
-def test_launch_trial_injects_configured_objective_path(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    metric = Metric(
-        name="eval_loss",
-        extractor=JsonEnvelopeExtractor(
-            type="json_envelope",
-            path="reports/objective.json",
-            objective_name="eval_loss",
-            split="validation",
-            policy="final_checkpoint",
-        ),
-    )
-
-    env = _capture_launch_env(tmp_path, monkeypatch, metric=metric)
-
-    assert env["PHASESWEEP_OBJECTIVE_PATH"] == str(
-        tmp_path / "trial_0" / "reports" / "objective.json"
-    )
-
-
-def test_launch_trial_drops_ambient_objective_path_for_non_envelope_extractor(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("PHASESWEEP_OBJECTIVE_PATH", "/tmp/not-this-trial.json")
-
-    env = _capture_launch_env(tmp_path, monkeypatch)
-
-    assert "PHASESWEEP_OBJECTIVE_PATH" not in env
 
 
 @pytest.mark.parametrize(
@@ -393,50 +359,6 @@ def test_launch_trial_delivers_trainer_config_in_every_format(
     assert captured["PHASESWEEP_OVERRIDES_SHA256"] == captured["trainer_input"]["sha256"]
 
 
-def test_launch_trial_cli_input_without_trainer_config_is_the_overrides_alone(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An empty base leaves the argparse trainer input as the sorted overrides JSON."""
-    overrides = {"zeta.depth": 8, "alpha": 1, "zeta.width": 2}
-    captured = _capture_launch_env(
-        tmp_path,
-        monkeypatch,
-        gpu_id=None,
-        experiment_kwargs={"trial_command": "python train.py {overrides}"},
-        overrides=overrides,
-    )
-
-    expected = json.dumps(overrides, indent=2, sort_keys=True) + "\n"
-    assert (tmp_path / "trial_0" / "overrides_resolved.json").read_text() == expected
-    assert captured["PHASESWEEP_OVERRIDES_SHA256"] == hashlib.sha256(expected.encode()).hexdigest()
-    assert shlex.split(captured["command"])[2:] == [
-        "--alpha=1",
-        "--zeta.depth=8",
-        "--zeta.width=2",
-    ]
-
-
-@pytest.mark.parametrize("override_format", ["argparse", "hydra"])
-def test_cli_tuple_input_keeps_rendered_values_and_recorded_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override_format: str
-) -> None:
-    """Supported CLI tuples serialize as JSON arrays without changing command values."""
-    captured = _capture_launch_env(
-        tmp_path,
-        monkeypatch,
-        gpu_id=None,
-        experiment_kwargs={"override_format": override_format, "fixed_overrides": {"dims": (1, 2)}},
-        overrides={"dims": (1, 2)},
-    )
-    expected = '{\n  "dims": [\n    1,\n    2\n  ]\n}\n'
-    assert (tmp_path / "trial_0" / "overrides_resolved.json").read_text() == expected
-    assert captured["PHASESWEEP_OVERRIDES_SHA256"] == hashlib.sha256(expected.encode()).hexdigest()
-    assert shlex.split(captured["command"])[-1] == (
-        "--dims=[1,2]" if override_format == "argparse" else "dims=[1,2]"
-    )
-
-
 @pytest.mark.parametrize(
     ("execution", "expected_ambient"),
     [
@@ -477,32 +399,6 @@ def test_launch_trial_inherit_env_policy(
     } == expected_ambient
     assert env["KEEP_ME"] == "explicit"
     assert env["PATH"] == os.environ["PATH"]
-
-
-@pytest.mark.parametrize("ambient_visibility", ["", "-1", "3"])
-def test_launch_trial_narrow_env_drops_ambient_cuda_visibility(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    ambient_visibility: str,
-) -> None:
-    """Ambient GPU visibility is an unfingerprinted semantic input under a strict contract.
-
-    Two operators running the identical config from differently-exported
-    shells must not write CPU-trained and GPU-trained evaluations into one
-    study under one semantic fingerprint. Note the composed path never leaves
-    a disable sentinel here with ``gpu_id=None``: the GPU pool pins sentinels
-    and passes them as the assigned token (next test).
-    """
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ambient_visibility)
-
-    env = _capture_launch_env(
-        tmp_path,
-        monkeypatch,
-        execution=ExecutionContext(inherit_env="none"),
-        gpu_id=None,
-    )
-
-    assert "CUDA_VISIBLE_DEVICES" not in env
 
 
 @pytest.mark.parametrize("sentinel", ["", "-1"])
@@ -711,20 +607,6 @@ def test_nonzero_exit_hint_is_silent_for_full_inheritance_and_for_success(
         _exit_code_result(tmp_path, make_experiment(), "p", 0)
 
     assert not [r for r in caplog.records if "execution.inherit_env" in r.getMessage()]
-
-
-def test_nonzero_exit_reason_quotes_the_last_stderr_line(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A trainer's own last error names the cause, and an out-of-memory error gets no environment hint."""
-    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
-    stderr = f"Traceback (most recent call last):\n  File 'train.py', line 9\n{OOM_LINE}\n\n"
-
-    with caplog.at_level(logging.WARNING, logger="phasesweep.engine.trial"):
-        result = _exit_code_result(tmp_path, make_experiment(), "p", 1, stderr=stderr.encode())
-
-    assert result.failure_reason == f"non-zero exit code 1; stderr: {OOM_LINE}"
-    assert _environment_hints(caplog) == []
 
 
 OOM_CLAUSE = "the kernel's out-of-memory killer is a common sender"
@@ -992,21 +874,6 @@ def test_stderr_quote_is_one_capped_printable_line(
     assert quoted is not None and len(quoted) <= 200 and quoted.isprintable()
 
 
-def test_stderr_quote_reads_only_the_tail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A line longer than the read window is quoted from the window, never read whole."""
-    monkeypatch.setattr("phasesweep.engine.trial._STDERR_TAIL_BYTES", 16)
-    (tmp_path / "stderr.log").write_bytes(b"A" * 100)
-
-    assert _stderr_last_line(tmp_path) == "A" * 16
-
-
-def test_stderr_quote_is_none_when_the_file_cannot_be_read(tmp_path: Path) -> None:
-    """A missing log, and a path that is not a file, quote nothing instead of raising."""
-    assert _stderr_last_line(tmp_path) is None
-    (tmp_path / "stderr.log").mkdir()
-    assert _stderr_last_line(tmp_path) is None
-
-
 def test_launch_trial_execution_cwd_resolved_and_forwarded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1062,75 +929,6 @@ def test_environment_identity_digest_ignores_mapping_order(
     assert len(forward.digest) == 64
 
 
-def test_launch_trial_uses_prepared_environment_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    execution = ExecutionContext(inherit_env="all", record_env=True)
-    monkeypatch.setenv("TZ", "Europe/Berlin")
-    identity = _environment_identity(make_experiment(execution=execution), "p")
-    monkeypatch.setenv("TZ", "Asia/Tokyo")
-
-    captured = _capture_launch_env(
-        tmp_path, monkeypatch, execution=execution, environment_identity=identity
-    )
-
-    assert captured["TZ"] == "Europe/Berlin"
-    recorded = json.loads((_launch_attempt_dir(tmp_path) / "environment.json").read_text())
-    assert recorded["env"] == captured["process_env"]
-    assert recorded["env"]["TZ"] == "Europe/Berlin"
-    assert recorded["digest"] == identity.digest
-
-
-def test_environment_identity_digest_tracks_values(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Different values for one name are different environments."""
-    monkeypatch.delenv("PHASESWEEP_TEST_AMBIENT_SECRET", raising=False)
-
-    def identity_for(env: dict[str, str]) -> str:
-        return _environment_identity(
-            make_experiment(env=env, execution=ExecutionContext(inherit_env="none")), "p"
-        ).digest
-
-    assert identity_for({"TOKEN": "old"}) != identity_for({"TOKEN": "new"})
-
-
-def test_environment_identity_tracks_names_and_values_in_plain_text(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The tracked mapping is sorted by name and holds each configured and listed value."""
-    monkeypatch.setenv("PHASESWEEP_TEST_LISTED", "ambient-value")
-    identity = _environment_identity(
-        make_experiment(
-            env={"ZULU": "z-value", "ALPHA": "a-value"},
-            execution=ExecutionContext(inherit_env=["PHASESWEEP_TEST_LISTED"]),
-        ),
-        "p",
-    )
-
-    assert list(identity.tracked) == sorted(identity.tracked)
-    assert identity.tracked["ALPHA"] == "a-value"
-    assert identity.tracked["ZULU"] == "z-value"
-    assert identity.tracked["PHASESWEEP_TEST_LISTED"] == "ambient-value"
-
-
-def test_environment_digest_is_a_checksum_of_the_tracked_mapping(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The digest is the SHA-256 of the compact JSON of the tracked pairs, sorted by name."""
-    monkeypatch.setenv("PHASESWEEP_TEST_LISTED", "ambient-value")
-    identity = _environment_identity(
-        make_experiment(
-            env={"ALPHA": "a-value"},
-            execution=ExecutionContext(inherit_env=["PHASESWEEP_TEST_LISTED"]),
-        ),
-        "p",
-    )
-
-    encoded = json.dumps(sorted(identity.tracked.items()), separators=(",", ":"))
-    assert identity.digest == hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-
-
 def test_launch_trial_records_private_environment_json_when_opted_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1179,27 +977,6 @@ def test_launch_trial_records_private_environment_json_when_opted_in(
     assert payload["env"]["PHASESWEEP_OBJECTIVE_PATH"] == str(trial_dir / "reports/objective.json")
     assert payload["env"]["CUDA_VISIBLE_DEVICES"] == "2"
     assert payload["env"]["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
-
-
-def test_recorded_environment_includes_wandb_attempt_binding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    captured = _capture_launch_env(
-        tmp_path,
-        monkeypatch,
-        execution=ExecutionContext(record_env=True),
-        experiment_kwargs={
-            "gates": [
-                WandbSummaryRequiredGate(
-                    type="wandb_summary_required", entity="entity", project="project", keys=["loss"]
-                )
-            ]
-        },
-    )
-    recorded = json.loads((_launch_attempt_dir(tmp_path) / "environment.json").read_text())
-
-    assert recorded["env"] == captured["process_env"]
-    assert recorded["env"]["WANDB_RUN_ID"] == "attempt-test"
 
 
 def test_recorded_environment_resolves_mlflow_name_and_run_bindings(

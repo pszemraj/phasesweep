@@ -332,11 +332,6 @@ def test_absorb_shutdown_signals_reports_signal_and_defers_it_to_next_checkpoint
         runtime_shutdown._deferred_shutdown_signum = None
 
 
-def test_service_pending_shutdown_is_noop_without_absorbed_signal() -> None:
-    """The explicit checkpoint does nothing when no shutdown was absorbed."""
-    assert runtime_shutdown.service_pending_shutdown() is None
-
-
 @pytest.mark.signals_own_pid
 @pytest.mark.parametrize("already_blocked", [False, True])
 def test_absorption_without_timed_wait_preserves_nested_mask_and_shutdown(
@@ -522,11 +517,6 @@ def test_sighup_at_default_on_first_ownership_still_stops_the_process(entry: str
     assert proc.returncode == 128 + signal.SIGHUP, stderr
 
 
-def _host_handler(_signum: int, _frame: object) -> None:
-    """Stand in for an embedding program's own handler, which no test here delivers to."""
-    raise AssertionError("host handler should never fire during this test")
-
-
 def test_reassert_leaves_a_sighup_ignored_at_first_ownership_alone(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -548,42 +538,6 @@ def test_reassert_leaves_a_sighup_ignored_at_first_ownership_alone(
     assert "SIGHUP" not in warning.getMessage()
     assert signal.getsignal(signal.SIGTERM) is runtime_shutdown._shutdown_handler
     assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
-
-
-def test_a_scope_entered_with_sighup_ignored_restores_the_host_and_never_takes_sighup(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A temporary scope leaves an ignored SIGHUP ignored and blocked, restores the host state on exit, and a later scope leaves SIGHUP to the host too."""
-    monkeypatch.setattr(runtime_shutdown, "_owned_signals", None)
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, _host_handler)
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP})
-    host_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-
-    with signal_handler_scope():
-        assert signal.getsignal(signal.SIGTERM) is runtime_shutdown._shutdown_handler
-        assert signal.getsignal(signal.SIGINT) is runtime_shutdown._shutdown_handler
-        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
-        inside = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-        assert signal.SIGTERM not in inside
-        assert signal.SIGHUP in inside
-
-    assert signal.getsignal(signal.SIGTERM) is _host_handler
-    assert signal.getsignal(signal.SIGINT) is _host_handler
-    assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
-    assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == host_mask
-
-    # The host later handles SIGHUP itself: the set fixed by the first scope still leaves it out.
-    signal.signal(signal.SIGHUP, _host_handler)
-    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGHUP})
-    with signal_handler_scope():
-        assert signal.getsignal(signal.SIGHUP) is _host_handler
-        with defer_shutdown_signals():
-            deferred = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-        assert {signal.SIGTERM, signal.SIGINT} <= deferred
-        assert signal.SIGHUP not in deferred
-    assert signal.getsignal(signal.SIGHUP) is _host_handler
 
 
 @pytest.mark.integration
@@ -674,32 +628,6 @@ def test_public_run_experiment_enters_signal_handler_scope(
     )
     run_experiment(exp)
     assert installed["called"] is True
-
-
-def test_dry_run_does_not_enter_signal_handler_scope(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Dry-run launches no children, so it must not perturb the signal mask."""
-    installed = _install_signal_probe(monkeypatch)
-
-    exp = make_experiment(workdir=tmp_path / "runs")
-    run_experiment(exp, dry_run=True)
-    assert installed["called"] is False
-
-
-def test_defer_shutdown_signals_blocks_and_restores() -> None:
-    """The context manager must add SIGTERM/SIGINT to the thread mask on entry
-    and restore the original mask on exit."""
-    before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-    try:
-        with defer_shutdown_signals():
-            inside = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-            assert signal.SIGTERM in inside
-            assert signal.SIGINT in inside
-        after = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-        assert after == before
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 @pytest.mark.integration

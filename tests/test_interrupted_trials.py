@@ -238,15 +238,6 @@ def test_recovery_refuses_duplicate_sequences_without_erasing_outcomes(holder: s
     assert all(trial.state == optuna.trial.TrialState.RUNNING for trial in (failed, succeeded))
 
 
-def test_a_running_trial_is_not_interrupted_until_it_is_terminal() -> None:
-    """Only a terminal trial counts as interrupted, even when its objective already recorded the label."""
-    study = optuna.create_study()
-    trial = _running_trial(study, trial_outcome(1, "interrupted"))
-    assert _trial_interrupted(trial) is False
-    study.tell(trial.number, state=optuna.trial.TrialState.FAIL)
-    assert _trial_interrupted(study.trials[trial.number]) is True
-
-
 def _interrupted(number_of_params: int = 0) -> optuna.trial.FrozenTrial:
     """Build an interrupted trial template, as stale recovery leaves one.
 

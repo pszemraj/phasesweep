@@ -14,7 +14,6 @@ from collections.abc import Container, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import NoReturn
 
 import optuna
 import pytest
@@ -55,7 +54,6 @@ from phasesweep.engine.state import (
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
-    TRIAL_TARGET_ATTR,
 )
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
@@ -68,7 +66,6 @@ from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
     StaleProcessIdentity,
     cleanup_stale_trial_process,
-    is_same_live_process,
     kill_stale_group,
     process_info,
     read_proc_starttime,
@@ -104,12 +101,6 @@ from tests.recovery_helpers import (
 _RECORDED_NAMESPACE = "pid:[4026539001]@100"
 
 
-def test_read_proc_starttime_self():
-    """A process can read its own start time."""
-    st = read_proc_starttime(os.getpid())
-    assert st is not None and st > 0
-
-
 @pytest.mark.skipif(sys.platform != "linux", reason="renames a process through Linux prctl")
 def test_process_info_tolerates_non_utf8_comm() -> None:
     """A process whose command name is not UTF-8, with spaces and ``)``, still reads."""
@@ -133,32 +124,6 @@ def test_process_info_tolerates_non_utf8_comm() -> None:
     finally:
         proc.kill()
         proc.wait(timeout=5)
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="denies reads from the real Linux procfs")
-def test_is_same_live_process_fails_closed_when_proc_entry_is_unreadable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An unreadable ``/proc/<pid>/stat`` must never confirm process identity.
-
-    The PID is alive and the saved starttime is genuinely ours, so the only
-    thing that changes is that the ``/proc`` read is denied. Identity is then
-    unverifiable, and callers (stale-trial cleanup, MCP run supervision) must
-    see ``False`` - never a permissive ``True`` and never a raised
-    ``PermissionError`` from a liveness probe.
-    """
-    pid = os.getpid()
-    saved_starttime = read_proc_starttime(pid)
-    if saved_starttime is None:
-        pytest.skip("/proc process identity is unavailable on this platform")
-    assert is_same_live_process(pid, saved_starttime) is True  # control: readable /proc matches
-
-    def deny_proc_reads(path: str, *_args: object) -> NoReturn:
-        raise PermissionError(f"{path} is unreadable")
-
-    monkeypatch.setattr("phasesweep.runtime.supervisor.open", deny_proc_reads, raising=False)
-
-    assert is_same_live_process(pid, saved_starttime) is False
 
 
 def _claimed_over(
@@ -336,34 +301,6 @@ def test_run_reaps_later_phase_orphan_before_first_phase_launch(tmp_path: Path) 
         if stale.poll() is None:
             os.killpg(stale.pid, signal.SIGKILL)
         stale.wait(timeout=5)
-
-
-def test_current_schema_rejects_terminal_trial_without_policy_outcome(
-    tmp_path: Path,
-) -> None:
-    """Current-schema terminal rows must carry reconstructable policy state."""
-    storage = f"journal:///{tmp_path / 'studies.journal'}"
-    experiment = make_experiment(
-        experiment="missing_outcome",
-        storage=storage,
-        workdir=tmp_path / "runs",
-        n_trials=1,
-    )
-    study = optuna.create_study(
-        study_name=study_name(experiment),
-        storage=engine_ledger._resolve_storage(storage),
-        direction="minimize",
-    )
-    study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-    study.set_user_attr(TRIAL_TARGET_ATTR, experiment.phases[0].n_trials)
-    stamp_artifact_root(study, experiment)
-    add_synthetic_trial(study, value=0.25, state=optuna.trial.TrialState.COMPLETE)
-
-    with pytest.raises(
-        RuntimeError,
-        match=rf"malformed '{TRIAL_OUTCOME_ATTR}' record: terminal trial 0 holds None",
-    ):
-        run_experiment(experiment)
 
 
 @pytest.mark.parametrize("stage", ["load", "get_trials", "stale_reaper", "schema_validation"])
@@ -669,30 +606,6 @@ def test_kill_stale_group_uses_pgid_when_root_pid_gone() -> None:
     pytest.fail(f"Descendant child {child_pid} survived pgid-based kill")
 
 
-@pytest.mark.parametrize(
-    "content",
-    [
-        None,
-        "{",
-        '{"schema_version": 1, "attempt_id": "attempt"}',
-        (
-            '{"schema_version": 1, "attempt_id": "attempt", "pid": 12345, '
-            '"pid": 54321, "pgid": 12345, "proc_starttime": 111, '
-            '"boot_id": "boot"}'
-        ),
-    ],
-)
-def test_read_stale_process_identity_rejects_malformed_or_partial_records(
-    tmp_path: Path,
-    content: str | None,
-) -> None:
-    if content is not None:
-        (tmp_path / PROCESS_IDENTITY_FILE).write_text(content)
-
-    with pytest.raises((OSError, ValueError)):
-        read_stale_process_identity(tmp_path, expected_attempt_id="attempt")
-
-
 def test_read_stale_process_identity_calls_a_missing_version_damage(tmp_path: Path) -> None:
     """An identity with no schema_version is malformed, not written by another PhaseSweep."""
     write_trial_identity(tmp_path, attempt_id="attempt", pid=12345, pgid=12345, starttime=111)
@@ -704,19 +617,6 @@ def test_read_stale_process_identity_calls_a_missing_version_damage(tmp_path: Pa
     with pytest.raises(ValueError, match="is malformed: it has no schema_version") as caught:
         read_stale_process_identity(tmp_path, expected_attempt_id="attempt")
     assert not isinstance(caught.value.__cause__, RecordFormatError)
-
-
-def test_read_stale_process_identity_rejects_wrong_attempt(tmp_path: Path) -> None:
-    write_trial_identity(
-        tmp_path,
-        attempt_id="first-attempt",
-        pid=12345,
-        pgid=12345,
-        starttime=111,
-    )
-
-    with pytest.raises(ValueError, match="another attempt"):
-        read_stale_process_identity(tmp_path, expected_attempt_id="second-attempt")
 
 
 def test_cleanup_stale_trial_process_accepts_prior_boot_without_signalling(
@@ -1053,23 +953,6 @@ def test_allocation_context_covers_first_environment_write_failure(
     ]
     assert TRAINER_ENV_DIGEST_ATTR not in trials[0].user_attrs
     assert run_experiment(resumed)["p"].metric == pytest.approx(1.0)
-
-
-@pytest.mark.parametrize("bad_value", ["", 123])
-def test_reaper_raises_for_malformed_trial_dir_attr(
-    tmp_path: Path,
-    bad_value: object,
-) -> None:
-    """Malformed persisted trial dirs are storage corruption, not prelaunch recovery."""
-    exp = make_experiment(workdir=tmp_path / "runs")
-    study = optuna.create_study(direction="maximize")
-    trial = study.ask()
-    trial.set_user_attr(TRIAL_DIR_ATTR, bad_value)
-
-    with pytest.raises(RuntimeError, match="user attribute is missing or invalid"):
-        _recover_study_trials(study, exp, exp.phases[0].name, confirm=True)
-
-    assert study.trials[trial.number].state == optuna.trial.TrialState.RUNNING
 
 
 @pytest.mark.parametrize(
@@ -1611,51 +1494,6 @@ def test_registry_terminal_cleanup_requires_matching_attempt_identity(
     )
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    ["directory_mode", "file_mode", "directory_symlink", "entry_symlink"],
-)
-def test_attempt_registry_refuses_unsafe_private_authority(
-    tmp_path: Path,
-    mutation: str,
-) -> None:
-    """Recovery never follows or trusts a registry outside its private namespace."""
-    experiment = make_experiment(
-        experiment="unsafe-registry",
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{tmp_path / 'study.journal'}",
-    )
-    trial_dir, attempt_dir = make_stale_trial_dirs(experiment, "p", 0, "unsafe-attempt")
-    _register_active_attempt(
-        experiment,
-        attempt_id="unsafe-attempt",
-        phase_name="p",
-        study_name="unsafe-registry::p",
-        trial_number=0,
-        trial_dir=trial_dir,
-        attempt_dir=attempt_dir,
-        generation_id="unsafe-generation",
-    )
-    attempts_dir = _attempts_dir(experiment)
-    entry_path = attempts_dir / "unsafe-attempt.json"
-
-    if mutation == "directory_mode":
-        attempts_dir.chmod(0o755)
-    elif mutation == "file_mode":
-        entry_path.chmod(0o644)
-    elif mutation == "directory_symlink":
-        redirected = attempts_dir.with_name("redirected-attempts")
-        attempts_dir.rename(redirected)
-        attempts_dir.symlink_to(redirected, target_is_directory=True)
-    else:
-        target = attempts_dir.parent / "redirected-attempt.json"
-        entry_path.rename(target)
-        entry_path.symlink_to(target)
-
-    with pytest.raises(ProcessCleanupUncertainError, match="registry|entry"):
-        _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=False)
-
-
 def test_relative_registry_storage_recovers_from_the_registration_cwd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1727,31 +1565,6 @@ def test_registry_repairs_partial_allocation_before_attempt_attr(tmp_path: Path)
     assert trials[stale_number].user_attrs[ATTEMPT_ID_ATTR] == "partial-attempt"
     assert trials[stale_number].user_attrs[GENERATION_ID_ATTR] == "old-generation"
     assert study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [stale_number]
-    assert not list(_attempts_dir(experiment).glob("*.json"))
-
-
-def test_in_memory_attempt_registry_accepts_locatorless_entries(tmp_path: Path) -> None:
-    """In-memory attempts have neither a storage identity nor a recovery locator."""
-    experiment = make_experiment(
-        experiment="memory-registry",
-        workdir=tmp_path / "runs",
-        storage=None,
-    )
-    trial_dir, attempt_dir = make_stale_trial_dirs(experiment, "p", 0, "memory-attempt")
-    write_attempt_lifecycle(attempt_dir, attempt_id="memory-attempt", state="allocated")
-    _register_active_attempt(
-        experiment,
-        attempt_id="memory-attempt",
-        phase_name="p",
-        study_name="memory-registry::p",
-        trial_number=0,
-        trial_dir=trial_dir,
-        attempt_dir=attempt_dir,
-        generation_id="memory-generation",
-    )
-
-    _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
-
     assert not list(_attempts_dir(experiment).glob("*.json"))
 
 

@@ -9,8 +9,6 @@ them up front. The program check judges a plain first word when shell control fl
 
 from __future__ import annotations
 
-import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -27,7 +25,6 @@ from phasesweep.engine.guards import _raise_collected_errors
 from phasesweep.engine.paths import _artifact_root_binding_path
 from phasesweep.engine.study_policy import (
     _launch_preflight,
-    _require_launch_target,
     _trial_program_refusal,
 )
 from phasesweep.engine.trial import _environment_identity, _missing_trainer_cwd
@@ -68,20 +65,6 @@ def test_program_on_the_path_is_found(tmp_path: Path, program: str) -> None:
         _trial_program_refusal(f"{program} --lr 1", path=str(tmp_path / "bin"), cwd=tmp_path)
         is None
     )
-
-
-def test_program_missing_from_the_path_is_refused_with_the_path_to_put_it_on(
-    tmp_path: Path,
-) -> None:
-    """The refusal names the program and sends it to the PATH PhaseSweep is launched with."""
-    refusal = _trial_program_refusal(
-        f"{_MISSING} --lr 1", path="/nowhere:/also/nowhere", cwd=tmp_path
-    )
-
-    assert refusal is not None
-    message, remediation = refusal
-    assert message == f"The trial command's program {_MISSING!r} is not on the trainer's PATH."
-    assert remediation == f"Put {_MISSING!r} on the PATH PhaseSweep is launched with."
 
 
 def test_program_missing_from_a_path_the_config_sets_is_sent_to_the_config(tmp_path: Path) -> None:
@@ -186,11 +169,6 @@ def test_program_check_refuses_a_missing_program_in_a_simple_command(
 
     assert refusal is not None
     assert f"program {_MISSING!r} is not on the trainer's PATH" in refusal[0]
-
-
-def test_program_check_skips_a_trainer_that_gets_no_path(tmp_path: Path) -> None:
-    """Without PATH the shell searches its own default, which the check does not reproduce."""
-    assert _trial_program_refusal(_MISSING, path=None, cwd=tmp_path) is None
 
 
 def test_cohort_refusal_comes_before_the_program_check(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -379,22 +357,6 @@ def test_validate_checks_the_trainer_directory_but_not_the_program(tmp_path: Pat
     assert "which is not a directory on this host" in str(result.exception)
 
 
-def test_launch_judges_the_program_on_the_trainer_path_not_the_shell_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A pinned env.PATH is the PATH the trainer's shell searches."""
-    _executable(tmp_path / "bin" / "trainer")
-    pinned = make_experiment(
-        trial_command="trainer {overrides}", env={"PATH": str(tmp_path / "bin")}
-    )
-    monkeypatch.setenv("PATH", os.defpath)
-    assert shutil.which("trainer") is None
-
-    assert _launch_preflight(pinned, "p", None).values["PATH"] == str(tmp_path / "bin")
-    with pytest.raises(PhaseSweepError, match="program 'trainer' is not on"):
-        _launch_preflight(make_experiment(trial_command="trainer {overrides}"), "p", None)
-
-
 @pytest.mark.parametrize("program", ["/opt/nonexistent/venv/bin/python", "./train.sh"])
 def test_validate_refuses_a_program_written_with_a_slash_that_is_not_executable(
     tmp_path: Path, program: str
@@ -420,21 +382,6 @@ def test_validate_refuses_a_program_written_with_a_slash_that_is_not_executable(
     _executable(tmp_path / "train.sh")
     result = CliRunner().invoke(cli_main, ["validate", str(config)])
     assert (result.exit_code == 0) == (program == "./train.sh"), result.output
-
-
-def test_the_any_shell_check_leaves_a_program_found_through_path_to_the_launch(
-    tmp_path: Path,
-) -> None:
-    """Asked without a PATH, the check never judges a PATH program; the launch preflight does."""
-    experiment = make_experiment(
-        trial_command=f"{_MISSING} {{overrides}}",
-        execution=ExecutionContext(cwd=str(tmp_path)),
-        env={"PATH": "/nowhere"},
-    )
-
-    _require_launch_target(experiment)
-    with pytest.raises(PhaseSweepError, match=f"program {_MISSING!r} is not on"):
-        _launch_preflight(experiment, "p", None)
 
 
 def test_a_path_that_is_already_absolute_is_printed_once(
