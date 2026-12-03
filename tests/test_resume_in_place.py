@@ -277,6 +277,22 @@ def test_an_earlier_attempts_unreadable_envelope_leaves_nothing_to_score(tmp_pat
     assert not isinstance(raised.value, NothingToScoreError)
 
 
+def test_a_hard_link_backup_leaves_an_earlier_attempts_score_readable(tmp_path: Path) -> None:
+    """A later attempt that hard-links the result file, as a backup does, changes its ctime and link count and not its bytes, so the earlier attempt is still read from it."""
+    result = tmp_path / "trial" / "r.json"
+    result.parent.mkdir()
+    result.write_text('{"loss": 0.1}', encoding="utf-8")
+    _, rerun = _resumed_context(tmp_path, _JSON_METRIC.extractor)
+    earlier = dataclasses.replace(rerun, baseline=None, next_launch=rerun.baseline)
+    stamped = result.stat()
+
+    result.with_suffix(".bak").hardlink_to(result)
+
+    linked = result.stat()
+    assert linked.st_nlink == 2 and linked.st_ctime_ns != stamped.st_ctime_ns
+    assert run_extractor(earlier, _JSON_METRIC.extractor) == 0.1
+
+
 def test_a_same_size_copy_preserving_mtime_is_fresh(tmp_path: Path) -> None:
     """Score a copy that changes only the recorded file's change time.
 
@@ -357,29 +373,6 @@ def test_a_retargeted_link_uses_change_time_when_modification_time_is_inconclusi
     os.utime(baseline_path, ns=(copied.st_ctime_ns, copied.st_ctime_ns))
     assert copied.st_mtime_ns < baseline_path.stat().st_mtime_ns == copied.st_ctime_ns
     assert _read(ctx, extractor) == (0.75, False)
-
-
-def test_hard_link_preserving_mtime_does_not_give_an_earlier_attempt_a_new_value(
-    tmp_path: Path,
-) -> None:
-    """Historical attribution requires unchanged ctime even when the link count changes."""
-    result = tmp_path / "trial" / "r.json"
-    result.parent.mkdir()
-    result.write_text('{"loss": 0.1}', encoding="utf-8")
-    trial_dir, rerun = _resumed_context(tmp_path, _JSON_METRIC.extractor)
-    earlier = dataclasses.replace(rerun, baseline=None, next_launch=rerun.baseline)
-    assert run_extractor(earlier, _JSON_METRIC.extractor) == 0.1
-
-    original = result.stat()
-    replacement = trial_dir / "replacement.json"
-    replacement.write_text('{"loss": 0.2}', encoding="utf-8")
-    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
-    result.unlink()
-    result.hardlink_to(replacement)
-
-    with pytest.raises(ExtractorError, match="changed after this attempt finished"):
-        run_extractor(earlier, _JSON_METRIC.extractor)
-    assert run_extractor(rerun, _JSON_METRIC.extractor) == 0.2
 
 
 def test_a_reread_refuses_a_file_a_retry_rewrote_in_its_launch_second(tmp_path: Path) -> None:

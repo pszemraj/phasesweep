@@ -268,13 +268,7 @@ def _require_before_next_launch(
         else resolved.as_posix()
     )
     if isinstance(recorded, FileStamp):
-        info = target.stat()
-        # A different link count does not establish that the earlier file survived.
-        same = recorded.path == current and (
-            recorded.size,
-            recorded.mtime_ns,
-            recorded.ctime_ns,
-        ) == (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        same = recorded.path == current and recorded.unchanged(target.stat())
     elif isinstance(recorded, DirectoryStamp):
         same = recorded.path == current and recorded.tree_sha256 == tree_sha256
     else:
