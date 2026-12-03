@@ -871,20 +871,6 @@ def test_set_can_add_keys_to_the_free_form_trainer_config(
     }
 
 
-def test_set_refuses_an_unknown_phase_name_and_lists_the_phases(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """An unknown phase name stops at ``--set`` with the argument, segment and syntax pointer."""
-    message = _refused(_two_phase_config(tmp_path), monkeypatch, capsys, "phases[wd2].n_trials=2")
-
-    assert "'phases[wd2].n_trials'" in message
-    assert "'[wd2]'" in message
-    assert "lr, wd" in message
-    assert SET_SYNTAX in message
-    assert "validation error" not in message
-    assert not (tmp_path / "original").exists()
-
-
 @pytest.mark.parametrize(
     ("setting", "created"),
     [
@@ -952,6 +938,10 @@ def test_set_does_not_blame_an_override_for_an_error_elsewhere(
         ("phases[9].n_trials=1", "index 9 is out of range"),
         ("phases.lr.n_trials=1", "'lr' is not a list index"),
         ("phases[].n_trials=1", "is named ''"),
+        (
+            "phases[wd2].n_trials=2",
+            "segment '[wd2]': no element of 'phases' is named 'wd2'; names: lr, wd",
+        ),
         ("phases[0.n_trials=1", "no closing ']'"),
         ("phases0].n_trials=1", "unmatched ']'"),
         ("phases[0]x=1", "must follow a '.'"),
@@ -977,3 +967,5 @@ def test_set_path_errors_name_the_argument_the_segment_and_the_syntax(
     assert repr(setting.partition("=")[0]) in message
     assert fragment in message
     assert SET_SYNTAX in message
+    assert "validation error" not in message
+    assert not (tmp_path / "original").exists()
