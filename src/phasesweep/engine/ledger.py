@@ -756,8 +756,8 @@ def read_every_phase_study(
     :raises StudySchemaMismatchError: A study has another format.
     """
     phases = tuple(phase_names)
+    failure = ledger.format_scan_failure
     try:
-        failure = ledger.format_scan_failure
         if failure is not None:
             raise type(failure).rewrap(failure, str(failure)) from failure
         snapshot: optuna.storages.BaseStorage | None
@@ -772,7 +772,8 @@ def read_every_phase_study(
     except Exception as exc:
         if failures is None:
             raise
-        failures.update(dict.fromkeys(phases, exc))
+        # The stored scan failure carries the root cause a reader logs; the rewrap hides it.
+        failures.update(dict.fromkeys(phases, failure or exc))
         snapshot = None
     result: dict[str, list[optuna.Study]] = {}
     for name in phases:
