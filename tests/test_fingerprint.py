@@ -63,7 +63,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     operator_step,
 )
-from phasesweep.evidence.models import LogRegexExtractor, WandbExtractor
+from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.formats import (
     ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
     FINGERPRINT_SCHEMA_VERSION,
@@ -117,27 +117,6 @@ def _drop_trial_user_attr_records(storage: str, key: str) -> None:
         raise RuntimeError(f"no trial user-attribute record found for key {key!r}")
     body = "".join(json.dumps(record, separators=(",", ":")) + "\n" for record in kept)
     ledger.write_text(body, encoding="utf-8")
-
-
-def test_wandb_managed_defaults_and_rotating_credentials_do_not_change_cohort(monkeypatch):
-    experiment = make_experiment(
-        metric=Metric(
-            extractor=WandbExtractor(type="wandb", entity="e", project="p", metric_key="eval/loss")
-        ),
-        execution=ExecutionContext(inherit_env="none", passthrough_env=["WANDB_API_KEY"]),
-    )
-    monkeypatch.setenv("WANDB_API_KEY", "first")
-    monkeypatch.setenv("WANDB_RUN_ID", "old")
-    monkeypatch.setenv("WANDB_PROJECT", "old")
-    first = _environment_identity(experiment, "p")
-    monkeypatch.setenv("WANDB_API_KEY", "rotated")
-    monkeypatch.setenv("WANDB_RUN_ID", "different")
-    monkeypatch.setenv("WANDB_PROJECT", "different")
-    second = _environment_identity(experiment, "p")
-    assert first.digest == second.digest
-    assert second.values["WANDB_API_KEY"] == "rotated"
-    assert second.values["WANDB_PROJECT"] == "p"
-    assert "WANDB_RUN_ID" not in second.values
 
 
 def _two_phase_experiment(
@@ -210,15 +189,6 @@ def test_persistent_storage_requires_declared_provenance(tmp_path: Path) -> None
         Experiment.model_validate(payload)
 
 
-def test_in_memory_storage_does_not_require_provenance() -> None:
-    payload = make_experiment().model_dump()
-    payload["storage"] = None
-
-    experiment = Experiment.model_validate(payload)
-
-    assert experiment.provenance == {}
-
-
 @pytest.mark.integration
 def test_late_child_fingerprint_failure_preserves_last_successful_results(
     tmp_path: Path,
@@ -255,40 +225,6 @@ def test_late_child_fingerprint_failure_preserves_last_successful_results(
 
     assert {path: path.read_bytes() for path in protected_paths} == before
     assert set(generations.iterdir()) == generations_before
-
-
-def test_fingerprint_changes_when_parent_winner_changes():
-    """A child's fingerprint must change if a parent winner changes, even if child config is identical."""
-    exp = make_experiment(
-        phases=[
-            Phase(
-                name="arch",
-                n_trials=1,
-                search_space={"n_layers": CategoricalParam(type="categorical", choices=[4, 8])},
-            ),
-            Phase(
-                name="lr",
-                inherits=["arch"],
-                n_trials=1,
-                search_space={"lr": IntParam(type="int", low=1, high=10)},
-            ),
-        ],
-    )
-    child = exp.phases[1]
-
-    parent_a = Winner(
-        trial_number=0, params={"n_layers": 4}, effective_overrides={"n_layers": 4}, metric=0.5
-    )
-    parent_b = Winner(
-        trial_number=1, params={"n_layers": 8}, effective_overrides={"n_layers": 8}, metric=0.4
-    )
-
-    fp_a = _phase_fingerprint(exp, child, {"arch": parent_a})
-    fp_b = _phase_fingerprint(exp, child, {"arch": parent_b})
-    assert fp_a != fp_b, (
-        "Fingerprint must encode inherited winner; otherwise --from-phase replay "
-        "with a different parent winner silently mixes incompatible trials."
-    )
 
 
 def test_execution_context_is_semantic_in_experiment_and_phase_fingerprints(

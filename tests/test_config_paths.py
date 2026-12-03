@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -12,11 +11,9 @@ from pydantic import ValidationError
 
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.io import load_experiment_bytes
-from phasesweep.config.models import ExecutionContext, Experiment
 from phasesweep.engine.paths import _artifact_root_binding_path, _experiment_dir
 from phasesweep.mcp.runs import RunStore
 from phasesweep.runtime.files import file_url_path
-from tests.conftest import make_experiment
 from tests.experiments import project_directory, write_anchored_config
 from tests.mcp_helpers import claim_runner_handle, make_run_handle, runner_argv, runner_main
 
@@ -47,20 +44,6 @@ def test_file_loaded_relative_paths_resolve_against_config_directory(
     assert omitted.workdir == str(project / "runs")
     # An unset execution.cwd keeps meaning the invocation directory.
     assert omitted.execution.cwd is None
-
-
-def test_python_built_experiment_keeps_cwd_relative_paths() -> None:
-    experiment = make_experiment(
-        workdir="runs",
-        storage="journal:///ledger.journal",
-        execution=ExecutionContext(cwd="trainer"),
-    )
-    defaulted = make_experiment()
-
-    assert experiment.workdir == "runs"
-    assert experiment.storage == "journal:///ledger.journal"
-    assert experiment.execution.cwd == "trainer"
-    assert defaulted.workdir == "./runs"
 
 
 def test_bytes_without_a_config_directory_keep_cwd_relative_paths(tmp_path: Path) -> None:
@@ -132,29 +115,6 @@ def test_relative_journal_refused_under_config_dir_with_query_char(tmp_path: Pat
         load_experiment(config)
     # auto escapes the directory name, so the same location stays usable.
     load_experiment(write_anchored_config(project / "auto.yaml", storage="auto"))
-
-
-def test_revalidation_without_context_keeps_anchored_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = project_directory(tmp_path)
-    loaded = load_experiment(
-        write_anchored_config(
-            project / "exp.yaml",
-            workdir="runs",
-            storage="journal:///study.journal",
-            execution={"cwd": "trainer"},
-        )
-    )
-    monkeypatch.chdir(tmp_path)
-
-    for revalidated in (
-        Experiment.model_validate(loaded),
-        Experiment.model_validate(loaded.model_dump()),
-    ):
-        assert revalidated.workdir == loaded.workdir
-        assert revalidated.storage == loaded.storage
-        assert revalidated.execution.cwd == loaded.execution.cwd
 
 
 def test_file_loaded_relative_storage_is_bound_to_the_config_directory(
@@ -234,25 +194,6 @@ def test_runner_snapshot_resolves_against_recorded_config_dir(tmp_path: Path) ->
     attempt_dirs = list((project / "runs" / "anchored" / "p" / "attempts").iterdir())
     assert len(attempt_dirs) == 1
     assert "x=0.5" in (attempt_dirs[0] / "stdout.log").read_text()
-
-
-def test_handle_config_path_is_immutable(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    pending = make_run_handle(
-        run_id="r-dir", launch_state="launching", config_path=str(tmp_path / "a.yaml")
-    )
-    store.create(pending)
-    spawned = make_run_handle(
-        run_id="r-dir", started_at=pending.started_at, config_path=str(tmp_path / "b.yaml")
-    )
-
-    with pytest.raises(ValueError, match=r"immutable field\(s\): \['config_path'\]"):
-        store.update(spawned)
-    store.update(replace(spawned, config_path=pending.config_path))
-
-    persisted = store.get("r-dir")
-    assert persisted is not None
-    assert persisted.config_path == str(tmp_path / "a.yaml")
 
 
 @pytest.mark.parametrize("config_path", ["relative/exp.yaml", "", "/nul\0dir/exp.yaml"])

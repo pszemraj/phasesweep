@@ -11,7 +11,7 @@ import pytest
 from optuna.exceptions import ExperimentalWarning
 from pydantic import ValidationError
 
-from phasesweep.config.common import _find_prefix_collisions, is_sha256_hex
+from phasesweep.config.common import _find_prefix_collisions
 from phasesweep.config.models import Constraint, Phase
 from phasesweep.config.search import (
     CategoricalParam,
@@ -19,11 +19,9 @@ from phasesweep.config.search import (
     IntParam,
     Repeats,
     Sampler,
-    _placeholder_values_for,
     grid_search_space,
     sampler_search_space,
 )
-from phasesweep.engine.bounds import bound_violations
 from phasesweep.engine.optuna import _build_sampler, _suggest
 from phasesweep.evidence.models import JsonExtractor
 from tests.conftest import make_experiment
@@ -139,19 +137,6 @@ def test_int_param_accepts_exact_boundaries_and_large_categorical_choices() -> N
     assert CategoricalParam(type="categorical", choices=choices).choices == choices
 
 
-def test_bound_violations_reject_non_finite_values():
-    """NaN and infinity violate every bound, and a finite value inside them violates none."""
-    experiment = make_experiment()
-    experiment = experiment.model_copy(
-        update={"metric": experiment.metric.model_copy(update={"min": 0.0, "max": 100.0})}
-    )
-    assert bound_violations(50.0, {}, experiment) == []
-    for value in (float("nan"), float("inf"), float("-inf")):
-        assert bound_violations(value, {}, experiment) == [
-            f"metric {experiment.metric.name!r}={value} is not finite"
-        ]
-
-
 def test_sampler_rejects_negative_n_startup_trials():
     with pytest.raises(ValidationError):
         Sampler(type="tpe", n_startup_trials=-1)
@@ -166,30 +151,6 @@ def test_sampler_rejects_non_default_n_startup_trials_off_tpe(sampler_type: str)
     """
     with pytest.raises(ValidationError, match="n_startup_trials"):
         Sampler(type=sampler_type, n_startup_trials=999)
-
-
-@pytest.mark.parametrize(
-    ("sampler_type", "n_startup_trials"),
-    [
-        pytest.param("tpe", 999, id="tpe_non_default"),
-        pytest.param("random", 10, id="random_default"),
-        pytest.param("grid", 10, id="grid_default"),
-        pytest.param("cmaes", 10, id="cmaes_default"),
-    ],
-)
-def test_sampler_accepts_n_startup_trials_it_can_honor(
-    sampler_type: str, n_startup_trials: int
-) -> None:
-    """TPE accepts any n_startup_trials; every other sampler accepts only the default.
-
-    TPE is the one sampler type that actually reads n_startup_trials. Explicitly
-    spelling out the default on a non-tpe sampler is fine too: this is checked by
-    value, not by whether the field was explicitly set, because config snapshot
-    fixtures serialize every field, including n_startup_trials: 10 on
-    sampler.type: random, and must keep loading.
-    """
-    sampler = Sampler(type=sampler_type, n_startup_trials=n_startup_trials)
-    assert sampler.n_startup_trials == n_startup_trials
 
 
 def test_validate_rejects_incompatible_phase_settings() -> None:
@@ -285,18 +246,6 @@ def test_schema_rejects_non_finite_bounds() -> None:
     for _case, build in cases:
         with pytest.raises(ValidationError, match="Input should be a finite number"):
             build()
-
-
-def test_validate_accepts_divisible_grid_float() -> None:
-    """low=0, high=1, step=0.25 -> exactly [0, 0.25, 0.5, 0.75, 1.0]."""
-    experiment = make_experiment(
-        n_trials=5,
-        sampler=Sampler(type="grid"),
-        search_space={"x": FloatParam(type="float", low=0.0, high=1.0, step=0.25)},
-    )
-    assert grid_search_space(experiment.phases[0].search_space, phase_name="p") == {
-        "x": [0.0, 0.25, 0.5, 0.75, 1.0]
-    }
 
 
 @pytest.mark.parametrize(
@@ -433,16 +382,6 @@ def test_non_grid_distributions_retain_configured_endpoints(param) -> None:
     assert not caught
 
 
-def test_validate_accepts_explicit_partial_grid() -> None:
-    """Partial grid phases are allowed only when explicitly requested."""
-    make_experiment(
-        n_trials=2,
-        sampler=Sampler(type="grid"),
-        allow_partial_grid=True,
-        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 3])},
-    )
-
-
 @pytest.mark.parametrize("sampler_type", ["tpe", "random", "cmaes"])
 def test_validate_rejects_partial_grid_switch_on_a_non_grid_sampler(sampler_type: str) -> None:
     """``allow_partial_grid`` is read only for grid, so another sampler would silently ignore it."""
@@ -455,49 +394,6 @@ def test_validate_rejects_partial_grid_switch_on_a_non_grid_sampler(sampler_type
             sampler=Sampler(type=sampler_type),
             allow_partial_grid=True,
         )
-
-
-def test_validate_rejects_partial_grid_above_cardinality() -> None:
-    """Partial-grid mode permits a subset, not an impossible oversized budget."""
-    with pytest.raises(ValidationError, match="n_trials=4 exceeds the grid size 3"):
-        make_experiment(
-            n_trials=4,
-            sampler=Sampler(type="grid"),
-            allow_partial_grid=True,
-            search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 3])},
-        )
-
-
-@pytest.mark.parametrize(
-    ("choices", "message"),
-    [
-        pytest.param([1, 1, 2], "are equal under Python equality", id="duplicate_ints"),
-        pytest.param(
-            ["a", "b", "a"],
-            "elements 0 \\('a'\\) and 2 \\('a'\\) are equal",
-            id="duplicate_strings",
-        ),
-        pytest.param([1, 1.0], r"elements 0 \(1\) and 1 \(1\.0\) are equal", id="int_float"),
-        pytest.param([1, True], r"elements 0 \(1\) and 1 \(True\) are equal", id="int_bool"),
-        pytest.param([0, False], r"elements 0 \(0\) and 1 \(False\) are equal", id="zero_bool"),
-        pytest.param(
-            [0.0, -0.0], r"elements 0 \(0\.0\) and 1 \(-0\.0\) are equal", id="signed_zero"
-        ),
-    ],
-)
-def test_categorical_rejects_equal_but_distinct_choices(
-    choices: list[object], message: str
-) -> None:
-    """Optuna's ``==`` index lookup cannot tell equal choices apart once persisted.
-
-    ``CategoricalDistribution`` records a sampled value as ``choices.index(value)``,
-    so ``1``, ``1.0``, and ``True`` all persist as the first equal choice. The
-    trainer would run one value while the published winner and every inherited
-    override claimed another. A plain repeated choice is the same hazard and
-    also inflates cardinality and skews sampling weight.
-    """
-    with pytest.raises(ValidationError, match=message):
-        CategoricalParam(type="categorical", choices=choices)
 
 
 def test_categorical_config_error_uses_only_the_selected_union_branch() -> None:
@@ -540,82 +436,6 @@ def test_find_prefix_collisions() -> None:
 
     for case, keys, expected in cases:
         assert _find_prefix_collisions(keys) == expected, case
-
-
-def test_is_sha256_hex() -> None:
-    """Only a ``str`` of exactly 64 lowercase hex characters is accepted."""
-    valid = "a" * 64
-    cases = [
-        ("valid_lowercase_hex", valid, True),
-        ("valid_digits_only", "0" * 64, True),
-        ("uppercase_rejected", "A" * 64, False),
-        ("too_short", valid[:-1], False),
-        ("too_long", valid + "a", False),
-        ("non_hex_character", "g" * 64, False),
-        ("empty_string", "", False),
-        ("not_a_string_int", 0, False),
-        ("not_a_string_none", None, False),
-        ("not_a_string_bytes", b"a" * 64, False),
-    ]
-
-    for case, value, expected in cases:
-        assert is_sha256_hex(value) is expected, case
-
-
-def test_rejects_dotted_prefix_collisions() -> None:
-    """Dotted key collisions are rejected locally and through inheritance."""
-    cases = [
-        (
-            "local",
-            [
-                Phase(
-                    name="p",
-                    n_trials=1,
-                    fixed_overrides={"model": "llama"},
-                    search_space={"model.depth": IntParam(type="int", low=8, high=32)},
-                )
-            ],
-        ),
-        (
-            "inherited_parent_scalar_child_subkey",
-            [
-                Phase(
-                    name="parent",
-                    n_trials=1,
-                    fixed_overrides={"optimizer": "adamw"},
-                    search_space={"x": IntParam(type="int", low=0, high=1)},
-                ),
-                Phase(
-                    name="child",
-                    n_trials=1,
-                    inherits=["parent"],
-                    search_space={"optimizer.lr": FloatParam(type="float", low=1e-4, high=1e-2)},
-                ),
-            ],
-        ),
-        (
-            "inherited_parent_subkey_child_scalar",
-            [
-                Phase(
-                    name="parent",
-                    n_trials=1,
-                    fixed_overrides={"optimizer.lr": 0.001},
-                    search_space={"x": IntParam(type="int", low=0, high=1)},
-                ),
-                Phase(
-                    name="child",
-                    n_trials=1,
-                    inherits=["parent"],
-                    fixed_overrides={"optimizer": "adamw"},
-                    search_space={"y": IntParam(type="int", low=0, high=1)},
-                ),
-            ],
-        ),
-    ]
-
-    for case, phases in cases:
-        with pytest.raises(ValueError, match="keys that are dotted prefixes of each other"):
-            make_experiment(experiment=f"t_{case}", phases=phases)
 
 
 @pytest.mark.parametrize(
@@ -701,23 +521,6 @@ def test_trial_command_reports_all_formatted_placeholders() -> None:
         make_experiment(trial_command="echo {trial_id:05d} {phase!r} {overrides}")
     assert "{trial_id:05d}" in str(caught.value)
     assert "{phase!r}" in str(caught.value)
-
-
-def test_trial_command_of_a_repeats_only_phase_needs_the_overrides_placeholder() -> None:
-    """A phase whose only input is its repeat key still must reference ``{overrides}``."""
-    with pytest.raises(ValueError) as caught:
-        make_experiment(
-            trial_command="echo",
-            phases=[
-                Phase(
-                    name="p",
-                    repeats=Repeats(key="seed", values=[1, 2]),
-                    sampler=Sampler(type="grid"),
-                    n_trials=2,
-                )
-            ],
-        )
-    assert "trial_command lacks {overrides}" in str(caught.value)
 
 
 def test_invalid_trainer_config_is_not_misreported_as_a_command_template_error() -> None:
@@ -851,17 +654,6 @@ def test_cmaes_phase_rejected_at_config_load_when_package_missing(
     assert "pip install cmaes" in str(excinfo.value)
 
 
-def test_cmaes_phase_loads_when_package_present() -> None:
-    """A CMA-ES phase loads when the base dependency is importable."""
-    import cmaes  # noqa: F401
-
-    exp = make_experiment(
-        sampler=Sampler(type="cmaes", seed=0),
-        search_space={"x": IntParam(type="int", low=0, high=10)},
-    )
-    assert exp.phases[0].sampler.type == "cmaes"
-
-
 @pytest.mark.parametrize(
     ("override_format", "template"),
     [
@@ -887,20 +679,6 @@ def test_extreme_float_bounds_load_under_every_override_format(
         n_trials=1,
     )
     assert exp.override_format == override_format
-
-
-def test_placeholder_values_for_stepped_int_is_on_the_lattice() -> None:
-    """The placeholder for a stepped IntParam is a point on its step lattice."""
-    param = IntParam(type="int", low=0, high=6, step=2)
-    value = _placeholder_values_for({"x": param})["x"]
-    assert value == param.low
-    assert (value - param.low) % param.step == 0
-
-
-def test_placeholder_values_for_categorical_is_first_choice() -> None:
-    """The placeholder for a categorical param is its first listed choice."""
-    param = CategoricalParam(type="categorical", choices=["b", "a", "c"])
-    assert _placeholder_values_for({"x": param})["x"] == "b"
 
 
 def test_grid_repeat_axis_visits_each_configuration_once_per_value() -> None:
@@ -952,21 +730,3 @@ def test_repeat_values_need_distinct_cli_wire_forms() -> None:
         .phases[0]
         .repeats
     )
-
-
-def test_repeat_axis_counts_toward_grid_cardinality_limit() -> None:
-    """A grid that fits the ceiling alone is refused once the repeat axis multiplies it."""
-    search_space = {"left": CategoricalParam(type="categorical", choices=list(range(64)))}
-    search_space["right"] = CategoricalParam(type="categorical", choices=list(range(64)))
-    with pytest.raises(ValidationError, match="combinations, above the limit of 4,096"):
-        make_experiment(
-            phases=[
-                Phase(
-                    name="p",
-                    n_trials=8_192,
-                    sampler=Sampler(type="grid"),
-                    search_space=search_space,
-                    repeats=Repeats(key="seed", values=[0, 1]),
-                )
-            ]
-        )

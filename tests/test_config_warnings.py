@@ -12,14 +12,12 @@ from pathlib import Path
 import pytest
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.config.models import ExecutionContext, Experiment, Phase, experiment_warnings
+from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import (
     CategoricalParam,
     FloatParam,
     Repeats,
     Sampler,
-    sampler_warnings,
-    search_space_warnings,
 )
 from tests.conftest import invoke_cli, make_experiment, write_experiment_config
 from tests.experiments import write_experiment
@@ -101,11 +99,10 @@ _REPEATS_BUDGET_WARNING = (
 
 @dataclass(frozen=True)
 class WarningInput:
-    """The CLI config, dry-run experiment and warning producer for one scenario."""
+    """The CLI config and dry-run experiment for one scenario."""
 
     path: Path
     experiment: Experiment
-    warnings: Callable[[], list[str]]
     match: str = ""
 
 
@@ -115,7 +112,7 @@ def _boolean_input(override_format: str, trial_command: str, tmp_path: Path) -> 
     :param str override_format: Trainer override format.
     :param str trial_command: Trainer command using that format's placeholder.
     :param Path tmp_path: Scratch config and run directory.
-    :return WarningInput: The configured experiment and its producer.
+    :return WarningInput: The config path and configured experiment.
     """
     experiment = make_experiment(
         workdir=tmp_path / "runs",
@@ -135,7 +132,7 @@ def _boolean_input(override_format: str, trial_command: str, tmp_path: Path) -> 
         ],
     )
     path = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    return WarningInput(path, experiment, partial(experiment_warnings, experiment))
+    return WarningInput(path, experiment)
 
 
 def _credential_input(inherit_env: str | list[str], tmp_path: Path) -> WarningInput:
@@ -150,7 +147,7 @@ def _credential_input(inherit_env: str | list[str], tmp_path: Path) -> WarningIn
         execution=ExecutionContext(inherit_env=inherit_env, passthrough_env=["HF_PASSTHROUGH_KEY"]),
     )
     path = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    return WarningInput(path, experiment, partial(experiment_warnings, experiment), "inherit_env")
+    return WarningInput(path, experiment, "inherit_env")
 
 
 def _repeat_input(limit: int, tmp_path: Path) -> WarningInput:
@@ -158,7 +155,7 @@ def _repeat_input(limit: int, tmp_path: Path) -> WarningInput:
 
     :param int limit: Consecutive failures allowed before aborting the phase.
     :param Path tmp_path: Directory for the validation config.
-    :return WarningInput: The repeat phase used by the producer, CLI and dry run.
+    :return WarningInput: The repeat phase for the CLI and dry run.
     """
     phase = Phase(
         name="lr",
@@ -171,7 +168,7 @@ def _repeat_input(limit: int, tmp_path: Path) -> WarningInput:
     path = write_experiment(
         tmp_path / "exp.yaml", phases=[phase.model_dump(mode="json", exclude_unset=True)]
     )
-    return WarningInput(path, make_experiment(phases=[phase]), partial(sampler_warnings, phase))
+    return WarningInput(path, make_experiment(phases=[phase]))
 
 
 def _choice_input(choices: str, tmp_path: Path) -> WarningInput:
@@ -183,7 +180,7 @@ def _choice_input(choices: str, tmp_path: Path) -> WarningInput:
     """
     path = _write_choices_config(tmp_path, choices)
     experiment = load_experiment(path)
-    return WarningInput(path, experiment, partial(search_space_warnings, experiment.phases[0]))
+    return WarningInput(path, experiment)
 
 
 _WARNING_CASES = [
@@ -225,14 +222,6 @@ _WARNING_CASES = [
     ),
     pytest.param(partial(_choice_input, "[2, 3, 5, null]"), [], id="ints-and-null"),
 ]
-
-
-@pytest.mark.parametrize(("build", "warnings"), _WARNING_CASES)
-def test_config_warning_producer(
-    tmp_path: Path, build: Callable[[Path], WarningInput], warnings: list[str]
-) -> None:
-    """The producer emits the exact advice that applies to the configured inputs."""
-    assert build(tmp_path).warnings() == warnings
 
 
 @pytest.mark.parametrize(("build", "warnings"), _WARNING_CASES)

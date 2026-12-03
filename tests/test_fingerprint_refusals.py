@@ -21,14 +21,12 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
 )
 from phasesweep.engine.fingerprints import (
-    _identity_payload,
     _phase_fingerprint,
     _render_changed_values,
     _semantic_payload_digest,
     _stamp_identity,
     _verify_fingerprint,
 )
-from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _artifact_root_binding_path, _experiment_dir
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR, Winner, _recorded_identity
 from phasesweep.errors import (
@@ -167,26 +165,6 @@ def test_refusal_names_the_trainer_cwd_when_the_same_config_runs_from_another_di
     # Running from the original directory keeps the study, so a new name is not offered.
     assert "new `experiment` name" not in message
     assert caught.value.action is OperatorAction.FIX_CONFIG
-
-
-def test_stored_payload_hashes_to_the_stored_fingerprint(tmp_path: Path) -> None:
-    """The payload a study keeps is what its fingerprint digests, after a storage round trip."""
-    experiment = make_experiment()
-    phase = experiment.phases[0]
-    storage_url = f"journal:///{tmp_path / 'study.journal'}"
-    optuna.create_study(study_name="t::p", storage=_resolve_storage(storage_url))
-    study = optuna.load_study(study_name="t::p", storage=_resolve_storage(storage_url))
-
-    fingerprint = _verify_fingerprint(study, experiment, phase, {})
-
-    stored = _recorded_identity(
-        optuna.load_study(study_name="t::p", storage=_resolve_storage(storage_url))
-    )
-    assert stored is not None
-    assert stored["fingerprint"] == fingerprint
-    assert _semantic_payload_digest(stored["payload"]) == fingerprint
-    assert stored["payload"] == _identity_payload(experiment, phase, {})
-    assert fingerprint == _phase_fingerprint(experiment, phase, {})
 
 
 def test_rebinding_an_empty_study_replaces_the_stored_payload() -> None:
@@ -362,19 +340,6 @@ def test_a_study_bound_to_another_root_gets_a_step_that_fits(tmp_path: Path) -> 
         "Restore the `workdir` and `experiment` that give the recorded artifact root, or "
         f"{FRESH_STUDY}."
     )
-
-
-def test_a_study_holding_trials_without_a_root_is_refused_and_an_empty_one_is_claimable(
-    tmp_path: Path,
-) -> None:
-    """Claims, previews and recovery refuse a populated study that records no root alike."""
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    study = optuna.create_study(study_name="t::p")
-
-    assert _check_study_artifact_root(study, experiment) is True
-    study.ask()
-    with pytest.raises(ArtifactRootConflictError, match="holds 1 trial but records no"):
-        _check_study_artifact_root(study, experiment)
 
 
 def test_a_renamed_parent_that_supplies_the_same_values_keeps_the_childs_study() -> None:

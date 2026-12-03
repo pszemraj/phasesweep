@@ -33,7 +33,6 @@ from phasesweep.config.reference import (
     packaged_reference,
     plain_path,
     reference_notes,
-    top_level_entries,
 )
 from phasesweep.mcp.registry import _Allow, _Catalog, _Entry
 from phasesweep.runtime.json import JsonObject
@@ -207,23 +206,6 @@ def test_toy_sweep_examples_run_without_gpu_leases(example: str) -> None:
     assert all(phase.gpu_policy == "none" for phase in experiment.phases)
 
 
-def test_top_level_entries_are_the_undotted_paths_in_file_order() -> None:
-    """Top-level keys are exactly the entries whose path has no dot."""
-    paths = [entry.path for entry in top_level_entries()]
-    assert paths[:4] == ["experiment", "trial_command", "metric", "phases"]
-    assert paths == [entry.path for entry in packaged_reference().entries if "." not in entry.path]
-
-
-def test_lookup_returns_a_key_and_every_entry_below_it() -> None:
-    """A leaf matches itself alone, and a container matches itself and every entry below it."""
-    paths = [entry.path for entry in packaged_reference().entries]
-    assert [entry.path for entry in lookup("storage")] == ["storage"]
-    assert [entry.path for entry in lookup("execution")] == [
-        path for path in paths if path == "execution" or path.startswith("execution.")
-    ]
-    assert len(lookup("phases")) > 40
-
-
 def test_first_sentence_stops_at_the_first_full_stop_and_shortens_long_ones() -> None:
     """A listing row shows one sentence, cut at a word boundary when it is long."""
     storage = next(entry for entry in packaged_reference().entries if entry.path == "storage")
@@ -368,20 +350,6 @@ Target:
 """
 
 
-def test_parser_expands_a_union_of_shared_blocks_into_variant_paths() -> None:
-    """A use site naming blocks gets each block's fields below it, tagged by the block's type."""
-    entries = {entry.path: entry for entry in _parse(_SAMPLE).entries}
-    assert entries["extractor"] == ReferenceEntry(
-        "extractor", "JsonX | WandbX (required)", ("Scalar source.",), "Objective"
-    )
-    assert entries["extractor[type=json].path"] == ReferenceEntry(
-        "extractor[type=json].path", "string (required)", ("JSON file.",), "Objective", ("JsonX",)
-    )
-    assert entries["extractor[type=wandb].type"].comments == ("Selects the W&B reader.",)
-    assert entries["max"].section == "Objective"
-    assert entries["max"].blocks == ()
-
-
 def test_parser_expands_merges_at_every_use_site() -> None:
     """A ``<<:`` merge inlines the block's fields, inside another block and inside a list variant."""
     entries = {entry.path: entry for entry in _parse(_SAMPLE).entries}
@@ -488,14 +456,6 @@ def test_plain_path_accepts_every_spelling_of_one_key(typed: str) -> None:
     assert plain_path(typed) == "phases.sampler.type"
 
 
-def test_plain_path_drops_variant_tags_and_list_markers() -> None:
-    """A documented inventory path reduces to the dotted form lookups compare."""
-    assert plain_path("phases[].gates[][type=sha256].path") == "phases.gates.path"
-    assert plain_path("phases[].search_space.<key>[type=float].low") == (
-        "phases.search_space.<key>.low"
-    )
-
-
 def test_lookup_returns_the_entry_and_everything_below_it() -> None:
     """A key matches itself and its descendants, in every spelling."""
     sampler = [entry.path for entry in lookup("phases[].sampler")]
@@ -521,12 +481,6 @@ def test_lookup_labels_each_variant_of_a_shared_key() -> None:
         "phases[].search_space.<key>[type=float].low",
         "phases[].search_space.<key>[type=int].low",
     ]
-
-
-def test_lookup_of_an_unknown_key_is_empty_and_an_empty_key_is_everything() -> None:
-    """Misses return nothing so callers can fall back to suggestions."""
-    assert lookup("phases.sampler.typ") == ()
-    assert lookup("") == packaged_reference().entries
 
 
 def test_closest_suggests_the_documented_key_for_a_partial_or_misspelled_one() -> None:

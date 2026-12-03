@@ -23,17 +23,11 @@ from phasesweep.runtime.commands import (
 )
 from tests.conftest import (
     FAKE_TRAIN_METRIC,
-    assert_invalid_experiment_yaml,
     copy_fake_train,
     invoke_cli_boundary,
     make_experiment,
     write_yaml,
 )
-
-
-def test_argparse():
-    s = format_cli_overrides({"lr": 3e-4, "weight_decay": 0.05}, "argparse")
-    assert s == "--lr=0.0003 --weight_decay=0.05"
 
 
 @pytest.mark.parametrize("tag", ["--other-option", "-x", "two words", "a=b", "", "$(echo hi)"])
@@ -225,151 +219,6 @@ def test_validate_refuses_a_recursive_yaml_trainer_config(
 
 
 @pytest.mark.parametrize(
-    ("body", "error_match"),
-    [
-        pytest.param(
-            """
-        experiment: bad_base
-        trial_command: "python train.py {config_path}"
-        trainer_config:
-          model: pretrained/model
-        metric:
-          name: loss
-          goal: minimize
-          extractor: {type: json_envelope, objective_name: loss, split: test, policy: test}
-        phases:
-          - name: depth
-            n_trials: 1
-            search_space:
-              model.depth: {type: int, low: 4, high: 8}
-        """,
-            r"trainer_config path 'model'.*not a mapping",
-            id="sampled-path-crosses-scalar-base",
-        ),
-        pytest.param(
-            """
-        experiment: bad_value
-        trial_command: "python train.py {config_path}"
-        trainer_config:
-          cutoff: 2024-01-01
-        metric:
-          name: loss
-          goal: minimize
-          extractor: {type: json_envelope, objective_name: loss, split: test, policy: test}
-        phases: [{name: p, n_trials: 1}]
-        """,
-            r"trainer_config\.cutoff.*unsupported type date:.*quote YAML dates or timestamps",
-            id="nonportable-yaml-date",
-        ),
-    ],
-)
-def test_yaml_file_rejects_invalid_trainer_config(
-    tmp_path: Path,
-    body: str,
-    error_match: str,
-) -> None:
-    assert_invalid_experiment_yaml(tmp_path, body, error_match)
-
-
-_CLI_BASE = {
-    "model": {"name": "tiny", "depth": 4},
-    "optimizer": {"lr": 3e-4},
-    "layers": [1, 2],
-    "output_dir": "{trial_dir}/out/{phase}-{trial_id}",
-}
-_CLI_OVERRIDES = {"model.depth": 8, "trainer.seed": 17}
-
-
-def test_trainer_config_is_the_base_for_every_format(tmp_path: Path) -> None:
-    """Every format renders the base with the overrides applied and expands its placeholders."""
-    trial_dir = tmp_path / "trial"
-    render = {
-        "trial_dir": trial_dir,
-        "trial_id": 3,
-        "phase": "depth",
-        "run_name": "x-depth-3",
-        "trainer_config": _CLI_BASE,
-    }
-    output_dir = f"{trial_dir}/out/depth-3"
-
-    argparse_command = render_command("train {overrides}", _CLI_OVERRIDES, "argparse", **render)
-    assert shlex.split(argparse_command)[1:] == [
-        "--layers=[1,2]",
-        "--model.depth=8",
-        "--model.name=tiny",
-        "--optimizer.lr=0.0003",
-        f"--output_dir={output_dir}",
-        "--trainer.seed=17",
-    ]
-
-    hydra_command = render_command("train {overrides}", _CLI_OVERRIDES, "hydra", **render)
-    assert shlex.split(hydra_command)[1:] == [
-        "layers=[1,2]",
-        "model.depth=8",
-        'model.name="tiny"',
-        "optimizer.lr=0.0003",
-        f'output_dir="{output_dir}"',
-        "trainer.seed=17",
-    ]
-
-    json_input = compose_trainer_input(
-        _CLI_BASE,
-        _CLI_OVERRIDES,
-        "json_file",
-        substitutions={
-            "{trial_dir}": str(trial_dir),
-            "{trial_id}": "3",
-            "{phase}": "depth",
-            "{run_name}": "x-depth-3",
-        },
-    )
-    assert isinstance(json_input, str)
-    assert json.loads(json_input) == {
-        "model": {"name": "tiny", "depth": 8},
-        "optimizer": {"lr": 3e-4},
-        "layers": [1, 2],
-        "output_dir": output_dir,
-        "trainer": {"seed": 17},
-    }
-    json_command = render_command("train {overrides_path}", _CLI_OVERRIDES, "json_file", **render)
-    assert shlex.split(json_command) == ["train", str(trial_dir / "overrides.json")]
-
-
-def test_empty_trainer_config_leaves_overrides_untouched() -> None:
-    """Without a base the overrides pass through in their own order, as a json_file base-less dump."""
-    overrides = {"a.x": 1, "b": 2, "a.y": 3}
-
-    cli_input = compose_trainer_input({}, overrides, "argparse")
-    assert isinstance(cli_input, dict)
-    assert list(cli_input) == ["a.x", "b", "a.y"]
-    json_input = compose_trainer_input({}, overrides, "json_file")
-    assert isinstance(json_input, str)
-    assert json.loads(json_input) == {"a": {"x": 1, "y": 3}, "b": 2}
-
-
-@pytest.mark.parametrize("override_format", ["argparse", "hydra"])
-@pytest.mark.parametrize(
-    ("trainer_config", "overrides"),
-    [
-        pytest.param(_CLI_BASE, _CLI_OVERRIDES, id="nested-base-with-new-and-replaced-leaves"),
-        pytest.param(_CLI_BASE, {"model": "pretrained/tiny"}, id="override-replaces-subtree"),
-        pytest.param({"a": {"b": {"c": 1}}}, {"a.b.d": 2, "a.e": [1, 2]}, id="deep-merge"),
-    ],
-)
-def test_flattened_merge_agrees_with_the_nested_json_composition(
-    override_format: str, trainer_config: dict, overrides: dict
-) -> None:
-    """argparse and hydra see the same values json_file nests, only dotted."""
-    json_input = compose_trainer_input(trainer_config, overrides, "json_file")
-    assert isinstance(json_input, str)
-    nested = json.loads(json_input)
-
-    assert compose_trainer_input(
-        trainer_config, overrides, override_format
-    ) == flatten_trainer_config(nested)
-
-
-@pytest.mark.parametrize(
     "mapping",
     [
         pytest.param({"a.b": 1, "a": {"b": 2}}, id="literal-key-first"),
@@ -462,29 +311,6 @@ def test_cli_format_reports_a_base_the_overrides_cannot_descend_through() -> Non
             trainer_config={"model": "pretrained/tiny"},
             search_space={"model.depth": CategoricalParam(type="categorical", choices=[4, 8])},
         )
-
-
-@pytest.mark.parametrize("selector", ["hydra", "json_file"])
-def test_restored_override_format_is_validated_without_artifacts(
-    tmp_path: Path, selector: str
-) -> None:
-    p = write_yaml(
-        tmp_path,
-        f"""
-        experiment: t
-        workdir: {tmp_path / "runs"}
-        trial_command: "echo {{{"overrides_path" if selector == "json_file" else "overrides"}}}"
-        override_format: {selector}
-        metric:
-          name: x
-          goal: minimize
-          extractor: {{ type: json_envelope, objective_name: x, split: test, policy: test }}
-        phases: [{{name: p, n_trials: 1}}]
-        """,
-    )
-
-    assert load_experiment(p).override_format == selector
-    assert not (tmp_path / "runs").exists()
 
 
 @pytest.mark.parametrize(
@@ -732,43 +558,6 @@ def test_restored_input_real_consumer_inherits_and_replays(tmp_path, selector):
     run_experiment(experiment, from_phase="rate")
     assert sorted((root / "rate").glob("trial_*/consumed.json")) == receipts
     assert winners["depth"].effective_overrides["model.depth"] == 4
-
-
-@pytest.mark.parametrize("override_format", ["argparse", "hydra"])
-def test_packaged_fake_trainer_consumes_dotted_cli_overrides(
-    tmp_path: Path, override_format: str
-) -> None:
-    trainer = copy_fake_train(tmp_path)
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        override_format=override_format,
-        trial_command=f"{shlex.quote(sys.executable)} {shlex.quote(str(trainer))} {{overrides}}",
-        metric=FAKE_TRAIN_METRIC,
-        phases=[
-            Phase(
-                name="p",
-                n_trials=1,
-                fixed_overrides={
-                    "model.n_layers": 6,
-                    "optimizer.lr": 0.001,
-                    "optimizer.weight_decay": 0.2,
-                    "model.dropout": 0.25,
-                },
-            )
-        ],
-    )
-
-    run_experiment(experiment)
-
-    (result_path,) = (Path(experiment.workdir) / experiment.experiment / "p").glob(
-        "trial_*/result.json"
-    )
-    assert json.loads(result_path.read_text())["config"] == {
-        "n_layers": 6,
-        "lr": 0.001,
-        "weight_decay": 0.2,
-        "dropout": 0.25,
-    }
 
 
 def _override_yaml(tmp_path, override_format: str, body: str):

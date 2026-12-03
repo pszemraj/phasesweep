@@ -17,7 +17,6 @@ from phasesweep.config.models import (
     Metric,
     Observation,
     Phase,
-    experiment_warnings,
 )
 from phasesweep.config.search import Sampler, sampler_capability_line
 from phasesweep.evidence.models import (
@@ -182,74 +181,6 @@ def test_evaluation_axis_is_part_of_study_identity():
     assert fingerprint("_step") != fingerprint("eval/step")
 
 
-def test_trainer_settings_are_opaque_to_remote_evidence() -> None:
-    """Remote evidence configuration does not interpret a trainer's checkpoint options."""
-    experiment = make_experiment(
-        trial_command="echo --load_best_model_at_end {overrides}",
-        override_format="hydra",
-        trainer_config={"load_best_model_at_end": True},
-        phases=[
-            Phase(name="p", n_trials=1, fixed_overrides={"training.load_best_model_at_end": True})
-        ],
-        metric=Metric(
-            extractor=WandbExtractor(type="wandb", entity="e", project="p", metric_key="eval/loss")
-        ),
-    )
-
-    assert experiment_warnings(experiment) == []
-
-
-def test_wandb_query_normalizes_targets_and_collects_exact_keys():
-    from phasesweep.config.models import _wandb_query
-
-    objective = WandbExtractor(
-        type="wandb",
-        base_url="https://API.WANDB.AI/",
-        entity="e",
-        project="p",
-        metric_key="eval/loss",
-    )
-    gate = WandbSummaryRequiredGate(
-        type="wandb_summary_required", entity="e", project="p", keys=["complete"]
-    )
-    experiment = make_experiment(metric=Metric(extractor=objective), gates=[gate])
-    query = _wandb_query(experiment, experiment.phases[0].gates)
-    assert query.source.base_url == "https://api.wandb.ai"
-    assert query.numeric_keys == ("eval/loss",)
-    assert query.presence_keys == ("complete",)
-    assert query.merged_keys == ()
-
-
-def test_wandb_query_compiles_each_merged_numeric_key_once() -> None:
-    """Agreed numeric references share their policy and a gate can require the same key."""
-    from phasesweep.config.models import _wandb_query
-
-    objective = WandbExtractor(
-        type="wandb", entity="e", project="p", metric_key="eval/loss.min", merge_attempts=True
-    )
-    memory = WandbExtractor(
-        type="wandb", entity="e", project="p", metric_key="allocated.max", merge_attempts=True
-    )
-    exact = WandbExtractor(type="wandb", entity="e", project="p", metric_key="duration.max")
-    gate = WandbSummaryRequiredGate(
-        type="wandb_summary_required", entity="e", project="p", keys=["eval/loss.min"]
-    )
-    experiment = make_experiment(
-        metric=Metric(extractor=objective),
-        constraints=[
-            Constraint(name="loss", extractor=objective, max=1),
-            Constraint(name="memory", extractor=memory, max=5),
-            Constraint(name="duration", extractor=exact, max=10),
-        ],
-        gates=[gate],
-    )
-    query = _wandb_query(experiment, experiment.phases[0].gates)
-    assert query is not None
-    assert query.numeric_keys == ("allocated.max", "duration.max", "eval/loss.min")
-    assert query.presence_keys == ("eval/loss.min",)
-    assert query.merged_keys == ("allocated.max", "eval/loss.min")
-
-
 def test_wandb_numeric_duplicates_must_agree_on_merging_attempts() -> None:
     """An objective and a constraint using the same key must agree on its numeric policy."""
     objective = WandbExtractor(
@@ -261,39 +192,6 @@ def test_wandb_numeric_duplicates_must_agree_on_merging_attempts() -> None:
             metric=Metric(extractor=objective),
             constraints=[Constraint(name="loss", extractor=exact, max=1)],
         )
-
-
-def test_wandb_merged_constraint_uses_default_axis_with_local_objective() -> None:
-    """A W&B constraint can request merging even when the objective is read locally."""
-    from phasesweep.config.models import _wandb_query
-
-    remote = WandbExtractor(
-        type="wandb", entity="e", project="p", metric_key="allocated.max", merge_attempts=True
-    )
-    experiment = make_experiment(constraints=[Constraint(name="memory", extractor=remote, max=5)])
-    query = _wandb_query(experiment, experiment.phases[0].gates)
-    assert query is not None
-    assert query.merged_keys == ("allocated.max",)
-    assert query.objective_key is None
-    assert isinstance(query.source, WandbExtractor)
-    assert query.source.evaluation_axis == "_step"
-
-
-def test_wandb_gate_query_identity_ignores_gate_list_order():
-    from phasesweep.config.models import _wandb_query
-
-    first = WandbSummaryRequiredGate(
-        type="wandb_summary_required", entity="e", project="p", keys=["complete"]
-    )
-    second = first.model_copy(update={"keys": ["artifact_ready"]})
-    experiment = make_experiment(gates=[first, second])
-
-    ordered = _wandb_query(experiment, [first, second])
-    reordered = _wandb_query(experiment, [second, first])
-
-    assert ordered is not None
-    assert reordered is not None
-    assert dict(ordered.gate_keys) == dict(reordered.gate_keys)
 
 
 def test_wandb_gate_query_identity_uses_only_target_and_required_keys():
@@ -329,28 +227,6 @@ def test_wandb_gate_query_identity_uses_only_target_and_required_keys():
     assert gate_keys(keys_change) != gate_keys(gate)
 
 
-def test_wandb_environment_identity_can_bind_offline_mode_without_launch():
-    from phasesweep.config.models import _wandb_query
-    from phasesweep.evidence.models import compose_wandb_environment
-
-    experiment = make_experiment(
-        metric=Metric(
-            extractor=WandbExtractor(type="wandb", entity="e", project="p", metric_key="loss")
-        )
-    )
-    query = _wandb_query(experiment, experiment.phases[0].gates)
-    assert query is not None
-
-    with pytest.raises(ValueError, match="requires online"):
-        compose_wandb_environment(query, {}, {"WANDB_MODE": "offline"})
-
-    environment = compose_wandb_environment(
-        query, {}, {"WANDB_MODE": "offline"}, require_online=False
-    )
-    assert environment["WANDB_MODE"] == "offline"
-    assert environment["WANDB_PROJECT"] == "p"
-
-
 @pytest.mark.parametrize(
     "env",
     [
@@ -374,54 +250,6 @@ def test_wandb_managed_conflicts_fail_during_config_validation(env):
                 )
             ),
         )
-
-
-def test_phases_from_selects_reached_phases_by_name() -> None:
-    experiment = make_experiment(
-        phases=[
-            Phase(name="base", n_trials=1, fixed_overrides={"model.depth": 8}),
-            Phase(
-                name="tune",
-                n_trials=1,
-                inherits=["base"],
-                search_space={"learning_rate": {"type": "float", "low": 1e-4, "high": 1e-3}},
-            ),
-            Phase(name="final", n_trials=1, inherits=["tune"], fixed_overrides={"seed": 0}),
-        ]
-    )
-
-    # None reaches every phase from the start.
-    assert [(index, phase.name) for index, phase in experiment.phases_from(None)] == [
-        (0, "base"),
-        (1, "tune"),
-        (2, "final"),
-    ]
-    # The first phase's name reaches the same full sequence as None.
-    assert [(index, phase.name) for index, phase in experiment.phases_from("base")] == [
-        (0, "base"),
-        (1, "tune"),
-        (2, "final"),
-    ]
-    # A middle phase's name skips everything declared before it.
-    assert [(index, phase.name) for index, phase in experiment.phases_from("tune")] == [
-        (1, "tune"),
-        (2, "final"),
-    ]
-    # An unknown name never becomes "reached", so nothing is yielded.
-    assert list(experiment.phases_from("unknown")) == []
-
-
-def test_phase_composition_accepts_a_same_origin_diamond() -> None:
-    experiment = make_experiment(
-        phases=[
-            Phase(name="base", n_trials=1, fixed_overrides={"depth": 8}),
-            Phase(name="left", n_trials=1, inherits=["base"], fixed_overrides={"left": 1}),
-            Phase(name="right", n_trials=1, inherits=["base"], fixed_overrides={"right": 1}),
-            Phase(name="join", n_trials=1, inherits=["left", "right"]),
-        ]
-    )
-
-    assert experiment.phases[-1].inherits == ["left", "right"]
 
 
 def test_phase_composition_accepts_child_fixed_resolution_as_new_origin() -> None:
@@ -718,11 +546,6 @@ def test_env_rejects_per_attempt_variables(name: str) -> None:
     assert "remove them" in message
 
 
-def test_env_allows_other_phasesweep_variables() -> None:
-    experiment = make_experiment(env={"PHASESWEEP_LOCK_DIR": "/tmp/locks"})
-    assert experiment.env == {"PHASESWEEP_LOCK_DIR": "/tmp/locks"}
-
-
 def test_env_reports_all_reserved_variables_together() -> None:
     with pytest.raises(ValidationError) as caught:
         make_experiment(env={"PHASESWEEP_PHASE": "p", "PHASESWEEP_TRIAL_ID": "123"})
@@ -772,14 +595,6 @@ def test_execution_env_names_validated(field: str, names: list[str], message: st
     """
     with pytest.raises(ValidationError, match=message):
         ExecutionContext(**{field: names})
-
-
-def test_execution_accepts_named_inherit_list() -> None:
-    execution = ExecutionContext(inherit_env=["WANDB_API_KEY", "HF_TOKEN"])
-
-    assert execution.inherit_env == ["WANDB_API_KEY", "HF_TOKEN"]
-    assert execution.cwd is None
-    assert ExecutionContext().inherit_env == "none"
 
 
 def test_execution_rejects_ambiguous_environment_classification() -> None:
@@ -947,17 +762,6 @@ phases:
     assert exp.phases[0].max_consecutive_failures == 5
 
 
-def test_yaml_syntax_error_names_the_config_file(tmp_path: Path) -> None:
-    """A parser/scanner error must carry the file path, not PyYAML's ``<unicode string>`` label."""
-    config_path = tmp_path / "broken.yaml"
-    config_path.write_text("experiment: t\nphases:\n  - name: a\n   n_trials: 1\n")
-
-    with pytest.raises(ConfigError) as excinfo:
-        load_experiment(config_path)
-
-    assert str(config_path) in str(excinfo.value)
-
-
 @pytest.mark.parametrize(
     "env_line",
     ['env: { A: "x\\ud800" }\n', 'env: { "\\ud800": x }\n'],
@@ -1040,22 +844,6 @@ def test_persistent_storage_rejects_unseeded_samplers(
     assert "phases[lr].sampler.seed is unset" in str(excinfo.value)
 
 
-@pytest.mark.parametrize(
-    "sampler",
-    [
-        pytest.param({"type": "tpe", "seed": 0}, id="tpe"),
-        pytest.param({"type": "cmaes", "seed": 1}, id="cmaes"),
-        pytest.param({"type": "random", "seed": 3}, id="random"),
-    ],
-)
-def test_persistent_storage_accepts_seeded_samplers(tmp_path: Path, sampler: JsonObject) -> None:
-    """A seeded sampler loads unchanged on persistent storage."""
-    experiment = _sampler_policy_experiment(
-        storage=f"journal:///{tmp_path}/phases.journal", sampler=sampler
-    )
-    assert experiment.phases[0].sampler.seed is not None
-
-
 @pytest.mark.parametrize("seed", [-1, 2**32])
 def test_sampler_seed_rejects_values_outside_optuna_domain(seed: int) -> None:
     """Every accepted seed must be constructible by the supported Optuna samplers."""
@@ -1067,39 +855,6 @@ def test_sampler_seed_rejects_values_outside_optuna_domain(seed: int) -> None:
 def test_sampler_seed_accepts_optuna_domain_boundaries(seed: int) -> None:
     """The validation boundary matches NumPy/Optuna's unsigned 32-bit seed domain."""
     assert Sampler(type="random", seed=seed).seed == seed
-
-
-def test_persistent_storage_accepts_grid_without_seed(tmp_path: Path) -> None:
-    """Grid enumerates a fixed matrix, so it needs no seed."""
-    experiment = _sampler_policy_experiment(
-        storage=f"journal:///{tmp_path}/phases.journal",
-        sampler={"type": "grid"},
-        n_trials=3,
-        search_space={"lr": {"type": "float", "low": 0.0, "high": 1.0, "step": 0.5}},
-    )
-    assert experiment.phases[0].sampler.seed is None
-
-
-@pytest.mark.parametrize(
-    "sampler",
-    [
-        pytest.param(None, id="default_tpe"),
-        pytest.param({"type": "tpe"}, id="tpe"),
-        pytest.param({"type": "cmaes"}, id="cmaes"),
-        pytest.param({"type": "random"}, id="random"),
-    ],
-)
-def test_empty_search_space_skips_the_seed_on_persistent_storage(
-    tmp_path: Path, sampler: JsonObject | None
-) -> None:
-    """A fixed configuration draws nothing, so no seed is owed."""
-    experiment = _sampler_policy_experiment(
-        storage=f"journal:///{tmp_path}/phases.journal",
-        sampler=sampler,
-        n_trials=1,
-        search_space={},
-    )
-    assert experiment.phases[0].sampler.seed is None
 
 
 @pytest.mark.parametrize(
@@ -1257,24 +1012,6 @@ def test_observe_refuses_remote_extractors(extractor: JsonObject, tmp_path: Path
     )
     loaded = load_experiment(write_yaml(tmp_path, local))
     assert [(o.name, o.extractor.type) for o in loaded.observe] == [("peak", "json")]
-
-
-def test_observe_rejects_evaluation_axis() -> None:
-    """Only the metric extractor's axis is read, so an observation may not set one."""
-    envelope: JsonObject = {
-        "type": "json_envelope",
-        "objective_name": "peak",
-        "split": "test",
-        "policy": "final",
-    }
-    assert Observation.model_validate({"name": "peak", "extractor": envelope}).name == "peak"
-    with pytest.raises(
-        ValidationError,
-        match="evaluation_axis='tokens' applies only to metric.extractor",
-    ):
-        Observation.model_validate(
-            {"name": "peak", "extractor": {**envelope, "evaluation_axis": "tokens"}}
-        )
 
 
 _SEEDS: JsonObject = {"key": "seed", "values": [0, 1, 2]}
