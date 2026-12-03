@@ -20,6 +20,7 @@ from pydantic import ValidationError
 
 from phasesweep import load_experiment, run_experiment
 from phasesweep.cli import cli as cli_main
+from phasesweep.config.io import describe_validation_error
 from phasesweep.config.models import (
     ExecutionContext,
     Experiment,
@@ -1077,7 +1078,7 @@ def test_config_error_hints_stay_few_and_distinct(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Five errors under five keys give the first three hints; an error with no location gives none."""
+    """Validation prints the first three distinct hints, and none for a model-level error."""
 
     def many_errors(data: dict) -> None:
         data["trial_command"] = 3
@@ -1098,10 +1099,33 @@ def test_config_error_hints_stay_few_and_distinct(
         "see: phasesweep explain 'phases[].n_trials'",
     ]
 
+    def duplicate_key_errors(data: dict) -> None:
+        data["env"] = {"A": 1, "B": 2}
+        data["phases"][0]["sampler"] = {"type": "bogus"}
+
+    config_path.write_text(_example_config_text(duplicate_key_errors))
+    with pytest.raises(ValidationError) as caught:
+        load_experiment(config_path)
+    assert len(caught.value.errors()) == 3
+    assert describe_validation_error(caught.value) == (
+        "phases.0.sampler.type: Input should be 'tpe', 'random', 'grid' or 'cmaes'"
+        "\nenv.A: Input should be a valid string"
+        "\nenv.B: Input should be a valid string"
+        "\nsee: phasesweep explain 'phases[].sampler.type'"
+        "\nsee: phasesweep explain env"
+    )
+
     def model_level_only(data: dict) -> None:
         data["phases"][0]["inherits"] = ["baseline"]
 
     config_path.write_text(_example_config_text(model_level_only))
+    with pytest.raises(ValidationError) as caught:
+        load_experiment(config_path)
+    assert [error["loc"] for error in caught.value.errors()] == [()]
+    assert describe_validation_error(caught.value) == (
+        "phases[baseline].inherits names 'baseline', which is not an earlier phase; list only "
+        "phases declared before this one."
+    )
     assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
     err = capsys.readouterr().err
     assert "is not an earlier phase" in err

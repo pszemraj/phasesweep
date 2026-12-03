@@ -20,7 +20,7 @@ import phasesweep.config.reference as reference
 import phasesweep.config.search as search_models
 import phasesweep.evidence.models as evidence_models
 import phasesweep.tracking.models as tracking_models
-from phasesweep.config.io import describe_validation_error, load_experiment, load_experiment_bytes
+from phasesweep.config.io import load_experiment, load_experiment_bytes
 from phasesweep.config.models import Experiment
 from phasesweep.config.reference import (
     ReferenceEntry,
@@ -555,39 +555,6 @@ def test_loc_to_path_maps_variant_and_search_key_segments(path, value, expected)
         Experiment.model_validate(data)
     locs = [error["loc"] for error in caught.value.errors(include_input=False)]
     assert {loc_to_path(loc) for loc in locs} == {expected}, locs
-
-
-def test_describe_validation_error_adds_distinct_quoted_hints() -> None:
-    """Errors under one key give one hint, and a path with brackets is shell-quoted."""
-    data = yaml.safe_load((REPO / "examples/example.yaml").read_text())
-    data["env"] = {"A": 1, "B": 2}
-    data["phases"][0]["sampler"] = {"type": "bogus"}
-    with pytest.raises(ValidationError) as caught:
-        Experiment.model_validate(data)
-    assert len(caught.value.errors()) == 3
-    text = describe_validation_error(caught.value)
-    assert text == (
-        "phases.0.sampler.type: Input should be 'tpe', 'random', 'grid' or 'cmaes'"
-        "\nenv.A: Input should be a valid string"
-        "\nenv.B: Input should be a valid string"
-        "\nsee: phasesweep explain 'phases[].sampler.type'"
-        "\nsee: phasesweep explain env"
-    )
-    assert "errors.pydantic.dev" not in text
-    assert "input_value" not in text
-
-
-def test_describe_validation_error_adds_no_hint_without_a_location() -> None:
-    """An experiment-level validator reports an empty location, so there is no key to explain."""
-    data = yaml.safe_load((REPO / "examples/example.yaml").read_text())
-    data["phases"][0]["inherits"] = ["baseline"]
-    with pytest.raises(ValidationError) as caught:
-        Experiment.model_validate(data)
-    assert [error["loc"] for error in caught.value.errors()] == [()]
-    assert describe_validation_error(caught.value) == (
-        "phases[baseline].inherits names 'baseline', which is not an earlier phase; list only "
-        "phases declared before this one."
-    )
 
 
 def test_loc_to_path_has_no_key_for_unknown_or_model_level_locations() -> None:
