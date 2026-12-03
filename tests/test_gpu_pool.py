@@ -301,16 +301,6 @@ def test_configured_cuda_visibility_overrides_ambient_for_pool(monkeypatch) -> N
         assert gid.visible_devices == "GPU-configured"
 
 
-def test_explicit_gpu_ids_dedupe_preserves_order():
-    """Duplicate IDs in YAML are deduped without reordering."""
-    pool = GpuPool.create(n_jobs=2, explicit_ids=[2, 0, 2, 1, 0])
-    acquired = []
-    for _ in range(3):
-        with pool.acquire() as gpu_id:
-            acquired.append(gpu_id.visible_devices)
-    assert acquired == ["2", "0", "1"]
-
-
 def test_gpu_pool_skips_host_locked_gpu(tmp_path, monkeypatch) -> None:
     """A second phasesweep process must not double-book a host-locked GPU."""
     monkeypatch.setattr("phasesweep.runtime.gpu.lock_dir", lambda: tmp_path)
@@ -952,18 +942,6 @@ def test_gpu_policy_none_parallel_requires_explicit_no_isolation_opt_in() -> Non
     )
 
 
-def test_single_per_trial_still_accepts_duplicate_device_tokens() -> None:
-    """Dedup stays supported pool behavior: only whole_node's count is semantic."""
-    phase = Phase(
-        name="p",
-        n_trials=1,
-        gpu_ids=[0, 0, 1],
-        search_space={"x": IntParam(type="int", low=0, high=1)},
-    )
-
-    assert phase.gpu_ids == [0, 0, 1]
-
-
 @pytest.mark.parametrize(
     "tokens",
     [
@@ -988,15 +966,28 @@ def test_whole_node_rejects_multi_device_worlds_containing_mig(
         GpuPool.create(n_jobs=1, explicit_devices=tokens, policy="whole_node")
 
 
-def test_single_per_trial_leases_a_repeated_gpu_id_once_with_a_warning(monkeypatch, caplog) -> None:
-    """A repeated index is the same physical GPU, deduped by lock identity and said so."""
-    uuid_map = {"0": "GPU-aaa11111", "1": "GPU-bbb22222"}
-    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], uuid_map))
+@pytest.mark.parametrize("explicit_ids", [[0, 0, 1], [2, 0, 2, 1, 0]], ids=["repeated", "ordered"])
+def test_single_per_trial_leases_a_repeated_gpu_id_once_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, explicit_ids: list[int]
+) -> None:
+    """Phase accepts repeated tokens and the pool deduplicates physical GPUs in input order."""
+    repeated = explicit_ids == [0, 0, 1]
+    expected = ["0", "1"] if repeated else ["2", "0", "1"]
+    x = IntParam(type="int", low=0, high=1)
+    phase = Phase(name="p", n_trials=1, gpu_ids=explicit_ids, search_space={"x": x})
+    assert phase.gpu_ids == explicit_ids
+    if repeated:
+        uuid_map = {"0": "GPU-aaa11111", "1": "GPU-bbb22222"}
+        monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], uuid_map))
 
     with caplog.at_level(logging.WARNING, logger="phasesweep.runtime.gpu"):
-        pool = GpuPool.create(n_jobs=2, explicit_ids=[0, 0, 1])
+        pool = GpuPool.create(n_jobs=2, explicit_ids=phase.gpu_ids)
 
-    assert [device.visible_token for device in pool._devices] == ["0", "1"]
-    assert [record.message for record in caplog.records] == [
-        "CUDA device token '0' names the same physical GPU as '0'; leasing it once."
-    ]
+    assert [device.visible_token for device in pool._devices] == expected
+    for token in expected:
+        with pool.acquire() as gpu_id:
+            assert gpu_id.visible_devices == token
+    if repeated:
+        assert [record.message for record in caplog.records] == [
+            "CUDA device token '0' names the same physical GPU as '0'; leasing it once."
+        ]
