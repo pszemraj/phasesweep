@@ -244,7 +244,7 @@ def test_a_phase_without_trials_says_so() -> None:
 
 
 def test_a_recorded_refusal_and_its_fix_print_under_the_heading() -> None:
-    """A phase a run would refuse says why and what to do under its heading, wrapped to the width."""
+    """A recorded refusal and fix wrap under the heading, keeping command lines whole."""
     phase = _phase("search", n_trials=8, x=IntParam(type="int", low=0, high=9))
     refusal = PhaseAbortRefusedError(
         "Phase 'search' previously aborted at its accepted n_trials=8: 3 consecutive "
@@ -266,22 +266,14 @@ def test_a_recorded_refusal_and_its_fix_print_under_the_heading() -> None:
         "          trial  eval_loss  x  state  time",
     ]
 
-
-def test_a_command_in_a_refusals_fix_prints_whole_as_on_stderr() -> None:
-    """A command the fix sets off on its own line is never wrapped, so it can be pasted."""
-    phase = _phase("search", n_trials=8, x=IntParam(type="int", low=0, high=9))
     command = "  phasesweep run experiments/a-long-project-name/sweeps/sweep.yaml --set phases[search].n_trials=12"
     refusal = PhaseAbortRefusedError(
         "Phase 'search' previously aborted.", remediation=f"Raise n_trials and rerun:\n{command}"
     )
-    rows = [_row(0, None, {"x": 0}, state="FAIL", duration=0.1)]
     tables = _tables(
-        _table("search", rows, refusal=refusal), represented=None, published=None, winners={}
+        _table("search", rows[:1], refusal=refusal), represented=None, published=None, winners={}
     )
-
-    lines = _render(tables, phase, width=60).splitlines()
-
-    assert lines[4:7] == [
+    assert _render(tables, phase, width=60).splitlines()[4:7] == [
         "  Phase 'search' previously aborted.",
         "  fix: Raise n_trials and rerun:",
         f"  {command}",
