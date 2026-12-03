@@ -219,6 +219,7 @@ def test_wandb_gate_query_identity_uses_only_target_and_required_keys():
     [
         {"WANDB_RUN_ID": "foreign"},
         {"WANDB_RESUME": "allow"},
+        {"WANDB_RESUME": "never"},
         {"WANDB_PROJECT": "foreign"},
         {"WANDB_ENTITY": "foreign"},
         {"WANDB_BASE_URL": "https://foreign.test"},
@@ -227,8 +228,15 @@ def test_wandb_gate_query_identity_uses_only_target_and_required_keys():
         {"WANDB_DISABLED": "true"},
     ],
 )
-def test_wandb_managed_conflicts_fail_during_config_validation(env):
-    with pytest.raises(ValueError, match="W&B|WANDB"):
+def test_wandb_managed_conflicts_fail_during_config_validation(env: dict[str, str]) -> None:
+    """Managed W&B variables are rejected even if they match the policy PhaseSweep sets."""
+    message = (
+        r"env\.WANDB_RESUME conflicts with the resume policy PhaseSweep sets: every attempt "
+        r"starts a new W&B run; remove it\."
+        if "WANDB_RESUME" in env
+        else "W&B|WANDB"
+    )
+    with pytest.raises(ValueError, match=message):
         make_experiment(
             env=env,
             metric=Metric(

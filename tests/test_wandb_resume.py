@@ -815,19 +815,6 @@ def test_an_earlier_run_that_scored_the_objective_is_named_and_read_for_its_posi
     assert source["evaluation"] == {"progress": {"axis": "_step", "value": 7}}
 
 
-def test_env_wandb_resume_is_refused_whatever_its_value() -> None:
-    """A configured WANDB_RESUME conflicts with the new run every attempt starts, so config load refuses it by name."""
-    extractor = WandbExtractor(type="wandb", entity="e", project="p", metric_key="x")
-    with pytest.raises(
-        ValueError,
-        match=(
-            r"env\.WANDB_RESUME conflicts with the resume policy PhaseSweep sets: every attempt "
-            r"starts a new W&B run; remove it\."
-        ),
-    ):
-        make_experiment(metric=Metric(extractor=extractor), env={"WANDB_RESUME": "never"})
-
-
 def _fake_wandb(install_sdk: Callable[[str], None], root: Path) -> SimpleNamespace:
     """Serve the real reader the runs trainers log by writing them to ``runs``.
 
