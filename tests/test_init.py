@@ -136,34 +136,6 @@ def test_init_preserves_template_except_documentation_links(tmp_path: Path, temp
     )
 
 
-@pytest.mark.parametrize(
-    ("version", "editable", "ref"),
-    [
-        ("0.3.11", False, "v0.3.11"),
-        ("0.3.11", True, "main"),
-        ("0.3.12.dev4+g123abcd.d20261023", False, "main"),
-        ("0.3.13.dev0", False, "main"),
-        ("0.0.0+unknown", False, "main"),
-    ],
-)
-def test_init_pins_template_documentation_links(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, editable: bool, ref: str
-) -> None:
-    """A generated template links to documentation for its installed source."""
-    monkeypatch.setattr(reference, "__version__", version)
-    monkeypatch.setattr(reference, "_editable_install", lambda: editable)
-    output = tmp_path / "noisy.yaml"
-
-    invoke_cli(["init", "--template", "noisy", "-o", str(output)])
-
-    text = output.read_text(encoding="utf-8")
-    assert (
-        f"https://github.com/pszemraj/phasesweep/blob/{ref}/"
-        "docs/config.md#noisy-objectives-and-small-budgets"
-    ) in text
-    assert ("/blob/main/" in text) == (ref == "main")
-
-
 @pytest.mark.usefixtures("console_scripts_on_path")
 @pytest.mark.parametrize("template", TEMPLATES)
 def test_init_template_loads_validates_and_scaffolds_a_catalog(

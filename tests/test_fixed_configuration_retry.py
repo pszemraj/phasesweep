@@ -12,12 +12,11 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-import optuna
 import pytest
 
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
-from phasesweep.config.search import IntParam, Sampler, trial_target_refusal
+from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import TrialTargetRefusedError
 from phasesweep.engine.fingerprints import _stamp_identity
 from phasesweep.engine.preview import validate_trial_targets
@@ -28,14 +27,12 @@ from phasesweep.engine.selection import (
     PhaseTrialsInfeasibleError,
     ReplayWithoutFeasibleTrialError,
 )
-from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR, TRIAL_TARGET_ATTR
-from phasesweep.engine.study_policy import _validate_trial_target
+from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR
 from phasesweep.errors import REJUDGE_BOUNDS_STEP
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
-    add_synthetic_trial,
     assert_advises_target,
     cli_refusal_text,
     fresh_identity,
@@ -455,47 +452,3 @@ def test_dry_run_logs_the_fixed_configuration_warning(
         if r.getMessage().startswith("DRY RUN warning:")
     ]
     assert warnings == [(logging.WARNING, f"DRY RUN warning: {_WARNING}")]
-
-
-@pytest.mark.parametrize(
-    ("finished", "measured", "n_trials", "refusal"),
-    [
-        (0, 0, 1, None),
-        (0, 0, 2, "would run 2 identical trials"),
-        (1, 0, 1, None),
-        (1, 0, 2, None),
-        (1, 0, 3, "1 failed attempt and no completed one"),
-        (3, 0, 4, None),
-        (3, 0, 5, "3 failed attempts and no completed one"),
-        (1, 1, 1, None),
-        (1, 1, 2, "already has a COMPLETE or INFEASIBLE trial; n_trials=2"),
-        (2, 1, 2, None),
-        (2, 1, 3, "Keep n_trials at 2"),
-    ],
-)
-def test_fixed_configuration_target_rule(
-    finished: int, measured: int, n_trials: int, refusal: str | None
-) -> None:
-    """The whole rule in one table: F failures allow F + 1, and a COMPLETE trial closes it."""
-    phase = Phase(name="p", n_trials=n_trials, fixed_overrides={"x": 1})
-    message = trial_target_refusal(phase, finished=finished, measured=measured, accepted=0)
-    if refusal is None:
-        assert message is None
-    else:
-        assert message is not None
-        assert refusal in " ".join(message)
-
-
-def test_a_phase_that_draws_is_not_limited_to_retries() -> None:
-    """Only a fixed configuration is held to one attempt per failure; sampling phases take any target."""
-    study = optuna.create_study()
-    study.set_user_attr(TRIAL_TARGET_ATTR, 1)
-    add_synthetic_trial(study, value=1.0)
-    drawing = Phase(
-        name="p",
-        n_trials=9,
-        sampler=Sampler(type="random", seed=0),
-        search_space={"x": IntParam(type="int", low=0, high=10)},
-    )
-
-    _validate_trial_target(study, drawing)

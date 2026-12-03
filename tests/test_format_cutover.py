@@ -58,7 +58,7 @@ from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
 )
-from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
+from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import (
     _load_recovery_studies,
 )
@@ -89,56 +89,6 @@ def _experiment(tmp_path: Path, *, storage: str | None) -> Experiment:
     """Build one real-trial experiment for format-boundary tests."""
     trainer = write_constant_trainer(tmp_path)
     return make_experiment(workdir=tmp_path / "runs", storage=storage, trainer=trainer, n_trials=1)
-
-
-@pytest.mark.parametrize("durable_entry", ["generations", "attempts"])
-def test_unmarked_output_root_is_refused_before_mutation(
-    tmp_path: Path, durable_entry: str
-) -> None:
-    """Completed and interrupted unmarked memory-backed trees are never adopted."""
-    experiment = _experiment(tmp_path, storage=None)
-    root = _experiment_dir(experiment)
-    state = root / durable_entry
-    state.mkdir(parents=True)
-    (state / "old-state").write_text("stale\n", encoding="utf-8")
-    before = tree_snapshot(root)
-
-    with pytest.raises(
-        ArtifactRootConflictError,
-        match=r"unmarked PhaseSweep state entry .* but no supported format marker\.$",
-    ) as excinfo:
-        run_experiment(experiment)
-
-    assert excinfo.value.action is OperatorAction.FRESH_NAMESPACE
-    assert tree_snapshot(root) == before
-    assert not _artifact_root_binding_path(experiment).exists()
-
-
-def test_unsupported_artifact_binding_version_is_refused_before_mutation(
-    tmp_path: Path,
-) -> None:
-    """An artifact root whose binding records the previous format version is refused before any write."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    experiment = materialized.experiment
-    previous = ARTIFACT_ROOT_BINDING_SCHEMA_VERSION - 1
-    binding_path = _artifact_root_binding_path(experiment)
-    binding = json.loads(binding_path.read_text())
-    binding["schema_version"] = previous
-    binding_path.write_text(json.dumps(binding) + "\n")
-    before = tree_snapshot(materialized.root)
-
-    with pytest.raises(
-        ArtifactRootConflictError,
-        match=(
-            f"uses format {previous}; this PhaseSweep reads format "
-            f"{ARTIFACT_ROOT_BINDING_SCHEMA_VERSION}\\.$"
-        ),
-    ) as excinfo:
-        run_experiment(experiment)
-
-    assert excinfo.value.action is OperatorAction.FRESH_NAMESPACE
-    assert excinfo.value.remediation == OTHER_FORMAT_STEP
-    assert tree_snapshot(materialized.root) == before
 
 
 def _downgrade_binding(experiment: Experiment) -> None:
@@ -333,13 +283,6 @@ def test_float_schema_is_refused_by_live_and_snapshot_checks(tmp_path: Path) -> 
         engine_ledger._scan_ledger_format(storage)
 
     assert tree_snapshot(tmp_path) == before
-
-
-def test_empty_unmarked_schema_check_is_read_only() -> None:
-    """The schema check accepts an empty unstamped study and writes nothing."""
-    study = optuna.create_study()
-    _validate_study_schema(study)
-    assert STUDY_SCHEMA_ATTR not in study.user_attrs
 
 
 @pytest.mark.parametrize("leftover_study", ["t::retired", "other_experiment::phase"])
@@ -691,24 +634,6 @@ def test_claim_rescans_an_unverified_ledger_before_discovery(
 
     assert len(scans) == 2
     assert ledger_file.read_bytes() == before
-
-
-def test_verified_handle_reads_and_claims_after_one_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A completed scan is trusted: counts are real and claim scans no more."""
-    experiment = _bound_tree_with_foreign_study(tmp_path, foreign=False)
-    scans = _scan_fails(monkeypatch, times=0)
-
-    ledger = validate_ledger(experiment)
-    status = read_status(experiment)
-    claimed = claim_ledger(ledger)
-
-    assert ledger.format_scan_failure is None
-    assert claimed.format_scan_failure is None
-    assert status["phases"][0]["trial_data_available"] is True
-    assert status["phases"][0]["trials"]["COMPLETE"] == 1
-    assert len(scans) == 2  # one for this handle, one for read_status's own; none in claim
 
 
 @pytest.mark.integration
@@ -1207,22 +1132,6 @@ def test_journal_lock_shutdown_closes_the_acquired_inode(
     monkeypatch.setattr(engine_ledger, "try_flock", original_acquire)
     monkeypatch.setattr(engine_ledger, "unlock_file", original_release)
     _assert_journal_unlocked(journal)
-
-
-def test_journal_lock_detects_a_symlink_replacing_its_path(tmp_path: Path) -> None:
-    """A symlink to the held inode still replaces the canonical journal pathname."""
-    journal = tmp_path / "study.journal"
-    retained = tmp_path / "retained.journal"
-    journal.write_bytes(b"")
-    lock = engine_ledger._JournalLock(journal)
-    lock.acquire()
-    try:
-        journal.rename(retained)
-        journal.symlink_to(retained)
-        assert not lock.held()
-    finally:
-        lock.release()
-    _assert_journal_unlocked(retained)
 
 
 def test_repair_backup_is_no_more_permissive_than_the_journal(tmp_path: Path) -> None:

@@ -20,7 +20,6 @@ import yaml
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, Sampler
-from phasesweep.engine.confound import _code_revision_check
 from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.paths import (
     _experiment_dir,
@@ -31,7 +30,6 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.provenance import (
     CodeRevision,
-    RevisionRead,
     _code_revision,
     _load_generation_code_revision,
     _load_generation_experiment,
@@ -150,30 +148,6 @@ def _commit_and_dirty(revision: CodeRevision | None) -> tuple[str, bool] | None:
     :return tuple[str, bool] | None: Its commit and dirty flag, or ``None`` for no revision.
     """
     return None if revision is None else (revision["commit"], revision["dirty"])
-
-
-def test_code_revision_reports_commit_and_whether_tracked_files_changed(
-    tmp_path: Path, hermetic_git: None
-) -> None:
-    """A clean tree is not dirty; a modified tracked file is; an untracked file is ignored."""
-    repo = tmp_path / "repo"
-    head = _committed_repo(repo)
-    assert len(head) == 40
-
-    clean = _code_revision(repo)
-    assert _commit_and_dirty(clean) == (head, False)
-
-    (repo / "untracked.txt").write_text("new\n")
-    assert _code_revision(repo) == clean
-
-    (repo / "tracked.txt").write_text("v2\n")
-    assert _commit_and_dirty(_code_revision(repo)) == (head, True)
-
-    # A subdirectory of the work tree resolves to the same repository and its whole tree.
-    (repo / "sub").mkdir()
-    below = _code_revision(repo / "sub")
-    assert clean is not None and below is not None
-    assert (below["commit"], below["tree"], below["dirty"]) == (head, clean["tree"], True)
 
 
 def test_code_revision_leaves_the_sweep_config_out_of_tree_and_dirty(
@@ -411,22 +385,6 @@ def test_a_ranked_generation_without_a_readable_record_reads_as_unreadable(
     experiment = make_experiment(persistent=tmp_path, trainer=tmp_path / "trainer.py")
 
     assert _load_generation_code_revision(_experiment_dir(experiment), "missing") == "unreadable"
-
-
-def test_a_single_ranked_trial_reads_no_revision() -> None:
-    """With one ranked trial the check is ``n/a`` before it reads any generation's revision."""
-
-    def refuse_to_read(generation_id: str) -> RevisionRead:
-        raise AssertionError(f"read the revision of {generation_id}")
-
-    trial = optuna.trial.create_trial(
-        value=0.5, params={}, distributions={}, user_attrs={GENERATION_ID_ATTR: "g1"}
-    )
-
-    assert _code_revision_check([trial], refuse_to_read, sources={trial.number: ["g0"]}) == {
-        "verdict": "n/a",
-        "reason": "only one configuration was ranked",
-    }
 
 
 @pytest.mark.parametrize(

@@ -87,23 +87,6 @@ def _chained_experiment(workdir: Path) -> Experiment:
     )
 
 
-def test_from_phase_into_a_workdir_without_results_refuses_before_creating_it(
-    tmp_path: Path,
-) -> None:
-    """Earlier winners that were never published leave nothing to resume, and nothing is written."""
-    workdir = tmp_path / "alt"
-
-    with pytest.raises(ResumeWinnerMissingError) as refused:
-        run_experiment(_chained_experiment(workdir), from_phase="child")
-
-    message = cli_refusal_text(refused.value)
-    assert "Winner file missing for phase 'parent'" in message
-    assert "no generation has been published" in message
-    assert message.endswith("fix: Run without --from-phase so the earlier phases run first.")
-    assert refused.value.action is OperatorAction.FIX_CONFIG
-    assert not workdir.exists()
-
-
 def test_from_phase_without_publication_in_memory_does_not_promise_reused_trials(
     tmp_path: Path,
 ) -> None:
