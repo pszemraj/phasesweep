@@ -222,31 +222,6 @@ def _fake_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
     return clock
 
 
-def test_await_run_returns_immediately_on_terminal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, registry, store = _app_with_run(tmp_path)
-    write_run_status(
-        store,
-        "r1",
-        returncode=0,
-        error_class=None,
-        cleanup_confirmed=True,
-        ended_at=utc_now_iso(),
-        result_snapshot=capture_result_snapshot(
-            registry.get("srv").experiment,
-        ),
-    )
-    clock = _fake_clock(monkeypatch)
-
-    result = asyncio.run(app.await_run("r1"))
-    assert result["reason"] == "terminal"
-    assert result["changed"] is False  # already terminal when the wait began
-    assert result["run"]["state"] == "succeeded"
-    assert clock["sleeps"] == 0.0  # no recheck pause was needed
-    assert isinstance(result["elapsed_seconds"], int)
-
-
 def test_await_run_reports_failed_trial_progress_at_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -365,7 +365,7 @@ def test_missing_published_study_is_an_operator_preflight_failure(
 )
 @pytest.mark.integration
 def test_damaged_storage_recovery_restores_catalog_capacity(
-    tmp_path: Path, damage: str, history: str
+    tmp_path: Path, damage: str, history: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Repairing a pre-launch ledger failure must let operator recovery release its slot.
 
@@ -554,7 +554,13 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
     relaunch_id = app.launch("t", from_phase=from_phase)["run_id"]
     assert isinstance(relaunch_id, str)
     assert wait_for_mcp_terminal(app, relaunch_id, timeout=30) == "succeeded"
-    relaunch_status = asyncio.run(app.await_run(relaunch_id, timeout_seconds=30))
+    pause = Mock(side_effect=AssertionError("a terminal run needs no recheck pause"))
+    with monkeypatch.context() as patch:
+        patch.setattr("phasesweep.mcp.tools.asyncio.sleep", pause)
+        relaunch_status = asyncio.run(app.await_run(relaunch_id, timeout_seconds=30))
+    pause.assert_not_called()
+    assert relaunch_status["changed"] is False
+    assert isinstance(relaunch_status["elapsed_seconds"], int)
     assert relaunch_status["reason"] == "terminal"
     assert relaunch_status["run"]["state"] == "succeeded"
     other_id = app.launch("other")["run_id"]
