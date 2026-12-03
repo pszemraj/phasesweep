@@ -96,8 +96,25 @@ def test_init_catalog_write_failure_exits_one(
     config = _write_config(tmp_path, "srv.yaml")
     output = tmp_path / "catalog.yaml"
 
-    def fail(*_args: object) -> None:
-        raise PermissionError("hard links are not supported")
+    link = os.link
+
+    def fail(
+        source: str | Path,
+        target: str | Path,
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> None:
+        if target == output:
+            raise PermissionError("hard links are not supported")
+        link(
+            source,
+            target,
+            src_dir_fd=src_dir_fd,
+            dst_dir_fd=dst_dir_fd,
+            follow_symlinks=follow_symlinks,
+        )
 
     monkeypatch.setattr("phasesweep.runtime.files.os.link", fail)
     result = _init_catalog(config, output)
