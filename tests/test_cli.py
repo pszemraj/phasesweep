@@ -755,7 +755,8 @@ def test_dry_run_marks_inherited_values_as_placeholders(tmp_path, caplog):
     assert published.placeholder_keys == frozenset()
 
 
-def test_dry_run_names_the_placeholder_keys_by_parent(tmp_path, caplog):
+@pytest.mark.parametrize("fixed_parent", [False, True], ids=["placeholder-parents", "fixed-parent"])
+def test_dry_run_names_the_placeholder_keys_by_parent(tmp_path, caplog, fixed_parent: bool):
     """The note names the inherited keys that are stand-ins, grouped by the parent that must publish.
 
     ``c`` inherits a key from each of two placeholder parents. ``d`` inherits from ``c`` alone,
@@ -764,46 +765,52 @@ def test_dry_run_names_the_placeholder_keys_by_parent(tmp_path, caplog):
     ``opt`` is real from the start.
     """
     caplog.set_level(logging.INFO)
-    exp = make_experiment(
-        persistent=tmp_path,
-        trial_command="echo {overrides}",
-        phases=[
-            Phase(
-                name="a",
-                n_trials=1,
-                sampler=Sampler(type="grid"),
-                search_space={"depth": CategoricalParam(type="categorical", choices=[6])},
-            ),
-            Phase(
-                name="b",
-                n_trials=1,
-                sampler=Sampler(type="grid"),
-                fixed_overrides={"opt": "adam"},
-                search_space={"width": CategoricalParam(type="categorical", choices=[2])},
-            ),
-            Phase(
-                name="c",
-                inherits=["a", "b"],
-                n_trials=1,
-                sampler=Sampler(type="grid"),
-                search_space={"lr": CategoricalParam(type="categorical", choices=[0.1])},
-            ),
-            Phase(
-                name="d",
-                inherits=["c"],
-                n_trials=1,
-                sampler=Sampler(type="grid"),
-                fixed_overrides={"depth": 12},
-                search_space={"wd": CategoricalParam(type="categorical", choices=[0.01])},
-            ),
-        ],
-    )
-
+    phases = [
+        Phase(
+            name="a",
+            n_trials=1,
+            sampler=Sampler(type="grid"),
+            search_space={"depth": CategoricalParam(type="categorical", choices=[6])},
+        ),
+        Phase(
+            name="b",
+            n_trials=1,
+            sampler=Sampler(type="grid"),
+            fixed_overrides={"opt": "adam"},
+            search_space={"width": CategoricalParam(type="categorical", choices=[2])},
+        ),
+        Phase(
+            name="c",
+            inherits=["a", "b"],
+            n_trials=1,
+            sampler=Sampler(type="grid"),
+            search_space={"lr": CategoricalParam(type="categorical", choices=[0.1])},
+        ),
+        Phase(
+            name="d",
+            inherits=["c"],
+            n_trials=1,
+            sampler=Sampler(type="grid"),
+            fixed_overrides={"depth": 12},
+            search_space={"wd": CategoricalParam(type="categorical", choices=[0.01])},
+        ),
+    ]
+    if fixed_parent:
+        phases = [
+            phases[1].model_copy(update={"name": "a", "search_space": {}}),
+            phases[2].model_copy(update={"name": "b", "inherits": ["a"]}),
+        ]
+    exp = make_experiment(persistent=tmp_path, trial_command="echo {overrides}", phases=phases)
     run_experiment(exp, dry_run=True)
 
     commands = [
         r.getMessage() for r in caplog.records if r.getMessage().startswith("DRY RUN example")
     ]
+    if fixed_parent:
+        assert len(commands) == 2
+        assert "placeholders" not in commands[1]
+        assert "--opt=adam" in commands[1]
+        return
     assert [command.split(":\n")[0] for command in commands] == [
         "DRY RUN example command",
         "DRY RUN example command",
@@ -813,36 +820,6 @@ def test_dry_run_names_the_placeholder_keys_by_parent(tmp_path, caplog):
     ]
     assert "--opt=adam" in commands[2]
     assert "--depth=12" in commands[3]
-
-
-def test_dry_run_leaves_a_parent_that_only_fixes_values_unnamed(tmp_path, caplog):
-    """A parent that publishes nothing new supplies no stand-ins, so its child's command carries no note."""
-    caplog.set_level(logging.INFO)
-    exp = make_experiment(
-        persistent=tmp_path,
-        trial_command="echo {overrides}",
-        phases=[
-            Phase(
-                name="a", n_trials=1, sampler=Sampler(type="grid"), fixed_overrides={"opt": "adam"}
-            ),
-            Phase(
-                name="b",
-                inherits=["a"],
-                n_trials=1,
-                sampler=Sampler(type="grid"),
-                search_space={"lr": CategoricalParam(type="categorical", choices=[0.1])},
-            ),
-        ],
-    )
-
-    run_experiment(exp, dry_run=True)
-
-    commands = [
-        r.getMessage() for r in caplog.records if r.getMessage().startswith("DRY RUN example")
-    ]
-    assert len(commands) == 2
-    assert "placeholders" not in commands[1]
-    assert "--opt=adam" in commands[1]
 
 
 @pytest.mark.integration
