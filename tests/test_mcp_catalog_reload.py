@@ -51,37 +51,14 @@ def _messages(caplog: pytest.LogCaptureFixture, needle: str) -> list[str]:
     return [record.getMessage() for record in caplog.records if needle in record.getMessage()]
 
 
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def test_edited_config_is_inspected_and_launched_with_its_new_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Launch snapshots and pins the edited config, not the one loaded at startup."""
-    config, app, registry, store = side_effect_app(tmp_path)
-    captured = patch_popen_capture(monkeypatch)
-    startup_sha256 = registry.get("srv").config_sha256
-    config.write_text(config.read_text().replace("n_trials: 1", "n_trials: 3"))
-
-    assert app.validate("srv")["phases"][0]["n_trials"] == 3
-    result = app.launch("srv")
-
-    handle = store.get(str(result["run_id"]))
-    assert handle is not None
-    assert handle.config_sha256 == _sha256(config) != startup_sha256
-    assert store.config_snapshot_path(handle.run_id).read_bytes() == config.read_bytes()
-    cmd = captured["cmd"]
-    assert cmd[cmd.index("--run-id") + 1] == handle.run_id
-
-
 def test_launch_refuses_a_config_edited_after_its_reread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An edit between the call's reread and the spawn refuses that launch; the next call loads it."""
-    config, app, _registry, store = side_effect_app(tmp_path)
+    config, app, registry, store = side_effect_app(tmp_path)
+    startup_sha256 = registry.get("srv").config_sha256
     captured = patch_popen_capture(monkeypatch)
-    edited = config.read_text().replace("python train.py", "python changed.py")
+    edited = config.read_text().replace("n_trials: 1", "n_trials: 3")
     original_inventory = store.launch_inventory
 
     def edit_during_launch() -> tuple[list[RunHandle], set[str]]:
@@ -95,9 +72,13 @@ def test_launch_refuses_a_config_edited_after_its_reread(
     assert store.launch_inventory()[0] == []
 
     monkeypatch.setattr(store, "launch_inventory", original_inventory)
+    assert app.validate("srv")["phases"][0]["n_trials"] == 3
     handle = store.get(str(app.launch("srv")["run_id"]))
     assert handle is not None
-    assert handle.config_sha256 == hashlib.sha256(edited.encode()).hexdigest()
+    assert handle.config_sha256 == hashlib.sha256(edited.encode()).hexdigest() != startup_sha256
+    assert store.config_snapshot_path(handle.run_id).read_bytes() == config.read_bytes()
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--run-id") + 1] == handle.run_id
 
 
 def _break_catalog(tmp_path: Path, catalog: Path, config: Path, damage: str) -> None:
