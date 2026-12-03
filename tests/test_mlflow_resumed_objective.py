@@ -172,51 +172,48 @@ def test_a_rerun_that_logged_other_metrics_but_not_the_objective_is_not_scored_f
     assert ctx.earlier_files == []
 
 
+@pytest.mark.parametrize("unbound", [False, True], ids=["bound-managed", "unbound-trainer"])
 def test_an_empty_rerun_meets_its_gate_from_the_earlier_runs_metric_param_and_tag(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unbound: bool
 ) -> None:
-    """A rerun whose own run logged nothing passes an ``mlflow_required`` gate on the metric, param and tag its trial's earlier run logged, and the capture keeps those values."""
-    gate = MlflowRequiredGate(
-        type="mlflow_required", metrics=["n_params"], params=["lr"], tags=["dataset"]
-    )
-    _, ctx = _rerun(tmp_path, monkeypatch, earlier_steps=[(100, 0.25)], gate=gate)
-    provenance: JsonObject = {}
-    assert run_extractor(ctx, _OBJECTIVE, provenance=provenance) == 0.25
-    capture = provenance["remote_capture"]
-    assert isinstance(capture, dict)
-    assert (capture["params"], capture["tags"]) == ({"lr": "0.1"}, {"dataset": "v2"})
-    n_params = MlflowExtractor(type="mlflow", metric_key="n_params", select="last")
-    assert capture["observations"][observation_id(n_params)]["value"] == 42.0
-
-
-def test_an_unbound_rerun_keeps_required_metadata_from_the_newest_earlier_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A newer run's required metadata wins even when an older run supplies the score."""
+    """A rerun can borrow an earlier score and the newest required metadata."""
     import mlflow
 
-    gate = MlflowRequiredGate(type="mlflow_required", params=["lr"], tags=["dataset"])
+    gate = MlflowRequiredGate(
+        type="mlflow_required",
+        metrics=[] if unbound else ["n_params"],
+        params=["lr"],
+        tags=["dataset"],
+    )
     prior, ctx = _rerun(
         tmp_path,
         monkeypatch,
         earlier_steps=[(100, 0.25)],
-        run_mode="trainer",
+        run_mode="trainer" if unbound else "managed",
         gate=gate,
-        empty_newer=True,
+        empty_newer=unbound,
     )
-    directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
-    (directory / session.BINDING_FILE).unlink()
-    client = mlflow.MlflowClient(tracking_uri="http://localhost:5000")
-    newer = client.get_run("empty")
-    newer.data.params["lr"] = "0.2"
-    newer.data.tags["dataset"] = "v3"
+    if unbound:
+        directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
+        (directory / session.BINDING_FILE).unlink()
+        newer = mlflow.MlflowClient(tracking_uri="http://localhost:5000").get_run("empty")
+        newer.data.params["lr"] = "0.2"
+        newer.data.tags["dataset"] = "v3"
 
-    assert run_extractor(ctx, _OBJECTIVE) == 0.25
-    assert ctx.mlflow_capture["binding"] == prior
-    assert (ctx.mlflow_capture["params"], ctx.mlflow_capture["tags"]) == (
-        {"lr": "0.2"},
-        {"dataset": "v3"},
-    )
+    provenance: JsonObject = {}
+    assert run_extractor(ctx, _OBJECTIVE, provenance=provenance) == 0.25
+    capture = provenance["remote_capture"]
+    assert isinstance(capture, dict)
+    if unbound:
+        assert ctx.mlflow_capture["binding"] == prior
+        assert (ctx.mlflow_capture["params"], ctx.mlflow_capture["tags"]) == (
+            {"lr": "0.2"},
+            {"dataset": "v3"},
+        )
+    else:
+        assert (capture["params"], capture["tags"]) == ({"lr": "0.1"}, {"dataset": "v2"})
+        n_params = MlflowExtractor(type="mlflow", metric_key="n_params", select="last")
+        assert capture["observations"][observation_id(n_params)]["value"] == 42.0
 
 
 def test_an_unbound_rerun_is_not_scored_past_a_newer_run_that_trained_without_the_objective(
