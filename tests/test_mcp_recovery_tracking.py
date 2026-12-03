@@ -769,7 +769,10 @@ def test_recover_run_cleans_worker_before_finalizing_pending_publication(
             crash.setattr(worker, "request_operation", silent_before_training)
         child = os.fork()
         if child == 0:
-            os._exit(run_claimed_runner(store, _SENDING_RUN_ID, config, cwd=Path.cwd()))
+            try:
+                os._exit(run_claimed_runner(store, _SENDING_RUN_ID, config, cwd=Path.cwd()))
+            finally:
+                os._exit(1)
         _pid, wait_status = os.waitpid(child, 0)
     assert os.waitstatus_to_exitcode(wait_status) == crash_code
 

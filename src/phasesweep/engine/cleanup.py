@@ -82,7 +82,7 @@ def project_stale_trials(
         outcomes = _unique_trial_outcomes(mirror.study_name, mirror.get_trials(deepcopy=False))
         for trial in mirror.get_trials(deepcopy=False, states=(_RUNNING,)):
             outcome = outcomes.get(trial.number)
-            predicted = _stale_trial_settlement(trial, outcome).state
+            settlement = _stale_trial_settlement(trial, outcome)
             environment = _trial_environment(mirror, trial)
             if environment is not None and environment != trial.user_attrs.get(
                 TRAINER_ENV_DIGEST_ATTR
@@ -90,7 +90,7 @@ def project_stale_trials(
                 optuna.Trial(mirror, trial._trial_id).set_user_attr(
                     TRAINER_ENV_DIGEST_ATTR, environment
                 )
-            if predicted == "EVIDENCE_PENDING":
+            if settlement.state == "EVIDENCE_PENDING":
                 evidence_pending = True
                 if not assume_pending_failures:
                     return RecoveryProjection(studies, running, True)
@@ -107,7 +107,8 @@ def project_stale_trials(
                     mirror,
                     trial,
                     None,
-                    record=_trial_attempt(trial, phase_name) if predicted == "FAIL" else None,
+                    settlement,
+                    record=_trial_attempt(trial, phase_name) if settlement.failure else None,
                     experiment=experiment,
                 )
             _record_cleanup_recovery(mirror, trial)

@@ -355,10 +355,9 @@ def render_command(
     phase: str,
     run_name: str,
     trainer_config: JsonObject | None = None,
-    materialized_input_path: Path | None = None,
     quote: Callable[[str], str] = shlex.quote,
-) -> str:
-    """Render the trial command with shell-quoted path substitutions.
+) -> tuple[str, str | JsonObject]:
+    """Render the trial command and the exact configuration it consumes.
 
     :param str template: The ``trial_command`` template with ``{...}`` placeholders.
     :param JsonObject overrides: The composed overrides for this trial.
@@ -368,33 +367,31 @@ def render_command(
     :param str phase: Phase name, used for ``{phase}``.
     :param str run_name: Attempt-specific run name, used for ``{run_name}``.
     :param JsonObject | None trainer_config: Base trainer configuration, placeholders expanded.
-    :param Path | None materialized_input_path: Input file already written, reused as is.
     :param Callable[[str], str] quote: Quotes each substituted word, defaults to POSIX quoting.
     :raises ValueError: when ``fmt`` is unsupported or an override cannot be composed.
     :raises TypeError: when a value cannot be represented in the selected format.
-    :return str: The fully rendered, shell-ready command string.
+    :return tuple[str, str | JsonObject]: Shell command and composed trainer input.
     """
     config_path = ""
     overrides_path = ""
-    base = {} if trainer_config is None else trainer_config
-    config_substitutions = trial_substitutions(trial_dir, trial_id, phase, run_name)
-    if fmt in ("yaml_file", "json_file"):
-        if materialized_input_path is None:
-            compose_trainer_input(base, overrides, fmt, substitutions=config_substitutions)
-            materialized_input_path = trial_dir / TRAINER_INPUT_FILENAMES[fmt]
-        if fmt == "yaml_file":
-            config_path = str(materialized_input_path)
-        else:
-            overrides_path = str(materialized_input_path)
-        overrides_str = ""
+    overrides_str = ""
+    composed = compose_trainer_input(
+        trainer_config or {},
+        overrides,
+        fmt,
+        substitutions=trial_substitutions(trial_dir, trial_id, phase, run_name),
+    )
+    if fmt == "yaml_file":
+        config_path = str(trial_dir / TRAINER_INPUT_FILENAMES[fmt])
+    elif fmt == "json_file":
+        overrides_path = str(trial_dir / TRAINER_INPUT_FILENAMES[fmt])
     else:
-        values = compose_trainer_input(base, overrides, fmt, substitutions=config_substitutions)
-        assert isinstance(values, dict)
+        assert isinstance(composed, dict)
         overrides_str = format_cli_overrides(
-            values, "argparse" if fmt == "argparse" else "hydra", quote=quote
+            composed, "argparse" if fmt == "argparse" else "hydra", quote=quote
         )
 
-    return template.format(
+    command = template.format(
         config_path=quote(config_path) if config_path else "",
         overrides_path=quote(overrides_path) if overrides_path else "",
         overrides=overrides_str,
@@ -403,3 +400,4 @@ def render_command(
         phase=quote(phase),
         run_name=quote(run_name),
     )
+    return command, composed

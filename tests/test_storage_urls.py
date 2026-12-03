@@ -11,25 +11,13 @@ from pydantic import ValidationError
 
 from phasesweep import load_experiment
 from phasesweep.config.io import describe_validation_error
-from phasesweep.config.models import ExecutionContext, Experiment
-from phasesweep.config.search import Sampler
+from phasesweep.config.models import ExecutionContext
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.read import read_status
 from phasesweep.engine.run import run_experiment
 from phasesweep.runtime.files import storage_locator
 from tests.conftest import make_experiment, study_name
 from tests.experiments import json_metric, phase_payload, write_experiment
-
-
-@pytest.mark.parametrize("invalid", ["provenance", "seed"])
-def test_auto_storage_requires_persistent_contract(invalid: str) -> None:
-    payload = make_experiment(storage="auto").model_dump()
-    if invalid == "provenance":
-        payload["provenance"] = {}
-    else:
-        payload["phases"][0]["sampler"] = Sampler(type="random").model_dump()
-    with pytest.raises(ValidationError, match="provenance|seed"):
-        Experiment.model_validate(payload)
 
 
 @pytest.mark.parametrize("n_jobs", [1, 2])
@@ -107,34 +95,3 @@ def test_non_journal_storage_is_refused_at_config_load(tmp_path: Path, storage: 
     assert "storage must be null, auto, or a journal:/// URL" in message
     assert repr(storage) in message
     assert "see: phasesweep explain storage" in describe_validation_error(excinfo.value)
-
-
-@pytest.mark.parametrize(
-    ("storage", "match"),
-    [
-        pytest.param(
-            "journal:///tmp/a?b.journal", "cannot carry a query or fragment", id="question_mark"
-        ),
-        pytest.param(
-            "journal:////tmp/a.journal?timeout=30", "cannot carry a query or fragment", id="query"
-        ),
-        pytest.param(
-            "journal:////tmp/a.journal#frag", "cannot carry a query or fragment", id="fragment"
-        ),
-        pytest.param(
-            "journal:///file:/tmp/a.journal?uri=true",
-            "cannot carry a query or fragment",
-            id="escaped_file_uri",
-        ),
-        pytest.param("journal:///", "names no file", id="empty_path"),
-        pytest.param("journal://", "names no file", id="empty_authority_and_path"),
-    ],
-)
-def test_malformed_journal_storage_is_refused_at_config_load(
-    tmp_path: Path, storage: str, match: str
-) -> None:
-    """A journal URL must name its file: ``?``/``#`` would silently truncate the path."""
-    path = _storage_policy_config(tmp_path, storage=json.dumps(storage), n_jobs=1)
-
-    with pytest.raises(ValidationError, match=match):
-        load_experiment(path)

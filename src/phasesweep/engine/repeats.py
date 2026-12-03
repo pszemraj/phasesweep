@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     from optuna.trial import FrozenTrial
 
     from phasesweep.config.search import Repeats
-    from phasesweep.engine.selection import SelectedTrial
     from phasesweep.engine.state import Winner
 
 ReduceName = Literal["mean", "median"]
@@ -613,10 +612,10 @@ def _check_repeats_axis(record: RepeatsRecord | None, configured: Repeats | None
         raise ValueError("repeats member values are not the configured repeats.values")
 
 
-def evidence_members(source: SelectedTrial | Winner) -> list[EvidenceMember]:
+def evidence_members(source: Winner) -> list[EvidenceMember]:
     """List the trials whose evidence backs a winner's published result.
 
-    :param SelectedTrial | Winner source: A selected trial or a winner.
+    :param Winner source: Fresh selection or authenticated carried winner.
     :raises ValueError: A winner without repeats lacks execution identity or provenance.
     :return list[EvidenceMember]: The members, in ascending trial-number order.
     """

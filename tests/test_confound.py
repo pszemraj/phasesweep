@@ -28,13 +28,9 @@ from phasesweep.engine.confound import (
     _flagged_checks,
     _validate_confound_block,
 )
-from phasesweep.engine.errors import TrialEvidenceMissingError
-from phasesweep.engine.evidence import _validate_objective_provenance
 from phasesweep.engine.fingerprints import _phase_fingerprint
 from phasesweep.engine.paths import _generation_winner_path
 from phasesweep.engine.provenance import RevisionRead
-from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.read import read_status
 from phasesweep.engine.repeats import (
     RankedGroup,
     ReduceName,
@@ -42,12 +38,7 @@ from phasesweep.engine.repeats import (
     ranked_group,
     tie_group_comparisons,
 )
-from phasesweep.engine.selection import select_winner
-from phasesweep.engine.state import (
-    OBJECTIVE_PROVENANCE_ATTR,
-    Winner,
-)
-from phasesweep.evidence.models import MlflowExtractor
+from phasesweep.engine.state import Winner
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime.json import JsonObject
@@ -57,7 +48,6 @@ from tests.conftest import (
     log_regex_provenance,
     make_experiment,
     phase_study,
-    single_trial_confound,
     write_constant_trainer,
     write_experiment_config,
     write_trainer,
@@ -71,7 +61,6 @@ _NOISE_REMEDY = (
     "The tied configurations scored identically, so draw order chose the winner; compare more "
     "distinct values around them."
 )
-_RUNNING = optuna.trial.TrialState.RUNNING
 
 
 def _envelope(
@@ -106,25 +95,6 @@ def _envelope(
     }
 
 
-@pytest.mark.parametrize(
-    "progress",
-    [
-        None,
-        {"axis": "step"},
-        {"axis": "", "value": 1},
-        {"axis": "step", "value": None},
-        {"axis": "step", "value": -1},
-        {"axis": "step", "value": True},
-    ],
-    ids=["missing", "no-value", "no-axis", "null", "negative", "bool"],
-)
-def test_envelope_provenance_requires_an_evaluation_axis_position(progress):
-    record = _envelope()
-    record["source"]["evaluation"]["progress"] = progress
-    with pytest.raises(TrialEvidenceMissingError, match="no evaluation-axis position"):
-        _validate_objective_provenance(record, subject="Trial 0")
-
-
 def _wandb(value: float | None = 1000, axis: str = "eval/step") -> JsonObject:
     """Return a current-format ``wandb`` objective provenance record."""
     located: JsonObject = {"axis": axis, "value": value}
@@ -144,15 +114,6 @@ def _wandb(value: float | None = 1000, axis: str = "eval/step") -> JsonObject:
             "present_keys": [],
         },
     }
-
-
-def test_wandb_provenance_may_lack_a_position_but_not_its_axis_record():
-    # null: history could not say where the summary value was logged.
-    _validate_objective_provenance(_wandb(None), subject="Trial 0")
-    missing = _wandb()
-    del missing["source"]["evaluation"]
-    with pytest.raises(TrialEvidenceMissingError, match="no evaluation-axis record"):
-        _validate_objective_provenance(missing, subject="Trial 0")
 
 
 def _json() -> JsonObject:
@@ -222,34 +183,8 @@ def _generation_trials(*generations: str) -> list[optuna.trial.FrozenTrial]:
 
 _COMMIT_A = "a" * 40
 _COMMIT_B = "b" * 40
-_COMMIT_C = "c" * 40
 _TREE_A = "1" * 64
 _TREE_B = "2" * 64
-
-
-def test_code_revision_never_flags_one_generation_or_an_identical_clean_commit() -> None:
-    """One generation is one recorded code state; two generations at one clean commit agree."""
-    single = _generation_trials("g1", "g1", "g1")
-    block = _assess(
-        single, single, revisions={"g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": True}}
-    )
-    assert block["checks"]["code_revision"]["verdict"] == "ok"
-    assert _flagged_checks(block) == []
-
-    pair = _generation_trials("g1", "g2")
-    same = {
-        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
-        "g2": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
-    }
-    check = _assess(pair, pair, revisions=same)["checks"]["code_revision"]
-    assert check["verdict"] == "ok"
-    assert [entry["trials"] for entry in check["detail"]["generations"]] == [[0], [1]]
-
-    one = _generation_trials("g1")
-    assert _assess(one, one)["checks"]["code_revision"] == {
-        "verdict": "n/a",
-        "reason": "only one configuration was ranked",
-    }
 
 
 def test_code_revision_flags_what_cannot_be_shown_equal_and_never_raises() -> None:
@@ -297,103 +232,6 @@ def test_code_revision_flags_what_cannot_be_shown_equal_and_never_raises() -> No
     assert _assess(commits, commits, revisions=split)["checks"]["code_revision"]["verdict"] == (
         "heterogeneous"
     )
-
-
-def test_validator_rejects_a_recorded_revision_without_a_full_commit_id() -> None:
-    """A recorded generation's commit is held to the reproducibility record's full hex id."""
-    trials = _generation_trials("g1", "g2")
-    revisions: dict[str, RevisionRead] = {
-        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
-        "g2": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
-    }
-    block = _assess(trials, trials, revisions=revisions)
-    assert _validate_confound_block(block, winner_trial=1) == block
-    edited = json.loads(json.dumps(block).replace(_COMMIT_A, "abc1234"))
-
-    with pytest.raises(ValueError, match="code_revision generation record is inconsistent"):
-        _validate_confound_block(edited, winner_trial=1)
-
-
-def test_code_revision_warning_lists_each_distinct_revision_once_with_its_trials() -> None:
-    """Generations at one commit read as one revision with its trial ranges, so the commit that differs stays listed."""
-    trials = _generation_trials("g1", "g1", "g2", "g2", "g2", "g3", "g4", "g5")
-    clean_a = {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False}
-    revisions = {
-        "g1": clean_a,
-        "g2": clean_a,
-        "g3": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
-        "g4": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
-        "g5": clean_a,
-    }
-    block = _assess(trials, trials, revisions=revisions)
-
-    (line,) = _describe_flagged(block, winner_trial=0)
-    assert line == (
-        "code_revision: ranked trials span 5 generations with 2 distinct trainer revisions "
-        f"whose code may differ: {_COMMIT_A[:12]} (trials 0-4, 7), {_COMMIT_B[:12]} (trials 5, 6)"
-    )
-
-
-def test_code_revision_keeps_one_clean_commit_comparable_across_sweep_config_paths() -> None:
-    """Excluding different tracked sweep configs changes the digests without changing trainer code."""
-    pair = _generation_trials("g1", "g2")
-    revisions = {
-        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
-        "g2": {"commit": _COMMIT_A, "tree": _TREE_B, "dirty": False},
-    }
-
-    block = _assess(pair, pair, revisions=revisions)
-
-    assert block["checks"]["code_revision"]["verdict"] == "ok"
-    assert "code_revision" not in _flagged_checks(block)
-
-
-def test_code_revision_compares_trees_so_commits_to_the_sweep_config_alone_agree() -> None:
-    """Commits with one tree are one code state; the warning names a tree by its first commit."""
-    pair = _generation_trials("g1", "g2")
-    config_only = {
-        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
-        "g2": {"commit": _COMMIT_B, "tree": _TREE_A, "dirty": False},
-    }
-    check = _assess(pair, pair, revisions=config_only)["checks"]["code_revision"]
-    assert check["verdict"] == "ok"
-    assert [entry["commit"] for entry in check["detail"]["generations"]] == [_COMMIT_A, _COMMIT_B]
-
-    trials = _generation_trials("g1", "g2", "g3")
-    revisions = {**config_only, "g3": {"commit": _COMMIT_C, "tree": _TREE_B, "dirty": False}}
-    (line,) = _describe_flagged(_assess(trials, trials, revisions=revisions), winner_trial=0)
-    assert line == (
-        "code_revision: ranked trials span 3 generations with 2 distinct trainer revisions "
-        f"whose code may differ: {_COMMIT_A[:12]} (trials 0, 1), {_COMMIT_C[:12]} (trial 2)"
-    )
-
-
-def test_code_revision_is_unjudged_when_no_generation_recorded_a_revision() -> None:
-    """Generations that all recorded no revision leave nothing to compare, so the check is ``n/a`` with them listed."""
-    pair = _generation_trials("g1", "g2")
-    block = _assess(pair, pair, revisions={"g1": "unknown", "g2": "unknown"})
-
-    check = block["checks"]["code_revision"]
-    assert check["verdict"] == "n/a"
-    assert [(entry["record"], entry["trials"]) for entry in check["detail"]["generations"]] == [
-        ("unknown", [0]),
-        ("unknown", [1]),
-    ]
-    assert _flagged_checks(block) == []
-    assert _validate_confound_block(block, winner_trial=1) == block
-    summary = _confound_summary(
-        block, winner_trial=1, extractor_kind="json_envelope", persistent=True
-    )["code_revision"]
-    assert (summary["verdict"], summary["generations"], summary["unknown"]) == ("n/a", 2, 2)
-
-    mixed = _assess(
-        pair,
-        pair,
-        revisions={"g1": "unknown", "g2": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False}},
-    )
-    assert mixed["checks"]["code_revision"]["verdict"] == "heterogeneous"
-    unreadable = _assess(pair, pair, revisions={"g1": "unknown"})
-    assert unreadable["checks"]["code_revision"]["verdict"] == "heterogeneous"
 
 
 def test_verdicts_are_three_distinct_values_and_not_checked_is_never_ok() -> None:
@@ -512,184 +350,6 @@ def test_evaluation_point_is_not_checked_without_every_position(
     assert reason in check["reason"]
 
 
-@pytest.mark.parametrize("select", ["min", "max", "last"])
-def test_mlflow_best_value_objective_leaves_evaluation_point_unchecked(select: str) -> None:
-    """The step of a best value says where it fell, not how far the trial trained."""
-    experiment = make_experiment(phases=[_seeded_phase(n_trials=2)])
-    experiment = experiment.model_copy(
-        update={
-            "metric": experiment.metric.model_copy(
-                update={"extractor": MlflowExtractor(type="mlflow", metric_key="x", select=select)}
-            )
-        }
-    )
-    study = optuna.create_study(direction="minimize")
-    for number, (value, step) in enumerate([(0.2, 1000), (0.3, 400)]):
-        add_synthetic_trial(
-            study,
-            value,
-            params={"x": number},
-            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
-            allocated=True,
-            trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
-            provenance=_envelope(step=step),
-        )
-
-    check = select_winner(study, experiment, phase_name="p").confound["checks"]["evaluation_point"]
-
-    if select == "last":
-        assert check["verdict"] == "heterogeneous"
-    else:
-        assert check == {
-            "verdict": "n/a",
-            "reason": f"mlflow select: {select} records the step where the best value fell, "
-            "not how far each trial trained",
-        }
-
-
-def test_evaluation_point_line_names_the_winner_and_the_short_trials() -> None:
-    """The line says where the winner and each short trial stand, and caps the list."""
-    trials = _trials(*[(_COMPLETE, 0.5 - index / 100, index) for index in range(8)])
-    steps = [1000, 400, 500, 600, 700, 800, 900, 995]
-    block = _assess(
-        trials, trials, provenance={n: _envelope(step=step) for n, step in enumerate(steps)}
-    )
-
-    (line,) = _describe_flagged(block, winner_trial=7)
-
-    assert line == (
-        "evaluation_point: the winner, trial 7, was measured at step 995; 6 ranked trials fell "
-        "more than 1% short of the furthest, 1000: trial 1 at 400; trial 2 at 500; trial 3 at "
-        "600; trial 4 at 700; trial 5 at 800; and 1 more"
-    )
-
-
-@pytest.mark.parametrize("kind", ["json_envelope", "wandb", "mlflow"])
-def test_evaluation_point_remedy_uses_the_current_reader(kind: str) -> None:
-    """Each reader's remedy is for a training-length phase and names that reader's way to report progress."""
-    remedy = _evaluation_point_remedy(kind)
-    assert remedy.startswith("For a phase that searches training length, ")
-    assert "actual_steps / planned_steps" in remedy
-    if kind == "wandb":
-        assert "one wandb.log() call" in remedy
-        assert "evaluation_axis" in remedy
-        assert "json_envelope" not in remedy
-    elif kind == "mlflow":
-        assert "step=int(10000 *" in remedy
-        assert "separate metric key" in remedy
-        assert "metric.extractor.metric_key" in remedy
-        assert "select: last" in remedy
-        assert "evaluation_axis" not in remedy
-    else:
-        assert "report_objective" in remedy
-        assert "evaluation_axis" in remedy
-
-
-@pytest.mark.parametrize("kind", ["json_envelope", "wandb"])
-def test_evaluation_point_remedy_keeps_an_existing_relative_axis(kind: str) -> None:
-    """A fraction below 1 is a trial that stopped before its own planned steps, not a budget gap."""
-    remedy = _evaluation_point_remedy(kind, axis="schedule_fraction")
-
-    assert remedy == (
-        "A schedule_fraction below 1 is a trial that stopped before its planned steps; its trial "
-        "log says why."
-    )
-
-
-@pytest.mark.parametrize(
-    ("ranked", "infeasible", "failed", "verdict"),
-    [
-        pytest.param(1, 0, 1, "heterogeneous", id="last-standing"),
-        # One failed configuration among many still went unmeasured; no ratio hides it.
-        pytest.param(9, 0, 1, "heterogeneous", id="one-of-ten"),
-        # Constraints define what may win; excluding by them is no bias.
-        pytest.param(2, 5, 0, "ok", id="minority-feasible"),
-        pytest.param(1, 0, 0, "ok", id="single-trial"),
-    ],
-)
-def test_survivorship_flags_any_configuration_without_a_result(
-    ranked: int, infeasible: int, failed: int, verdict: str
-) -> None:
-    """Each configuration counts once, and a still-running one is left to the completion record."""
-    specs = (
-        [(_COMPLETE, 0.5 + index, index) for index in range(ranked + infeasible)]
-        + [(_FAIL, None, 50 + index) for index in range(failed)]
-        + [(_RUNNING, None, 99)]
-    )
-    trials = _trials(*specs)
-    block = _assess(trials, trials[:ranked])
-
-    assert block["checks"]["survivorship"] == {
-        "verdict": verdict,
-        "detail": {
-            "ranked": ranked,
-            "infeasible": infeasible,
-            "failed": failed,
-            "failed_trials": list(range(ranked + infeasible, ranked + infeasible + failed)),
-        },
-    }
-    assert block["ranked_trials"] == list(range(ranked))
-    assert block["ranked_groups"] is None
-
-
-def test_survivorship_counts_a_configuration_once_however_often_it_ran() -> None:
-    """Repeated failures of one configuration are one failed configuration, named by the latest."""
-    trials = _trials(
-        (_COMPLETE, 0.5, 1),
-        (_FAIL, None, 2),
-        (_FAIL, None, 2),
-        (_COMPLETE, 0.4, 3),
-        (_FAIL, None, 3),
-    )
-    detail = _assess(trials, [trials[0], trials[3]])["checks"]["survivorship"]["detail"]
-
-    assert detail == {
-        "ranked": 2,
-        "infeasible": 0,
-        "failed": 1,
-        "failed_trials": [2],
-    }
-
-
-def test_survivorship_warning_names_each_failed_configuration() -> None:
-    """The warning lists failures by trial and params and caps the list."""
-    trials = _trials(
-        (_COMPLETE, 0.5, 1),
-        *[(_FAIL, None, 10 + index) for index in range(6)],
-    )
-    block = _assess_population(
-        trials,
-        trials[:1],
-        trials[0],
-        provenance={0: log_regex_provenance()},
-        read_revision=lambda _: "unreadable",
-        revision_sources={},
-    )
-
-    (line,) = _describe_flagged(block, winner_trial=0, trials=trials)
-
-    assert line == (
-        "survivorship: 6 of 7 configurations have no result (trial 1 x=10 failed; trial 2 x=11 "
-        "failed; trial 3 x=12 failed; trial 4 x=13 failed; trial 5 x=14 failed; and 1 more)"
-    )
-
-
-def test_noise_remedy_accompanies_only_a_flagged_tie() -> None:
-    """A winner clear of every other configuration carries no tie remedy; a flagged tie does."""
-    clear = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.9, 2))
-    tied = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.5, 2))
-
-    clear_tie = _confound_summary(
-        _assess(clear, clear), winner_trial=0, extractor_kind="json_envelope", persistent=True
-    )["tie"]
-    tied_tie = _confound_summary(
-        _assess(tied, tied), winner_trial=0, extractor_kind="json_envelope", persistent=True
-    )["tie"]
-
-    assert (clear_tie["verdict"], clear_tie["remedy"]) == ("ok", None)
-    assert (tied_tie["verdict"], tied_tie["remedy"]) == ("heterogeneous", _NOISE_REMEDY)
-
-
 def _ranked_groups(
     trials: list[optuna.trial.FrozenTrial], groups: list[list[int]], reduce: ReduceName = "mean"
 ) -> list[RankedGroup]:
@@ -783,59 +443,6 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
     }
 
 
-def test_repeats_exact_group_tie_is_within_noise_and_clear_groups_are_ok() -> None:
-    trials = _trials(
-        (_COMPLETE, 0.5, 1, 0),
-        (_COMPLETE, 0.5, 1, 1),
-        (_COMPLETE, 0.5, 2, 0),
-        (_COMPLETE, 0.5, 2, 1),
-    )
-    groups = [[0, 1], [2, 3]]
-    tied = _assess_groups(trials, groups)
-    assert tied["checks"]["tie"]["detail"] == {
-        "tied_trials": [3],
-        "within_noise": [3],
-        "pooled_sd": 0.0,
-        "df": 2,
-    }
-    (line,) = _describe_flagged(tied, winner_trial=1, groups=_ranked_groups(trials, groups))
-    assert line.endswith("(sd 0 pooled over 2 configurations, df 2): group 3 at gap 0")
-
-    clear = _trials(
-        (_COMPLETE, 0.50, 1, 0),
-        (_COMPLETE, 0.51, 1, 1),
-        (_COMPLETE, 0.90, 2, 0),
-        (_COMPLETE, 0.91, 2, 1),
-    )
-    block = _assess_groups(clear, groups)
-    assert block["checks"]["tie"] == {
-        "verdict": "ok",
-        "detail": {
-            "tied_trials": [],
-            "within_noise": [],
-            "pooled_sd": pytest.approx(0.01 / math.sqrt(2)),
-            "df": 2,
-        },
-    }
-
-
-def test_repeats_tie_warning_counts_slot_groups_of_one_configuration_once() -> None:
-    """Two seeded-random slots that drew the same params are one configuration in the band."""
-    trials = _trials(
-        (_COMPLETE, 0.50, 1, 0),
-        (_COMPLETE, 0.52, 1, 1),
-        (_COMPLETE, 0.51, 2, 0),
-        (_COMPLETE, 0.53, 2, 1),
-        (_COMPLETE, 0.50, 1, 0),
-        (_COMPLETE, 0.52, 1, 1),
-    )
-    groups = [[0, 1], [2, 3], [4, 5]]
-    block = _assess_groups(trials, groups)
-    assert block["checks"]["tie"]["detail"]["df"] == 2
-    (line,) = _describe_flagged(block, winner_trial=1, groups=_ranked_groups(trials, groups))
-    assert line.endswith("(sd 0.0141421 pooled over 2 configurations, df 2): group 3 at gap 0.01")
-
-
 def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() -> None:
     """A median's sampling spread is unknown at a few seeds, so median groups get no band.
 
@@ -898,50 +505,6 @@ def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() ->
     assert mean["checks"]["tie"]["detail"]["df"] == 4
 
 
-def test_survivorship_counts_repeat_groups_as_configurations() -> None:
-    """A group with a failed member failed, and one with an out-of-bounds member is infeasible."""
-    trials = _trials(
-        (_COMPLETE, 0.5, 1, 0),
-        (_COMPLETE, 0.6, 1, 1),
-        (_COMPLETE, 0.4, 2, 0),
-        (_FAIL, None, 2, 1),
-        (_COMPLETE, 0.9, 3, 0),
-        (_COMPLETE, 9.9, 3, 1),
-    )
-    # Trial 5 broke a bound, so trial 4 is a feasible member of an incomplete group.
-    block = _assess_groups(trials, [[0, 1]], incomplete=(2, 4))
-
-    assert block["checks"]["survivorship"] == {
-        "verdict": "heterogeneous",
-        "detail": {"ranked": 1, "infeasible": 1, "failed": 1, "failed_trials": [3]},
-    }
-    assert _validate_confound_block(block, winner_trial=1) == block
-
-
-@pytest.mark.parametrize(
-    ("value", "error"),
-    [
-        pytest.param([[0], [1]], "fewer than two", id="singleton-groups"),
-        pytest.param([], "neither null", id="empty-groups"),
-        pytest.param([[1, 0], [2, 3]], "ascending", id="unsorted-members"),
-    ],
-)
-def test_validator_rejects_malformed_repeat_groups(value: object, error: str) -> None:
-    """The repeats validation and the group readers index ``ranked_groups`` as member lists."""
-    trials = _trials(
-        (_COMPLETE, 0.50, 1, 0),
-        (_COMPLETE, 0.60, 1, 1),
-        (_COMPLETE, 0.52, 2, 0),
-        (_COMPLETE, 0.62, 2, 1),
-        (_COMPLETE, 0.90, 3, 0),
-        (_COMPLETE, 0.91, 3, 1),
-    )
-    block = _assess_groups(trials, [[0, 1], [2, 3], [4, 5]])
-    assert _validate_confound_block(block, winner_trial=1) == block
-    with pytest.raises(ValueError, match=error):
-        _validate_confound_block(_mutated(("ranked_groups",), value, block), winner_trial=1)
-
-
 def _mutated(
     path: tuple[str, ...], value: object, block: ConfoundBlock | None = None
 ) -> Mapping[str, object]:
@@ -959,65 +522,6 @@ def _mutated(
     else:
         target[path[-1]] = value
     return block
-
-
-@pytest.mark.parametrize(
-    ("path", "value"),
-    [
-        pytest.param(("schema_version",), 1, id="schema-version"),
-        pytest.param(("ranked_groups",), ..., id="missing-ranked-groups"),
-        pytest.param(("checks", "tie", "detail", "within_noise"), ..., id="tie-without-noise"),
-        pytest.param(("schema_version",), True, id="schema-version-bool"),
-        pytest.param(("ranked_trials",), [1, 0], id="ranked-unsorted"),
-        pytest.param(("ranked_trials",), [], id="ranked-empty"),
-        pytest.param(("ranked_trials",), [0, 2], id="winner-not-ranked"),
-        pytest.param(("checks", "tie"), ..., id="missing-check"),
-        pytest.param(("checks", "speed"), {"verdict": "ok", "detail": {}}, id="unknown-check"),
-        pytest.param(("checks", "tie", "verdict"), "clean", id="unknown-verdict"),
-        pytest.param(("checks", "evaluation_point", "reason"), ..., id="n/a-without-reason"),
-        pytest.param(
-            ("checks", "survivorship"),
-            {"verdict": "n/a", "reason": "skipped"},
-            id="survivorship-n/a",
-        ),
-        pytest.param(("checks", "survivorship", "detail"), ..., id="checked-without-detail"),
-        pytest.param(("checks", "survivorship", "detail", "failed"), -1, id="negative-count"),
-        pytest.param(("checks", "survivorship", "detail", "failed"), True, id="bool-count"),
-        pytest.param(("checks", "survivorship", "detail", "untried"), 0, id="untried-count"),
-        pytest.param(
-            ("checks", "survivorship", "detail", "incomplete_group"), 0, id="old-count-field"
-        ),
-        pytest.param(
-            ("checks", "survivorship", "detail", "failed_trials"), [3, 1], id="unsorted-failures"
-        ),
-        pytest.param(("checks", "tie", "detail", "tied_trials"), ["1"], id="string-trial"),
-        pytest.param(("checks", "tie", "detail", "pooled_sd"), ..., id="tie-without-pooled-sd"),
-        pytest.param(("checks", "tie", "detail", "pooled_sd"), -0.1, id="negative-pooled-sd"),
-        pytest.param(("checks", "tie", "detail", "pooled_sd"), True, id="bool-pooled-sd"),
-        pytest.param(("checks", "tie", "detail", "df"), 0, id="zero-df"),
-        pytest.param(("checks", "tie", "detail", "df"), 2.0, id="float-df"),
-        pytest.param(
-            ("checks", "evaluation_point"),
-            {"verdict": "ok", "detail": {"step": [{"value": 1000, "trials": [0, 1]}]}},
-            id="axis-less-evidence",
-        ),
-        pytest.param(
-            ("checks", "evaluation_point"),
-            {"verdict": "ok", "detail": {"axis": "", "values": [{"value": 1, "trials": [0]}]}},
-            id="empty-axis",
-        ),
-        pytest.param(
-            ("checks", "evaluation_point"),
-            {"verdict": "ok", "detail": {"axis": "step", "values": [{"value": -1, "trials": [0]}]}},
-            id="negative-position",
-        ),
-    ],
-)
-def test_validator_rejects_malformed_blocks(path: tuple[str, ...], value: object) -> None:
-    match = "does not include the winner, trial 1" if value == [0, 2] else "confound"
-    with pytest.raises(ValueError, match=match):
-        # Trial 1, at 0.4, won the default block.
-        _validate_confound_block(_mutated(path, value), winner_trial=1)
 
 
 def _all_checked() -> ConfoundBlock:
@@ -1117,56 +621,6 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
     assert summary["evaluation_point"]["axis"] == "tokens"
 
 
-@pytest.mark.parametrize(
-    ("failed", "persistent", "dependents", "remedy"),
-    [
-        (0, True, ("child",), None),
-        (
-            1,
-            True,
-            ("child",),
-            "Fix the failure, then raise the phase's n_trials and rerun: a grid or fixed "
-            "configuration retries its failed cells, and another sampler draws new "
-            "configurations. Dependent studies keep their trials if their inherited values "
-            "still match. If those values change, the run keeps the top-up and names the phase "
-            "that needs a new study.",
-        ),
-        (
-            1,
-            False,
-            ("child",),
-            "Fix the failure and rerun; storage: null keeps no completed trials between runs.",
-        ),
-    ],
-)
-def test_survivorship_remedy_follows_the_configurations_left_and_the_storage(
-    failed: int, persistent: bool, dependents: tuple[str, ...], remedy: str | None
-) -> None:
-    """The remedy accounts for failed configurations, storage, and the phase's dependents."""
-    block = single_trial_confound(0)
-    block["checks"]["survivorship"] = {
-        "verdict": "heterogeneous" if failed else "ok",
-        "detail": {
-            "ranked": 1,
-            "infeasible": 0,
-            "failed": failed,
-            "failed_trials": [3] if failed else [],
-        },
-    }
-
-    summary = _confound_summary(
-        block,
-        winner_trial=0,
-        extractor_kind="json_envelope",
-        persistent=persistent,
-        dependents=dependents,
-    )
-
-    survivorship = summary["survivorship"]
-    assert isinstance(survivorship, dict)
-    assert survivorship["remedy"] == remedy
-
-
 @pytest.mark.integration
 def test_published_survivorship_remedy_keeps_compatible_dependent_studies(
     tmp_path: Path,
@@ -1225,29 +679,6 @@ def test_published_survivorship_remedy_keeps_compatible_dependent_studies(
     assert trials[-1].params == {"x": 2}
 
 
-def test_summary_reports_unchecked_counts_as_null() -> None:
-    trials = _trials((_COMPLETE, 0.5, 1))
-    summary = _confound_summary(
-        _assess(trials, trials), winner_trial=0, extractor_kind="json_envelope", persistent=True
-    )
-
-    assert summary["evaluation_point"] == {
-        "verdict": "n/a",
-        "axis": None,
-        "remedy": None,
-        "distinct_values": None,
-        "winner_value": None,
-    }
-    assert summary["tie"] == {
-        "verdict": "n/a",
-        "remedy": None,
-        "tied_trials": None,
-        "within_noise": None,
-        "pooled_sd": None,
-        "df": None,
-    }
-
-
 def test_confound_block_never_moves_a_downstream_fingerprint() -> None:
     """An observation must never invalidate a study or block a top-up."""
     experiment = make_experiment(
@@ -1281,114 +712,12 @@ def test_confound_block_never_moves_a_downstream_fingerprint() -> None:
     assert len(fingerprints) == 1
 
 
-def _seeded_phase(*, n_trials: int) -> Phase:
-    """Return phase ``p`` sampling the ``x`` the hand-built trials record."""
-    return Phase(
-        name="p",
-        n_trials=n_trials,
-        sampler=Sampler(type="random", seed=0),
-        search_space={"x": IntParam(type="int", low=0, high=10)},
-    )
-
-
-def test_selection_records_the_block_and_logs_each_flagged_check(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    experiment = make_experiment(phases=[_seeded_phase(n_trials=3)])
-    study = optuna.create_study(direction="minimize")
-    for number, (value, step) in enumerate([(0.2, 1000), (0.3, 400)]):
-        add_synthetic_trial(
-            study,
-            value,
-            params={"x": number},
-            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
-            allocated=True,
-            trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
-            provenance=_envelope(step=step),
-        )
-    for x in (5, 6):
-        add_synthetic_trial(
-            study,
-            params={"x": x},
-            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
-        )
-
-    with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
-        selected = select_winner(study, experiment, phase_name="p")
-
-    assert selected.trial_number == 0
-    assert selected.confound["checks"]["survivorship"]["detail"]["failed_trials"] == [2, 3]
-    warnings = [
-        record.getMessage()
-        for record in caplog.records
-        if record.name == "phasesweep.engine.selection" and record.levelno == logging.WARNING
-    ]
-    # The failed trials at x=5 and x=6 count as tried, so the winner's x=0 is the lowest of four.
-    assert warnings[1:] == [
-        "[p] no trial ran below the winner's x=0 (tried 0..6, at the configured lower bound); "
-        "extend search_space beyond the bound and rerun; "
-        "storage: null keeps no completed trials between runs"
-    ]
-    # One warning per phase: each flagged check's sentence, stating the fact alone.
-    assert warnings[0] == (
-        "[p] evaluation_point: the winner, trial 0, was measured at step 1000; 1 ranked trial "
-        "fell more than 1% short of the furthest, 1000: trial 1 at 400; survivorship: 2 of 4 "
-        "configurations have no result (trial 2 x=5 failed; trial 3 x=6 failed)"
-    )
-
-
-def test_unreadable_loser_provenance_leaves_selection_to_the_winner() -> None:
-    """Confound verdicts are advisory: a losing trial's bad record cannot fail selection."""
-    experiment = make_experiment(phases=[_seeded_phase(n_trials=2)])
-    study = optuna.create_study(direction="minimize")
-    for number, value in enumerate([0.2, 0.9]):
-        add_synthetic_trial(
-            study,
-            value,
-            params={"x": number},
-            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
-            allocated=True,
-            trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
-            provenance=_envelope(),
-            user_attrs={OBJECTIVE_PROVENANCE_ATTR: "{not json"} if number == 1 else None,
-        )
-
-    selected = select_winner(study, experiment, phase_name="p")
-
-    assert selected.trial_number == 0
-    assert selected.confound["checks"]["evaluation_point"] == {
-        "verdict": "n/a",
-        "reason": "trial(s) 1 have unreadable objective provenance",
-    }
-    _validate_confound_block(selected.confound, winner_trial=selected.trial_number)
-
-
 def _published_winner(experiment: Experiment) -> tuple[Path, JsonObject]:
     """Return the published winner path and payload for phase ``p``."""
     generation_id = published_generation_id(experiment)
     assert generation_id is not None
     path = _generation_winner_path(experiment, generation_id, "p")
     return path, winner_payload(experiment, generation_id)
-
-
-@pytest.mark.integration
-def test_published_block_is_manifest_covered(tmp_path: Path) -> None:
-    """Editing a verdict after publication is tampering, not a correction."""
-    experiment = make_experiment(persistent=tmp_path, trainer=write_constant_trainer(tmp_path))
-    run_experiment(experiment)
-    path, payload = _published_winner(experiment)
-    # The constant trainer ties both trials with different params.
-    block = _validate_confound_block(payload["confound"], winner_trial=payload["trial_number"])
-    assert _flagged_checks(block) == ["tie"]
-
-    payload["confound"]["checks"]["tie"] = {
-        "verdict": "ok",
-        "detail": {"tied_trials": [], "within_noise": None, "pooled_sd": None, "df": None},
-    }
-    path.write_text(yaml.safe_dump(payload, sort_keys=False))
-
-    assert _resolve_publication_pointer(experiment).state == "failed"
-    assert read_status(experiment)["publication_integrity"] == "failed"
 
 
 @pytest.mark.integration

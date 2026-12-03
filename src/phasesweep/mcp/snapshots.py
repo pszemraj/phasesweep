@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Iterable, Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -14,7 +14,6 @@ from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.confound import ConfoundCheck, ConfoundVerdict
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
 from phasesweep.engine.ledger import validate_ledger
-from phasesweep.engine.optuna import _published_phase_trial_refs
 from phasesweep.engine.paths import _generation_record_path
 from phasesweep.engine.read import (
     CostAdvisoryStatus,
@@ -22,9 +21,9 @@ from phasesweep.engine.read import (
     EngineStatus,
     PhaseWinnerView,
     ResultContext,
+    _read_status,
     phase_winner_view,
     read_result,
-    read_status,
 )
 from phasesweep.engine.state import (
     TRIAL_STATE_NAMES,
@@ -514,10 +513,11 @@ def capture_result_snapshot(
             )
     ledger = validate_ledger(experiment)
     if engine_winners is not None:
-        status = read_status(
+        status, _, _, _, captured = _read_status(
             experiment,
             generation_id=generation_id,
             trial_generation_id=trial_generation_id,
+            comparison_experiment=None,
             ledger=ledger,
         )
         # The engine's winners count even where the generation holds no winner file.
@@ -526,10 +526,11 @@ def capture_result_snapshot(
         winner_views = [
             phase_winner_view(
                 experiment,
-                replace(winner, effective_overrides={}),
+                winner,
                 phase_name,
                 config_matches=True,
                 ledger=ledger,
+                captured=captured,
             )
             for phase_name, winner in engine_winners.items()
         ]
@@ -568,7 +569,14 @@ def mark_result_snapshot_published(
         raise RuntimeError("prepared result snapshot represents a different generation")
     if not status.summary_present:
         raise RuntimeError("prepared result snapshot has no generation summary")
-    published_phases = set(_published_phase_trial_refs(published_summary))
+    phases = published_summary.get("phases", ())
+    if not isinstance(phases, Iterable):
+        raise TypeError("the summary's phases are not iterable")
+    published_phases = {
+        item["name"]
+        for item in phases
+        if isinstance(item, Mapping) and isinstance(item.get("name"), str)
+    }
     for phase in status.phases:
         # Rebind selected phases to the committed summary; retain carried-phase availability.
         if phase.phase not in published_phases:

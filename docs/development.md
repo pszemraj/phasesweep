@@ -108,15 +108,15 @@ An autouse fixture, `guard_runner_signals` in `tests/conftest.py`, fails any tes
 
 GitHub Actions runs one Linux job on pull requests: Ruff linting, Ruff format checking, mypy, the module-size check, and the contract tests (`pytest -m "contract and not live"`, which also collects the whole suite), with the tests importing from `src/` and no package build. That test step runs on one Python version and stays within about 20 seconds; the full suite stays local to control CI cost. Live tests are opt-in.
 
-The supported Optuna range is `>=4.6,<4.10`. PhaseSweep's local storage and read-only inspection behavior depends on that range, and the position-seeded TPE and CMA-ES samplers override private Optuna names that `tests/test_draw_positions.py::test_the_optuna_internals_the_position_samplers_build_on_exist` pins; do not widen it without targeted validation.
+The supported Optuna range is `>=4.6,<4.10`. PhaseSweep relies on its local storage and sampler internals for read-only inspection and position-seeded draws. `tests/test_draw_positions.py::test_model_samplers_resume_exactly_as_an_uninterrupted_run` exercises TPE and CMA-ES after reopening the study. Validate those behaviors before widening the range.
 
 The W&B reader supports `>=0.28,<0.29`. Tests exercise that SDK's summary decoding and error behavior with controlled responses, plus supervised worker fixtures for deadlines, cleanup faults, and recovery; only the live W&B round trip reaches the service. Input tests use the real Hydra 1.3 parser and entrypoint; rendering itself has no Hydra runtime dependency.
 
 ### Shared test setup
 
-Use `tests/conftest.py` for isolation fixtures, model builders and trial records; `tests/experiments.py` for dictionary-based YAML configuration; `tests/ledger_fixtures.py` for golden publications and journal mutations; `tests/mcp_helpers.py` and `tests/recovery_helpers.py` for MCP and recovery setup; `tests/error_routing_helpers.py` for the case record and assertions the two routing contract modules share; and `tests/tracking_helpers.py` for shared tracking fakes and experiment setup. Import shared setup from these support modules rather than another test module. Keep assertions and scenario-specific malformed input or trainer programs with their tests. Helpers that other modules import have public names.
+Use `tests/conftest.py` for isolation fixtures, model builders and trial records; `tests/experiments.py` for dictionary-based YAML configuration; `tests/ledger_fixtures.py` for golden publications and journal mutations; `tests/mcp_helpers.py` and `tests/recovery_helpers.py` for MCP and recovery setup; and `tests/tracking_helpers.py` for shared tracking fakes and experiment setup. Import shared setup from these support modules rather than another test module. Keep assertions and scenario-specific malformed input or trainer programs with their tests. Helpers that other modules import have public names.
 
-When many cases of a module read the same published sweep, build it once in a module-scoped fixture (once per xdist worker) instead of once per case: run the build inside `isolated_module_build` from `tests/conftest.py`, which gives it the homes, lock directory, GPU inventory and signal state the autouse fixtures give each test, and serve it inside `readonly_tree` from `tests/ledger_fixtures.py`, which fails the first test that adds, removes, rewrites or re-modes anything below it. A case that damages or edits the publication builds its own. `readonly_repeats_publication` in `tests/test_repeats_runtime.py` shares the tree itself; `published_run` in `tests/test_mcp_read_tools.py` shares the tree and gives each test a private copy of the run's MCP state, which those tests rewrite.
+When many cases of a module read the same published sweep, build it once in a module-scoped fixture (once per xdist worker) instead of once per case: run the build inside `isolated_module_build` from `tests/conftest.py`, which gives it the homes, lock directory, GPU inventory and signal state the autouse fixtures give each test, and serve it inside `readonly_tree` from `tests/ledger_fixtures.py`, which fails the first test that adds, removes, rewrites or re-modes anything below it. A case that damages or edits the publication builds its own. `published_run` in `tests/test_mcp_read_tools.py` shares the tree and gives each test a private copy of the run's MCP state, which those tests rewrite.
 
 For a persisted format change, follow the [ledger fixture regeneration procedure](../tests/fixtures/ledgers/README.md#regeneration).
 
@@ -224,9 +224,9 @@ flowchart TD
 
 ## Test map
 
-The [durability invariants](invariants.md) identify the code and tests for storage, publication, process supervision, recovery, reruns, and result reuse. For other changes, start with these suites.
+The [durability invariants](invariants.md) identify the implementation and primary test for each storage, publication, process supervision, recovery, rerun and result reuse rule.
 
-- `tests/test_e2e.py`: complete experiment and `--from-phase` replay.
+- `tests/test_e2e.py` covers a complete experiment and `--from-phase` replay. `tests/test_engine_read.py` covers inspection against a real journal, and `tests/test_publication_transaction.py` covers publication across failed writes, restart and configuration changes.
 - `tests/test_config.py`, `tests/test_param_validation.py`, and `tests/test_overrides.py`: Experiment validation, composition, parameter domains, and retained input boundaries.
 - `tests/test_run_overrides.py`: shared `--set` key syntax, created-key notes, derived-config validation and study inspection with overrides.
 - `tests/test_config_reference.py` and `tests/test_explain.py`: the configuration reference against the schema, its parser's shared blocks and section rules, and `phasesweep explain`.

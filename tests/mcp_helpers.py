@@ -17,13 +17,14 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Required, TypedDict, Unpack
 
+import optuna
 import pytest
 import yaml
 
 import phasesweep.engine.ledger as engine_ledger
-import phasesweep.engine.optuna as engine_optuna
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
+from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.paths import _generation_summary_path
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import runner as mcp_runner
@@ -50,27 +51,28 @@ def fail_prepared_snapshot_reads(monkeypatch: pytest.MonkeyPatch, generation_id:
     :param str generation_id: Generation whose prepared result cannot read storage.
     :return list[None]: One entry for each capture that encountered the failure.
     """
-    original_stats = engine_ledger.read_trial_stats
+    original_capture = engine_ledger.read_every_phase_study
     capture_reads: list[None] = []
 
     def transient_capture_failure(
         ledger: engine_ledger.ValidatedLedger,
-        published_trials: Mapping[str, engine_optuna._TrialRef | None],
-        study_names: Mapping[str, str],
-    ) -> dict[str, engine_optuna._PhaseTrialStats]:
+        phase_names: Iterable[str],
+        *,
+        failures: dict[str, Exception] | None = None,
+    ) -> dict[str, list[optuna.Study]]:
         if _generation_summary_path(ledger.experiment, generation_id).is_file():
             capture_reads.append(None)
 
             def locked_read(*_args: object, **_kwargs: object) -> None:
-                raise OSError("journal storage is locked")
+                raise StudyStorageUnavailableError("journal storage is locked")
 
             with monkeypatch.context() as capture_patch:
                 capture_patch.setattr(engine_ledger, "_journal_snapshot", locked_read)
-                return original_stats(ledger, published_trials, study_names)
+                return original_capture(ledger, phase_names, failures=failures)
 
-        return original_stats(ledger, published_trials, study_names)
+        return original_capture(ledger, phase_names, failures=failures)
 
-    monkeypatch.setattr("phasesweep.engine.read.read_trial_stats", transient_capture_failure)
+    monkeypatch.setattr("phasesweep.engine.read.read_every_phase_study", transient_capture_failure)
     return capture_reads
 
 

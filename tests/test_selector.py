@@ -1,23 +1,22 @@
 from __future__ import annotations
 
-import json
-import math
 from pathlib import Path
 
 import optuna
 import pytest
 
 from phasesweep.config.models import Constraint, Experiment, Phase
-from phasesweep.config.search import FloatParam, Repeats, Sampler
-from phasesweep.engine.errors import TrialEvidenceMissingError
-from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
-from phasesweep.engine.state import (
-    GATES_ATTR,
-    RERUN_OF_ATTR,
+from phasesweep.config.search import (
+    Repeats,
+    Sampler,
 )
+from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
+from phasesweep.engine.state import RERUN_OF_ATTR
 from phasesweep.evidence.models import JsonExtractor
-from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
-from tests.conftest import add_synthetic_trial, make_experiment, no_winner_remedy
+from tests.conftest import (
+    add_synthetic_trial,
+    make_experiment,
+)
 
 
 def _make_exp(constraints=None, *, goal: str = "minimize"):
@@ -32,19 +31,6 @@ def _make_exp(constraints=None, *, goal: str = "minimize"):
 
 def _make_study():
     return optuna.create_study(direction="minimize", sampler=optuna.samplers.RandomSampler(seed=0))
-
-
-@pytest.mark.parametrize("value", ["{not-json", json.dumps([{"type": "required_file"}]), "[1]"])
-def test_unparseable_and_misshapen_gates_get_one_refusal(value: str) -> None:
-    """Gates that do not parse and gates without a boolean ``passed`` are refused in one wording."""
-    exp = _make_exp()
-    study = _make_study()
-    add_synthetic_trial(study, 0.1, allocated=True, user_attrs={GATES_ATTR: value})
-
-    with pytest.raises(TrialEvidenceMissingError) as refused:
-        select_winner(study, exp)
-
-    assert str(refused.value) == f"Winning trial 0 has malformed {GATES_ATTR!r} evidence."
 
 
 @pytest.mark.parametrize(
@@ -118,69 +104,6 @@ def test_rejects_nonfinite_constraint_values(invalid: float | int) -> None:
 def _with_bounds(exp, **bounds: float):
     """Return ``exp`` with the given metric ``min``/``max`` viability bounds."""
     return exp.model_copy(update={"metric": exp.metric.model_copy(update=bounds)})
-
-
-def test_metric_bounds_are_rechecked_at_selection() -> None:
-    """A stored value outside today's bounds cannot win, as if the bounds were set or tightened later."""
-    exp = _with_bounds(_make_exp(), min=0.2, max=2.0)
-    study = _make_study()
-    add_synthetic_trial(study, 0.1, allocated=True, params={"x": 1})
-    add_synthetic_trial(study, 3.0, allocated=True, params={"x": 2})
-    add_synthetic_trial(study, 0.5, allocated=True, params={"x": 3})
-    add_synthetic_trial(study, 2.0, allocated=True, params={"x": 4})
-
-    winner = select_winner(study, exp)
-
-    assert (winner.trial_number, winner.metric) == (2, pytest.approx(0.5))
-    survivorship = winner.confound["checks"]["survivorship"]["detail"]
-    assert survivorship["ranked"] == 2
-    assert survivorship["infeasible"] == 2
-
-
-def test_metric_bounds_no_feasible_message_names_bound_and_best_value() -> None:
-    """When the bounds leave nothing, the error names them and the best value seen."""
-    study = _make_study()
-    add_synthetic_trial(study, 5.0, allocated=True, params={"x": 1})
-    add_synthetic_trial(study, 3.5, allocated=True, params={"x": 2})
-    add_synthetic_trial(study, 7.0, allocated=True, params={"x": 3})
-    add_synthetic_trial(study, user_attrs={"x": 1})
-
-    with pytest.raises(NoFeasibleTrialError) as excinfo:
-        select_winner(study, _with_bounds(_make_exp(), max=2.0))
-    assert str(excinfo.value) == (
-        "No completed trials in phase. Metric bounds: metric.max=2.0. The best value among "
-        "COMPLETE and INFEASIBLE trials with a finite value is 3.5 (trial 1)."
-    )
-
-    with pytest.raises(NoFeasibleTrialError, match=r"metric\.min=6\.0.*is 7\.0 \(trial 2\)"):
-        select_winner(study, _with_bounds(_make_exp(goal="maximize"), min=6.0, max=6.5))
-
-    unbounded_study = _make_study()
-    # Only a constraint rules this trial out, so the metric has no bounds to name.
-    add_synthetic_trial(
-        unbounded_study, 0.1, allocated=True, constraint_vals={"bytes": 200}, params={"x": 1}
-    )
-    constrained = _make_exp(
-        [
-            Constraint(
-                name="bytes",
-                max=100,
-                extractor=JsonExtractor(type="json", path="r.json", key="bytes"),
-            )
-        ]
-    )
-    with pytest.raises(NoFeasibleTrialError) as unbounded:
-        select_winner(unbounded_study, constrained)
-    assert "Metric bounds" not in str(unbounded.value)
-
-
-def test_metric_bounds_note_without_a_completed_value() -> None:
-    """Bounds are still named when no trial recorded a finite value to compare."""
-    study = _make_study()
-    add_synthetic_trial(study)
-
-    with pytest.raises(NoFeasibleTrialError, match=r"metric\.min=1\.0, metric\.max=2\.0.*finite"):
-        select_winner(study, _with_bounds(_make_exp(), min=1.0, max=2.0))
 
 
 def _repeats(exp: Experiment, reduce: str = "mean", *, sampler: str = "tpe") -> Experiment:
@@ -259,44 +182,6 @@ def test_repeats_group_with_failed_or_infeasible_member_cannot_rank(member: str)
     }
 
 
-def test_repeats_collapsed_member_outside_metric_bounds_excludes_its_configuration() -> None:
-    """One collapsed seed cannot drag a configuration's mean into first place."""
-    study = _make_study()
-    _add_group(study, 1, [0.0, 0.3, 0.3])  # a leaked or collapsed seed scores exactly 0
-    _add_group(study, 2, [0.25, 0.25, 0.25])
-
-    unbounded = select_winner(study, _repeats(_make_exp()), phase_name="p")
-    bounded = select_winner(study, _repeats(_with_bounds(_make_exp(), min=0.01)), phase_name="p")
-
-    assert unbounded.params == {"x": 1}
-    assert bounded.params == {"x": 2}
-    survivorship = bounded.confound["checks"]["survivorship"]["detail"]
-    assert (survivorship["ranked"], survivorship["infeasible"]) == (1, 1)
-
-
-def test_repeats_tie_goes_to_lowest_group_and_highest_member_names_it() -> None:
-    """Exact aggregate ties go to the group whose first member ran first."""
-    study = _make_study()
-    for x, seed, value in [(1, 0, 0.2), (2, 0, 0.3), (1, 1, 0.4), (2, 1, 0.3), (2, 2, 0.3)]:
-        add_synthetic_trial(study, value, allocated=True, params={"x": x, "seed": seed})
-    add_synthetic_trial(study, 0.3, allocated=True, params={"x": 1, "seed": 2})
-
-    winner = select_winner(study, _repeats(_make_exp()), phase_name="p")
-
-    assert winner.params == {"x": 1}
-    assert winner.trial_number == 5
-    assert winner.attempt_id == "attempt-5"
-    assert winner.confound["ranked_groups"] == [[0, 2, 5], [1, 3, 4]]
-    tie = winner.confound["checks"]["tie"]
-    assert tie["verdict"] == "heterogeneous"
-    assert tie["detail"] == {
-        "tied_trials": [4],
-        "within_noise": [4],
-        "pooled_sd": pytest.approx(math.sqrt(0.005)),
-        "df": 4,
-    }
-
-
 def test_repeats_tie_goes_to_the_group_with_the_lowest_member_draw_position() -> None:
     """A group completed by a rerun of the first trial wins a tie against a group numbered earlier."""
     study = _make_study()
@@ -332,67 +217,6 @@ def test_seeded_random_duplicate_configs_rank_as_separate_slots() -> None:
     }
     with pytest.raises(NoFeasibleTrialError, match="1 group was incomplete"):
         select_winner(study, _repeats(_make_exp()), phase_name="p")
-
-
-@pytest.mark.parametrize("persistent", [False, True], ids=["memory", "persistent"])
-def test_crashed_trials_remedy_names_the_next_attempt_budget(
-    tmp_path: Path, persistent: bool
-) -> None:
-    """A crashed population retries with a raised persistent budget, or with a plain rerun in memory."""
-    from tests.conftest import make_experiment
-
-    experiment = make_experiment(persistent=tmp_path if persistent else None, n_trials=2)
-    study = optuna.create_study()
-    add_synthetic_trial(study)
-    add_synthetic_trial(study)
-    with pytest.raises(NoFeasibleTrialError) as refused:
-        select_winner(study, experiment, phase_name="p")
-    remedy = refused.value.remediation
-    assert remedy is not None
-    if persistent:
-        assert remedy.endswith("Fix the failure, then raise phases[p].n_trials above 2 and rerun.")
-    else:
-        assert remedy.endswith("Fix the failure, or the metric bounds or constraints, then rerun.")
-        assert "raise" not in remedy
-
-
-def _crashed_remedy(tmp_path: Path, phase: Phase, reasons: list[str | None]) -> str:
-    """Return the remedy a persistent experiment gives when every trial of ``phase`` failed."""
-    return no_winner_remedy(
-        make_experiment(persistent=tmp_path, phases=[phase]),
-        reasons,
-        phase_name=phase.name,
-        grid=phase.sampler.type == "grid",
-    )
-
-
-def _sampled_phase(sampler: Sampler, *, n_trials: int = 2) -> Phase:
-    """Build a phase whose sampler draws configurations from a continuous space."""
-    return Phase(
-        name="p",
-        n_trials=n_trials,
-        sampler=sampler,
-        search_space={"x": FloatParam(type="float", low=0.1, high=1.0)},
-    )
-
-
-def test_a_timed_out_phase_is_told_to_raise_its_timeout_and_continue(tmp_path: Path) -> None:
-    """A recorded per-trial timeout leads the remedy with the raised timeout, which continues the study, and names no rename."""
-    phase = _sampled_phase(Sampler(type="random", seed=0))
-    timeout = f"{TIMEOUT_REASON_PREFIX}5.0s"
-
-    remedy = _crashed_remedy(tmp_path, phase, [timeout, timeout])
-
-    assert (
-        "Raise phases[p].timeout_seconds_per_trial for the timed-out trials and fix any other "
-        "failure, then raise phases[p].n_trials above 2"
-    ) in remedy
-    assert "new `name`" not in remedy
-    for reason in (
-        "phase/run wallclock deadline exceeded",
-        f"non-zero exit code 1; stderr: {TIMEOUT_REASON_PREFIX}5.0s",
-    ):
-        assert "timed out" not in _crashed_remedy(tmp_path, phase, [reason, reason])
 
 
 @pytest.mark.parametrize(

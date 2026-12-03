@@ -68,13 +68,7 @@ from phasesweep.runtime.files import (
     read_private_text_at,
     storage_locator,
 )
-from phasesweep.runtime.json import (
-    JsonObject,
-    finite_nonnegative,
-    json_required,
-    strict_json_loads,
-    versioned_object,
-)
+from phasesweep.runtime.json import json_required, strict_json_loads, versioned_object
 from phasesweep.runtime.process import (
     AttemptLifecycle,
     _record_attempt_exited,
@@ -410,14 +404,21 @@ def _unusable_entry_error(
     )
 
 
-def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
-    """Load and validate one attempt registry entry.
+class _RegisteredAttempt(NamedTuple):
+    """An attempt and, for a trainer, the study and journal it belongs to."""
+
+    record: _AttemptRecord
+    study_name: str | None = None
+    storage_url: str | None = None
+
+
+def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> _RegisteredAttempt:
+    """Validate registry data once and return the typed recovery inputs.
 
     :param Path entry_path: Registry entry file to parse.
     :param int directory_fd: Open descriptor for the entry's validated parent directory.
-    :return JsonObject: The validated entry payload.
-    :raises ProcessCleanupUncertainError: The entry is unreadable, malformed or in another
-        format — recovery cannot know whether a process from it is still alive.
+    :return _RegisteredAttempt: Attempt and any owning study.
+    :raises ProcessCleanupUncertainError: The entry cannot establish the process to inspect.
     """
     try:
         payload = versioned_object(
@@ -427,51 +428,48 @@ def _load_attempt_entry(entry_path: Path, *, directory_fd: int) -> JsonObject:
         )
     except (OSError, UnsafePrivatePathError, ValueError) as exc:
         raise _unusable_entry_error(entry_path, f"cannot be read: {exc}") from exc
-    if payload.get("kind") == "tracking":
-        required = {
-            "schema_version",
-            "kind",
-            "attempt_id",
-            "experiment",
-            "phase",
-            "attempt_dir",
-            "generation_id",
-        }
-        if (
-            set(payload) == required
-            and all(
-                isinstance(payload[k], str) and payload[k] for k in required - {"schema_version"}
-            )
-            # Both ids become path components of the operation's cleanup receipt.
-            and SAFE_NAME_PATTERN.fullmatch(
-                json_required(payload["attempt_id"], str, label="attempt_id")
-            )
-            and SAFE_NAME_PATTERN.fullmatch(
-                json_required(payload["generation_id"], str, label="generation_id")
-            )
-        ):
-            return payload
-        raise _unusable_entry_error(entry_path, "is malformed", kind="Tracking operation")
-    if isinstance(locator := payload.get("storage_locator"), str):
-        try:
-            # Recovery opens the locator, so one that names no journal file is refused here.
-            journal_file_path(locator)
-        except ValueError as exc:
-            raise _unusable_entry_error(entry_path, "is malformed") from exc
-    if (
-        not {"experiment", "storage_locator", "trial_number"} <= set(payload)
-        or payload.get("kind") != "trial"
-        or not all(
-            isinstance(payload.get(name), str)
-            for name in ("attempt_id", "phase", "trial_dir", "attempt_dir", "study_name")
+    kind = payload.get("kind")
+    identity = ("attempt_id", "phase", "attempt_dir", "generation_id")
+    try:
+        attempt_id, phase, attempt_dir, generation_id = (
+            json_required(payload[key], str, label=key) for key in identity
         )
-        or not isinstance(payload["storage_locator"], str | None)
-        or not isinstance(payload.get("generation_id"), str)
-        or not payload["generation_id"]
-        or type(payload["trial_number"]) is not int
-    ):
-        raise _unusable_entry_error(entry_path, "is malformed")
-    return payload
+        if kind == "tracking":
+            if (
+                payload.keys() != {"schema_version", "kind", "experiment", *identity}
+                or not json_required(payload["experiment"], str, label="experiment")
+                or not phase
+                or not attempt_dir
+                # These IDs become receipt path components.
+                or not SAFE_NAME_PATTERN.fullmatch(attempt_id)
+                or not SAFE_NAME_PATTERN.fullmatch(generation_id)
+            ):
+                raise ValueError
+            return _RegisteredAttempt(
+                _AttemptRecord(attempt_id, Path(attempt_dir), None, generation_id, phase, None)
+            )
+        if kind != "trial" or not generation_id or "experiment" not in payload:
+            raise ValueError
+        storage_url = json_required(
+            payload["storage_locator"], str, type(None), label="storage_locator"
+        )
+        if storage_url is not None:
+            journal_file_path(storage_url)
+        return _RegisteredAttempt(
+            _AttemptRecord(
+                attempt_id,
+                Path(attempt_dir),
+                Path(json_required(payload["trial_dir"], str, label="trial_dir")),
+                generation_id,
+                phase,
+                json_required(payload["trial_number"], int, label="trial_number"),
+            ),
+            json_required(payload["study_name"], str, label="study_name"),
+            storage_url,
+        )
+    except (KeyError, ValueError) as exc:
+        label = "Tracking operation" if kind == "tracking" else "Attempt"
+        raise _unusable_entry_error(entry_path, "is malformed", kind=label) from exc
 
 
 def _attempt_process_resolution(attempt_dir: Path, lifecycle: AttemptLifecycle | None) -> str:
@@ -589,7 +587,7 @@ def _record_recovery_interruption(study: optuna.Study, trial: optuna.trial.Froze
 
 
 def _registry_attempt_fail_stale_trial(
-    entry: JsonObject,
+    entry: _RegisteredAttempt,
     entry_path: Path,
     report: _PreflightCleanupReport,
     experiment: Experiment,
@@ -598,7 +596,7 @@ def _registry_attempt_fail_stale_trial(
 ) -> str:
     """Resolve a registered attempt's process and settle its trial through the saved storage locator.
 
-    :param JsonObject entry: Validated registry entry payload.
+    :param _RegisteredAttempt entry: Validated attempt and owning study.
     :param Path entry_path: Entry file, used only for diagnostics.
     :param _PreflightCleanupReport report: Collector of process actions and settlements.
     :param Experiment experiment: Current artifact namespace and polling settings.
@@ -616,56 +614,38 @@ def _registry_attempt_fail_stale_trial(
     """
     # The entry alone identifies the attempt, so it resolves even when the producing phase has
     # left the config or its storage is unreachable.
-    attempt_dir = Path(json_required(entry["attempt_dir"], str, label="attempt_dir"))
-    if not attempt_dir.is_dir():
+    record = entry.record
+    if not record.attempt_dir.is_dir():
         raise ProcessCleanupUncertainError(
             f"Attempt registry entry {entry_path} points at a missing attempt "
-            f"directory {attempt_dir}; its process state cannot be verified.",
+            f"directory {record.attempt_dir}; its process state cannot be verified.",
             action=OperatorAction.RESTORE_TREE,
         )
-    trial_dir = entry.get("trial_dir")
-    # A trial entry's number is an int; a tracking entry has none.
-    trial_number = entry.get("trial_number")
-    assert trial_number is None or type(trial_number) is int
-    record = _AttemptRecord(
-        attempt_id=json_required(entry["attempt_id"], str, label="attempt_id"),
-        attempt_dir=attempt_dir,
-        trial_dir=Path(trial_dir) if isinstance(trial_dir, str) else None,
-        generation_id=json_required(entry["generation_id"], str, label="generation_id"),
-        phase_name=json_required(entry["phase"], str, label="phase"),
-        trial_number=trial_number,
-    )
     study: optuna.Study | None = None
     trial: optuna.trial.FrozenTrial | None = None
     unreachable = False
     # An in-memory study dies with its orchestrator, whose own reconciliation settles it.
-    storage_url = (
-        None
-        if entry["kind"] != "trial"
-        else json_required(entry["storage_locator"], str, type(None), label="storage_locator")
-    )
-    if confirm and storage_url is not None:
+    if confirm and entry.storage_url is not None:
+        assert entry.study_name is not None
         try:
-            study = open_registry_study(
-                storage_url, json_required(entry["study_name"], str, label="study_name")
-            )
+            study = open_registry_study(entry.storage_url, entry.study_name)
             trials = [] if study is None else study.get_trials(deepcopy=False)
         except StudySchemaMismatchError:
             raise
         except Exception:
             unreachable = True
         else:
-            trial = next((t for t in trials if t.number == entry["trial_number"]), None)
+            trial = next((t for t in trials if t.number == record.trial_number), None)
     stored_attempt_id = None if trial is None else trial.user_attrs.get(ATTEMPT_ID_ATTR)
-    if stored_attempt_id is not None and stored_attempt_id != entry["attempt_id"]:
+    if stored_attempt_id is not None and stored_attempt_id != record.attempt_id:
         # A missing id can follow registration before attrs; a conflicting id names another attempt.
         trial = None
     stored_generation_id = None if trial is None else trial.user_attrs.get(GENERATION_ID_ATTR)
-    if trial is not None and stored_generation_id not in (None, entry["generation_id"]):
+    if trial is not None and stored_generation_id not in (None, record.generation_id):
         raise StudySchemaMismatchError(
             f"Attempt registry entry {entry_path} identifies generation "
-            f"{entry['generation_id']!r}, but its trial {trial.number} in study "
-            f"{entry['study_name']!r} records {stored_generation_id!r}."
+            f"{record.generation_id!r}, but its trial {trial.number} in study "
+            f"{entry.study_name!r} records {stored_generation_id!r}."
         )
 
     def require_owning_ledger() -> None:
@@ -692,7 +672,7 @@ def _registry_attempt_fail_stale_trial(
     )
     if not confirm:
         return "inspected"
-    if entry["kind"] == "tracking":
+    if entry.study_name is None:
         return "recovered"
     if unreachable:
         log.warning(
@@ -709,7 +689,7 @@ def _registry_attempt_fail_stale_trial(
             if stored_attempt_id is None or stored_generation_id is None:
                 raise ProcessCleanupUncertainError(
                     f"Attempt registry entry {entry_path} cannot be matched to terminal "
-                    f"trial {trial.number} in study {entry['study_name']!r}: its attempt or "
+                    f"trial {trial.number} in study {entry.study_name!r}: its attempt or "
                     "generation identity is missing.",
                     action=OperatorAction.RESTORE_LEDGER,
                 )
@@ -723,9 +703,9 @@ def _registry_attempt_fail_stale_trial(
         try:
             active_trial = optuna.Trial(study, trial._trial_id)
             if stored_attempt_id is None:
-                active_trial.set_user_attr(ATTEMPT_ID_ATTR, entry["attempt_id"])
+                active_trial.set_user_attr(ATTEMPT_ID_ATTR, record.attempt_id)
             if stored_generation_id is None:
-                active_trial.set_user_attr(GENERATION_ID_ATTR, entry["generation_id"])
+                active_trial.set_user_attr(GENERATION_ID_ATTR, record.generation_id)
         except Exception as exc:
             raise _settlement_error(study, trial, "restore its attempt identity", exc) from exc
     settled = _fail_stale_running_trial(
@@ -738,7 +718,7 @@ def _registry_attempt_fail_stale_trial(
     log.info(
         "Confirmed process cleanup for RUNNING trial %d in study %s via the attempt registry",
         trial.number,
-        entry["study_name"],
+        entry.study_name,
     )
     return "reaped"
 
@@ -773,12 +753,14 @@ def _preflight_active_attempts(
             return inspected
         for entry_path in entry_paths:
             entry = _load_attempt_entry(entry_path, directory_fd=directory_fd)
-            if tracking_only and entry["kind"] != "tracking":
+            tracking = entry.study_name is None
+            if tracking_only and not tracking:
                 continue
-            entry_generation = json_required(entry["generation_id"], str, label="generation_id")
+            entry_generation = entry.record.generation_id
+            assert entry_generation is not None
             if generation_id is not None and entry_generation != generation_id:
                 continue
-            attempt_id = json_required(entry["attempt_id"], str, label="attempt_id")
+            attempt_id = entry.record.attempt_id
             inspected[attempt_id] = entry_generation
             try:
                 outcome = _registry_attempt_fail_stale_trial(
@@ -793,7 +775,7 @@ def _preflight_active_attempts(
             if outcome in {"reaped", "recovered"}:
                 report.recovered_attempt_ids.add(attempt_id)
                 report.recovered_attempt_generations[attempt_id] = entry_generation
-            if entry["kind"] == "tracking" and outcome == "recovered":
+            if tracking and outcome == "recovered":
                 # The entry is the operation's only cleanup evidence, so no pass
                 # may retire it before the originating generation holds a receipt.
                 receipt = {
@@ -1128,6 +1110,7 @@ class _StaleSettlement(NamedTuple):
     finished: _FinishedTraining | None
     failure: str | None
     refused: str | None
+    duration_seconds: float | None = None
 
 
 def _stale_trial_settlement(
@@ -1181,7 +1164,10 @@ def _stale_trial_settlement(
         finished = _FinishedTraining(generation_id, trial_dir, trainer_duration, baseline)
         return _StaleSettlement("EVIDENCE_PENDING", finished, None, None)
     failure = _trainer_failure_reason(trial, lifecycle, attempt_dir)
-    return interrupted if failure is None else _StaleSettlement("FAIL", None, failure, None)
+    if failure is None:
+        return interrupted
+    duration = None if lifecycle is None else lifecycle.duration_seconds
+    return _StaleSettlement("FAIL", None, failure, None, duration)
 
 
 def _recover_completed_trial(
@@ -1222,18 +1208,21 @@ def _recover_completed_trial(
         producing_attempts,
     )
 
+    warn_deferred = partial(
+        _warn_deferred_extraction,
+        record.attempt_id,
+        record.phase_name,
+        trial.number,
+        persistent=True,
+    )
     if servicing_shutdown_signal() is not None:
-        _warn_deferred_extraction(
-            record.attempt_id, record.phase_name, trial.number, persistent=True
-        )
+        warn_deferred()
         return False
     if report.unreadable_tracker is not None:
         # This pass already found a tracker unreadable or the run's budget spent; keep the
         # training without spending another read's timeout on it.
         report.unreadable_evidence.setdefault(record.attempt_id, report.unreadable_tracker)
-        _warn_deferred_extraction(
-            record.attempt_id, record.phase_name, trial.number, persistent=True
-        )
+        warn_deferred()
         return False
     experiment = _load_generation_experiment(_experiment_dir(current), finished.generation_id)
     phase = experiment.phase(record.phase_name)
@@ -1268,14 +1257,10 @@ def _recover_completed_trial(
             baseline=finished.baseline,
         )
     except PhaseSweepShutdown:
-        _warn_deferred_extraction(
-            record.attempt_id, record.phase_name, trial.number, persistent=True
-        )
+        warn_deferred()
         raise
     if servicing_shutdown_signal() is not None:
-        _warn_deferred_extraction(
-            record.attempt_id, record.phase_name, trial.number, persistent=True
-        )
+        warn_deferred()
         return False
     if result.evidence_unreadable and result.failure_reason is not None:
         # No answer says nothing about the training; the pass refuses new work once it is done.
@@ -1287,9 +1272,7 @@ def _recover_completed_trial(
             record.attempt_id,
             result.failure_reason,
         )
-        _warn_deferred_extraction(
-            record.attempt_id, record.phase_name, trial.number, persistent=True
-        )
+        warn_deferred()
         return False
     # A failure is committed, so finished training is never trained again.
     cause = result.failure_reason
@@ -1415,9 +1398,9 @@ def _fail_stale_running_trial(
         raise
     except Exception as exc:
         raise _settlement_error(study, trial, "read its recorded outcome", exc) from exc
-    state, finished, _, refused = _stale_trial_settlement(trial, outcome)
-    if refused is not None:
-        log.warning(refused)
+    settlement = _stale_trial_settlement(trial, outcome)
+    if settlement.refused is not None:
+        log.warning(settlement.refused)
     if outcome is not None and outcome.metric is not None:
         from phasesweep.engine.evidence import _EvidenceVerification
 
@@ -1446,14 +1429,14 @@ def _fail_stale_running_trial(
             study, trial, outcome.metric, report, (producing.phase(record.phase_name), producing)
         )
         return True
-    if finished is not None:
+    if settlement.finished is not None:
         # The trial records the attempt every discovery source builds its record from.
         assert record is not None
         return _recover_completed_trial(
-            study, trial, finished, record=record, current=experiment, report=report
+            study, trial, settlement.finished, record=record, current=experiment, report=report
         )
     line = _record_unfinished_trial_outcome(
-        study, trial, outcome, record=record if state == "FAIL" else None, experiment=experiment
+        study, trial, outcome, settlement, record=record, experiment=experiment
     )
     _tell_recovered_trial(study, trial, None, report, line)
     return True
@@ -1463,6 +1446,7 @@ def _record_unfinished_trial_outcome(
     study: optuna.Study,
     trial: optuna.trial.FrozenTrial,
     outcome: _ParsedTrialOutcome | None,
+    settlement: _StaleSettlement,
     *,
     record: _AttemptRecord | None,
     experiment: Experiment,
@@ -1472,6 +1456,7 @@ def _record_unfinished_trial_outcome(
     :param optuna.Study study: Owning study.
     :param optuna.trial.FrozenTrial trial: Stale trial being settled.
     :param _ParsedTrialOutcome | None outcome: The outcome the trial already recorded, if any.
+    :param _StaleSettlement settlement: Verdict and available duration from the checked lifecycle.
     :param _AttemptRecord | None record: Its attempt, whose directory holds the lifecycle record.
     :param Experiment experiment: Recovery invocation supplying the artifact root.
     :raises WinnerIntegrityError: A failure's producing configuration snapshot is unavailable.
@@ -1480,24 +1465,15 @@ def _record_unfinished_trial_outcome(
     :return tuple[Phase, Experiment] | None: For a failure, the phase and configuration its
         trial line is printed under; ``None`` for an interruption.
     """
-    from phasesweep.engine.trial import _trainer_failure_reason
-
-    if record is None:
+    if record is None or settlement.state != "FAIL":
         if outcome is None:
             _record_stale_trial_outcome(study, trial)
         return None
-    try:
-        lifecycle = read_attempt_lifecycle(
-            record.attempt_dir, expected_attempt_id=record.attempt_id
-        )
-    except ValueError:
-        lifecycle = None
     line = None
+    seconds = settlement.duration_seconds
     if outcome is None:
-        reason = _trainer_failure_reason(trial, lifecycle, record.attempt_dir)
-        if reason is None:
-            _record_stale_trial_outcome(study, trial)
-            return None
+        reason = settlement.failure
+        assert reason is not None
         # The failure counts under its producing phase's policy, known only with its generation.
         if record.generation_id is not None:
             line = _producing_phase(record, experiment)
@@ -1509,10 +1485,17 @@ def _record_unfinished_trial_outcome(
                 raise _settlement_error(study, trial, "record its failure reason", exc) from exc
     elif outcome.outcome != "failure":
         return None
-    seconds = None if lifecycle is None else finite_nonnegative(lifecycle.duration_seconds)
+    elif DURATION_ATTR not in trial.user_attrs:
+        # A committed verdict did not need the lifecycle to classify its outcome.
+        with contextlib.suppress(ValueError):
+            lifecycle = read_attempt_lifecycle(
+                record.attempt_dir, expected_attempt_id=record.attempt_id
+            )
+            if lifecycle is not None:
+                seconds = lifecycle.duration_seconds
     if seconds is not None and DURATION_ATTR not in trial.user_attrs:
         try:
-            optuna.Trial(study, trial._trial_id).set_user_attr(DURATION_ATTR, float(seconds))
+            optuna.Trial(study, trial._trial_id).set_user_attr(DURATION_ATTR, seconds)
         except Exception as exc:
             raise _settlement_error(study, trial, "record its trainer time", exc) from exc
     if line is None:

@@ -20,19 +20,16 @@ from phasesweep.config.models import Experiment, Phase, _metric_semantics_payloa
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.artifacts import read_yaml_or_none
 from phasesweep.engine.bounds import trial_reason
-from phasesweep.engine.confound import (
-    _confound_summary,
-    _validate_confound_block,
-)
+from phasesweep.engine.confound import _confound_summary
 from phasesweep.engine.errors import (
     PublicationAccessError,
     PublicationIntegrityError,
+    StudySchemaMismatchError,
     StudyStorageUnavailableError,
 )
 from phasesweep.engine.fingerprints import (
     _experiment_semantic_fingerprint,
     _recorded_config_matches,
-    addressed_study_names,
 )
 from phasesweep.engine.growth import recorded_growth
 from phasesweep.engine.ledger import (
@@ -40,16 +37,13 @@ from phasesweep.engine.ledger import (
     log_storage_read_failure,
     phase_trial_stats,
     read_every_phase_study,
-    read_trial_stats,
     resolved_ledger_path,
     validate_ledger,
 )
 from phasesweep.engine.optuna import (
     _PhaseTrialStats,
-    _published_phase_trial_refs,
     _trial_count_state,
     _trial_run_state,
-    _TrialRef,
     study_named,
 )
 from phasesweep.engine.paths import (
@@ -67,18 +61,18 @@ from phasesweep.engine.publication_validation import (
     ValidatedWinner,
     _parse_phase_plan,
     _read_summary,
+    _winner_measurements,
 )
 from phasesweep.engine.repeats import (
     RankedGroup,
     ReduceName,
+    RepeatAxis,
     RepeatsRecord,
     RepeatsSummary,
     TieGroupComparison,
-    _validate_repeats_block,
     group_labels_for,
     ranked_group,
     repeat_axis,
-    standing_repeat_attempts,
     tie_group_comparisons,
 )
 from phasesweep.engine.reread import PendingRereadNotice
@@ -104,7 +98,6 @@ from phasesweep.engine.state import (
     _recorded_trial_dir,
     _stands_under_winner,
     _unreplaced_attempts,
-    _validate_observed_block,
     _winning_trials,
 )
 from phasesweep.engine.status_refusals import (
@@ -195,7 +188,7 @@ def _phase_status_payloads(
     *,
     phase_stats: Mapping[str, _PhaseTrialStats],
     trial_scope_generation_id: str | None,
-    published_trials: Mapping[str, _TrialRef | None],
+    published_winners: Mapping[str, ValidatedWinner],
     winners_present: set[str],
     pending: Mapping[str, PhaseRefusal],
 ) -> list[JsonObject]:
@@ -204,7 +197,7 @@ def _phase_status_payloads(
     :param Experiment experiment: Experiment whose phases are reported.
     :param Mapping[str, _PhaseTrialStats] phase_stats: Trial statistics by phase name.
     :param str | None trial_scope_generation_id: Generation whose counts are reported.
-    :param Mapping[str, _TrialRef | None] published_trials: Published trial identities by phase.
+    :param Mapping[str, ValidatedWinner] published_winners: Published winners by phase.
     :param set[str] winners_present: Phases whose winner the represented generation holds.
     :param Mapping[str, PhaseRefusal] pending: Pending re-read or refusal notices by phase.
     :return list[JsonObject]: One status payload per phase in declaration order.
@@ -225,7 +218,7 @@ def _phase_status_payloads(
             "generation_trials": generation_counts,
             "trial_data_available": stats.available,
             "published_study_unavailable": (
-                phase.name in published_trials and not stats.published_trial_available
+                phase.name in published_winners and not stats.published_trial_available
             ),
             "phase": phase.name,
             "interrupted_reruns": stats.reruns.reruns,
@@ -297,14 +290,8 @@ def _recorded_winner(winner: object, phase_name: str) -> Winner | None:
         trial_number = int(raw_trial_number)
         if validated is None:
             source = _parse_winner_source(data.get("winner_source"), expected_phase=phase_name)
-            confound_block = _validate_confound_block(
-                data.get("confound"), winner_trial=trial_number
-            )
             metric = float(metric_block[stored_metric_name])
-            repeats = _validate_repeats_block(
-                data, metric_value=metric, ranked_groups=confound_block["ranked_groups"]
-            )
-            observed = _validate_observed_block(data.get("observed"))
+            confound_block, observed, repeats = _winner_measurements(data, trial_number, metric)
         else:
             source = validated.source
             confound_block = validated.confound
@@ -736,6 +723,27 @@ def read_result(
     return status, winners
 
 
+def _addressed_phase_studies(
+    experiment: Experiment,
+    studies: Mapping[str, Sequence[optuna.Study]],
+    overrides: Mapping[str, JsonObject],
+) -> tuple[dict[str, optuna.Study], dict[str, PhaseRefusal]]:
+    """Choose the studies and pending notices from captured parent winners and the journal.
+
+    :param Experiment experiment: Current experiment configuration.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Captured studies by phase.
+    :param Mapping[str, JsonObject] overrides: Fallback parent values captured before the studies.
+    :return tuple[dict[str, optuna.Study], dict[str, PhaseRefusal]]: Addressed studies and notices.
+    """
+    names, unresolved = replay_study_names(experiment, studies, overrides)
+    addressed = {
+        phase: study
+        for phase, name in names.items()
+        if (study := study_named(studies.get(phase, ()), name)) is not None
+    }
+    return addressed, _pending_study_notices(experiment, studies, names, unresolved)
+
+
 def _read_status(
     experiment: Experiment,
     *,
@@ -749,7 +757,7 @@ def _read_status(
     PublicationPointer,
     dict[str, optuna.Study],
     dict[str, PhaseRefusal],
-    dict[str, tuple[optuna.Study, ...]],
+    dict[str, list[optuna.Study]],
 ]:
     """Build the :func:`read_status` payload and return the resolution behind it.
 
@@ -761,7 +769,7 @@ def _read_status(
     :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
     :raises ArtifactRootConflictError: The root is unreadable or bound to another owner.
     :raises ValueError: ``generation_id`` or ``trial_generation_id`` is not a safe name.
-    :return tuple[EngineStatus, PublicationPointer, dict[str, optuna.Study], dict[str, PhaseRefusal], dict[str, tuple[optuna.Study, ...]]]:
+    :return tuple[EngineStatus, PublicationPointer, dict[str, optuna.Study], dict[str, PhaseRefusal], dict[str, list[optuna.Study]]]:
         The status, its pointer resolution, the addressed study per phase, pending notices and
         every captured study.
     """
@@ -785,29 +793,37 @@ def _read_status(
     published = publication.validated
     validated = published if is_published else None
 
-    published_trials = (
-        _published_phase_trial_refs(published.summary, winners=published.winners)
-        if experiment.persistent and published is not None
-        else {}
+    published_winners = published.winners if experiment.persistent and published is not None else {}
+    failures: dict[str, Exception] = {}
+    # Read the parent winners before capturing the ledger that must contain their trials.
+    overrides = _latest_parent_overrides(experiment, publication, selection.latest_id)
+    every = (
+        read_every_phase_study(
+            ledger, (phase.name for phase in experiment.phases), failures=failures
+        )
+        if ledger.storage_url is not None
+        else {phase.name: [] for phase in experiment.phases}
     )
-    parent_overrides = _latest_parent_overrides(experiment, publication, selection.latest_id)
-    latest_names = addressed_study_names(experiment, parent_overrides)
-    # Captured after the pointer resolves, so it holds every trial that generation published.
-    phase_stats = read_trial_stats(ledger, published_trials, latest_names)
-    every = {name: stats.studies for name, stats in phase_stats.items()}
-    study_names, unresolved = replay_study_names(experiment, every, parent_overrides)
-    addressed = {
-        phase: study
-        for phase, name in study_names.items()
-        if (study := study_named(every.get(phase, ()), name)) is not None
-    }
-    for phase, stats in phase_stats.items():
-        if study_names.get(phase) != latest_names.get(phase) and stats.available:
-            phase_stats[phase] = replace(
-                phase_trial_stats(addressed.get(phase), experiment, every[phase]),
-                published_trial_available=stats.published_trial_available,
-            )
-    pending = _pending_study_notices(experiment, every, study_names, unresolved)
+    addressed, pending = _addressed_phase_studies(experiment, every, overrides)
+    phase_stats: dict[str, _PhaseTrialStats] = {}
+    for phase in experiment.phases:
+        try:
+            if (failure := failures.get(phase.name)) is not None:
+                raise failure
+            if ledger.storage_url is not None:
+                winner = published_winners.get(phase.name)
+                phase_stats[phase.name] = phase_trial_stats(
+                    addressed.get(phase.name),
+                    experiment,
+                    every[phase.name],
+                    None if winner is None else winner.trial_ref,
+                )
+                continue
+        except StudySchemaMismatchError:
+            raise
+        except Exception as exc:
+            log_storage_read_failure(ledger, phase, exc)
+        phase_stats[phase.name] = _PhaseTrialStats({}, False, {}, None)
 
     # Prefer the represented generation's recorded metric semantics, else ``experiment``'s.
     metric_payload: JsonObject = _metric_semantics_payload(experiment.metric)
@@ -911,7 +927,7 @@ def _read_status(
             experiment,
             phase_stats=phase_stats,
             trial_scope_generation_id=trial_scope_generation_id,
-            published_trials=published_trials,
+            published_winners=published_winners,
             winners_present=winners_present,
             pending=pending,
         ),
@@ -943,25 +959,18 @@ def _unsettled_trial_count(phase_studies: Iterable[Sequence[optuna.Study]]) -> i
     )
 
 
-@dataclass(frozen=True)
-class _RecordedOverrides:
-    """A winner file's composed overrides."""
-
-    effective_overrides: Mapping[str, JsonValue]
-
-
 def _latest_parent_overrides(
     experiment: Experiment, publication: PublicationPointer, latest_id: str | None
-) -> dict[str, _RecordedOverrides]:
+) -> dict[str, JsonObject]:
     """Read each phase's latest winner's overrides, falling back to the published winner's.
 
     :param Experiment experiment: Experiment whose phases are addressed.
     :param PublicationPointer publication: The read's publication resolution.
     :param str | None latest_id: The latest generation id.
-    :return dict[str, _RecordedOverrides]: Effective overrides by phase for the winners present.
+    :return dict[str, JsonObject]: Effective overrides by phase for the winners present.
     """
     validated = publication.validated
-    winners: dict[str, _RecordedOverrides] = {}
+    winners: dict[str, JsonObject] = {}
     for phase in experiment.phases:
         overrides: object = None
         if latest_id is not None and (validated is None or latest_id != validated.generation_id):
@@ -971,9 +980,7 @@ def _latest_parent_overrides(
             published = validated.winners.get(phase.name)
             overrides = None if published is None else published.payload.get("effective_overrides")
         if isinstance(overrides, Mapping):
-            winners[phase.name] = _RecordedOverrides(
-                {str(key): value for key, value in overrides.items()}
-            )
+            winners[phase.name] = {str(key): value for key, value in overrides.items()}
     return winners
 
 
@@ -1304,7 +1311,7 @@ def _trial_table(
             for state in TRIAL_STATE_NAMES
             if state not in FINISHED_TRIAL_STATES and states_counted[state]
         ),
-        groups=_repeat_group_views(experiment, phase, trials, rows),
+        groups=() if axis is None else _repeat_group_views(experiment, axis, trials, rows, groups),
         refusal=refusal,
         growth=growth,
         pruned=pruned,
@@ -1315,39 +1322,27 @@ def _trial_table(
 
 def _repeat_group_views(
     experiment: Experiment,
-    phase: Phase,
+    axis: RepeatAxis,
     trials: Sequence[optuna.trial.FrozenTrial],
     rows: Sequence[JsonObject],
+    labels: Mapping[int, int],
 ) -> tuple[RepeatGroupView, ...]:
     """Summarize every represented configuration using the trial table's group labels.
 
     :param Experiment experiment: Experiment whose selection bounds apply.
-    :param Phase phase: Phase with the repeat axis and reducer.
+    :param RepeatAxis axis: The phase's repeat axis and reducer.
     :param Sequence[optuna.trial.FrozenTrial] trials: The phase's trials.
     :param Sequence[JsonObject] rows: Member rows carrying group and winner labels.
-    :return tuple[RepeatGroupView, ...]: Groups in ascending label order, empty without repeats.
+    :param Mapping[int, int] labels: Group label by trial number.
+    :return tuple[RepeatGroupView, ...]: Groups in ascending label order.
     """
-    axis = repeat_axis(phase.repeats, phase.sampler.type)
-    if axis is None:
-        return ()
-    labels = group_labels_for(trials, axis)
-    ranking = _rank_groups(trials, experiment, axis)
+    ranking = _rank_groups(trials, experiment, axis, labels=labels)
     eligible = {labels[group.representative]: group for group in ranking.groups}
-    standing = {trial.number for trial in standing_repeat_attempts(trials)}
     marked = {row["trial"] for row in rows if row["winner"] == "*"}
-    members: dict[int, list[optuna.trial.FrozenTrial]] = {}
-    params: dict[int, JsonObject] = {}
-    # A group with no standing members still gets a view; only standing members are measured.
-    for trial in trials:
-        label = labels.get(trial.number)
-        if label is None:
-            continue
-        members.setdefault(label, [])
-        params[label] = {name: value for name, value in trial.params.items() if name != axis.key}
-        if trial.number in standing:
-            members[label].append(trial)
+    by_number = {trial.number: trial for trial in trials}
     views: list[RepeatGroupView] = []
-    for label, found in sorted(members.items()):
+    for label in sorted(set(labels.values())):
+        found = ranking.standing.get(label, [])
         values = [
             float(trial.value)
             for trial in found
@@ -1367,7 +1362,11 @@ def _repeat_group_views(
         views.append(
             RepeatGroupView(
                 group=label,
-                params=params[label],
+                params={
+                    name: value
+                    for name, value in by_number[label].params.items()
+                    if name != axis.key
+                },
                 n=len(values),
                 expected=len(axis.values),
                 reduce=axis.reduce,
@@ -1404,18 +1403,12 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
     tables: list[TrialTable] = []
     unreadable: StudyStorageUnavailableError | None = None
     every: dict[str, list[optuna.Study]] = {phase.name: [] for phase in experiment.phases}
-    parent_overrides = _latest_parent_overrides(experiment, publication, selection.latest_id)
-    studies: dict[str, optuna.Study] = {}
+    overrides = _latest_parent_overrides(experiment, publication, selection.latest_id)
+    studies: Mapping[str, optuna.Study] = {}
     pending: Mapping[str, PhaseRefusal] = {}
     try:
-        every = read_every_phase_study(ledger, [phase.name for phase in experiment.phases])
-        study_names, unresolved = replay_study_names(experiment, every, parent_overrides)
-        pending = _pending_study_notices(experiment, every, study_names, unresolved)
-        studies = {
-            phase: study
-            for phase, name in study_names.items()
-            if (study := study_named(every.get(phase, ()), name)) is not None
-        }
+        every = read_every_phase_study(ledger, (phase.name for phase in experiment.phases))
+        studies, pending = _addressed_phase_studies(experiment, every, overrides)
     except StudyStorageUnavailableError as exc:
         unreadable = exc
     winners = {

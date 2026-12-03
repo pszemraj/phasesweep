@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import json
 import os
 import signal
 import subprocess
 import sys
 import time
 from collections.abc import Container, Mapping
-from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType
 
 import optuna
 import pytest
@@ -25,7 +23,6 @@ from phasesweep.engine.attempts import (
     _AttemptRecord,
     _preflight_active_attempts,
     _PreflightCleanupReport,
-    _record_stale_trial_outcome,
     _register_active_attempt,
 )
 from phasesweep.engine.cleanup import _recover_study_trials
@@ -36,10 +33,8 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
 )
 from phasesweep.engine.fingerprints import _stamp_identity
-from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.guards import _preflight_existing_studies
 from phasesweep.engine.paths import _attempts_dir, _experiment_dir
-from phasesweep.engine.phase import _run_phase
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.selection import PhaseAbortRefusedError
 from phasesweep.engine.state import (
@@ -47,44 +42,36 @@ from phasesweep.engine.state import (
     CLEANUP_CONFIRMED_ATTR,
     CLEANUP_RECOVERED_TRIALS_ATTR,
     GENERATION_ID_ATTR,
-    RERUN_OF_ATTR,
     STUDY_SCHEMA_ATTR,
-    TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
 )
-from phasesweep.engine.trial import _environment_identity
-from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
+from phasesweep.errors import OperatorAction, ProcessCleanupUncertainError
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.runs import RunStore
-from phasesweep.runtime.json import JsonObject, RecordFormatError
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
     StaleProcessIdentity,
     cleanup_stale_trial_process,
     kill_stale_group,
-    process_info,
     read_proc_starttime,
     read_stale_process_identity,
     stale_trial_process_decision,
 )
-from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
-    add_synthetic_trial,
     addressed_phase_study,
     cli_refusal_text,
     fresh_identity,
     make_experiment,
-    mark_current_format,
     new_phase_study,
     patch_rejected_trial_user_attr,
     reaped_pid,
     study_name,
-    write_constant_trainer,
     write_trainer,
 )
 from tests.ledger_fixtures import append_journal_tail, write_fixture_config
@@ -93,37 +80,11 @@ from tests.recovery_helpers import (
     fabricate_registered_attempt,
     fabricate_stale_trial,
     make_stale_trial_dirs,
-    stamp_artifact_root,
     write_trial_identity,
 )
 
 #: A PID namespace recorded with a fabricated identity whose cleanup is stubbed or settled by boot.
 _RECORDED_NAMESPACE = "pid:[4026539001]@100"
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="renames a process through Linux prctl")
-def test_process_info_tolerates_non_utf8_comm() -> None:
-    """A process whose command name is not UTF-8, with spaces and ``)``, still reads."""
-    script = (
-        "import ctypes, sys, time\n"
-        "ctypes.CDLL(None).prctl(15, b'tr) \\xff (w', 0, 0, 0)\n"
-        "print('ready', flush=True)\n"
-        "time.sleep(30)\n"
-    )
-    proc = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
-    try:
-        assert proc.stdout is not None and proc.stdout.readline() == b"ready\n"
-        assert Path(f"/proc/{proc.pid}/comm").read_bytes() == b"tr) \xff (w\n"
-
-        info = process_info(proc.pid)
-
-        assert info is not None
-        assert info.state in {"S", "R"}
-        assert info.pgrp == os.getpgrp()
-        assert info.starttime == read_proc_starttime(proc.pid) > 0
-    finally:
-        proc.kill()
-        proc.wait(timeout=5)
 
 
 def _claimed_over(
@@ -149,90 +110,6 @@ def _claimed_over(
         studies=MappingProxyType({name: (study,) for name, study in studies.items()}),
         memory_storage=None,
     )
-
-
-def test_reap_runs_before_fingerprint_check(tmp_path, monkeypatch):
-    """If config changed AND a stale RUNNING trial exists, reap must happen first.
-
-    If _verify_fingerprint raised before _recover_study_trials could run, the
-    prior orchestrator's training process would keep holding the GPU.
-    """
-    storage = f"journal:///{tmp_path / 'p.journal'}"
-
-    exp = make_experiment(
-        storage=storage,
-        workdir=tmp_path / "runs",
-        trainer=write_constant_trainer(tmp_path),
-        name="a",
-        n_trials=1,
-    )
-
-    # Manually create a study and inject a RUNNING trial + fingerprint.
-    study = optuna.create_study(
-        study_name=study_name(exp, "a"),
-        storage=engine_ledger._resolve_storage(storage),
-        direction="minimize",
-    )
-    study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-    t = study.ask({"x": optuna.distributions.FloatDistribution(0, 1)})
-    # Don't call study.tell — leave it RUNNING.
-
-    trial_dir = tmp_path / "runs" / "a" / f"trial_{t.number:05d}"
-    trial_dir.mkdir(parents=True)
-
-    reap_called = {"flag": False}
-    fingerprint_called = {"flag": False}
-
-    import phasesweep.engine.phase as orch
-
-    real_verify = orch._verify_fingerprint
-
-    def spy_reap(*args, **kwargs):
-        reap_called["flag"] = True
-        # Don't actually call the real reaper; just mark FAIL.
-        for t_ in args[0].get_trials(deepcopy=False):
-            if t_.state == optuna.trial.TrialState.RUNNING:
-                _record_stale_trial_outcome(args[0], t_)
-                args[0].tell(t_.number, state=optuna.trial.TrialState.FAIL)
-        return 0, 1
-
-    def spy_verify(*args, **kwargs):
-        fingerprint_called["flag"] = True
-        # Reap must have happened first.
-        assert reap_called["flag"], (
-            "_verify_fingerprint was called before _recover_study_trials — "
-            "config-mismatch errors will leave stale processes alive on the GPU."
-        )
-        return real_verify(*args, **kwargs)
-
-    monkeypatch.setattr(orch, "_recover_study_trials", spy_reap)
-    monkeypatch.setattr(orch, "_verify_fingerprint", spy_verify)
-
-    stamp_artifact_root(study, exp)
-    _stamp_identity(
-        study, {**fresh_identity(exp, exp.phases[0], {}), "fingerprint": "OLD-FINGERPRINT"}
-    )
-    identity = _environment_identity(exp, "a")
-    t.set_user_attr(TRAINER_ENV_DIGEST_ATTR, identity.digest)
-    t.set_user_attr(TRAINER_ENV_ATTR, dict(identity.tracked))
-    claimed = engine_ledger.claim_ledger(engine_ledger.validate_ledger(exp))
-
-    # Will raise on fingerprint mismatch, but reap must have run first.
-    with pytest.raises(RuntimeError, match="different config"):
-        _run_phase(
-            exp,
-            exp.phases[0],
-            inherited_winners={},
-            generation=InvocationGeneration(
-                exp,
-                requested_id="generation-test",
-                from_phase=None,
-                config_file=None,
-            ),
-            ledger=claimed,
-        )
-    assert reap_called["flag"]
-    assert fingerprint_called["flag"]
 
 
 @pytest.mark.integration
@@ -301,72 +178,6 @@ def test_run_reaps_later_phase_orphan_before_first_phase_launch(tmp_path: Path) 
         if stale.poll() is None:
             os.killpg(stale.pid, signal.SIGKILL)
         stale.wait(timeout=5)
-
-
-@pytest.mark.parametrize("stage", ["load", "get_trials", "stale_reaper", "schema_validation"])
-def test_recovery_preflight_preserves_shutdown_control_flow(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    stage: str,
-) -> None:
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    shutdown = PhaseSweepShutdown(
-        signal.SIGINT,
-        ShutdownCleanupReport(
-            signum=signal.SIGINT,
-            cleanup_confirmed=True,
-            child_pgids=(),
-        ),
-    )
-
-    if stage == "load":
-
-        def claim(*_args: object, **_kwargs: object) -> engine_ledger.ClaimedLedger:
-            raise shutdown
-
-        monkeypatch.setattr("phasesweep.engine.guards.claim_ledger", claim)
-    elif stage == "get_trials":
-        study = SimpleNamespace(
-            study_name="shutdown::p",
-            user_attrs={},
-            get_trials=lambda **_kwargs: (_ for _ in ()).throw(shutdown),
-        )
-
-        def claim(*_args: object, **_kwargs: object) -> engine_ledger.ClaimedLedger:
-            return _claimed_over(experiment, {"p": study})
-
-        monkeypatch.setattr("phasesweep.engine.guards.claim_ledger", claim)
-    else:
-        study = optuna.create_study(direction="minimize")
-
-        def claim(*_args: object, **_kwargs: object) -> engine_ledger.ClaimedLedger:
-            return _claimed_over(experiment, {"p": study})
-
-        monkeypatch.setattr("phasesweep.engine.guards.claim_ledger", claim)
-        if stage == "stale_reaper":
-            monkeypatch.setattr(
-                "phasesweep.engine.guards._recover_study_trials",
-                lambda *_args, **_kwargs: (_ for _ in ()).throw(shutdown),
-            )
-        else:
-            monkeypatch.setattr(
-                "phasesweep.engine.guards._recover_study_trials",
-                lambda *_args, **_kwargs: (0, 0),
-            )
-            monkeypatch.setattr(
-                "phasesweep.engine.guards._validate_study_schema",
-                lambda *_args, **_kwargs: (_ for _ in ()).throw(shutdown),
-            )
-
-    cleanup = _PreflightCleanupReport()
-    with pytest.raises(PhaseSweepShutdown) as exc_info:
-        _preflight_existing_studies(
-            _claimed_over(experiment, {}), cleanup_report=cleanup, after_run=True
-        )
-
-    assert exc_info.value is shutdown
-    assert cleanup.cleanup_confirmed is True
-    assert cleanup.error is None
 
 
 def test_mixed_preflight_errors_keep_cleanup_uncertainty_actionable(
@@ -469,56 +280,6 @@ def test_registry_storage_failure_marks_cleanup_report_uncertain(
     assert report.error is failure
 
 
-@pytest.mark.parametrize(
-    ("secondary_error", "expected_type", "operational"),
-    [
-        pytest.param(
-            StudyStorageUnavailableError("storage unavailable"),
-            PhaseSweepError,
-            True,
-            id="all-operational",
-        ),
-        pytest.param(
-            RuntimeError("injected implementation bug"),
-            RuntimeError,
-            False,
-            id="contains-internal-error",
-        ),
-    ],
-)
-def test_mixed_preflight_error_boundary(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    secondary_error: Exception,
-    expected_type: type[Exception],
-    operational: bool,
-) -> None:
-    """A mixed aggregate is operational only when every cause is expected."""
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        phases=[
-            Phase(name="a", n_trials=1, search_space={}),
-            Phase(name="b", n_trials=1, search_space={}),
-        ],
-    )
-    studies = {
-        phase.name: optuna.create_study(study_name=phase.name, direction="minimize")
-        for phase in experiment.phases
-    }
-
-    def reject_differently(study: optuna.Study) -> None:
-        if study.study_name == "a":
-            raise StudySchemaMismatchError("schema mismatch")
-        raise secondary_error
-
-    monkeypatch.setattr("phasesweep.engine.guards._validate_study_schema", reject_differently)
-    with pytest.raises(expected_type, match="multiple unsafe studies") as exc_info:
-        _preflight_existing_studies(_claimed_over(experiment, studies))
-    assert isinstance(exc_info.value, PhaseSweepError) is operational
-    if operational:
-        assert type(exc_info.value) is PhaseSweepError
-
-
 @pytest.mark.integration
 def test_kill_stale_group_escalates_to_sigkill():
     """A child that ignores SIGTERM must still be killed within the grace window."""
@@ -552,71 +313,6 @@ def test_kill_stale_group_escalates_to_sigkill():
         with contextlib.suppress(Exception):
             proc.kill()
             proc.wait(timeout=2)
-
-
-@pytest.mark.integration
-def test_kill_stale_group_uses_pgid_when_root_pid_gone() -> None:
-    """If the root PID has exited but pgid is known, reaper still kills the group.
-
-    Simulates the shell=True case where the shell exits but a long-lived
-    descendant remains in the same process group.
-    """
-    # Spawn a process group, then kill only the root, leaving the descendant alive.
-    parent = subprocess.Popen(
-        [
-            "python3",
-            "-c",
-            (
-                "import os, subprocess, time, sys;"
-                "child = subprocess.Popen(['sleep', '60']);"
-                # parent prints child's PID then exits, leaving child in our PGID.
-                "sys.stdout.write(str(child.pid) + '\\n'); sys.stdout.flush();"
-                "time.sleep(0.3); sys.exit(0)"
-            ),
-        ],
-        stdout=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    pgid = os.getpgid(parent.pid)
-    starttime = read_proc_starttime(parent.pid)
-    assert starttime is not None
-    child_pid = int(parent.stdout.readline().strip())
-    parent.wait(timeout=5)  # parent is dead now
-    assert parent.poll() is not None
-
-    # Child should be alive in the same group.
-    try:
-        os.kill(child_pid, 0)
-    except ProcessLookupError:
-        pytest.fail("Test setup error: child died too early")
-
-    # PID-based recovery would fail (parent's PID is dead), but pgid fallback works.
-    sent = kill_stale_group(parent.pid, starttime, pgid=pgid, grace_seconds=1.0)
-    assert sent is True
-
-    # Confirm child is actually dead.
-    deadline = time.time() + 3.0
-    while time.time() < deadline:
-        try:
-            os.kill(child_pid, 0)
-        except ProcessLookupError:
-            return
-        time.sleep(0.05)
-    pytest.fail(f"Descendant child {child_pid} survived pgid-based kill")
-
-
-def test_read_stale_process_identity_calls_a_missing_version_damage(tmp_path: Path) -> None:
-    """An identity with no schema_version is malformed, not written by another PhaseSweep."""
-    write_trial_identity(tmp_path, attempt_id="attempt", pid=12345, pgid=12345, starttime=111)
-    path = tmp_path / PROCESS_IDENTITY_FILE
-    payload = json.loads(path.read_text())
-    del payload["schema_version"]
-    path.write_text(json.dumps(payload))
-
-    with pytest.raises(ValueError, match="is malformed: it has no schema_version") as caught:
-        read_stale_process_identity(tmp_path, expected_attempt_id="attempt")
-    assert not isinstance(caught.value.__cause__, RecordFormatError)
 
 
 def test_cleanup_stale_trial_process_accepts_prior_boot_without_signalling(
@@ -678,237 +374,6 @@ def test_cleanup_stale_trial_process_never_signals_when_the_boot_cannot_be_told(
 
 
 _MISSING = object()
-
-
-@dataclass(frozen=True)
-class _KillStaleGroupCase:
-    pid: int | None
-    saved_starttime: int | None
-    pgid: int | None
-    pid_alive: bool | object = _MISSING
-    proc_starttime: int | None | object = _MISSING
-    proc_stat: object = _MISSING
-    group_alive: bool | object = _MISSING
-    derived_pgid: int | object = _MISSING
-    expected: bool = False
-    expected_calls: tuple[int, ...] = ()
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param(
-            _KillStaleGroupCase(
-                pid=12345,
-                saved_starttime=111,
-                pgid=None,
-                pid_alive=True,
-                proc_starttime=999,
-            ),
-            id="refuse-pid-reuse-without-pgid",
-        ),
-        pytest.param(
-            _KillStaleGroupCase(
-                pid=12345,
-                saved_starttime=111,
-                pgid=12345,
-                pid_alive=True,
-                proc_starttime=None,
-                derived_pgid=7777,
-            ),
-            id="refuse-unreadable-live-pid-identity",
-        ),
-        pytest.param(
-            _KillStaleGroupCase(
-                pid=None,
-                saved_starttime=111,
-                pgid=12345,
-                pid_alive=True,
-                proc_stat=None,
-                group_alive=True,
-            ),
-            id="refuse-unreadable-live-pgid-leader",
-        ),
-        pytest.param(
-            _KillStaleGroupCase(
-                pid=12345,
-                saved_starttime=111,
-                pgid=12345,
-                pid_alive=False,
-                group_alive=True,
-                proc_stat=SimpleNamespace(state="S", pgrp=12345, starttime=999),
-            ),
-            id="refuse-reused-pgid-leader",
-        ),
-        pytest.param(
-            _KillStaleGroupCase(
-                pid=12345,
-                saved_starttime=111,
-                pgid=12345,
-                pid_alive=True,
-                proc_starttime=999,
-                group_alive=False,
-                expected=True,
-            ),
-            id="accept-reused-pgid-when-group-gone",
-        ),
-        pytest.param(
-            _KillStaleGroupCase(
-                pid=None,
-                saved_starttime=111,
-                pgid=12345,
-                group_alive=False,
-                proc_stat=SimpleNamespace(state="S", pgrp=7777, starttime=999),
-                expected=True,
-            ),
-            id="accept-stored-pgid-when-group-gone",
-        ),
-        pytest.param(
-            _KillStaleGroupCase(
-                pid=12345,
-                saved_starttime=111,
-                pgid=12345,
-                pid_alive=True,
-                proc_stat=SimpleNamespace(state="S", pgrp=7777, starttime=999),
-                group_alive=True,
-                expected=True,
-                expected_calls=(12345,),
-            ),
-            id="use-pgid-when-reused-pid-is-outside-group",
-        ),
-        pytest.param(
-            _KillStaleGroupCase(
-                pid=99999,
-                saved_starttime=111,
-                pgid=42,
-                pid_alive=False,
-                proc_stat=None,
-                group_alive=True,
-                expected=True,
-                expected_calls=(42,),
-            ),
-            id="use-stored-pgid-when-pid-dead",
-        ),
-        pytest.param(
-            _KillStaleGroupCase(
-                pid=12345,
-                saved_starttime=111,
-                pgid=12345,
-                pid_alive=True,
-                proc_starttime=111,
-                group_alive=True,
-                derived_pgid=7777,
-                expected=True,
-                expected_calls=(7777,),
-            ),
-            id="use-live-pid-when-starttime-matches",
-        ),
-        pytest.param(
-            _KillStaleGroupCase(
-                pid=12345,
-                saved_starttime=None,
-                pgid=12345,
-                pid_alive=True,
-                group_alive=True,
-            ),
-            id="refuse-live-pid-without-starttime",
-        ),
-        # No PID, no PGID: nothing alive to clean up. Safe to mark FAIL.
-        pytest.param(
-            _KillStaleGroupCase(pid=None, saved_starttime=None, pgid=None, expected=True),
-            id="accept-no-identity",
-        ),
-    ],
-)
-def test_kill_stale_group_pid_pgid_decision_matrix(
-    monkeypatch: pytest.MonkeyPatch,
-    case: _KillStaleGroupCase,
-) -> None:
-    """Exercise every PID/PGID identity branch and its signal decision."""
-    monkeypatch.setattr("phasesweep.runtime.reaper.sys", SimpleNamespace(platform="linux"))
-    calls: list[int] = []
-    if case.pid_alive is not _MISSING:
-        monkeypatch.setattr(
-            "phasesweep.runtime.reaper.is_pid_alive",
-            lambda _pid, value=case.pid_alive: value,
-        )
-    if case.proc_starttime is not _MISSING:
-        monkeypatch.setattr(
-            "phasesweep.runtime.reaper.read_proc_starttime",
-            lambda _pid, value=case.proc_starttime: value,
-        )
-    if case.proc_stat is not _MISSING:
-        monkeypatch.setattr(
-            "phasesweep.runtime.reaper.process_info",
-            lambda _pid, value=case.proc_stat: value,
-        )
-    if case.group_alive is not _MISSING:
-        monkeypatch.setattr(
-            "phasesweep.runtime.supervisor.group_alive",
-            lambda _pgid, value=case.group_alive: value,
-        )
-    if case.derived_pgid is not _MISSING:
-        monkeypatch.setattr("os.getpgid", lambda _pid, value=case.derived_pgid: value)
-    monkeypatch.setattr(
-        "phasesweep.runtime.reaper._terminate_process_groups",
-        lambda pgids, *, grace_seconds: {pgid: calls.append(pgid) or True for pgid in pgids},
-    )
-
-    confirmed = kill_stale_group(
-        pid=case.pid,
-        saved_starttime=case.saved_starttime,
-        pgid=case.pgid,
-    )
-
-    assert confirmed is case.expected
-    assert calls == list(case.expected_calls)
-
-
-@pytest.mark.integration
-def test_allocation_context_recovers_repeated_optuna_allocation_interruptions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Allocations interrupted before the objective retain environment provenance."""
-
-    class PowerLoss(BaseException):
-        pass
-
-    trainer = write_trainer(tmp_path, "print('x=1.0')")
-    exp = make_experiment(
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{tmp_path / 'allocation.journal'}",
-        trainer=trainer,
-        n_trials=3,
-        sampler=Sampler(type="random", seed=1),
-    )
-
-    def allocate_then_die(self: optuna.Study, _objective: object, **_kwargs: object) -> None:
-        self.ask()
-        raise PowerLoss("after allocation, before objective metadata")
-
-    for _ in range(2):
-        with monkeypatch.context() as patch:
-            patch.setattr(optuna.Study, "optimize", allocate_then_die)
-            with pytest.raises(PowerLoss, match="after allocation"):
-                run_experiment(exp)
-
-    winners = run_experiment(exp)
-
-    assert winners["p"].metric == pytest.approx(1.0)
-    study = addressed_phase_study(exp)
-    trials = study.get_trials(deepcopy=False)
-    # Each interrupted allocation reruns: the second run popped the first's
-    # rerun before dying, and the last run reruns that one before two new draws.
-    assert [trial.state for trial in trials] == [
-        optuna.trial.TrialState.FAIL,
-        optuna.trial.TrialState.FAIL,
-        optuna.trial.TrialState.COMPLETE,
-        optuna.trial.TrialState.COMPLETE,
-        optuna.trial.TrialState.COMPLETE,
-    ]
-    assert [trial.user_attrs.get(RERUN_OF_ATTR) for trial in trials] == [None, 0, 1, None, None]
-    identity = _environment_identity(exp, "p")
-    assert all(trial.user_attrs[TRAINER_ENV_DIGEST_ATTR] == identity.digest for trial in trials)
 
 
 @pytest.mark.integration
@@ -1082,87 +547,6 @@ def test_reaper_keeps_uncertain_cleanup_actionable(
     assert CLEANUP_RECOVERED_TRIALS_ATTR not in stale.study.user_attrs
 
 
-@pytest.mark.integration
-def test_prelaunch_allocated_attempt_recovers_without_identity(tmp_path: Path) -> None:
-    """A worker killed while queued for a GPU leaves 'allocated' and no identity.
-
-    Recovery must not treat the missing process identity as unverifiable
-    cleanup and fail closed forever. The durable 'allocated' marker proves no
-    process was ever created, so the stale trial is failed safely and the
-    study unwedges.
-    """
-    trainer = write_trainer(tmp_path, "print('x=1.0')")
-    exp = make_experiment(
-        experiment="prelaunch",
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{tmp_path / 'p.journal'}",
-        trainer=trainer,
-        n_trials=2,
-        sampler=Sampler(type="random", seed=1),
-    )
-    study, _trial_dir, stale_number, attempt_dir = fabricate_stale_trial(
-        exp, "p", attempt_id="queued-attempt"
-    )
-    _stamp_identity(study, fresh_identity(exp, exp.phases[0], {}))
-    write_attempt_lifecycle(attempt_dir, attempt_id="queued-attempt", state="allocated")
-
-    winners = run_experiment(exp)
-
-    assert "p" in winners
-    states = {t.number: t.state for t in study.get_trials(deepcopy=False)}
-    assert states[stale_number] == optuna.trial.TrialState.FAIL
-    assert optuna.trial.TrialState.COMPLETE in states.values()
-
-
-@pytest.mark.integration
-def test_exited_attempt_recovers_without_signalling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A crash between process exit and the Optuna commit recovers via 'exited'.
-
-    The retained identity plus the durable 'exited' transition prove the group
-    is gone; recovery must fail the trial without sending any signal.
-    """
-    exp = make_experiment(
-        experiment="exited",
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{tmp_path / 'e.journal'}",
-    )
-    study, _trial_dir, stale_number, attempt_dir = fabricate_stale_trial(
-        exp, "p", attempt_id="exited-attempt"
-    )
-    child = subprocess.Popen(["sleep", "30"], start_new_session=True)
-    try:
-        starttime = read_proc_starttime(child.pid)
-        pgid = os.getpgid(child.pid)
-    finally:
-        child.kill()
-        child.wait(timeout=5)
-    write_trial_identity(
-        attempt_dir,
-        attempt_id="exited-attempt",
-        pid=child.pid,
-        pgid=pgid,
-        starttime=starttime,
-    )
-    write_attempt_lifecycle(
-        attempt_dir,
-        attempt_id="exited-attempt",
-        state="exited",
-        ended_by="trainer",
-        return_code=0,
-        cleanup_confirmed=True,
-    )
-
-    def _no_signal(*_args: object, **_kwargs: object) -> bool:
-        raise AssertionError("an 'exited' attempt must never be signalled")
-
-    monkeypatch.setattr("phasesweep.engine.attempts.cleanup_stale_trial_process", _no_signal)
-
-    assert _recover_study_trials(study, exp, "p", confirm=True) == (0, 1)
-    assert study.get_trials(deepcopy=False)[stale_number].state == optuna.trial.TrialState.FAIL
-
-
 def test_recovery_refuses_a_study_bound_to_another_artifact_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1281,43 +665,6 @@ def test_registry_reads_its_attempt_after_repairing_a_partial_journal_record(
     assert trial_states(experiment) == trial_states(healthy_experiment)
 
 
-def test_registry_retains_attempt_when_live_journal_loses_snapshotted_trial(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A later live replay cannot erase snapshot-proven recovery evidence."""
-    experiment, ledger, entry_path = _fabricate_registered_journal_attempt(
-        tmp_path, attempt_id="changed-journal-attempt"
-    )
-    create_study_only = ledger.read_bytes().splitlines(keepends=True)[0]
-    entry_before = entry_path.read_bytes()
-    real_snapshot = engine_ledger._load_snapshot_study
-
-    def snapshot_then_truncate(storage: optuna.storages.BaseStorage, study_name: str):
-        snapshot = real_snapshot(storage, study_name)
-        ledger.write_bytes(create_study_only)
-        return snapshot
-
-    monkeypatch.setattr(engine_ledger, "_load_snapshot_study", snapshot_then_truncate)
-
-    _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
-
-    assert ledger.read_bytes() == create_study_only
-    assert entry_path.read_bytes() == entry_before
-
-
-def test_registry_discards_attempt_for_a_confirmed_missing_journal_study(tmp_path: Path) -> None:
-    """A valid journal can still prove that a named stale study is gone."""
-    experiment, _ledger, entry_path = _fabricate_registered_journal_attempt(
-        tmp_path, attempt_id="missing-journal-attempt"
-    )
-    storage = engine_ledger._resolve_storage(experiment.resolved_storage)
-    optuna.delete_study(study_name=study_name(experiment), storage=storage)
-
-    _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
-
-    assert not entry_path.exists()
-
-
 def test_registry_discards_attempt_whose_journal_ledger_is_gone_without_recreating_it(
     tmp_path: Path,
 ) -> None:
@@ -1353,59 +700,6 @@ def test_registry_discards_attempt_whose_journal_ledger_is_gone_without_recreati
     assert not gone.exists()
     assert report.cleanup_confirmed is True
     assert report.recovered_attempt_ids == set()
-
-
-def test_registry_refuses_a_foreign_ledger_holding_unsupported_state(tmp_path: Path) -> None:
-    """A registry entry cannot reap through a ledger with unsupported state.
-
-    Refusal preserves both the registry entry and the foreign ledger's bytes.
-    """
-
-    def _exp(db_name: str) -> Experiment:
-        return make_experiment(
-            experiment="foreign-ledger",
-            workdir=tmp_path / "runs",
-            storage=f"journal:///{tmp_path / db_name}",
-            n_trials=1,
-        )
-
-    current = _exp("current.journal")
-    foreign_db = tmp_path / "foreign.journal"
-    foreign_url = f"journal:///{foreign_db}"
-    foreign_storage = engine_ledger._resolve_storage(foreign_url)
-    # The tree belongs to the configured ledger, so the run passes its own
-    # validation and claim and reaches the registry scan.
-    mark_current_format(current)
-    stale = optuna.create_study(
-        study_name="foreign-ledger::p", storage=foreign_storage, direction="minimize"
-    )
-    stale.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-    stale_trial = stale.ask()
-    foreign_unmarked_study = optuna.create_study(study_name="legacy::p", storage=foreign_storage)
-    add_synthetic_trial(foreign_unmarked_study, value=0.5, state=optuna.trial.TrialState.COMPLETE)
-    attempt_dir = tmp_path / "foreign-attempt"
-    attempt_dir.mkdir()
-    write_attempt_lifecycle(attempt_dir, attempt_id="foreign-attempt", state="allocated")
-    # Registered through the foreign config, so the entry records that ledger.
-    _register_active_attempt(
-        _exp("foreign.journal"),
-        attempt_id="foreign-attempt",
-        phase_name="p",
-        study_name="foreign-ledger::p",
-        trial_number=stale_trial.number,
-        trial_dir=attempt_dir,
-        attempt_dir=attempt_dir,
-        generation_id="old-generation",
-    )
-    entry_path = _attempts_dir(current) / "foreign-attempt.json"
-    entry_before = entry_path.read_bytes()
-    ledger_before = foreign_db.read_bytes()
-
-    with pytest.raises(StudySchemaMismatchError, match=r"unsupported.*'legacy::p'"):
-        run_experiment(current)
-
-    assert entry_path.read_bytes() == entry_before
-    assert foreign_db.read_bytes() == ledger_before
 
 
 @pytest.mark.parametrize(

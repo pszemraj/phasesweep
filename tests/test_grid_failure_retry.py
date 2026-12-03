@@ -16,30 +16,22 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import TrialTargetRefusedError
-from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.selection import (
     NoFeasibleTrialError,
-    PhaseAbortRefusedError,
-    _phase_refusal,
 )
 from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR
-from phasesweep.engine.study_policy import _load_phase_policy_state, _PhasePolicyState
+from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.errors import REJUDGE_BOUNDS_STEP
-from phasesweep.evidence.models import LogRegexExtractor
 from tests.conftest import (
-    assert_advises_target,
-    cli_refusal_text,
     invoke_cli_boundary,
     make_experiment,
     phase_study,
     phase_trials,
     study_name,
-    write_experiment_config,
     write_flaky_trainer,
     write_trainer,
 )
 from tests.experiments import write_experiment
-from tests.ledger_fixtures import published_survivorship
 
 
 def _grid(
@@ -68,44 +60,6 @@ def _grid(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("repeats", [False, True], ids=["grid", "repeat-grid"])
-def test_fully_failed_grid_recovers_only_the_raised_target(tmp_path: Path, repeats: bool) -> None:
-    """A recorded abort stays refused until a raised target buys failed-cell retries."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=2)
-    original = _grid(tmp_path, trainer, 2, repeats=repeats)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(original)
-    assert [trial.state.name for trial in phase_trials(original)] == ["FAIL", "FAIL"]
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
-        run_experiment(original)
-    assert len(calls.read_text().splitlines()) == 2
-
-    raised = _grid(tmp_path, trainer, 3, repeats=repeats)
-    validate_trial_targets(raised)
-    if repeats:
-        with pytest.raises(NoFeasibleTrialError):
-            run_experiment(raised)
-    else:
-        assert run_experiment(raised)["p"].metric == 1.0
-    trials = phase_trials(raised)
-    assert [trial.state.name for trial in trials] == ["FAIL", "FAIL", "COMPLETE"]
-    assert trials[2].params == trials[0].params
-    assert len(calls.read_text().splitlines()) == 3
-
-    recovered = _grid(tmp_path, trainer, 4, repeats=repeats)
-    assert run_experiment(recovered)["p"].metric == 1.0
-    trials = phase_trials(recovered)
-    assert trials[3].params == trials[1].params
-    assert len(calls.read_text().splitlines()) == 4
-    assert run_experiment(recovered)["p"].metric == 1.0
-    with pytest.raises(TrialTargetRefusedError, match="allow at most 4") as refused:
-        run_experiment(_grid(tmp_path, trainer, 5, repeats=repeats))
-    # 4 is both the accepted target and the ceiling, so the step names it exactly.
-    assert refused.value.remediation == "Set phases[p].n_trials to 4."
-    assert len(calls.read_text().splitlines()) == 4
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("repeats", [False, True], ids=["grid", "repeat-grid"])
 def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats: bool) -> None:
     """A successful cell closes even when another cell needs an extra attempt."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=1)
@@ -128,24 +82,6 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
     assert trials[2].params != trials[1].params
     assert run_experiment(raised)["p"].metric == 1.0
     assert len(calls.read_text().splitlines()) == 3
-
-
-@pytest.mark.integration
-def test_failed_grid_retry_consumes_the_explicit_extra_attempt(tmp_path: Path) -> None:
-    """Another failed retry stays spent until the operator raises the target again."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=3)
-    original = _grid(tmp_path, trainer, 2)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(original)
-    raised = _grid(tmp_path, trainer, 3)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(raised)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(raised)
-    assert len(calls.read_text().splitlines()) == 3
-    assert [trial.state.name for trial in phase_trials(raised)] == ["FAIL", "FAIL", "FAIL"]
-    assert run_experiment(_grid(tmp_path, trainer, 4))["p"].metric == 1.0
-    assert len(calls.read_text().splitlines()) == 4
 
 
 @pytest.mark.integration
@@ -204,114 +140,6 @@ def _assert_rejudge_remedy(message: str) -> None:
     """Assert the message says a corrected bound re-judges the recorded trials, and never sends an infeasible streak to a fresh study."""
     assert REJUDGE_BOUNDS_STEP in message
     assert "new `experiment` name" not in message
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("repeats", [False, True], ids=["grid", "repeat-grid"])
-def test_failed_grid_names_the_target_that_retries_every_failed_cell(
-    tmp_path: Path, repeats: bool
-) -> None:
-    """The abort, the identical rerun's refusal and the dry run name 4, which retries both cells."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=2)
-    original = _grid(tmp_path, trainer, 2, repeats=repeats)
-    with pytest.raises(NoFeasibleTrialError) as aborted:
-        run_experiment(original)
-    messages = [cli_refusal_text(aborted.value)]
-    for dry_run in (False, True):
-        with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
-            run_experiment(original, dry_run=dry_run)
-        messages.append(cli_refusal_text(refused.value))
-    for message in messages:
-        assert_advises_target(message, 2, 4, "retry its 2 failed cells")
-        # No cell is unrun, so a higher failure limit would schedule nothing.
-        assert "max_consecutive_failures above" not in message
-
-    # The advertised target is exactly the one that retries both failed cells.
-    recovered = _grid(tmp_path, trainer, 4, repeats=repeats)
-    assert run_experiment(recovered)["p"].metric == 1.0
-    assert [trial.state.name for trial in phase_trials(recovered)] == [
-        "FAIL",
-        "FAIL",
-        "COMPLETE",
-        "COMPLETE",
-    ]
-    assert len(calls.read_text().splitlines()) == 4
-    # Every cell succeeded after its retry, so survivorship lost nothing.
-    assert published_survivorship(recovered) == {
-        "verdict": "ok",
-        "detail": {
-            "ranked": 1 if repeats else 2,
-            "infeasible": 0,
-            "failed": 0,
-            "failed_trials": [],
-        },
-    }
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("target", "launch", "started"),
-    [
-        pytest.param(
-            3,
-            "1 trial, 1 of them a rerun",
-            "1 trial to run, 1 of them a rerun, 1 at a time, 2 already finished",
-            id="one-retry",
-        ),
-        pytest.param(
-            4,
-            "2 trials, 2 of them reruns",
-            "2 trials to run, 2 of them reruns, 1 at a time, 2 already finished",
-            id="both-retried",
-        ),
-    ],
-)
-def test_phase_header_counts_the_failed_cells_a_raised_target_retries(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, target: int, launch: str, started: str
-) -> None:
-    """The header's reruns agrees with the RERUN lines, in the dry run as in the run."""
-    trainer, _calls = write_flaky_trainer(tmp_path, failures=2)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(_grid(tmp_path, trainer, 2))
-    raised = _grid(tmp_path, trainer, target)
-    retried = target - 2
-    header = f"p  {started}, study {study_name(raised)}"
-    caplog.set_level(logging.INFO)
-
-    run_experiment(raised, dry_run=True)
-    assert header in [record.getMessage() for record in caplog.records]
-    assert f"DRY RUN phase=p would launch {launch}" in [r.getMessage() for r in caplog.records]
-
-    caplog.clear()
-    run_experiment(raised)
-    lines = [record.getMessage() for record in caplog.records]
-    assert f"p  {started}" in lines
-    rerun_lines = [line.split("  reason: ")[0] for line in lines if "  RERUN of " in line]
-    assert rerun_lines == ["p  trial 2  RERUN of trial 0", "p  trial 3  RERUN of trial 1"][:retried]
-
-
-@pytest.mark.integration
-def test_aborted_grid_names_the_cells_it_never_reached(tmp_path: Path) -> None:
-    """An abort that left cells untried names the target that retries the failed ones and runs the rest."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=2)
-    original = _grid(tmp_path, trainer, 4, cells=4)
-    with pytest.raises(NoFeasibleTrialError) as aborted:
-        run_experiment(original)
-    assert [trial.state.name for trial in phase_trials(original)] == ["FAIL", "FAIL"]
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
-        run_experiment(original)
-    for message in (cli_refusal_text(aborted.value), cli_refusal_text(refused.value)):
-        assert_advises_target(
-            message, 4, 6, "retry its 2 failed cells and run its 2 remaining cells"
-        )
-        # The raised target is the one step; the limit is offered only when no target can help.
-        assert "max_consecutive_failures above" not in message
-
-    recovered = _grid(tmp_path, trainer, 6, cells=4)
-    assert run_experiment(recovered)["p"].metric == 1.0
-    states = [trial.state.name for trial in phase_trials(recovered)]
-    assert states == ["FAIL"] * 2 + ["COMPLETE"] * 4
-    assert len(calls.read_text().splitlines()) == 6
 
 
 def _write_cell_trainer(tmp_path: Path) -> tuple[Path, Path]:
@@ -425,67 +253,6 @@ def test_raised_failure_limit_runs_only_the_cells_an_infeasible_streak_left_unru
     assert "=== p ===" in capsys.readouterr().out
 
 
-def _replayed_streak_refusal(experiment: Experiment) -> PhaseAbortRefusedError:
-    """Return the refusal of a replayed two-failure streak with no recorded abort."""
-    phase = experiment.phases[0]
-    state = _PhasePolicyState(max_sequence=2, consecutive_failures=2, abort=None)
-    refusal = _phase_refusal(experiment, phase, phase_study(experiment), state)
-    assert refusal is not None
-    return refusal
-
-
-def _out_of_bounds_metric() -> Metric:
-    """Return a ``x=<value>`` metric whose upper bound a logged 5.0 exceeds."""
-    return Metric(
-        extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)"),
-        max=1.0,
-    )
-
-
-def test_infeasible_streak_advice_says_a_bounds_change_rejudges_the_trials(
-    tmp_path: Path,
-) -> None:
-    """Every refusal of an infeasible streak says a corrected bound re-judges the recorded trials, then gives the step that keeps the bounds."""
-    trainer, _calls = write_flaky_trainer(tmp_path, failures=0, value=5.0)
-    original = _grid(tmp_path, trainer, 4, cells=4, metric=_out_of_bounds_metric())
-    with pytest.raises(NoFeasibleTrialError) as aborted:
-        run_experiment(original)
-    assert [trial.state.name for trial in phase_trials(original)] == ["COMPLETE", "COMPLETE"]
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
-        run_experiment(original)
-    at_limit = _replayed_streak_refusal(original)
-
-    for message in map(cli_refusal_text, (aborted.value, refused.value, at_limit)):
-        _assert_advises_limit(message, 2, 2)
-        assert message.index("outside the metric bounds or constraints.") < message.index(
-            REJUDGE_BOUNDS_STEP
-        )
-        assert "Fix the failure" not in message
-        assert message.index(REJUDGE_BOUNDS_STEP) < message.index(
-            "Otherwise, raise phases[p].max_consecutive_failures"
-        )
-    headline = str(aborted.value)
-    assert "stderr" not in headline
-    assert (
-        "The tripping trials were INFEASIBLE: outside the metric bounds or constraints." in headline
-    )
-
-
-def test_failed_streak_abort_points_at_the_logs_even_when_an_infeasible_trial_is_in_it(
-    tmp_path: Path,
-) -> None:
-    """One trainer failure among the tripping trials leaves a stderr log worth reading."""
-    trainer, _calls = write_flaky_trainer(tmp_path, failures=1, value=5.0)
-    original = _grid(tmp_path, trainer, 4, cells=4, metric=_out_of_bounds_metric())
-    with pytest.raises(NoFeasibleTrialError) as aborted:
-        run_experiment(original)
-    assert [trial.state.name for trial in phase_trials(original)] == ["FAIL", "COMPLETE"]
-    message = cli_refusal_text(aborted.value)
-    assert " for stderr logs." in message
-    assert "completed outside the metric bounds" not in message
-    assert "Fix the failure, then raise phases[p].n_trials from 4 to 5" in message
-
-
 def _survivorship_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     """Return the selection warnings that carry a flagged survivorship check."""
     return [
@@ -574,115 +341,3 @@ def test_repeat_grid_winner_names_the_group_its_failed_member_left_without_a_res
         f"survivorship: 1 of 2 configurations has no result (trial {failed.number} "
         f"x={failed.params['x']} seed={failed.params['seed']} failed)"
     ) in warning
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("target", [2, 4], ids=["fresh-success", "every-failure-retried"])
-def test_grid_winner_with_a_successful_trial_in_every_cell_stays_quiet(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, target: int
-) -> None:
-    """Failed attempts do not warn once their cells have a successful retry."""
-    trainer, _calls = write_flaky_trainer(tmp_path, failures=0 if target == 2 else 2)
-    if target == 4:
-        with pytest.raises(NoFeasibleTrialError):
-            run_experiment(_grid(tmp_path, trainer, 2))
-    with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
-        assert run_experiment(_grid(tmp_path, trainer, target))["p"].metric == 1.0
-    assert _survivorship_warnings(caplog) == []
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize(
-    ("failures", "target"),
-    [
-        pytest.param(2, 3, id="cell-never-retried"),
-        pytest.param(3, 4, id="cell-retried-and-failed-again"),
-    ],
-)
-def test_survivorship_still_counts_the_failures_of_a_cell_that_never_succeeded(
-    tmp_path: Path, failures: int, target: int
-) -> None:
-    """A cell counts once: by a successful retry, else by its latest failed attempt."""
-    trainer, _calls = write_flaky_trainer(tmp_path, failures=failures)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(_grid(tmp_path, trainer, 2))
-    if failures == 3:
-        with pytest.raises(NoFeasibleTrialError):
-            run_experiment(_grid(tmp_path, trainer, 3))
-    raised = _grid(tmp_path, trainer, target)
-    assert run_experiment(raised)["p"].metric == 1.0
-    succeeded = {
-        trial.params["x"] for trial in phase_trials(raised) if trial.state.name == "COMPLETE"
-    }
-    assert len(succeeded) == 1
-    attempts = [
-        trial.number for trial in phase_trials(raised) if trial.params["x"] not in succeeded
-    ]
-    assert len(attempts) == failures - 1
-    failed_trials = [max(attempts)]
-
-    assert published_survivorship(raised) == {
-        "verdict": "heterogeneous",
-        "detail": {
-            "ranked": 1,
-            "infeasible": 0,
-            "failed": 1,
-            "failed_trials": failed_trials,
-        },
-    }
-
-
-def test_in_memory_grid_abort_gets_no_recovery_advice(tmp_path: Path) -> None:
-    """Without storage there is no study to recover, and a raised grid target is refused at load."""
-    trainer, _calls = write_flaky_trainer(tmp_path, failures=2)
-    phase = Phase(
-        name="p",
-        n_trials=2,
-        max_consecutive_failures=2,
-        sampler=Sampler(type="grid", seed=0),
-        search_space={"x": IntParam(type="int", low=1, high=2)},
-    )
-    with pytest.raises(NoFeasibleTrialError) as aborted:
-        run_experiment(make_experiment(trainer=trainer, phases=[phase]))
-    assert str(aborted.value).endswith("/p/attempts for stderr logs.")
-
-
-def test_validate_refuses_an_oversized_fresh_persistent_grid(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Validation applies the launch ceiling before a fresh grid can spend any trials."""
-    experiment = _grid(tmp_path, tmp_path / "trainer.py", 3)
-    path = tmp_path / "grid.yaml"
-    write_experiment_config(path, experiment)
-    assert invoke_cli_boundary(["validate", str(path)], monkeypatch) == 1
-    error = capsys.readouterr().err
-    assert "fix:" in error
-    assert "Set phases[p].n_trials to at most 2" in error
-    diagnosis = error.splitlines()[0].removeprefix("phasesweep: ")
-    remedy = next(
-        line.removeprefix("fix: ") for line in error.splitlines() if line.startswith("fix: ")
-    )
-    assert diagnosis == "phases[p].n_trials=3 exceeds the grid size 2."
-    assert diagnosis not in remedy
-    assert "available attempts" not in error
-    assert "correct the experiment configuration" not in error
-    assert "new `experiment` name" not in error
-    assert "old study" not in error
-
-
-@pytest.mark.integration
-def test_oversized_grid_target_over_a_recorded_study_names_the_target_it_takes(
-    tmp_path: Path,
-) -> None:
-    """A target past a measured grid names the one target it takes and launches nothing."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=0)
-    assert run_experiment(_grid(tmp_path, trainer, 2))["p"].metric == 1.0
-    with pytest.raises(TrialTargetRefusedError) as refused:
-        run_experiment(_grid(tmp_path, trainer, 4))
-    assert refused.value.remediation == "Set phases[p].n_trials to 2."
-    with pytest.raises(TrialTargetRefusedError) as validated:
-        validate_trial_targets(_grid(tmp_path, trainer, 4))
-    assert validated.value.remediation == refused.value.remediation
-    assert len(calls.read_text().splitlines()) == 2

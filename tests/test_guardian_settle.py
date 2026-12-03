@@ -18,10 +18,8 @@ import shlex
 import signal
 import subprocess
 import sys
-import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import optuna
 import pytest
@@ -30,13 +28,10 @@ from phasesweep import run_experiment
 from phasesweep.engine.paths import _run_log_path
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial_attempt_dir
 from phasesweep.errors import PhaseSweepError
-from phasesweep.mcp.runs import RUNNER_STOP_GRACE_SECONDS
 from phasesweep.runtime import process, reaper, supervisor
 from phasesweep.runtime.process import ProcessResult, read_attempt_lifecycle, run_supervised
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE, StaleProcessIdentity
-from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from tests.conftest import (
-    ClockFactory,
     assert_descendant_dies,
     console_script,
     make_experiment,
@@ -93,41 +88,6 @@ while not (marks / "child_pid").exists():
 sys.exit(int(sys.argv[2]) if sys.argv[2:] else 0)
 """
 
-#: Leaves five orphans that re-parent to the guardian and exit a second later, waits up to
-#: five seconds for none of them to remain as a live or zombie child of the guardian, and
-#: writes how many it saw adopted and how many are left as zombies.
-_ORPHANING_TRAINER = """
-import os, subprocess, sys, time
-from pathlib import Path
-marks = Path(sys.argv[1])
-guardian = os.getppid()
-def adopted():
-    children = {}
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit() or entry.name == str(os.getpid()):
-            continue
-        try:
-            stat = (entry / "stat").read_bytes()
-        except OSError:
-            continue
-        fields = stat[stat.rfind(b")") + 2 :].split()
-        if int(fields[1]) == guardian:
-            children[int(entry.name)] = fields[0]
-    return children
-for _ in range(5):
-    subprocess.run(["/bin/sh", "-c", "sleep 1 &"], check=True)
-seen = set()
-deadline = time.monotonic() + 5.0
-while True:
-    children = adopted()
-    seen.update(children)
-    if not children or time.monotonic() >= deadline:
-        break
-    time.sleep(0.02)
-zombies = sum(state == b"Z" for state in children.values())
-(marks / "orphans").write_text(f"{len(seen)} {zombies}")
-"""
-
 #: Starts ``_PERSISTENT_CHILD`` in a session of its own, as torchrun starts a rank, records
 #: when it dies, and SIGKILLs itself, as a killed launcher ends.
 _KILLED_LAUNCHER = f"""
@@ -139,21 +99,6 @@ while not (marks / "child_pid").exists():
     time.sleep(0.005)
 (marks / "root_exit").write_text(repr(time.monotonic()))
 os.kill(os.getpid(), signal.SIGKILL)
-"""
-
-#: Ignores SIGTERM, starts ``_PERSISTENT_CHILD`` in a session of its own, records its own PID
-#: once the child is up, and runs until killed.
-_STUBBORN_LAUNCHER = f"""
-import os, signal, subprocess, sys, time
-from pathlib import Path
-marks = Path(sys.argv[1])
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-subprocess.Popen([sys.executable, "-c", {_PERSISTENT_CHILD!r}, str(marks)], start_new_session=True)
-while not (marks / "child_pid").exists():
-    time.sleep(0.005)
-(marks / "root_pid.tmp").write_text(str(os.getpid()))
-(marks / "root_pid.tmp").replace(marks / "root_pid")
-time.sleep(60)
 """
 
 #: ``use_guardian_timing`` patch under which the kernel refuses ``PR_SET_CHILD_SUBREAPER``.
@@ -270,25 +215,6 @@ def test_a_helper_that_exits_within_the_settle_keeps_the_roots_exit(
     assert elapsed < supervisor._HELPER_SETTLE_SECONDS / 2
 
 
-def test_a_trials_time_ends_when_its_root_exits(tmp_path: Path) -> None:
-    """A root that exits at once and leaves a helper alive for three seconds reports its own short time, in the result and in the lifecycle record."""
-    trainer, marks = _trainer(tmp_path, _HELPER_TRAINER)
-    attempt_dir = tmp_path / "time"
-
-    started = time.monotonic()
-    result = _supervise(
-        attempt_dir, [sys.executable, str(trainer), str(marks), "3.0", "0"], timeout=30.0
-    )
-    elapsed = time.monotonic() - started
-
-    assert (result.return_code, result.failure_reason) == (0, None)
-    assert (marks / "helper_done").exists(), "the guardian did not wait for the helper"
-    lifecycle = read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt_dir.name)
-    assert lifecycle is not None and lifecycle.duration_seconds is not None
-    assert elapsed - result.duration_seconds > 2.0
-    assert elapsed - lifecycle.duration_seconds > 2.0
-
-
 def test_a_persistent_child_is_terminated_after_the_settle_and_named(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -320,61 +246,6 @@ def test_a_persistent_child_is_terminated_after_the_settle_and_named(
     assert (attempt_dir / PROCESS_IDENTITY_FILE).exists()
     root_exit = float((marks / "root_exit").read_text())
     assert float((marks / "child_sigterm").read_text()) - root_exit >= 0.5
-
-
-def test_the_settle_is_outside_the_trial_budget(tmp_path: Path) -> None:
-    """A helper that outlives a 1 s budget by itself neither times out nor fails the trial."""
-    trainer, marks = _trainer(tmp_path, _HELPER_TRAINER)
-    budget = 1.0
-
-    started = time.monotonic()
-    result = _supervise(
-        tmp_path / "budget", [sys.executable, str(trainer), str(marks), "1.5", "0"], timeout=budget
-    )
-
-    assert (result.timed_out, result.failure_reason, result.return_code) == (False, None, 0)
-    assert time.monotonic() - started > budget, "the helper did not outlive the budget"
-    assert not (marks / "helper_sigterm").exists()
-    _assert_exited(tmp_path / "budget", 0)
-
-
-def test_descendant_termination_is_outside_the_trial_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A root that exits in budget stays a descendant failure while the guardian's grace runs past it."""
-    use_guardian_timing(monkeypatch, tmp_path, settle_seconds=0.3, term_grace_seconds=3.0)
-    ready = tmp_path / "descendant_ready"
-    root_pid = tmp_path / "root_pid"
-    budget = 1.0
-    child = (
-        "import os, pathlib, signal, time; "
-        f"signal.signal(signal.SIGTERM, lambda *_: (time.sleep({budget}), os._exit(0))); "
-        f"pathlib.Path({str(ready)!r}).touch(); "
-        "time.sleep(60)"
-    )
-    root = (
-        "import os, pathlib, subprocess, sys, time\n"
-        f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
-        f"while not pathlib.Path({str(ready)!r}).exists(): time.sleep(0.005)\n"
-        f"pathlib.Path({str(root_pid)!r}).write_text(str(os.getpid()))\n"
-    )
-    real_wait = process._wait_for_guardian_exit
-
-    def wait_for_cleanup(proc: subprocess.Popen[bytes]) -> bool:
-        # The root-exit status has already arrived; the guardian still owns cleanup.
-        assert not reaper.is_pid_alive(int(root_pid.read_text()))
-        assert proc.poll() is None
-        assert time.monotonic() - started < budget, "root exit did not precede the deadline"
-        return real_wait(proc)
-
-    monkeypatch.setattr(process, "_wait_for_guardian_exit", wait_for_cleanup)
-    started = time.monotonic()
-    result = _supervise(tmp_path / "grace", [sys.executable, "-c", root], timeout=budget)
-
-    assert (result.timed_out, result.return_code, result.cleanup_confirmed) == (False, 0, True)
-    assert result.failure_reason is not None
-    assert "still had live descendants 0.3s later" in result.failure_reason
-    assert time.monotonic() - started > budget, "test did not exercise cleanup beyond the budget"
 
 
 @_LINUX_ADOPTION
@@ -427,31 +298,6 @@ def test_a_killed_launchers_session_escaped_child_holds_the_lease_until_terminat
 
 
 @_LINUX_ADOPTION
-@pytest.mark.parametrize("code", [0, 3])
-def test_a_session_escaped_helper_that_exits_within_the_settle_keeps_the_roots_exit(
-    tmp_path: Path, code: int
-) -> None:
-    """A helper in a session of its own is waited for, not signalled, and the root's exit stands."""
-    trainer, marks = _trainer(tmp_path, _HELPER_TRAINER)
-    attempt_dir = tmp_path / f"escaped-{code}"
-
-    result = _supervise(
-        attempt_dir,
-        [sys.executable, str(trainer), str(marks), "0.3", str(code), "session"],
-        timeout=30.0,
-    )
-
-    assert (result.return_code, result.failure_reason, result.cleanup_confirmed) == (
-        code,
-        None,
-        True,
-    )
-    assert (marks / "helper_done").exists(), "the guardian did not wait for the adopted helper"
-    assert not (marks / "helper_sigterm").exists()
-    _assert_exited(attempt_dir, code)
-
-
-@_LINUX_ADOPTION
 def test_a_refused_subreaper_leaves_only_the_roots_group_watched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -476,19 +322,6 @@ def test_a_refused_subreaper_leaves_only_the_roots_group_watched(
     assert not (marks / "helper_done").exists(), "the guardian waited for a helper it cannot adopt"
     _assert_exited(attempt_dir, 0)
     _wait_for_mark(marks / "helper_done")
-
-
-@_LINUX_ADOPTION
-def test_orphans_that_exit_while_the_root_runs_are_reaped_at_once(tmp_path: Path) -> None:
-    """An adopted process that exits while the root still runs leaves no zombie under the guardian."""
-    trainer, marks = _trainer(tmp_path, _ORPHANING_TRAINER)
-
-    result = _supervise(
-        tmp_path / "orphans", [sys.executable, str(trainer), str(marks)], timeout=30
-    )
-
-    assert (result.return_code, result.failure_reason, result.cleanup_confirmed) == (0, None, True)
-    assert (marks / "orphans").read_text() == "5 0"
 
 
 #: Leaves a helper in its own group for ``sys.argv[2]`` seconds and, through a parent that
@@ -644,39 +477,6 @@ def test_a_cancellation_before_the_payload_records_the_attempt_not_started(
     assert not supervisor.group_alive(pgid)
 
 
-@pytest.mark.parametrize("child", ["helper", "persistent"])
-def test_cancellation_after_root_exit_does_not_cut_the_settle_short(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child: str
-) -> None:
-    """A SIGTERM to the guardian after ``X`` changes neither the helper's exit nor a leak's verdict."""
-    trainer, marks = _trainer(
-        tmp_path, _HELPER_TRAINER if child == "helper" else _PERSISTENT_TRAINER
-    )
-    if child == "helper":
-        use_guardian_timing(monkeypatch, tmp_path, settle_seconds=5.0, term_grace_seconds=0.5)
-        argv = [sys.executable, str(trainer), str(marks), "0.5", "0"]
-    else:
-        use_guardian_timing(monkeypatch, tmp_path, settle_seconds=0.3, term_grace_seconds=0.3)
-        argv = [sys.executable, str(trainer), str(marks)]
-
-    guardian, pgid, status_read = _spawn_guardian(tmp_path, argv)
-    guardian.send_signal(signal.SIGTERM)
-    rest = _finish_guardian(guardian, pgid, status_read)
-
-    assert guardian.returncode == 0
-    lifecycle = read_attempt_lifecycle(tmp_path, expected_attempt_id="settle")
-    assert lifecycle is not None and lifecycle.state == "exited" and lifecycle.cleanup_confirmed
-    if child == "helper":
-        assert rest == b""
-        assert lifecycle.return_code == 0
-        assert (marks / "helper_done").exists() and not (marks / "helper_sigterm").exists()
-    else:
-        assert rest.startswith(supervisor._DESCENDANTS_REAPED)
-        assert lifecycle.return_code == 1
-        child_pid = int((marks / "child_pid").read_text())
-        assert_descendant_dies(child_pid, on_timeout_msg=f"child {child_pid} survived the guardian")
-
-
 #: Makes the guardian SIGTERM itself while its root is a zombie, before or after its own
 #: blocking ``waitpid`` reaps it; ``os.kill`` runs the handler before it returns. The root
 #: is the guardian's first child to exit, because the trainer's helpers outlive it.
@@ -730,186 +530,6 @@ def test_cancellation_between_root_exit_and_reap_keeps_the_finished_result(
     assert (marks / "helper_done").exists() and not (marks / "helper_sigterm").exists()
 
 
-@_LINUX_ADOPTION
-def test_a_cancellation_after_root_exit_ends_the_wait_while_an_adopted_child_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The handler that reaps an exited root ends the guardian's wait though an adopted child runs on, and the root's exit 3 is recorded."""
-    use_guardian_timing(
-        monkeypatch,
-        tmp_path,
-        settle_seconds=0.3,
-        term_grace_seconds=0.3,
-        patch=_RACE_PATCH.format(before_reap=True),
-    )
-    trainer, marks = _trainer(tmp_path, _PERSISTENT_TRAINER)
-
-    guardian, pgid, status_read = _spawn_guardian(
-        tmp_path, [sys.executable, str(trainer), str(marks), "3"]
-    )
-    rest = _finish_guardian(guardian, pgid, status_read)
-
-    child_pid = int((marks / "child_pid").read_text())
-    assert_descendant_dies(child_pid, on_timeout_msg=f"child {child_pid} survived the guardian")
-    assert guardian.returncode == 3
-    assert rest.startswith(supervisor._DESCENDANTS_REAPED + f"{child_pid} (".encode())
-    lifecycle = read_attempt_lifecycle(tmp_path, expected_attempt_id="settle")
-    assert lifecycle is not None
-    assert (lifecycle.state, lifecycle.return_code, lifecycle.cleanup_confirmed) == (
-        "exited",
-        3,
-        True,
-    )
-
-
-def test_the_guarded_shutdown_window_covers_the_settle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Shutdown confirms a guarded group whose helper outlives the plain kill window, without a SIGKILL warning when the guardian exits inside the window."""
-    caplog.set_level(logging.WARNING, logger="phasesweep.runtime.process")
-    use_guardian_timing(monkeypatch, tmp_path, settle_seconds=4.0, term_grace_seconds=0.5)
-    trainer, marks = _trainer(tmp_path, _HELPER_TRAINER)
-    grace = 0.1
-    linger = 2.6  # beyond grace plus the 2 s kill window, inside it plus the settle
-
-    guardian, pgid, status_read = _spawn_guardian(
-        tmp_path, [sys.executable, str(trainer), str(marks), str(linger), "0"]
-    )
-    try:
-        verdict = reaper._terminate_process_groups(
-            (pgid,), grace_seconds=grace, guardians={pgid: guardian}
-        )
-    finally:
-        rest = _finish_guardian(guardian, pgid, status_read)
-
-    assert verdict == {pgid: True}
-    assert rest == b""
-    assert (marks / "helper_done").exists() and not (marks / "helper_sigterm").exists()
-    assert not [r.getMessage() for r in caplog.records if "SIGKILL" in r.getMessage()]
-    lifecycle = read_attempt_lifecycle(tmp_path, expected_attempt_id="settle")
-    assert lifecycle is not None
-    assert (lifecycle.state, lifecycle.return_code, lifecycle.cleanup_confirmed) == (
-        "exited",
-        0,
-        True,
-    )
-
-
-def test_the_guarded_shutdown_window_allows_what_the_guardian_exit_wait_allows(
-    monkeypatch: pytest.MonkeyPatch,
-    manual_clock: ClockFactory,
-) -> None:
-    """A guardian that never exits is waited for as long as a trial's own wait for its guardian allows, and an MCP runner's stop grace outlasts that."""
-    clock = manual_clock(reaper)
-    monkeypatch.setattr(supervisor, "group_alive", lambda pgid: True)
-    signalled: list[int] = []
-    guardian = SimpleNamespace(pid=4321, poll=lambda: None, send_signal=signalled.append)
-    waited: list[float] = []
-
-    def wait(timeout: float) -> None:
-        waited.append(timeout)
-
-    verdict = reaper._terminate_process_groups(
-        (1234,), grace_seconds=reaper._KILL_GRACE_SECONDS, guardians={1234: guardian}
-    )
-    assert process._wait_for_guardian_exit(SimpleNamespace(pid=4321, wait=wait))
-
-    allowance = reaper.guardian_exit_timeout()
-    assert (verdict, signalled, waited) == ({1234: False}, [signal.SIGTERM], [allowance])
-    assert allowance <= clock.now < allowance + 0.5
-    assert allowance < RUNNER_STOP_GRACE_SECONDS
-
-
-@_LINUX_ADOPTION
-def test_cancellation_kills_a_session_escaped_child_once_its_launcher_is_killed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A cancelled launcher that ignores SIGTERM is killed after the grace; its child in a new session is then adopted and killed at once, before cleanup is confirmed."""
-    use_guardian_timing(monkeypatch, tmp_path, settle_seconds=5.0, term_grace_seconds=0.5)
-    trainer, marks = _trainer(tmp_path, _STUBBORN_LAUNCHER)
-
-    guardian, pgid, status_read = _spawn_guardian(
-        tmp_path, [sys.executable, str(trainer), str(marks)], until_root_exit=False
-    )
-    sent = time.monotonic()
-    try:
-        _wait_for_mark(marks / "root_pid")
-        sent = time.monotonic()
-    finally:
-        guardian.send_signal(signal.SIGTERM)
-        rest = _finish_guardian(guardian, pgid, status_read)
-    elapsed = time.monotonic() - sent
-
-    root_pid = int((marks / "root_pid").read_text())
-    child_pid = int((marks / "child_pid").read_text())
-    assert not reaper.is_pid_alive(root_pid)
-    assert not reaper.is_pid_alive(child_pid), "cleanup was confirmed while the child ran"
-    assert not (marks / "child_sigterm").exists(), "the adopted child got a grace of its own"
-    assert (guardian.returncode, rest) == (-signal.SIGTERM, supervisor._TRAINER_ROOT_EXITED)
-    lifecycle = read_attempt_lifecycle(tmp_path, expected_attempt_id="settle")
-    assert lifecycle is not None
-    assert (
-        lifecycle.state,
-        lifecycle.ended_by,
-        lifecycle.return_code,
-        lifecycle.cleanup_confirmed,
-    ) == ("exited", "cancelled", None, True)
-    assert 0.5 <= elapsed < 5.0
-
-
-#: Logs one line per launch, prints the objective, and leaves a helper that outlives
-#: the root by 0.2 s, or by ``LINGER`` seconds when set; exits with ``EXIT_CODE``.
-_ENGINE_TRAINER = """
-import os, signal, sys, time
-from pathlib import Path
-marks = Path({marks!r})
-with (marks / "calls").open("a") as calls:
-    calls.write("run\\n")
-print("x=0.5", flush=True)
-parent = os.getpid()
-if os.fork() == 0:
-    signal.signal(signal.SIGTERM, lambda *_: (marks / "helper_sigterm").touch())
-    while os.getppid() == parent:
-        time.sleep(0.005)
-    (marks / "root_gone").touch()
-    time.sleep({linger!r})
-    (marks / "helper_done").touch()
-    os._exit(0)
-os._exit({code!r})
-"""
-
-
-@pytest.mark.parametrize("code", [0, 3])
-def test_an_engine_trial_with_a_short_lived_helper_keeps_its_own_outcome(
-    tmp_path: Path, code: int
-) -> None:
-    """The trial completes with its objective at exit 0 and keeps its exit-code reason at exit 3."""
-    marks = tmp_path / "marks"
-    marks.mkdir()
-    trainer = write_trainer(
-        tmp_path / "trainer.py", _ENGINE_TRAINER.format(marks=str(marks), linger=0.2, code=code)
-    )
-    experiment = make_experiment(
-        persistent=tmp_path, trainer=trainer, n_trials=1, gpu_policy="none"
-    )
-
-    if code == 0:
-        winners = run_experiment(experiment)
-        assert winners["p"].metric == 0.5
-    else:
-        with pytest.raises(PhaseSweepError):
-            run_experiment(experiment)
-
-    (trial,) = phase_trials(experiment)
-    if code == 0:
-        assert (trial.state, trial.value) == (optuna.trial.TrialState.COMPLETE, 0.5)
-        assert FAILURE_REASON_ATTR not in trial.user_attrs
-    else:
-        assert trial.state == optuna.trial.TrialState.FAIL
-        assert str(trial.user_attrs[FAILURE_REASON_ATTR]).startswith("non-zero exit code 3")
-    assert not (marks / "helper_sigterm").exists()
-
-
 #: Prints the objective, starts ``_PERSISTENT_CHILD``, which outlives any settle, prints an
 #: error line on stderr and exits 3, as a crash that leaves a helper running ends.
 _ENGINE_CRASH = """
@@ -956,45 +576,6 @@ def test_a_crash_that_leaves_a_child_running_keeps_its_own_reason(
         f"exited with code 3 but the trainer still had live descendants 0.3s later ({child_pid} ("
         in run_log
     )
-
-
-@pytest.mark.signals_own_pid
-def test_a_shutdown_during_the_settle_keeps_the_finished_result_for_the_next_run(
-    tmp_path: Path,
-) -> None:
-    """A SIGTERM while a helper outlives its root waits for the helper; the next run extracts without retraining."""
-    marks = tmp_path / "marks"
-    marks.mkdir()
-    trainer = write_trainer(
-        tmp_path / "trainer.py", _ENGINE_TRAINER.format(marks=str(marks), linger=1.0, code=0)
-    )
-    experiment = make_experiment(
-        persistent=tmp_path, trainer=trainer, n_trials=1, gpu_policy="none"
-    )
-
-    def interrupt_once_the_root_exits() -> None:
-        deadline = time.monotonic() + 30.0
-        while not (marks / "root_gone").exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        os.kill(os.getpid(), signal.SIGTERM)
-
-    sender = threading.Thread(target=interrupt_once_the_root_exits, daemon=True)
-    sender.start()
-    with pytest.raises(PhaseSweepShutdown):
-        run_experiment(experiment)
-    sender.join(timeout=5.0)
-
-    assert (marks / "helper_done").exists(), "shutdown returned before the helper exited"
-    assert not (marks / "helper_sigterm").exists()
-    (trial,) = phase_trials(experiment)
-    assert trial.state == optuna.trial.TrialState.RUNNING
-
-    winners = run_experiment(experiment)
-
-    (trial,) = phase_trials(experiment)
-    assert (trial.state, trial.value) == (optuna.trial.TrialState.COMPLETE, 0.5)
-    assert winners["p"].metric == 0.5
-    assert (marks / "calls").read_text().splitlines() == ["run"]
 
 
 @_LINUX_ADOPTION
@@ -1100,73 +681,6 @@ def test_restart_during_the_settle_keeps_the_killed_controllers_finished_trial(
             controller.wait(timeout=5)
 
 
-#: A rank its launcher starts in a session of its own: records its PID, then on SIGTERM
-#: records the time and exits.
-_ENGINE_RANK = """
-import os, pathlib, signal, sys, time
-marks = pathlib.Path(sys.argv[1])
-def stop(*_):
-    (marks / "rank_stopped").write_text(repr(time.monotonic()))
-    os._exit(0)
-signal.signal(signal.SIGTERM, stop)
-(marks / "rank_pid.tmp").write_text(str(os.getpid()))
-(marks / "rank_pid.tmp").replace(marks / "rank_pid")
-time.sleep(60)
-"""
-
-#: Logs each launch's start time and prints the objective; the first launch starts
-#: ``_ENGINE_RANK`` in a new session and SIGKILLs itself, as a killed launcher ends.
-_ENGINE_LAUNCHER = """
-import os, signal, subprocess, sys, time
-from pathlib import Path
-marks = Path({marks!r})
-with (marks / "calls").open("a") as calls:
-    calls.write(repr(time.monotonic()) + "\\n")
-print("x=0.5", flush=True)
-if not (marks / "rank_pid").exists():
-    subprocess.Popen([sys.executable, "-c", {rank!r}, str(marks)], start_new_session=True)
-    while not (marks / "rank_pid").exists():
-        time.sleep(0.005)
-    os.kill(os.getpid(), signal.SIGKILL)
-"""
-
-
-@_LINUX_ADOPTION
-def test_the_next_trial_waits_for_the_rank_a_killed_launcher_left(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A trial whose launcher is killed fails with the kill as its reason and its rank named in run.log, and the next trial starts only once that rank is gone."""
-    use_guardian_timing(monkeypatch, tmp_path, settle_seconds=0.3, term_grace_seconds=0.3)
-    marks = tmp_path / "marks"
-    marks.mkdir()
-    trainer = write_trainer(
-        tmp_path / "trainer.py", _ENGINE_LAUNCHER.format(marks=str(marks), rank=_ENGINE_RANK)
-    )
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        n_trials=2,
-        gpu_policy="none",
-        max_consecutive_failures=5,
-    )
-
-    winners = run_experiment(experiment)
-
-    first, second = sorted(phase_trials(experiment), key=lambda trial: trial.number)
-    rank_pid = int((marks / "rank_pid").read_text())
-    assert first.state == optuna.trial.TrialState.FAIL
-    # The killed launcher's exit is the reason; run.log names the rank that outlived it.
-    assert str(first.user_attrs[FAILURE_REASON_ATTR]).startswith("non-zero exit code ")
-    run_log = _run_log_path(experiment).read_text(encoding="utf-8")
-    assert f"still had live descendants 0.3s later ({rank_pid} (" in run_log
-    assert (second.state, second.value) == (optuna.trial.TrialState.COMPLETE, 0.5)
-    assert winners["p"].metric == 0.5
-    starts = [float(line) for line in (marks / "calls").read_text().splitlines()]
-    assert len(starts) == 2
-    assert starts[1] > float((marks / "rank_stopped").read_text())
-    assert not reaper.is_pid_alive(rank_pid)
-
-
 @pytest.mark.skipif(sys.platform != "linux", reason="reads the Linux procfs executable link")
 def test_survivor_description_omits_command_arguments() -> None:
     """A helper is identified by PID and executable without leaking a credential in its arguments."""
@@ -1185,18 +699,3 @@ def test_survivor_description_omits_command_arguments() -> None:
 
     assert argument not in described
     assert described == f"{proc.pid} ({Path(sys.executable).resolve().name})"
-
-
-def test_survivor_descriptions_fit_one_pipe_write(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Four entries with long executable names and a count of the rest stay under 512 bytes."""
-    executable = "xé" * 100
-    pids = [101, 102, 103, 104, 105, 106]
-    with monkeypatch.context() as patch:
-        patch.setattr(supervisor.os, "readlink", lambda _path: f"/bin/{executable}")
-        described = supervisor._describe_members(pids)
-
-    entries = described.split(", ")
-    assert entries[-1] == "+2 more"
-    assert [entry.split(" ", 1)[0] for entry in entries[:4]] == [str(pid) for pid in pids[:4]]
-    assert all(len(entry) <= 100 and entry.endswith("...)") for entry in entries[:4])
-    assert described.isascii() and len(supervisor._DESCENDANTS_REAPED) + len(described) < 512

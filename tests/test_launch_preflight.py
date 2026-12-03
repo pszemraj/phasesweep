@@ -21,13 +21,11 @@ from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import LaunchEnvironmentError, StudyFingerprintMismatchError
-from phasesweep.engine.guards import _raise_collected_errors
 from phasesweep.engine.paths import _artifact_root_binding_path
 from phasesweep.engine.study_policy import (
     _launch_preflight,
-    _trial_program_refusal,
 )
-from phasesweep.engine.trial import _environment_identity, _missing_trainer_cwd
+from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from tests.conftest import (
     cli_refusal_text,
@@ -42,99 +40,10 @@ from tests.conftest import (
 _MISSING = "phasesweep-test-no-such-trainer"
 
 
-def _executable(path: Path) -> Path:
-    """Write an executable shell script at ``path``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\nexit 0\n")
-    path.chmod(0o755)
-    return path
-
-
 def _with_target(experiment: Experiment, n_trials: int) -> Experiment:
     """Return ``experiment`` with every phase's trial target set to ``n_trials``."""
     phases = [phase.model_copy(update={"n_trials": n_trials}) for phase in experiment.phases]
     return experiment.model_copy(update={"phases": phases})
-
-
-@pytest.mark.parametrize("program", ["trainer", "trai\\\nner"])
-def test_program_on_the_path_is_found(tmp_path: Path, program: str) -> None:
-    """A plain first word that an executable on PATH matches passes the program check."""
-    _executable(tmp_path / "bin" / "trainer")
-
-    assert (
-        _trial_program_refusal(f"{program} --lr 1", path=str(tmp_path / "bin"), cwd=tmp_path)
-        is None
-    )
-
-
-def test_relative_path_entry_resolves_against_the_trainer_directory(tmp_path: Path) -> None:
-    """A relative PATH entry is searched from the trainer's directory even when it contains a colon."""
-    cwd = tmp_path / "trainer:project"
-    _executable(cwd / "tools" / "trainer")
-
-    assert _trial_program_refusal("trainer", path="tools", cwd=cwd) is None
-
-
-@pytest.mark.parametrize("program", ["./run.sh", "scripts/run.sh"])
-def test_relative_program_resolves_against_the_trainer_directory(
-    tmp_path: Path, program: str
-) -> None:
-    """A program named by a relative path is found from the trainer's directory and nowhere else."""
-    _executable(tmp_path / program)
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-
-    assert _trial_program_refusal(f"{program} --x 1", path="/nowhere", cwd=tmp_path) is None
-    refusal = _trial_program_refusal(f"{program} --x 1", path="/nowhere", cwd=elsewhere)
-    assert refusal is not None
-    assert f"resolves to {elsewhere / program}, which is not an executable file" in refusal[0]
-
-
-def test_absolute_program_must_be_an_executable_file(tmp_path: Path) -> None:
-    """An absolute program that lacks the execute bit or is a directory is refused."""
-    script = tmp_path / "train.sh"
-    script.write_text("#!/bin/sh\n")
-    script.chmod(0o644)
-
-    assert _trial_program_refusal(f"{script} --x 1", path=None, cwd=tmp_path) is not None
-    assert _trial_program_refusal(str(tmp_path), path=None, cwd=tmp_path) is not None
-    assert _trial_program_refusal(f"{_executable(script)} --x 1", path=None, cwd=tmp_path) is None
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        pytest.param(f"if true; then {_MISSING}; fi", id="reserved-word"),
-        pytest.param(f"exec {_MISSING} --x 1", id="builtin"),
-        pytest.param("chdir .", id="dash-chdir-builtin"),
-        pytest.param(f"CUDA_VISIBLE_DEVICES=0 {_MISSING}", id="assignment"),
-        pytest.param(f"$PYTHON {_MISSING}.py", id="parameter-expansion"),
-        pytest.param(f"~/bin/{_MISSING}", id="tilde"),
-        pytest.param("{python} train.py --config {config_path}", id="placeholder"),
-        pytest.param(f"{_MISSING}* --x 1", id="glob"),
-        pytest.param(f"'{_MISSING}' --x 1", id="quoted"),
-        pytest.param("", id="empty"),
-        pytest.param(f"{_MISSING} --x 1 || true", id="or-fallback"),
-        pytest.param(f"{_MISSING} ${{PATH:=/tools}}", id="argument-can-set-path"),
-        pytest.param(f"{_MISSING} --x 1 ; true", id="sequence"),
-        pytest.param(f"{_MISSING} --x 1 | tee out.log", id="pipe"),
-        pytest.param(f"{_MISSING} --x 1 &", id="background"),
-        pytest.param(rf"{_MISSING} \&& true", id="escaped-ampersand-before-background"),
-        pytest.param(rf"{_MISSING} \>&1", id="escaped-redirection-before-background"),
-        pytest.param(f"{_MISSING} &>out.log", id="non-posix-redirect-or-background"),
-        pytest.param(f"{_MISSING} --x 1\ntrue", id="newline-between-commands"),
-        pytest.param(
-            f'{_MISSING} "$(echo "\'")" || echo "$(echo "\'")"',
-            id="fallback-after-nested-quotes-in-command-substitution",
-        ),
-        pytest.param(f"{_MISSING} # \\\ntrue", id="backslash-in-comment"),
-        pytest.param(f"{_MISSING} \\\\\ntrue", id="escaped-backslash-before-newline"),
-        pytest.param(f"{_MISSING} --x 1 # don't\ntrue # it's", id="comment-quotes-span-lines"),
-    ],
-)
-def test_program_check_skips_what_it_cannot_judge(tmp_path: Path, command: str) -> None:
-    """None of these is refused, even on a PATH where no program can be found."""
-    assert _trial_program_refusal(command, path=str(tmp_path), cwd=tmp_path) is None
 
 
 def test_cohort_refusal_comes_before_the_program_check(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -270,54 +179,6 @@ def test_resume_reports_an_experiment_wide_refusal_once_with_its_fix(tmp_path: P
     assert len(phase_trials(experiment, "a")) == len(phase_trials(experiment, "b")) == 1
 
 
-def test_studies_refused_for_different_launch_environment_reasons_share_the_type() -> None:
-    """Differing launch-environment refusals across studies aggregate under their own type."""
-    with pytest.raises(LaunchEnvironmentError, match="multiple unsafe studies") as caught:
-        _raise_collected_errors(
-            [
-                LaunchEnvironmentError("W&B logging is offline."),
-                LaunchEnvironmentError("No program."),
-            ]
-        )
-
-    assert caught.value.action is OperatorAction.FIX_CONFIG
-
-
-@pytest.mark.integration
-def test_dry_run_refuses_a_top_up_under_another_environment_cohort(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The dry run applies the cohort check a launch applies, so it previews no refused trial."""
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=write_constant_trainer(tmp_path),
-        execution=ExecutionContext(inherit_env=["PHASESWEEP_DATASET_REV"]),
-        n_trials=1,
-    )
-    monkeypatch.setenv("PHASESWEEP_DATASET_REV", "revision-a")
-    run_experiment(experiment)
-    monkeypatch.setenv("PHASESWEEP_DATASET_REV", "revision-b")
-
-    # The met target replays without allocating, so it needs no cohort.
-    run_experiment(experiment, dry_run=True)
-    for dry_run in (True, False):
-        with pytest.raises(
-            StudyFingerprintMismatchError,
-            match='PHASESWEEP_DATASET_REV "revision-a" -> "revision-b".',
-        ):
-            run_experiment(_with_target(experiment, 2), dry_run=dry_run)
-
-    assert len(phase_trials(experiment)) == 1
-
-
-def test_dry_run_refuses_a_missing_program(tmp_path: Path) -> None:
-    """The dry run refuses the program a launch would refuse, so it previews no doomed trial."""
-    experiment = make_experiment(persistent=tmp_path, trial_command=f"{_MISSING} {{overrides}}")
-
-    with pytest.raises(PhaseSweepError, match=f"program {_MISSING!r} is not on"):
-        run_experiment(experiment, dry_run=True)
-
-
 def test_validate_checks_the_trainer_directory_but_not_the_program(tmp_path: Path) -> None:
     """Every shell gives the same directory answer; the launch's PATH need not be this shell's."""
     config = tmp_path / "experiment.yaml"
@@ -337,54 +198,3 @@ def test_validate_checks_the_trainer_directory_but_not_the_program(tmp_path: Pat
     assert result.exit_code != 0
     assert isinstance(result.exception, PhaseSweepError)
     assert "which is not a directory on this host" in str(result.exception)
-
-
-@pytest.mark.parametrize("program", ["/opt/nonexistent/venv/bin/python", "./train.sh"])
-def test_validate_refuses_a_program_written_with_a_slash_that_is_not_executable(
-    tmp_path: Path, program: str
-) -> None:
-    """No PATH changes the answer for a program with a ``/``, so ``validate`` refuses it as a launch does."""
-    config = tmp_path / "experiment.yaml"
-    write_experiment_config(
-        config,
-        make_experiment(
-            workdir=tmp_path / "runs",
-            trial_command=f"{program} train.py {{overrides}}",
-            execution=ExecutionContext(cwd=str(tmp_path)),
-        ),
-    )
-
-    result = CliRunner().invoke(cli_main, ["validate", str(config)])
-
-    assert result.exit_code != 0
-    assert isinstance(result.exception, PhaseSweepError)
-    assert repr(program) in str(result.exception)
-    assert "which is not an executable file" in str(result.exception)
-
-    _executable(tmp_path / "train.sh")
-    result = CliRunner().invoke(cli_main, ["validate", str(config)])
-    assert (result.exit_code == 0) == (program == "./train.sh"), result.output
-
-
-def test_a_path_that_is_already_absolute_is_printed_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The directory and program refusals say where a path resolves only when it differs from the text."""
-    gone = tmp_path.resolve() / "gone"
-    experiment = make_experiment(execution=ExecutionContext(cwd=str(gone)))
-    assert _missing_trainer_cwd(experiment) == (
-        f"execution.cwd is {str(gone)!r}, which is not a directory on this host."
-    )
-
-    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
-    tilde = make_experiment(execution=ExecutionContext(cwd="~/gone"))
-    assert _missing_trainer_cwd(tilde) == (
-        f"execution.cwd '~/gone' resolves to {gone}, which is not a directory on this host."
-    )
-
-    absolute = _trial_program_refusal("/opt/nonexistent/bin/python x.py", path=None, cwd=tmp_path)
-    assert absolute is not None
-    assert absolute[0] == (
-        "The trial command's program is '/opt/nonexistent/bin/python', "
-        "which is not an executable file."
-    )

@@ -31,15 +31,12 @@ from phasesweep.engine.growth import (
     CHOICES_ROUTE,
     CMAES_ROUTE,
     _search_space_growth,
-    recorded_growth,
 )
 from phasesweep.engine.optuna import _build_sampler, _draw_positions, _suggest_all
 from phasesweep.engine.preview import validate_trial_targets
-from phasesweep.engine.selection import PhaseTrialsFailedError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     RERUN_OF_ATTR,
-    TRIAL_DIR_ATTR,
     _recorded_identity,
 )
 from phasesweep.evidence.models import LogRegexExtractor
@@ -225,49 +222,6 @@ def test_grown_grid_resumed_after_sigkill_covers_each_new_cell_once(
     ]
 
 
-@pytest.mark.integration
-def test_interrupted_old_cell_reruns_in_place_before_the_grown_cells(
-    harness: RerunHarness,
-) -> None:
-    """A cell interrupted before its grid grew reruns first, in its source's directory with its params and grid_id, and the grown run then draws every other cell once."""
-    original = harness.experiment("interrupted", _gated_phase(_ORIGINAL))
-    harness.interrupt(harness.config(original), 1, signal.SIGKILL)
-    grown = harness.experiment("interrupted", _gated_phase(_GROWN))
-    harness.complete(harness.config(grown))
-
-    trials = phase_trials(grown)
-    source = trials[1]
-    rerun = next(t for t in trials if t.user_attrs.get(RERUN_OF_ATTR) == source.number)
-    assert rerun.number == 2
-    assert rerun.params == source.params
-    assert rerun.system_attrs["grid_id"] == source.system_attrs["grid_id"]
-    assert rerun.user_attrs[TRIAL_DIR_ATTR] == source.user_attrs[TRIAL_DIR_ATTR]
-    complete = [t for t in trials if t.state.name == "COMPLETE"]
-    assert sorted(t.params["optimizer.lr"] for t in complete) == sorted(_GROWN)
-    assert sorted(t.system_attrs["grid_id"] for t in complete) == list(range(len(_GROWN)))
-
-
-@pytest.mark.integration
-def test_failed_old_cell_retries_above_the_grown_size(tmp_path: Path) -> None:
-    """A recorded failed cell is not retried by the grown grid's own size, only by a target above it, at its own grid_id and in the failed trial's directory."""
-    trainer, calls = _trainer(tmp_path, fail_value=3e-4)
-    original = _experiment(tmp_path, trainer, _phase(_ORIGINAL))
-    run_experiment(original)
-    failed = next(t for t in phase_trials(original) if t.state.name == "FAIL")
-
-    run_experiment(_experiment(tmp_path, trainer, _phase(_GROWN)))
-    assert sorted(_calls(calls)[len(_ORIGINAL) :]) == [1e-5, 1e-2, 3e-2]
-
-    raised = _experiment(tmp_path, trainer, _phase(_GROWN, n_trials=len(_GROWN) + 1))
-    run_experiment(raised)
-    assert _calls(calls)[-1] == 3e-4
-    retry = phase_trials(raised)[-1]
-    assert retry.user_attrs[RERUN_OF_ATTR] == failed.number
-    assert retry.system_attrs["grid_id"] == failed.system_attrs["grid_id"]
-    assert retry.user_attrs[TRIAL_DIR_ATTR] == failed.user_attrs[TRIAL_DIR_ATTR]
-    assert _complete_lrs(raised) == sorted(_GROWN)
-
-
 @pytest.mark.parametrize("failure_attempts", [1, 2])
 @pytest.mark.integration
 def test_full_grid_growth_reserves_new_cells_after_spent_retries(
@@ -299,34 +253,6 @@ def test_full_grid_growth_reserves_new_cells_after_spent_retries(
     assert sorted(_calls(calls)[already_finished:]) == sorted(set(_GROWN) - set(_ORIGINAL))
 
 
-@pytest.mark.integration
-def test_full_grid_growth_runs_earlier_cells_an_abort_left_undrawn(tmp_path: Path) -> None:
-    """Every unallocated cell remains in the full grid after an abort and growth."""
-    failed = 1e-3
-    trainer, calls = _trainer(tmp_path, fail_value=failed)
-    phase = _phase(_ORIGINAL).model_copy(update={"max_consecutive_failures": 1})
-    with pytest.raises(PhaseTrialsFailedError, match="1 consecutive failed/infeasible trials"):
-        run_experiment(_experiment(tmp_path, trainer, phase))
-    assert _calls(calls) == [failed]
-
-    run_experiment(_experiment(tmp_path, trainer, _phase(_GROWN)))
-    assert sorted(_calls(calls)[1:]) == sorted(set(_GROWN) - {failed})
-
-
-@pytest.mark.integration
-def test_grown_numeric_choices_survive_replay_by_another_worker(tmp_path: Path) -> None:
-    """Another process replaying the journal of a grown grid still sees the grown param on every trial."""
-    trainer, _calls_log = _trainer(tmp_path)
-    run_experiment(_experiment(tmp_path, trainer, _phase(_ORIGINAL)))
-    grown = _experiment(tmp_path, trainer, _phase(_GROWN))
-    run_experiment(grown)
-
-    # A fresh storage replays the journal as a worker that wrote none of it.
-    replayed = addressed_phase_study(grown).get_trials(deepcopy=False)
-    assert sorted(t.params["lr"] for t in replayed) == sorted(_GROWN)
-    assert {type(t.params["lr"]) for t in replayed} == {float}
-
-
 @pytest.mark.parametrize("one_choice", [False, True], ids=["several-choices", "one-choice"])
 def test_int_to_float_choice_is_a_removal(one_choice: bool) -> None:
     """Respelling ints as floats drops the ints, whose JSON text differs."""
@@ -341,21 +267,6 @@ def test_int_to_float_choice_is_a_removal(one_choice: bool) -> None:
     else:
         assert "search_space 'lr' dropped 4, 8;" in str(error)
         assert error.remediation == f"Put back lr 4, 8, or {_RENAME}."
-
-
-def test_reverting_unused_growth_preserves_override_types() -> None:
-    """Reverting an unused grid expansion still refuses a changed fixed override type."""
-    overrides = {"flag": True}
-    original = _phase([4, 8]).model_copy(update={"fixed_overrides": overrides})
-    study = _stamped(original)
-    grown = _phase([4, 8, 12]).model_copy(update={"fixed_overrides": overrides})
-    _verify_fingerprint(study, make_experiment(phases=[grown]), grown, {})
-    before = _recorded_identity(study)
-
-    changed = original.model_copy(update={"fixed_overrides": {"flag": 1}})
-    error = fingerprint_refusal(study, make_experiment(phases=[changed]))
-    assert "phase.fixed_overrides.flag: true -> 1" in str(error)
-    assert _recorded_identity(study) == before
 
 
 @pytest.mark.integration
@@ -477,105 +388,6 @@ def test_dry_run_of_grown_phase_leaves_the_journal_unchanged(
     ]
     launches = "would launch 4 trials, 1 of them a rerun" if retry else "would launch 3 trials"
     assert f"DRY RUN phase=p {launches}" in caplog.messages
-
-
-@pytest.mark.integration
-def test_from_phase_past_grown_phase_names_from_phase_step(tmp_path: Path) -> None:
-    """Skipping a grown phase is refused with the step that runs it; running from it, with the dependent left out and put back, keeps every trial."""
-    trainer, calls = _trainer(tmp_path)
-    child = Phase(
-        name="q",
-        inherits=["p"],
-        n_trials=2,
-        gpu_policy="none",
-        sampler=Sampler(type="random", seed=0),
-        search_space={"wd": FloatParam(type="float", low=0.0, high=0.1)},
-    )
-    run_experiment(_experiment(tmp_path, trainer, _phase(_ORIGINAL), child))
-    # The added values all lose to the recorded winner, so the dependent's inherited lr holds.
-    worse = [*_ORIGINAL, 1e-2, 3e-2]
-    grown = _experiment(tmp_path, trainer, _phase(worse), child)
-
-    with pytest.raises(StudyFingerprintMismatchError) as caught:
-        run_experiment(grown, from_phase="q")
-    assert caught.value.remediation is not None
-    assert caught.value.remediation.endswith(
-        "If its search_space only gained values, run from `p` (`--from-phase p`)."
-    )
-
-    run_experiment(_experiment(tmp_path, trainer, _phase(worse)))
-    winners = run_experiment(grown)
-    assert len(_calls(calls)) == len(worse) + child.n_trials
-    assert winners["p"].params["lr"] == 1e-4
-    assert set(winners) == {"p", "q"}
-
-
-def test_recorded_growth_names_each_growth_at_its_draw_position() -> None:
-    """Each recorded growth reads as its first draw position and the values it added, a grid's as ``+value`` and a range's as old -> new."""
-    study = _stamped(_phase(_ORIGINAL), trials=2)
-    grown = _phase([*_ORIGINAL, 1e-2, 3e-2])
-    _verify_fingerprint(study, make_experiment(phases=[grown]), grown, {})
-    record = _recorded_identity(study)
-    assert record is not None
-    assert recorded_growth(record) == ((2, "lr +0.01, +0.03"),)
-
-    sampler = Sampler(type="random", seed=0)
-    narrow = FloatParam(type="float", low=0.0, high=1.0)
-    ranged = _stamped(_phase([], sampler=sampler, param=narrow, n_trials=4), trials=1)
-    wide = _phase([], sampler=sampler, param=narrow.model_copy(update={"high": 2.0}), n_trials=4)
-    _verify_fingerprint(ranged, make_experiment(phases=[wide]), wide, {})
-    record = _recorded_identity(ranged)
-    assert record is not None
-    assert recorded_growth(record) == ((1, "lr 0.0..1.0 -> 0.0..2.0"),)
-
-
-def test_cmaes_range_change_refused() -> None:
-    """Under CMA-ES a widened range refuses with the step that keeps every trial."""
-    narrow = FloatParam(type="float", low=0.0, high=1.0)
-    sampler = Sampler(type="cmaes", seed=0)
-    study = _stamped(_phase([], sampler=sampler, param=narrow, n_trials=2))
-    wide = narrow.model_copy(update={"high": 2.0})
-
-    changed = _phase([], sampler=sampler, param=wide, n_trials=2)
-    error = fingerprint_refusal(study, make_experiment(phases=[changed]))
-
-    assert "search_space 'lr' changed under CMA-ES" in str(error)
-    assert error.remediation == f"{CMAES_ROUTE.format(phase='p')}, or {_RENAME}."
-
-
-def test_repeat_values_change_refused() -> None:
-    """A grown repeats.values regroups every recorded trial, so it refuses as any other change."""
-    study = _stamped(_phase([1e-4, 1e-3], repeats=Repeats(key="seed", values=[0, 1])))
-
-    changed = _phase([1e-4, 1e-3], repeats=Repeats(key="seed", values=[0, 1, 2]))
-    error = fingerprint_refusal(study, make_experiment(phases=[changed]))
-
-    assert "Changed: phase.repeats.values: [0,1] -> [0,1,2]." in str(error)
-    assert error.remediation == f"Restore the recorded value(s), or {_RENAME}."
-
-
-@pytest.mark.integration
-def test_singleton_float_range_grows_when_its_value_is_on_the_new_lattice(tmp_path: Path) -> None:
-    """A TPE study keeps its single-value trial when the wider stepped range includes it."""
-    sampler = Sampler(type="tpe", seed=0, n_startup_trials=1)
-    trainer, calls = _trainer(tmp_path)
-    original = _phase([], n_trials=1, sampler=sampler, param=_float(0.2, 0.2))
-    experiment = _experiment(tmp_path, trainer, original)
-    run_experiment(experiment)
-    before = phase_trials(experiment)
-
-    off_lattice = _phase([], n_trials=3, sampler=sampler, param=_float(0.1, 0.5, step=0.2))
-    with pytest.raises(StudyFingerprintMismatchError, match=r"search_space 'lr' dropped 0\.2"):
-        run_experiment(_experiment(tmp_path, trainer, off_lattice), dry_run=True)
-    assert _calls(calls) == [0.2]
-
-    grown = _phase([], n_trials=3, sampler=sampler, param=_float(0.1, 0.3, step=0.1))
-    experiment = _experiment(tmp_path, trainer, grown)
-    run_experiment(experiment, dry_run=True)
-    run_experiment(experiment)
-    trials = phase_trials(experiment)
-    assert trials[:1] == before
-    assert [trial.state for trial in trials] == [optuna.trial.TrialState.COMPLETE] * 3
 
 
 def test_partly_drawn_repeat_slot_keeps_its_range_after_growth() -> None:

@@ -18,7 +18,7 @@ from phasesweep.config.search import Repeats
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.confound import ConfoundBlock, _validate_confound_block
 from phasesweep.engine.errors import PublicationAccessError, PublicationIntegrityError
-from phasesweep.engine.optuna import _study_phase
+from phasesweep.engine.optuna import _study_phase, _TrialRef
 from phasesweep.engine.provenance import CodeRevision, _parse_code_revision
 from phasesweep.engine.repeats import RepeatsRecord, _check_repeats_axis, _validate_repeats_block
 from phasesweep.engine.state import (
@@ -73,6 +73,9 @@ class ValidatedWinner:
     study_outcome_sequence: int
     metric: float
     source: WinnerSource
+    trial_ref: _TrialRef | None
+    trial_dir: str
+    phase_fingerprint: str
     confound: ConfoundBlock
     observed: dict[str, float]
     repeats: RepeatsRecord | None
@@ -274,6 +277,31 @@ def _read_summary(
     return summary, content
 
 
+def _winner_measurements(
+    payload: Mapping[str, object], trial_number: int, metric: float
+) -> tuple[ConfoundBlock, dict[str, float], RepeatsRecord | None]:
+    """Decode diagnostics and observations recorded by a winner.
+
+    :param Mapping[str, object] payload: Decoded winner artifact.
+    :param int trial_number: Local trial number the diagnostics describe.
+    :param float metric: Winning metric used to check repeat diagnostics.
+    :return tuple[ConfoundBlock, dict[str, float], RepeatsRecord | None]: Recorded measurements.
+    :raises ValueError: A block disagrees with the winner or is malformed.
+    """
+    block = "confound"
+    try:
+        confound = _validate_confound_block(payload.get("confound"), winner_trial=trial_number)
+        block = "observed"
+        observed = _validate_observed_block(payload.get("observed"))
+        block = "repeats"
+        repeats = _validate_repeats_block(
+            payload, metric_value=metric, ranked_groups=confound["ranked_groups"]
+        )
+    except ValueError as exc:
+        raise ValueError(f"has no valid {block} block ({exc})") from exc
+    return confound, observed, repeats
+
+
 def _validate_generation(
     experiment: Experiment, generation_id: str, *, anchor: _PointerTarget | None = None
 ) -> ValidatedPublication:
@@ -376,7 +404,9 @@ def _validate_generation(
         if metric_value is None or metric_value != item.get("metric"):
             raise fail(f"winner for phase {name!r} disagrees with the summary metric value")
         try:
-            path_ops._parse_trial_dir_name(payload.get("trial_dir"), label="winner trial_dir")
+            trial_dir, _number, _attempt = path_ops._parse_trial_dir_name(
+                payload.get("trial_dir"), label="winner trial_dir"
+            )
         except ValueError as exc:
             raise fail(f"winner for phase {name!r} has {exc}") from exc
         for field in (
@@ -402,7 +432,8 @@ def _validate_generation(
                 or (id_field == "generation_id" and not SAFE_NAME_PATTERN.fullmatch(recorded))
             ):
                 raise fail(f"winner for phase {name!r} has no valid {id_field}")
-        if not is_sha256_hex(payload.get("phase_fingerprint")):
+        phase_fingerprint = payload.get("phase_fingerprint")
+        if not is_sha256_hex(phase_fingerprint):
             raise fail(f"winner for phase {name!r} has no valid phase_fingerprint")
         study_name = payload.get("study_name")
         if not isinstance(study_name, str) or _study_phase(study_name) != (
@@ -427,33 +458,46 @@ def _validate_generation(
                     f"winner for phase {name!r} has a winner_source "
                     f"that disagrees with its {id_field}"
                 )
-        if not isinstance(payload.get("completion"), Mapping):
+        completion = payload.get("completion")
+        if not isinstance(completion, Mapping):
             raise fail(f"winner for phase {name!r} has no completion metadata")
         try:
-            confound = _validate_confound_block(
-                payload.get("confound"), winner_trial=parsed_source.trial_number
+            confound, observed, repeats = _winner_measurements(
+                payload, parsed_source.trial_number, metric_value
             )
         except ValueError as exc:
-            raise fail(f"winner for phase {name!r} has no valid confound block ({exc})") from exc
+            raise fail(f"winner for phase {name!r} {exc}") from exc
         try:
-            observed = _validate_observed_block(payload.get("observed"))
-        except ValueError as exc:
-            raise fail(f"winner for phase {name!r} has no valid observed block ({exc})") from exc
-        try:
-            repeats = _validate_repeats_block(
-                payload, metric_value=metric_value, ranked_groups=confound["ranked_groups"]
-            )
             if name not in provenance.repeats:
                 raise ValueError("the config snapshot plans no such phase")
             _check_repeats_axis(repeats, provenance.repeats[name])
         except ValueError as exc:
             raise fail(f"winner for phase {name!r} has no valid repeats block ({exc})") from exc
+        finished, measured = (
+            count if type(count := completion.get(key)) is int and count >= 0 else None
+            for key in ("finished_trials", "measured_trials")
+        )
+        trial_ref = (
+            _TrialRef(
+                parsed_source.trial_number,
+                parsed_source.generation_id,
+                parsed_source.attempt_id,
+                finished,
+                measured,
+                study_name=study_name,
+            )
+            if type(item.get("trial_number")) is int
+            else None
+        )
         winners[name] = ValidatedWinner(
             payload=payload,
             study_name=study_name,
             study_outcome_sequence=study_outcome_sequence,
             metric=metric_value,
             source=parsed_source,
+            trial_ref=trial_ref,
+            trial_dir=trial_dir,
+            phase_fingerprint=phase_fingerprint,
             confound=confound,
             observed=observed,
             repeats=repeats,

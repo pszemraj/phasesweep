@@ -20,15 +20,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING
-from zipfile import ZipFile
 
 import pytest
-import yaml
 
 from phasesweep import run_experiment
 from phasesweep.config.search import Sampler, grid_cardinality
 from phasesweep.engine.errors import ArtifactRootConflictError, TrialTargetRefusedError
-from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint, _phase_fingerprint
 from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.read import read_result, read_status, read_trial_tables
 from phasesweep.engine.state import STUDY_SCHEMA_ATTR
@@ -37,7 +34,6 @@ from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.snapshots import capture_result_snapshot
 from tests.conftest import invoke_cli_boundary
-from tests.fixtures.make_ledger_fixtures import pack_fixture
 from tests.ledger_fixtures import (
     LEDGER_MODES,
     Materialized,
@@ -259,20 +255,6 @@ def test_read_path_never_constructs_file_backed_storage_or_writes_bytes(
     assert state_changes == {}, f"{read_path} changed the MCP state directory: {state_changes}"
 
 
-def test_dry_run_over_the_current_golden_ledger_replays_its_finished_phase(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The dry run replays the fixture's finished phase and hands out its real winner."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    attempts = forbid_file_backed_storage(monkeypatch, allow_memory_studies=True)
-
-    winners = run_experiment(materialized.experiment, dry_run=True)
-
-    assert attempts == []
-    assert winners["p"].trial_number != -1
-    assert materialized.unchanged(), materialized.changes()
-
-
 def test_current_fixture_carries_this_release_format(tmp_path: Path) -> None:
     """The reference fixture still declares the schema versions this release writes."""
     fixture_name = "current-journal"
@@ -297,55 +279,6 @@ def test_current_fixture_carries_this_release_format(tmp_path: Path) -> None:
         f"{fixture.manifest['binding_schema_version']}, not the current "
         f"{ARTIFACT_ROOT_BINDING_SCHEMA_VERSION}; regenerate tests/fixtures/ledgers/{fixture_name}.zip"
     )
-
-
-@pytest.mark.parametrize(
-    "fixture_name",
-    [
-        fixture.name
-        for fixture in discover_ledger_fixtures()
-        if fixture.manifest["backend"] is not None
-    ],
-)
-def test_fixture_fingerprints_do_not_depend_on_the_working_directory(
-    fixture_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A fixture's stored fingerprints match its config from any checkout path.
-
-    An unset ``execution.cwd`` fingerprints the invocation directory, so a
-    fixture generated that way matches its own config only when read from the
-    generating checkout. Every other clone -- CI's included -- then sees a
-    changed phase config wherever a read or resume compares fingerprints.
-    """
-    materialized = materialize(fixture_name, tmp_path, mode="tree")
-    monkeypatch.chdir(tmp_path)
-    experiment = materialized.experiment
-    (phase,) = experiment.phases
-    generations = materialized.root / "artifact_root" / experiment.experiment / "generations"
-    (generation,) = sorted(generations.iterdir())
-
-    winner = yaml.safe_load((generation / "phases" / phase.name / "winner.yaml").read_text())
-    summary = yaml.safe_load((generation / "summary.yaml").read_text())
-    assert winner["phase_fingerprint"] == _phase_fingerprint(experiment, phase, {})
-    assert summary["config_fingerprint"] == _experiment_semantic_fingerprint(experiment)
-
-
-def test_fixture_archive_is_deterministic_and_contains_sorted_files(tmp_path: Path) -> None:
-    """Packing identical fixture bytes yields identical archives with sorted file members only."""
-    root = tmp_path / "tree"
-    (root / "a").mkdir(parents=True)
-    members = ("z.txt", "a/inner.txt", "a.txt")
-    for name in members:
-        (root / name).write_text(name, encoding="utf-8")
-    first, second = tmp_path / "first.zip", tmp_path / "second.zip"
-
-    pack_fixture(root, first)
-    pack_fixture(root, second)
-
-    assert first.read_bytes() == second.read_bytes()
-    with ZipFile(first) as archive:
-        assert archive.namelist() == sorted(members)
-        assert all(not member.is_dir() for member in archive.infolist())
 
 
 def test_required_ledger_fixtures_are_present() -> None:

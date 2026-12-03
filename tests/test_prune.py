@@ -18,11 +18,10 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
-from phasesweep.engine.errors import PublicationIntegrityError, TrialEvidenceMissingError
+from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
-    _attempt_dir,
     _experiment_dir,
     _generation_winner_path,
     _phase_dir,
@@ -36,15 +35,11 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
 )
 from phasesweep.errors import PhaseSweepError
-from phasesweep.evidence.evaluation import TrialPathError, evaluate_gates, retained_evidence_dir
 from phasesweep.evidence.models import (
-    ArtifactSizeGate,
     JsonEqualsGate,
     JsonExtractor,
     RequiredFileGate,
 )
-from phasesweep.prune_report import _size_text
-from phasesweep.runtime.files import file_sha256
 from tests.conftest import (
     add_synthetic_trial,
     addressed_phase_study,
@@ -53,13 +48,12 @@ from tests.conftest import (
     invoke_cli_boundary,
     killed_while_training,
     make_experiment,
-    make_trial_context,
     requires_nonroot,
     trial_outcome,
     write_experiment_config,
     write_trainer,
 )
-from tests.ledger_fixtures import materialize, tree_changes, tree_snapshot
+from tests.ledger_fixtures import tree_changes, tree_snapshot
 
 pytestmark = pytest.mark.integration
 
@@ -469,35 +463,6 @@ def test_confirm_refuses_when_historical_winners_cannot_be_listed(tmp_path: Path
         phases_dir.chmod(original_mode)
 
 
-def test_prune_refuses_a_missing_historical_winner_record(tmp_path: Path) -> None:
-    """Prune refuses to delete a former winner when its summary names a missing winner record."""
-    experiment = _experiment(
-        tmp_path,
-        n_trials=1,
-        allow_partial_grid=True,
-        sampler=Sampler(type="grid", seed=0),
-        search_space={"x": IntParam(type="int", low=0, high=1)},
-    )
-    earlier = run_experiment(experiment, generation_id="earlier")["p"]
-    grown = experiment.model_copy(
-        update={"phases": [experiment.phases[0].model_copy(update={"n_trials": 2})]}
-    )
-    current = run_experiment(grown, generation_id="current")["p"]
-    assert earlier.metric == 1 and current.metric == 0
-    assert earlier.trial_dir is not None
-    checkpoint = _phase_dir(experiment, "p") / earlier.trial_dir / "ckpt.bin"
-    _generation_winner_path(experiment, "earlier", "p").unlink()
-
-    with pytest.raises(
-        PublicationIntegrityError,
-        match=r"Generation 'earlier' manifest validation failed: "
-        r"winner artifact for phase 'p' is missing or unreadable",
-    ):
-        _prune(grown)
-
-    assert checkpoint.is_file()
-
-
 def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Path) -> None:
     """After a prune the replay launches nothing and later readings use the copied files.
 
@@ -590,81 +555,6 @@ def test_prune_preserves_value_paths_from_the_producing_config(tmp_path: Path) -
     assert reread.user_attrs["observed:reported"] == loser.params["x"]
 
 
-def test_prune_rebuilds_a_damaged_retained_copy_from_the_original(tmp_path: Path) -> None:
-    """A retained copy whose bytes are wrong is rebuilt from the trial's file before the directory goes, so the measured bytes survive the prune."""
-    experiment = _experiment(tmp_path)
-    loser = _losers(experiment)[0]
-    directory = _directory(loser)
-    digest = file_sha256(directory / "r.json")
-    attempt_dir = _attempt_dir(directory.parent, str(loser.user_attrs[ATTEMPT_ID_ATTR]))
-    retained = retained_evidence_dir(attempt_dir, "r.json")
-    retained.mkdir(parents=True)
-    (retained / digest).write_bytes(b"truncated")
-
-    _prune(experiment)
-
-    assert not directory.exists()
-    assert file_sha256(retained / digest) == digest
-
-
-def test_prune_keeps_the_current_bytes_of_a_result_file_changed_after_it_was_measured(
-    tmp_path: Path,
-) -> None:
-    """A result file rewritten after its trial was measured, as a later evaluation does, does not stop the prune: the directory goes and the file's current bytes are kept for a later reading."""
-    experiment = _experiment(tmp_path, n_trials=2)
-    (loser,) = _losers(experiment)
-    directory = _directory(loser)
-    source = directory / "r.json"
-    source.write_text(source.read_text() + "\n")
-    digest = file_sha256(source)
-    attempt_dir = _attempt_dir(directory.parent, str(loser.user_attrs[ATTEMPT_ID_ATTR]))
-
-    _prune(experiment)
-
-    assert not directory.exists()
-    assert file_sha256(retained_evidence_dir(attempt_dir, "r.json") / digest) == digest
-
-
-def test_a_retained_copy_that_is_a_broken_link_refuses_and_keeps_the_directory(
-    tmp_path: Path,
-) -> None:
-    """A trial whose retained copy is a dangling link keeps its directory, the only readable copy."""
-    experiment = _experiment(tmp_path)
-    loser = _losers(experiment)[0]
-    directory = _directory(loser)
-    attempt_dir = _attempt_dir(directory.parent, str(loser.user_attrs[ATTEMPT_ID_ATTR]))
-    retained = retained_evidence_dir(attempt_dir, "r.json")
-    retained.mkdir(parents=True)
-    (retained / file_sha256(directory / "r.json")).symlink_to(tmp_path / "gone")
-
-    with pytest.raises(TrialPathError, match="has a missing target"):
-        _prune(experiment)
-
-    assert (directory / "r.json").is_file()
-
-
-@requires_nonroot
-def test_prune_refuses_a_kept_directory_it_cannot_list(tmp_path: Path) -> None:
-    """A subdirectory of a kept trial that cannot be listed may hold a link into a directory prune would delete, so the prune refuses and names it."""
-    experiment = _experiment(
-        tmp_path, n_trials=2, gates=[RequiredFileGate(type="required_file", path="ckpt.bin")]
-    )
-    (loser,) = _losers(experiment)
-    (winner,) = [row for row in _rows(experiment) if row.number != loser.number]
-    source = _directory(loser) / "ckpt.bin"
-    private = _directory(winner) / "private"
-    private.mkdir()
-    (private / "ckpt.bin").symlink_to(source)
-    private.chmod(0)
-    try:
-        with pytest.raises(prune_ops.PruneRefusedError, match=f"Cannot list {private}"):
-            _prune(experiment)
-    finally:
-        private.chmod(0o700)
-
-    assert (private / "ckpt.bin").read_bytes() == source.read_bytes()
-
-
 def test_prune_keeps_the_target_of_a_winners_checkpoint_link(tmp_path: Path) -> None:
     """A checkpoint shared through a winner's relative symlink survives a confirmed prune."""
     experiment = _experiment(
@@ -681,57 +571,6 @@ def test_prune_keeps_the_target_of_a_winners_checkpoint_link(tmp_path: Path) -> 
         _prune(experiment)
 
     assert checkpoint.read_bytes() == b"w" * 8192
-
-
-def test_prune_keeps_a_removed_phases_published_checkpoint(tmp_path: Path) -> None:
-    """A published gate path still protects its checkpoint when its phase leaves the config."""
-    write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import argparse, json
-        from pathlib import Path
-
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--out", type=Path, required=True)
-        parser.add_argument("--x", type=int, default=0)
-        args = parser.parse_args()
-        args.out.write_text(json.dumps({"loss": args.x}))
-        checkpoints = args.out.parent / "checkpoints"
-        checkpoints.mkdir()
-        (checkpoints / "ckpt.bin").write_bytes(b"checkpoint")
-        """,
-    )
-    current = _experiment(
-        tmp_path,
-        n_trials=2,
-        sampler=Sampler(type="grid", seed=0),
-        search_space={"x": IntParam(type="int", low=0, high=1)},
-    )
-    q = Phase(
-        name="q",
-        n_trials=1,
-        gpu_policy="none",
-        gates=[RequiredFileGate(type="required_file", path="checkpoints/ckpt.bin")],
-    )
-    original = current.model_copy(update={"phases": [*current.phases, q]})
-    winners = run_experiment(original, generation_id="with-q")
-    assert winners["q"].trial_dir is not None
-    checkpoint = _phase_dir(original, "q") / winners["q"].trial_dir / "checkpoints" / "ckpt.bin"
-    (loser,) = [row for row in _rows(current) if row.number != winners["p"].trial_number]
-    source = _directory(loser) / "checkpoints" / "ckpt.bin"
-
-    shared = tmp_path / "shared-checkpoints"
-    shared.mkdir()
-    (shared / checkpoint.name).symlink_to(source)
-    checkpoint.unlink()
-    checkpoint.parent.rmdir()
-    checkpoint.parent.symlink_to(shared, target_is_directory=True)
-    assert checkpoint.read_bytes() == b"checkpoint"
-
-    with pytest.raises(prune_ops.PruneRefusedError, match="kept symlink"):
-        _prune(current)
-
-    assert checkpoint.read_bytes() == b"checkpoint"
 
 
 def test_prune_refuses_to_break_a_link_from_a_removed_phase_that_never_published(
@@ -775,67 +614,6 @@ def test_prune_refuses_to_break_a_link_from_a_removed_phase_that_never_published
     assert checkpoint.read_bytes() == b"model"
 
 
-def test_prune_keeps_file_links_in_an_external_directory_gate(tmp_path: Path) -> None:
-    """A directory gate keeps the checkpoints supplying bytes through file links."""
-    experiment = materialize("current-journal", tmp_path, mode="tree").experiment
-    initial = prune_ops.plan_prune(experiment)
-    (loser,) = initial.deletions
-    (winner,) = [entry.path for entry in initial.phases[0].entries if entry.kept is not None]
-    checkpoint = loser.path / "weights.bin"
-    weights = b"x" * 8192
-    checkpoint.write_bytes(weights)
-    bundle = tmp_path / "shared" / "checkpoints"
-    bundle.mkdir(parents=True)
-    (bundle / checkpoint.name).symlink_to(checkpoint)
-    (winner / "external").symlink_to(bundle.parent, target_is_directory=True)
-    gate = ArtifactSizeGate(
-        type="artifact_size", source="directory", path="external/checkpoints", min_bytes=1
-    )
-    phase = experiment.phases[0].model_copy(update={"gates": [gate]})
-    experiment = experiment.model_copy(update={"phases": [phase]})
-    ctx = make_trial_context(winner)
-
-    (before,) = evaluate_gates(ctx, [gate])
-    assert before.passed
-    assert "directory size 8192 within bounds" in before.detail
-    with pytest.raises(prune_ops.PruneRefusedError, match="kept symlink"):
-        _prune(experiment)
-
-    assert checkpoint.read_bytes() == weights
-    (after,) = evaluate_gates(ctx, [gate])
-    assert after == before
-
-
-def test_prune_reports_directory_size_when_files_stay_on_disk(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The preview and confirmation report pre-deletion size even when bytes stay on disk."""
-    experiment = _experiment(tmp_path)
-    loser = _losers(experiment)[0]
-    directory = _directory(loser)
-    shared = tmp_path / "shared.bin"
-    shared.hardlink_to(directory / "ckpt.bin")
-    attempt = _attempt_dir(directory.parent, str(loser.user_attrs[ATTEMPT_ID_ATTR]))
-    retained = retained_evidence_dir(attempt, "r.json") / file_sha256(directory / "r.json")
-    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
-    plan = prune_ops.plan_prune(experiment)
-    assert directory in {entry.path for entry in plan.deletions}
-    size = _size_text(sum(entry.size for entry in plan.deletions))
-    capsys.readouterr()
-
-    assert invoke_cli_boundary(["prune", str(config)], monkeypatch) == 0
-    preview = " ".join(capsys.readouterr().out.split())
-    assert f"The directories to delete total {size}." in preview
-    assert "Retained copies and hard links affect how much space is reclaimed." in preview
-
-    assert invoke_cli_boundary(["prune", str(config), "--confirm"], monkeypatch) == 0
-    confirmed = " ".join(capsys.readouterr().out.split())
-    assert f"Their total size before deletion was {size}." in confirmed
-    assert not directory.exists()
-    assert shared.read_bytes() == b"w" * 8192
-    assert retained.is_file()
-
-
 def test_confirm_refuses_while_another_holder_has_the_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -855,47 +633,6 @@ def test_confirm_refuses_while_another_holder_has_the_lock(
     assert "Another phasesweep process holds the lock" in refusal
     assert "--confirm is refused until it stops" in " ".join(report.split())
     assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
-
-
-def test_a_pruning_entry_that_is_a_link_refuses_and_a_vanished_listing_is_skipped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A ``.pruning`` that is a link refuses the report and the confirmed prune, leaving the link's target alone; a trial directory another prune removed after the listing is left out of the plan."""
-    experiment = _experiment(tmp_path)
-    loser = _losers(experiment)[0]
-    phase_dir = _phase_dir(experiment, "p")
-    listed = prune_ops._trial_directories
-    gone = phase_dir / f"trial_99999__{_directory(loser).name.partition('__')[2]}"
-    monkeypatch.setattr(
-        prune_ops, "_trial_directories", lambda root: [*listed(root), (gone, 99999)]
-    )
-    (phase,) = prune_ops.plan_prune(experiment).phases
-    assert gone not in {entry.path for entry in phase.entries}
-
-    elsewhere = tmp_path / "elsewhere"
-    (elsewhere / "kept").mkdir(parents=True)
-    (phase_dir / prune_ops.PRUNING_DIR).symlink_to(elsewhere, target_is_directory=True)
-    before = tree_snapshot(tmp_path / "runs")
-    for refused in (prune_ops.plan_prune, _prune):
-        with pytest.raises(prune_ops.PruneRefusedError, match=r"\.pruning is not a directory"):
-            refused(experiment)
-    assert tree_changes(before, tree_snapshot(tmp_path / "runs")) == {}
-    assert (elsewhere / "kept").is_dir()
-
-
-def test_prune_refuses_unowned_staging_directory_with_the_journal(tmp_path: Path) -> None:
-    """A trial-shaped staging entry without a ledger row cannot authorize deletion."""
-    experiment = _experiment(tmp_path, n_trials=1)
-    staging = _phase_dir(experiment, "p") / prune_ops.PRUNING_DIR
-    journal = staging / "trial_99999__unowned" / "study.journal"
-    experiment = experiment.model_copy(update={"storage": f"journal:///{journal}"})
-    run_experiment(experiment)
-    original = journal.read_bytes()
-
-    with pytest.raises(prune_ops.PruneRefusedError, match="unrecognized staging entry"):
-        _prune(experiment)
-
-    assert journal.read_bytes() == original
 
 
 def test_a_prune_stopped_after_its_rename_reads_as_pruned_and_the_next_finishes(

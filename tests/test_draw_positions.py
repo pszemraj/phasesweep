@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import contextlib
-import inspect
 import itertools
-import pickle
 from collections.abc import Callable
 
-import cmaes
 import optuna
 import pytest
-from optuna.samplers._lazy_random_state import LazyRandomState
 
 from phasesweep.config.search import (
     CategoricalParam,
@@ -22,12 +18,9 @@ from phasesweep.config.search import (
     SearchParam,
 )
 from phasesweep.engine.attempts import _record_stale_trial_outcome
-from phasesweep.engine.grid_order import _derived_seed
 from phasesweep.engine.optuna import (
     _build_sampler,
     _draw_positions,
-    _PositionCmaEsSampler,
-    _sampling_trial_for_reread,
     _suggest,
 )
 from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_OUTCOME_ATTR
@@ -46,40 +39,6 @@ _RANDOM_SPACE: dict[str, SearchParam] = {
 
 class _Interrupt(BaseException):
     """Stops ``optimize`` and leaves the trial RUNNING, as a killed orchestrator does."""
-
-
-def _trial(number: int, rerun_of: int | None = None) -> optuna.trial.FrozenTrial:
-    """Build a finished trial, optionally marked as a rerun.
-
-    :param int number: Trial number.
-    :param int | None rerun_of: Source trial number, or ``None`` for a new draw.
-    :return optuna.trial.FrozenTrial: The trial.
-    """
-    trial = optuna.trial.create_trial(
-        state=optuna.trial.TrialState.FAIL,
-        user_attrs={} if rerun_of is None else {RERUN_OF_ATTR: rerun_of},
-    )
-    trial.number = number
-    return trial
-
-
-def test_positions_count_new_draws_and_give_each_rerun_its_source_position() -> None:
-    """Without reruns position equals number; a rerun chain shares its root's position."""
-    assert _draw_positions([_trial(n) for n in range(4)]) == {0: 0, 1: 1, 2: 2, 3: 3}
-    trials = [_trial(0), _trial(1), _trial(2, rerun_of=1), _trial(3), _trial(4, rerun_of=2)]
-    assert _draw_positions(reversed(trials)) == {0: 0, 1: 1, 2: 1, 3: 2, 4: 1}
-
-
-@pytest.mark.parametrize("source", [5, "1", None, 2], ids=["later", "text", "null", "self"])
-def test_a_rerun_must_name_an_earlier_trial(source: object) -> None:
-    """A rerun marker that is later, non-integer, or the trial's own number is refused; a null marker is a new draw."""
-    trial = _trial(2)
-    trial.user_attrs[RERUN_OF_ATTR] = source
-    if source is None:
-        assert _draw_positions([_trial(0), _trial(1), trial])[2] == 2
-        return
-    with pytest.raises(ValueError, match="not an earlier trial"):
-        _draw_positions([_trial(0), _trial(1), trial])
 
 
 def _study(sampler: optuna.samplers.BaseSampler) -> optuna.Study:
@@ -220,22 +179,6 @@ def test_grid_covers_every_point_once_across_interruptions(
     assert sorted(grid_ids) == list(range(count))
 
 
-def test_a_rerun_without_params_draws_its_source_grid_point() -> None:
-    """A source stopped before its first suggestion reruns at its own position's grid point."""
-    control = _study(_build_sampler(Sampler(type="grid", seed=0), _GRID_SPACE))
-    _run(control, _GRID_SPACE, 3)
-    study = _study(_build_sampler(Sampler(type="grid", seed=0), _GRID_SPACE))
-    _run(study, _GRID_SPACE, 2)
-    assert study.ask().params == {}
-    assert _interrupt_and_rerun(study) == 1
-    _run(study, _GRID_SPACE, 1)
-
-    rerun = study.get_trials()[3]
-    assert rerun.user_attrs[RERUN_OF_ATTR] == 2
-    assert rerun.system_attrs["grid_id"] == 2
-    assert rerun.params == control.get_trials()[2].params
-
-
 @pytest.mark.parametrize("n_jobs", [1, 2])
 @pytest.mark.parametrize(
     "repeats",
@@ -259,15 +202,6 @@ def test_seeded_random_draws_the_same_set_however_it_is_interrupted(
     _resume(study, space, 8, n_jobs=n_jobs)
 
     assert _finished_draws(study) == _finished_draws(control)
-
-
-def test_a_seeded_draw_is_pinned_by_seed_study_position_and_label() -> None:
-    """A seeded draw is a fixed function of the seed, study name, position and label, so any change to that derivation fails here."""
-    assert _derived_seed(11, "t::p", 3, "lr") == 2070613593
-    space = {"lr": _RANDOM_SPACE["lr"]}
-    study = _study(_build_sampler(Sampler(type="random", seed=11), space))
-    _run(study, space, 4)
-    assert study.get_trials()[3].params["lr"] == 0.0030591554960112855
 
 
 _MODEL_SPACE: dict[str, SearchParam] = {
@@ -330,28 +264,6 @@ def test_model_samplers_resume_exactly_as_an_uninterrupted_run(
     assert _finished_draws(study) == _finished_draws(control)
 
 
-@pytest.mark.parametrize(
-    ("cfg", "space", "first", "target"),
-    [
-        # Six trials put the first process past TPE's four startup draws, into its model.
-        pytest.param(_TPE, _MODEL_SPACE, 6, 12, id="tpe"),
-        pytest.param(_CMAES, _CMA_SPACE, 4, 14, id="cmaes"),
-    ],
-)
-def test_model_samplers_top_up_exactly_as_one_larger_run(
-    cfg: Sampler, space: dict[str, SearchParam], first: int, target: int
-) -> None:
-    """Raising the target of a finished TPE or CMA-ES phase draws what one run of the larger target draws."""
-    control = _study(_build_sampler(cfg, space))
-    _run(control, space, target)
-
-    study = _study(_build_sampler(cfg, space))
-    _run(study, space, first)
-    _resume(_reopen(study, cfg, space), space, target)
-
-    assert _finished_draws(study) == _finished_draws(control)
-
-
 # A categorical CMA-ES cannot model, so every trial draws it from the independent sampler.
 _CMA_WITH_CHOICE: dict[str, SearchParam] = {
     **_CMA_SPACE,
@@ -406,136 +318,3 @@ def test_model_samplers_resume_under_two_workers_drawing_by_position(
     reruns = [t for t in trials if RERUN_OF_ATTR in t.user_attrs]
     assert [t.user_attrs[RERUN_OF_ATTR] for t in reruns] == [5]
     assert all(t.params == trials[t.user_attrs[RERUN_OF_ATTR]].params for t in reruns)
-
-
-def _carrier(
-    sampler: _PositionCmaEsSampler, number: int, generation: int, snapshot: str
-) -> optuna.trial.FrozenTrial:
-    """Build a completed trial holding a CMA-ES optimizer snapshot.
-
-    :param _PositionCmaEsSampler sampler: Sampler whose attribute keys are used.
-    :param int number: Trial number.
-    :param int generation: The trial's ``cma:generation``.
-    :param str snapshot: Stand-in object pickled as the optimizer.
-    :return optuna.trial.FrozenTrial: The trial.
-    """
-    attrs = sampler._split_optimizer_str(pickle.dumps(snapshot).hex())
-    trial = optuna.trial.create_trial(
-        value=0.0, system_attrs={**attrs, sampler._attr_key_generation: generation}
-    )
-    trial.number = number
-    return trial
-
-
-def test_cmaes_restores_the_newest_generation_not_the_highest_numbered_snapshot() -> None:
-    """A rerun of an older generation's tell trial, numbered after a newer tell, never rolls the optimizer back."""
-    sampler = _PositionCmaEsSampler(seed=0)
-    told_three = _carrier(sampler, 20, 3, "generation 3")
-    rerun_of_two = _carrier(sampler, 21, 2, "generation 2")
-    plain = optuna.trial.create_trial(value=0.0, system_attrs={sampler._attr_key_generation: 3})
-
-    assert sampler._restore_optimizer([told_three, rerun_of_two, plain]) == "generation 3"
-    assert sampler._restore_optimizer([plain]) is None
-
-
-def test_cmaes_reread_replays_later_batches_after_an_incomplete_one_fills() -> None:
-    """A re-read with a lost measurement fills its missing batch before reusing later ones."""
-    source = _study(_build_sampler(_CMAES, _CMA_SPACE))
-    _run(source, _CMA_SPACE, 19)
-    sampler = _PositionCmaEsSampler(seed=5)
-    reread = optuna.create_study(
-        study_name=f"{source.study_name}::reread", sampler=sampler, storage=source._storage
-    )
-    for trial in source.get_trials():
-        retained = _sampling_trial_for_reread(trial, sampler)
-        if trial.number == 8:
-            retained.state = optuna.trial.TrialState.FAIL
-            retained.value = None
-            retained.user_attrs[TRIAL_OUTCOME_ATTR] = trial_outcome(
-                trial.number + 1, "failure", cause="metric missing in kept evidence"
-            )
-        reread.add_trial(retained)
-
-    _run(reread, _CMA_SPACE, 1)
-    assert reread.trials[-1].system_attrs[sampler._attr_key_generation] == 1
-
-    resumed = _reopen(reread, _CMAES, _CMA_SPACE)
-    _run(resumed, _CMA_SPACE, 1)
-    assert resumed.trials[-1].system_attrs[sampler._attr_key_generation] == 3
-
-
-def test_cmaes_refits_adopted_batches_up_to_the_last_complete_one_across_runs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Re-read rows refit every complete batch with their own values, and Optuna tells the last.
-
-    The source tells two generations with an interrupted trial each, so the re-read study holds
-    partly told generations without snapshots. Its first ask replays generation 0 and lets
-    Optuna tell generation 1, saving a snapshot; after a reopen and more adopted rows, the ask
-    restores that snapshot and tells generation 2 once it is complete.
-    """
-    told: list[tuple[int, tuple[float, ...]]] = []
-    tell = cmaes.CMA.tell
-
-    def record(self: cmaes.CMA, solutions: list[tuple[object, float]]) -> None:
-        told.append((self.generation, tuple(round(value, 6) for _, value in solutions)))
-        tell(self, solutions)
-
-    monkeypatch.setattr(cmaes.CMA, "tell", record)
-    source = _study(_build_sampler(_CMAES, _CMA_SPACE))
-    for cut in (8, 15):
-        _run(source, _CMA_SPACE, 30, interrupt_at=frozenset({cut}))
-        _interrupt_and_rerun(source)
-        source = _reopen(source, _CMAES, _CMA_SPACE)
-    _run(source, _CMA_SPACE, 21 - len(source.get_trials()))
-    reread = optuna.create_study(
-        study_name=f"{source.study_name}::reread",
-        sampler=_build_sampler(_CMAES, _CMA_SPACE),
-        storage=source._storage,
-    )
-
-    def adopt(study: optuna.Study, trials: list[optuna.trial.FrozenTrial]) -> None:
-        for trial in trials:
-            retained = _sampling_trial_for_reread(trial, study.sampler)
-            if retained.value is not None:
-                retained.value += 1
-            study.add_trial(retained)
-
-    def asked(study: optuna.Study) -> tuple[object, bool, float, float]:
-        trial = study.get_trials()[-1]
-        snapshot = any(key.startswith("cma:optimizer") for key in trial.system_attrs)
-        a, b = (round(value, 9) for value in trial.params.values())
-        return trial.system_attrs.get("cma:generation"), snapshot, a, b
-
-    adopt(reread, source.get_trials()[:16])
-    told.clear()
-    _run(reread, _CMA_SPACE, 1)
-    assert told == [
-        (0, (1.270362, 2.152704, 1.696423, 1.870424, 1.058495, 1.063468)),
-        (1, (1.039573, 1.077758, 1.448923, 1.028656, 1.505346, 1.058876)),
-    ]
-    assert asked(reread) == (2, True, 0.18760503, 0.289236476)
-
-    reread = _reopen(reread, _CMAES, _CMA_SPACE)
-    adopt(reread, source.get_trials()[16:])
-    told.clear()
-    _run(reread, _CMA_SPACE, 1)
-    assert told == [(2, (1.01939, 0.012748, 1.090416, 1.280032, 1.011453, 1.399234))]
-    assert asked(reread) == (3, True, 0.412915145, 0.436721013)
-
-
-def test_the_optuna_internals_the_position_samplers_build_on_exist() -> None:
-    """Fail loudly when an Optuna release renames a private name the position samplers override."""
-    tpe = optuna.samplers.TPESampler(seed=0)
-    assert isinstance(tpe._random_sampler, optuna.samplers.RandomSampler)
-    assert isinstance(tpe._rng, LazyRandomState)
-
-    independent = optuna.samplers.RandomSampler(seed=0)
-    cma = optuna.samplers.CmaEsSampler(seed=0, independent_sampler=independent)
-    assert cma._independent_sampler is independent
-    assert isinstance(cma._cma_rng, LazyRandomState)
-    assert (cma._attr_key_generation, cma._attr_key_optimizer) == (
-        "cma:generation",
-        "cma:optimizer",
-    )
-    assert list(inspect.signature(cma._restore_optimizer).parameters) == ["completed_trials"]

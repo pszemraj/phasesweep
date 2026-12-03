@@ -28,7 +28,6 @@ from phasesweep.engine.errors import (
     phase_timeout,
 )
 from phasesweep.engine.optuna import study_named
-from phasesweep.engine.paths import _parse_trial_dir_name
 from phasesweep.engine.publication_validation import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
 from phasesweep.engine.state import Winner, _recorded_identity
@@ -182,8 +181,7 @@ def _load_winner(
     data = validated.payload
 
     current_fp = fingerprint_ops._phase_fingerprint(experiment, phase, inherited_winners)
-    stored_fp = data["phase_fingerprint"]
-    assert isinstance(stored_fp, str)  # manifest validation admitted only a SHA-256 hex digest
+    stored_fp = validated.phase_fingerprint
     if stored_fp != current_fp:
         reading_changed = False
         if experiment.persistent:
@@ -266,7 +264,7 @@ def _load_winner(
             study_outcome_sequence=validated.study_outcome_sequence,
             generation_id=validated.source.generation_id,
             attempt_id=validated.source.attempt_id,
-            trial_dir=_parse_trial_dir_name(data["trial_dir"], label="winner trial_dir")[0],
+            trial_dir=validated.trial_dir,
             source=validated.source,
             objective_provenance=json_object(data["objective_provenance"]),
             trainer_input=json_object(data["trainer_input"]),

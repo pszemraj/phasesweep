@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR
+from typing import TypedDict
 
 import optuna
 from optuna.trial import FrozenTrial
@@ -66,10 +67,8 @@ from phasesweep.evidence.models import (
 from phasesweep.formats import TRAINER_INPUT_SCHEMA_VERSION
 from phasesweep.runtime.commands import (
     TRAINER_INPUT_FILENAMES,
-    compose_trainer_input,
     encode_overrides_json,
     render_command,
-    trial_substitutions,
 )
 from phasesweep.runtime.files import atomic_write_text, private_atomic_write_text
 from phasesweep.runtime.json import JsonObject, JsonValue
@@ -98,28 +97,23 @@ class ExecutedTrial:
     process: ProcessResult
 
 
-@dataclass(frozen=True)
-class PreparedTrainerInput:
-    """Exact generated trainer input, materialized before subprocess launch."""
+class TrainerInputRecord(TypedDict):
+    """Persisted identity of the exact trainer input file."""
 
+    schema_version: int
     format: str
     filename: str
-    content: bytes
+    size_bytes: int
+    sha256: str
 
-    @property
-    def sha256(self) -> str:
-        """Return the identity injected into the trainer environment."""
-        return hashlib.sha256(self.content).hexdigest()
 
-    def record(self) -> JsonObject:
-        """Return the versioned Optuna user-attribute payload."""
-        return {
-            "schema_version": TRAINER_INPUT_SCHEMA_VERSION,
-            "format": self.format,
-            "filename": self.filename,
-            "size_bytes": len(self.content),
-            "sha256": self.sha256,
-        }
+@dataclass(frozen=True)
+class PreparedTrainerInput:
+    """A launch command and its recorded trainer input."""
+
+    command: str
+    run_name: str
+    record: TrainerInputRecord
 
 
 @dataclass
@@ -523,49 +517,6 @@ def _missing_trainer_cwd(experiment: Experiment) -> str | None:
     )
 
 
-def _failed_trial(
-    *,
-    rc: int,
-    duration: float,
-    failure_reason: str,
-    constraints: dict[str, float] | None = None,
-    gate_results: list[GateResult] | None = None,
-    deadline_exhausted: bool = False,
-    evidence_unreadable: bool = False,
-    nothing_to_score: bool = False,
-    objective_provenance: JsonObject | None = None,
-) -> TrialResult:
-    """Build a ``TrialResult`` representing a failed trial.
-
-    :param int rc: Subprocess return code.
-    :param float duration: Wall-clock seconds the subprocess ran for.
-    :param str failure_reason: Human-readable cause; surfaced in logs and Optuna user attrs.
-    :param dict[str, float] | None constraints: Constraint readings collected before the
-        failure, if any.
-    :param list[GateResult] | None gate_results: Evidence gate results collected before the
-        failure, if any.
-    :param bool deadline_exhausted: Whether the phase/run deadline caused the failure.
-    :param bool evidence_unreadable: Whether every failure is a tracker that gave no answer.
-    :param bool nothing_to_score: Whether every failure shows the attempt left nothing to
-        score in a directory an earlier attempt used.
-    :param JsonObject | None objective_provenance: Frozen evidence already captured
-        before a later gate failed.
-    :return TrialResult: A result with ``metric=None``.
-    """
-    return TrialResult(
-        metric=None,
-        constraints=constraints if constraints is not None else {},
-        return_code=rc,
-        duration_seconds=duration,
-        failure_reason=failure_reason,
-        gate_results=gate_results,
-        deadline_exhausted=deadline_exhausted,
-        evidence_unreadable=evidence_unreadable,
-        nothing_to_score=nothing_to_score,
-        objective_provenance=objective_provenance,
-    )
-
-
 def trial_run_name(experiment: Experiment, phase_name: str, trial_id: int, attempt_id: str) -> str:
     """Name one attempt the same way for its trainer and its tracking run.
 
@@ -595,16 +546,19 @@ def prepare_trainer_input(
     :param str attempt_id: Attempt identity used in ``run_name`` placeholders.
     :param Path trial_dir: Per-trial artifact directory.
     :param JsonObject overrides: Fully composed trial overrides.
-    :return PreparedTrainerInput: Materialized input bytes with their format, filename and digest.
+    :return PreparedTrainerInput: Command, trainer-visible run name, and input record.
     """
-    trial_dir.mkdir(parents=True, exist_ok=True)
     run_name = trial_run_name(experiment, phase_name, trial_id, attempt_id)
     filename = TRAINER_INPUT_FILENAMES[experiment.override_format]
-    composed = compose_trainer_input(
-        experiment.trainer_config,
+    command, composed = render_command(
+        experiment.trial_command,
         overrides,
         experiment.override_format,
-        substitutions=trial_substitutions(trial_dir, trial_id, phase_name, run_name),
+        trial_dir=trial_dir,
+        trial_id=trial_id,
+        phase=phase_name,
+        run_name=run_name,
+        trainer_config=experiment.trainer_config,
     )
     text = composed if isinstance(composed, str) else encode_overrides_json(composed) + "\n"
 
@@ -617,10 +571,17 @@ def prepare_trainer_input(
     atomic_write_text(resolved_path, resolved_text)
     if filename != resolved_path.name:
         atomic_write_text(trial_dir / filename, text)
+    encoded = text.encode("utf-8")
     return PreparedTrainerInput(
-        format=experiment.override_format,
-        filename=filename,
-        content=text.encode("utf-8"),
+        command=command,
+        run_name=run_name,
+        record={
+            "schema_version": TRAINER_INPUT_SCHEMA_VERSION,
+            "format": experiment.override_format,
+            "filename": filename,
+            "size_bytes": len(encoded),
+            "sha256": hashlib.sha256(encoded).hexdigest(),
+        },
     )
 
 
@@ -635,7 +596,6 @@ def launch_trial(
     attempt_dir: Path,
     opened_by: tuple[int, str] | None = None,
     earlier_attempts: tuple[tuple[str, str], ...] = (),
-    overrides: JsonObject,
     timeout_seconds: float | None,
     wallclock_deadline: float | None = None,
     gpu_id: int | str | None = None,
@@ -650,9 +610,9 @@ def launch_trial(
     :param int trial_id: Optuna trial number.
     :param str generation_id: Invocation identity.
     :param str attempt_id: Immutable subprocess attempt identity.
-    :param Path trial_dir: Resolved trial directory, the trainer's; created if missing.
+    :param Path trial_dir: Allocated trainer directory.
     :param Path attempt_dir: The attempt's records directory: command, streams, environment
-        record, tracker bindings and process slot; created if missing.
+        record, tracker bindings and process slot.
     :param tuple[int, str] | None opened_by: Trial number and attempt that opened
         ``trial_dir``, whose names ``{trial_id}``, ``{run_name}``, ``PHASESWEEP_TRIAL_ID`` and
         ``PHASESWEEP_RUN_NAME`` carry so a rerun continuing in it runs the same command;
@@ -660,7 +620,6 @@ def launch_trial(
     :param tuple[tuple[str, str], ...] earlier_attempts: ``(generation_id, attempt_id)`` of
         the earlier attempts that trained in ``trial_dir``, oldest first, whose tracker
         histories the objective is read over; defaults to none.
-    :param JsonObject overrides: Inherited, fixed, and sampled overrides.
     :param float | None timeout_seconds: Optional per-trial wallclock budget.
     :param float | None wallclock_deadline: Absolute phase/run deadline including launch
         preparation.
@@ -677,25 +636,10 @@ def launch_trial(
     :raises UnsafePrivatePathError: The opt-in environment.json is not a private,
         unshared regular file.
     """
-    workdir = trial_dir
-    workdir.mkdir(parents=True, exist_ok=True)
-    attempt_dir.mkdir(parents=True, exist_ok=True)
-    # Trial artifacts use ordinary paths in the operator-trusted workdir.
     opener_number, opener_attempt = opened_by or (trial_id, attempt_id)
-    run_name = trial_run_name(experiment, phase_name, opener_number, opener_attempt)
-    trainer_input = prepared_input
-    cmd = render_command(
-        experiment.trial_command,
-        overrides,
-        experiment.override_format,
-        trial_dir=workdir,
-        trial_id=opener_number,
-        phase=phase_name,
-        run_name=run_name,
-        trainer_config=experiment.trainer_config,
-        materialized_input_path=workdir / trainer_input.filename,
-    )
-    overrides_sha256 = trainer_input.sha256
+    run_name = prepared_input.run_name
+    cmd = prepared_input.command
+    overrides_sha256 = prepared_input.record["sha256"]
     (attempt_dir / "command.txt").write_text(cmd + "\n", encoding="utf-8")
 
     env = dict(environment_identity.values)
@@ -718,7 +662,7 @@ def launch_trial(
             read_record,
         )
 
-        tracking_dir = attempt_tracking_dir(workdir.parent.parent, generation_id, attempt_id)
+        tracking_dir = attempt_tracking_dir(trial_dir.parent.parent, generation_id, attempt_id)
         expected = read_record(tracking_dir / EXPECTED_BINDING_FILE)
         env.pop("MLFLOW_EXPERIMENT_NAME", None)
         env["MLFLOW_EXPERIMENT_ID"] = json_required(
@@ -731,7 +675,7 @@ def launch_trial(
     if missing_cwd is not None:
         raise TrialExecutionError(missing_cwd)
     trainer_cwd = experiment.execution.resolved_cwd()
-    env["PHASESWEEP_TRIAL_DIR"] = str(workdir)
+    env["PHASESWEEP_TRIAL_DIR"] = str(trial_dir)
     env["PHASESWEEP_TRIAL_ID"] = str(opener_number)
     env["PHASESWEEP_PHASE"] = phase_name
     env["PHASESWEEP_RUN_NAME"] = run_name
@@ -739,7 +683,7 @@ def launch_trial(
     env["PHASESWEEP_ATTEMPT_ID"] = attempt_id
     env["PHASESWEEP_OVERRIDES_SHA256"] = overrides_sha256
     if isinstance(experiment.metric.extractor, JsonEnvelopeExtractor):
-        env["PHASESWEEP_OBJECTIVE_PATH"] = str(workdir / experiment.metric.extractor.path)
+        env["PHASESWEEP_OBJECTIVE_PATH"] = str(trial_dir / experiment.metric.extractor.path)
     else:
         # This is a reserved, extractor-dependent value. Do not let an ambient
         # variable direct a log-backed trial to an unrelated path.
@@ -778,7 +722,7 @@ def launch_trial(
     baseline = write_evidence_baseline(
         experiment,
         phase,
-        workdir,
+        trial_dir,
         attempt_dir,
         reused=opener_attempt != attempt_id,
         wandb_destination=wandb_destination,
@@ -809,7 +753,7 @@ def launch_trial(
         generation_id=generation_id,
         attempt_id=attempt_id,
         overrides_sha256=overrides_sha256,
-        trial_dir=workdir,
+        trial_dir=trial_dir,
         attempt_dir=attempt_dir,
         wandb_environment=env if wandb_query is not None else None,
         wandb_query=wandb_query,
@@ -843,27 +787,27 @@ def extract_trial_result(
     """
     executed = replace(executed, ctx=replace(executed.ctx, earlier_files=[]))
     rc = executed.process.return_code
-    duration = executed.process.duration_seconds
     failure_reason = executed.process.failure_reason
+    result = TrialResult(
+        metric=None,
+        constraints={},
+        return_code=rc,
+        duration_seconds=executed.process.duration_seconds,
+    )
 
-    def _deadline_failure(stage: str) -> TrialResult | None:
-        """Fail the trial when the wallclock deadline expired before ``stage``.
+    def deadline_reached(stage: str) -> bool:
+        """Record a deadline failure before an evidence stage starts.
 
-        :param str stage: Human-readable name of the stage about to run, used in the failure
-            reason.
-        :return TrialResult | None: A deadline-failure result, or ``None`` when no deadline is
-            set or budget remains.
+        :param str stage: Human-readable stage for the reason.
+        :return bool: Whether the deadline has passed.
         """
         if deadline is None or time.monotonic() < deadline:
-            return None
-        return _failed_trial(
-            rc=rc,
-            duration=duration,
-            failure_reason=(
-                f"phase/run wallclock deadline exceeded before {stage}; the trainer finished"
-            ),
-            deadline_exhausted=True,
+            return False
+        result.failure_reason = (
+            f"phase/run wallclock deadline exceeded before {stage}; the trainer finished"
         )
+        result.deadline_exhausted = True
+        return True
 
     if rc != 0 and failure_reason is None:
         stderr_line = _stderr_last_line(executed.ctx.attempt_dir)
@@ -894,21 +838,16 @@ def extract_trial_result(
             )
 
     if failure_reason is not None:
-        return _failed_trial(
-            rc=rc,
-            duration=duration,
-            failure_reason=failure_reason,
-            deadline_exhausted=(
-                executed.process.timeout_capped_by_wallclock and executed.process.timed_out
-            ),
+        result.failure_reason = failure_reason
+        result.deadline_exhausted = (
+            executed.process.timeout_capped_by_wallclock and executed.process.timed_out
         )
+        return result
 
-    expired = _deadline_failure("metric extraction")
-    if expired is not None:
-        return expired
+    if deadline_reached("metric extraction"):
+        return result
 
     objective_provenance: JsonObject = {}
-    constraint_values: dict[str, float] = {}
 
     def extract_required(
         extractor: ObjectiveExtractor,
@@ -916,14 +855,14 @@ def extract_trial_result(
         label: str,
         log_label: str,
         provenance: JsonObject | None = None,
-    ) -> float | TrialResult:
+    ) -> float | None:
         """Read one required scalar, retaining prior constraints on failure.
 
         :param ObjectiveExtractor extractor: Configured scalar extractor.
         :param str label: Extractor label used in the persisted failure reason.
         :param str log_label: Metric or constraint label used in warning messages.
         :param JsonObject | None provenance: Frozen evidence sink for the scalar.
-        :return float | TrialResult: Finite scalar or the failed trial result.
+        :return float | None: Finite scalar, or None with the failure recorded in result.
         """
         try:
             value = run_extractor(executed.ctx, extractor, deadline=deadline, provenance=provenance)
@@ -957,15 +896,11 @@ def extract_trial_result(
                 )
             # Gates run only on a result that has its objective. A trial left pending by an
             # unreadable tracker meets them when a later read answers, with the same verdict.
-            return _failed_trial(
-                rc=rc,
-                duration=duration,
-                failure_reason=f"{label}: {exc}",
-                constraints=constraint_values,
-                deadline_exhausted=exhausted,
-                evidence_unreadable=unreadable,
-                nothing_to_score=isinstance(exc, NothingToScoreError),
-            )
+            result.failure_reason = f"{label}: {exc}"
+            result.deadline_exhausted = exhausted
+            result.evidence_unreadable = unreadable
+            result.nothing_to_score = isinstance(exc, NothingToScoreError)
+            return None
         if not math.isfinite(value):
             # The failed trial's ``reason:`` says the same on the console.
             log.info(
@@ -975,12 +910,8 @@ def extract_trial_result(
                 label if label == METRIC_EXTRACTOR_LABEL else log_label,
                 value,
             )
-            return _failed_trial(
-                rc=rc,
-                duration=duration,
-                failure_reason=f"{label} returned non-finite value: {value!r}",
-                constraints=constraint_values,
-            )
+            result.failure_reason = f"{label} returned non-finite value: {value!r}"
+            return None
         return value
 
     metric_value = extract_required(
@@ -989,18 +920,16 @@ def extract_trial_result(
         log_label="metric",
         provenance=objective_provenance,
     )
-    if isinstance(metric_value, TrialResult):
-        return metric_value
+    if metric_value is None:
+        return result
     if executed.ctx.managed_envelope_path is not None:
         # Only the objective used the trainer's managed output path.
         executed = replace(executed, ctx=replace(executed.ctx, managed_envelope_path=None))
     primary_source = objective_provenance.get("source")
     constraint_files: list[JsonValue] = []
     for c in experiment.constraints:
-        expired = _deadline_failure(f"constraint extractor {c.name!r}")
-        if expired is not None:
-            expired.constraints.update(constraint_values)
-            return expired
+        if deadline_reached(f"constraint extractor {c.name!r}"):
+            return result
         provenance: JsonObject | None = (
             {} if c.extractor.type in ("json", "json_envelope", "log_regex") else None
         )
@@ -1010,9 +939,9 @@ def extract_trial_result(
             log_label=f"constraint {c.name}",
             provenance=provenance,
         )
-        if isinstance(v, TrialResult):
-            return v
-        constraint_values[c.name] = v
+        if v is None:
+            return result
+        result.constraints[c.name] = v
         if provenance is not None:
             source = provenance["source"]
             assert isinstance(source, dict) and isinstance(source["path"], str)
@@ -1047,24 +976,18 @@ def extract_trial_result(
             executed.ctx.trial_id,
             detail,
         )
-        return _failed_trial(
-            rc=rc,
-            duration=duration,
-            failure_reason=f"evidence gates failed: {detail}",
-            objective_provenance=objective_provenance,
-            constraints=constraint_values,
-            gate_results=gate_results,
-            deadline_exhausted=any(gate.deadline_exhausted for gate in failed_gates),
-            # A definite gate failure fails the trial whatever the tracker would answer.
-            evidence_unreadable=unreadable,
-            nothing_to_score=all(gate.nothing_to_score for gate in failed_gates),
-        )
+        result.failure_reason = f"evidence gates failed: {detail}"
+        result.objective_provenance = objective_provenance
+        result.gate_results = gate_results
+        result.deadline_exhausted = any(gate.deadline_exhausted for gate in failed_gates)
+        # A definite gate failure fails the trial whatever the tracker would answer.
+        result.evidence_unreadable = unreadable
+        result.nothing_to_score = all(gate.nothing_to_score for gate in failed_gates)
+        return result
 
-    expired = _deadline_failure("the trial result could be accepted")
-    if expired is not None:
-        expired.constraints.update(constraint_values)
-        expired.gate_results = gate_results
-        return expired
+    result.gate_results = gate_results
+    if deadline_reached("the trial result could be accepted"):
+        return result
 
     # Accepted. Where the objective was logged is advisory, so it is read
     # only now and can never spend the budget acceptance needed. Report-only observations
@@ -1073,18 +996,11 @@ def extract_trial_result(
     locate_objective_position(
         executed.ctx, experiment.metric.extractor, objective_provenance, deadline=deadline
     )
-    observed = _observe(executed.ctx, experiment.observe, deadline=deadline)
-    return TrialResult(
-        metric=metric_value,
-        constraints=constraint_values,
-        return_code=rc,
-        duration_seconds=duration,
-        failure_reason=None,
-        gate_results=gate_results,
-        objective_provenance=objective_provenance,
-        observed=observed,
-        earlier_attempt_result=earlier,
-    )
+    result.metric = metric_value
+    result.objective_provenance = objective_provenance
+    result.observed = _observe(executed.ctx, experiment.observe, deadline=deadline)
+    result.earlier_attempt_result = earlier
+    return result
 
 
 def _observe(

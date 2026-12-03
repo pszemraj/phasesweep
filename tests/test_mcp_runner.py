@@ -1374,10 +1374,22 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
 
     child = os.fork()
     if child == 0:
-        mcp_runner.main([*runner_argv(store, run_id), "--cwd", str(tmp_path)])
-        os._exit(0)
-    _pid, wait_status = os.waitpid(child, 0)
-    assert os.waitstatus_to_exitcode(wait_status) == expected_exit
+        try:
+            os._exit(mcp_runner.main([*runner_argv(store, run_id), "--cwd", str(tmp_path)]))
+        finally:
+            # Runner exceptions belong to this child process.
+            os._exit(1)
+    deadline = time.monotonic() + 30
+    while True:
+        reaped, wait_status = os.waitpid(child, os.WNOHANG)
+        if reaped == child:
+            break
+        if time.monotonic() >= deadline:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+            pytest.fail(f"Runner {child} never reached {crash_boundary}.")
+        time.sleep(0.02)
+    assert os.waitstatus_to_exitcode(wait_status) == expected_exit, store.status_path(run_id)
 
     prepared_bytes = store.status_path(run_id).read_bytes()
     prepared = json.loads(prepared_bytes)

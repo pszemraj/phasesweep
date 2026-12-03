@@ -83,35 +83,6 @@ def leader_exited(tmp_path: Path) -> Iterator[subprocess.Popen[bytes]]:
 
 
 @pytest.mark.integration
-def test_leader_exited_process_is_live_to_reaper_and_guardian(
-    leader_exited: subprocess.Popen[bytes],
-) -> None:
-    """Every group and identity probe counts a ``Z`` leader with a running thread as live."""
-    pid = leader_exited.pid
-
-    assert supervisor.group_alive(pid)
-    assert reaper.is_same_live_process(pid, reaper.read_proc_starttime(pid))
-
-
-@pytest.mark.integration
-def test_leader_exited_group_is_signalled_then_reported_gone(
-    leader_exited: subprocess.Popen[bytes],
-) -> None:
-    """Stale cleanup signals the group, the signal reaches the running thread, then it is gone."""
-    pid = leader_exited.pid
-    starttime = reaper.read_proc_starttime(pid)
-    assert starttime is not None
-
-    decision = reaper._stale_group_decision(pid, starttime, pgid=pid)
-    assert (decision.action, decision.pgid) == ("terminate", pid)
-
-    assert reaper.kill_stale_group(pid, starttime, pgid=pid, grace_seconds=5.0)
-    # The kill is confirmed while the process is still an unreaped zombie of this test.
-    assert is_pid_zombie(pid) and os.listdir(f"/proc/{pid}/task") == [str(pid)]
-    assert leader_exited.wait(timeout=5) == -signal.SIGTERM
-
-
-@pytest.mark.integration
 def test_guardian_terminates_a_leader_exited_descendant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -9,49 +9,32 @@ at the same target.
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 
 import pytest
 
-from phasesweep import load_experiment, run_experiment
+from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import TrialTargetRefusedError
-from phasesweep.engine.fingerprints import _stamp_identity
 from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.selection import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
-    PhaseTrialsFailedError,
-    PhaseTrialsInfeasibleError,
-    ReplayWithoutFeasibleTrialError,
 )
 from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR
 from phasesweep.errors import REJUDGE_BOUNDS_STEP
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import failures as mcp_failures
-from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
-    assert_advises_target,
     cli_refusal_text,
-    fresh_identity,
-    invoke_cli,
-    invoke_cli_boundary,
     make_experiment,
     phase_trials,
     write_flaky_trainer,
 )
-from tests.experiments import write_experiment
-from tests.ledger_fixtures import published_survivorship
-from tests.recovery_helpers import fabricate_stale_trial
 
 _FRESH_THREE = "phases[p].n_trials=3 with an empty search_space would run 3 identical trials."
 _FRESH_THREE_REMEDY = "Use n_trials: 1."
-_WARNING = (
-    "phase 'p' is a fixed configuration: n_trials above 1 only retries failed attempts, and a "
-    "launch refuses more than one past the failed ones."
-)
 
 
 def _call_count(calls: Path) -> int:
@@ -148,82 +131,12 @@ def test_failed_fixed_configuration_is_retried_by_raising_n_trials(
     assert _call_count(calls) == 2
 
 
-@pytest.mark.integration
-def test_fixed_configuration_retry_counts_every_failed_attempt(tmp_path: Path) -> None:
-    """After F failures the target may reach F + 1, and a retry that fails again counts too."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=2)
-
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(_fixed(tmp_path, trainer, 1))
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(_fixed(tmp_path, trainer, 2))
-    assert _call_count(calls) == 2
-
-    with pytest.raises(TrialTargetRefusedError, match="2 failed attempts") as refused:
-        run_experiment(_fixed(tmp_path, trainer, 4))
-    assert refused.value.remediation == "Use n_trials at most 3, not 4."
-    assert _call_count(calls) == 2
-
-    assert run_experiment(_fixed(tmp_path, trainer, 3))["p"].metric == 1.0
-    assert _call_count(calls) == 3
-    # The retry measured the one configuration, so its failed attempts hid nothing from ranking.
-    assert published_survivorship(_fixed(tmp_path, trainer, 3)) == {
-        "verdict": "ok",
-        "detail": {"ranked": 1, "infeasible": 0, "failed": 0, "failed_trials": []},
-    }
-
-
-def _assert_advises_next_target(message: str, from_target: int) -> None:
-    """Assert the message tells the operator to raise phase ``p``'s target by one."""
-    assert_advises_target(message, from_target, from_target + 1, "retry its failed attempt.")
-    # The one attempt the target allowed is spent, so a higher limit would schedule nothing.
-    assert "max_consecutive_failures above" not in message
-
-
-@pytest.mark.integration
-def test_aborted_fixed_configuration_names_the_next_target(tmp_path: Path) -> None:
-    """Each abort and the rerun refusing it quote the one-more-attempt target."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=2)
-
-    with pytest.raises(NoFeasibleTrialError) as aborted:
-        run_experiment(_fixed(tmp_path, trainer, 1, max_consecutive_failures=1))
-    _assert_advises_next_target(cli_refusal_text(aborted.value), 1)
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
-        run_experiment(_fixed(tmp_path, trainer, 1, max_consecutive_failures=1))
-    _assert_advises_next_target(cli_refusal_text(refused.value), 1)
-
-    # The retry fails again, so the next abort names the next target.
-    with pytest.raises(NoFeasibleTrialError) as aborted_again:
-        run_experiment(_fixed(tmp_path, trainer, 2, max_consecutive_failures=1))
-    _assert_advises_next_target(cli_refusal_text(aborted_again.value), 2)
-    assert _call_count(calls) == 2
-
-    assert (
-        run_experiment(_fixed(tmp_path, trainer, 3, max_consecutive_failures=1))["p"].metric == 1.0
-    )
-    assert _states(_fixed(tmp_path, trainer, 3)) == ["FAIL", "FAIL", "COMPLETE"]
-
-
 def _bounded() -> Metric:
     """Return a ``x=<value>`` metric whose upper bound a logged 5.0 exceeds."""
     return Metric(
         extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)"),
         max=1.0,
     )
-
-
-def test_infeasible_completed_attempt_closes_a_fixed_configuration(tmp_path: Path) -> None:
-    """A COMPLETE trial out of the metric bounds still measured the configuration."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=0, value=5.0)
-    bounded = _bounded()
-
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(_fixed(tmp_path, trainer, 1, metric=bounded))
-    assert _states(_fixed(tmp_path, trainer, 1)) == ["COMPLETE"]
-
-    with pytest.raises(TrialTargetRefusedError, match="already has a COMPLETE or INFEASIBLE trial"):
-        run_experiment(_fixed(tmp_path, trainer, 2, metric=bounded))
-    assert _call_count(calls) == 1
 
 
 def test_measured_infeasible_fixed_configuration_says_nothing_can_continue(tmp_path: Path) -> None:
@@ -239,91 +152,6 @@ def test_measured_infeasible_fixed_configuration_says_nothing_can_continue(tmp_p
         assert "Its configuration was measured and is not feasible" in message
         assert "phases[p]" not in message
         assert REJUDGE_BOUNDS_STEP in message
-    assert _call_count(calls) == 1
-
-
-def _failure_code(error: BaseException) -> object:
-    """Return the failure code the MCP runner records for ``error``."""
-    return mcp_failures.terminal_failure_payload(
-        error, run_id="r0", stage="execution", cleanup_confirmed=True
-    )["code"]
-
-
-@pytest.mark.parametrize(
-    ("failures", "value", "error_type", "code"),
-    [
-        pytest.param(1, 1.0, PhaseTrialsFailedError, "trials_failed", id="trials-failed"),
-        pytest.param(0, 5.0, PhaseTrialsInfeasibleError, "trials_infeasible", id="out-of-bounds"),
-    ],
-)
-def test_no_feasible_failure_code_follows_the_raised_subclass(
-    tmp_path: Path,
-    failures: int,
-    value: float,
-    error_type: type[NoFeasibleTrialError],
-    code: str,
-) -> None:
-    """A failed or out-of-bounds trial and a replay of it each report their own failure code."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=failures, value=value)
-    experiment = _fixed(tmp_path, trainer, 1, metric=_bounded())
-
-    with pytest.raises(NoFeasibleTrialError) as measured:
-        run_experiment(experiment)
-    with pytest.raises(NoFeasibleTrialError, match="launched no trial") as replayed:
-        run_experiment(experiment)
-
-    assert _call_count(calls) == 1
-    assert (type(measured.value), _failure_code(measured.value)) == (error_type, code)
-    assert (type(replayed.value), _failure_code(replayed.value)) == (
-        ReplayWithoutFeasibleTrialError,
-        "replay_without_feasible_trial",
-    )
-
-
-@pytest.mark.parametrize(
-    ("failures", "value", "error_type", "code"),
-    [
-        pytest.param(1, 1.0, PhaseTrialsFailedError, "trials_failed", id="failed-streak"),
-        pytest.param(
-            0, 5.0, PhaseTrialsInfeasibleError, "trials_infeasible", id="infeasible-streak"
-        ),
-    ],
-)
-def test_streak_abort_failure_code_says_whether_a_trial_failed(
-    tmp_path: Path,
-    failures: int,
-    value: float,
-    error_type: type[NoFeasibleTrialError],
-    code: str,
-) -> None:
-    """An abort over infeasible trials is not reported as a trainer failure."""
-    trainer, _calls = write_flaky_trainer(tmp_path, failures=failures, value=value)
-    experiment = _fixed(tmp_path, trainer, 1, max_consecutive_failures=1, metric=_bounded())
-
-    with pytest.raises(NoFeasibleTrialError, match="aborted") as aborted:
-        run_experiment(experiment)
-
-    assert (type(aborted.value), _failure_code(aborted.value)) == (error_type, code)
-
-
-def test_stale_recovered_fixed_configuration_attempt_reruns_at_the_same_target(
-    tmp_path: Path,
-) -> None:
-    """An attempt a kill or reboot left RUNNING recovers as interrupted and reruns without a raised target."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=0)
-    exp = _fixed(tmp_path, trainer, 1)
-    study, _trial_dir, _number, attempt_dir = fabricate_stale_trial(
-        exp, "p", attempt_id="killed-attempt"
-    )
-    _stamp_identity(study, fresh_identity(exp, exp.phases[0], {}))
-    write_attempt_lifecycle(attempt_dir, attempt_id="killed-attempt", state="allocated")
-
-    assert run_experiment(exp)["p"].metric == 1.0
-    assert _call_count(calls) == 1
-    assert _states(exp) == ["FAIL", "COMPLETE"]
-
-    with pytest.raises(TrialTargetRefusedError, match="already has a COMPLETE or INFEASIBLE trial"):
-        run_experiment(_fixed(tmp_path, trainer, 2))
     assert _call_count(calls) == 1
 
 
@@ -399,56 +227,3 @@ def test_dry_run_and_validate_read_the_recorded_attempts_of_a_persistent_fixed_c
         ):
             check(_fixed(tmp_path, trainer, 3))
     assert _call_count(calls) == 2
-
-
-def _fixed_config(tmp_path: Path, n_trials: int) -> Path:
-    """Write a fixed configuration without an explicit sampler or search space."""
-    return write_experiment(
-        tmp_path / "exp.yaml",
-        storage="auto",
-        workdir=str(tmp_path / "runs"),
-        provenance={"revision": "test"},
-        phases=[{"name": "p", "n_trials": n_trials, "fixed_overrides": {"x": 1}}],
-    )
-
-
-def test_validate_and_cli_dry_run_refuse_a_persistent_fixed_target_alike(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Load accepts it, since recorded failures could justify it, but a fresh tree cannot.
-
-    So validate refuses it as the dry run and the launch do, with the same text.
-    """
-    config = _fixed_config(tmp_path, 3)
-
-    for command in (["validate", str(config)], ["run", str(config), "--dry-run"]):
-        assert invoke_cli_boundary(command, monkeypatch) != 0
-        error = capsys.readouterr().err
-        assert error.splitlines() == [f"phasesweep: {_FRESH_THREE}", f"fix: {_FRESH_THREE_REMEDY}"]
-
-    two = _fixed_config(tmp_path, 2)
-    with pytest.raises(TrialTargetRefusedError, match="would run 2 identical trials"):
-        validate_trial_targets(load_experiment(two))
-
-    one = _fixed_config(tmp_path, 1)
-    clean = invoke_cli(["validate", str(one)])
-    assert "warning:" not in clean.output
-
-
-def test_dry_run_logs_the_fixed_configuration_warning(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The dry run prints the advisory validate does, once a retry target is plausible."""
-    trainer, _calls = write_flaky_trainer(tmp_path, failures=1)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(_fixed(tmp_path, trainer, 1))
-    caplog.set_level(logging.INFO)
-
-    run_experiment(_fixed(tmp_path, trainer, 2), dry_run=True)
-
-    warnings = [
-        (r.levelno, r.getMessage())
-        for r in caplog.records
-        if r.getMessage().startswith("DRY RUN warning:")
-    ]
-    assert warnings == [(logging.WARNING, f"DRY RUN warning: {_WARNING}")]

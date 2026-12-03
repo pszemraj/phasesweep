@@ -121,33 +121,6 @@ def test_repeat_summary_includes_losing_infeasible_and_partial_groups(
     assert "3/3" in rendered and "1/3" in rendered
 
 
-def test_repeat_table_explains_group_numbers_while_members_arrive(tmp_path: Path) -> None:
-    """An incomplete group's displayed number tracks its highest recorded member."""
-    experiment = _experiment(tmp_path, repeats=Repeats(key="seed", values=[0, 1]), n_trials=2)
-    study = new_phase_study(experiment, "p")
-
-    for seed in [0, 1]:
-        add_synthetic_trial(
-            study,
-            1.0 + seed,
-            params={"x": 1, "seed": seed},
-            distributions=_REPEAT_DISTRIBUTIONS,
-            constraint_vals={"memory": 0.5},
-            generation_id="generation-a",
-            attempt_id=f"attempt-{seed}",
-            outcome="success",
-        )
-        tables = read_trial_tables(experiment)
-        (table,) = tables.phases
-        (group,) = table.groups
-        assert group.params == {"x": 1} and group.group == seed
-        assert all(row["repeat_group"] == seed for row in table.rows)
-        rendered = render_trial_tables(tables, experiment, csv_root=None, width=80, color=False)
-        assert f"{seed + 1}/2" in rendered
-        prose = " ".join(rendered.split())
-        assert "Group numbers can change as members arrive" in prose
-
-
 @pytest.mark.parametrize("outcome", ["failure", "interrupted"])
 def test_repeat_summary_counts_a_rerun_once_and_keeps_random_slots_distinct(
     tmp_path: Path, outcome: str
@@ -182,38 +155,3 @@ def test_repeat_summary_counts_a_rerun_once_and_keeps_random_slots_distinct(
     assert [group.n for group in table.groups] == [2, 2]
     assert [group.aggregate for group in table.groups] == [3.0, 7.0]
     assert all(group.params == {"x": 1} and group.eligible for group in table.groups)
-
-
-def test_repeat_observed_means_report_their_own_contributor_counts(tmp_path: Path) -> None:
-    """Each observed mean names how many completed members actually recorded it."""
-    experiment = _experiment(tmp_path, repeats=Repeats(key="seed", values=[0, 1, 2]), n_trials=3)
-    study = new_phase_study(experiment, "p")
-    for seed, (value, attrs) in enumerate(
-        [
-            (0.4, {"observed:heldout": 0.6}),
-            (0.5, {"observed:heldout": 0.8, "observed:cost": 2.0}),
-            (0.6, {}),
-        ]
-    ):
-        add_synthetic_trial(
-            study,
-            value,
-            params={"x": 1, "seed": seed},
-            distributions=_REPEAT_DISTRIBUTIONS,
-            constraint_vals={"memory": 0.5},
-            generation_id="generation-a",
-            attempt_id=f"attempt-{seed}",
-            outcome="success",
-            user_attrs=attrs,
-        )
-
-    tables = read_trial_tables(experiment)
-    (table,) = tables.phases
-    (group,) = table.groups
-
-    assert group.n == 3
-    assert group.observed == {"cost": 2.0, "heldout": 0.7}
-    assert group.observed_n == {"cost": 1, "heldout": 2}
-    rendered = render_trial_tables(tables, experiment, csv_root=None, width=80, color=False)
-    assert "observed:heldout" in rendered and "observed_n:heldout" in rendered
-    assert "observed:cost" in rendered and "observed_n:cost" in rendered

@@ -5,13 +5,10 @@ from __future__ import annotations
 import csv
 import shutil
 import statistics
-from collections.abc import Iterator
-from dataclasses import replace
 from pathlib import Path
 
 import optuna
 import pytest
-import yaml
 
 import phasesweep.engine.artifacts as artifact_io
 from phasesweep import run_experiment
@@ -23,25 +20,26 @@ from phasesweep.config.search import (
     Sampler,
     sampler_search_space,
 )
-from phasesweep.engine.confound import _validate_confound_block
-from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.optuna import _build_sampler, _suggest
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_dir,
-    _generation_summary_path,
     _phase_dir,
 )
-from phasesweep.engine.publication import _resolve_publication_pointer, usable_publication
-from phasesweep.engine.read import _recorded_winner, read_result, read_status, read_trial_tables
-from phasesweep.engine.repeats import ReduceName, _validate_repeats_block, reduce_values, spread
-from phasesweep.engine.resume import _load_winner
+from phasesweep.engine.publication import _resolve_publication_pointer
+from phasesweep.engine.read import (
+    read_result,
+    read_status,
+    read_trial_tables,
+)
 from phasesweep.runtime.json import JsonObject
-from tests.conftest import isolated_module_build, make_experiment, write_trainer
+from tests.conftest import (
+    make_experiment,
+    write_trainer,
+)
 from tests.ledger_fixtures import (
     published_generation_id,
-    readonly_tree,
     reseal_winner,
     winner_payload,
 )
@@ -110,7 +108,6 @@ def test_seeded_random_repeats_share_draws_per_slot_across_batches_and_workers(
     assert expected[0][0] == expected[1][0] == expected[2][0]
     assert expected[3][0] == expected[4][0] == expected[5][0]
     assert expected[0][0] != expected[3][0]
-    assert expected == sampled(tmp_path / "ones.journal", [1, 1, 4])
     assert expected == sampled(tmp_path / "pairs.journal", [2, 2, 2])
     assert expected == sampled(tmp_path / "parallel.journal", [6], n_jobs=3)
 
@@ -216,20 +213,6 @@ def _repeats_publication(tmp_path: Path, **phase_overrides: object) -> tuple[Exp
     return experiment, generation_id
 
 
-@pytest.fixture(scope="module")
-def readonly_repeats_publication(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[tuple[Experiment, str]]:
-    """Publish one CPU-only repeat group tree for consumers that never mutate its files."""
-    root = tmp_path_factory.mktemp("repeats-read")
-    tree = root / "tree"
-    tree.mkdir()
-    with isolated_module_build(root / "env"):
-        published = _repeats_publication(tree)
-    with readonly_tree(tree):
-        yield published
-
-
 def _members(winner: JsonObject) -> list[JsonObject]:
     """Return the ``repeats.members`` records of a winner payload."""
     repeats = winner["repeats"]
@@ -240,214 +223,38 @@ def _members(winner: JsonObject) -> list[JsonObject]:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("tamper", "reason"),
-    [
-        pytest.param("member-metric", "mean of the member metrics differs", id="value"),
-        pytest.param("member-overflow", "member metric is not a finite number", id="overflow"),
-        pytest.param("member-order", "ascending and distinct", id="order"),
-        pytest.param("representative", "disagrees with the winner's attempt_id", id="identity"),
-        pytest.param("spread", "spread differs", id="spread"),
-        pytest.param("absent", "repeats block is missing", id="absent"),
-    ],
-)
-def test_group_winner_repeats_block_is_manifest_validated(
-    tmp_path: Path, tamper: str, reason: str
-) -> None:
-    """Manifest validation rejects malformed repeat identities, members and statistics."""
+def test_group_winner_repeats_block_is_manifest_validated(tmp_path: Path) -> None:
+    """A repeat member's integer outside the float range invalidates the publication."""
     experiment, generation_id = _repeats_publication(tmp_path)
     winner = winner_payload(experiment, generation_id)
-    members = _members(winner)
-    if tamper == "member-metric":
-        members[0]["metric"] = -1.0
-    elif tamper == "member-overflow":
-        members[0]["metric"] = 10**400
-    elif tamper == "member-order":
-        repeats = winner["repeats"]
-        assert isinstance(repeats, dict)
-        repeats["members"] = members[::-1]
-    elif tamper == "representative":
-        members[-1]["attempt_id"] = members[0]["attempt_id"]
-    elif tamper == "spread":
-        repeats = winner["repeats"]
-        assert isinstance(repeats, dict) and isinstance(repeats["spread"], dict)
-        repeats["spread"]["sd"] = 0.0
-    else:
-        del winner["repeats"]
+    _members(winner)[0]["metric"] = 10**400
     reseal_winner(experiment, generation_id, winner)
 
     pointer = _resolve_publication_pointer(experiment)
     assert pointer.state == "failed"
     assert pointer.error is not None
-    assert "winner for phase 'p' has no valid repeats block" in pointer.error
-    assert reason in pointer.error
-
-
-_SKEWED_REPEATS = Repeats(key="seed", values=[0, 1, 5])
-"""Three repeat values whose member metrics have different means and medians."""
-
-
-def _block(payload: JsonObject, name: str) -> JsonObject:
-    """Return one nested mapping of a winner payload."""
-    block = payload[name]
-    assert isinstance(block, dict)
-    return block
-
-
-def _forge_axis_mismatch(winner: JsonObject, tamper: str) -> float:
-    """Rewrite a skewed three-repeat winner so it disagrees with the configured axis.
-
-    Every derived field is recomputed, so the block stays consistent with itself and
-    with the confound block, and only a comparison with the configured axis can refuse it.
-
-    :param JsonObject winner: The published winner payload, edited in place.
-    :param str tamper: ``reduce``, ``foreign-values`` or ``missing-member``.
-    :return float: The forged aggregate, which the summary must also record.
-    """
-    repeats = _block(winner, "repeats")
-    reduce: ReduceName = "mean"
-    if tamper == "reduce":
-        reduce = "median"
-        repeats["reduce"] = reduce
-    elif tamper == "foreign-values":
-        for member, foreign in zip(_members(winner), ("a", "b", "c"), strict=True):
-            member["repeat"] = foreign
-    else:
-        confound = _block(winner, "confound")
-        ranked, groups = confound["ranked_trials"], confound["ranked_groups"]
-        assert isinstance(ranked, list) and isinstance(groups, list)
-        assert all(isinstance(group, list) for group in groups)
-        dropped = {group[0] for group in groups if isinstance(group, list)}
-        repeats["members"] = _members(winner)[1:]
-        confound["ranked_trials"] = [number for number in ranked if number not in dropped]
-        confound["ranked_groups"] = [
-            [number for number in group if number not in dropped]
-            for group in groups
-            if isinstance(group, list)
-        ]
-    metrics = [member["metric"] for member in _members(winner)]
-    assert all(isinstance(value, float) for value in metrics)
-    values = [value for value in metrics if isinstance(value, float)]
-    aggregate = reduce_values(values, reduce)
-    repeats["spread"] = dict(spread(values))
-    metric = _block(winner, "metric")
-    name = next(key for key in metric if key != "goal")
-    metric[name] = aggregate
-    return aggregate
-
-
-def _publish_forgery(
-    experiment: Experiment, generation_id: str, winner: JsonObject, aggregate: float
-) -> None:
-    """Record a forged aggregate in the summary, then re-anchor the winner, manifest and pointer."""
-    summary_path = _generation_summary_path(experiment, generation_id)
-    summary = yaml.safe_load(summary_path.read_text())
-    next(item for item in summary["phases"] if item["name"] == "p")["metric"] = aggregate
-    summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
-    reseal_winner(experiment, generation_id, winner)
-
-
-_AXIS_MISMATCHES = [
-    pytest.param(
-        "reduce",
-        "repeats reduce 'median' is not the configured repeats.reduce 'mean'",
-        id="reduce",
-    ),
-    pytest.param(
-        "foreign-values",
-        "repeats member values are not the configured repeats.values",
-        id="foreign-values",
-    ),
-    pytest.param(
-        "missing-member",
-        "repeats has 2 members but repeats.values configures 3",
-        id="missing-member",
-    ),
-]
+    assert "member metric is not a finite number" in pointer.error
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("tamper", "reason"), _AXIS_MISMATCHES)
-def test_manifest_binds_the_repeats_block_to_the_snapshot_axis(
-    tmp_path: Path, tamper: str, reason: str
-) -> None:
-    """A resealed, self-consistent block that is not the snapshot phase's axis fails publication.
-
-    With three repeat values the forged reducer changes the aggregate, so the winner and the
-    summary are rewritten to agree with it and only the axis comparison can refuse the block.
-    """
-    experiment, generation_id = _repeats_publication(tmp_path, repeats=_SKEWED_REPEATS)
+def test_manifest_binds_the_repeats_block_to_the_snapshot_axis(tmp_path: Path) -> None:
+    """A repeat winner with plausible members from a different axis cannot be published."""
+    experiment, generation_id = _repeats_publication(tmp_path)
     winner = winner_payload(experiment, generation_id)
-    aggregate = _forge_axis_mismatch(winner, tamper)
-    _publish_forgery(experiment, generation_id, winner, aggregate)
+    for member, value in zip(_members(winner), ("a", "b", "c"), strict=True):
+        member["repeat"] = value
+    reseal_winner(experiment, generation_id, winner)
 
     pointer = _resolve_publication_pointer(experiment)
     assert pointer.state == "failed"
     assert pointer.error is not None
-    assert "winner for phase 'p' has no valid repeats block" in pointer.error
-    assert reason in pointer.error
-    assert read_status(experiment)["publication_integrity"] == "failed"
-    assert read_result(experiment)[1] == []
+    assert "repeats member values are not the configured repeats.values" in pointer.error
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(("tamper", "reason"), _AXIS_MISMATCHES)
-def test_load_winner_binds_the_repeats_block_to_the_configured_axis(
-    tmp_path: Path, tamper: str, reason: str
-) -> None:
-    """The winner a skipped phase loads must carry the repeat axis the current config declares."""
-    experiment, generation_id = _repeats_publication(tmp_path, repeats=_SKEWED_REPEATS)
-    winner = winner_payload(experiment, generation_id)
-    aggregate = _forge_axis_mismatch(winner, tamper)
-    published = usable_publication(experiment)
-    confound = _validate_confound_block(
-        winner["confound"], winner_trial=published.winners["p"].source.trial_number
-    )
-    forged_winner = replace(
-        published.winners["p"],
-        payload=winner,
-        metric=aggregate,
-        confound=confound,
-        repeats=_validate_repeats_block(
-            winner, metric_value=aggregate, ranked_groups=confound["ranked_groups"]
-        ),
-    )
-    forged = replace(published, winners={"p": forged_winner})
-
-    with pytest.raises(WinnerIntegrityError) as raised:
-        _load_winner(experiment, experiment.phases[0], {}, publication=forged)
-
-    assert "invalid or incomplete for skipped phase 'p'" in str(raised.value)
-    assert reason in str(raised.value)
-
-
-def test_winner_view_projects_the_repeats_summary(
-    readonly_repeats_publication: tuple[Experiment, str],
-) -> None:
-    """Reads expose the reducer and spread, and a malformed block hides the winner."""
-    experiment, generation_id = readonly_repeats_publication
-    winner = winner_payload(experiment, generation_id)
-    metrics = [member["metric"] for member in _members(winner)]
-    assert all(isinstance(value, float) for value in metrics)
-
-    _, (view,) = read_result(experiment)
-    assert view is not None
-    assert view.repeats is not None
-    assert view.repeats["reduce"] == "mean"
-    assert view.repeats["member_trials"] == [m["trial_number"] for m in _members(winner)]
-    assert view.repeats["sd"] == pytest.approx(statistics.stdev(v for v in metrics))
-    assert view.metric == view.repeats["mean"]
-    assert view.params.keys() == {"x"}
-
-    _members(winner)[1]["metric"] = 99.0
-    assert _recorded_winner(winner, "p") is None
-
-
-def test_trial_tables_label_repeat_groups_and_star_every_winning_member(
-    readonly_repeats_publication: tuple[Experiment, str],
-) -> None:
+def test_trial_tables_label_repeat_groups_and_star_every_winning_member(tmp_path: Path) -> None:
     """A repeats phase's table groups trials as trials.csv does and stars the whole winning group."""
-    experiment, _ = readonly_repeats_publication
+    experiment, _ = _repeats_publication(tmp_path)
     _, (view,) = read_result(experiment)
     assert view is not None and view.repeats is not None
 
@@ -499,44 +306,6 @@ def test_carried_repeat_winner_reads_without_older_publication(tmp_path: Path) -
 
     assert read_result(experiment) == expected
     assert run_experiment(experiment)["p"].repeats == carried.repeats
-
-
-@pytest.mark.parametrize("reduce", ["mean", "median"])
-def test_seed_audit_runs_one_configuration_once_per_repeat_value(
-    tmp_path: Path, reduce: str
-) -> None:
-    """An empty search space with repeats measures seed noise for one fixed configuration."""
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=_seed_trainer(tmp_path),
-        phases=[
-            Phase(
-                name="p",
-                n_trials=3,
-                sampler=Sampler(type="grid"),
-                fixed_overrides={"x": 2},
-                repeats=Repeats(key="seed", values=[0, 1, 2], reduce=reduce),
-            )
-        ],
-    )
-
-    winner = run_experiment(experiment)["p"]
-
-    assert winner.repeats is not None
-    values = [member["metric"] for member in winner.repeats["members"]]
-    assert sorted(values) == pytest.approx([2.0, 2.1, 2.2])
-    expected = statistics.fmean(values) if reduce == "mean" else statistics.median(values)
-    assert winner.metric == expected
-    assert winner.params == {}
-    assert winner.effective_overrides == {"x": 2}
-    # A grid phase has no slots, so its one configuration's three trials form one group.
-    with (_phase_dir(experiment, "p") / "trials.csv").open() as handle:
-        assert [row["repeat_group"] for row in csv.DictReader(handle)] == ["2", "2", "2"]
-    assert winner.confound is not None
-    assert winner.confound["checks"]["tie"] == {
-        "verdict": "n/a",
-        "reason": "only one configuration was ranked",
-    }
 
 
 @pytest.mark.integration

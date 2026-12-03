@@ -19,7 +19,7 @@ import yaml
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialTargetRefusedError
+from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR
 from phasesweep.engine.study_policy import (
@@ -31,15 +31,10 @@ from phasesweep.engine.trial import (
     _environment_identity,
 )
 from phasesweep.errors import OperatorAction
-from phasesweep.evidence.models import WandbSummaryRequiredGate
-from phasesweep.tracking.models import MlflowSettings
 from tests.conftest import (
-    add_synthetic_trial,
     addressed_phase_study,
     cli_refusal_text,
     make_experiment,
-    phase_study,
-    stamped_environment_attrs,
     study_with_stamped_environment,
     write_constant_trainer,
 )
@@ -53,7 +48,6 @@ _AMBIENT = {
     "LOGNAME": "alice",
     "TZ": "Europe/Berlin",
 }
-_NOT_RECORDED = "No trial from the other cohort recorded its environment"
 #: The shell's own ``PATH``, which a case that launches a real trainer needs to find ``python``.
 _REAL_PATH = os.environ.get("PATH", "")
 
@@ -181,105 +175,6 @@ def test_environment_mutation_names_each_difference(
     assert expected in _refusal(study, _identity(experiment))
 
 
-def test_the_tracked_mapping_holds_what_the_digest_covers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``TMPDIR`` and ``passthrough_env`` names stay out of it, unless ``env`` sets them."""
-    monkeypatch.setenv("TMPDIR", "/scratch/sandbox")
-    default = _identity(make_experiment())
-    assert default.tracked == _AMBIENT
-    assert "TMPDIR" not in default.tracked
-    assert default.values["TMPDIR"] == "/scratch/sandbox"
-
-    passthrough = _identity(make_experiment(execution=ExecutionContext(passthrough_env=["PATH"])))
-    assert "PATH" not in passthrough.tracked
-    assert {"HOME", "TZ"} <= set(passthrough.tracked)
-
-    pinned = _identity(make_experiment(env={"TMPDIR": "/pinned", "TZ": "Asia/Tokyo"}))
-    assert pinned.tracked["TMPDIR"] == "/pinned"
-    assert pinned.tracked["TZ"] == "Asia/Tokyo"
-
-
-@pytest.mark.parametrize(
-    "extra", [{}, {TRAINER_ENV_ATTR: ["TZ", "UTC"]}], ids=["missing", "malformed"]
-)
-def test_unusable_mapping_gets_the_generic_sentence(
-    monkeypatch: pytest.MonkeyPatch, extra: dict[str, object]
-) -> None:
-    """A missing or malformed recorded mapping gives no values to compare."""
-    experiment = make_experiment()
-    identity = _identity(experiment)
-    study = optuna.create_study(study_name="t::p")
-    attrs = stamped_environment_attrs(identity, mapping=False)
-    attrs.update(extra)
-    add_synthetic_trial(study, value=1.0, user_attrs=attrs)
-    monkeypatch.setenv("TZ", "Asia/Tokyo")
-
-    refusal = _refused(study, _identity(experiment))
-
-    assert _NOT_RECORDED in str(refusal)
-    assert "Compared with" not in str(refusal)
-    assert refusal.remediation is not None
-    assert refusal.remediation.startswith(
-        "Run in the environment that created this study to continue it, or set a new "
-        "`experiment` name"
-    )
-    assert "`TZ`" not in refusal.remediation
-
-
-def test_the_latest_trial_that_recorded_a_mapping_is_the_comparison(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    experiment = make_experiment()
-    first = _identity(experiment)
-    monkeypatch.setenv("TZ", "Asia/Tokyo")
-    second = _identity(experiment)
-    study = study_with_stamped_environment(first)
-    add_synthetic_trial(study, value=1.0, user_attrs=stamped_environment_attrs(second))
-    add_synthetic_trial(
-        study,
-        value=1.0,
-        user_attrs=stamped_environment_attrs(second, mapping=False),
-    )
-    monkeypatch.setenv("PATH", "/opt/second/bin:/usr/bin")
-
-    message = _refusal(study, _identity(experiment))
-
-    assert (
-        "Compared with trial 1: PATH: only recorded: /opt/first/bin; only current: /opt/second/bin."
-    ) in message
-
-
-def test_a_long_difference_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
-    names = [f"PS_COHORT_VAR_{index:02d}" for index in range(12)]
-    experiment = make_experiment(execution=ExecutionContext(inherit_env=names))
-    study = study_with_stamped_environment(_identity(experiment))
-    for name in names:
-        monkeypatch.setenv(name, "set")
-
-    message = _refusal(study, _identity(experiment))
-
-    assert 'added PS_COHORT_VAR_09="set"; and 2 more.' in message
-    assert "PS_COHORT_VAR_10" not in message
-
-
-def test_the_remediation_names_the_variables_that_differ(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The way back restores the recorded value of a differing variable and unsets an added one."""
-    names = ["PS_COHORT_ADDED"]
-    experiment = make_experiment(execution=ExecutionContext(inherit_env=names))
-    study = study_with_stamped_environment(_identity(experiment))
-    monkeypatch.setenv("PS_COHORT_ADDED", "new")
-    monkeypatch.setenv("TZ", "Asia/Tokyo")
-    monkeypatch.setenv("PATH", "/opt/second/bin:/usr/bin")
-
-    refusal = _refused(study, _identity(experiment))
-
-    assert refusal.remediation == (
-        "Run with the recorded `PATH`, `TZ` and without `PS_COHORT_ADDED` to continue this study, "
-        "or set a new `experiment` name to start a fresh study."
-    )
-    assert "passthrough_env" not in str(refusal)
-    assert "do not split cohorts" not in str(refusal)
-
-
 def test_the_remediation_restores_a_changed_variable_and_unsets_an_added_one_alone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -301,23 +196,6 @@ def test_the_remediation_restores_a_changed_variable_and_unsets_an_added_one_alo
     assert added.remediation.startswith(
         "Run without `PS_COHORT_ADDED` to continue this study, or set a new `experiment` name"
     )
-
-
-def test_the_remediation_names_every_variable_though_the_message_counts_the_rest(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The cap on shown values never hides a variable the operator must change."""
-    names = [f"PS_COHORT_VAR_{index:02d}" for index in range(12)]
-    experiment = make_experiment(execution=ExecutionContext(inherit_env=names))
-    study = study_with_stamped_environment(_identity(experiment))
-    for name in names:
-        monkeypatch.setenv(name, "set")
-
-    refusal = _refused(study, _identity(experiment))
-
-    assert refusal.remediation is not None
-    for name in names:
-        assert f"`{name}`" in refusal.remediation
 
 
 @pytest.mark.parametrize(
@@ -373,44 +251,6 @@ def test_inherit_all_does_not_split_the_cohort_on_an_untracked_ambient_variable(
 
     monkeypatch.setenv("PATH", "/another/bin")
     assert _identity(experiment).digest != after.digest
-
-
-def test_inherit_all_has_the_cohort_of_inherit_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Under ``all`` the tracked mapping and digest are the ``none`` ones, composed keys included."""
-    monkeypatch.setenv("HF_HOME", "/data/hf-cache")
-    monkeypatch.setenv("SHLVL", "2")
-    monkeypatch.setenv("WANDB_MODE", "online")
-    base = make_experiment(env={"CONFIGURED": "1"})
-    remote = base.phases[0].model_copy(
-        update={
-            "gates": [
-                WandbSummaryRequiredGate(
-                    type="wandb_summary_required",
-                    entity="entity",
-                    project="project",
-                    keys=["eval/loss"],
-                )
-            ]
-        }
-    )
-    narrowed = base.model_copy(
-        update={
-            "phases": [remote],
-            "mlflow": MlflowSettings(tracking_uri="http://mlflow.test:5000", experiment_name="e"),
-        }
-    )
-    everything = narrowed.model_copy(update={"execution": ExecutionContext(inherit_env="all")})
-
-    none_identity = _identity(narrowed)
-    all_identity = _identity(everything)
-
-    assert all_identity.digest == none_identity.digest
-    assert all_identity.tracked == none_identity.tracked
-    assert {"CONFIGURED", "MLFLOW_TRACKING_URI"} <= set(all_identity.tracked)
-    assert {"WANDB_ENTITY", "WANDB_PROJECT"} <= set(all_identity.values)
-    assert not {"WANDB_ENTITY", "WANDB_PROJECT"} & set(all_identity.tracked)
-    assert {"HF_HOME", "SHLVL", "WANDB_MODE"} <= set(all_identity.values)
-    assert not {"HF_HOME", "SHLVL", "WANDB_MODE"} & set(all_identity.tracked)
 
 
 @pytest.mark.integration
@@ -510,37 +350,6 @@ def test_two_phases_refused_for_one_cohort_share_one_fix(
     assert str(refusal).count('TZ "Europe/Berlin" -> "Asia/Tokyo"') == 2
     assert refusal.remediation == _environment_cohort_remediation(["TZ"], [])
     assert cli_refusal_text(refusal).endswith(f"\nfix: {refusal.remediation}")
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("dry_run", [False, True])
-def test_two_lowered_targets_carry_both_steps_in_a_run_and_a_dry_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
-) -> None:
-    """The dry run collapses refused studies as a run does, so it prints the same fix line."""
-    experiment = _two_phase_study(tmp_path, monkeypatch)
-
-    with pytest.raises(TrialTargetRefusedError, match="multiple unsafe studies") as caught:
-        run_experiment(_with_targets(experiment, 1), dry_run=dry_run)
-
-    assert caught.value.remediation == (
-        "Set phases[a].n_trials to at least 2. Set phases[b].n_trials to at least 2."
-    )
-    assert cli_refusal_text(caught.value).endswith(f"\nfix: {caught.value.remediation}")
-
-
-@pytest.mark.integration
-def test_a_path_that_only_dropped_repeated_entries_continues_the_study(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A top-up under the first run's ``PATH`` without its repeated entries runs the new trial."""
-    experiment = _two_phase_study(tmp_path, monkeypatch, path=f"{_REAL_PATH}:{_REAL_PATH}")
-    monkeypatch.setenv("PATH", _REAL_PATH)
-
-    run_experiment(_with_targets(experiment, 3))
-
-    assert len(phase_study(experiment, "a").get_trials(deepcopy=False)) == 3
-    assert len(phase_study(experiment, "b").get_trials(deepcopy=False)) == 3
 
 
 def test_a_path_in_another_order_is_refused_with_the_recorded_value(

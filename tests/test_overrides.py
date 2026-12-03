@@ -105,21 +105,7 @@ def test_yaml_file_materializes_one_complete_trainer_config(tmp_path: Path) -> N
     }
 
     config_path = trial_dir / TRAINER_INPUT_FILENAMES["yaml_file"]
-    config_text = compose_trainer_input(
-        base,
-        overrides,
-        "yaml_file",
-        substitutions={
-            "{trial_dir}": str(trial_dir),
-            "{trial_id}": "3",
-            "{phase}": "depth",
-            "{run_name}": "x-depth-3",
-        },
-    )
-    assert isinstance(config_text, str)
-    config_path.write_text(config_text, encoding="utf-8")
-
-    command = render_command(
+    command, config_text = render_command(
         "python train.py {config_path}",
         overrides,
         "yaml_file",
@@ -128,8 +114,9 @@ def test_yaml_file_materializes_one_complete_trainer_config(tmp_path: Path) -> N
         phase="depth",
         run_name="x-depth-3",
         trainer_config=base,
-        materialized_input_path=config_path,
     )
+    assert isinstance(config_text, str)
+    config_path.write_text(config_text, encoding="utf-8")
 
     assert shlex.split(command) == ["python", "train.py", str(config_path)]
     assert yaml.safe_load(config_path.read_text()) == {

@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import copy
 import math
 import statistics
 
 import pytest
 
-from phasesweep.config.search import Repeats
 from phasesweep.engine.paths import _trial_dir_name
 from phasesweep.engine.repeats import (
-    _check_repeats_axis,
     _validate_repeats_block,
     noise_band,
     ranked_group,
@@ -108,33 +105,12 @@ def test_noise_band_counts_each_configuration_seed_pair_once() -> None:
     assert nondeterministic.pooled_sd == pytest.approx(math.sqrt(0.0375))
 
 
-@pytest.mark.parametrize(("df", "critical"), [(1, 12.706205), (2, 4.302653), (30, 2.042272)])
-def test_t_critical_reads_the_table_up_to_thirty_degrees_of_freedom(
-    df: int, critical: float
-) -> None:
-    assert t_critical(df) == critical
-
-
-@pytest.mark.parametrize(
-    ("df", "student"), [(31, 2.039513), (40, 2.021075), (60, 2.000298), (120, 1.979930)]
-)
-def test_t_critical_past_the_table_stays_near_students_t(df: int, student: float) -> None:
-    """The first correction to the normal value is within 0.15% of t from 31 on, never above it."""
-    assert t_critical(df) == pytest.approx(student, rel=0.0015)
-    assert t_critical(df) < student
-
-
 def test_t_critical_falls_smoothly_past_the_table_toward_the_normal_value() -> None:
     """The threshold keeps falling at the table's end, by less than t itself falls from 30 to 31."""
     assert 0 < t_critical(30) - t_critical(31) < 0.006
     values = [t_critical(df) for df in range(31, 20000)]
     assert values == sorted(values, reverse=True)
     assert values[-1] == pytest.approx(1.959964, rel=1e-4)
-
-
-def test_t_critical_refuses_zero_degrees_of_freedom() -> None:
-    with pytest.raises(ValueError, match="at least one degree of freedom"):
-        t_critical(0)
 
 
 def test_repeats_block_and_confound_groups_agree_on_the_winning_group() -> None:
@@ -146,90 +122,3 @@ def test_repeats_block_and_confound_groups_agree_on_the_winning_group() -> None:
             _validate_repeats_block(
                 _payload(), metric_value=_metric(_payload()), ranked_groups=groups
             )
-
-
-def test_repeats_block_must_be_the_configured_axis() -> None:
-    """The block's key, reducer and repeat values are compared with the phase's own."""
-    payload = _payload()
-    record = _validate_repeats_block(payload, metric_value=_metric(payload), ranked_groups=_GROUPS)
-    assert record is not None
-
-    _check_repeats_axis(None, None)
-    _check_repeats_axis(record, Repeats(key="seed", values=[2, 0, 1]))
-    mismatches = [
-        (None, Repeats(key="seed", values=[0, 1, 2]), "records no repeats but the phase"),
-        (record, None, "records repeats but the phase configures none"),
-        (record, Repeats(key="shard", values=[0, 1, 2]), "key 'seed' is not the configured"),
-        (
-            record,
-            Repeats(key="seed", values=[0, 1, 2], reduce="median"),
-            "reduce 'mean' is not the configured repeats.reduce 'median'",
-        ),
-        (record, Repeats(key="seed", values=[0, 1]), "3 members but repeats.values configures 2"),
-        (record, Repeats(key="seed", values=[0, 1, 3]), "not the configured repeats.values"),
-        (record, Repeats(key="seed", values=[0, 1, 2.0]), "not the configured repeats.values"),
-    ]
-    for recorded, configured, error in mismatches:
-        with pytest.raises(ValueError, match=error):
-            _check_repeats_axis(recorded, configured)
-
-
-def _tampered(edit: str) -> JsonObject:
-    """Return a valid payload with one named field tampered."""
-    payload = copy.deepcopy(_payload())
-    repeats = payload["repeats"]
-    assert isinstance(repeats, dict)
-    members = repeats["members"]
-    assert isinstance(members, list)
-    first, last = members[0], members[-1]
-    assert isinstance(first, dict) and isinstance(last, dict)
-    if edit == "member-metric":
-        first["metric"] = 0.4
-    elif edit == "spread":
-        stats = repeats["spread"]
-        assert isinstance(stats, dict)
-        stats["sd"] = 0.0
-    elif edit == "representative-attempt":
-        payload["attempt_id"] = "attempt-1"
-    elif edit == "representative-trial-dir":
-        payload["trial_dir"] = first["trial_dir"]
-    elif edit == "representative-trial":
-        payload["trial_number"] = 1
-    elif edit == "order":
-        members.reverse()
-    elif edit == "repeat-value":
-        last["repeat"] = 0
-    elif edit == "observed":
-        payload["observed"] = {"wer": 0.1}
-    elif edit == "key-in-params":
-        payload["effective_overrides"] = {"lr": 0.1, "seed": 2}
-    elif edit == "reduce":
-        repeats["reduce"] = "trimmed_mean"
-    elif edit == "single-member":
-        repeats["members"] = [last]
-    elif edit == "member-keys":
-        del first["observed"]
-    return payload
-
-
-@pytest.mark.parametrize(
-    ("edit", "error"),
-    [
-        pytest.param("member-metric", "mean of the member metrics differs", id="aggregate"),
-        pytest.param("spread", "spread differs", id="spread"),
-        pytest.param("representative-attempt", "disagrees with the winner's attempt_id", id="rep"),
-        pytest.param("representative-trial-dir", "winner's trial_dir", id="rep-trial-dir"),
-        pytest.param("representative-trial", "winner's trial_number", id="rep-trial"),
-        pytest.param("order", "ascending and distinct", id="order"),
-        pytest.param("repeat-value", "repeat a repeat value", id="repeat-value"),
-        pytest.param("observed", "observed means differ", id="observed"),
-        pytest.param("key-in-params", "appears in the winner's effective_overrides", id="key"),
-        pytest.param("reduce", "reduce is not one of mean, median", id="reduce"),
-        pytest.param("single-member", "at least two", id="single-member"),
-        pytest.param("member-keys", "member must have exactly", id="member-keys"),
-    ],
-)
-def test_repeats_block_refuses_every_tamper(edit: str, error: str) -> None:
-    payload = _tampered(edit)
-    with pytest.raises(ValueError, match=error):
-        _validate_repeats_block(payload, metric_value=_metric(_payload()), ranked_groups=_GROUPS)

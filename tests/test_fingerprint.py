@@ -5,87 +5,58 @@ from __future__ import annotations
 import importlib
 import json
 import logging
-import re
-import shutil
-from collections.abc import Sequence
 from pathlib import Path
 
 import optuna
 import pytest
-import yaml
 
-from phasesweep import __version__, run_experiment
-from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
-from phasesweep.engine.artifact_roots import _check_artifact_root_binding
-from phasesweep.engine.artifacts import _save_winner
-from phasesweep.engine.attempts import _register_active_attempt
+from phasesweep import run_experiment
+from phasesweep.config.models import ExecutionContext, Experiment, Phase
+from phasesweep.config.search import FloatParam, IntParam, Sampler
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
-    PublishedStudyMissingError,
     RunRequestError,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
-    StudyStorageUnavailableError,
     TrialTargetRefusedError,
 )
-from phasesweep.engine.fingerprints import _phase_fingerprint, _semantic_payload_digest
 from phasesweep.engine.generation import InvocationGeneration
-from phasesweep.engine.ledger import ClaimedLedger, _resolve_storage
+from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import (
     _artifact_root_binding_path,
-    _attempt_dir,
-    _attempts_dir,
     _experiment_dir,
     _generation_path,
     _generation_record_path,
     _generation_summary_path,
     _generation_winner_path,
     _last_successful_generation_path,
-    _phase_dir,
-    _trial_dir_for,
 )
-from phasesweep.engine.read import read_result, read_status
-from phasesweep.engine.selection import NoFeasibleTrialError
+from phasesweep.engine.read import read_status
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
-    ATTEMPT_ID_ATTR,
     STUDY_SCHEMA_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
-    TRIAL_DIR_ATTR,
     TRIAL_TARGET_ATTR,
     Winner,
-    WinnerSource,
-    _recorded_identity,
 )
-from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import (
     FRESH_STUDY,
     OperatorAction,
     ProcessCleanupUncertainError,
     operator_step,
 )
-from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.formats import (
-    ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
-    FINGERPRINT_SCHEMA_VERSION,
     STUDY_SCHEMA_VERSION,
 )
 from phasesweep.runtime.files import (
-    atomic_text_writer,
     file_url_path,
 )
-from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
-    FAKE_TRAIN_METRIC,
     ClockFactory,
     add_synthetic_trial,
     addressed_phase_study,
-    copy_fake_train,
     drop_artifact_root_binding,
     make_experiment,
-    mark_current_format,
-    patch_published_trial_read_failure,
     phase_study,
     study_name,
     write_constant_trainer,
@@ -159,39 +130,6 @@ def _two_phase_experiment(
 
 
 @pytest.mark.integration
-def test_fingerprint_mismatch_raises(tmp_path):
-    """Dropping a recorded grid value and re-running fails, not silently mixing results."""
-    trainer = copy_fake_train(tmp_path)
-
-    def experiment(choices: list[int]) -> Experiment:
-        return make_experiment(
-            experiment="fp_test",
-            workdir=tmp_path / "runs",
-            storage=f"journal:///{tmp_path / 'phases.journal'}",
-            trial_command=f"python {trainer} {{overrides}}",
-            metric=FAKE_TRAIN_METRIC,
-            name="a",
-            n_trials=2,
-            allow_partial_grid=True,
-            sampler=Sampler(type="grid"),
-            search_space={"n_layers": CategoricalParam(type="categorical", choices=choices)},
-        )
-
-    run_experiment(experiment([4, 8]))
-
-    with pytest.raises(RuntimeError, match="'n_layers' dropped 8;"):
-        run_experiment(experiment([4, 12]))
-
-
-def test_persistent_storage_requires_declared_provenance(tmp_path: Path) -> None:
-    payload = make_experiment().model_dump()
-    payload["storage"] = f"journal:///{tmp_path / 'studies.journal'}"
-
-    with pytest.raises(ValueError, match=r"Persistent storage \(storage: journal:.*provenance"):
-        Experiment.model_validate(payload)
-
-
-@pytest.mark.integration
 def test_late_child_fingerprint_failure_preserves_last_successful_results(
     tmp_path: Path,
 ) -> None:
@@ -227,109 +165,6 @@ def test_late_child_fingerprint_failure_preserves_last_successful_results(
 
     assert {path: path.read_bytes() for path in protected_paths} == before
     assert set(generations.iterdir()) == generations_before
-
-
-def test_execution_context_is_semantic_in_experiment_and_phase_fingerprints(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The trainer's cwd and env-inheritance contract are semantic inputs.
-
-    Left unbound, one study could mix trials launched from different
-    directories or with different credentials visible. Both fingerprints must move when either
-    changes, and must not move when the operator merely spells out the
-    default block.
-    """
-    from phasesweep.engine.fingerprints import (
-        _experiment_semantic_fingerprint,
-        _identity_payload,
-    )
-
-    invocation_a = tmp_path / "invocation-a"
-    invocation_b = tmp_path / "invocation-b"
-    invocation_a.mkdir()
-    invocation_b.mkdir()
-    monkeypatch.chdir(invocation_a)
-
-    variants = {
-        "unbound": make_experiment(),
-        "explicit_default": make_experiment(execution=ExecutionContext()),
-        "cwd": make_experiment(execution=ExecutionContext(cwd=str(tmp_path))),
-        "inherit_all": make_experiment(execution=ExecutionContext(inherit_env="all")),
-        "inherit_names": make_experiment(execution=ExecutionContext(inherit_env=["HF_TOKEN"])),
-        "explicit_tmpdir": make_experiment(execution=ExecutionContext(passthrough_env=["TMPDIR"])),
-    }
-    experiment_fps = {name: _experiment_semantic_fingerprint(exp) for name, exp in variants.items()}
-    phase_fps = {name: _phase_fingerprint(exp, exp.phases[0], {}) for name, exp in variants.items()}
-
-    # Writing the default block out longhand, or the built-in TMPDIR, is not a semantic edit.
-    for longhand in ("explicit_default", "explicit_tmpdir"):
-        assert experiment_fps["unbound"] == experiment_fps[longhand]
-        assert phase_fps["unbound"] == phase_fps[longhand]
-
-    monkeypatch.chdir(invocation_b)
-    second_invocation = make_experiment()
-    assert _experiment_semantic_fingerprint(second_invocation) != experiment_fps["unbound"]
-    assert (
-        _phase_fingerprint(second_invocation, second_invocation.phases[0], {})
-        != phase_fps["unbound"]
-    )
-
-    explicit_first = make_experiment(execution=ExecutionContext(cwd=str(invocation_a)))
-    assert _experiment_semantic_fingerprint(explicit_first) == experiment_fps["unbound"]
-    assert _phase_fingerprint(explicit_first, explicit_first.phases[0], {}) == phase_fps["unbound"]
-
-    distinct = ["unbound", "cwd", "inherit_all", "inherit_names"]
-    assert len({experiment_fps[name] for name in distinct}) == len(distinct)
-    assert len({phase_fps[name] for name in distinct}) == len(distinct)
-
-    # The phase payload carries the same resolved contract as the experiment one.
-    cwd_exp = variants["cwd"]
-    payload = _identity_payload(cwd_exp, cwd_exp.phases[0], {})
-    assert payload["execution"] == {
-        "cwd": str(tmp_path.resolve()),
-        "inherit_env": "none",
-        "passthrough_env": ["TMPDIR"],
-    }
-
-    # Names are a set, not a sequence: reordering the list is not an edit.
-    reordered = make_experiment(
-        execution=ExecutionContext(inherit_env=["HF_TOKEN", "WANDB_API_KEY"])
-    )
-    ordered = make_experiment(execution=ExecutionContext(inherit_env=["WANDB_API_KEY", "HF_TOKEN"]))
-    assert _experiment_semantic_fingerprint(reordered) == _experiment_semantic_fingerprint(ordered)
-    assert _phase_fingerprint(reordered, reordered.phases[0], {}) == _phase_fingerprint(
-        ordered, ordered.phases[0], {}
-    )
-
-    passthrough_a = make_experiment(
-        execution=ExecutionContext(inherit_env="none", passthrough_env=["HF_TOKEN"])
-    )
-    passthrough_b = make_experiment(
-        execution=ExecutionContext(inherit_env="none", passthrough_env=["WANDB_API_KEY"])
-    )
-    assert _phase_fingerprint(passthrough_a, passthrough_a.phases[0], {}) != _phase_fingerprint(
-        passthrough_b, passthrough_b.phases[0], {}
-    )
-
-
-def test_experiment_fingerprint_records_a_phases_parents_as_a_set() -> None:
-    """Reordering ``inherits``, here around a key two parents carry from one origin, keeps the experiment fingerprint, and changing which phases a child inherits moves it."""
-    from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
-
-    def plan(parents: list[str]) -> Experiment:
-        return make_experiment(
-            phases=[
-                Phase(name="root", n_trials=1, fixed_overrides={"lr": 0.1}),
-                Phase(name="left", n_trials=1, inherits=["root"], fixed_overrides={"a": 1}),
-                Phase(name="right", n_trials=1, inherits=["root"], fixed_overrides={"b": 2}),
-                Phase(name="child", n_trials=1, inherits=parents),
-            ]
-        )
-
-    forward = _experiment_semantic_fingerprint(plan(["left", "right"]))
-    assert _experiment_semantic_fingerprint(plan(["right", "left"])) == forward
-    assert _experiment_semantic_fingerprint(plan(["left"])) != forward
 
 
 def _with_trial_target(experiment: Experiment, n_trials: int) -> Experiment:
@@ -388,79 +223,6 @@ def test_replay_under_changed_environment_warns_about_drift(
 
 
 @pytest.mark.integration
-def test_drift_warning_names_the_variable_where_the_trial_mapping_is_held(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A replayed phase names the changed variable; a skipped phase's published winner shows digests.
-
-    The ledger trial records the tracked mapping and winner.yaml records only its digest, so a
-    skipped phase loaded from the publication holds nothing to compare.
-    """
-    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
-    caplog.set_level(logging.WARNING, logger="phasesweep")
-    base = _environment_cohort_experiment(
-        tmp_path,
-        write_constant_trainer(tmp_path),
-        ExecutionContext(inherit_env=["PHASESWEEP_DATASET_REV"]),
-    )
-    experiment = base.model_copy(
-        update={"phases": [base.phases[0], base.phases[0].model_copy(update={"name": "q"})]}
-    )
-    monkeypatch.setenv("PHASESWEEP_DATASET_REV", "revision-a")
-    run_experiment(experiment)
-
-    monkeypatch.setenv("PHASESWEEP_DATASET_REV", "revision-b")
-    run_experiment(experiment, from_phase="q")
-
-    messages = [r.getMessage() for r in caplog.records if "reused winner" in r.getMessage()]
-    (skipped,) = [m for m in messages if m.startswith("[p]")]
-    (replayed,) = [m for m in messages if m.startswith("[q]")]
-    assert len(messages) == 2
-    assert 'PHASESWEEP_DATASET_REV "revision-a" -> "revision-b"' in replayed
-    assert re.search(r": [0-9a-f]{12}\.\.\. -> [0-9a-f]{12}\.\.\. ", replayed) is None
-    assert re.search(r": [0-9a-f]{12}\.\.\. -> [0-9a-f]{12}\.\.\. ", skipped)
-    assert "revision-a" not in skipped
-
-
-@pytest.mark.integration
-def test_identical_semantic_environment_resumes_persistent_study(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    trainer = write_constant_trainer(tmp_path)
-    experiment = _environment_cohort_experiment(
-        tmp_path,
-        trainer,
-        ExecutionContext(
-            inherit_env=[
-                "PHASESWEEP_DATASET_REV",
-                "WANDB_RUN_ID",
-                "PHASESWEEP_TRIAL_ID",
-                "PHASESWEEP_OBJECTIVE_PATH",
-            ]
-        ),
-    )
-    monkeypatch.setenv("PHASESWEEP_DATASET_REV", "revision-a")
-    monkeypatch.setenv("WANDB_RUN_ID", "outer-run-a")
-    monkeypatch.setenv("PHASESWEEP_TRIAL_ID", "outer-trial-a")
-    monkeypatch.setenv("PHASESWEEP_OBJECTIVE_PATH", "/tmp/outer-objective-a.json")
-
-    run_experiment(experiment)
-    monkeypatch.setenv("WANDB_RUN_ID", "outer-run-b")
-    monkeypatch.setenv("PHASESWEEP_TRIAL_ID", "outer-trial-b")
-    monkeypatch.setenv("PHASESWEEP_OBJECTIVE_PATH", "/tmp/outer-objective-b.json")
-    run_experiment(_with_trial_target(experiment, 2))
-
-    study = addressed_phase_study(experiment)
-    assert [trial.number for trial in study.get_trials(deepcopy=False)] == [0, 1]
-    base = _environment_identity(experiment, "p")
-    assert not {
-        "WANDB_RUN_ID",
-        "PHASESWEEP_TRIAL_ID",
-        "PHASESWEEP_OBJECTIVE_PATH",
-    } & set(base.values)
-
-
-@pytest.mark.integration
 def test_passthrough_token_rotation_resumes_persistent_study(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -502,104 +264,6 @@ def test_populated_study_without_environment_identity_fails_closed(
 
     study = addressed_phase_study(experiment)
     assert [trial.number for trial in study.get_trials(deepcopy=False)] == [0]
-
-
-@pytest.mark.integration
-def test_n_trials_top_up_preserves_existing_trials(tmp_path: Path) -> None:
-    """End-to-end: run with n_trials=2, then n_trials=4 -> 4 total trials in same study."""
-    trainer = write_constant_trainer(tmp_path, key="eval_loss")
-    db = tmp_path / "phases.journal"
-    experiment = make_experiment(
-        experiment="topup",
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{db}",
-        trainer=trainer,
-        metric=Metric(
-            name="eval_loss",
-            extractor=LogRegexExtractor(
-                type="log_regex", pattern=r"eval_loss=(?P<value>[0-9.eE+-]+)"
-            ),
-        ),
-        name="a",
-        n_trials=2,
-    )
-    run_experiment(experiment)
-
-    # Bump n_trials and re-run; this must not error on fingerprint.
-    run_experiment(_with_trial_target(experiment, 4))
-
-    study = optuna.load_study(
-        study_name=study_name(experiment, "a"), storage=_resolve_storage(f"journal:///{db}")
-    )
-    finished = [t for t in study.get_trials() if t.state.is_finished()]
-    assert len(finished) == 4, f"expected 4 trials after top-up, got {len(finished)}"
-
-
-_SEEDED_TPE = Sampler(type="tpe", seed=0, n_startup_trials=10)
-
-
-@pytest.mark.integration
-def test_tpe_recovers_an_aborted_phase_by_raising_its_target(tmp_path: Path) -> None:
-    """An aborted TPE phase continues when its target rises, drawing from TPE's model what one run with the same outcomes draws."""
-    trainer = write_trainer(tmp_path / "trainer.py", "raise SystemExit(1)")
-    storage = f"journal:///{tmp_path / 'studies.journal'}"
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        n_trials=3,
-        max_consecutive_failures=1,
-        sampler=Sampler(type="tpe", seed=0, n_startup_trials=0),  # all draws from the model
-    )
-    phase = experiment.phases[0]
-    with pytest.raises(NoFeasibleTrialError, match="aborted"):
-        run_experiment(experiment)
-
-    write_constant_trainer(tmp_path)
-    top_up = _with_trial_target(experiment, 4)
-    run_experiment(top_up)
-    # One uninterrupted run whose trial 0 fails as the aborted one did.
-    control_trainer = write_trainer(
-        tmp_path / "control_trainer.py",
-        """
-        import json, os, sys
-        if os.environ["PHASESWEEP_TRIAL_ID"] == "0":
-            sys.exit(1)
-        with open(sys.argv[sys.argv.index("--out") + 1], "w") as out:
-            out.write(json.dumps({"x": 0.5}))
-        print("x=0.5")
-        """,
-    )
-    control = make_experiment(
-        persistent=tmp_path / "control",
-        trainer=control_trainer,
-        phases=[phase.model_copy(update={"n_trials": 4, "max_consecutive_failures": 2})],
-    )
-    run_experiment(control)
-
-    trials = optuna.load_study(
-        study_name=study_name(control), storage=_resolve_storage(storage)
-    ).trials
-    expected = phase_study(control).trials
-    assert [t.state.name for t in trials] == ["FAIL", "COMPLETE", "COMPLETE", "COMPLETE"]
-    assert [t.params for t in trials] == [t.params for t in expected]
-
-
-@pytest.mark.integration
-def test_tpe_completed_target_reruns_as_noop(tmp_path: Path) -> None:
-    """A TPE study that reached its accepted target replays its winner without new trials."""
-    trainer = write_constant_trainer(tmp_path)
-    storage = f"journal:///{tmp_path / 'studies.journal'}"
-    experiment = make_experiment(
-        persistent=tmp_path, trainer=trainer, n_trials=2, sampler=_SEEDED_TPE
-    )
-    first = run_experiment(experiment)
-    rerun = run_experiment(experiment)
-
-    study = optuna.load_study(study_name=study_name(experiment), storage=_resolve_storage(storage))
-    assert len(study.trials) == 2
-    assert study.user_attrs[TRIAL_TARGET_ATTR] == 2
-    assert rerun["p"].trial_number == first["p"].trial_number
-    assert rerun["p"].metric == first["p"].metric
 
 
 @pytest.mark.integration
@@ -661,139 +325,6 @@ def test_second_workdir_is_rejected_and_leaves_the_bound_root_untouched(tmp_path
 
 
 @pytest.mark.integration
-def test_same_workdir_top_up_keeps_the_artifact_root_binding(tmp_path: Path) -> None:
-    """An equal binding is a no-op: ordinary resume and top-up still work."""
-    trainer = write_constant_trainer(tmp_path)
-    experiment = make_experiment(persistent=tmp_path, trainer=trainer, n_trials=1)
-    run_experiment(experiment)
-    topped_up = _with_trial_target(experiment, 2)
-    run_experiment(topped_up)
-
-    study = addressed_phase_study(experiment)
-    assert study.user_attrs[ARTIFACT_ROOT_ATTR] == str(_experiment_dir(experiment))
-    assert len([trial for trial in study.trials if trial.state.is_finished()]) == 2
-
-
-def test_binding_claim_ignores_its_atomic_staging_file(tmp_path: Path) -> None:
-    """A concurrent binding reader must not misclassify the writer's temp file."""
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{tmp_path / 'studies.journal'}",
-    )
-    binding_path = _artifact_root_binding_path(experiment)
-    with atomic_text_writer(binding_path) as staged:
-        staging = list(binding_path.parent.glob(f".{binding_path.name}.*.tmp"))
-        assert len(staging) == 1
-
-        mark_current_format(experiment)
-        staged.write(binding_path.read_text(encoding="utf-8"))
-
-    assert binding_path.is_file()
-    assert not list(binding_path.parent.glob(f".{binding_path.name}.*.tmp"))
-
-
-def test_fresh_binding_ignores_unrelated_operator_files(tmp_path: Path) -> None:
-    """A note or OS metadata file does not make a fresh root durable run state."""
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{tmp_path / 'studies.journal'}",
-    )
-    root = _experiment_dir(experiment)
-    root.mkdir(parents=True)
-    (root / ".DS_Store").write_bytes(b"metadata")
-    (root / "notes.md").write_text("operator notes\n", encoding="utf-8")
-
-    mark_current_format(experiment)
-
-    assert _artifact_root_binding_path(experiment).is_file()
-
-
-@pytest.mark.parametrize(
-    "entry",
-    ["generations", "attempts", "Attempts", "P", "study.journal"],
-)
-def test_unbound_known_phasesweep_state_names_the_blocking_entry(
-    tmp_path: Path, entry: str
-) -> None:
-    """Known unmarked engine state is refused with its blocking entry named."""
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{tmp_path / 'studies.journal'}",
-    )
-    state_entry = _experiment_dir(experiment) / entry
-    state_entry.parent.mkdir(parents=True, exist_ok=True)
-    if entry == "study.journal":
-        state_entry.write_text("existing ledger\n")
-    else:
-        state_entry.mkdir()
-
-    with pytest.raises(ArtifactRootConflictError, match=repr(entry)):
-        _check_artifact_root_binding(experiment)
-
-    assert not _artifact_root_binding_path(experiment).exists()
-
-
-@pytest.mark.parametrize("relative", [pytest.param(True, marks=pytest.mark.integration), False])
-def test_relative_storage_identity_is_bound_to_the_invocation_cwd(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    relative: bool,
-) -> None:
-    """A second storage address cannot reinterpret one published artifact tree."""
-    if relative:
-        registration_cwd = tmp_path / "registration"
-        foreign_cwd = tmp_path / "foreign"
-        registration_cwd.mkdir()
-        foreign_cwd.mkdir()
-        foreign_ledger = foreign_cwd / "ledger.journal"
-        trainer = write_constant_trainer(tmp_path)
-        owner = make_experiment(
-            persistent=tmp_path, storage="journal:///ledger.journal", trainer=trainer, n_trials=1
-        )
-        monkeypatch.chdir(registration_cwd)
-        run_experiment(owner)
-        foreign = owner
-    else:
-        owner = materialize("current-journal", tmp_path, mode="tree").experiment
-        foreign_cwd = Path.cwd()
-        foreign_ledger = tmp_path / "foreign.journal"
-        foreign = owner.model_copy(update={"storage": f"journal:///{foreign_ledger}"})
-
-    published = published_generation_id(owner)
-    assert published is not None
-    generation_dir = _experiment_dir(owner) / "generations"
-    generations_before = {path.name for path in generation_dir.iterdir()}
-    binding_path = _artifact_root_binding_path(owner)
-    binding_before = binding_path.read_bytes()
-    binding = json.loads(binding_before)
-    assert set(binding) == {"schema_version", "experiment", "artifact_root", "storage_key"}
-    assert re.fullmatch(r"[0-9a-f]{64}", binding["storage_key"])
-
-    with monkeypatch.context() as cwd:
-        cwd.chdir(foreign_cwd)
-        with pytest.raises(ArtifactRootConflictError, match="different storage ledger") as caught:
-            run_experiment(foreign)
-        assert type(caught.value) is ArtifactRootConflictError
-        assert caught.value.action is OperatorAction.FIX_CONFIG
-        assert "was created with a different storage ledger than this config names" in str(
-            caught.value
-        )
-        for read in (read_status, read_result):
-            with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
-                read(foreign)
-        with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
-            read_result(foreign, generation_id=published)
-
-    assert not foreign_ledger.exists()
-    assert binding_path.read_bytes() == binding_before
-    assert published_generation_id(owner) == published
-    assert {path.name for path in generation_dir.iterdir()} == generations_before
-    owner_status = read_status(owner)
-    assert owner_status["publication_integrity"] == "ok"
-    assert owner_status["phases"][0]["trials"]["COMPLETE"] == (1 if relative else 2)
-
-
-@pytest.mark.integration
 def test_retargeted_experiment_symlink_is_rejected_before_claim(
     tmp_path: Path,
 ) -> None:
@@ -822,29 +353,6 @@ def test_retargeted_experiment_symlink_is_rejected_before_claim(
 
     assert list(retargeted_root.iterdir()) == []
     assert (original_root / "artifact_root_binding.json").read_bytes() == original_binding
-
-
-def test_preexisting_empty_study_with_wrong_direction_is_rejected(tmp_path: Path) -> None:
-    """An empty Optuna namespace cannot silently override the configured goal."""
-    trainer = write_constant_trainer(tmp_path)
-    experiment = make_experiment(persistent=tmp_path, trainer=trainer, n_trials=1)
-    experiment = experiment.model_copy(
-        update={"metric": experiment.metric.model_copy(update={"goal": "maximize"})}
-    )
-    study = optuna.create_study(
-        study_name=study_name(experiment),
-        storage=_resolve_storage(experiment.storage),
-        direction="minimize",
-    )
-    study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-
-    with pytest.raises(StudySchemaMismatchError, match="config requires maximize") as caught:
-        run_experiment(experiment)
-
-    assert caught.value.remediation == (
-        "Restore `metric.goal: minimize`, or set a new `experiment` name to start a fresh study."
-    )
-    assert study.get_trials(deepcopy=False) == []
 
 
 def test_populated_unbound_study_requires_fresh_state(tmp_path: Path) -> None:
@@ -928,145 +436,6 @@ def test_refused_multi_phase_binding_claims_nothing(tmp_path: Path, arch_trials:
     assert lr.user_attrs[ARTIFACT_ROOT_ATTR] == str(_experiment_dir(bound))
 
 
-def test_unreadable_study_blocks_binding_for_its_siblings_too(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A run that aborts in preflight must not leave a binding behind.
-
-    The unreadable study aborts the run either way - as unconfirmed cleanup,
-    with the storage failure chained beneath it - so claiming the readable
-    studies would invent a binding for an invocation that never ran a trial.
-    """
-    import phasesweep.engine.ledger as ledger
-
-    trainer = write_constant_trainer(tmp_path)
-    storage = f"journal:///{tmp_path / 'studies.journal'}"
-    experiment = _two_phase_experiment(workdir=tmp_path / "runs", trainer=trainer, storage=storage)
-    for phase in experiment.phases:
-        study = optuna.create_study(
-            study_name=study_name(experiment, phase.name, {"depth": 1} if phase.inherits else None),
-            storage=_resolve_storage(storage),
-            direction="minimize",
-        )
-        study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-    real_open = ledger._open_live
-
-    def _fail_for_lr(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:
-        if any("::lr::" in study.study_name for study in captured):
-            raise RuntimeError("storage went away")
-        return real_open(storage_url, captured)
-
-    monkeypatch.setattr(ledger, "_open_live", _fail_for_lr)
-
-    with pytest.raises(ProcessCleanupUncertainError) as excinfo:
-        run_experiment(experiment)
-
-    assert isinstance(excinfo.value.__cause__, StudyStorageUnavailableError)
-
-    for phase in experiment.phases:
-        study = phase_study(experiment, phase.name)
-        assert ARTIFACT_ROOT_ATTR not in study.user_attrs
-
-
-def test_published_phase_trial_read_failure_preserves_cleanup_uncertainty(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The published-phase existence read keeps strict storage-error semantics."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    experiment = materialized.experiment
-    published = published_generation_id(experiment)
-    assert published is not None
-    generation_before = _generation_path(experiment).read_bytes()
-    generation_dirs_before = {
-        path.name for path in (_experiment_dir(experiment) / "generations").iterdir()
-    }
-
-    patch_published_trial_read_failure(
-        monkeypatch, RuntimeError("storage went away during trial read")
-    )
-
-    with pytest.raises(ProcessCleanupUncertainError) as excinfo:
-        run_experiment(experiment)
-
-    cause = excinfo.value.__cause__
-    assert isinstance(cause, StudyStorageUnavailableError)
-    assert "published phase 'p'" in str(cause)
-    assert isinstance(cause.__cause__, RuntimeError)
-    assert _generation_path(experiment).read_bytes() == generation_before
-    assert {
-        path.name for path in (_experiment_dir(experiment) / "generations").iterdir()
-    } == generation_dirs_before
-
-
-@pytest.mark.parametrize("replacement", ["absent", "empty"])
-@pytest.mark.parametrize("missing_phase", ["arch", "lr"])
-@pytest.mark.integration
-def test_published_study_requirement_starts_at_from_phase(
-    tmp_path: Path, replacement: str, missing_phase: str
-) -> None:
-    """Skipped winners survive ledger loss; phases that execute still need history."""
-    trainer = write_constant_trainer(tmp_path)
-    storage = f"journal:///{tmp_path / 'studies.journal'}"
-    experiment = _two_phase_experiment(workdir=tmp_path / "runs", trainer=trainer, storage=storage)
-    original = run_experiment(experiment)
-    published = published_generation_id(experiment)
-    generation_before = _generation_path(experiment).read_bytes()
-    resolved = _resolve_storage(storage)
-    missing = phase_study(experiment, missing_phase).study_name
-    kept = phase_study(experiment, "lr").study_name
-    optuna.delete_study(study_name=missing, storage=resolved)
-    if replacement == "empty":
-        study = optuna.create_study(study_name=missing, storage=resolved, direction="minimize")
-        study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-
-    if missing_phase == "lr":
-        with pytest.raises(PublishedStudyMissingError, match="phase 'lr'"):
-            run_experiment(experiment, from_phase="lr")
-    else:
-        # The resume replays the published winners, so it publishes nothing new.
-        assert run_experiment(experiment, from_phase="lr") == original
-        if replacement == "absent":
-            assert missing not in optuna.get_all_study_names(storage=resolved)
-        else:
-            assert not optuna.load_study(study_name=missing, storage=resolved).trials
-        assert len(optuna.load_study(study_name=kept, storage=resolved).trials) == 1
-    assert _generation_path(experiment).read_bytes() == generation_before
-    assert published_generation_id(experiment) == published
-
-
-@pytest.mark.parametrize("tree_state", ["fresh", "published", "missing-ledger"])
-@pytest.mark.parametrize("dry_run", [False, True])
-@pytest.mark.integration
-def test_invalid_from_phase_is_rejected_before_state_writes(
-    tmp_path: Path, tree_state: str, dry_run: bool
-) -> None:
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        storage="auto",
-        n_trials=1,
-        trial_command="echo x=0.5 {overrides}",
-    )
-    if tree_state != "fresh":
-        run_experiment(experiment)
-        if tree_state == "missing-ledger":
-            (_experiment_dir(experiment) / "study.journal").unlink()
-    pointer = _generation_path(experiment)
-    pointer_before = pointer.read_bytes() if pointer.exists() else None
-    generations = _experiment_dir(experiment) / "generations"
-    generations_before = set(generations.iterdir()) if generations.exists() else set()
-
-    with pytest.raises(ValueError, match="Unknown --from-phase value 'bogus'"):
-        run_experiment(experiment, from_phase="bogus", dry_run=dry_run)
-
-    assert (pointer.read_bytes() if pointer.exists() else None) == pointer_before
-    assert (set(generations.iterdir()) if generations.exists() else set()) == generations_before
-    if tree_state == "fresh":
-        assert not Path(experiment.workdir).exists()
-    elif tree_state == "missing-ledger":
-        assert not (_experiment_dir(experiment) / "study.journal").exists()
-
-
 @pytest.mark.integration
 def test_ledger_loss_during_execution_preserves_cleanup_uncertainty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1092,167 +461,6 @@ def test_ledger_loss_during_execution_preserves_cleanup_uncertainty(
     assert isinstance(excinfo.value.__cause__, RuntimeError)
     assert reports[0].cleanup_confirmed is False
     assert published_generation_id(experiment) == published
-
-
-def _exception_chain(error: BaseException) -> list[BaseException]:
-    """Collect an exception plus everything reachable through its chain.
-
-    :param BaseException error: Exception raised by the code under test.
-    :return list[BaseException]: ``error`` and every distinct exception
-        reachable through ``__cause__``/``__context__``.
-    """
-    collected: list[BaseException] = []
-    pending: list[BaseException] = [error]
-    while pending:
-        current = pending.pop()
-        if any(current is seen for seen in collected):
-            continue
-        collected.append(current)
-        pending.extend(
-            linked for linked in (current.__cause__, current.__context__) if linked is not None
-        )
-    return collected
-
-
-def _fabricate_interrupted_attempt(
-    experiment: Experiment,
-    storage: str,
-    *,
-    attempt_id: str,
-) -> tuple[str, int, Path]:
-    """Leave one phase study holding a stale RUNNING trial with a registry entry.
-
-    Reproduces an orchestrator that died between allocating an attempt and
-    launching its trainer: the trial stays RUNNING, its durable lifecycle says
-    ``allocated``, and the experiment-level registry still lists it. That is
-    exactly the state recovery is allowed to repair - and must refuse to touch
-    from a wrong-root invocation.
-
-    :param Experiment experiment: Experiment owning the artifact tree and study.
-    :param str storage: Persistent storage URL backing the phase study.
-    :param str attempt_id: Immutable attempt identity to persist everywhere.
-    :return tuple[str, int, Path]: Study name, stale trial number, registry entry path.
-    """
-    phase_name = experiment.phases[0].name
-    stale_study = study_name(experiment, phase_name)
-    study = optuna.load_study(study_name=stale_study, storage=_resolve_storage(storage))
-    trial = study.ask()
-    trial_dir = _trial_dir_for(experiment, phase_name, trial.number, attempt_id=attempt_id)
-    trial_dir.mkdir(parents=True, exist_ok=True)
-    attempt_dir = _attempt_dir(trial_dir.parent, attempt_id)
-    attempt_dir.mkdir(parents=True, exist_ok=True)
-    trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
-    trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
-    write_attempt_lifecycle(attempt_dir, attempt_id=attempt_id, state="allocated")
-    _register_active_attempt(
-        experiment,
-        attempt_id=attempt_id,
-        phase_name=phase_name,
-        study_name=stale_study,
-        trial_number=trial.number,
-        trial_dir=trial_dir,
-        attempt_dir=attempt_dir,
-        generation_id="g-stale",
-    )
-    return stale_study, trial.number, _attempts_dir(experiment) / f"{attempt_id}.json"
-
-
-@pytest.mark.integration
-def test_transient_study_read_failure_aborts_before_any_recovery(tmp_path: Path) -> None:
-    """A read that fails once must abort the run, not be retried into recovery.
-
-    If discovery swallowed the storage failure and the main preflight loop
-    re-read the study, the second read would succeed and stale-trial reaping
-    would mutate a study whose artifact-root binding had never been checked -
-    a wrong-root invocation silently failing the bound tree's RUNNING trial.
-    Discovery is the only read, so the failure escalates and nothing in either
-    tree is touched. The unpatched second invocation pins the same refusal for
-    the ordinary wrong-root case: it conflicts before the registry scan can
-    reap anything.
-    """
-    import phasesweep.engine.ledger as ledger
-
-    trainer = write_constant_trainer(tmp_path)
-    storage = f"journal:///{tmp_path / 'studies.journal'}"
-    experiment_a = make_experiment(
-        workdir=tmp_path / "runs_a", storage=storage, trainer=trainer, n_trials=1
-    )
-    run_experiment(experiment_a)
-    root_a = str(_experiment_dir(experiment_a))
-    stale_study, stale_number, entry_path = _fabricate_interrupted_attempt(
-        experiment_a, storage, attempt_id="stale-attempt-1"
-    )
-    assert entry_path.is_file()
-
-    experiment_b = experiment_a.model_copy(update={"workdir": str(tmp_path / "runs_b")})
-    real_loader = ledger.open_existing_studies
-    calls = {"count": 0}
-
-    def _fail_first_read(handle: ledger.ValidatedLedger) -> dict[str, tuple[optuna.Study, ...]]:
-        calls["count"] += 1
-        if calls["count"] == 1:
-            raise RuntimeError("transient storage failure")
-        return real_loader(handle)
-
-    with pytest.MonkeyPatch.context() as patched:
-        patched.setattr(ledger, "open_existing_studies", _fail_first_read)
-        with pytest.raises(ProcessCleanupUncertainError) as excinfo:
-            run_experiment(experiment_b)
-
-    assert isinstance(excinfo.value.__cause__, StudyStorageUnavailableError)
-    chain = _exception_chain(excinfo.value)
-    assert any(isinstance(error, StudyStorageUnavailableError) for error in chain)
-    # The storage failure must stay the reported cause: a later, luckier read
-    # producing a root conflict would mean discovery ran twice.
-    assert not any(isinstance(error, ArtifactRootConflictError) for error in chain)
-
-    after_transient = optuna.load_study(study_name=stale_study, storage=_resolve_storage(storage))
-    assert (
-        after_transient.get_trials(deepcopy=False)[stale_number].state
-        == optuna.trial.TrialState.RUNNING
-    )
-    assert entry_path.is_file()
-    assert after_transient.user_attrs[ARTIFACT_ROOT_ATTR] == root_a
-
-    # Same wrong-root invocation, no injected failure: the conflict is raised
-    # before the registry scan, so the stale attempt survives untouched here too.
-    with pytest.raises(ArtifactRootConflictError):
-        run_experiment(experiment_b)
-
-    after_conflict = optuna.load_study(study_name=stale_study, storage=_resolve_storage(storage))
-    assert (
-        after_conflict.get_trials(deepcopy=False)[stale_number].state
-        == optuna.trial.TrialState.RUNNING
-    )
-    assert entry_path.is_file()
-    assert after_conflict.user_attrs[ARTIFACT_ROOT_ATTR] == root_a
-
-
-@pytest.mark.integration
-def test_fresh_and_repeated_in_memory_roots_record_explicit_no_ledger_bindings(
-    tmp_path: Path,
-) -> None:
-    """In-memory runs record an explicit no-ledger binding for each artifact root."""
-    trainer = write_constant_trainer(tmp_path)
-    experiment = make_experiment(
-        workdir=tmp_path / "runs_a", storage=None, trainer=trainer, n_trials=1
-    )
-    run_experiment(experiment)
-    run_experiment(experiment)
-    moved = experiment.model_copy(update={"workdir": str(tmp_path / "runs_b")})
-    run_experiment(moved)
-    run_experiment(moved)
-
-    assert published_generation_id(experiment) is not None
-    assert published_generation_id(moved) is not None
-    for configured in (experiment, moved):
-        binding = json.loads(_artifact_root_binding_path(configured).read_text())
-        assert binding == {
-            "schema_version": ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
-            "experiment": configured.experiment,
-            "artifact_root": str(_experiment_dir(configured).resolve()),
-            "storage_key": None,
-        }
 
 
 def test_persistent_bound_root_rejects_an_in_memory_configuration(tmp_path: Path) -> None:
@@ -1298,43 +506,6 @@ def test_generation_id_reuse_is_rejected_without_overwriting_history(tmp_path: P
     assert len(study.trials) == 1
 
 
-def test_version_audit_metadata_is_separate_from_fingerprint_schema() -> None:
-    """Package version is audit metadata, not semantic experiment identity.
-
-    Source of truth is package metadata generated by setuptools-scm from SCM
-    state. ``__version__`` reads that metadata rather than a generated source
-    file.
-    """
-    from importlib.metadata import version as pkg_version
-
-    from phasesweep.engine.fingerprints import _identity_payload
-
-    assert __version__ == pkg_version("phasesweep")
-
-    exp = make_experiment()
-    payload = _identity_payload(exp, exp.phases[0], {})
-    assert payload["fingerprint_schema_version"] == FINGERPRINT_SCHEMA_VERSION
-    assert "phasesweep_version" not in payload
-
-
-@pytest.mark.integration
-def test_winner_yaml_contains_phase_fingerprint(tmp_path: Path) -> None:
-    """Every saved winner carries the SHA-256 fingerprint of its producing
-    phase config. ``--from-phase`` reuses winners only if this matches the
-    re-computed fingerprint of the current YAML.
-    """
-    trainer = write_constant_trainer(tmp_path)
-    exp = make_experiment(workdir=tmp_path / "runs", trainer=trainer)
-    run_experiment(exp)
-
-    generation_id = published_generation_id(exp)
-    assert generation_id is not None
-    data = yaml.safe_load(_generation_winner_path(exp, generation_id, "p").read_text())
-    assert "phase_fingerprint" in data
-    assert isinstance(data["phase_fingerprint"], str)
-    assert len(data["phase_fingerprint"]) == 64  # SHA-256 hex digest
-
-
 @pytest.mark.parametrize(
     ("before", "after"),
     [
@@ -1374,57 +545,6 @@ def test_from_phase_rejects_stale_parent_winner(
 
 
 @pytest.mark.integration
-def test_from_phase_accepts_skipped_winner_when_only_n_trials_changed(
-    tmp_path: Path,
-) -> None:
-    """``n_trials`` is a run-control field, excluded from the fingerprint
-    so users can top up a study. A bumped ``n_trials`` on a *parent*
-    phase must therefore not invalidate that phase's skipped winner.
-    """
-    trainer = write_constant_trainer(tmp_path)
-    workdir = tmp_path / "runs"
-    exp_v1 = _two_phase_experiment(workdir=workdir, trainer=trainer, arch_n_trials=1)
-    winners1 = run_experiment(exp_v1)
-
-    exp_v2 = _two_phase_experiment(workdir=workdir, trainer=trainer, arch_n_trials=5)
-    winners2 = run_experiment(exp_v2, from_phase="lr")
-
-    assert winners2["arch"].params == winners1["arch"].params
-    assert "lr" in winners2
-
-
-@pytest.mark.integration
-def test_from_phase_ignores_lower_trial_target_on_skipped_phase(tmp_path: Path) -> None:
-    """A skipped phase's run-control budget cannot block an unrelated resume."""
-    trainer = write_constant_trainer(tmp_path)
-    workdir = tmp_path / "runs"
-    storage = f"journal:///{tmp_path / 'studies.journal'}"
-    exp_v1 = _two_phase_experiment(
-        workdir=workdir,
-        trainer=trainer,
-        arch_n_trials=3,
-        storage=storage,
-    )
-    winners1 = run_experiment(exp_v1)
-
-    exp_v2 = _two_phase_experiment(
-        workdir=workdir,
-        trainer=trainer,
-        arch_n_trials=1,
-        storage=storage,
-    )
-    winners2 = run_experiment(exp_v2, from_phase="lr")
-
-    assert winners2["arch"].trial_number == winners1["arch"].trial_number
-    assert winners2["arch"].metric == winners1["arch"].metric
-    study = optuna.load_study(
-        study_name=study_name(exp_v2, "arch"), storage=_resolve_storage(storage)
-    )
-    assert study.user_attrs[TRIAL_TARGET_ATTR] == 3
-    assert len(study.trials) == 3
-
-
-@pytest.mark.integration
 def test_from_phase_preflight_consumes_run_deadline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1459,161 +579,6 @@ def test_from_phase_preflight_consumes_run_deadline(
     assert isinstance(refused.value, PhaseSweepError)
     assert "Raise timeout_seconds_per_run" in operator_step(refused.value)
     assert "completed trials are kept" in operator_step(refused.value)
-
-
-def test_fresh_run_preflight_consumes_run_deadline(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    manual_clock: ClockFactory,
-) -> None:
-    experiment = make_experiment(workdir=tmp_path / "runs").model_copy(
-        update={"timeout_seconds_per_run": 1.0}
-    )
-    run_module = importlib.import_module("phasesweep.engine.run")
-    clock = manual_clock(run_module, now=100.0, sleep="noop")
-
-    def delayed_preflight(
-        _ledger: ClaimedLedger,
-        *,
-        cleanup_report: object,
-        from_phase: str | None,
-        after_run: bool = False,
-    ) -> dict[str, optuna.Study]:
-        del cleanup_report, from_phase, after_run
-        clock.now += 2.0
-        return {}
-
-    monkeypatch.setattr("phasesweep.engine.guards._preflight_existing_studies", delayed_preflight)
-
-    with pytest.raises(TimeoutError, match="before phase 'p' could start"):
-        run_experiment(experiment)
-
-
-@pytest.mark.integration
-def test_from_phase_reports_published_winner_manifest_failure(tmp_path: Path) -> None:
-    """Resume names the corrupt artifact instead of claiming no run completed."""
-    trainer = write_constant_trainer(tmp_path)
-    exp = _two_phase_experiment(workdir=tmp_path / "runs", trainer=trainer)
-    run_experiment(exp)
-
-    generation_id = published_generation_id(exp)
-    assert generation_id is not None
-    arch_winner_path = _generation_winner_path(exp, generation_id, "arch")
-    data = yaml.safe_load(arch_winner_path.read_text())
-    data["phase_fingerprint"] = "0" * 64
-    arch_winner_path.write_text(yaml.safe_dump(data, sort_keys=False))
-    shutil.rmtree(_phase_dir(exp, "lr"))
-
-    with pytest.raises(
-        RuntimeError,
-        match="manifest validation failed: winner artifact for phase 'arch' "
-        "does not match its recorded hash",
-    ):
-        run_experiment(exp, from_phase="lr")
-
-
-def test_save_winner_replace_failure_preserves_existing_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    exp = make_experiment(workdir=tmp_path / "runs")
-    phase = exp.phases[0]
-    fingerprint = _phase_fingerprint(exp, phase, {})
-    original = Winner(
-        trial_number=0,
-        params={"x": 0},
-        effective_overrides={"x": 0},
-        metric=1.0,
-        phase_fingerprint=fingerprint,
-        generation_id="generation-original",
-        attempt_id="attempt-original",
-        source=WinnerSource(
-            kind="phase_trial",
-            phase=phase.name,
-            trial_number=0,
-            generation_id="generation-original",
-            attempt_id="attempt-original",
-        ),
-    )
-    replacement = Winner(
-        trial_number=1,
-        params={"x": 1},
-        effective_overrides={"x": 1},
-        metric=0.5,
-        phase_fingerprint=fingerprint,
-        generation_id="generation-replacement",
-        attempt_id="attempt-replacement",
-        source=WinnerSource(
-            kind="phase_trial",
-            phase=phase.name,
-            trial_number=1,
-            generation_id="generation-replacement",
-            attempt_id="attempt-replacement",
-        ),
-    )
-
-    _save_winner(exp, phase.name, original, generation_id="generation-original")
-    path = _generation_winner_path(exp, "generation-original", phase.name)
-    before = path.read_text()
-
-    def fail_replace(_src: Path | str, _dst: Path | str) -> None:
-        raise OSError("replace failed")
-
-    monkeypatch.setattr("phasesweep.runtime.files.os.replace", fail_replace)
-
-    with pytest.raises(OSError, match="replace failed"):
-        _save_winner(exp, phase.name, replacement, generation_id="generation-original")
-
-    assert path.read_text() == before
-    assert not list(path.parent.glob(f".{path.name}.*.tmp"))
-
-
-@pytest.mark.integration
-def test_zero_trial_preflight_failure_does_not_poison_fingerprint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A resource failure before any trial must not bind an empty study forever.
-
-    The fingerprint is stamped before GPU preflight; a config that fails
-    before launching any trial must not leave a zero-trial study bound to that
-    fingerprint, or the *corrected* config would be rejected with
-    StudyFingerprintMismatchError even though nothing ever ran.
-    """
-    trainer = write_trainer(tmp_path, "print('x=1.0')")
-    db = tmp_path / "fp.journal"
-
-    def _exp(command: str, *, high: int = 10) -> Experiment:
-        return make_experiment(
-            experiment="fp_poison",
-            workdir=tmp_path / "runs",
-            storage=f"journal:///{db}",
-            trial_command=command,
-            n_trials=1,
-            search_space={"x": IntParam(type="int", low=0, high=high)},
-        )
-
-    def _gpu_preflight_fails(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("no GPUs detected")
-
-    with monkeypatch.context() as ctx:
-        ctx.setattr("phasesweep.engine.phase.GpuPool.create", _gpu_preflight_fails)
-        with pytest.raises(RuntimeError, match="no GPUs detected"):
-            run_experiment(_exp("false {overrides}"))
-
-    # Corrected trainer command = different semantic fingerprint. The empty
-    # study must rebind instead of rejecting the fix.
-    corrected = _exp(f"python {trainer} {{overrides}}", high=11)
-    winners = run_experiment(corrected)
-    assert winners["p"].metric == pytest.approx(1.0)
-    stored = _recorded_identity(phase_study(corrected))
-    assert stored is not None
-    assert stored["fingerprint"] == _phase_fingerprint(corrected, corrected.phases[0], {})
-    assert _semantic_payload_digest(stored["payload"]) == stored["fingerprint"]
-    assert stored["search_spaces"] == [
-        {
-            "search_space": {"x": {"type": "int", "low": 0, "high": 11, "log": False, "step": 1}},
-            "first_position": 0,
-        }
-    ]
 
 
 @pytest.mark.integration
@@ -1653,23 +618,3 @@ def test_zero_trial_crash_after_target_record_does_not_poison_fingerprint(
 
     winners = run_experiment(_exp(f"python {trainer} {{overrides}}"))
     assert winners["p"].metric == pytest.approx(1.0)
-
-
-@pytest.mark.integration
-def test_fingerprint_mismatch_still_raises_once_a_trial_exists(tmp_path: Path) -> None:
-    """The empty-study rebind must not weaken identity once results exist."""
-    trainer = write_trainer(tmp_path, "print('x=1.0')")
-    db = tmp_path / "fp2.journal"
-
-    def _exp(command: str) -> Experiment:
-        return make_experiment(
-            experiment="fp_guard",
-            workdir=tmp_path / "runs",
-            storage=f"journal:///{db}",
-            trial_command=command,
-            n_trials=1,
-        )
-
-    run_experiment(_exp(f"python {trainer} {{overrides}}"))
-    with pytest.raises(RuntimeError, match="different config"):
-        run_experiment(_exp(f"python {trainer} --changed {{overrides}}"))

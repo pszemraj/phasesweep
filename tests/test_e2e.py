@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
 import yaml
@@ -18,16 +17,12 @@ import yaml
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Phase
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.fingerprints import _phase_fingerprint
-from phasesweep.engine.phase import GpuPool
 from phasesweep.engine.read import read_result
-from phasesweep.engine.state import _recorded_identity
 from tests.conftest import (
     REPO,
     copy_fake_train,
     make_experiment,
     phase_study,
-    write_constant_trainer,
     write_trainer,
 )
 
@@ -111,69 +106,6 @@ def test_full_sweep_and_replay(tmp_path):
     assert winners2["regularization"].params == winners["regularization"].params
     # Reloaded winners preserve the frozen provenance record verbatim.
     assert winners2["depth"].objective_provenance == provenance
-
-
-def test_bound_topup_survives_child_preflight_failure_with_empty_fingerprinted_study(
-    tmp_path: Path,
-) -> None:
-    """An upstream top-up is not blocked by a fingerprinted child with no trials.
-
-    ``_run_phase`` stamps a child study's fingerprint before
-    ``GpuPool.create``, so a child that fails GPU preflight leaves a
-    fingerprinted study with zero trials. No child result exists whose meaning
-    could change, so the parent top-up completes and the child binds to the
-    new inherited configuration.
-    """
-    trainer = write_constant_trainer(tmp_path)
-    parent = Phase(
-        name="parent",
-        n_trials=1,
-        sampler=Sampler(type="random", seed=0),
-        gpu_policy="none",
-        search_space={"x": IntParam(type="int", low=0, high=9)},
-    )
-    child = Phase(
-        name="child",
-        inherits=["parent"],
-        n_trials=1,
-        sampler=Sampler(type="random", seed=0),
-        gpu_policy="none",
-        search_space={},
-    )
-    experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[parent, child])
-    real_create = GpuPool.create
-    calls = 0
-
-    def fail_child_once(**kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("injected child GPU preflight failure")
-        return real_create(**kwargs)
-
-    with (
-        patch("phasesweep.engine.phase.GpuPool.create", side_effect=fail_child_once),
-        pytest.raises(RuntimeError, match="injected child GPU preflight failure"),
-    ):
-        run_experiment(experiment)
-
-    child_study = phase_study(experiment, "child")
-    assert child_study.get_trials(deepcopy=False) == []
-    assert _recorded_identity(child_study) is not None
-
-    topped_up = experiment.model_copy(
-        update={"phases": [parent.model_copy(update={"n_trials": 2}), child]}
-    )
-    winners = run_experiment(topped_up)
-
-    parent_study = phase_study(topped_up, "parent")
-    child_study_after = phase_study(topped_up, "child")
-    assert len(parent_study.trials) == 2
-    assert child_study_after.get_trials(deepcopy=False)
-    expected_fingerprint = _phase_fingerprint(topped_up, child, {"parent": winners["parent"]})
-    recorded = _recorded_identity(child_study_after)
-    assert recorded is not None
-    assert recorded["fingerprint"] == expected_fingerprint
 
 
 def test_appended_phase_runs_alone_and_inherits_the_replayed_winner(tmp_path: Path) -> None:

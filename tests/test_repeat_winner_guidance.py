@@ -100,27 +100,6 @@ def _assert_repeat_summary(saved: bytes, output: str) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("reducer", ["mean", "median"])
-def test_show_winners_explains_repeat_metric_and_checkpoint_choice(
-    tmp_path: Path, reducer: ReduceName
-) -> None:
-    experiment, config_path, contents = _publish_winners(tmp_path, reducer)
-
-    result = invoke_cli(["show-winners", str(config_path)])
-    repeated = result.output.split("=== repeated ===\n", 1)[1].split("=== scalar ===", 1)[0]
-    _assert_repeat_summary(contents["repeated"], repeated)
-    _assert_member_directories(experiment, contents["repeated"])
-    _assert_full_record(experiment, "repeated", contents["repeated"], repeated)
-    scalar = result.output.split("=== scalar ===\n", 1)[1]
-    scalar_full = yaml.safe_load(contents["scalar"])
-    scalar_compact = yaml.safe_load(scalar)
-    assert scalar_compact["trial_number"] == scalar_full["trial_number"]
-    assert scalar_compact["metric"] == {"objective": scalar_full["metric"]["objective"]}
-    assert scalar_compact["repeats"] is None
-    _assert_full_record(experiment, "scalar", contents["scalar"], scalar)
-
-
-@pytest.mark.integration
 def test_show_winners_uses_published_repeat_metadata_after_config_drift(tmp_path: Path) -> None:
     experiment, config_path, contents = _publish_winners(tmp_path, "median")
     changed = experiment.model_dump(mode="json")

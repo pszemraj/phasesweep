@@ -620,7 +620,7 @@ def open_existing_studies(ledger: ValidatedLedger) -> dict[str, tuple[optuna.Stu
     """Open every existing study of the configured phases live, from one capture, creating nothing.
 
     The studies are writable and their artifact root is not checked; read-only callers use
-    :func:`read_trial_stats` or :func:`read_every_phase_study`.
+    :func:`read_every_phase_study`.
 
     :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
     :return dict[str, tuple[optuna.Study, ...]]: Each phase's studies, oldest first, by phase
@@ -676,28 +676,18 @@ def log_storage_read_failure(
     )
 
 
-def _unavailable_phase_trial_stats(
-    ledger: ValidatedLedger, phase: Phase, exc: BaseException
-) -> _PhaseTrialStats:
-    """Log a failed read and return a phase's stats as unavailable.
-
-    :param ValidatedLedger ledger: Handle whose storage could not be read.
-    :param Phase phase: Phase whose read failed.
-    :param BaseException exc: The read failure.
-    :return _PhaseTrialStats: Stats with ``available=False``.
-    """
-    log_storage_read_failure(ledger, phase, exc)
-    return _PhaseTrialStats({}, False, {}, None)
-
-
 def phase_trial_stats(
-    study: optuna.Study | None, experiment: Experiment, studies: tuple[optuna.Study, ...]
+    study: optuna.Study | None,
+    experiment: Experiment,
+    studies: Sequence[optuna.Study],
+    published: _TrialRef | None,
 ) -> _PhaseTrialStats:
     """Count a phase's addressed study by state and every study's producing rows by generation.
 
     :param optuna.Study | None study: The phase's addressed study, if it exists.
     :param Experiment experiment: Config whose bounds judge the measured trials.
-    :param tuple[optuna.Study, ...] studies: Every study of the phase, from the same capture.
+    :param Sequence[optuna.Study] studies: Every study of the phase, from the same capture.
+    :param _TrialRef | None published: Winner and count boundary to check in that capture.
     :return _PhaseTrialStats: Counts and RUNNING identities.
     """
     from phasesweep.engine.attempts import _stale_trial_settlement
@@ -743,64 +733,16 @@ def phase_trial_stats(
         True,
         generation_counts,
         running_attempts,
-        studies=studies,
+        published_trial_available=published_history_issue(studies, published) is None,
         reruns=_interrupted_reruns(trials, producers=producers),
     )
 
 
-def read_trial_stats(
-    ledger: ValidatedLedger,
-    published_trials: Mapping[str, _TrialRef | None],
-    study_names: Mapping[str, str],
-) -> dict[str, _PhaseTrialStats]:
-    """Read every configured phase's stats from one ledger snapshot, never raising on a read.
-
-    An unreadable, unscanned or in-memory ledger reports each phase unavailable.
-
-    :param ValidatedLedger ledger: Handle from :func:`validate_ledger`.
-    :param Mapping[str, _TrialRef | None] published_trials: The published trial to look for,
-        by phase name.
-    :param Mapping[str, str] study_names: The study each phase addresses, by phase name.
-    :return dict[str, _PhaseTrialStats]: Stats by phase name.
-    :raises StudySchemaMismatchError: A phase's study has another format.
-    """
-    phases = ledger.experiment.phases
-    if ledger.format_scan_failure is not None:
-        failure = ledger.format_scan_failure
-        return {p.name: _unavailable_phase_trial_stats(ledger, p, failure) for p in phases}
-    if ledger.storage_url is None:
-        return {phase.name: _PhaseTrialStats({}, False, {}, None) for phase in phases}
-    try:
-        snapshot = _journal_snapshot(ledger.storage_url)
-    except Exception as exc:
-        return {phase.name: _unavailable_phase_trial_stats(ledger, phase, exc) for phase in phases}
-    stats: dict[str, _PhaseTrialStats] = {}
-    for phase in phases:
-        study_name = study_names.get(phase.name)
-        if snapshot is None:
-            stats[phase.name] = _PhaseTrialStats({}, True, {}, [])
-            continue
-        try:
-            addressed = None if study_name is None else _load_snapshot_study(snapshot, study_name)
-            phase_studies = _phase_studies(
-                snapshot, ledger.experiment.experiment, phase.name, addressed=addressed
-            )
-            stats[phase.name] = replace(
-                phase_trial_stats(addressed, ledger.experiment, phase_studies),
-                published_trial_available=published_history_issue(
-                    phase_studies, published_trials.get(phase.name)
-                )
-                is None,
-            )
-        except StudySchemaMismatchError:
-            raise
-        except Exception as exc:
-            stats[phase.name] = _unavailable_phase_trial_stats(ledger, phase, exc)
-    return stats
-
-
 def read_every_phase_study(
-    ledger: ValidatedLedger, phase_names: Iterable[str]
+    ledger: ValidatedLedger,
+    phase_names: Iterable[str],
+    *,
+    failures: dict[str, Exception] | None = None,
 ) -> dict[str, list[optuna.Study]]:
     """Read every study of each named phase from one capture, writing nothing.
 
@@ -808,27 +750,46 @@ def read_every_phase_study(
 
     :param ValidatedLedger ledger: Handle from :func:`validate_ledger` or :func:`claim_ledger`.
     :param Iterable[str] phase_names: Phases, configured or historical.
+    :param dict[str, Exception] | None failures: Collect unreadable phases instead of raising.
     :return dict[str, list[optuna.Study]]: Each phase's studies, oldest first.
-    :raises StudyStorageUnavailableError: The format scan did not complete, or the journal
-        could not be read.
+    :raises StudyStorageUnavailableError: The format scan did not complete, or the journal could not be read.
     :raises StudySchemaMismatchError: A study has another format.
     """
-    failure = ledger.format_scan_failure
-    if failure is not None:
-        raise type(failure).rewrap(failure, str(failure)) from failure
-    snapshot: optuna.storages.BaseStorage | None
-    if ledger.storage_url is not None:
-        snapshot = _journal_snapshot(ledger.storage_url)
-    elif isinstance(ledger, ClaimedLedger):
-        snapshot = ledger.memory_storage
-    else:
+    phases = tuple(phase_names)
+    try:
+        failure = ledger.format_scan_failure
+        if failure is not None:
+            raise type(failure).rewrap(failure, str(failure)) from failure
+        snapshot: optuna.storages.BaseStorage | None
+        if ledger.storage_url is not None:
+            snapshot = _journal_snapshot(ledger.storage_url)
+        elif isinstance(ledger, ClaimedLedger):
+            snapshot = ledger.memory_storage
+        else:
+            snapshot = None
+    except StudySchemaMismatchError:
+        raise
+    except Exception as exc:
+        if failures is None:
+            raise
+        failures.update(dict.fromkeys(phases, exc))
         snapshot = None
-    return {
-        phase_name: []
-        if snapshot is None
-        else list(_phase_studies(snapshot, ledger.experiment.experiment, phase_name))
-        for phase_name in phase_names
-    }
+    result: dict[str, list[optuna.Study]] = {}
+    for name in phases:
+        try:
+            result[name] = (
+                []
+                if snapshot is None
+                else list(_phase_studies(snapshot, ledger.experiment.experiment, name))
+            )
+        except StudySchemaMismatchError:
+            raise
+        except Exception as exc:
+            if failures is None:
+                raise
+            failures[name] = exc
+            result[name] = []
+    return result
 
 
 def resolved_ledger_path(experiment: Experiment) -> Path | None:

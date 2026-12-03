@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
-import os
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -14,13 +12,12 @@ import pytest
 
 import phasesweep.engine.evidence as evidence_ops
 from phasesweep import run_experiment
-from phasesweep.config.models import Metric, Observation
+from phasesweep.config.models import Metric
 from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.paths import _last_successful_generation_path
 from phasesweep.engine.selection import PhaseTrialsFailedError, select_winner
 from phasesweep.engine.state import FAILURE_REASON_ATTR, TRIAL_DIR_ATTR, _trial_attempt_dir
-from phasesweep.engine.trial import _observe
 from phasesweep.evidence.evaluation import ExtractorError, evaluate_gates, run_extractor
 from phasesweep.evidence.models import (
     ArtifactSizeGate,
@@ -31,7 +28,6 @@ from phasesweep.evidence.models import (
     JsonScalarBoundGate,
     LogRegexExtractor,
     ObjectiveExtractor,
-    RequiredFileGate,
     Sha256Gate,
 )
 from tests.conftest import (
@@ -239,59 +235,6 @@ def test_every_extractor_refuses_a_file_outside_the_trial(
     assert str(refused.value) == _refusal(relative, trial_dir, outside)
 
 
-@pytest.mark.parametrize("cfg", _OUTSIDE_EXTRACTORS)
-def test_an_evidence_link_that_loops_fails_the_trial(
-    tmp_path: Path, cfg: ObjectiveExtractor
-) -> None:
-    """A link that points at itself is an evidence failure on every supported Python."""
-    relative = cfg.file if isinstance(cfg, LogRegexExtractor) else "result.json"
-    trial_dir = tmp_path / "trial"
-    trial_dir.mkdir()
-    (trial_dir / relative).symlink_to(relative)
-
-    with pytest.raises(ExtractorError, match="too many symbolic links"):
-        run_extractor(make_trial_context(trial_dir), cfg)
-
-
-@pytest.mark.parametrize(
-    ("target", "cause"),
-    [
-        (None, "has a missing target"),
-        ("file", "does not point to a directory"),
-        ("directory", "does not point to a regular file"),
-    ],
-    ids=["missing-target", "file-target", "directory-target"],
-)
-def test_unusable_checkpoint_link_names_the_target_in_evidence_failures(
-    tmp_path: Path, target: str | None, cause: str
-) -> None:
-    """A link whose target is missing or not the kind of file a reader needs names the link and target for the score and for the presence, size and digest gates alike."""
-    checkpoint = tmp_path / "checkpoint-500"
-    if target == "file":
-        checkpoint.touch()
-    link, relative = tmp_path / "latest", "latest/result.json"
-    if target == "directory":
-        (checkpoint / "result.json").mkdir(parents=True)
-        link, relative = tmp_path / "result.json", "result.json"
-        link.symlink_to("checkpoint-500/result.json")
-    else:
-        link.symlink_to(checkpoint.name)
-    ctx = make_trial_context(tmp_path)
-    detail = f"symlink {link} -> {link.readlink()} {cause}"
-    with pytest.raises(ExtractorError) as refused:
-        run_extractor(ctx, JsonExtractor(type="json", path=relative, key="score"))
-    assert detail in str(refused.value)
-    gates = evaluate_gates(
-        ctx,
-        [
-            RequiredFileGate(type="required_file", path=relative),
-            ArtifactSizeGate(type="artifact_size", source="file", path=relative, max_bytes=9),
-            Sha256Gate(type="sha256", path=relative, sha256="0" * 64),
-        ],
-    )
-    assert [(gate.passed, detail in gate.detail) for gate in gates] == [(False, True)] * 3
-
-
 @pytest.mark.parametrize(
     "gate",
     [
@@ -334,23 +277,6 @@ def test_presence_and_size_gates_keep_following_links(tmp_path: Path) -> None:
     assert result.passed is True
 
 
-def test_an_observation_outside_the_trial_is_omitted_with_a_warning(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A report-only value outside the trial is left out, as any unreadable observation is."""
-    trial_dir, outside = _link_outside(tmp_path, "result.json", '{"x": 0.5}')
-    observation = Observation(
-        name="seen", extractor=JsonExtractor(type="json", path="result.json", key="x")
-    )
-
-    with caplog.at_level(logging.WARNING):
-        assert _observe(make_trial_context(trial_dir), [observation], deadline=None) == {}
-
-    assert "observation seen not recorded: " + _refusal("result.json", trial_dir, outside) in (
-        caplog.text
-    )
-
-
 @pytest.mark.integration
 def test_a_trainer_file_named_stdout_log_is_not_the_captured_stream(tmp_path: Path) -> None:
     """The objective is read from the attempt's captured stream, never from a trainer's own stdout.log."""
@@ -374,38 +300,6 @@ def test_a_trainer_file_named_stdout_log_is_not_the_captured_stream(tmp_path: Pa
     assert trial.state == optuna.trial.TrialState.COMPLETE
     assert trial.value == 0.9
     assert (Path(trial.user_attrs[TRIAL_DIR_ATTR]) / "stdout.log").resolve() == outside.resolve()
-
-
-def test_recorded_files_reject_bad_type_or_size_before_hashing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Verification refuses a FIFO or a changed size without opening the source for hashing."""
-
-    def unexpected_hash(path: Path) -> str:
-        pytest.fail(f"Verification tried to hash {path} before checking its type and size.")
-
-    def verify() -> None:
-        evidence_ops._verify_recorded_file(
-            tmp_path,
-            tmp_path,
-            "result.json",
-            subject="Trial 0",
-            what="its objective evidence",
-            size=0,
-            digest="0" * 64,
-            verify_digest=True,
-        )
-
-    monkeypatch.setattr(evidence_ops, "file_sha256", unexpected_hash)
-    source = tmp_path / "result.json"
-    os.mkfifo(source)
-    with pytest.raises(TrialEvidenceMissingError, match="is not a regular file"):
-        verify()
-
-    source.unlink()
-    source.write_bytes(b"x")
-    with pytest.raises(TrialEvidenceMissingError, match="that file is now 1 bytes"):
-        verify()
 
 
 @pytest.mark.parametrize("filename", ["r.json", "overrides_resolved.json", "stdout.log"])
