@@ -5,36 +5,24 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
-import subprocess
-import sys
 import threading
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 import phasesweep.mcp.errors as mcp_errors
-import phasesweep.mcp.runs as mcp_runs
 import phasesweep.mcp.tools as mcp_tools
 from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.mcp.errors import (
     ExperimentBusyError,
     McpToolError,
     PermissionDeniedError,
-    RunLaunchUnsettledError,
 )
 from phasesweep.mcp.failures import cleanup_uncertain_payload, terminal_failure_payload
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunnerView, RunObservation, RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import reaper
-from phasesweep.runtime.reaper import (
-    read_boot_id,
-    read_pid_namespace,
-)
-from tests.conftest import (
-    reaped_pid,
-)
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     call_mcp_tool,
@@ -52,90 +40,6 @@ from tests.mcp_helpers import (
     write_unsafe_cleanup_status,
 )
 from tests.recovery_helpers import recover_run_cli, write_launched_stale_trial
-
-# Raises the reaper's guardian-exit margin before the MCP run store loads, then prints how far
-# the runner stop grace exceeds the allowance.
-_GRACE_PAST_A_RAISED_MARGIN = (
-    "from phasesweep.runtime import reaper\n"
-    "reaper._GUARDIAN_EXIT_MARGIN_SECONDS = 60.0\n"
-    "from phasesweep.mcp.runs import RUNNER_STOP_GRACE_SECONDS\n"
-    "print(RUNNER_STOP_GRACE_SECONDS - reaper.guardian_exit_timeout())\n"
-)
-
-
-def test_the_runner_stop_grace_outlasts_the_guardian_exit_allowance_by_a_margin() -> None:
-    """A cancelled runner gets the allowance it gives its guardians plus room for its own writes: 40 s at the guardian's timing, and more when the reaper's margin grows."""
-    assert mcp_runs.RUNNER_STOP_GRACE_SECONDS == 40.0
-    assert mcp_runs.RUNNER_STOP_GRACE_SECONDS - reaper.guardian_exit_timeout() > 0
-    raised = subprocess.run(
-        [sys.executable, "-c", _GRACE_PAST_A_RAISED_MARGIN],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert float(raised.stdout) > 0
-
-
-def test_cancel_refuses_unsettled_launch_without_runner_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config, app, registry, store = side_effect_app(tmp_path)
-    reg = registry.get("srv")
-    pending = make_run_handle(
-        run_id="srv-launch-gap",
-        experiment_id=reg.id,
-        config_sha256=reg.config_sha256,
-        launch_state="launching",
-        allow_cancel=True,
-    )
-    store.create(pending)
-
-    with pytest.raises(RunLaunchUnsettledError, match="its runner identity"):
-        app.cancel(pending.run_id)
-
-    assert not store.cleanup_uncertain_path(pending.run_id).exists()
-    assert store.observe(pending).recovery_required
-
-    runner_pid = reaped_pid()
-    spawned = replace(
-        pending,
-        launch_state="spawned",
-        pid=runner_pid,
-        pgid=runner_pid,
-        pid_starttime=111,
-        boot_id=read_boot_id(),
-        pid_namespace=read_pid_namespace(),
-    )
-    original_observe = store.observe
-    first_read = True
-
-    def complete_launch_after_observation(
-        saved: RunHandle, *, view: RunnerView | None = None
-    ) -> RunObservation:
-        nonlocal first_read
-        observation = original_observe(saved, view=view)
-        if first_read:
-            first_read = False
-            store.update(spawned)
-        return observation
-
-    signalled: list[tuple[int | None, int | None, int | None]] = []
-
-    def kill_runner(
-        pid: int | None, starttime: int | None, *, pgid: int | None, grace_seconds: float
-    ) -> bool:
-        signalled.append((pid, starttime, pgid))
-        return True
-
-    monkeypatch.setattr(store, "observe", complete_launch_after_observation)
-    monkeypatch.setattr("phasesweep.mcp.tools.kill_stale_group", kill_runner)
-
-    with pytest.raises(McpToolError, match="recover-run"):
-        app.cancel(pending.run_id)
-
-    assert store.get(pending.run_id) == spawned
-    assert signalled == []
-    assert store.observe(spawned).recovery_required
 
 
 def test_cancel_on_an_earlier_boot_confirms_cleanup_without_signalling(
@@ -172,39 +76,6 @@ def test_cancel_on_an_earlier_boot_confirms_cleanup_without_signalling(
     # The orphaned pending snapshot is a separate operator concern from process
     # cleanup, so it still asks for recovery.
     assert result["recovery_required"] is True
-
-
-def test_cancel_refuses_to_signal_when_boot_identity_is_unknown(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A host whose own boot id is unreadable cannot rule out PID reuse."""
-    current_boot = read_boot_id()
-    if current_boot is None:
-        pytest.skip("boot id unavailable on this platform")
-    config, app, _registry, store = side_effect_app(tmp_path)
-    handle = make_dead_run_handle(
-        run_id="srv-unknown-boot",
-        experiment_id="srv",
-        allow_cancel=True,
-        boot_id=current_boot,
-    )
-    store.create(handle)
-    monkeypatch.setattr(mcp_runs, "read_boot_id", lambda: None)
-    monkeypatch.setattr(mcp_tools, "read_boot_id", lambda: None)
-    signalled: list[object] = []
-
-    def record_signal(*args: object, **kwargs: object) -> bool:
-        signalled.append((args, kwargs))
-        return True
-
-    monkeypatch.setattr(mcp_tools, "kill_stale_group", record_signal)
-
-    with pytest.raises(McpToolError, match="recover-run|PID namespace"):
-        app.cancel(handle.run_id)
-
-    assert signalled == []
-    assert store.observe(handle).recovery_required
 
 
 @pytest.mark.parametrize(

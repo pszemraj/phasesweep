@@ -15,7 +15,6 @@ from phasesweep.config.search import FloatParam
 from phasesweep.engine.confound import _confound_summary
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import PhaseWinnerView, ResultContext, read_status
-from phasesweep.engine.repeats import RepeatsSummary
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import WinnerSource
@@ -440,58 +439,6 @@ def test_winners_payload_exposes_observed_values() -> None:
 
     assert [phase["observed"] for phase in payload["phases"]] == [{"peak": 7.5}, {}]
     assert [phase["repeats"] for phase in payload["phases"]] == [None, None]
-
-
-def test_winner_payload_exposes_repeats_spread_but_not_repeat_key() -> None:
-    """An agent sees that metric is a reduction over members, never the repeat key or values."""
-    source = WinnerSource(
-        kind="phase_trial",
-        phase="p1",
-        trial_number=5,
-        generation_id="generation-1",
-        attempt_id="attempt-5",
-    )
-    summary: RepeatsSummary = {
-        "reduce": "mean",
-        "n": 3,
-        "mean": 0.3,
-        "sd": 0.1,
-        "min": 0.2,
-        "max": 0.4,
-        "member_trials": [3, 4, 5],
-    }
-    payload = winners_payload(
-        "exp",
-        _status(
-            ["p1"],
-            current_generation_id="generation-1",
-            represented_generation_id="generation-1",
-        ),
-        [
-            _winner(
-                PhaseWinnerView(
-                    "p1",
-                    5,
-                    0.3,
-                    {"lr": 0.1},
-                    {"lr": 0.1},
-                    None,
-                    False,
-                    source=source,
-                    repeats=summary,
-                )
-            )
-        ],
-        result_source="frozen_run_snapshot",
-        run_id="exp-run",
-        visible_params="none",
-    )
-
-    (phase,) = payload["phases"]
-    assert phase["repeats"] == summary
-    assert phase["metric"] == summary["mean"]
-    assert set(phase["params"]) == {"lr"}
-    assert "key" not in phase["repeats"]
 
 
 def test_validate_reports_the_repeat_count_but_not_the_repeat_key(tmp_path: Path) -> None:

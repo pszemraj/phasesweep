@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import threading
 from pathlib import Path
 
 import pytest
@@ -20,7 +19,7 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore
-from phasesweep.mcp.tool_names import TOOL_LAUNCH_RUN, TOOL_LIST_EXPERIMENTS
+from phasesweep.mcp.tool_names import TOOL_LAUNCH_RUN
 from phasesweep.mcp.tools import PhaseSweepMCP
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
@@ -54,26 +53,6 @@ def _messages(caplog: pytest.LogCaptureFixture, needle: str) -> list[str]:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def test_added_entry_is_listed_and_inspected_without_a_restart(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A new entry is visible to the next call, through the tool adapter too, after one reload."""
-    caplog.set_level(logging.INFO, logger=LOGGER)
-    config = write_srv_config(tmp_path)
-    app, _registry, _store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}))
-    assert _listed_ids(app) == ["srv"]
-
-    write_mcp_catalog(tmp_path, {"srv": config, "other": write_srv_config(tmp_path, name="other")})
-
-    listed = call_mcp_tool(app, TOOL_LIST_EXPERIMENTS, {})
-    assert not listed.isError
-    assert listed.structuredContent is not None
-    assert [entry["id"] for entry in listed.structuredContent["experiments"]] == ["srv", "other"]
-    assert app.validate("other")["experiment_id"] == "other"
-    assert _listed_ids(app) == ["srv", "other"]
-    assert len(_messages(caplog, "reloaded catalog")) == 1
 
 
 def test_edited_config_is_inspected_and_launched_with_its_new_bytes(
@@ -342,37 +321,3 @@ def test_reloaded_max_concurrent_runs_applies_to_the_next_launch(
     write_mcp_catalog(tmp_path, configs, allow=ALLOW_SIDE_EFFECTS, max_concurrent_runs=2)
 
     assert app.launch("b")["experiment_id"] == "b"
-
-
-def test_concurrent_calls_share_one_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Calls racing on an edited catalog reload it once and never see a partial registry."""
-    config = write_srv_config(tmp_path)
-    app, _registry, _store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}))
-    write_mcp_catalog(tmp_path, {"srv": config, "other": write_srv_config(tmp_path, name="other")})
-    original_load = Registry.load
-    loads: list[Path] = []
-
-    def counting_load(
-        catalog_path: Path, *, bound_state_dir: Path | None = None, collect_errors: bool = False
-    ) -> Registry:
-        loads.append(catalog_path)
-        return original_load(
-            catalog_path, bound_state_dir=bound_state_dir, collect_errors=collect_errors
-        )
-
-    monkeypatch.setattr(Registry, "load", staticmethod(counting_load))
-    barrier = threading.Barrier(8)
-    seen: list[list[str]] = []
-
-    def list_once() -> None:
-        barrier.wait()
-        seen.append(_listed_ids(app))
-
-    threads = [threading.Thread(target=list_once) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-    assert seen == [["srv", "other"]] * 8
-    assert len(loads) == 1

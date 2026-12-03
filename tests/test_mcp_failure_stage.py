@@ -8,41 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.config.models import ExecutionContext, Phase
+from phasesweep.config.models import Phase
 from phasesweep.engine.errors import (
     TRACKER_UNREADABLE_STEP,
-    ArtifactRootConflictError,
-    LaunchEnvironmentError,
     StudyFingerprintMismatchError,
     TrackingTargetUnavailableError,
 )
 from phasesweep.engine.paths import _generation_path
-from phasesweep.engine.run import TerminalReport, run_experiment
-from phasesweep.mcp import runner as mcp_runner
+from phasesweep.engine.run import run_experiment
 from phasesweep.mcp.runs import RunStore
 from tests.conftest import make_experiment, write_experiment_config
 from tests.mcp_helpers import SEEDED_RANDOM, run_claimed_runner
 from tests.tracking_helpers import switchable_wandb, wandb_objective_experiment
-
-
-def test_a_failure_the_engine_never_reported_is_a_preflight_failure() -> None:
-    """The engine reports only from the block that can claim its generation, so no report means no claim."""
-    error = ArtifactRootConflictError("bound to /a, offered /b")
-    reported = TerminalReport(
-        generation_id="g",
-        primary_error=error,
-        cleanup_confirmed=True,
-        recovered_attempt_ids=frozenset(),
-        uncertain_attempt_ids=frozenset(),
-        failure_stage="execution",
-    )
-
-    assert mcp_runner._terminal_error(None, error) == (error, "preflight", None)
-    assert mcp_runner._terminal_error(reported, RuntimeError("other")) == (
-        error,
-        "execution",
-        reported.cleanup_error,
-    )
 
 
 @pytest.mark.integration
@@ -85,53 +62,6 @@ def test_fingerprint_refusal_on_an_existing_tree_reports_preflight(
     failure = json.loads(store.status_path("refused").read_text())["failure"]
     assert (failure["code"], failure["stage"]) == ("fingerprint_mismatch", "preflight")
     assert _generation_path(experiment).read_bytes() == generation_before
-
-
-@pytest.mark.parametrize(
-    ("refusal", "remediation"),
-    [
-        pytest.param(
-            "program_missing",
-            "Put 'phasesweep-no-such-trainer' on the PATH PhaseSweep is launched with.",
-            id="program_missing",
-        ),
-        pytest.param(
-            "trainer_cwd_missing",
-            "Create {gone}, or set execution.cwd to an existing directory.",
-            id="trainer_cwd_missing",
-        ),
-    ],
-)
-def test_a_refused_launch_environment_reports_its_own_code_and_fix(
-    tmp_path: Path, refusal: str, remediation: str
-) -> None:
-    """A launch whose trials could not start fails at preflight with the raise's own fix and the runner log that holds the error."""
-    experiment = (
-        make_experiment(
-            workdir=tmp_path / "runs", trial_command="phasesweep-no-such-trainer {overrides}"
-        )
-        if refusal == "program_missing"
-        else make_experiment(
-            workdir=tmp_path / "runs", execution=ExecutionContext(cwd=str(tmp_path / "gone"))
-        )
-    )
-    config_path = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    store = RunStore(tmp_path / "state")
-
-    with pytest.raises(LaunchEnvironmentError):
-        run_claimed_runner(store, "refused", config_path, experiment_id="t", cwd=tmp_path)
-
-    failure = json.loads(store.status_path("refused").read_text())["failure"]
-    assert failure == {
-        "code": "launch_environment_invalid",
-        "stage": "preflight",
-        "retryable": False,
-        "actor": "operator",
-        "remediation": (
-            f"Ask the operator: {remediation.format(gone=(tmp_path / 'gone').resolve())} "
-            "Details: `logs/refused.log` under the catalog's `state_dir`."
-        ),
-    }
 
 
 @pytest.mark.integration

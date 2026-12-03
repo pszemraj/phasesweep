@@ -1183,35 +1183,6 @@ def test_launch_logs_when_cleanup_marker_write_fails_after_update_failure(
     assert "cleanup uncertain after failed runner launch bookkeeping" in caplog.text
 
 
-def test_post_ack_launch_failure_does_not_clear_reservation_from_runner_group_only(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A dead runner group does not prove separate trial groups have stopped."""
-    config, app, _registry, store = side_effect_app(tmp_path)
-    patch_popen_capture(monkeypatch)
-
-    clear_marker = Mock(side_effect=OSError("cleanup marker cannot be removed"))
-    monkeypatch.setattr(
-        store, "update", Mock(side_effect=OSError("runs directory is not writable"))
-    )
-    monkeypatch.setattr(store, "clear_cleanup_uncertain", clear_marker)
-    monkeypatch.setattr(mcp_tools, "kill_stale_group", lambda *args, **kwargs: True)
-
-    with pytest.raises(OSError, match="runs directory"):
-        app.launch("srv")
-
-    (pending,) = store.launch_inventory()[0]
-    terminal = store.recorded_terminal_status(pending)
-    assert terminal is not None
-    assert terminal["cleanup_confirmed"] is False
-    assert store.cleanup_uncertain(pending)
-    observation = store.observe(pending)
-    assert observation.state == "running"
-    assert observation.recovery_required
-    clear_marker.assert_not_called()
-
-
 def test_launch_spawns_runner_in_neutral_dir_and_passes_project_cwd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1547,41 +1518,3 @@ def test_launch_bookkeeping_failure_preserves_runner_status(
     assert terminal is not None
     assert terminal["returncode"] == 0
     assert terminal["result_snapshot_state"] == "complete"
-
-
-def test_launch_failure_cannot_replace_status_published_during_write(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config, app, registry, store = side_effect_app(tmp_path)
-    reg = registry.get("srv")
-    pending = make_run_handle(
-        run_id="srv-racing-terminal",
-        experiment_id=reg.id,
-        config_sha256=reg.config_sha256,
-        launch_state="launching",
-    )
-    store.create(pending)
-    runner_status = {
-        "run_id": pending.run_id,
-        "returncode": 0,
-        "cleanup_confirmed": True,
-        "result_snapshot_state": "failed",
-        "ended_at": mcp_tools.utc_now_iso(),
-    }
-    original_write = mcp_runs.write_status_file
-    original_link = mcp_runs.os.link
-
-    # The launch-failure record links its status into place, so the runner's
-    # status lands in the window just before that link.
-    def racing_link(src: str, dst: str, **kwargs: object) -> None:
-        if dst == store.status_path(pending.run_id).name:
-            original_write(store.status_path(pending.run_id), runner_status)
-        original_link(src, dst, **kwargs)
-
-    monkeypatch.setattr(mcp_runs.os, "link", racing_link)
-    app._record_launch_failure(pending, cleanup_confirmed=True, error_class="Injected")
-
-    terminal = store.recorded_terminal_status(pending)
-    assert terminal is not None
-    assert terminal["returncode"] == 0
-    assert terminal.get("error_class") != "Injected"

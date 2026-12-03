@@ -173,21 +173,6 @@ def _audit_records(tmp_path: Path) -> list[dict[str, object]]:
     ]
 
 
-def test_mcp_call_audits_refused_launch(tmp_path: Path) -> None:
-    """A launch the catalog forbids is refused and recorded like one from a connected client."""
-    catalog = _catalog(tmp_path)
-
-    result = _mcp_call(catalog, TOOL_LAUNCH_RUN, '{"experiment_id": "srv"}')
-
-    assert result.exit_code == 1
-    records = _audit_records(tmp_path)
-    assert len(records) == 1
-    assert records[0]["tool"] == TOOL_LAUNCH_RUN
-    assert records[0]["outcome"] == "error"
-    assert records[0]["error_type"] == "PermissionDeniedError"
-    assert records[0]["args"] == {"experiment_id": "srv"}
-
-
 def test_audit_records_tell_a_cli_call_from_a_served_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

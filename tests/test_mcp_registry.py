@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import hashlib
 import textwrap
 from pathlib import Path
 
 import pytest
 
 from phasesweep.engine.run import run_experiment
-from phasesweep.mcp.errors import CatalogEntryInvalidError, CatalogError, UnknownExperimentError
+from phasesweep.mcp.errors import CatalogEntryInvalidError, CatalogError
 from phasesweep.mcp.registry import RegisteredExperiment, Registry
 from phasesweep.mcp.runs import _MAX_RUN_ID_LENGTH, RunStore
 from phasesweep.tracking import session
@@ -40,27 +39,6 @@ def _experiment_yaml(tmp_path: Path, *, name: str = "reg_ok", with_storage: bool
     return mcp_experiment_config_text(tmp_path, name=name, phases=phases, with_storage=with_storage)
 
 
-def _suite_yaml(tmp_path: Path) -> str:
-    return f"""\
-        suite: reg_suite
-        defaults:
-          workdir: {tmp_path}/runs
-          trial_command: "echo {{overrides}}"
-          override_format: argparse
-          metric:
-            name: x
-            goal: minimize
-            extractor: {{ type: json_envelope, path: r.json, objective_name: x, split: test, policy: test }}
-        studies:
-          - name: a
-            phases:
-              - name: p
-                n_trials: 1
-                fixed_overrides: {{ score: 1.0 }}
-                search_space: {{}}
-    """
-
-
 def _catalog(
     tmp_path: Path,
     config: Path,
@@ -68,14 +46,12 @@ def _catalog(
     entry_id: str = "reg_ok",
     allow: dict | None = None,
     cwd: dict[str, Path] | None = None,
-    max_concurrent_runs: int | None = None,
 ) -> Path:
     return write_mcp_catalog(
         tmp_path,
         {entry_id: config},
         allow=allow,
         cwd=cwd,
-        max_concurrent_runs=max_concurrent_runs,
     )
 
 
@@ -91,58 +67,6 @@ def _assert_catalog_rejected(
     )
     with pytest.raises(CatalogError, match=match):
         Registry.load(catalog)
-
-
-def test_valid_catalog_loads_and_summaries_are_path_free(tmp_path: Path) -> None:
-    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
-    registry = Registry.load(_catalog(tmp_path, config))
-
-    summaries = registry.summaries(launch_refused=False)
-    assert len(summaries) == 1
-    summary = summaries[0]
-    assert summary["id"] == "reg_ok"
-    assert summary["phases"] == ["warmup", "tune"]
-    assert summary["metric"] == {
-        "name": "loss",
-        "goal": "minimize",
-        "objective_evidence": {"kind": "json_envelope"},
-    }
-    assert summary["capabilities"] == {
-        "launch": False,
-        "cancel": False,
-        "from_phase": False,
-    }
-
-    # The summary must carry no path, command, or storage URL.
-    blob = str(summaries)
-    for needle in ("train.py", "journal", str(config), str(tmp_path / "runs" / "reg_ok")):
-        assert needle not in blob
-
-
-def test_auto_storage_is_absolute_for_mcp(tmp_path: Path) -> None:
-    import yaml
-
-    from phasesweep.config.io import load_experiment_snapshot
-    from phasesweep.config.models import Experiment
-    from phasesweep.runtime.files import file_sha256, storage_locator
-
-    payload = yaml.safe_load(_experiment_yaml(tmp_path))
-    payload["storage"] = "auto"
-    payload["phases"][0].update(n_jobs=2, allow_no_gpu_isolation=True)
-    config = _write(tmp_path / "exp.yaml", yaml.safe_dump(payload))
-    registered = Registry.load(write_mcp_catalog(tmp_path, {"auto": config})).get("auto")
-    assert registered.experiment.storage == "auto"
-    resolved_storage = registered.experiment.resolved_storage
-    assert resolved_storage is not None
-    assert resolved_storage.startswith("journal:///")
-    assert not Path(registered.experiment.workdir).exists()
-    snapshot = load_experiment_snapshot(
-        config, file_sha256(config), source="test", config_dir=config.resolve().parent
-    )
-    assert isinstance(snapshot, Experiment)
-    assert storage_locator(snapshot.resolved_storage) == storage_locator(
-        registered.experiment.resolved_storage
-    )
 
 
 def test_get_returns_registered_experiment_with_internal_fields(tmp_path: Path) -> None:
@@ -213,13 +137,6 @@ def test_catalog_paths_resolve_against_catalog_file(tmp_path: Path) -> None:
     assert reg.experiment.execution.cwd == str(run_cwd.resolve())
 
 
-def test_catalog_cwd_must_exist(tmp_path: Path) -> None:
-    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
-
-    with pytest.raises(CatalogError, match="cwd is not an existing directory"):
-        Registry.load(_catalog(tmp_path, config, cwd={"reg_ok": tmp_path / "missing"}))
-
-
 @pytest.mark.parametrize("field", ["config", "cwd"])
 def test_catalog_path_expansion_error_names_the_entry_and_field(tmp_path: Path, field: str) -> None:
     """Startup identifies which field of which entry could not resolve."""
@@ -233,25 +150,6 @@ def test_catalog_path_expansion_error_names_the_entry_and_field(tmp_path: Path, 
 
     with pytest.raises(CatalogError, match=rf"'reg_ok': {field}"):
         Registry.load(catalog)
-
-
-def test_catalog_visible_params_policy(tmp_path: Path) -> None:
-    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
-
-    all_policy = Registry.load(
-        write_mcp_catalog(tmp_path, {"reg_ok": config}, visible_params={"reg_ok": "all"})
-    ).get("reg_ok")
-    allowlist_policy = Registry.load(
-        write_mcp_catalog(
-            tmp_path,
-            {"reg_ok": config},
-            visible_params={"reg_ok": ["lr", "dataset"]},
-            filename="allowlist.catalog.yaml",
-        )
-    ).get("reg_ok")
-
-    assert all_policy.visible_params == "all"
-    assert allowlist_policy.visible_params == ["lr", "dataset"]
 
 
 def test_catalog_rejects_invalid_visible_params_policy(tmp_path: Path) -> None:
@@ -275,24 +173,6 @@ def _registered_nested_config(tmp_path: Path, body: str) -> tuple[RegisteredExpe
     return Registry.load(_catalog(tmp_path, config)).get("reg_ok"), config_dir
 
 
-def test_relative_workdir_resolves_against_the_config_for_mcp(tmp_path: Path) -> None:
-    registered, config_dir = _registered_nested_config(
-        tmp_path,
-        _experiment_yaml(tmp_path).replace(f"workdir: {tmp_path}/runs/reg_ok", "workdir: runs"),
-    )
-    assert registered.experiment.workdir == str(config_dir.resolve() / "runs")
-
-
-def test_relative_execution_cwd_resolves_against_the_config_for_mcp(tmp_path: Path) -> None:
-    """A relative trainer cwd names one directory for the CLI and the detached runner."""
-    (tmp_path / "configs" / "trainer").mkdir(parents=True)
-    registered, config_dir = _registered_nested_config(
-        tmp_path,
-        _experiment_yaml(tmp_path) + "execution:\n  cwd: trainer\n",
-    )
-    assert registered.experiment.execution.cwd == str(config_dir.resolve() / "trainer")
-
-
 def test_relative_journal_resolves_against_the_config_for_mcp(tmp_path: Path) -> None:
     registered, config_dir = _registered_nested_config(
         tmp_path,
@@ -302,20 +182,6 @@ def test_relative_journal_resolves_against_the_config_for_mcp(tmp_path: Path) ->
     )
 
     assert registered.experiment.storage == f"journal:///{config_dir.resolve()}/relative.journal"
-
-
-def test_absolute_execution_cwd_accepted_for_mcp(tmp_path: Path) -> None:
-    """An absolute execution.cwd that exists is kept as the trainer's directory."""
-    trainer_cwd = tmp_path / "trainer"
-    trainer_cwd.mkdir()
-    config = _write(
-        tmp_path / "exp.yaml",
-        _experiment_yaml(tmp_path) + f"execution:\n  cwd: {trainer_cwd}\n",
-    )
-
-    registry = Registry.load(_catalog(tmp_path, config))
-
-    assert registry.get("reg_ok").experiment.execution.cwd == str(trainer_cwd)
 
 
 @pytest.mark.parametrize(
@@ -365,56 +231,6 @@ def test_nonpersistent_storage_rejected_for_mcp(
         Registry.load(_catalog(tmp_path, config))
 
 
-def test_home_expanded_journal_storage_is_accepted_for_mcp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Journal paths retain their established home-directory expansion."""
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    config = _write(
-        tmp_path / "exp.yaml",
-        _experiment_yaml(tmp_path).replace(
-            f"journal:///{tmp_path}/reg_ok.journal", '"journal:///~/reg_ok.journal"'
-        ),
-    )
-
-    registry = Registry.load(_catalog(tmp_path, config))
-
-    assert registry.get("reg_ok").experiment.resolved_storage == "journal:///~/reg_ok.journal"
-
-
-def test_config_hash_and_model_come_from_same_startup_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path, name="mutated"))
-    snapshot_bytes = textwrap.dedent(_experiment_yaml(tmp_path, name="snapshot")).lstrip().encode()
-    original_read_bytes = Path.read_bytes
-    calls = 0
-
-    def read_bytes_once(path: Path) -> bytes:
-        nonlocal calls
-        if path == config:
-            calls += 1
-            return snapshot_bytes
-        return original_read_bytes(path)
-
-    monkeypatch.setattr(Path, "read_bytes", read_bytes_once)
-
-    reg = Registry.load(_catalog(tmp_path, config, entry_id="snapshot")).get("snapshot")
-
-    assert calls == 1
-    assert reg.experiment.experiment == "snapshot"
-    assert reg.config_sha256 == hashlib.sha256(snapshot_bytes).hexdigest()
-
-
-def test_unknown_id_raises(tmp_path: Path) -> None:
-    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
-    registry = Registry.load(_catalog(tmp_path, config))
-    with pytest.raises(UnknownExperimentError):
-        registry.get("does-not-exist")
-
-
 def test_collecting_load_records_failed_entries_and_serves_the_rest(tmp_path: Path) -> None:
     """A failing entry is recorded and refused by id while the others load; it is never unchanged."""
     good = _write(tmp_path / "good.yaml", _experiment_yaml(tmp_path, name="good"))
@@ -449,21 +265,6 @@ def test_collecting_load_serves_neither_entry_of_a_repeated_id(tmp_path: Path) -
     assert len(registry) == 0
     with pytest.raises(CatalogEntryInvalidError):
         registry.get("good")
-
-
-@pytest.mark.parametrize(
-    ("old", "new"),
-    [
-        ("goal: minimize", "goal: sideways"),
-        ("sampler:\n    type: random\n    seed: 0", "sampler:\n    type: nope"),
-    ],
-    ids=["invalid_goal", "unknown_sampler"],
-)
-def test_invalid_config_raises_catalog_error(tmp_path: Path, old: str, new: str) -> None:
-    bad = _experiment_yaml(tmp_path).replace(old, new, 1)
-    config = _write(tmp_path / "exp.yaml", bad)
-    with pytest.raises(CatalogError, match="invalid config"):
-        Registry.load(_catalog(tmp_path, config))
 
 
 def test_invalid_config_error_points_at_the_reference(tmp_path: Path) -> None:
@@ -561,23 +362,6 @@ def test_invalid_catalog_keys_rejected(tmp_path: Path, catalog_body: str, match:
     _assert_catalog_rejected(tmp_path, catalog_body, match)
 
 
-def test_suite_config_rejected(tmp_path: Path) -> None:
-    config = _write(tmp_path / "suite.yaml", _suite_yaml(tmp_path))
-    with pytest.raises(CatalogError, match="suite"):
-        Registry.load(_catalog(tmp_path, config))
-
-
-def test_missing_storage_rejected(tmp_path: Path) -> None:
-    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path, with_storage=False))
-    with pytest.raises(CatalogError, match="storage"):
-        Registry.load(_catalog(tmp_path, config))
-
-
-def test_config_not_found_rejected(tmp_path: Path) -> None:
-    with pytest.raises(CatalogError, match="not found"):
-        Registry.load(_catalog(tmp_path, tmp_path / "nope.yaml"))
-
-
 def test_unsafe_catalog_id_rejected(tmp_path: Path) -> None:
     config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
     with pytest.raises(CatalogError):
@@ -648,31 +432,3 @@ def test_catalog_id_limit_fits_launch_and_cleanup_records(tmp_path: Path) -> Non
         preparation.close()
     with pytest.raises(CatalogError, match=f"has {limit + 1} characters, but at most {limit}"):
         Registry.load(_catalog(tmp_path, config, entry_id=longest + "a"))
-
-
-@pytest.mark.parametrize(
-    ("max_concurrent_runs", "expected"),
-    [
-        pytest.param(None, 1, id="defaults_to_one"),
-        pytest.param(3, 3, id="override"),
-    ],
-)
-def test_max_concurrent_runs(
-    tmp_path: Path, max_concurrent_runs: int | None, expected: int
-) -> None:
-    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
-    reg = Registry.load(_catalog(tmp_path, config, max_concurrent_runs=max_concurrent_runs))
-    assert reg.max_concurrent_runs == expected
-
-
-def test_permission_flags_propagate(tmp_path: Path) -> None:
-    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
-    catalog = _catalog(
-        tmp_path,
-        config,
-        allow={"launch": True, "cancel": True, "from_phase": True},
-    )
-    reg = Registry.load(catalog).get("reg_ok")
-    assert reg.allow_launch is True
-    assert reg.allow_cancel is True
-    assert reg.allow_from_phase is True

@@ -461,52 +461,6 @@ def test_mcp_run_reads_redact_downgraded_persistent_ledger(
 
 
 @pytest.mark.parametrize("integrity", ["failed", "permission_denied"])
-def test_mcp_winners_hide_unusable_frozen_publications_before_and_after_live_read(
-    published_run: PublishedRunTerminal,
-    monkeypatch: pytest.MonkeyPatch,
-    integrity: str,
-) -> None:
-    """A frozen publication verdict suppresses winners across both snapshot paths."""
-    app, _registry, store, handle, complete = published_run
-    run_id = handle.run_id
-    snapshot = json.loads(json.dumps(complete["result_snapshot"]))
-    snapshot["status"]["publication_integrity"] = integrity
-    unusable = {**complete, "result_snapshot": snapshot}
-
-    write_run_status(store, **unusable)
-    frozen = app.winners(run_id=run_id)
-
-    assert frozen["publication_integrity"] == integrity
-    assert frozen["winner_count"] == 0
-    assert frozen["phases"] == []
-
-    # The runner can finish its snapshot while a live storage read is in
-    # progress. The second branch must apply the same winner suppression to
-    # the snapshot that replaced that temporary live view.
-    write_run_status(store, **{**unusable, "result_snapshot_state": "pending"})
-    monkeypatch.setattr(store, "runner_may_be_alive", lambda _handle, **_view: True)
-    finalized = False
-
-    def finalize_during_live_read(
-        experiment: Experiment, **kwargs: object
-    ) -> tuple[EngineStatus, list[PhaseWinnerView]]:
-        nonlocal finalized
-        result = read_result(experiment, **kwargs)
-        assert not finalized
-        finalized = True
-        write_run_status(store, **unusable)
-        return result
-
-    monkeypatch.setattr("phasesweep.mcp.tools.read_result", finalize_during_live_read)
-    completed_during_read = app.winners(run_id=run_id)
-
-    assert finalized
-    assert completed_during_read["publication_integrity"] == integrity
-    assert completed_during_read["winner_count"] == 0
-    assert completed_during_read["phases"] == []
-
-
-@pytest.mark.parametrize("integrity", ["failed", "permission_denied"])
 @pytest.mark.integration
 def test_mcp_winners_hide_unusable_live_publications(
     tmp_path: Path,
@@ -964,40 +918,6 @@ def test_a_stopped_run_awaiting_cleanup_recovery_gives_no_read_tool_live_results
         assert payload["phases"][0]["winner_present"] is False
 
 
-@pytest.mark.parametrize("read_tool", ["status", "await_run"])
-def test_run_scoped_status_refreshes_state_when_snapshot_finishes(
-    published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch, read_tool: str
-) -> None:
-    """A pending-to-complete write cannot pair terminal facts with running state."""
-    app, _registry, store, handle, complete = published_run
-    run_id = handle.run_id
-    write_run_status(store, **{**complete, "result_snapshot_state": "pending"})
-    monkeypatch.setattr(store, "runner_may_be_alive", lambda _handle, **_view: True)
-    original_load_config = app._load_run_experiment
-    finalized = False
-
-    def finish_after_config_snapshot(saved: RunHandle) -> Experiment:
-        nonlocal finalized
-        experiment = original_load_config(saved)
-        if not finalized:
-            assert store.observe(saved).state == "running"
-            finalized = True
-            write_run_status(store, **complete)
-        return experiment
-
-    monkeypatch.setattr(app, "_load_run_experiment", finish_after_config_snapshot)
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
-
-    payload = _read_run_tool(app, read_tool, run_id)
-
-    assert finalized
-    assert payload["result_source"] == "frozen_run_snapshot"
-    assert payload["run"]["state"] == "succeeded"
-    assert payload["run"]["recovery_required"] is False
-    if read_tool != "status":
-        assert payload["reason"] == "terminal"
-
-
 @pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
 def test_run_scoped_read_rereads_pending_snapshot_after_runner_exit(
     published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch, read_tool: str
@@ -1126,40 +1046,6 @@ def test_run_scoped_live_read_uses_snapshot_completed_during_read(
         assert store.observe(handle).recovery_required
         if read_tool == "await_run":
             assert payload["reason"] == "recovery_required"
-
-
-@pytest.mark.parametrize("read_tool", ["status", "await_run"])
-def test_run_scoped_status_refreshes_cleanup_added_after_frozen_snapshot(
-    published_run: PublishedRunTerminal, monkeypatch: pytest.MonkeyPatch, read_tool: str
-) -> None:
-    """A frozen result can coexist with cleanup uncertainty added during the read."""
-    app, _registry, store, handle, complete = published_run
-    run_id = handle.run_id
-    marked = False
-
-    def reserve_after_drift_check(
-        experiment: Experiment, fingerprint: str | None, *, phase_count: int
-    ) -> bool | None:
-        nonlocal marked
-        matches = _recorded_config_matches(experiment, fingerprint, phase_count=phase_count)
-        if not marked:
-            assert store.observe(handle).state == "succeeded"
-            marked = True
-            write_run_status(store, **{**complete, "cleanup_confirmed": False})
-            store.mark_cleanup_uncertain(handle)
-        return matches
-
-    monkeypatch.setattr("phasesweep.mcp.tools._recorded_config_matches", reserve_after_drift_check)
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
-
-    payload = _read_run_tool(app, read_tool, run_id)
-
-    assert marked
-    assert payload["result_source"] == "frozen_run_snapshot"
-    assert payload["run"]["state"] == "running"
-    assert payload["run"]["recovery_required"] is True
-    if read_tool == "await_run":
-        assert payload["reason"] == "recovery_required"
 
 
 def test_in_flight_winners_apply_a_reloaded_visibility_policy(

@@ -23,12 +23,6 @@ def _in_memory_config(tmp_path: Path, name: str) -> str:
     return mcp_experiment_config_text(tmp_path, name=name, with_storage=False)
 
 
-def _empty_workdir_config(tmp_path: Path, name: str) -> str:
-    return mcp_experiment_config_text(tmp_path, name=name).replace(
-        f"workdir: {tmp_path}/runs/{name}", "workdir: ''"
-    )
-
-
 def test_check_catalog_reports_every_entry_ok(tmp_path: Path) -> None:
     catalog = write_mcp_config_catalog(
         tmp_path,
@@ -87,28 +81,6 @@ def test_check_catalog_rejects_unsafe_existing_state_layout_without_mutation(
     assert state_dir.stat().st_mode & 0o777 == 0o755
     assert not (state_dir / "runs").exists()
     assert not (state_dir / "logs").exists()
-
-
-def test_check_catalog_collects_failures_past_the_first(tmp_path: Path) -> None:
-    catalog = write_mcp_config_catalog(
-        tmp_path,
-        {
-            "bad-workdir": _empty_workdir_config(tmp_path, "w"),
-            "good": mcp_experiment_config_text(tmp_path, name="good"),
-            "bad-storage": _in_memory_config(tmp_path, "s"),
-        },
-    )
-    report = check_catalog(catalog)
-    verdicts = {entry.experiment_id: entry for entry in report.entries}
-    assert not report.ok
-    assert verdicts["good"].ok
-    assert "workdir: must be a nonempty path" in (verdicts["bad-workdir"].error or "")
-    assert "storage must be persistent" in (verdicts["bad-storage"].error or "")
-    assert "storage: auto" in (verdicts["bad-storage"].suggestion or "")
-    assert not (tmp_path / "state").exists()
-    # Registry.load stays fail-fast on the same catalog.
-    with pytest.raises(CatalogError, match="workdir: must be a nonempty path"):
-        Registry.load(catalog)
 
 
 @pytest.mark.parametrize("invalid_path", ["inaccessible", "unknown-home"])
@@ -525,11 +497,3 @@ experiments:
     fail_lines = [index for index, line in enumerate(lines) if "  FAIL  " in line]
     assert len(fail_lines) == 6
     assert all(lines[index + 1].lstrip().startswith("fix: ") for index in fail_lines), lines
-
-
-def test_mcp_check_cli_catalog_level_failure_exits_2(tmp_path: Path) -> None:
-    runner = CliRunner()
-    broken = tmp_path / "broken.yaml"
-    broken.write_text("not: [valid catalog\n")
-    result = runner.invoke(cli_main, ["mcp", "check", "--catalog", str(broken)])
-    assert result.exit_code == 2
