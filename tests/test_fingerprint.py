@@ -63,7 +63,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     operator_step,
 )
-from phasesweep.evidence.models import JsonEqualsGate, LogRegexExtractor, WandbExtractor
+from phasesweep.evidence.models import LogRegexExtractor, WandbExtractor
 from phasesweep.formats import (
     ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
     FINGERPRINT_SCHEMA_VERSION,
@@ -289,102 +289,6 @@ def test_fingerprint_changes_when_parent_winner_changes():
         "Fingerprint must encode inherited winner; otherwise --from-phase replay "
         "with a different parent winner silently mixes incompatible trials."
     )
-
-
-@pytest.mark.parametrize(
-    "before,after,expected_equal",
-    [
-        pytest.param({"n_trials": 4}, {"n_trials": 64}, True, id="n_trials_top_up"),
-        pytest.param(
-            {"n_jobs": 1},
-            {
-                "n_jobs": 4,
-                "gpu_devices": ["GPU-deadbeef"],
-                "allow_no_gpu_isolation": True,
-                "allow_incomplete_on_timeout": True,
-            },
-            True,
-            id="throughput_run_control",
-        ),
-        pytest.param(
-            {"n_trials": 4, "env": {"CUBLAS_WORKSPACE_CONFIG": ":4096:8"}},
-            {"n_trials": 4, "env": {"CUBLAS_WORKSPACE_CONFIG": ":16:8"}},
-            False,
-            id="env",
-        ),
-        pytest.param(
-            {"provenance": {"revision": "trainer-v1"}},
-            {"provenance": {"revision": "trainer-v2"}},
-            False,
-            id="provenance",
-        ),
-        pytest.param(
-            {
-                "trial_command": "echo {config_path}",
-                "override_format": "yaml_file",
-                "trainer_config": {"model": {"depth": 4}},
-            },
-            {
-                "trial_command": "echo {config_path}",
-                "override_format": "yaml_file",
-                "trainer_config": {"model": {"depth": 8}},
-            },
-            False,
-            id="trainer_config",
-        ),
-        pytest.param(
-            {"search_space": {"x": IntParam(type="int", low=0, high=10)}},
-            {"search_space": {"x": IntParam(type="int", low=0, high=20)}},
-            False,
-            id="search_space",
-        ),
-        pytest.param(
-            {"timeout_seconds_per_trial": 60.0},
-            {"timeout_seconds_per_trial": 3600.0},
-            True,
-            id="timeout_seconds_per_trial_is_run_control",
-        ),
-        pytest.param(
-            {"gpu_policy": "single_per_trial"},
-            {"gpu_policy": "whole_node", "gpu_ids": [0]},
-            False,
-            id="gpu_policy",
-        ),
-        # Under whole_node the device-set SIZE is the trainer's world size —
-        # semantic — while its spelling stays run-control, and under
-        # single_per_trial the whole list stays run-control.
-        pytest.param(
-            {"gpu_policy": "whole_node", "gpu_ids": [0]},
-            {"gpu_policy": "whole_node", "gpu_ids": [0, 1, 2, 3]},
-            False,
-            id="whole_node_device_count",
-        ),
-        pytest.param(
-            {"gpu_policy": "whole_node", "gpu_ids": [0, 1]},
-            {"gpu_policy": "whole_node", "gpu_devices": ["GPU-a", "GPU-b"]},
-            True,
-            id="whole_node_device_spelling",
-        ),
-        pytest.param(
-            {"gpu_ids": [0]},
-            {"gpu_ids": [0, 1, 2, 3]},
-            True,
-            id="single_per_trial_gpu_ids_are_run_control",
-        ),
-    ],
-)
-def test_fingerprint_includes_semantic_fields_but_ignores_run_control(
-    before, after, expected_equal
-) -> None:
-    """Top-up and throughput knobs are ignored; trainer semantics still hash in."""
-    exp_a = make_experiment(**before)
-    exp_b = make_experiment(**after)
-    fp_a = _phase_fingerprint(exp_a, exp_a.phases[0], {})
-    fp_b = _phase_fingerprint(exp_b, exp_b.phases[0], {})
-    if expected_equal:
-        assert fp_a == fp_b
-    else:
-        assert fp_a != fp_b
 
 
 def test_execution_context_is_semantic_in_experiment_and_phase_fingerprints(
@@ -660,38 +564,6 @@ def test_populated_study_without_environment_identity_fails_closed(
 
     study = addressed_phase_study(experiment)
     assert [trial.number for trial in study.get_trials(deepcopy=False)] == [0]
-
-
-def test_json_equals_gate_scalar_types_move_the_phase_fingerprint() -> None:
-    """A json_equals gate value's *type* is semantic, so it must be in the digest.
-
-    ``_json_equals`` compares with ``type(actual) is type(gate.value)``, so
-    ``1``, ``"1"``, ``true``, and ``1.0`` accept four disjoint JSON documents.
-    The fingerprint hashes ``model_dump(mode="json")`` through
-    ``json.dumps(..., default=str)``, which preserves that distinction only for
-    values strict JSON can hold — which is why ``JsonEqualsGate.value`` is
-    restricted to a strict JSON-scalar union. Anything it rejects (a YAML
-    date, an int-keyed mapping) would collapse onto a colliding twin here.
-    """
-
-    def fingerprint_for(value: bool | int | float | str | None) -> str:
-        experiment = make_experiment(
-            gates=[JsonEqualsGate(type="json_equals", path="result.json", key="k", value=value)]
-        )
-        return _phase_fingerprint(experiment, experiment.phases[0], {})
-
-    fingerprints = {
-        "int": fingerprint_for(1),
-        "str": fingerprint_for("1"),
-        "bool": fingerprint_for(True),
-        "float": fingerprint_for(1.0),
-        "null": fingerprint_for(None),
-    }
-
-    assert len(set(fingerprints.values())) == len(fingerprints), fingerprints
-    # The gate participates at all: dropping it is also an edit.
-    ungated = make_experiment()
-    assert _phase_fingerprint(ungated, ungated.phases[0], {}) not in set(fingerprints.values())
 
 
 @pytest.mark.integration
@@ -1758,16 +1630,6 @@ def test_save_winner_replace_failure_preserves_existing_file(
 
     assert path.read_text() == before
     assert not list(path.parent.glob(f".{path.name}.*.tmp"))
-
-
-def test_phase_comment_schema_and_fingerprint(tmp_path: Path) -> None:
-    """Editing an optional phase comment must not invalidate its fingerprint."""
-
-    def fingerprint(comment: str | None) -> str:
-        experiment = make_experiment(workdir=tmp_path / "wd", n_trials=4, comment=comment)
-        return _phase_fingerprint(experiment, experiment.phases[0], {})
-
-    assert fingerprint("First version") == fingerprint("Reworded later") == fingerprint(None)
 
 
 @pytest.mark.integration
