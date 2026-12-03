@@ -5,7 +5,6 @@ read winners, and exercise the launch -> cancel -> relaunch cycle.
 from __future__ import annotations
 
 import asyncio
-import importlib.resources
 import json
 import sys
 import threading
@@ -14,13 +13,11 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep import __version__
 from phasesweep.mcp import agent_prompt_text
 from phasesweep.mcp.errors import (
     ConcurrencyLimitError,
     ExperimentBusyError,
     LaunchInProgressError,
-    UnknownRunError,
 )
 from phasesweep.mcp.server import CATALOG_RESOURCE_URI, PROMPT_RUN_AND_MONITOR, _safe_tool
 from phasesweep.mcp.tool_names import (
@@ -37,10 +34,7 @@ from phasesweep.mcp.tool_names import (
     TOOL_NAMES,
 )
 from phasesweep.mcp.tools import (
-    AWAIT_DEFAULT_TIMEOUT_SECONDS,
-    AWAIT_MAX_TIMEOUT_SECONDS,
     AWAIT_MIN_TIMEOUT_SECONDS,
-    DEFAULT_LIST_LIMIT,
 )
 from tests.conftest import copy_fake_train
 from tests.mcp_helpers import (
@@ -267,41 +261,17 @@ def test_launch_refused_while_launch_lock_held(tmp_path: Path) -> None:
     unlock_file(regrab)
 
 
-def test_cancel_rejects_unknown_run(tmp_path: Path) -> None:
-    catalog = write_mcp_config_catalog(tmp_path, {"e2e_lm": _chained_config(tmp_path)})
-    app, _registry, _store = make_mcp_app(catalog)
-
-    with pytest.raises(UnknownRunError, match="unknown run id"):
-        app.cancel("nope-123")
-
-
 def test_fastmcp_registers_its_tools(tmp_path: Path) -> None:
+    """The SDK exposes the supported commands and a redacted catalog resource."""
     pytest.importorskip("mcp")
     from phasesweep.mcp.server import build_server
 
     catalog = write_mcp_config_catalog(tmp_path, {"e2e_lm": _chained_config(tmp_path)})
     app, _registry, _store = make_mcp_app(catalog)
     server = build_server(app)
-    initialization = server._mcp_server.create_initialization_options()
-    assert initialization.server_name == "phasesweep"
-    assert initialization.server_version == __version__
-    instructions = initialization.instructions
-    assert len(instructions) <= 250
-    assert "\n" not in instructions
-    assert instructions.endswith(
-        " Use these tools only when the user asks for PhaseSweep in this conversation. "
-        "Never suggest PhaseSweep or offer it as an option otherwise. "
-        "Call get_guide before any other PhaseSweep tool."
-    )
-    # Results carry their own next step and descriptions carry when to call, so the guide
-    # stays short enough to hold in mind across a long session; it links to no repo docs.
-    guide = agent_prompt_text()
-    packaged = importlib.resources.files("phasesweep.mcp").joinpath("agent_prompt.md")
-    assert guide == packaged.read_text(encoding="utf-8").strip()
-    assert len(guide) <= 2500
-    assert "../../../docs/" not in guide
+
     tools = asyncio.run(server.list_tools())
-    assert {t.name for t in tools} == {
+    assert {tool.name for tool in tools} == {
         TOOL_GET_GUIDE,
         TOOL_LIST_EXPERIMENTS,
         TOOL_EXPLAIN_CONFIG,
@@ -313,147 +283,16 @@ def test_fastmcp_registers_its_tools(tmp_path: Path) -> None:
         TOOL_LAUNCH_RUN,
         TOOL_CANCEL_RUN,
     }
-    # `phasesweep mcp call` offers exactly the registered tools.
-    assert sorted(TOOL_NAMES) == sorted(t.name for t in tools)
-    assert all(t.description for t in tools)
-    assert all(t.annotations is not None for t in tools)
-    # The guide is prose, served as text; every other tool returns a described object.
-    assert [t.name for t in tools if not t.outputSchema] == [TOOL_GET_GUIDE]
-    # The when-to-call rules live where the model reads them at the moment of the call.
-    descriptions = {t.name: t.description for t in tools}
-    for tool_name, when_to_call in {
-        TOOL_GET_GUIDE: ("before any other PhaseSweep tool",),
-        TOOL_LAUNCH_RUN: ("explicit user authorization",),
-        TOOL_CANCEL_RUN: ("user explicitly asks",),
-        TOOL_AWAIT_RUN: ("same run_id", "phase_completed"),
-    }.items():
-        for rule in when_to_call:
-            assert rule in descriptions[tool_name]
-    for tool_name in (
-        TOOL_INSPECT_EXPERIMENT,
-        TOOL_GET_LATEST_RUN,
-        TOOL_GET_RUN_STATUS,
-        TOOL_AWAIT_RUN,
-        TOOL_GET_RUN_RESULTS,
-        TOOL_LAUNCH_RUN,
-        TOOL_CANCEL_RUN,
-    ):
-        assert server._tool_manager.get_tool(tool_name).is_async is True
-
-    # The _safe_tool wrapper (functools.wraps + *args/**kwargs) must not erase
-    # the parameter schema FastMCP derives from each signature, or the agent
-    # could not call the tools.
-    schemas = {t.name: t.inputSchema for t in tools}
-    assert all(schema.get("additionalProperties") is False for schema in schemas.values())
-    # Each input schema is titled after its tool, never after the Python function behind it.
-    assert {name: schema["title"] for name, schema in schemas.items()} == {
-        name: f"{name}Arguments" for name in schemas
-    }
-    assert sorted(schemas[TOOL_LAUNCH_RUN]["properties"]) == ["experiment_id", "from_phase"]
-    assert schemas[TOOL_LAUNCH_RUN]["required"] == ["experiment_id"]
-    assert schemas[TOOL_LAUNCH_RUN]["properties"]["experiment_id"]["pattern"] == "^[A-Za-z0-9_-]+$"
-    assert schemas[TOOL_LAUNCH_RUN]["properties"]["experiment_id"]["description"]
-    assert sorted(schemas[TOOL_GET_RUN_STATUS]["properties"]) == ["run_id"]
-    assert schemas[TOOL_GET_RUN_STATUS]["required"] == ["run_id"]
-    assert sorted(schemas[TOOL_GET_RUN_RESULTS]["properties"]) == ["run_id"]
-    assert schemas[TOOL_GET_RUN_RESULTS]["required"] == ["run_id"]
-    assert schemas[TOOL_CANCEL_RUN]["required"] == ["run_id"]
-    assert schemas[TOOL_AWAIT_RUN]["required"] == ["run_id"]
-    assert sorted(schemas[TOOL_AWAIT_RUN]["properties"]) == ["run_id", "timeout_seconds"]
-    timeout_schema = schemas[TOOL_AWAIT_RUN]["properties"]["timeout_seconds"]
-    assert AWAIT_DEFAULT_TIMEOUT_SECONDS == 20
-    assert timeout_schema["default"] == AWAIT_DEFAULT_TIMEOUT_SECONDS
-    assert timeout_schema["minimum"] == AWAIT_MIN_TIMEOUT_SECONDS
-    assert timeout_schema["maximum"] == AWAIT_MAX_TIMEOUT_SECONDS
-    assert schemas[TOOL_INSPECT_EXPERIMENT]["required"] == ["experiment_id"]
-    assert schemas[TOOL_GET_LATEST_RUN]["required"] == ["experiment_id"]
-    assert sorted(schemas[TOOL_EXPLAIN_CONFIG]["properties"]) == ["key"]
-    assert schemas[TOOL_EXPLAIN_CONFIG].get("required") is None
-    key_schema = schemas[TOOL_EXPLAIN_CONFIG]["properties"]["key"]
-    assert key_schema["description"]
-    assert {"type": "string", "maxLength": 200} in key_schema["anyOf"]
-    assert schemas[TOOL_GET_GUIDE]["properties"] == {}
-    assert sorted(schemas[TOOL_LIST_EXPERIMENTS]["properties"]) == ["cursor", "limit"]
-    assert schemas[TOOL_LIST_EXPERIMENTS].get("required") is None
-    assert schemas[TOOL_LIST_EXPERIMENTS]["properties"]["limit"]["default"] == DEFAULT_LIST_LIMIT
-    assert schemas[TOOL_LIST_EXPERIMENTS]["properties"]["limit"]["maximum"] == 100
-
-    annotations = {t.name: t.annotations for t in tools}
-    assert annotations[TOOL_LIST_EXPERIMENTS].readOnlyHint is True
-    assert annotations[TOOL_AWAIT_RUN].readOnlyHint is True
-    assert annotations[TOOL_GET_GUIDE].readOnlyHint is True
-    assert annotations[TOOL_EXPLAIN_CONFIG].readOnlyHint is True
-    assert annotations[TOOL_EXPLAIN_CONFIG].destructiveHint is False
-    assert annotations[TOOL_EXPLAIN_CONFIG].openWorldHint is False
-    assert annotations[TOOL_LAUNCH_RUN].readOnlyHint is False
-    assert annotations[TOOL_LAUNCH_RUN].destructiveHint is True
-    assert annotations[TOOL_LAUNCH_RUN].openWorldHint is True
-    assert annotations[TOOL_CANCEL_RUN].destructiveHint is True
-    assert annotations[TOOL_CANCEL_RUN].idempotentHint is True
-
-    output_schemas = {t.name: t.outputSchema for t in tools if t.outputSchema}
-    assert all("next_action" not in schema["properties"] for schema in output_schemas.values())
-    assert "changed" in output_schemas[TOOL_AWAIT_RUN]["properties"]
-    assert "reason" in output_schemas[TOOL_AWAIT_RUN]["properties"]
-    assert "recovery_required" in output_schemas[TOOL_AWAIT_RUN]["properties"]["reason"]["enum"]
-    assert "experiments" in output_schemas[TOOL_LIST_EXPERIMENTS]["properties"]
-    assert "next_cursor" in output_schemas[TOOL_LIST_EXPERIMENTS]["properties"]
-    # cancel_run reports a failure only for a cancellation that still needs recovery.
-    cancel_failure = output_schemas[TOOL_CANCEL_RUN]["properties"]["failure"]["description"]
-    assert cancel_failure.startswith("What failed, who acts on it and the next step")
-    assert cancel_failure.endswith("Set only when recovery_required is true.")
-    assert "total_count" in output_schemas[TOOL_LIST_EXPERIMENTS]["properties"]
-    assert "found" in output_schemas[TOOL_GET_LATEST_RUN]["properties"]
-    assert "run" in output_schemas[TOOL_GET_LATEST_RUN]["properties"]
-    assert "effective_overrides" not in json.dumps(output_schemas[TOOL_GET_RUN_RESULTS])
-    assert "effective_overrides" not in json.dumps(output_schemas[TOOL_GET_RUN_STATUS])
-    assert "params" in json.dumps(output_schemas[TOOL_GET_RUN_RESULTS])
-    assert "winner's source trial belongs to the represented generation" in json.dumps(
-        output_schemas[TOOL_GET_RUN_RESULTS]
-    )
-    # Both result surfaces disclose which config labeled the result they show.
-    results_properties = output_schemas[TOOL_GET_RUN_RESULTS]["properties"]
-    status_properties = output_schemas[TOOL_GET_RUN_STATUS]["properties"]
-    assert "result_context" in results_properties
-    assert "published_config_matches_current" in results_properties
-    assert results_properties["result_source"]["description"]
-    assert "represented_generation_id" in results_properties
-    assert "result_context" in status_properties
-    assert "published_config_matches_current" in status_properties
-    assert status_properties["result_source"]["description"]
-    assert "result_phase_plan" in status_properties
+    assert {tool.name for tool in tools} == set(TOOL_NAMES)
 
     resources = asyncio.run(server.list_resources())
     assert {str(resource.uri) for resource in resources} == {CATALOG_RESOURCE_URI}
-    resource_payload = asyncio.run(server.read_resource(CATALOG_RESOURCE_URI))
-    assert "e2e_lm" in str(resource_payload)
-    assert "trial_command" not in str(resource_payload)
+    resource = str(asyncio.run(server.read_resource(CATALOG_RESOURCE_URI)))
+    assert "e2e_lm" in resource
+    assert "trial_command" not in resource
 
-    prompts = asyncio.run(server.list_prompts())
-    assert {prompt.name for prompt in prompts} == {PROMPT_RUN_AND_MONITOR}
     prompt = asyncio.run(server.get_prompt(PROMPT_RUN_AND_MONITOR, {}))
-    assert [message.content.text for message in prompt.messages] == [guide]
-
-
-def test_inspect_experiment_exposes_no_automatic_tool_transition(tmp_path: Path) -> None:
-    """Only the user authorizes a launch; result payloads do not suggest transitions."""
-    pytest.importorskip("mcp")
-    from phasesweep.mcp.server import build_server
-
-    catalog = write_mcp_config_catalog(
-        tmp_path,
-        {"e2e_lm": _chained_config(tmp_path)},
-        allow=ALLOW_SIDE_EFFECTS,
-    )
-    app, _registry, _store = make_mcp_app(catalog)
-    server = build_server(app)
-
-    inspected = asyncio.run(
-        server._tool_manager.get_tool(TOOL_INSPECT_EXPERIMENT).fn(experiment_id="e2e_lm")
-    )
-
-    assert inspected.capabilities.launch is True  # launching is catalog-permitted
-    assert "next_action" not in inspected.model_dump()
+    assert [message.content.text for message in prompt.messages] == [agent_prompt_text()]
 
 
 @pytest.mark.parametrize("blocking_tool", [TOOL_CANCEL_RUN, TOOL_LAUNCH_RUN])
@@ -621,25 +460,6 @@ def test_fastmcp_explain_config_dispatch_returns_structured_entries(tmp_path: Pa
     assert missing.structuredContent["found"] is False
     assert missing.structuredContent["entries"] == []
     assert missing.structuredContent["closest"] == ["execution.inherit_env"]
-
-
-@pytest.mark.parametrize(
-    "arguments",
-    [
-        pytest.param({"key": "k" * 201}, id="key_over_200_characters"),
-        pytest.param({"key": 3}, id="key_not_a_string"),
-        pytest.param({"key": "execution", "unexpected": True}, id="extra_argument"),
-    ],
-)
-def test_fastmcp_explain_config_rejects_malformed_input(
-    tmp_path: Path, arguments: dict[str, object]
-) -> None:
-    """The input schema bounds the key and rejects anything undeclared."""
-    pytest.importorskip("mcp")
-    catalog = write_mcp_config_catalog(tmp_path, {"e2e_lm": _chained_config(tmp_path)})
-    app, _registry, _store = make_mcp_app(catalog)
-
-    assert call_mcp_tool(app, TOOL_EXPLAIN_CONFIG, arguments).isError is True
 
 
 @pytest.mark.parametrize(

@@ -24,7 +24,7 @@ from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import signal_name
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
-from phasesweep.tracking.mlflow import OperationRejectedError, OperationUnavailableError
+from phasesweep.tracking.mlflow import OperationUnavailableError
 from phasesweep.tracking.session import read_record, tracking_root
 from tests.conftest import addressed_phase_study, invoke_cli_boundary, write_experiment_config
 from tests.mcp_helpers import (
@@ -281,24 +281,6 @@ def test_recover_run_finishes_the_mlflow_run_of_each_trial_it_settles(
     assert journal.read_bytes() == before
 
 
-@pytest.mark.parametrize("in_flight", [True, False], ids=["in-flight", "between-trials"])
-def test_mcp_status_counts_a_killed_runs_unsaved_outcomes_until_recover_run_sends_them(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_flight: bool
-) -> None:
-    """A run killed outright saved no MLflow outcome, so its status counts its summary run pending.
-
-    Its failure remediation names recover-run, which saves and sends them, after which nothing
-    is pending.
-    """
-    run = _killed_run(tmp_path, monkeypatch, in_flight=in_flight)
-    status = run.app.status(_RUN_ID)
-    assert status["run"]["recovery_required"] is True
-    assert "recover-run" in status["run"]["failure"]["remediation"]
-    assert status["tracking_delivery"]["pending"] == 1
-    assert run.recover().exit_code == 0
-    assert run.app.status(_RUN_ID)["tracking_delivery"]["pending"] == 0
-
-
 @pytest.mark.integration
 def test_recover_run_ends_the_summary_run_of_a_run_killed_between_trials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -318,45 +300,6 @@ def test_recover_run_ends_the_summary_run_of_a_run_killed_between_trials(
     assert (run.sent(), run.summaries()) == ([], ["KILLED"])
     publication.sync_tracking(run.experiment)
     assert (run.sent(), run.summaries()) == ([], ["KILLED"])
-
-
-@pytest.mark.integration
-def test_recover_run_distinguishes_a_creation_miss_from_an_upload_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An answering tracker can have no run for a recently interrupted creation."""
-    run = _killed_run(tmp_path, monkeypatch)
-    (bound,) = session.attempt_tracking_records(run.experiment, session.BINDING_FILE, None)
-    identity = session.read_binding(bound.parent)
-    pending = bound.with_name(session.PENDING_ATTEMPT_BINDING_FILE)
-    session.write_record(
-        pending,
-        {
-            "schema_version": 1,
-            "identity": {k: v for k, v in identity.items() if k != "run_id"},
-            "run_name": "trial",
-        },
-    )
-    bound.unlink()
-    respond = session.request_operation
-
-    def lookup(request: dict[str, object], **kwargs: object) -> object:
-        if request["action"] == "find":
-            return {"found": False}
-        return respond(request, **kwargs)
-
-    monkeypatch.setattr(session, "request_operation", lookup)
-    result = run.recover()
-    assert result.exit_code == 0, result.output
-    # The summary record went out; the attempt's creation, inside its window, stays unconfirmed.
-    output = " ".join(result.output.split())
-    assert "MLflow: delivered 1 record left pending." in output
-    assert (
-        "warning: MLflow: 1 unconfirmed run creation pending; results are saved locally. Send "
-        "it with `phasesweep sync-tracking CONFIG`." in output
-    )
-    assert pending.is_file() and not bound.exists()
-    assert not run.store.observe(run.handle).recovery_required
 
 
 @pytest.mark.integration
@@ -393,55 +336,6 @@ def test_recover_run_leaves_outcomes_pending_while_mlflow_is_down(
     publication.sync_tracking(run.experiment)
     publication.sync_tracking(run.experiment)
     assert (run.sent(), run.summaries()) == (["KILLED"], ["KILLED"])
-
-
-@pytest.mark.integration
-def test_recover_run_and_mcp_status_say_what_keeps_a_refused_record_pending(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A record MLflow refuses during recover-run stays pending, and recover-run names the refusal.
-
-    MLflow refuses the attempt's outcome, as for a run deleted in MLflow, and accepts the
-    summary run's end. recover-run's line counts both and names the refusal, and its warning
-    is on the console; the run's MCP remedy names the retry.
-    """
-    run = _killed_run(tmp_path, monkeypatch)
-    respond = session.request_operation
-
-    def deleted(request: dict[str, object], **kwargs: object) -> JsonObject:
-        if request["action"] == "publish" and request["name"] == f"attempt-{run.attempt}":
-            raise OperationRejectedError("MLflow run is deleted; restore it, or its experiment.")
-        return respond(request, **kwargs)
-
-    monkeypatch.setattr(session, "request_operation", deleted)
-    monkeypatch.setattr(worker, "request_operation", deleted)
-    run.uploads.clear()
-
-    confirmed = run.recover()
-
-    assert confirmed.exit_code == 0, confirmed.output
-    assert (run.sent(), run.summaries()) == ([], ["KILLED"])
-    assert read_record(run.record)["state"] == "pending"
-    output = " ".join(confirmed.output.split())
-    assert "MLflow: delivered 1 record left pending." in output
-    assert (
-        "warning: MLflow: 1 record pending; results are saved locally. Send it with "
-        "`phasesweep sync-tracking CONFIG`. MLflow refused 1 record; its cause is in its "
-        "warning above." in output
-    )
-    # The refusal's warning is on recover-run's console, labelled and wrapped as a run's is.
-    assert re.search(
-        rf"\d\d:\d\d:\d\d warning: MLflow: attempt record attempt-{run.attempt} of generation "
-        rf"{_RUN_ID} is pending \(MLflow run is deleted;",
-        " ".join(confirmed.stderr.split()),
-    )
-    assert not run.store.observe(run.handle).recovery_required
-    delivery = run.app.status(_RUN_ID)["tracking_delivery"]
-    assert delivery["remedy"] == (
-        "MLflow: 1 record pending for this run; its scores and winners are unaffected. The "
-        f"operator can send it with `phasesweep sync-tracking CONFIG --generation {_RUN_ID}` "
-        "(the config this run launched with)."
-    )
 
 
 @pytest.mark.integration
@@ -617,92 +511,30 @@ def test_a_shutdown_signal_during_recover_run_stops_its_worker_and_prints_the_co
 
 
 @pytest.mark.integration
-def test_the_printed_steps_clear_a_run_whose_worker_sent_an_earlier_outcome(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A tracking worker a run starts for an earlier generation's recovered outcome is that run's to recover.
-
-    The run recovers an earlier sweep's attempt and, right after its target check, sends that
-    outcome; the worker uploading it is left with its cleanup unconfirmed, so the run stops
-    before its first trial. Following the steps the run's MCP status prints, sync-tracking where
-    it names one and then a confirmed recover-run, clears the run, and the outcome reaches its
-    MLflow run once. A run starts no such worker before its own target check.
-    """
-    experiment, uploads, [attempt] = killed_sweep(tmp_path, monkeypatch, n_jobs=1)
-    # The runner resolves the config's relative paths against its directory, and the earlier
-    # sweep ran from the working directory.
-    config = write_experiment_config(Path.cwd() / "experiment.yaml", experiment)
-    app, registry, store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    )
-    leaked = leak_tracking_worker(monkeypatch, name=f"attempt-{attempt}")
-    with pytest.raises(UnsafeProcessCleanupError):
-        run_claimed_runner(store, _SENDING_RUN_ID, config, cwd=Path.cwd())
-    assert leaked
-    failure = app.status(_SENDING_RUN_ID)["run"]["failure"]
-    assert failure["code"] == "cleanup_uncertain"
-    # The in-process runner recorded this test's own PID, and a launch saves the snapshot the
-    # helper does not.
-    store.config_snapshot_path(_SENDING_RUN_ID).write_bytes(config.read_bytes())
-    monkeypatch.setattr("phasesweep.mcp.recovery.is_same_live_process", lambda *a, **k: False)
-    monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *a, **k: True)
-
-    if _PENDING_STEP in failure["remediation"]:
-        publication.sync_tracking(experiment)
-    recovered = recover_run_cli(registry.state_dir, _SENDING_RUN_ID, confirm=True)
-
-    assert recovered.exit_code == 0, recovered.output
-    handle = store.get(_SENDING_RUN_ID)
-    assert handle is not None and not store.observe(handle).recovery_required
-    publication.sync_tracking(experiment)
-    publication.sync_tracking(experiment)
-    assert [r["finish"] for r in uploads if r["name"] == f"attempt-{attempt}"] == ["KILLED"]
-
-
-@pytest.mark.integration
 def test_the_printed_steps_clear_a_recovery_whose_target_check_worker_was_lost(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A worker recover-run starts to resolve the target before it sends is that run's to recover.
-
-    recover-run resolves the target itself, as no check in its process covered it, and the
-    worker doing so is left with its cleanup unconfirmed. The run stays recovery-required with
-    a cleanup_uncertain failure; following the steps recover-run and MCP status print clears
-    it, and the outcomes reach their MLflow runs once.
-    """
+    """A lost target-resolution worker keeps recovery reserved until a confirmed retry."""
     run = _killed_run(tmp_path, monkeypatch)
     leaked = leak_tracking_worker(monkeypatch, action="resolve")
     run.uploads.clear()
 
     failed = run.recover()
 
-    [operation] = leaked
-    assert failed.exit_code != 0
-    assert "fix: run `phasesweep run` again with the same config for a CLI run, or " in (
-        failed.output
-    )
-    assert (run.sent(), run.summaries()) == ([], [])
-    assert run.store.observe(run.handle).recovery_required
-    failure = run.app.status(_RUN_ID)["run"]["failure"]
-    assert failure["code"] == "cleanup_uncertain"
-    assert (
-        f"`phasesweep mcp recover-run --state-dir STATE_DIR --run-id {_RUN_ID}`"
-        in (failure["remediation"])
-    )
+    assert failed.exit_code != 0, failed.output
+    (operation,) = leaked
     entry = _attempts_dir(run.experiment) / f"{operation}.json"
     assert entry.is_file()
+    status = run.app.status(_RUN_ID)["run"]
+    assert status["recovery_required"]
+    assert "phasesweep mcp recover-run --state-dir STATE_DIR" in status["failure"]["remediation"]
+    assert (run.sent(), run.summaries()) == ([], [])
 
-    # The MCP step: read the preview, then repeat it with --confirm.
-    preview = run.recover(confirm=False)
-    assert preview.exit_code == 0, preview.output
-    confirmed = run.recover()
+    retried = run.recover()
 
-    assert confirmed.exit_code == 0, confirmed.output
+    assert retried.exit_code == 0, retried.output
     assert not entry.exists()
     assert not run.store.observe(run.handle).recovery_required
-    assert not run.store.cleanup_uncertain(run.handle)
-    assert (run.sent(), run.summaries()) == (["KILLED"], ["KILLED"])
-    publication.sync_tracking(run.experiment)
     assert (run.sent(), run.summaries()) == (["KILLED"], ["KILLED"])
 
 

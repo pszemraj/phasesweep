@@ -12,7 +12,6 @@ import time
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Literal
 
 from phasesweep.config.models import Experiment
 from phasesweep.engine.artifacts import LOG_FORMAT
@@ -113,8 +112,6 @@ class _RunnerPublicationHook(PublicationHook):
         self._status_path = status_path
         self._status = status
         self.snapshot: JsonObject | None = None
-        self.state: Literal["prepared", "committed"] | None = None
-        self.generation_id: str | None = None
         self.summary: Mapping[str, object] | None = None
 
     def prepare(
@@ -147,8 +144,6 @@ class _RunnerPublicationHook(PublicationHook):
         }
         _write_status_file_with_retry(self._status_path, prepared)
         self.snapshot = snapshot
-        self.state = "prepared"
-        self.generation_id = generation_id
         self.summary = summary
         self._status["result_publication_state"] = "prepared"
         self._status["result_publication_generation_id"] = generation_id
@@ -161,9 +156,9 @@ class _RunnerPublicationHook(PublicationHook):
         :raises OSError: If the committed receipt cannot be persisted.
         """
         if (
-            self.state != "prepared"
+            self._status.get("result_publication_state") != "prepared"
             or self.snapshot is None
-            or self.generation_id != generation_id
+            or self._status.get("result_publication_generation_id") != generation_id
             or self.summary is None
         ):
             raise RuntimeError("publication commit has no matching prepared run snapshot")
@@ -173,9 +168,7 @@ class _RunnerPublicationHook(PublicationHook):
             published_summary=self.summary,
         )
         self.snapshot = committed
-        self.state = "committed"
         self._status["result_publication_state"] = "committed"
-        self._status["result_publication_generation_id"] = generation_id
         _write_status_file_with_retry(
             self._status_path,
             {
@@ -184,16 +177,6 @@ class _RunnerPublicationHook(PublicationHook):
                 "result_snapshot": committed,
             },
         )
-
-    def clear_uncommitted_marker(self) -> None:
-        """Remove a normally reported preparation whose pointer never committed."""
-        if self.state != "prepared":
-            return
-        self._status.pop("result_publication_state", None)
-        self._status.pop("result_publication_generation_id", None)
-        self.state = None
-        self.generation_id = None
-        self.summary = None
 
 
 def _write_status(
@@ -497,7 +480,7 @@ def main(argv: list[str] | None = None) -> int:
                         cleanup_error=report.cleanup_error,
                     )
                 if publication_hook.snapshot is not None:
-                    result_snapshot = dict(publication_hook.snapshot)
+                    result_snapshot = publication_hook.snapshot
                 else:
                     try:
                         # A replay that wrote no generation represents the one it matched;
@@ -530,52 +513,45 @@ def main(argv: list[str] | None = None) -> int:
             publication_hook=publication_hook,
             config_file=Path(handle.config_path),
         )
-    except PhaseSweepShutdown as exc:
-        code = exc.code if isinstance(exc.code, int) else 1
-        cleanup_confirmed = (
-            terminal_report.cleanup_confirmed
-            if terminal_report is not None
-            else exc.report.cleanup_confirmed
-        )
-        status["cleanup_confirmed"] = cleanup_confirmed
-        if terminal_report is None or terminal_report.primary_error is not None:
-            status["returncode"] = code
-            status["error_class"] = "cancelled"
-            primary, failure_stage, cleanup_error = _terminal_error(terminal_report, exc)
-            status["failure"] = terminal_failure_payload(
-                primary,
-                run_id=args.run_id,
-                stage=failure_stage,
-                cleanup_confirmed=cleanup_confirmed,
-                cleanup_error=cleanup_error,
-            )
-        raise
     except BaseException as exc:  # record every terminal cause, then re-raise
-        status["returncode"] = 1
-        primary, failure_stage, cleanup_error = _terminal_error(terminal_report, exc)
-        cleanup_uncertain = isinstance(exc, ProcessCleanupUncertainError)
-        status["error_class"] = type(exc if cleanup_uncertain else primary).__name__
-        cleanup_confirmed = (
-            terminal_report.cleanup_confirmed
-            if terminal_report is not None
-            else not cleanup_uncertain
-        )
+        shutdown = exc if isinstance(exc, PhaseSweepShutdown) else None
+        cleanup_uncertain = shutdown is None and isinstance(exc, ProcessCleanupUncertainError)
+        cleanup_confirmed = not cleanup_uncertain
+        if terminal_report is not None:
+            cleanup_confirmed = terminal_report.cleanup_confirmed
+        elif shutdown is not None:
+            cleanup_confirmed = shutdown.report.cleanup_confirmed
         status["cleanup_confirmed"] = cleanup_confirmed
+        if (
+            shutdown is not None
+            and terminal_report is not None
+            and terminal_report.primary_error is None
+        ):
+            raise
+
+        primary, failure_stage, cleanup_error = _terminal_error(terminal_report, exc)
+        if shutdown is not None:
+            status["returncode"] = shutdown.code if isinstance(shutdown.code, int) else 1
+            status["error_class"] = "cancelled"
+        else:
+            status["returncode"] = 1
+            status["error_class"] = type(exc if cleanup_uncertain else primary).__name__
         status["failure"] = terminal_failure_payload(
             primary,
             run_id=args.run_id,
             stage=failure_stage,
-            cleanup_confirmed=False if cleanup_uncertain else cleanup_confirmed,
+            cleanup_confirmed=cleanup_confirmed and not cleanup_uncertain,
             cleanup_error=cleanup_error,
         )
         raise
     finally:
         try:
             if publication_hook.snapshot is not None and result_snapshot is None:
-                result_snapshot = dict(publication_hook.snapshot)
-            if publication_hook.state == "prepared" and status["returncode"] != 0:
+                result_snapshot = publication_hook.snapshot
+            if status.get("result_publication_state") == "prepared" and status["returncode"] != 0:
                 # Reported non-commit clears the marker; a hard exit leaves it for recovery.
-                publication_hook.clear_uncommitted_marker()
+                status.pop("result_publication_state", None)
+                status.pop("result_publication_generation_id", None)
             if result_snapshot is None and terminal_report is None and config is not None:
                 try:
                     result_snapshot = capture_pre_generation_result_snapshot(config).model_dump(

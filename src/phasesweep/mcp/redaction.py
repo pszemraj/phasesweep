@@ -64,21 +64,29 @@ def _visible_winner_params(
     )
 
 
-def _run_wrote_generation(
-    result_source: ResultSource, current_generation_id: str | None, run_id: str | None
-) -> bool | None:
-    """Say whether the queried run wrote its own generation.
+def _result_fields(
+    status: StatusSnapshot, result_source: ResultSource, run_id: str | None
+) -> JsonObject:
+    """Project the publication facts shared by MCP status and winners.
 
-    A run that claims its generation moves the current pointer to its run ID.
-
+    :param StatusSnapshot status: Status of the represented generation.
     :param ResultSource result_source: Where the result facts came from.
-    :param str | None current_generation_id: Current generation the facts record.
     :param str | None run_id: Queried run, or ``None`` when no run is queried.
-    :return bool | None: Whether it wrote one, or ``None`` for an unavailable snapshot.
+    :return JsonObject: Path-free publication facts and metric label.
     """
-    if result_source == "terminal_snapshot_unavailable":
-        return None
-    return run_id is not None and current_generation_id == run_id
+    return {
+        "result_source": result_source,
+        "represented_generation_id": status.represented_generation_id,
+        "run_wrote_generation": (
+            None
+            if result_source == "terminal_snapshot_unavailable"
+            else run_id is not None and status.current_generation_id == run_id
+        ),
+        "publication_integrity": status.publication_integrity,
+        "result_context": status.result_context,
+        "published_config_matches_current": status.published_config_matches_current,
+        "metric": status.metric.model_dump(mode="json"),
+    }
 
 
 def winners_payload(
@@ -173,15 +181,7 @@ def winners_payload(
     return {
         "experiment_id": experiment_id,
         "run_id": run_id,
-        "result_source": result_source,
-        "represented_generation_id": represented_generation_id,
-        "run_wrote_generation": _run_wrote_generation(
-            result_source, status.current_generation_id, run_id
-        ),
-        "publication_integrity": status.publication_integrity,
-        "result_context": status.result_context,
-        "published_config_matches_current": status.published_config_matches_current,
-        "metric": status.metric.model_dump(mode="json"),
+        **_result_fields(status, result_source, run_id),
         "declared_phase_count": len(declared_phases),
         "winner_count": len(views),
         "missing_phases": missing_phases,
@@ -283,22 +283,12 @@ def status_payload(
         }
     return {
         "experiment_id": experiment_id,
-        "result_source": result_source,
+        **_result_fields(status, result_source, run_id if isinstance(run_id, str) else None),
         **delivery,
         "current_generation_id": status.current_generation_id,
         "published_generation_id": status.published_generation_id,
-        "represented_generation_id": status.represented_generation_id,
         "is_published": status.is_published,
-        "run_wrote_generation": _run_wrote_generation(
-            result_source,
-            status.current_generation_id,
-            run_id if isinstance(run_id, str) else None,
-        ),
-        "publication_integrity": status.publication_integrity,
-        "result_context": status.result_context,
-        "published_config_matches_current": status.published_config_matches_current,
         "result_phase_plan": list(status.result_phase_plan),
-        "metric": status.metric.model_dump(mode="json"),
         "phases": phases,
         "summary_present": status.summary_present,
         "run": run,

@@ -278,23 +278,6 @@ class RunSnapshotUnavailableError(McpToolError):
         )
 
 
-class RunResultSnapshotUnavailableError(McpToolError):
-    """Raised when a terminal run lacks its immutable result snapshot."""
-
-    def __init__(self, run_id: str, finalization_state: str | None = None) -> None:
-        """Create a terminal-result-snapshot tool error.
-
-        :param str run_id: MCP run id whose terminal result snapshot is unusable.
-        :param str | None finalization_state: Persisted snapshot finalization state, if known.
-        """
-        state = f" (finalization state: {finalization_state})" if finalization_state else ""
-        super().__init__(
-            f"terminal result snapshot for run {run_id!r} is unavailable or invalid{state}. "
-            "Retry once after a short delay if finalization is still pending; otherwise report "
-            "it to the operator."
-        )
-
-
 class RunPersistentStateUnavailableError(McpToolError):
     """Raised when a live run's configured persistent state cannot be read safely."""
 

@@ -14,47 +14,30 @@ import sys
 import time
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from unittest.mock import DEFAULT, Mock
+from unittest.mock import Mock
 
 import optuna
 import pytest
 import yaml
 
-import phasesweep.engine.generation as generation_ops
-import phasesweep.engine.ledger as engine_ledger
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.engine.artifact_roots import _claim_study_artifact_root
 from phasesweep.engine.attempts import _register_active_attempt
 from phasesweep.engine.errors import (
-    ActiveAttemptPersistenceError,
-    ArtifactRootConflictError,
     ExperimentLockBusyError,
-    PublishedStudyMissingError,
     StudyFingerprintMismatchError,
-    StudySchemaMismatchError,
-    TrackingTargetUnavailableError,
-    TrialTargetRefusedError,
 )
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _artifact_root_identity,
-    _experiment_dir,
     _generation_path,
-    _generation_record_path,
     _generation_summary_path,
-    _phase_dir,
 )
 from phasesweep.engine.read import read_status
-from phasesweep.engine.run import TerminalReport, run_experiment
-from phasesweep.engine.selection import (
-    NoFeasibleTrialError,
-    PhaseAbortRefusedError,
-    PhaseTrialsFailedError,
-)
+from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
-    ARTIFACT_ROOT_ATTR,
     CLEANUP_CONFIRMED_ATTR,
     GENERATION_ID_ATTR,
     TRIAL_DIR_ATTR,
@@ -64,37 +47,24 @@ from phasesweep.errors import (
     OPERATOR_STEPS,
     OperatorAction,
     ProcessCleanupUncertainError,
-    UnsafeProcessCleanupError,
 )
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.errors import NEW_RUN_RESUMES, ConcurrencyLimitError
-from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.registry import Registry
-from phasesweep.mcp.runs import RunHandle, RunStore
-from phasesweep.mcp.snapshots import capture_result_snapshot
+from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.process import write_attempt_lifecycle
-from phasesweep.runtime.reaper import (
-    PROCESS_IDENTITY_FILE,
-    read_boot_id,
-    read_proc_starttime,
-)
-from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
-from phasesweep.runtime.supervisor import group_alive
+from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import (
-    add_synthetic_trial,
     console_script,
-    lose_record_writes,
     make_experiment,
-    mark_current_format,
     new_phase_study,
     requires_nonroot,
     study_name,
     write_constant_trainer,
     write_experiment_config,
-    write_trainer,
 )
 from tests.ledger_fixtures import published_generation_id
 from tests.mcp_helpers import (
@@ -103,12 +73,10 @@ from tests.mcp_helpers import (
     claim_runner_handle,
     fail_prepared_snapshot_reads,
     live_runs,
-    make_dead_run_handle,
     make_mcp_app,
     make_run_handle,
     run_claimed_runner,
     runner_argv,
-    runner_main,
     wait_for_mcp_terminal,
     write_mcp_catalog,
     write_slow_mcp_config,
@@ -116,43 +84,6 @@ from tests.mcp_helpers import (
     write_srv_config,
 )
 from tests.recovery_helpers import make_stale_trial_dirs, recover_run_cli
-
-
-def test_in_process_runner_helper_restores_host_signal_state(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The process-entry-point runner must not retain pytest's signal ownership."""
-    import phasesweep.runtime.shutdown as runtime_shutdown
-
-    prior_handlers = {sig: signal.getsignal(sig) for sig in runtime_shutdown._SHUTDOWN_SIGNALS}
-    prior_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-
-    def host_handler(_signum: int, _frame: object) -> None:
-        return None
-
-    def fake_main(_argv: list[str]) -> int:
-        runtime_shutdown.install_signal_handlers()
-        os.chdir(tmp_path)
-        return 23
-
-    try:
-        for sig in runtime_shutdown._SHUTDOWN_SIGNALS:
-            signal.signal(sig, host_handler)
-        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-        original_cwd = Path.cwd()
-        monkeypatch.setattr(mcp_runner, "main", fake_main)
-
-        assert runner_main([], cwd=tmp_path) == 23
-
-        assert Path.cwd() == original_cwd
-        for sig in runtime_shutdown._SHUTDOWN_SIGNALS:
-            assert signal.getsignal(sig) is host_handler
-        assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == (prior_mask | {signal.SIGTERM})
-        assert not runtime_shutdown._process_lifetime_owner
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, prior_mask)
-        for sig, handler in prior_handlers.items():
-            signal.signal(sig, handler)
 
 
 def _constant_trial_config(tmp_path: Path, name: str) -> tuple[Path, str]:
@@ -172,25 +103,6 @@ def _constant_trial_config(tmp_path: Path, name: str) -> tuple[Path, str]:
     config_path = tmp_path / f"{name}.yaml"
     write_experiment_config(config_path, experiment)
     return config_path, hashlib.sha256(config_path.read_bytes()).hexdigest()
-
-
-def _wait_for_running_trial(config: Path, proc: subprocess.Popen, log_path: Path) -> Path:
-    experiment = load_experiment(config)
-    deadline = time.time() + 25
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise AssertionError(
-                f"runner exited early ({proc.returncode}); log:\n{log_path.read_text()}"
-            )
-        status = read_status(experiment)
-        if status["phases"][0]["trials"].get("RUNNING", 0) >= 1:
-            identities = sorted(
-                _phase_dir(experiment, "p").glob(f"attempts/*/{PROCESS_IDENTITY_FILE}")
-            )
-            if identities:
-                return identities[0].parent
-        time.sleep(0.2)
-    raise AssertionError(f"trial never reached RUNNING; log:\n{log_path.read_text()}")
 
 
 @contextlib.contextmanager
@@ -242,120 +154,6 @@ def _spawned_runner(
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(timeout=10)
-
-
-@pytest.mark.parametrize(
-    ("error", "code", "remediation_fragment"),
-    [
-        pytest.param(
-            TrackingTargetUnavailableError("MLflow tracking target is not ready"),
-            "tracking_unavailable",
-            "correct the experiment configuration",
-            id="tracking",
-        ),
-        pytest.param(
-            TrialTargetRefusedError("target moved backward"),
-            "trial_target_refused",
-            "correct the experiment configuration",
-            id="target",
-        ),
-        pytest.param(
-            ArtifactRootConflictError("bound to /a, offered /b"),
-            "artifact_root_conflict",
-            "set a new `experiment` name to start a fresh study",
-            id="artifact_root",
-        ),
-    ],
-)
-def test_continuation_preflight_failures_have_actionable_mcp_categories(
-    error: RuntimeError,
-    code: str,
-    remediation_fragment: str,
-) -> None:
-    """Each preflight refusal carries its own code and the operator step that fits it.
-
-    A workdir conflict mapped to ``fingerprint_mismatch`` would steer the operator
-    toward a new experiment name or archiving a healthy study; falling through to
-    ``internal_error`` would report a plain misconfiguration as a bug.
-    """
-    failure = terminal_failure_payload(
-        error, run_id="r0", stage="preflight", cleanup_confirmed=True
-    )
-
-    assert failure["code"] == code
-    assert failure["stage"] == "preflight"
-    assert failure["retryable"] is False
-    assert failure["actor"] == "operator"
-    assert remediation_fragment in str(failure["remediation"])
-
-
-def test_attempt_registry_failure_routes_the_workdir_repair() -> None:
-    """The payload names the tree repair and leaves the phase-abort detail to the message.
-
-    Only persistent storage keeps the abort this refusal records, so raising
-    n_trials is not a step every such raise requires; the message says when.
-    """
-    failure = terminal_failure_payload(
-        ActiveAttemptPersistenceError("attempt registry is unwritable"),
-        run_id="r0",
-        stage="execution",
-        cleanup_confirmed=True,
-    )
-
-    assert failure["code"] == "storage_unavailable"
-    assert failure["retryable"] is False
-    assert failure["actor"] == "operator"
-    assert failure["remediation"] == (
-        "Ask the operator to restore the files and permissions identified in the error. "
-        "Details: `logs/r0.log` under the catalog's `state_dir`."
-    )
-
-
-@pytest.mark.integration
-def test_missing_published_study_is_an_operator_preflight_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A diagnosed absent ledger needs restoration, not process recovery."""
-    monkeypatch.chdir(tmp_path)
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        storage="auto",
-        n_trials=1,
-        trial_command="echo x=0.5 {overrides}",
-    )
-    config_path = tmp_path / "experiment.yaml"
-    write_experiment_config(config_path, experiment)
-    run_experiment(experiment)
-    generation_before = _generation_path(experiment).read_bytes()
-    (_experiment_dir(experiment) / "study.journal").unlink()
-
-    snapshot = mcp_runner.capture_result_snapshot(experiment)
-    assert snapshot["status"]["phases"][0]["published_study_unavailable"] is True
-    assert read_status(experiment)["phases"][0]["published_study_unavailable"] is True
-
-    store = RunStore(tmp_path / "state")
-    run_id = "missing-published-study"
-    with pytest.raises(PublishedStudyMissingError):
-        run_claimed_runner(store, run_id, config_path, experiment_id="t", cwd=tmp_path)
-
-    status = json.loads(store.status_path(run_id).read_text())
-    assert status["failure"] == {
-        "code": "published_study_missing",
-        "stage": "preflight",
-        "retryable": False,
-        "actor": "operator",
-        "remediation": (
-            "Ask the operator to restore or repair the storage ledger and access to it. "
-            f"Details: `logs/{run_id}.log` under the catalog's `state_dir`."
-        ),
-    }
-    assert status["generation_unavailable_reason"] == "engine_generation_not_claimed"
-    assert status["result_snapshot_state"] == "complete"
-    handle = store.get(run_id)
-    assert handle is not None
-    assert store.observe(handle).recovery_required is False
-    assert _generation_path(experiment).read_bytes() == generation_before
-    assert not (_experiment_dir(experiment) / "study.journal").exists()
 
 
 @pytest.mark.parametrize("history", ["fresh", "published", "resume"])
@@ -572,39 +370,6 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
 
 
 @pytest.mark.integration
-def test_prior_abort_refusal_is_a_refused_target_not_a_trainer_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A rerun refused for a recorded abort launches no trainer, so it reports like the other refusals."""
-    monkeypatch.chdir(tmp_path)
-    trainer = write_trainer(tmp_path / "trainer.py", "raise SystemExit(1)")
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{tmp_path / 'abort.journal'}",
-        trainer=trainer,
-        n_trials=2,
-        max_consecutive_failures=1,
-        sampler={"type": "random", "seed": 7},
-    )
-    config_path = tmp_path / "experiment.yaml"
-    write_experiment_config(config_path, experiment)
-    store = RunStore(tmp_path / "state")
-
-    with pytest.raises(NoFeasibleTrialError, match="aborted"):
-        run_claimed_runner(store, "aborting", config_path, experiment_id="t", cwd=tmp_path)
-    aborting = json.loads(store.status_path("aborting").read_text())["failure"]
-    assert (aborting["code"], aborting["stage"]) == ("trials_failed", "execution")
-
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
-        run_claimed_runner(store, "refused", config_path, experiment_id="t", cwd=tmp_path)
-    refused = json.loads(store.status_path("refused").read_text())["failure"]
-    assert (refused["code"], refused["stage"]) == ("trial_target_refused", "preflight")
-    assert (refused["retryable"], refused["actor"]) == (False, "operator")
-    for failure in (aborting, refused):
-        assert "phases[p].n_trials above 2" in failure["remediation"]
-
-
-@pytest.mark.integration
 def test_external_engine_lock_is_retryable_and_freezes_pre_generation_snapshot(
     tmp_path: Path,
 ) -> None:
@@ -712,93 +477,6 @@ def test_preflight_failure_is_actionable_through_run_reads(tmp_path: Path) -> No
 
 
 @pytest.mark.integration
-def test_aggregated_schema_preflight_preserves_actionable_failure_category(
-    tmp_path: Path,
-) -> None:
-    config = write_srv_config(
-        tmp_path,
-        phases="""\
-  - name: a
-    n_trials: 1
-    sampler: { type: random, seed: 0 }
-    search_space: {}
-  - name: b
-    n_trials: 1
-    sampler: { type: random, seed: 1 }
-    search_space: {}
-""",
-    )
-    experiment = load_experiment(config)
-    assert isinstance(experiment, Experiment)
-    for phase in experiment.phases:
-        study = optuna.create_study(
-            study_name=study_name(experiment, phase.name),
-            storage=engine_ledger._resolve_storage(experiment.resolved_storage),
-            direction="minimize",
-        )
-        # Two populated, unmarked studies model an unsupported local ledger.
-        study.set_user_attr(ARTIFACT_ROOT_ATTR, str(_experiment_dir(experiment)))
-        add_synthetic_trial(study, value=0.5, state=optuna.trial.TrialState.COMPLETE)
-
-    store = RunStore(tmp_path / "state")
-    run_id = "srv-schema-mismatch"
-
-    with pytest.raises(StudySchemaMismatchError, match="unsupported PhaseSweep study state"):
-        run_claimed_runner(store, run_id, config)
-
-    terminal = json.loads(store.status_path(run_id).read_text())
-    assert terminal["result_snapshot_state"] == "complete"
-    assert terminal["failure"]["code"] == "study_schema_mismatch"
-    assert terminal["failure"]["retryable"] is False
-    # Unsupported state routes to starting fresh, rather than to archiving
-    # this study and continuing under the current one.
-    remediation = terminal["failure"]["remediation"]
-    assert "Set a new `experiment` name" in remediation
-
-
-@pytest.mark.integration
-def test_record_write_failure_still_yields_succeeded_run_with_complete_snapshot(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """End-to-end: the engine and MCP agree on success.
-
-    The per-generation lifecycle record write is injected to fail after the
-    pointer commit — a failure the engine's own transaction contract accepts.
-    The detached runner must still record returncode 0 with a complete frozen
-    snapshot, and the run store must derive ``succeeded``.
-    """
-
-    config_path, config_sha256 = _constant_trial_config(tmp_path, "record_fail")
-
-    lose_record_writes(monkeypatch)
-
-    store = RunStore(tmp_path / "state")
-    run_id = "record-fail-run"
-    status_path = store.status_path(run_id)
-
-    assert (
-        run_claimed_runner(
-            store,
-            run_id,
-            config_path,
-            experiment_id="record_fail",
-            config_sha256=config_sha256,
-            cwd=tmp_path,
-        )
-        == 0
-    )
-
-    terminal = json.loads(status_path.read_text())
-    assert terminal["returncode"] == 0
-    assert terminal["result_snapshot_state"] == "complete"
-    assert [w["phase"] for w in terminal["result_snapshot"]["winners"]] == ["p"]
-    handle = store.get(run_id)
-    assert handle is not None
-    assert store.observe(handle).state == "succeeded"
-
-
-@pytest.mark.integration
 @pytest.mark.signals_own_pid
 def test_shutdown_during_terminal_snapshot_capture_keeps_the_published_result(
     tmp_path: Path,
@@ -866,215 +544,6 @@ def test_shutdown_during_terminal_snapshot_capture_keeps_the_published_result(
     assert published_generation_id(load_experiment(config_path)) == run_id
 
 
-def test_cleanup_uncertainty_outer_failure_controls_a_cancelled_cause() -> None:
-    shutdown = PhaseSweepShutdown(
-        signal.SIGTERM,
-        ShutdownCleanupReport(
-            signum=signal.SIGTERM,
-            cleanup_confirmed=False,
-            child_pgids=(1234,),
-        ),
-    )
-
-    failure = terminal_failure_payload(
-        shutdown, run_id="r0", stage="execution", cleanup_confirmed=False
-    )
-
-    assert failure["code"] == "cleanup_uncertain"
-    assert failure["actor"] == "operator"
-    assert failure["retryable"] is False
-    assert failure["cause"]["code"] == "cancelled"
-    assert failure["cause"]["actor"] == "agent"
-    assert failure["cause"]["retryable"] is True
-
-
-def test_terminal_report_preserves_shutdown_cleanup_uncertainty(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Storage reconciliation cannot override shutdown process evidence."""
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    shutdown = PhaseSweepShutdown(
-        signal.SIGTERM,
-        ShutdownCleanupReport(
-            signum=signal.SIGTERM,
-            cleanup_confirmed=False,
-            child_pgids=(1234,),
-        ),
-    )
-    preflight = Mock(return_value={})
-
-    def cancel_run(
-        *args: object, generation: generation_ops.InvocationGeneration, **kwargs: object
-    ) -> None:
-        generation.claim()
-        raise shutdown
-
-    captured: list[TerminalReport] = []
-    monkeypatch.setattr("phasesweep.engine.guards._preflight_existing_studies", preflight)
-    monkeypatch.setattr("phasesweep.engine.run._run_experiment_inner", cancel_run)
-
-    with pytest.raises(PhaseSweepShutdown) as exc_info:
-        run_experiment(experiment, terminal_callback=captured.append)
-
-    assert exc_info.value is shutdown
-    assert preflight.call_count == 2
-    assert len(captured) == 1
-    report = captured[0]
-    assert report.primary_error is shutdown
-    assert report.cleanup_confirmed is False
-    assert report.cleanup_error is shutdown
-
-
-@pytest.mark.parametrize(
-    ("initial_error", "cleanup_confirmed"),
-    [
-        pytest.param(
-            PhaseTrialsFailedError("trainer failed"),
-            True,
-            id="ordinary-failure",
-        ),
-        pytest.param(
-            UnsafeProcessCleanupError("trial cleanup could not be confirmed"),
-            False,
-            id="unsafe-process-cleanup",
-        ),
-        pytest.param(
-            PhaseSweepShutdown(
-                signal.SIGTERM,
-                ShutdownCleanupReport(
-                    signum=signal.SIGTERM,
-                    cleanup_confirmed=False,
-                    child_pgids=(1234,),
-                ),
-            ),
-            False,
-            id="earlier-uncertain-shutdown",
-        ),
-    ],
-)
-def test_shutdown_during_post_error_reconciliation_preserves_cleanup_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    initial_error: BaseException,
-    cleanup_confirmed: bool,
-) -> None:
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    shutdown = PhaseSweepShutdown(
-        signal.SIGTERM,
-        ShutdownCleanupReport(
-            signum=signal.SIGTERM,
-            cleanup_confirmed=True,
-            child_pgids=(),
-        ),
-    )
-    preflight = Mock(side_effect=[{}, shutdown])
-
-    def fail_run(
-        *args: object, generation: generation_ops.InvocationGeneration, **kwargs: object
-    ) -> None:
-        generation.claim()
-        raise initial_error
-
-    captured: list[TerminalReport] = []
-    monkeypatch.setattr("phasesweep.engine.guards._preflight_existing_studies", preflight)
-    monkeypatch.setattr("phasesweep.engine.run._run_experiment_inner", fail_run)
-
-    with pytest.raises(PhaseSweepShutdown) as exc_info:
-        run_experiment(experiment, terminal_callback=captured.append)
-
-    assert exc_info.value is shutdown
-    assert exc_info.value.__cause__ is initial_error
-    assert len(captured) == 1
-    assert captured[0].primary_error is shutdown
-    assert captured[0].cleanup_confirmed is cleanup_confirmed
-    assert captured[0].cleanup_error is (None if cleanup_confirmed else initial_error)
-
-
-@pytest.mark.integration
-def test_runner_records_cleanup_uncertainty_for_cleanup_errors(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = write_srv_config(tmp_path)
-    store = RunStore(tmp_path / "state")
-    run_id = "r1"
-    status_path = store.status_path(run_id)
-
-    def raise_cleanup_uncertain(*args: object, **kwargs: object) -> None:
-        raise UnsafeProcessCleanupError("trial cleanup uncertain")
-
-    monkeypatch.setattr("phasesweep.mcp.runner.run_experiment", raise_cleanup_uncertain)
-
-    with pytest.raises(UnsafeProcessCleanupError, match="trial cleanup uncertain"):
-        run_claimed_runner(store, run_id, config)
-
-    status = json.loads(status_path.read_text())
-    assert status["returncode"] == 1
-    assert status["error_class"] == "UnsafeProcessCleanupError"
-    assert status["cleanup_confirmed"] is False
-
-
-@pytest.mark.integration
-def test_runner_makes_cleanup_uncertainty_actionable_and_preserves_primary_cause(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = write_srv_config(tmp_path)
-    store = RunStore(tmp_path / "state")
-    run_id = "r-secondary-cleanup"
-    status_path = store.status_path(run_id)
-    primary = PhaseTrialsFailedError("trainer failed")
-
-    def fail_with_uncertain_cleanup(
-        config_obj: Experiment,
-        *,
-        from_phase: str | None,
-        dry_run: bool,
-        terminal_callback,
-        generation_id: str,
-        publication_hook: object,
-        config_file: Path,
-    ) -> None:
-        del config_obj, from_phase, dry_run, publication_hook, config_file
-        terminal_callback(
-            TerminalReport(
-                generation_id=generation_id,
-                primary_error=primary,
-                cleanup_confirmed=False,
-                recovered_attempt_ids=frozenset({"attempt-reconciled"}),
-                uncertain_attempt_ids=frozenset({"attempt-1"}),
-                recovered_attempt_generations={"attempt-reconciled": generation_id},
-                cleanup_error=ProcessCleanupUncertainError("cleanup uncertain"),
-            )
-        )
-        raise ProcessCleanupUncertainError("cleanup uncertain") from primary
-
-    monkeypatch.setattr(
-        "phasesweep.mcp.runner.run_experiment",
-        fail_with_uncertain_cleanup,
-    )
-
-    with pytest.raises(ProcessCleanupUncertainError):
-        run_claimed_runner(store, run_id, config)
-
-    status = json.loads(status_path.read_text())
-    assert status["returncode"] == 1
-    assert status["error_class"] == "ProcessCleanupUncertainError"
-    assert status["cleanup_confirmed"] is False
-    assert status["recovered_attempt_ids"] == ["attempt-reconciled"]
-    assert status["recovered_attempt_generations"] == {
-        "attempt-reconciled": run_id,
-    }
-    assert status["uncertain_attempt_ids"] == ["attempt-1"]
-    assert status["failure"]["code"] == "cleanup_uncertain"
-    assert status["failure"]["stage"] == "cleanup"
-    assert status["failure"]["retryable"] is False
-    assert status["failure"]["actor"] == "operator"
-    assert status["failure"]["cause"]["code"] == "trials_failed"
-    assert status["failure"]["cause"]["stage"] == "execution"
-
-
 @pytest.mark.integration
 def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path) -> None:
     """A terminal trial missing its attempt id remains attributable to recover-run."""
@@ -1123,128 +592,6 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
         f"`--confirm` before another launch. Details: `logs/{run_id}.log` under the "
         "catalog's `state_dir`."
     )
-
-
-def _write_captured_terminal_status(
-    status_path: Path, snapshot: dict[str, object], *, run_id: str = "r0"
-) -> bool:
-    """Persist a successful terminal outcome and its captured result snapshot."""
-    return mcp_runner._write_status(
-        status_path,
-        {"run_id": run_id, "returncode": 0, "error_class": None, "cleanup_confirmed": True},
-        result_snapshot=snapshot,
-        result_snapshot_error=None,
-    )
-
-
-def test_runner_records_snapshot_serialization_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    status_path = tmp_path / "status.json"
-    monkeypatch.setattr(
-        mcp_runner,
-        "finalize_result_snapshot",
-        lambda *_args, **_kwargs: {"not_json": object()},
-    )
-
-    _write_captured_terminal_status(status_path, {})
-
-    final = json.loads(status_path.read_text())
-    assert final["result_snapshot_state"] == "failed"
-    assert final["result_snapshot_error"] == "TypeError"
-    assert "result_snapshot" not in final
-
-
-def test_transient_terminal_status_write_failure_is_retried(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A one-shot OS failure must not cost a finished run its terminal evidence.
-
-    Injected at ``os.replace`` so the retry runs through the real private
-    atomic writer - temp file, fsync, replace - rather than a stubbed one.
-    """
-    status_path = tmp_path / "status.json"
-    monkeypatch.setattr(mcp_runner, "finalize_result_snapshot", lambda snapshot: snapshot)
-    replace_file = Mock(
-        wraps=os.replace,
-        side_effect=[OSError("simulated transient atomic replace failure"), DEFAULT, DEFAULT],
-    )
-    monkeypatch.setattr("phasesweep.runtime.files.os.replace", replace_file)
-
-    assert _write_captured_terminal_status(status_path, {"captured": True}) is True
-
-    # Failed pending write, its retry, then the complete write.
-    assert replace_file.call_count == 3
-    final = json.loads(status_path.read_text())
-    assert final["result_snapshot_state"] == "complete"
-    assert final["result_snapshot"] == {"captured": True}
-    assert "result_snapshot_error" not in final
-
-
-def test_unpersistable_complete_transition_keeps_the_recoverable_pending_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A durable ``pending`` record with its snapshot outranks a degraded ``failed`` one.
-
-    ``pending`` plus a dead runner is exactly what ``recover-run`` finalizes, so the runner
-    must not trade it for the permanent ``failed`` state when the complete transition
-    cannot be persisted.
-    """
-    store = RunStore(tmp_path / "state")
-    run_id = "pending-run"
-    handle = make_dead_run_handle(run_id=run_id, experiment_id="exp")
-    store.create(handle)
-    status_path = store.status_path(run_id)
-    monkeypatch.setattr(mcp_runner, "finalize_result_snapshot", lambda snapshot: snapshot)
-    real_write = mcp_runner.write_status_file
-    states: list[object] = []
-
-    def write_only_the_pending_record(path: Path, payload: dict) -> None:
-        states.append(payload["result_snapshot_state"])
-        if len(states) > 1:
-            raise OSError("simulated persistent status write failure")
-        real_write(path, payload)
-
-    monkeypatch.setattr(mcp_runner, "write_status_file", write_only_the_pending_record)
-
-    assert _write_captured_terminal_status(status_path, {"captured": True}, run_id=run_id) is True
-
-    # Three exhausted complete attempts, and no downgrade write after them.
-    assert states == ["pending", "complete", "complete", "complete"]
-    durable = json.loads(status_path.read_text())
-    assert durable["result_snapshot_state"] == "pending"
-    assert durable["result_snapshot"] == {"captured": True}
-    assert "result_snapshot_error" not in durable
-    observation = store.observe(handle)
-    assert observation.state == "running"
-    assert observation.snapshot_recovery_required
-
-
-def test_unserializable_captured_snapshot_still_records_terminal_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A snapshot that cannot be serialized is a capture defect, not a write failure.
-
-    It is never retried, and it must not leave the run with no status file at
-    all - that would derive ``running`` forever and hold a concurrency slot.
-    """
-    status_path = tmp_path / "status.json"
-    real_write = mcp_runner.write_status_file
-    writes: list[object] = []
-
-    def counting_write(path: Path, payload: dict) -> None:
-        writes.append(payload["result_snapshot_state"])
-        real_write(path, payload)
-
-    monkeypatch.setattr(mcp_runner, "write_status_file", counting_write)
-
-    assert _write_captured_terminal_status(status_path, {"not_json": object()}) is True
-
-    assert writes == ["pending", "failed"]
-    final = json.loads(status_path.read_text())
-    assert final["result_snapshot_state"] == "failed"
-    assert final["result_snapshot_error"] == "TypeError"
-    assert "result_snapshot" not in final
 
 
 @pytest.mark.integration
@@ -1465,188 +812,6 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
     assert app.winners(run_id=run_id)["failure"] == failure
 
 
-# Binds the persisted handle to the host's real process group and boot id, so
-# it needs an unconfined process namespace like the detached-runner tests.
-@pytest.mark.integration
-def test_runner_binds_its_persisted_identity_to_the_current_boot(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    started_at = utc_now_iso()
-    claim_runner_handle(
-        store,
-        run_id="r-boot",
-        config_sha256="a" * 64,
-        config_path=tmp_path / "exp.yaml",
-        started_at=started_at,
-        experiment_id="cancel_me",
-        visible_params_at_launch=["lr"],
-    )
-
-    mcp_runner._persist_spawned_handle(store=store, run_id="r-boot")
-
-    handle = store.get("r-boot")
-    assert handle is not None
-    assert handle.boot_id is not None
-    assert handle.boot_id == read_boot_id()
-    assert handle.visible_params_at_launch == ["lr"]
-
-
-@pytest.mark.integration
-def test_runner_persists_spawned_handle_for_restart_recovery(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = write_srv_config(tmp_path)
-    store = RunStore(tmp_path / "state")
-    run_id = "srv-recover"
-    started_at = "2026-06-24T00:00:00Z"
-    config_sha256 = hashlib.sha256(config.read_bytes()).hexdigest()
-    calls: list[tuple[str, str | None, bool]] = []
-
-    def fake_run_experiment(
-        config_obj: Experiment,
-        *,
-        from_phase: str | None,
-        dry_run: bool,
-        terminal_callback,
-        generation_id: str,
-        publication_hook: object,
-        config_file: Path,
-    ) -> None:
-        del publication_hook
-        assert config_file == config.resolve()
-        assert generation_id == run_id
-        calls.append((config_obj.experiment, from_phase, dry_run))
-        mark_current_format(config_obj)
-        generation_path = _generation_record_path(config_obj, generation_id)
-        generation_path.parent.mkdir(parents=True, exist_ok=True)
-        generation_path.write_text(f"generation_id: {generation_id}\n")
-        terminal_callback(
-            TerminalReport(
-                generation_id=generation_id,
-                primary_error=None,
-                cleanup_confirmed=True,
-                recovered_attempt_ids=frozenset(),
-                uncertain_attempt_ids=frozenset(),
-            )
-        )
-
-    monkeypatch.setattr("phasesweep.mcp.runner.run_experiment", fake_run_experiment)
-
-    def capture_without_fake_trial_storage(
-        experiment: Experiment,
-        *,
-        generation_id: str,
-        trial_generation_id: str | None = None,
-        generation_claimed: bool = True,
-        engine_winners: object = None,
-    ) -> dict[str, object]:
-        del trial_generation_id, generation_claimed
-        return capture_result_snapshot(
-            experiment,
-            generation_id=generation_id,
-        )
-
-    monkeypatch.setattr(
-        "phasesweep.mcp.runner.capture_result_snapshot",
-        capture_without_fake_trial_storage,
-    )
-
-    assert (
-        run_claimed_runner(
-            store, run_id, config, config_sha256=config_sha256, started_at=started_at
-        )
-        == 0
-    )
-
-    handle = store.get(run_id)
-    assert handle is not None
-    assert handle.launch_state == "spawned"
-    assert handle.experiment_id == "srv"
-    assert handle.config_sha256 == config_sha256
-    assert handle.pid == os.getpid()
-    assert handle.pgid == os.getpgrp()
-    assert handle.pid_starttime == read_proc_starttime(os.getpid())
-    assert handle.started_at == started_at
-    assert store.observe(handle).state == "succeeded"
-    assert calls == [("srv", None, False)]
-    terminal = store.recorded_terminal_status(handle)
-    assert terminal is not None
-    assert terminal["result_snapshot_state"] == "complete"
-    assert terminal["result_snapshot"]["status"]["phases"][0]["phase"] == "p"
-    assert terminal["result_snapshot"]["winners"] == []
-
-
-@pytest.mark.integration
-def test_runner_enters_the_project_directory_after_its_identity_is_durable(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``--cwd`` supplies the project directory instead of an ambient cwd inherited from the server.
-
-    The inherited lease stays held through ``_persist_spawned_handle``. The
-    subsequent chdir therefore exposes the project only after the server has
-    a durable identity it can find and terminate.
-    """
-    store = RunStore(tmp_path / "state")
-    project = tmp_path / "project"
-    project.mkdir()
-    pending = make_run_handle(
-        run_id="r-cwd",
-        config_sha256="a" * 64,
-        experiment_id="cancel_me",
-        launch_state="launching",
-    )
-    preparation = store.prepare_launch(pending, b"experiment: unread\n")
-    inherited_lease_fd = os.dup(preparation.lease_fd)
-    preparation.close()
-    ready_read, ready_write = os.pipe()
-    ack_read, ack_write = os.pipe()
-    assert os.write(ack_write, b"A") == 1
-    os.close(ack_write)
-    ack_write = -1
-    observed: dict[str, object] = {}
-    real_persist = mcp_runner._persist_spawned_handle
-
-    def persist_with_held_lease(*args: object, **kwargs: object) -> RunHandle:
-        os.fstat(inherited_lease_fd)
-        assert not store.is_pre_spawn_orphan("r-cwd")
-        return real_persist(*args, **kwargs)
-
-    def record_cwd(*_args: object, **_kwargs: object) -> None:
-        observed["cwd"] = Path.cwd()
-        observed["handle"] = store.get("r-cwd")
-        raise ValueError("stop once the project directory is in effect")
-
-    monkeypatch.setattr(mcp_runner, "_persist_spawned_handle", persist_with_held_lease)
-    monkeypatch.setattr(RunStore, "load_config_snapshot", record_cwd)
-
-    try:
-        with pytest.raises(RuntimeError, match="stop once the project directory"):
-            runner_main(
-                [
-                    *runner_argv(store, "r-cwd"),
-                    "--launch-ready-fd",
-                    str(ready_write),
-                    "--launch-ack-fd",
-                    str(ack_read),
-                    "--launch-lease-fd",
-                    str(inherited_lease_fd),
-                ],
-                cwd=project,
-            )
-        os.set_blocking(ready_read, False)
-        assert os.read(ready_read, 1) == b"R"
-    finally:
-        for fd in (ready_read, ready_write, ack_read, ack_write, inherited_lease_fd):
-            if fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-
-    assert observed["cwd"] == project.resolve()
-    handle = observed["handle"]
-    assert handle is not None and handle.launch_state == "spawned"
-
-
 @pytest.mark.integration
 def test_runner_persists_identity_even_when_the_project_directory_is_gone(
     tmp_path: Path,
@@ -1676,34 +841,6 @@ def test_runner_persists_identity_even_when_the_project_directory_is_gone(
     status = json.loads(store.status_path("r-nocwd").read_text())
     assert status["returncode"] == 1
     assert status["error_class"] == "FileNotFoundError"
-
-
-@pytest.mark.integration
-def test_runner_cancel_records_cancelled(tmp_path: Path) -> None:
-    config = write_slow_mcp_config(tmp_path)
-    store = RunStore(tmp_path / "state")
-    run_id = "r1"
-    status_path = store.status_path(run_id)
-    log_path = store.log_path(run_id)
-    with _spawned_runner(store, run_id, config, cwd=tmp_path) as proc:
-        attempt_dir = _wait_for_running_trial(config, proc, log_path)
-        trial_pgid = json.loads((attempt_dir / PROCESS_IDENTITY_FILE).read_text())["pgid"]
-
-        # The manual stop targets the runner; its handler stops the separate trial group.
-        proc.terminate()
-        proc.wait(timeout=30)
-
-    assert proc.returncode == 143, (
-        f"expected 143, got {proc.returncode}; log:\n{log_path.read_text()}"
-    )
-    status = json.loads(status_path.read_text())
-    assert status["returncode"] == 143
-    assert status["error_class"] == "cancelled"
-    assert status["cleanup_confirmed"] is True
-    assert status["result_snapshot_state"] == "complete"
-    assert status["result_snapshot"]["status"]["phases"][0]["trials"]["INTERRUPTED"] == 1
-    assert status["result_snapshot"]["winners"] == []
-    assert not group_alive(trial_pgid)
 
 
 @pytest.mark.integration

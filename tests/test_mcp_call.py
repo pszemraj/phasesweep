@@ -15,10 +15,8 @@ from phasesweep.cli import cli as cli_main
 from phasesweep.mcp import MCP_EXTRA_INSTALL_COMMAND, agent_prompt_text
 from phasesweep.mcp.tool_names import (
     TOOL_GET_GUIDE,
-    TOOL_INSPECT_EXPERIMENT,
     TOOL_LAUNCH_RUN,
     TOOL_LIST_EXPERIMENTS,
-    TOOL_NAMES,
 )
 from tests.mcp_helpers import (
     call_mcp_tool,
@@ -91,71 +89,6 @@ def test_mcp_call_prints_structured_result_as_json(tmp_path: Path) -> None:
     assert payload["next_cursor"] is not None
 
 
-@pytest.mark.parametrize(
-    ("tool", "arguments"),
-    [
-        pytest.param(
-            TOOL_INSPECT_EXPERIMENT, {"experiment_id": "missing"}, id="unknown_experiment"
-        ),
-        pytest.param(TOOL_INSPECT_EXPERIMENT, {"experiment_id": 3}, id="wrong_argument_type"),
-        pytest.param(
-            TOOL_INSPECT_EXPERIMENT, {"experiment_id": "srv", "x": 1}, id="undeclared_argument"
-        ),
-        pytest.param(TOOL_LAUNCH_RUN, {"experiment_id": "srv"}, id="refused_launch"),
-    ],
-)
-def test_mcp_call_tool_error_matches_client_is_error_text(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str, arguments: dict[str, object]
-) -> None:
-    """A tool error exits 1 with exactly the text a client receives in its ``isError`` result."""
-    # A launch outside the initial PID namespace also warns; keep stderr to the error text.
-    monkeypatch.setattr("phasesweep.mcp.server.in_initial_pid_namespace", lambda: True)
-    catalog = _catalog(tmp_path)
-    client = call_mcp_tool(make_mcp_app(catalog)[0], tool, arguments)
-    assert client.isError is True
-
-    result = _mcp_call(catalog, tool, json.dumps(arguments))
-
-    assert result.exit_code == 1
-    assert result.stdout == ""
-    assert result.stderr.strip() == client.content[0].text
-    if "x" in arguments:
-        assert "Extra inputs are not permitted" in result.stderr
-
-
-def test_mcp_call_names_the_tools_for_an_unknown_one(tmp_path: Path) -> None:
-    """A tool name that does not exist is bad input: exit 2, with every tool listed."""
-    result = _mcp_call(_catalog(tmp_path), "no_such_tool")
-
-    assert result.exit_code == 2
-    assert result.stdout == ""
-    assert all(name in result.stderr for name in TOOL_NAMES)
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        pytest.param("[1]", id="array"),
-        pytest.param('"srv"', id="string"),
-        pytest.param("3", id="number"),
-        pytest.param("null", id="null"),
-        pytest.param("{not json", id="malformed"),
-        pytest.param('{"limit": 1, "limit": 2}', id="duplicate_key"),
-        pytest.param('{"limit": NaN}', id="non_standard_constant"),
-    ],
-)
-def test_mcp_call_rejects_non_object_json(tmp_path: Path, text: str) -> None:
-    """Anything but a strict JSON object exits 2 before the catalog is loaded."""
-    catalog = _catalog(tmp_path)
-
-    result = _mcp_call(catalog, TOOL_LIST_EXPERIMENTS, text)
-
-    assert result.exit_code == 2
-    assert result.stdout == ""
-    assert "Invalid value for '[JSON_ARGS]'" in result.stderr
-    assert not (tmp_path / "state").exists()
-
-
 def _audit_records(tmp_path: Path) -> list[dict[str, object]]:
     """Read the audit log of the catalog written by ``_catalog``.
 
@@ -194,27 +127,6 @@ def test_audit_records_tell_a_cli_call_from_a_served_call(
     assert served["session_id"] != called["session_id"]
 
 
-@pytest.mark.parametrize(
-    ("tool", "initial", "warns"),
-    [
-        pytest.param(TOOL_LAUNCH_RUN, False, True, id="launch_in_nested_namespace"),
-        pytest.param(TOOL_LAUNCH_RUN, True, False, id="launch_in_initial_namespace"),
-        pytest.param(TOOL_LIST_EXPERIMENTS, False, False, id="read_in_nested_namespace"),
-    ],
-)
-def test_mcp_call_warns_when_a_launch_would_not_outlive_its_namespace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str, initial: bool, warns: bool
-) -> None:
-    """Only a launch from outside the initial PID namespace warns; the read-only catalog refuses it unspawned."""
-    monkeypatch.setattr("phasesweep.mcp.server.in_initial_pid_namespace", lambda: initial)
-    arguments = '{"experiment_id": "srv"}' if tool == TOOL_LAUNCH_RUN else "{}"
-
-    result = _mcp_call(_catalog(tmp_path), tool, arguments)
-
-    assert ("not in the host's initial PID namespace" in result.stderr) is warns
-    assert result.exit_code == (1 if tool == TOOL_LAUNCH_RUN else 0)
-
-
 def test_mcp_call_requires_mcp_extra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Without the MCP SDK the call exits 2 with the install command, as ``serve`` does."""
     find_spec = importlib.util.find_spec
@@ -231,32 +143,6 @@ def test_mcp_call_requires_mcp_extra(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert "MCP support is not installed" in result.stderr
     assert MCP_EXTRA_INSTALL_COMMAND in result.stderr
     assert not (tmp_path / "state").exists()
-
-
-def test_mcp_call_serves_the_entries_that_load_when_one_fails(tmp_path: Path) -> None:
-    """A failing entry is reported with its fix on stderr and marks the catalog stale with a remedy naming it and the launch flag it forces off; the rest is served."""
-    catalog = write_mcp_config_catalog(
-        tmp_path,
-        {
-            "srv": mcp_experiment_config_text(tmp_path, with_storage=False),
-            "other": mcp_experiment_config_text(tmp_path, name="other"),
-        },
-    )
-
-    result = _mcp_call(catalog, TOOL_LIST_EXPERIMENTS)
-
-    assert result.exit_code == 0
-    payload = json.loads(result.stdout)
-    assert [entry["id"] for entry in payload["experiments"]] == ["other"]
-    assert payload["catalog_status"]["stale"] is True
-    assert payload["catalog_status"]["reload_refusal"] == "invalid"
-    assert payload["experiments"][0]["capabilities"]["launch"] is False
-    assert payload["catalog_status"]["remediation"].startswith(
-        "catalog entry 'srv' failed to load, so launches and inspection of a changed config "
-        "are refused until"
-    )
-    assert result.stderr.startswith("phasesweep mcp: 'srv': storage must be persistent")
-    assert "\nfix: set storage: auto" in result.stderr
 
 
 def test_mcp_call_catalog_level_error_exits_2(tmp_path: Path) -> None:

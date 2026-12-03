@@ -503,19 +503,14 @@ def _load_catalog_entries(
     catalog: _Catalog,
     base: Path,
     *,
-    collect_errors: bool,
     check_trainers: bool = False,
 ) -> tuple[dict[str, RegisteredExperiment], tuple[CatalogCheckEntry, ...]]:
-    """Validate catalog entries under the check or startup error policy.
+    """Load entries and collect individual verdicts.
 
     :param _Catalog catalog: Parsed catalog whose entries should be loaded.
     :param Path base: Catalog directory used to resolve relative paths.
-    :param bool collect_errors: Collect one verdict per entry when true; raise
-        the first :class:`CatalogError` when false.
     :param bool check_trainers: Check launch-enabled trainer paths for the operator's preflight.
-    :return tuple: Successfully loaded entries keyed by id and any collected
-        check verdicts, in catalog order.
-    :raises CatalogError: The first entry error when ``collect_errors`` is false.
+    :return tuple: Loaded entries keyed by id and each entry's verdict in catalog order.
     """
     items: dict[str, RegisteredExperiment] = {}
     verdicts: list[CatalogCheckEntry] = []
@@ -550,8 +545,6 @@ def _load_catalog_entries(
                         f"{entry.id!r}: {exc}", suggestion=operator_step(exc)
                     ) from exc
         except CatalogError as exc:
-            if not collect_errors:
-                raise
             verdicts.append(
                 CatalogCheckEntry(
                     entry.id,
@@ -563,8 +556,7 @@ def _load_catalog_entries(
             continue
 
         items[entry.id] = registered
-        if collect_errors:
-            verdicts.append(CatalogCheckEntry(entry.id, actions=actions, trainer_cwd=trainer_cwd))
+        verdicts.append(CatalogCheckEntry(entry.id, actions=actions, trainer_cwd=trainer_cwd))
     return items, tuple(verdicts)
 
 
@@ -579,46 +571,24 @@ def check_catalog(catalog_path: Path) -> CatalogCheckReport:
     """
     require_supported_mcp_host()
     catalog, base, _catalog_sha256 = _parse_catalog(catalog_path)
-    _, verdicts = _load_catalog_entries(catalog, base, collect_errors=True, check_trainers=True)
+    _, verdicts = _load_catalog_entries(catalog, base, check_trainers=True)
     report = CatalogCheckReport(entries=verdicts)
     if report.ok:
         _prepare_state_dir(base, catalog.state_dir, check_runs=True)
     return report
 
 
+@dataclass(frozen=True, eq=False)
 class Registry:
-    """Immutable id -> RegisteredExperiment map with the failed entries, state dir and source catalog."""
+    """Loaded catalog, including failures retained for retry and cancellation."""
 
-    def __init__(
-        self,
-        state_dir: Path,
-        items: dict[str, RegisteredExperiment],
-        max_concurrent_runs: int,
-        *,
-        catalog_path: Path,
-        catalog_sha256: str,
-        failures: tuple[CatalogCheckEntry, ...],
-        cancellable_failed_ids: frozenset[str],
-    ) -> None:
-        """Create an immutable registry from already validated entries.
-
-        :param Path state_dir: Directory used for MCP run handles and operator logs.
-        :param dict[str, RegisteredExperiment] items: Validated catalog entries keyed by id.
-        :param int max_concurrent_runs: Maximum live sweeps allowed across all entries.
-        :param Path catalog_path: Absolute catalog file the entries were loaded from.
-        :param str catalog_sha256: SHA-256 of the catalog bytes the entries were loaded from.
-        :param tuple[CatalogCheckEntry, ...] failures: Verdicts of the entries that failed to
-            load, none of whose ids are in ``items``.
-        :param frozenset[str] cancellable_failed_ids: Ids in ``failures`` whose every catalog
-            entry, including one that loaded before its duplicate failed, grants cancellation.
-        """
-        self.state_dir = state_dir
-        self.max_concurrent_runs = max_concurrent_runs
-        self.catalog_path = catalog_path
-        self.catalog_sha256 = catalog_sha256
-        self.failures = failures
-        self._cancellable_failed_ids = cancellable_failed_ids
-        self._items = items
+    state_dir: Path
+    max_concurrent_runs: int
+    catalog_path: Path
+    catalog_sha256: str
+    failures: tuple[CatalogCheckEntry, ...]
+    _cancellable_failed_ids: frozenset[str]
+    _items: dict[str, RegisteredExperiment]
 
     def __len__(self) -> int:
         """Count the registered experiments.
@@ -640,7 +610,6 @@ class Registry:
         catalog_path: Path,
         *,
         bound_state_dir: Path | None = None,
-        collect_errors: bool = False,
     ) -> Registry:
         """Load validated experiments with persistent local journal storage.
 
@@ -651,15 +620,11 @@ class Registry:
         :param Path catalog_path: Path to the operator-authored catalog YAML.
         :param Path | None bound_state_dir: State directory a running server is bound
             to, or ``None`` at startup, which provisions the catalog's own.
-        :param bool collect_errors: Keep an entry that fails validation in ``failures``
-            and load the others, instead of raising the first entry error.
-        :return Registry: Immutable registry of validated catalog entries.
+        :return Registry: Validated catalog entries and any individual failures.
         :raises StateDirChangedError: If ``bound_state_dir`` is given and the catalog
             resolves ``state_dir`` to another directory.
         :raises CatalogError: If the host is not a supported Linux or macOS MCP host, the
-            catalog cannot be parsed, the state directory cannot be prepared, or, unless
-            ``collect_errors``, an id is duplicated, an entry fails validation, or two
-            entries claim one engine namespace.
+            catalog cannot be parsed, or the state directory cannot be prepared.
         """
         require_supported_mcp_host()
         catalog, base, catalog_sha256 = _parse_catalog(catalog_path)
@@ -671,32 +636,26 @@ class Registry:
                     f"server keeps its runs in {bound_state_dir}; restart the MCP server to "
                     "serve the new state_dir"
                 )
-        items, verdicts = _load_catalog_entries(catalog, base, collect_errors=collect_errors)
+        items, verdicts = _load_catalog_entries(catalog, base)
         failures = tuple(verdict for verdict in verdicts if not verdict.ok)
         failed_ids = {failure.experiment_id for failure in failures}
         for experiment_id in failed_ids:
             # A repeated id fails its second entry; the id is then served by neither.
             items.pop(experiment_id, None)
         # The entry that loaded before its duplicate failed still counts, so its revocation holds.
-        cancellable_failed_ids = frozenset(
-            experiment_id
-            for experiment_id in failed_ids
-            if all(
-                "cancel" in verdict.actions
-                for verdict in verdicts
-                if verdict.experiment_id == experiment_id
-            )
-        )
+        deny_cancel = {
+            verdict.experiment_id for verdict in verdicts if "cancel" not in verdict.actions
+        }
         if bound_state_dir is None:
             state_dir = _prepare_state_dir(base, catalog.state_dir)
         return cls(
             state_dir=state_dir,
-            items=items,
+            _items=items,
             max_concurrent_runs=catalog.max_concurrent_runs,
             catalog_path=catalog_path.absolute(),
             catalog_sha256=catalog_sha256,
             failures=failures,
-            cancellable_failed_ids=cancellable_failed_ids,
+            _cancellable_failed_ids=frozenset(failed_ids - deny_cancel),
         )
 
     def unchanged_on_disk(self) -> bool:

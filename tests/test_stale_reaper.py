@@ -770,9 +770,11 @@ def test_registry_terminal_cleanup_requires_matching_attempt_identity(
     if identity_change is None:
         assert study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [0]
         assert report.recovered_attempt_ids == {"old-attempt"}
-        assert _recover_study_trials(
-            study, experiment, experiment.phases[0].name, confirm=False
-        ) == (0, 0)
+        inspection = _PreflightCleanupReport()
+        _recover_study_trials(
+            study, experiment, experiment.phases[0].name, confirm=False, report=inspection
+        )
+        assert inspection.cleanup_recovered_trials == inspection.reaped_running_trials == 0
     else:
         assert CLEANUP_RECOVERED_TRIALS_ATTR not in study.user_attrs
         assert report.recovered_attempt_ids == set()

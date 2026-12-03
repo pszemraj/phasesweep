@@ -124,7 +124,7 @@ def _recover_study_trials(
     confirm: bool,
     report: _PreflightCleanupReport | None = None,
     recovered_attempts: dict[str, _AttemptRecord] | None = None,
-) -> tuple[int, int]:
+) -> None:
     """Confirm cleanup of a study's cleanup-uncertain terminal trials and settle its stale RUNNING ones.
 
     :param optuna.Study study: Study being recovered.
@@ -139,8 +139,6 @@ def _recover_study_trials(
         attempt identity or process cleanup could not be proven safe.
     :raises StudyStorageUnavailableError: Cleanup succeeded but a settlement could not be
         recorded.
-    :return tuple[int, int]: Terminal trials confirmed clean and RUNNING trials settled, or
-        found when inspecting.
     """
     report = report or _PreflightCleanupReport()
     try:
@@ -151,7 +149,6 @@ def _recover_study_trials(
             f"Could not inspect study {study.study_name!r} for stale trials.",
             action=OperatorAction.RESTORE_LEDGER,
         ) from exc
-    confirmed = reaped = 0
     for trial in trials:
         terminal = trial.number in uncertain
         if not terminal and trial.state != _RUNNING:
@@ -208,10 +205,9 @@ def _recover_study_trials(
         if recovered_attempts is not None and record is not None:
             recovered_attempts[record.attempt_id] = record
         if terminal:
-            confirmed += 1
+            report.cleanup_recovered_trials += 1
         else:
-            reaped += 1
-    return confirmed, reaped
+            report.reaped_running_trials += 1
 
 
 def _previously_recovered_attempt_locations(

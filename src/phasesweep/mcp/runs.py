@@ -12,13 +12,21 @@ import os
 import stat
 import time
 from collections.abc import Iterator, Mapping
-from dataclasses import MISSING, asdict, dataclass, fields
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import IO, Annotated, Literal, NotRequired, TypeAlias, TypeGuard
 from uuid import UUID, uuid4
 
-from pydantic import Field, StrictBool, TypeAdapter, ValidationError
+from pydantic import (
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    StrictStr,
+    TypeAdapter,
+    ValidationError,
+)
 from typing_extensions import TypedDict
 
 from phasesweep.config.common import SAFE_NAME_PATTERN, is_sha256_hex
@@ -41,7 +49,6 @@ from phasesweep.runtime.files import (
 )
 from phasesweep.runtime.json import (
     RecordFormatError,
-    json_list,
     strict_json_loads,
     versioned_object,
 )
@@ -266,32 +273,36 @@ class RunObservation:
     #: Only agent-facing reports use this guess, to ask for operator recovery;
     #: it never changes ``state``, drives a write or signal, or authorizes recovery.
     runner_heartbeat_stale: bool
+    #: Whether an absent or pending terminal record still has a possibly live runner.
+    runner_awaiting_terminal_status: bool
 
 
 @dataclass(frozen=True)
 class RunHandle:
     """Immutable, on-disk identity of one detached sweep."""
 
-    run_id: str
-    experiment_id: str
-    config_sha256: str
+    __pydantic_config__ = ConfigDict(extra="forbid")
+
+    run_id: StrictStr
+    experiment_id: StrictStr
+    config_sha256: StrictStr
     # Absolute path of the cataloged config file. The run's config snapshot
     # lives in the state directory, so its relative paths resolve against this
     # file's directory, never the snapshot's own location, and the recorded
     # trainer code revision leaves this file out.
-    config_path: str
-    pid: int | None
-    pgid: int | None
+    config_path: StrictStr
+    pid: StrictInt | None
+    pgid: StrictInt | None
     # Native process start time; None only before spawn.
-    pid_starttime: int | None
-    started_at: str  # ISO-8601 UTC
-    visible_params_at_launch: Literal["none", "all"] | list[str]
+    pid_starttime: StrictInt | None
+    started_at: StrictStr  # ISO-8601 UTC
+    visible_params_at_launch: Literal["none", "all"] | list[StrictStr]
     launch_state: RunLaunchState = "spawned"
-    allow_cancel: bool = False
+    allow_cancel: StrictBool = False
     # Boot that numbered the PID; None only before spawn.
-    boot_id: str | None = None
+    boot_id: StrictStr | None = None
     # Platform PID-space identity; None only before spawn.
-    pid_namespace: str | None = None
+    pid_namespace: StrictStr | None = None
 
     @property
     def process_identity(self) -> ProcessIdentity:
@@ -305,10 +316,7 @@ class RunHandle:
         )
 
 
-_RUN_HANDLE_KEYS = frozenset(item.name for item in fields(RunHandle))
-_RUN_HANDLE_REQUIRED_KEYS = frozenset(
-    item.name for item in fields(RunHandle) if item.default is MISSING
-)
+_RUN_HANDLE_ADAPTER: TypeAdapter[RunHandle] = TypeAdapter(RunHandle)
 
 
 @dataclass
@@ -877,69 +885,37 @@ class RunStore:
         :param str expected_run_id: Run id implied by the filename.
         :return RunHandle | None: Normalized handle, or ``None`` when validation fails.
         """
-        if not _is_run_id(expected_run_id):
+        if not _is_run_id(expected_run_id) or (payload := _read_json_object(path)) is None:
             return None
-        payload = _read_json_object(path)
-        # The keys name every field without a default and nothing else.
-        if payload is None or not _RUN_HANDLE_REQUIRED_KEYS <= payload.keys() <= _RUN_HANDLE_KEYS:
+        try:
+            handle = _RUN_HANDLE_ADAPTER.validate_python(payload)
+        except ValidationError:
             return None
-        experiment_id, config_sha256 = payload["experiment_id"], payload["config_sha256"]
-        config_path, started_at = payload["config_path"], payload["started_at"]
-        allow_cancel = payload.get("allow_cancel", False)
-        if payload["run_id"] != expected_run_id:
-            return None
-        if not isinstance(experiment_id, str) or not SAFE_NAME_PATTERN.fullmatch(experiment_id):
-            return None
-        if (
-            not is_sha256_hex(config_sha256)
-            or not isinstance(config_path, str)
-            or "\0" in config_path
-            or not Path(config_path).is_absolute()
+        if handle.run_id != expected_run_id or not SAFE_NAME_PATTERN.fullmatch(
+            handle.experiment_id
         ):
             return None
-        if type(allow_cancel) is not bool:
+        if (
+            not is_sha256_hex(handle.config_sha256)
+            or "\0" in handle.config_path
+            or not Path(handle.config_path).is_absolute()
+            or parse_utc_iso(handle.started_at) is None
+        ):
             return None
-        raw_visible = payload["visible_params_at_launch"]
-        visible_params: Literal["none", "all"] | list[str]
-        if raw_visible == "none" or raw_visible == "all":
-            visible_params = "none" if raw_visible == "none" else "all"
-        else:
-            keys = json_list(raw_visible, str)
-            if keys is None or not all(key and key == key.strip() for key in keys):
-                return None
-            if len(set(keys)) != len(keys):
-                return None
-            visible_params = keys
-        raw_state = payload.get("launch_state", "spawned")
-        if raw_state != "launching" and raw_state != "spawned":
+        visible = handle.visible_params_at_launch
+        if isinstance(visible, list) and (
+            len(visible) != len(set(visible))
+            or any(not key or key != key.strip() for key in visible)
+        ):
             return None
-        launch_state: RunLaunchState = "launching" if raw_state == "launching" else "spawned"
-        if not isinstance(started_at, str) or parse_utc_iso(started_at) is None:
-            return None
-        identity = _recorded_process_identity(payload)
-        if identity is None:
+        identity = asdict(handle.process_identity)
+        if _recorded_process_identity(identity) is None:
             return None
         # A launching handle has no process identity yet; a spawned one has all of it.
-        recorded = asdict(identity).values()
-        if launch_state == "launching" and any(value is not None for value in recorded):
+        present = sum(value is not None for value in identity.values())
+        if present != (0 if handle.launch_state == "launching" else len(identity)):
             return None
-        if launch_state == "spawned" and any(value is None for value in recorded):
-            return None
-        return RunHandle(
-            run_id=expected_run_id,
-            experiment_id=experiment_id,
-            config_sha256=config_sha256,
-            config_path=config_path,
-            pid=identity.pid,
-            pgid=identity.pgid,
-            pid_starttime=identity.pid_starttime,
-            started_at=started_at,
-            visible_params_at_launch=visible_params,
-            launch_state=launch_state,
-            allow_cancel=allow_cancel,
-            boot_id=identity.boot_id,
-            pid_namespace=identity.pid_namespace,
-        )
+        return handle
 
     def observe(self, handle: RunHandle, *, view: RunnerView | None = None) -> RunObservation:
         """Read and classify one run without mutating its persisted evidence.
@@ -959,21 +935,22 @@ class RunStore:
         status = self._read_status(handle)
         gone = view.visibility == "gone"
         runner_alive = False
-        if (status is None or status.get("result_snapshot_state") == "pending") and (
-            handle.launch_state == "spawned" and not gone
-        ):
-            runner_alive = self.runner_may_be_alive(handle, view=view)
+        if status is None or status.get("result_snapshot_state") == "pending":
+            runner_alive = (
+                handle.launch_state == "spawned"
+                and not gone
+                and self.runner_may_be_alive(handle, view=view)
+            )
             if not runner_alive:
-                # The runner can publish its terminal status while the probe observes
-                # its exit. Pending and absent status must both be checked again.
+                # The runner may finish its terminal write while the probe observes its exit.
                 latest_status = self._read_status(handle)
                 if latest_status is not None:
                     status = latest_status
         cleanup_confirmed = None if status is None else status["cleanup_confirmed"]
         marker_reserves = (
-            self.cleanup_uncertain(handle)
-            and cleanup_confirmed is not True
+            cleanup_confirmed is not True
             and not (gone and cleanup_confirmed is not False)
+            and self.cleanup_uncertain(handle)
         )
         needs_recovery_evidence = cleanup_confirmed is False or (
             status is None and handle.launch_state == "spawned" and not runner_alive and not gone
@@ -993,7 +970,7 @@ class RunStore:
             and view.visibility in {"observable", "absent"}
             and not runner_alive
         )
-        if (not gone and marker_reserves) or (terminal_cleanup_uncertain and not gone):
+        if cleanup_recovery and not gone:
             state: RunState = "running"
         elif status is not None:
             if status.get("result_snapshot_state") == "pending":
@@ -1024,6 +1001,7 @@ class RunStore:
             snapshot_recovery,
             status,
             heartbeat_stale,
+            runner_alive,
         )
 
     def recorded_terminal_status(self, handle: RunHandle) -> dict[str, object] | None:
@@ -1043,13 +1021,23 @@ class RunStore:
         :param RunHandle handle: Run handle whose cleanup is uncertain.
         :param Mapping[str, object] | None failure: Operator failure retained for readers that cannot inspect the runner.
         """
+        marker = (
+            self._read_cleanup_marker(handle)
+            if handle.launch_state == "launching" or failure is None
+            else None
+        )
+        identity = (
+            marker[0]
+            if marker is not None and handle.launch_state == "launching"
+            else handle.process_identity
+        )
         payload = {
             "schema_version": CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
             "run_id": handle.run_id,
             "config_sha256": handle.config_sha256,
-            **asdict(self.cleanup_identity(handle)),
+            **asdict(identity),
             "cleanup_confirmed": False,
-            "failure": dict(failure) if failure is not None else self.cleanup_failure(handle),
+            "failure": dict(failure) if failure is not None else marker[1] if marker else None,
         }
         private_atomic_write_text(
             self.cleanup_uncertain_path(handle.run_id),
@@ -1087,9 +1075,10 @@ class RunStore:
         :return ProcessIdentity: The marker's identity for a launching handle with a valid
             marker, otherwise the handle's.
         """
-        marker = self._read_cleanup_marker(handle)
-        if handle.launch_state == "launching" and marker is not None:
-            return marker[0]
+        if handle.launch_state == "launching":
+            marker = self._read_cleanup_marker(handle)
+            if marker is not None:
+                return marker[0]
         return handle.process_identity
 
     def runner_view(self, handle: RunHandle) -> RunnerView:
@@ -1129,14 +1118,14 @@ class RunStore:
         :return RunHandle | None: Newest persisted handle, or ``None`` when the
             experiment has no recorded MCP runs.
         """
-        matching = [
-            handle for handle in self.launch_inventory()[0] if handle.experiment_id == experiment_id
-        ]
-        if not matching:
-            return None
         return max(
-            matching,
+            (
+                handle
+                for handle in self.launch_inventory()[0]
+                if handle.experiment_id == experiment_id
+            ),
             key=lambda handle: (datetime.fromisoformat(handle.started_at), handle.run_id),
+            default=None,
         )
 
     def cleanup_recovered_attempt_evidence(

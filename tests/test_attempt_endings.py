@@ -420,7 +420,7 @@ def test_a_reboot_leaves_its_launching_attempt_interrupted(tmp_path: Path) -> No
             boot_id="previous-boot",
         )
 
-        assert _recover_study_trials(stale.study, experiment, "p", confirm=True) == (0, 1)
+        _recover_study_trials(stale.study, experiment, "p", confirm=True)
 
         assert holder.poll() is None
     finally:

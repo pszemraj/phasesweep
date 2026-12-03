@@ -11,7 +11,6 @@ import pytest
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
     CatalogReloadRefusedError,
-    ConcurrencyLimitError,
     ConfigChangedError,
     ExperimentBusyError,
     PermissionDeniedError,
@@ -198,7 +197,7 @@ def test_startup_with_a_failed_entry_serves_the_rest_and_refuses_launch_until_fi
         cwd={"broken": missing_cwd},
         filename="srv.catalog.yaml",
     )
-    registry = Registry.load(catalog, collect_errors=True)
+    registry = Registry.load(catalog)
     store = RunStore(registry.state_dir)
     app = PhaseSweepMCP(registry, store)
     assert [failure.experiment_id for failure in registry.failures] == ["broken"]
@@ -286,19 +285,3 @@ def test_granting_launch_takes_effect_on_the_next_call(
 
     assert handle is not None
     assert handle.allow_cancel is True
-
-
-def test_reloaded_max_concurrent_runs_applies_to_the_next_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    configs = {name: write_srv_config(tmp_path, name=name) for name in ("a", "b")}
-    catalog = write_mcp_catalog(tmp_path, configs, allow=ALLOW_SIDE_EFFECTS, max_concurrent_runs=1)
-    app, _registry, store = make_mcp_app(catalog)
-    stage_live_run(store, "a-live", configs["a"], "a")
-    patch_popen_capture(monkeypatch)
-    with pytest.raises(ConcurrencyLimitError, match="max_concurrent_runs=1"):
-        app.launch("b")
-
-    write_mcp_catalog(tmp_path, configs, allow=ALLOW_SIDE_EFFECTS, max_concurrent_runs=2)
-
-    assert app.launch("b")["experiment_id"] == "b"

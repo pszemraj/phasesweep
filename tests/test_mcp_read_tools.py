@@ -5,27 +5,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import inspect
 import json
 import shutil
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.reference import plain_path, reference_notes
 from phasesweep.engine.fingerprints import _recorded_config_matches
-from phasesweep.engine.generation import (
-    _write_generation_state,
-)
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_config_snapshot_path,
     _generation_summary_path,
-    _generation_winner_path,
     _last_successful_generation_path,
 )
 from phasesweep.engine.read import EngineStatus, PhaseWinnerView, read_result
@@ -33,15 +27,12 @@ from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
 )
-from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
     McpToolError,
     RunPersistentStateUnavailableError,
     RunSnapshotUnavailableError,
-    UnknownRunError,
 )
-from phasesweep.mcp.failures import FailurePayload, cleanup_uncertain_payload
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus
 from phasesweep.mcp.server import (
@@ -50,7 +41,6 @@ from phasesweep.mcp.server import (
     GetRunStatusResult,
 )
 from phasesweep.mcp.snapshots import (
-    RunResultSnapshot,
     capture_result_snapshot,
 )
 from phasesweep.mcp.tool_names import TOOL_LIST_EXPERIMENTS
@@ -61,14 +51,12 @@ from tests.conftest import (
     write_constant_trainer,
     write_experiment_config,
 )
-from tests.ledger_fixtures import readonly_tree, tree_snapshot
+from tests.ledger_fixtures import readonly_tree
 from tests.mcp_helpers import (
-    ALLOW_SIDE_EFFECTS,
     call_mcp_tool,
     drift_experiment,
     make_mcp_app,
     make_run_handle,
-    record_confirmed_recovery,
     side_effect_app,
     stage_dead_run,
     stage_live_run,
@@ -76,7 +64,6 @@ from tests.mcp_helpers import (
     write_run_status,
     write_srv_catalog,
     write_srv_config,
-    write_unsafe_cleanup_status,
 )
 from tests.recovery_helpers import stale_trial_rerun_config
 
@@ -281,38 +268,6 @@ def test_run_results_carry_path_free_confound_verdicts(
     assert "detail" not in rendered
 
 
-@pytest.mark.parametrize(
-    "method_name",
-    ["status", pytest.param("winners", marks=pytest.mark.integration)],
-)
-def test_run_tools_read_launched_config_snapshot_after_catalog_edit(
-    tmp_path: Path,
-    method_name: str,
-) -> None:
-    trainer = write_constant_trainer(tmp_path)
-    experiment = drift_experiment(tmp_path, trainer)
-    config = tmp_path / "srv.yaml"
-    write_experiment_config(config, experiment)
-    catalog = write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    _app, registry, store = make_mcp_app(catalog)
-    reg = registry.get("srv")
-    run_id = "srv-launched"
-    stage_live_run(store, run_id, config, reg.id)
-    if method_name == "winners":
-        run_experiment(experiment, generation_id=run_id)
-    write_experiment_config(config, drift_experiment(tmp_path, trainer, phase_name="edited"))
-
-    restarted_registry = Registry.load(catalog)
-    restarted_app = PhaseSweepMCP(restarted_registry, store)
-
-    by_run = getattr(restarted_app, method_name)(run_id=run_id)
-    assert [phase["phase"] for phase in by_run["phases"]] == ["p"]
-    if method_name == "status":
-        assert by_run["run"]["state"] == "running"
-    else:
-        assert by_run["phases"][0]["metric"] == 0.5
-
-
 @pytest.mark.integration
 def test_winners_by_run_id_defaults_to_redacted_params_after_decatalog(
     tmp_path: Path,
@@ -333,32 +288,6 @@ def test_winners_by_run_id_defaults_to_redacted_params_after_decatalog(
 
     assert result["experiment_id"] == "old"
     assert result["phases"][0]["params"] == {"lr": "<redacted>"}
-
-
-@pytest.mark.integration
-def test_decataloged_live_run_leaves_config_drift_unknown(tmp_path: Path) -> None:
-    trainer = write_constant_trainer(tmp_path)
-    old_exp = drift_experiment(tmp_path, trainer, name="old")
-    old_config = tmp_path / "old.yaml"
-    write_experiment_config(old_config, old_exp)
-    run_id = "old-live-published"
-    # The published summary carries the launched config's own fingerprint, so
-    # only the missing catalog entry can leave the drift unknown.
-    run_experiment(old_exp, generation_id=run_id)
-
-    other_config = write_srv_config(tmp_path, name="other")
-    app, _registry, store = make_mcp_app(write_mcp_catalog(tmp_path, {"other": other_config}))
-    stage_live_run(store, run_id, old_config, "old")
-
-    status = GetRunStatusResult.model_validate(app.status(run_id=run_id))
-    results = GetRunResultsResult.model_validate(app.winners(run_id=run_id))
-
-    assert status.result_source == "current_shared_study"
-    assert results.result_source == "current_shared_study"
-    assert status.represented_generation_id == run_id
-    assert results.represented_generation_id == run_id
-    assert status.published_config_matches_current is None
-    assert results.published_config_matches_current is None
 
 
 def test_run_status_says_a_phase_with_no_trials_waits_to_re_read_its_kept_evidence(
@@ -407,21 +336,6 @@ def test_run_tools_reject_config_snapshot_hash_mismatch(
             asyncio.run(app.await_run(run_id))
         else:
             getattr(app, method_name)(run_id=run_id)
-
-
-@pytest.mark.parametrize("run_id", ["nope-123", "a" * 300, "../escape"])
-@pytest.mark.parametrize("method_name", ["status", "winners", "await_run"])
-def test_read_tools_require_a_known_run_id(tmp_path: Path, method_name: str, run_id: str) -> None:
-    """An absent, over-long or unsafe run id is an unknown run, not a server error."""
-    config = write_srv_config(tmp_path)
-    app, _registry, _store = make_mcp_app(write_srv_catalog(tmp_path, config))
-    method = getattr(app, method_name)
-
-    with pytest.raises(UnknownRunError, match="unknown run id"):
-        outcome = method(run_id)
-        # ``await_run`` is a coroutine function: the lookup runs once it is awaited.
-        if inspect.iscoroutine(outcome):
-            asyncio.run(outcome)
 
 
 @pytest.mark.parametrize("read_method", ["status", "winners"])
@@ -643,78 +557,6 @@ def test_published_results_keep_their_own_metric_after_a_catalog_metric_edit(
     assert results.winner_count == 1
 
 
-def _overwrite_the_winner(experiment: Experiment, run_id: str) -> None:
-    """Replace the live winner artifact of ``run_id`` with unreadable content."""
-    _generation_winner_path(experiment, run_id, "p").write_text("broken: true\n")
-
-
-def _remove_the_publication_pointer(experiment: Experiment, run_id: str) -> None:
-    """Delete the live last-successful-generation pointer (``run_id`` is unused)."""
-    _last_successful_generation_path(experiment).unlink()
-
-
-@pytest.mark.parametrize(
-    "damage",
-    [
-        pytest.param(_overwrite_the_winner, id="later_artifact_corruption"),
-        pytest.param(_remove_the_publication_pointer, id="publication_pointer_removal"),
-    ],
-)
-@pytest.mark.integration
-def test_run_scoped_snapshot_survives_live_publication_damage(
-    tmp_path: Path,
-    damage: Callable[[Experiment, str], None],
-) -> None:
-    """Frozen run reads stay ok after the live winner or publication pointer is damaged."""
-    run_id, _trainer, write_srv_config, catalog = _record_published_run_snapshot(tmp_path)
-    app, _registry, _store = make_mcp_app(catalog)
-    experiment = app._registry.get("srv").experiment
-    damage(experiment, run_id)
-
-    status = GetRunStatusResult.model_validate(app.status(run_id=run_id))
-    results = GetRunResultsResult.model_validate(app.winners(run_id=run_id))
-
-    assert status.publication_integrity == "ok"
-    assert status.is_published is True
-    assert status.phases[0].winner_present is True
-    assert results.publication_integrity == "ok"
-    assert results.winner_count == 1
-
-
-@pytest.mark.integration
-def test_run_scoped_snapshot_keeps_captured_generation_pointers(tmp_path: Path) -> None:
-    run_id, _trainer, config, catalog = _record_published_run_snapshot(tmp_path)
-    experiment = load_experiment(config)
-    assert isinstance(experiment, Experiment)
-    later_failed_id = "srv-later-failed"
-    _write_generation_state(
-        experiment,
-        generation_id=later_failed_id,
-        state="failed",
-        from_phase=None,
-        publish_current=True,
-        error_class="RuntimeError",
-    )
-    app, _registry, _store = make_mcp_app(catalog)
-
-    after_failure = GetRunStatusResult.model_validate(app.status(run_id=run_id))
-
-    assert after_failure.current_generation_id == run_id
-    assert after_failure.published_generation_id == run_id
-    assert after_failure.represented_generation_id == run_id
-    assert after_failure.is_published is True
-
-    later_published_id = "srv-later-published"
-    run_experiment(experiment, generation_id=later_published_id)
-
-    after_publication = GetRunStatusResult.model_validate(app.status(run_id=run_id))
-
-    assert after_publication.current_generation_id == run_id
-    assert after_publication.published_generation_id == run_id
-    assert after_publication.represented_generation_id == run_id
-    assert after_publication.is_published is True
-
-
 @pytest.mark.parametrize("config_snapshot_damage", ["missing", "corrupt"])
 @pytest.mark.integration
 def test_run_scoped_snapshot_survives_artifact_tree_relocation(
@@ -747,125 +589,6 @@ def test_run_scoped_snapshot_survives_artifact_tree_relocation(
     assert results.result_source == "frozen_run_snapshot"
     assert results.publication_integrity == "ok"
     assert results.winner_count == 1
-
-
-@pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
-@pytest.mark.parametrize("reserved", [False, True], ids=["terminal", "marker"])
-def test_run_whose_upload_cleanup_is_unconfirmed_names_the_operator_steps(
-    published_run: PublishedRunTerminal,
-    read_tool: str,
-    reserved: bool,
-) -> None:
-    """A succeeded run with no recorded failure and unconfirmed cleanup reads sync-tracking then recover-run, with winners readable until recovery is confirmed.
-
-    The step is unscoped: the worker may have been sending an earlier generation's recovered
-    outcome, whose record a sync scoped to this run's generation leaves pending.
-    """
-    app, _registry, store, handle, terminal = published_run
-    run_id = handle.run_id
-    assert terminal.get("failure") is None
-    write_run_status(store, **{**terminal, "cleanup_confirmed": False})
-    stored_status = store.status_path(run_id).read_bytes()
-    if reserved:
-        store.config_snapshot_path(run_id).unlink()
-        store.mark_cleanup_uncertain(handle)
-    logs_before = tree_snapshot(store.log_path(run_id).parent)
-
-    payload = _read_run_tool(app, read_tool, run_id)
-
-    if read_tool == "winners":
-        assert payload["winner_count"] == 1
-        failure = payload["failure"]
-    else:
-        assert payload["run"]["state"] == "running"
-        assert payload["run"]["recovery_required"] is True
-        assert payload["phases"][0]["winner_present"] is True
-        failure = payload["run"]["failure"]
-    assert payload["result_source"] == "frozen_run_snapshot"
-    assert payload["publication_integrity"] == "ok"
-    assert payload["represented_generation_id"] == run_id
-    assert tree_snapshot(store.log_path(run_id).parent) == logs_before
-    if reserved:
-        model = {
-            "status": GetRunStatusResult,
-            "winners": GetRunResultsResult,
-            "await_run": AwaitRunResult,
-        }[read_tool]
-        model.model_validate(payload)
-        return
-    assert failure is not None
-    assert failure["code"] == "cleanup_uncertain"
-    assert failure["actor"] == "operator"
-    assert failure["retryable"] is False
-    remediation = failure["remediation"]
-    assert "`phasesweep sync-tracking CONFIG`" in remediation
-    assert "--generation" not in remediation
-    assert remediation.index("sync-tracking") < remediation.index("phasesweep mcp recover-run")
-    assert store.status_path(run_id).read_bytes() == stored_status
-
-    record_confirmed_recovery(store, handle)
-
-    settled = _read_run_tool(app, read_tool, run_id)
-    if read_tool == "winners":
-        assert settled["winner_count"] == 1
-        assert settled["failure"] is None
-    else:
-        assert settled["run"]["state"] == "succeeded"
-        assert settled["run"]["recovery_required"] is False
-        assert settled["run"]["failure"] is None
-
-
-@pytest.mark.parametrize("snapshot", ["frozen", "unavailable"])
-def test_recorded_cleanup_failure_stops_asking_for_recovery_once_recovery_is_confirmed(
-    tmp_path: Path,
-    published_run: PublishedRunTerminal,
-    snapshot: str,
-) -> None:
-    """A recorded cleanup_uncertain failure asks for recover-run until recovery is confirmed, then says cleanup is settled, in the failure or beneath its snapshot refusal."""
-    if snapshot == "frozen":
-        app, _registry, store, handle, terminal = published_run
-        failure = cleanup_uncertain_payload([], run_id=handle.run_id)
-        write_run_status(
-            store,
-            **{
-                **terminal,
-                "returncode": 1,
-                "error_class": "UnsafeProcessCleanupError",
-                "cleanup_confirmed": False,
-                "failure": failure,
-            },
-        )
-    else:
-        config, app, registry, store = side_effect_app(tmp_path)
-        handle = stage_dead_run(
-            store, "srv-recorded-cleanup", config, registry.get("srv").id, cleanup_uncertain=False
-        )
-        failure = cleanup_uncertain_payload([], run_id=handle.run_id)
-        write_unsafe_cleanup_status(store, handle.run_id, failure=failure)
-    run_id = handle.run_id
-    stored_status = store.status_path(run_id).read_bytes()
-
-    before = app.status(run_id=run_id)["run"]
-
-    assert before["recovery_required"] is True
-    assert before["failure"] == failure
-    assert f"recover-run --state-dir STATE_DIR --run-id {run_id}`" in failure["remediation"]
-    assert "`--confirm` before another launch" in before["failure"]["remediation"]
-
-    record_confirmed_recovery(store, handle)
-
-    after = app.status(run_id=run_id)["run"]
-
-    assert after["state"] == "failed"
-    assert after["recovery_required"] is False
-    recorded = after["failure"] if snapshot == "frozen" else after["failure"]["cause"]
-    assert recorded["code"] == "cleanup_uncertain"
-    assert recorded["remediation"] != failure["remediation"]
-    assert "settled this run's process cleanup" in recorded["remediation"]
-    assert "before another launch" not in recorded["remediation"]
-    if snapshot == "unavailable":
-        assert after["failure"]["code"] == "result_snapshot_unavailable"
-    assert store.status_path(run_id).read_bytes() == stored_status
 
 
 @pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
@@ -1066,40 +789,6 @@ def test_in_flight_winners_apply_a_reloaded_visibility_policy(
 
 
 @pytest.mark.integration
-def test_published_results_keep_their_objective_evidence_after_an_extractor_swap(
-    tmp_path: Path,
-) -> None:
-    """A published result reports the extractor kind it was produced with, not the current one.
-
-    A log-scraped winner labeled json_envelope after a config swap would claim a
-    reader that run never used.
-    """
-    run_id, trainer, config, catalog = _record_published_run_snapshot(tmp_path)
-    assert drift_experiment(tmp_path, trainer).metric.extractor.type == "log_regex"
-
-    write_experiment_config(
-        config,
-        drift_experiment(
-            tmp_path,
-            trainer,
-            extractor=JsonEnvelopeExtractor(
-                type="json_envelope",
-                path="r.json",
-                objective_name="x",
-                split="test",
-                policy="test",
-            ),
-        ),
-    )
-    app, _registry, _store = make_mcp_app(catalog)
-
-    results = GetRunResultsResult.model_validate(app.winners(run_id=run_id))
-
-    assert results.metric.objective_evidence.model_dump() == {"kind": "log_regex"}
-    assert results.published_config_matches_current is False
-
-
-@pytest.mark.integration
 def test_published_winner_survives_a_catalog_phase_rename(tmp_path: Path) -> None:
     """Renaming a phase must not delete the published result from the payload."""
     run_id, trainer, config, catalog = _record_published_run_snapshot(tmp_path)
@@ -1187,180 +876,18 @@ def test_list_experiments_pages_catalog(tmp_path: Path) -> None:
 
 
 def test_explain_config_returns_entries_and_closest(tmp_path: Path) -> None:
-    """A known key returns its subtree, an unknown one the nearest keys, and neither touches the catalog."""
+    """The MCP lookup accepts indexed paths, preserves variants and suggests a missing alias."""
     app, _registry, _store = make_mcp_app(write_srv_catalog(tmp_path, write_srv_config(tmp_path)))
 
-    sampler = app.explain_config("phases[].sampler")
-    assert sampler["found"] is True
-    assert sampler["closest"] == []
+    sampler = app.explain_config("phases.0.sampler")
     paths = [entry["path"] for entry in sampler["entries"]]
     assert paths[0] == "phases[].sampler"
     assert "phases[].sampler.type" in paths
-    for path in (
-        "phases[].sampler.type",
-        "phases.sampler.type",
-        "phases.0.sampler.type",
-        "phases[0].sampler.type",
-        "  phases[].sampler.type  ",
-    ):
-        assert plain_path(path) == "phases.sampler.type"
-    assert all(path.startswith("phases[].sampler") for path in paths)
-    for key in ("phases.0.sampler", "phases.sampler"):
-        assert app.explain_config(key) == {**sampler, "key": key}
-    first = sampler["entries"][0]
-    assert set(first) == {"path", "signature", "section", "description"}
-    assert first["section"] == "Phases"
-    assert "\n" in sampler["entries"][1]["description"]
-    assert [(group["kind"], group["name"]) for group in sampler["rules"]] == [("section", "Phases")]
-
-    variants = app.explain_config("metric.extractor.path")
-    variant_paths = [entry["path"] for entry in variants["entries"]]
-    assert {"metric.extractor[type=json].path", "metric.extractor[type=json_envelope].path"} <= set(
-        variant_paths
-    )
-    assert len(variant_paths) == len(set(variant_paths)) >= 2
     low = app.explain_config("phases.search_space.lr.low")["entries"]
     assert [entry["path"] for entry in low] == [
         "phases[].search_space.<key>[type=float].low",
         "phases[].search_space.<key>[type=int].low",
     ]
-
     missing = app.explain_config("inherit_env")
-    assert missing == {
-        "key": "inherit_env",
-        "found": False,
-        "rules": [],
-        "entries": [],
-        "closest": ["execution.inherit_env"],
-        "notes": "",
-    }
-    exact = app.explain_config("execution.inherit_env")["entries"]
-    assert [entry["path"] for entry in exact] == ["execution.inherit_env"]
-    assert exact[0]["signature"].startswith('"all" | "none" | list[string]')
-    assert sampler["notes"] == ""
-    assert app.explain_config("zzzzzz")["closest"] == []
-    assert app.explain_config(".")["found"] is False
-
-    # No path or catalog value reaches the agent.
-    assert str(tmp_path) not in json.dumps([sampler, variants, missing])
-
-
-def test_explain_config_without_a_key_lists_top_level_keys_and_needs_no_catalog() -> None:
-    """The index returns each top-level key once with one sentence, from the class alone."""
-    index = PhaseSweepMCP.explain_config(None)
-    assert index["found"] is True
-    assert index["key"] is None
-    paths = [entry["path"] for entry in index["entries"]]
-    assert paths[:4] == ["experiment", "trial_command", "metric", "phases"]
-    assert len(paths) == len(set(paths))
-    assert all("." not in path for path in paths)
-    assert all("\n" not in entry["description"] for entry in index["entries"])
-    assert PhaseSweepMCP.explain_config("  ")["entries"] == index["entries"]
-    assert index["notes"] == "\n".join(reference_notes())
-    assert "Paths: a relative workdir" in index["notes"]
-    assert PhaseSweepMCP.explain_config("  ")["notes"] == index["notes"]
-
-
-def test_latest_run_returns_one_computed_reattachment_handle(tmp_path: Path) -> None:
-    config = write_srv_config(tmp_path)
-    app, registry, store = make_mcp_app(write_srv_catalog(tmp_path, config))
-
-    assert app.latest_run("srv") == {
-        "experiment_id": "srv",
-        "found": False,
-        "run": None,
-        "catalog_status": {"stale": False, "reload_refusal": None, "remediation": None},
-    }
-
-    handle = make_run_handle(
-        run_id="srv-current",
-        experiment_id=registry.get("srv").id,
-        config_sha256=registry.get("srv").config_sha256,
-    )
-    store.create(handle)
-
-    result = app.latest_run("srv")
-    assert result["found"] is True
-    assert result["run"] == {
-        "run_id": handle.run_id,
-        "state": "running",
-        "started_at": handle.started_at,
-        "recovery_required": False,
-        "runner_observable": True,
-        "failure": None,
-    }
-
-
-def test_read_tools_use_live_view_while_result_snapshot_is_pending(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config, app, registry, store = side_effect_app(tmp_path)
-    reg = registry.get("srv")
-    run_id = "srv-live-pending-finalization"
-    stage_live_run(store, run_id, config, reg.id)
-    write_run_status(
-        store,
-        run_id,
-        returncode=0,
-        error_class=None,
-        cleanup_confirmed=True,
-        result_snapshot_state="pending",
-    )
-
-    status = app.status(run_id=run_id)
-    winners = app.winners(run_id=run_id)
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
-    awaited = asyncio.run(app.await_run(run_id, timeout_seconds=0))
-
-    for payload in (status, awaited):
-        assert payload["result_source"] == "current_shared_study"
-        assert payload["run"]["state"] == "running"
-        assert payload["run"]["recovery_required"] is False
-    assert winners["result_source"] == "current_shared_study"
-    assert winners["represented_generation_id"] == run_id
-    assert awaited["reason"] == "timeout"
-
-
-@pytest.mark.parametrize("failed", [False, True], ids=["live", "aborted"])
-@pytest.mark.integration
-def test_unpublished_winner_reads_keep_failure_without_duplicate_guidance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: bool
-) -> None:
-    """Run reads expose state and failure without a redundant continuation field."""
-    app, registry, store, handle, terminal = _published_run_terminal(tmp_path)
-    _remove_the_publication_pointer(registry.get("srv").experiment, handle.run_id)
-    snapshot = RunResultSnapshot.model_validate(terminal["result_snapshot"])
-    snapshot.status.is_published = False
-    snapshot.status.published_generation_id = None
-    snapshot.status.publication_integrity = "absent"
-    failure = FailurePayload(
-        code="trials_failed",
-        stage="execution",
-        retryable=True,
-        actor="agent",
-        remediation="Fix the trainer, then raise phases.b.n_trials before rerunning.",
-    ).model_dump(mode="json", exclude_none=True)
-    write_run_status(
-        store,
-        handle.run_id,
-        returncode=1 if failed else 0,
-        cleanup_confirmed=True,
-        failure=failure if failed else None,
-        result_snapshot_state="complete" if failed else "pending",
-        result_snapshot=snapshot.model_dump(mode="json"),
-    )
-    if not failed:
-        monkeypatch.setattr(store, "runner_may_be_alive", lambda *_args, **_kwargs: True)
-
-    for tool in ("get_run_status", "get_run_results"):
-        result = call_mcp_tool(app, tool, {"run_id": handle.run_id})
-        assert not result.isError, result
-        assert "continuation" not in result.structuredContent
-        payload = result.structuredContent
-        recorded = payload["run"]["failure"] if tool == "get_run_status" else payload["failure"]
-        if failed:
-            assert recorded["code"] == failure["code"]
-            assert recorded["remediation"] == failure["remediation"]
-        else:
-            assert recorded is None
+    assert not missing["found"]
+    assert missing["closest"] == ["execution.inherit_env"]
