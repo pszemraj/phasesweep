@@ -768,18 +768,10 @@ def test_get_rejects_unsafe_run_id(tmp_path: Path, unsafe: str) -> None:
     assert store.get(unsafe) is None
 
 
-def test_launch_inventory_skips_malformed_handles(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    store.create(make_run_handle(run_id="exp-1"))
-    store.create(make_run_handle(run_id="exp-2"))
-    # A torn/partial handle file must not crash a read.
-    private_atomic_write_text(tmp_path / "state" / "runs" / "broken.json", "{not valid json")
-    assert {h.run_id for h in store.launch_inventory()[0]} == {"exp-1", "exp-2"}
-
-
 def test_launch_inventory_reports_malformed_and_orphaned_run_authority(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "state")
     store.create(make_run_handle(run_id="exp-valid"))
+    store.create(make_run_handle(run_id="exp-valid-2"))
     private_atomic_write_text(tmp_path / "state" / "runs" / "broken.json", "{not valid json")
     store.log_path("broken").write_text("runner may still exist\n")
     store.config_snapshot_path("exp-orphan").write_text("experiment: orphan\n")
@@ -791,7 +783,7 @@ def test_launch_inventory_reports_malformed_and_orphaned_run_authority(tmp_path:
 
     handles, unreadable_records = store.launch_inventory()
 
-    assert [handle.run_id for handle in handles] == ["exp-valid"]
+    assert {handle.run_id for handle in handles} == {"exp-valid", "exp-valid-2"}
     assert unreadable_records == {
         UnreadableRecord(run_id, run_id)
         for run_id in (
