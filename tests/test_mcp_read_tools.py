@@ -750,43 +750,11 @@ def test_run_scoped_snapshot_survives_artifact_tree_relocation(
 
 
 @pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
-def test_run_scoped_read_keeps_complete_snapshot_under_cleanup_reservation(
-    published_run: PublishedRunTerminal,
-    read_tool: str,
-) -> None:
-    """Cleanup uncertainty reserves the run without erasing its frozen result."""
-    app, _registry, store, handle, terminal = published_run
-    run_id = handle.run_id
-    store.config_snapshot_path(run_id).unlink()
-    write_run_status(store, **{**terminal, "cleanup_confirmed": False})
-    store.mark_cleanup_uncertain(handle)
-    logs_before = tree_snapshot(store.log_path(run_id).parent)
-
-    payload: GetRunResultsResult | GetRunStatusResult | AwaitRunResult
-    if read_tool == "winners":
-        results = GetRunResultsResult.model_validate(app.winners(run_id=run_id))
-        assert results.winner_count == 1
-        payload = results
-    else:
-        payload = (
-            AwaitRunResult.model_validate(asyncio.run(app.await_run(run_id)))
-            if read_tool == "await_run"
-            else GetRunStatusResult.model_validate(app.status(run_id=run_id))
-        )
-        assert payload.phases[0].winner_present is True
-        assert payload.run is not None
-        assert payload.run.state == "running"
-        assert payload.run.recovery_required is True
-    assert payload.result_source == "frozen_run_snapshot"
-    assert payload.publication_integrity == "ok"
-    assert payload.represented_generation_id == run_id
-    assert tree_snapshot(store.log_path(run_id).parent) == logs_before
-
-
-@pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
+@pytest.mark.parametrize("reserved", [False, True], ids=["terminal", "marker"])
 def test_run_whose_upload_cleanup_is_unconfirmed_names_the_operator_steps(
     published_run: PublishedRunTerminal,
     read_tool: str,
+    reserved: bool,
 ) -> None:
     """A succeeded run with no recorded failure and unconfirmed cleanup reads sync-tracking then recover-run, with winners readable until recovery is confirmed.
 
@@ -798,6 +766,10 @@ def test_run_whose_upload_cleanup_is_unconfirmed_names_the_operator_steps(
     assert terminal.get("failure") is None
     write_run_status(store, **{**terminal, "cleanup_confirmed": False})
     stored_status = store.status_path(run_id).read_bytes()
+    if reserved:
+        store.config_snapshot_path(run_id).unlink()
+        store.mark_cleanup_uncertain(handle)
+    logs_before = tree_snapshot(store.log_path(run_id).parent)
 
     payload = _read_run_tool(app, read_tool, run_id)
 
@@ -812,6 +784,15 @@ def test_run_whose_upload_cleanup_is_unconfirmed_names_the_operator_steps(
     assert payload["result_source"] == "frozen_run_snapshot"
     assert payload["publication_integrity"] == "ok"
     assert payload["represented_generation_id"] == run_id
+    assert tree_snapshot(store.log_path(run_id).parent) == logs_before
+    if reserved:
+        model = {
+            "status": GetRunStatusResult,
+            "winners": GetRunResultsResult,
+            "await_run": AwaitRunResult,
+        }[read_tool]
+        model.model_validate(payload)
+        return
     assert failure is not None
     assert failure["code"] == "cleanup_uncertain"
     assert failure["actor"] == "operator"
