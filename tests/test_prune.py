@@ -643,6 +643,28 @@ def test_a_retained_copy_that_is_a_broken_link_refuses_and_keeps_the_directory(
     assert (directory / "r.json").is_file()
 
 
+@requires_nonroot
+def test_prune_refuses_a_kept_directory_it_cannot_list(tmp_path: Path) -> None:
+    """A subdirectory of a kept trial that cannot be listed may hold a link into a directory prune would delete, so the prune refuses and names it."""
+    experiment = _experiment(
+        tmp_path, n_trials=2, gates=[RequiredFileGate(type="required_file", path="ckpt.bin")]
+    )
+    (loser,) = _losers(experiment)
+    (winner,) = [row for row in _rows(experiment) if row.number != loser.number]
+    source = _directory(loser) / "ckpt.bin"
+    private = _directory(winner) / "private"
+    private.mkdir()
+    (private / "ckpt.bin").symlink_to(source)
+    private.chmod(0)
+    try:
+        with pytest.raises(prune_ops.PruneRefusedError, match=f"Cannot list {private}"):
+            _prune(experiment)
+    finally:
+        private.chmod(0o700)
+
+    assert (private / "ckpt.bin").read_bytes() == source.read_bytes()
+
+
 def test_prune_keeps_the_target_of_a_winners_checkpoint_link(tmp_path: Path) -> None:
     """A checkpoint shared through a winner's relative symlink survives a confirmed prune."""
     experiment = _experiment(

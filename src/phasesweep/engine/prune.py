@@ -144,11 +144,29 @@ class PrunePlan:
         )
 
 
+def _refuse_unlisted(error: OSError) -> None:
+    """Refuse the prune over a directory the walk could not list.
+
+    An unlisted directory hides its size and any link it holds into a directory prune would
+    delete, so the plan cannot be trusted.
+
+    :param OSError error: The listing failure, naming the directory.
+    :raises PruneRefusedError: The directory exists and could not be listed.
+    """
+    if isinstance(error, FileNotFoundError):
+        return
+    raise PruneRefusedError(
+        f"Cannot list {error.filename}: {error.strerror}.",
+        remediation="Restore access to that directory, then rerun prune.",
+    ) from error
+
+
 def _tree_size(path: Path, links: set[Path] | None = None) -> int:
     """Sum the allocated sizes of a directory tree's entries, without following symlinks.
 
     :param Path path: The directory, or a leftover entry of any kind.
     :param set[Path] | None links: Collect symlinks in a kept entry during the same walk.
+    :raises PruneRefusedError: A directory in the tree could not be listed.
     :return int: Allocated bytes of the tree's entries; a vanished entry counts nothing.
     """
     try:
@@ -161,7 +179,7 @@ def _tree_size(path: Path, links: set[Path] | None = None) -> int:
         if links is not None and S_ISLNK(status.st_mode):
             links.add(path)
         return total
-    for root, directories, files in os.walk(path, followlinks=False):
+    for root, directories, files in os.walk(path, followlinks=False, onerror=_refuse_unlisted):
         for name in (*directories, *files):
             try:
                 child = Path(root) / name
