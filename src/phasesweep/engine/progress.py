@@ -169,14 +169,17 @@ def _log_reruns(
     phase: Phase,
     study: optuna.Study,
     reruns: Sequence[tuple[int, int]],
+    *,
+    explain: bool = True,
 ) -> None:
-    """Report each interrupted rerun or failed grid-cell retry and its source's cause, and warn about directory reuse.
+    """Report each rerun, optionally explain its source's cause, and warn about directory reuse.
 
     :param Experiment experiment: The experiment the phase belongs to.
     :param Phase phase: The phase whose study scheduled the reruns.
     :param optuna.Study study: That study.
     :param Sequence[tuple[int, int]] reruns: ``(source, rerun)`` trial numbers, as
         :func:`~phasesweep.engine.study_policy._record_reruns` returns them.
+    :param bool explain: Whether to print the source's cause on the rerun line.
     """
     if not reruns:
         return
@@ -187,7 +190,7 @@ def _log_reruns(
                 experiment,
                 phase,
                 [f"trial {rerun}", f"RERUN of trial {source}"],
-                note=_first_cause_line(trials[source], experiment),
+                note=_first_cause_line(trials[source], experiment) if explain else None,
             )
         )
     # The trial-directory rules import this module, so they load on first use.

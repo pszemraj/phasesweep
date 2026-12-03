@@ -483,13 +483,15 @@ for step in range(5):
 @pytest.mark.integration
 @pytest.mark.parametrize("fresh_rerun", ["trains", "writes nothing"])
 def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
-    tmp_path: Path, fresh_rerun: str
+    tmp_path: Path, fresh_rerun: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A rerun in its trial's directory that exits 0 over the checkpoint an interrupted attempt left, with no result file, is interrupted and reruns from step 0 in a fresh directory; that rerun completes when it trains, and when it writes nothing either it fails like a first attempt and is not rerun again."""
     rerun_body = _SKIPS_WHEN_DONE if fresh_rerun == "trains" else "sys.exit(0)"
     experiment = _interrupt_first_attempt(
         tmp_path, _trainer(tmp_path, _CHECKPOINTING, rerun_body), _JSON_METRIC
     )
+    caplog.clear()
+    caplog.set_level("INFO", logger="phasesweep.report")
 
     if fresh_rerun == "trains":
         winner = run_experiment(experiment)["p"]
@@ -504,6 +506,13 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
     assert outcome is not None and outcome.outcome == "interrupted"
     assert f"{first.user_attrs[TRIAL_DIR_ATTR]}/r.json" in str(outcome.cause)
     assert "its rerun starts from step 0 in a fresh directory" in str(outcome.cause)
+    lines = [record.getMessage() for record in caplog.records if record.name == "phasesweep.report"]
+    (interrupted_line,) = [
+        line for line in lines if f"trial {in_place.number}  INTERRUPTED" in line
+    ]
+    assert f"reason: {str(outcome.cause).splitlines()[0]}" in interrupted_line
+    (rerun_line,) = [line for line in lines if f"RERUN of trial {in_place.number}" in line]
+    assert "reason:" not in rerun_line
     assert fresh.user_attrs[RERUN_OF_ATTR] == in_place.number
     assert (
         Path(fresh.user_attrs[TRIAL_DIR_ATTR]).name

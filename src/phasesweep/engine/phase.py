@@ -1375,10 +1375,11 @@ def _run_phase(
                 trainer_environment=environment_identity.digest,
             )
             recorded_reruns = _record_reruns(study, phase)
+            explain_reruns = True
             timeout = budget.timeout
             try:
                 while True:
-                    _log_reruns(experiment, phase, study, recorded_reruns)
+                    _log_reruns(experiment, phase, study, recorded_reruns, explain=explain_reruns)
                     settled_before = _settled_trial_count(study)
                     batch = launch_batch(experiment, phase, study, others)
                     bounded = batch < remaining
@@ -1434,6 +1435,7 @@ def _run_phase(
                         if budget.deadline is not None:
                             timeout = max(0.0, budget.deadline - time.monotonic())
                     recorded_reruns = _record_reruns(study, phase)
+                    explain_reruns = False
                     if not recorded_reruns and not bounded:
                         break
             except BaseException as exc:
