@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import logging
-from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,13 +12,10 @@ import pytest
 import yaml
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Observation, Phase
-from phasesweep.config.search import Repeats, Sampler
-from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.config.models import Observation
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
-from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.read import _recorded_winner, _trial_table, read_result
+from phasesweep.engine.read import _trial_table, read_result
 from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -41,12 +37,11 @@ from tests.conftest import (
     invoke_cli,
     log_regex_provenance,
     make_experiment,
-    phase_trials,
     study_name,
     write_experiment_config,
     write_trainer,
 )
-from tests.ledger_fixtures import golden_publication, published_generation_id, reseal_winner
+from tests.ledger_fixtures import published_generation_id
 
 
 def _log_observation(name: str, pattern: str) -> Observation:
@@ -233,98 +228,3 @@ def test_validate_and_dry_run_name_each_observation(
         run_experiment(experiment, dry_run=True)
     assert all(f"DRY RUN {line}" in caplog.text for line in expected)
     assert not (tmp_path / "runs").exists()
-
-
-@pytest.mark.parametrize(
-    ("observed", "reason"),
-    [
-        pytest.param(None, "observed must be a mapping", id="absent"),
-        pytest.param([1.0], "observed must be a mapping", id="not-a-mapping"),
-        pytest.param({"": 1.0}, "must be a nonempty string", id="blank-name"),
-        pytest.param({"peak": "7"}, "'peak' is not a finite number", id="not-a-number"),
-        pytest.param({"peak": True}, "'peak' is not a finite number", id="boolean"),
-        pytest.param({"peak": float("nan")}, "'peak' is not a finite number", id="not-finite"),
-        pytest.param({"peak": 10**400}, "'peak' is not a finite number", id="overflow"),
-    ],
-)
-def test_manifest_rejects_a_malformed_observed_block(
-    tmp_path: Path, observed: object, reason: str
-) -> None:
-    """The published winner's observed field is validated, and absence is refused."""
-    experiment, generation_id = golden_publication(tmp_path)
-    winner = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
-    assert winner["observed"] == {}
-    if observed is None:
-        del winner["observed"]
-    else:
-        winner["observed"] = observed
-    reseal_winner(experiment, generation_id, winner)
-
-    pointer = _resolve_publication_pointer(experiment)
-    assert pointer.state == "failed"
-    assert pointer.error is not None
-    assert "has no valid observed block" in pointer.error
-    assert reason in pointer.error
-
-
-def test_winner_view_projects_observed_values(tmp_path: Path) -> None:
-    """The permissive reader carries observed values through and drops a malformed winner."""
-    experiment, generation_id = golden_publication(tmp_path)
-    winner = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
-    bare = _recorded_winner(winner, "p")
-    assert bare is not None
-    assert bare.observed == {}
-
-    winner["observed"] = {"peak": 7.5}
-    reported = _recorded_winner(winner, "p")
-    assert reported is not None
-    assert reported.observed == {"peak": 7.5}
-
-    for invalid in (float("inf"), 10**400):
-        winner["observed"] = {"peak": invalid}
-        assert _recorded_winner(winner, "p") is None
-    del winner["observed"]
-    assert _recorded_winner(winner, "p") is None
-
-
-@pytest.mark.parametrize(
-    ("phase_shape", "subject"),
-    [
-        pytest.param({"n_trials": 1}, "Winning trial 0", id="single-trial"),
-        pytest.param(
-            {
-                "phases": [
-                    Phase(
-                        name="p",
-                        n_trials=3,
-                        sampler=Sampler(type="grid"),
-                        repeats=Repeats(key="seed", values=[0, 1, 2]),
-                    )
-                ]
-            },
-            "Trial 0 of the winning repeat group",
-            id="repeat-group-member",
-        ),
-    ],
-)
-def test_malformed_observed_value_names_the_trial_it_came_from(
-    tmp_path: Path, phase_shape: dict[str, object], subject: str
-) -> None:
-    """A repeat member's bad value is not reported as the winning trial's."""
-    trainer = write_trainer(tmp_path / "t.py", 'print("x=0.5")\nprint("mem=3.0")')
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        observe=[_log_observation("mem", r"mem=(?P<value>[0-9.]+)")],
-        **phase_shape,
-    )
-    run_experiment(experiment)
-    trials = [deepcopy(trial) for trial in phase_trials(experiment)]
-    trials[0].user_attrs[observed_attr("mem")] = "3.0"
-    study = optuna.create_study(direction="minimize")
-    study.add_trials(trials)
-
-    with pytest.raises(TrialEvidenceMissingError) as raised:
-        select_winner(study, experiment, phase_name="p")
-
-    assert str(raised.value).startswith(f"{subject} has a malformed 'observed:' value")

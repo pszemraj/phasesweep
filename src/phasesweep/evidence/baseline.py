@@ -162,9 +162,9 @@ def _read_path(reader: ObjectiveExtractor | Gate) -> ReadPath | None:
     :param ObjectiveExtractor | Gate reader: A configured extractor or phase gate.
     :return ReadPath | None: The path, or ``None`` for a reader of a tracker.
     """
-    if isinstance(reader, JsonExtractor | JsonEnvelopeExtractor | JsonEqualsGate):
-        return ReadPath(reader.path, "value")
-    if isinstance(reader, JsonScalarBoundGate):
+    if isinstance(
+        reader, JsonExtractor | JsonEnvelopeExtractor | JsonEqualsGate | JsonScalarBoundGate
+    ):
         return ReadPath(reader.path, "value")
     if isinstance(reader, LogRegexExtractor):
         return ReadPath(reader.file, "value")

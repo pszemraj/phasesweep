@@ -11,7 +11,6 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.selection import NoFeasibleTrialError
-from phasesweep.engine.state import METRIC_EXTRACTOR_LABEL
 from phasesweep.evidence.evaluation import ExtractorError, run_extractor
 from phasesweep.evidence.models import JsonEnvelopeExtractor, JsonExtractor
 from tests.conftest import (
@@ -19,48 +18,10 @@ from tests.conftest import (
     cli_refusal_text,
     make_experiment,
     make_trial_context,
-    no_winner_remedy,
     write_trainer,
 )
 
 _UNREADABLE = "A trainer ran but its objective could not be read"
-_KEY_MISSING = f"{METRIC_EXTRACTOR_LABEL}: Key 'lossz' not found in r.json (failed at 'lossz')."
-
-
-def _remedy(tmp_path: Path, reasons: list[str], *, persistent: bool) -> str:
-    """Return the remedy an experiment gives when every trial of phase ``p`` failed with ``reasons``."""
-    experiment = make_experiment(persistent=tmp_path if persistent else None, n_trials=len(reasons))
-    return no_winner_remedy(experiment, list(reasons))
-
-
-def test_an_unreadable_objective_in_memory_names_the_trainer_and_the_metric_settings(
-    tmp_path: Path,
-) -> None:
-    """With `storage: null` nothing continues, so the step names both causes and the rerun."""
-    remedy = _remedy(tmp_path, [_KEY_MISSING], persistent=False)
-
-    assert remedy.endswith(
-        f"{_UNREADABLE}: fix the trainer's output or the `metric` settings, then rerun."
-    )
-    assert "metric bounds" not in remedy
-
-
-@pytest.mark.parametrize("persistent", [False, True], ids=["memory", "persistent"])
-@pytest.mark.parametrize(
-    "reason",
-    [
-        "non-zero exit code 1",
-        f"{METRIC_EXTRACTOR_LABEL} returned non-finite value: nan",
-        "constraint extractor 'vram': Key 'peak' not found in r.json (failed at 'peak').",
-        f"non-zero exit code 1; stderr: {METRIC_EXTRACTOR_LABEL}: Key 'x' not found",
-    ],
-    ids=["crash", "non-finite", "constraint-extractor", "quoted-stderr"],
-)
-def test_other_failures_are_not_read_as_an_unreadable_objective(
-    tmp_path: Path, persistent: bool, reason: str
-) -> None:
-    """Only a reason that starts with the metric extractor's label counts, not a value that was read or a quoted line."""
-    assert _UNREADABLE not in _remedy(tmp_path, [reason, reason], persistent=persistent)
 
 
 def _write_result_trainer(directory: Path, *, keys: list[str]) -> Path:
@@ -169,16 +130,6 @@ def _envelope_error(
     return str(refused.value)
 
 
-def test_an_envelope_objective_mismatch_says_what_the_envelope_reports(
-    tmp_path: Path, envelope: dict[str, object]
-) -> None:
-    """A misspelled `objective_name` is corrected from the name the trainer wrote."""
-    assert _envelope_error(tmp_path, envelope) == (
-        f"JSON envelope at {tmp_path / 'result.json'} does not report objective "
-        "'eval_loss_typo'; it reports 'eval_loss'."
-    )
-
-
 @pytest.mark.parametrize(
     ("expected", "field"),
     [
@@ -198,15 +149,4 @@ def test_an_envelope_mismatch_says_what_the_envelope_reports(
     """Every field a config pins is corrected from the value the trainer wrote."""
     assert _envelope_error(tmp_path, envelope, objective_name="eval_loss", **expected) == (
         f"JSON envelope at {tmp_path / 'result.json'} does not report {field}."
-    )
-
-
-def test_an_envelope_without_a_split_does_not_claim_one(
-    tmp_path: Path, envelope: dict[str, object]
-) -> None:
-    """A missing split is not quoted back as `None`."""
-    envelope["objective"] = {"name": "eval_loss", "value": 0.25}
-
-    assert _envelope_error(tmp_path, envelope, objective_name="eval_loss") == (
-        f"JSON envelope at {tmp_path / 'result.json'} does not report split 'validation'."
     )

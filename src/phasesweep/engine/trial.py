@@ -785,7 +785,7 @@ def extract_trial_result(
         acceptance.
     :return TrialResult: Finite metric and feasibility, or no metric and a failure reason.
     """
-    executed = replace(executed, ctx=replace(executed.ctx, earlier_files=[]))
+    ctx = replace(executed.ctx, earlier_files=[])
     rc = executed.process.return_code
     failure_reason = executed.process.failure_reason
     result = TrialResult(
@@ -810,7 +810,7 @@ def extract_trial_result(
         return True
 
     if rc != 0 and failure_reason is None:
-        stderr_line = _stderr_last_line(executed.ctx.attempt_dir)
+        stderr_line = _stderr_last_line(ctx.attempt_dir)
         failure_reason = _with_stderr(_nonzero_exit_reason(rc), stderr_line)
         # A signal death is not a missing-environment failure: the trainer never chose
         # to exit, so the inheritance hint would send the operator the wrong way.
@@ -824,13 +824,13 @@ def extract_trial_result(
         ):
             _warn_once(
                 log,
-                ("narrowed-environment-exit", experiment.experiment, executed.ctx.phase),
+                ("narrowed-environment-exit", experiment.experiment, ctx.phase),
                 "[%s/trial_%d] the trainer exited with code %d under execution.inherit_env=%r, "
                 "so it received only %s plus env and passthrough_env values.%s If it needs "
                 "another ambient variable, name it in execution.inherit_env: [NAME]; see "
                 "`phasesweep explain execution.inherit_env`.",
-                executed.ctx.phase,
-                executed.ctx.trial_id,
+                ctx.phase,
+                ctx.trial_id,
                 rc,
                 experiment.execution.inherit_env,
                 ", ".join(admitted),
@@ -865,7 +865,7 @@ def extract_trial_result(
         :return float | None: Finite scalar, or None with the failure recorded in result.
         """
         try:
-            value = run_extractor(executed.ctx, extractor, deadline=deadline, provenance=provenance)
+            value = run_extractor(ctx, extractor, deadline=deadline, provenance=provenance)
         except ExtractorError as exc:
             exhausted = isinstance(exc, DeadlineExceededError)
             unreadable = isinstance(exc, EvidenceUnreadableError)
@@ -874,8 +874,8 @@ def extract_trial_result(
             log.log(
                 logging.WARNING if unreadable else logging.INFO,
                 "[%s/trial_%d] %s extraction %s: %s",
-                executed.ctx.phase,
-                executed.ctx.trial_id,
+                ctx.phase,
+                ctx.trial_id,
                 log_label,
                 "exceeded deadline"
                 if exhausted
@@ -887,12 +887,12 @@ def extract_trial_result(
             if isinstance(exc, MlflowObjectiveMissingError):
                 _warn_once(
                     log,
-                    ("mlflow-objective-missing", experiment.experiment, executed.ctx.phase),
+                    ("mlflow-objective-missing", experiment.experiment, ctx.phase),
                     "[%s/trial_%d] the managed MLflow run finished without the objective "
                     "metric. Log the configured metric key into the run PhaseSweep supplies "
                     "(MLFLOW_RUN_ID); see `phasesweep explain mlflow.run_mode`.",
-                    executed.ctx.phase,
-                    executed.ctx.trial_id,
+                    ctx.phase,
+                    ctx.trial_id,
                 )
             # Gates run only on a result that has its objective. A trial left pending by an
             # unreadable tracker meets them when a later read answers, with the same verdict.
@@ -905,8 +905,8 @@ def extract_trial_result(
             # The failed trial's ``reason:`` says the same on the console.
             log.info(
                 "[%s/trial_%d] %s returned non-finite value: %r",
-                executed.ctx.phase,
-                executed.ctx.trial_id,
+                ctx.phase,
+                ctx.trial_id,
                 label if label == METRIC_EXTRACTOR_LABEL else log_label,
                 value,
             )
@@ -922,9 +922,8 @@ def extract_trial_result(
     )
     if metric_value is None:
         return result
-    if executed.ctx.managed_envelope_path is not None:
-        # Only the objective used the trainer's managed output path.
-        executed = replace(executed, ctx=replace(executed.ctx, managed_envelope_path=None))
+    # Only the objective uses the trainer's managed output path.
+    ctx.managed_envelope_path = None
     primary_source = objective_provenance.get("source")
     constraint_files: list[JsonValue] = []
     for c in experiment.constraints:
@@ -958,11 +957,11 @@ def extract_trial_result(
     if constraint_files:
         objective_provenance["local_constraint_files"] = constraint_files
 
-    gate_results = evaluate_gates(executed.ctx, gates or [], deadline=deadline)
-    if executed.ctx.mlflow_capture:
-        objective_provenance["remote_capture"] = dict(executed.ctx.mlflow_capture)
-    if executed.ctx.wandb_capture:
-        objective_provenance["remote_capture"] = dict(executed.ctx.wandb_capture)
+    gate_results = evaluate_gates(ctx, gates or [], deadline=deadline)
+    if "remote_capture" not in objective_provenance:
+        capture = ctx.remote_capture()
+        if capture is not None:
+            objective_provenance["remote_capture"] = capture
     failed_gates = [gate for gate in gate_results if not gate.passed]
     if failed_gates:
         detail = "; ".join(gate.detail for gate in failed_gates)
@@ -972,8 +971,8 @@ def extract_trial_result(
         log.log(
             logging.WARNING if unreadable else logging.INFO,
             "[%s/trial_%d] evidence gate(s) failed: %s",
-            executed.ctx.phase,
-            executed.ctx.trial_id,
+            ctx.phase,
+            ctx.trial_id,
             detail,
         )
         result.failure_reason = f"evidence gates failed: {detail}"
@@ -992,13 +991,17 @@ def extract_trial_result(
     # Accepted. Where the objective was logged is advisory, so it is read
     # only now and can never spend the budget acceptance needed. Report-only observations
     # read afterwards never mark the result as an earlier attempt's.
-    earlier = bool(executed.ctx.earlier_files)
+    earlier = bool(ctx.earlier_files)
     locate_objective_position(
-        executed.ctx, experiment.metric.extractor, objective_provenance, deadline=deadline
+        ctx,
+        experiment.metric.extractor,
+        objective_provenance,
+        metric_value,
+        deadline=deadline,
     )
     result.metric = metric_value
     result.objective_provenance = objective_provenance
-    result.observed = _observe(executed.ctx, experiment.observe, deadline=deadline)
+    result.observed = _observe(ctx, experiment.observe, deadline=deadline)
     result.earlier_attempt_result = earlier
     return result
 

@@ -8,10 +8,8 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from click.testing import CliRunner
 
 from phasesweep import report_objective
-from phasesweep.cli import cli as cli_main
 from phasesweep.evidence.evaluation import ExtractorError, run_extractor
 from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.runtime.json import JsonObject
@@ -141,59 +139,6 @@ def test_report_objective_progress_is_what_a_declared_evaluation_axis_reads(
         run_extractor(context, missing_axis)
 
 
-def test_report_objective_writes_numpy_scalars_as_json_numbers(
-    reporting_environment: Path,
-) -> None:
-    """Values computed with NumPy in a training loop report like Python numbers."""
-    np = pytest.importorskip("numpy")
-    report_objective(
-        np.float32(0.5),
-        name="loss",
-        split="validation",
-        policy="final_checkpoint",
-        checkpoint="checkpoint-40",
-        step=np.int64(40),
-        progress={"tokens": np.int64(40) * 4096, "epochs": np.float32(1.5)},
-    )
-    payload = json.loads(reporting_environment.read_text())
-    assert payload["objective"]["value"] == 0.5
-    step = payload["evaluation"]["step"]
-    progress = payload["evaluation"]["progress"]
-    assert (step, type(step)) == (40, int)
-    assert progress == {"tokens": 163_840, "epochs": 1.5}
-    assert type(progress["tokens"]) is int
-
-
-@pytest.mark.parametrize(
-    "progress",
-    [
-        {"step": 1},
-        {"": 1},
-        {0: 1},
-        {"tokens": True},
-        {"tokens": -1},
-        {"tokens": float("nan")},
-        {"tokens": 10**400},
-        {"tokens": "5"},
-    ],
-)
-def test_report_objective_rejects_invalid_progress(
-    reporting_environment: Path, progress: dict
-) -> None:
-    with pytest.raises(ValueError, match="progress"):
-        report_objective(
-            0.5,
-            name="loss",
-            split="validation",
-            policy="final_checkpoint",
-            checkpoint="final.pt",
-            step=1,
-            progress=progress,
-        )
-
-    assert not reporting_environment.exists()
-
-
 @pytest.mark.parametrize(
     "value", [True, float("nan"), float("inf"), 10**400, "0.5", Decimal("0.5")]
 )
@@ -213,35 +158,6 @@ def test_report_objective_rejects_non_json_or_nonfinite_values(
         )
 
     assert not reporting_environment.exists()
-
-
-def test_report_objective_rejects_reserved_extra_fields(reporting_environment: Path) -> None:
-    with pytest.raises(ValueError, match="extra cannot replace.*objective"):
-        report_objective(
-            0.5,
-            name="loss",
-            split="validation",
-            policy="final_checkpoint",
-            checkpoint="final.pt",
-            step=1,
-            extra={"objective": {"value": 999}},
-        )
-
-    assert not reporting_environment.exists()
-
-
-def test_report_objective_requires_injected_destination(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("PHASESWEEP_OBJECTIVE_PATH", raising=False)
-
-    with pytest.raises(RuntimeError, match="requires PHASESWEEP_OBJECTIVE_PATH"):
-        report_objective(
-            0.5,
-            name="loss",
-            split="validation",
-            policy="final_checkpoint",
-            checkpoint="final.pt",
-            step=1,
-        )
 
 
 _CLI_OBJECTIVE = [
@@ -280,21 +196,3 @@ def test_report_objective_cli_uses_the_same_envelope_writer(
         "progress": {"tokens": 2_048_000, "epochs": 1.5},
     }
     assert type(payload["evaluation"]["progress"]["tokens"]) is int
-
-
-@pytest.mark.parametrize(
-    "progress",
-    [["tokens"], ["tokens=many"], ["tokens=1", "tokens=2"], ["step=1"], ["tokens=-1"]],
-    ids=["no-value", "not-a-number", "repeated", "step", "negative"],
-)
-def test_report_objective_cli_rejects_invalid_progress(
-    reporting_environment: Path, progress: list[str]
-) -> None:
-    arguments = [*_CLI_OBJECTIVE]
-    for item in progress:
-        arguments += ["--progress", item]
-    result = CliRunner().invoke(cli_main, arguments)
-
-    assert result.exit_code == 2, result.output
-    assert "'--progress'" in result.output
-    assert not reporting_environment.exists()

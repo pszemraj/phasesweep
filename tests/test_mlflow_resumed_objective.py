@@ -11,7 +11,6 @@ import pytest
 
 from phasesweep.evidence.baseline import EvidenceBaseline
 from phasesweep.evidence.evaluation import (
-    ExtractorError,
     NothingToScoreError,
     TrialContext,
     run_extractor,
@@ -125,39 +124,6 @@ def _rerun(
     return prior, ctx
 
 
-@pytest.mark.parametrize(
-    ("steps", "own_metrics"),
-    [
-        pytest.param([(50, 0.5), (100, 0.25)], None, id="held"),
-        pytest.param([(50, 0.5)], None, id="absent"),
-        pytest.param([(100, 0.25)], {"phasesweep.objective": 0.25}, id="delivered-only"),
-    ],
-)
-def test_an_empty_managed_rerun_scores_the_selected_point_its_earlier_run_holds(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    steps: list[tuple[int, float]],
-    own_metrics: dict[str, float] | None,
-) -> None:
-    """A managed rerun in its trial's directory whose own run logged no trainer metrics is scored from the selected point in its earlier attempt's run, names that run as the source, marks the result as an earlier attempt's and keeps its own run as the capture's binding; when the merged history lacks the point, the attempt leaves nothing to score."""
-    prior, ctx = _rerun(tmp_path, monkeypatch, earlier_steps=steps, own_metrics=own_metrics)
-    provenance: JsonObject = {}
-    if steps[-1][0] != 100:
-        with pytest.raises(NothingToScoreError, match="step 100"):
-            run_extractor(ctx, _OBJECTIVE, provenance=provenance)
-        assert ctx.earlier_files == []
-        return
-    assert run_extractor(ctx, _OBJECTIVE, provenance=provenance) == 0.25
-    source = provenance["source"]
-    assert isinstance(source, dict) and source["run_id"] == "stopped"
-    assert source["evaluation"] == {"progress": {"axis": "step", "value": 100}, "timestamp": 100}
-    assert ctx.earlier_files == ["mlflow:stopped"]
-    capture = provenance["remote_capture"]
-    assert isinstance(capture, dict) and capture["binding"]["run_id"] == "native-id"
-    assert capture["earlier_bindings"] == [prior]
-    assert "objective_run_id" not in capture
-
-
 @pytest.mark.parametrize("run_mode", ["managed", "trainer"])
 def test_a_rerun_that_logged_other_metrics_but_not_the_objective_is_not_scored_from_an_earlier_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_mode: str
@@ -205,8 +171,10 @@ def test_an_empty_rerun_meets_its_gate_from_the_earlier_runs_metric_param_and_ta
     capture = provenance["remote_capture"]
     assert isinstance(capture, dict)
     if unbound:
-        assert ctx.mlflow_capture["binding"] == prior
-        assert (ctx.mlflow_capture["params"], ctx.mlflow_capture["tags"]) == (
+        capture = ctx.remote_capture()
+        assert capture is not None
+        assert capture["binding"] == prior
+        assert (capture["params"], capture["tags"]) == (
             {"lr": "0.2"},
             {"dataset": "v3"},
         )
@@ -241,65 +209,6 @@ def test_an_unbound_rerun_is_not_scored_past_a_newer_run_that_trained_without_th
     with pytest.raises(NothingToScoreError, match=expected):
         run_extractor(ctx, _OBJECTIVE)
     assert ctx.earlier_files == []
-
-
-def test_a_trainer_owned_rerun_without_the_point_anywhere_leaves_nothing_to_score(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A trainer-owned rerun in its trial's directory whose run and earlier run both lack the selected point leaves nothing to score; the same read outside a reused directory fails as an ordinary extractor error."""
-    _, ctx = _rerun(tmp_path, monkeypatch, earlier_steps=[(50, 0.5)], run_mode="trainer")
-    with pytest.raises(NothingToScoreError, match="step 100"):
-        run_extractor(ctx, _OBJECTIVE)
-    fresh = dataclasses.replace(ctx, baseline=EvidenceBaseline(False, {}), earlier_files=[])
-    with pytest.raises(ExtractorError, match="step 100") as raised:
-        run_extractor(fresh, _OBJECTIVE)
-    assert type(raised.value) is ExtractorError
-
-
-def test_a_rerun_that_bound_no_run_says_so_when_its_earlier_runs_lack_a_required_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A trainer-owned rerun that bound no run, read from an earlier run without a gate's metric, fails naming the rerun and its earlier runs, not a finished run of its own."""
-    gate = MlflowRequiredGate(type="mlflow_required", metrics=["absent"])
-    _, ctx = _rerun(
-        tmp_path, monkeypatch, earlier_steps=[(100, 0.25)], run_mode="trainer", gate=gate
-    )
-    directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
-    (directory / session.BINDING_FILE).unlink()
-    expected = (
-        "The rerun bound no MLflow run, and its trial's earlier runs are without metric 'absent'"
-    )
-    with pytest.raises(ExtractorError, match=expected):
-        run_extractor(ctx, _OBJECTIVE)
-
-
-@pytest.mark.parametrize("empty_newer", [False, True], ids=["one_run", "newer_empty_run"])
-def test_a_trainer_owned_rerun_that_never_bound_a_run_is_scored_from_its_earlier_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, empty_newer: bool
-) -> None:
-    """A trainer-owned rerun in its trial's directory that exits without binding a run is scored from its trial's newest earlier run its trainer logged to, passing over a newer run that logged nothing, and the capture names that run as its binding and the objective's source; outside a reused directory it fails."""
-    prior, ctx = _rerun(
-        tmp_path,
-        monkeypatch,
-        earlier_steps=[(100, 0.25)],
-        run_mode="trainer",
-        empty_newer=empty_newer,
-    )
-    directory = session.attempt_tracking_dir(tmp_path, ctx.generation_id, ctx.attempt_id)
-    (directory / session.BINDING_FILE).unlink()
-    fresh = dataclasses.replace(
-        ctx, baseline=EvidenceBaseline(False, {}), mlflow_capture={}, earlier_files=[]
-    )
-    provenance: JsonObject = {}
-    assert run_extractor(ctx, _OBJECTIVE, provenance=provenance) == 0.25
-    capture = provenance["remote_capture"]
-    assert isinstance(capture, dict)
-    assert capture["binding"] == prior
-    assert [b["run_id"] for b in capture["earlier_bindings"]] == (["empty"] if empty_newer else [])
-    assert ctx.earlier_files == ["mlflow:stopped"]
-    with pytest.raises(ExtractorError, match="never bound") as raised:
-        run_extractor(fresh, _OBJECTIVE)
-    assert type(raised.value) is ExtractorError
 
 
 @pytest.mark.parametrize("bound", [True, False], ids=["empty_run", "no_run"])

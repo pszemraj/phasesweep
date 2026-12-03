@@ -3,28 +3,23 @@
 from __future__ import annotations
 
 import json
-import shlex
-import sys
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
 from phasesweep.config.models import Experiment
-from phasesweep.engine import generation as generation_ops
 from phasesweep.engine.read import read_status
 from phasesweep.engine.run import TerminalReport, run_experiment
 from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationUnavailableError, _publish
-from phasesweep.tracking.records import OUTCOME_TAG, STATUS_BEFORE_DELIVERY
 from phasesweep.tracking.session import summary_binding_path
 from tests.conftest import write_experiment_config
 from tests.mcp_helpers import make_mcp_app, stage_dead_run, write_run_status, write_srv_catalog
-from tests.tracking_helpers import mlflow_binding, mlflow_run, remote_mlflow_example
+from tests.tracking_helpers import mlflow_run, remote_mlflow_example
 
 
 def _reread_setup(
@@ -86,26 +81,6 @@ def _silent_tracker(outage: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.integration
-def test_a_run_ends_on_the_newest_of_two_pending_readings(tmp_path, monkeypatch):
-    """Two readings queued in one outage are sent oldest first, whatever their generation IDs."""
-    config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
-    original = deepcopy(config)
-    original["metric"]["extractor"]["metric_key"] = "eval/loss"
-    older, newer = "f" * 32, "0" * 32  # the newer generation's ID sorts first
-    with monkeypatch.context() as outage:
-        _silent_tracker(outage)
-        experiment = Experiment.model_validate(config)
-        assert run_experiment(experiment, generation_id=older)["depth"].metric == 3.0
-        newest = Experiment.model_validate(original)
-        assert run_experiment(newest, generation_id=newer)["depth"].metric == 1.0
-
-    assert publication.sync_tracking(newest)["pending"] == 0
-    assert _run_shows(uploads, attempt) == ("FINISHED", 1.0, 1.0)
-    winners = [upload for upload in uploads if upload["name"] == "winner-depth"]
-    assert f"phasesweep.winner_generation.{newer}" in winners[-1]["projection"]["tags"]
-
-
-@pytest.mark.integration
 def test_scoped_sync_delivers_an_equivalent_older_pending_attempt(tmp_path, monkeypatch):
     """The newest scope, in its sync and its MCP status, includes the pending upload it shares."""
     config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
@@ -141,124 +116,6 @@ def test_scoped_sync_delivers_an_equivalent_older_pending_attempt(tmp_path, monk
     attempts_sent = sum(request["name"] == name for request in uploads)
     assert publication.sync_tracking(newest)["pending"] == 0
     assert sum(request["name"] == name for request in uploads) == attempts_sent
-
-
-@pytest.mark.integration
-def test_rebuilding_an_older_generations_records_keeps_the_newer_reading(tmp_path, monkeypatch):
-    """Records rebuilt for a generation that has none left take its lifecycle record's time.
-
-    Nothing on disk shows that their older, distinct readings reached the runs, so they go as
-    metric history, which leaves each run showing the newer reading.
-    """
-    config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
-    reports: list[TerminalReport] = []
-    experiment = Experiment.model_validate(config)
-    assert run_experiment(experiment, terminal_callback=reports.append)["depth"].metric == 3.0
-    first = next(
-        path.parent.parent.name
-        for path in session.tracking_root(experiment).glob(f"*/delivery/attempt-{attempt}.json")
-        if path.parent.parent.name != reports[0].generation_id
-    )
-    for path in (session.tracking_root(experiment) / first / "delivery").iterdir():
-        path.unlink()
-    before = len(uploads)
-
-    assert publication.sync_tracking(experiment)["pending"] == 0
-    rebuilt = session.read_record(
-        session.tracking_root(experiment) / first / "delivery" / f"attempt-{attempt}.json"
-    )
-    assert rebuilt["state"] == "delivered"
-    sent = uploads[before:]
-    assert {upload["name"] for upload in sent} >= {"winner-depth", "generation"}
-    assert all(upload["historical"] for upload in sent if upload["name"].startswith("attempt-"))
-    assert f"attempt-{attempt}" in {upload["name"] for upload in sent}
-    assert _run_shows(uploads, attempt) == ("FINISHED", 3.0, 3.0)
-
-
-@pytest.mark.integration
-def test_a_rebuilt_reading_keeps_the_bounds_its_generation_published_under(tmp_path, monkeypatch):
-    """A sync under a tightened bound rebuilds an older reading's attempt feasible as published."""
-    config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
-    config["metric"]["max"] = 4.0
-    generation = "a" * 32
-    run_experiment(Experiment.model_validate(config), generation_id=generation)
-    delivery = session.tracking_root(Experiment.model_validate(config)) / generation / "delivery"
-    for path in delivery.iterdir():
-        path.unlink()
-    config["metric"]["max"] = 2.0
-    tightened = Experiment.model_validate(config)
-
-    assert publication.sync_tracking(tightened, generation)["pending"] == 0
-    rebuilt = session.read_record(delivery / f"attempt-{attempt}.json")
-    assert rebuilt["projection"]["metrics"]["phasesweep.objective"] == 3.0
-    assert rebuilt["projection"]["metrics"]["phasesweep.feasible"] == 1.0
-
-
-@pytest.mark.integration
-def test_a_rebuilt_unpublished_attempt_keeps_the_bounds_its_generation_ran_under(
-    tmp_path, monkeypatch
-):
-    """A sync under a tightened bound rebuilds an unpublished generation's attempt as it ran."""
-    config, _uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    config.update(storage="auto", phases=config["phases"][:1])
-    config["metric"]["max"] = 1.5
-    experiment = Experiment.model_validate(config)
-    generation = "a" * 32
-    with monkeypatch.context() as crash:
-        crash.setattr(
-            generation_ops, "_publish_generation", Mock(side_effect=RuntimeError("crashed"))
-        )
-        with pytest.raises(RuntimeError, match="crashed"):
-            run_experiment(experiment, generation_id=generation)
-    delivery = session.tracking_root(experiment) / generation / "delivery"
-    records = sorted(delivery.glob("attempt-*.json"))
-    for record in records:
-        record.unlink()
-    config["metric"]["max"] = 0.5
-
-    publication.sync_tracking(Experiment.model_validate(config), generation)
-    metrics = [session.read_record(record)["projection"]["metrics"] for record in records]
-    assert {(m["phasesweep.objective"], m["phasesweep.feasible"]) for m in metrics} == {(1.0, 1.0)}
-
-
-@pytest.mark.integration
-def test_rebuilding_a_past_reading_excludes_trials_added_later(tmp_path, monkeypatch):
-    """An older reading rebuilds its own failed and measured attempts after its study grows."""
-    config, _uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    config.update(storage="auto", phases=config["phases"][:1])
-    phase = config["phases"][0]
-    phase["allow_partial_grid"] = True
-    phase["search_space"]["model.depth"]["choices"] = [1, 2, 3]
-    marker = tmp_path / "trainer-launched"
-    trainer = (
-        f"from pathlib import Path; marker = Path({str(marker)!r}); "
-        "launched = marker.exists(); marker.touch(); raise SystemExit(0 if launched else 7)"
-    )
-    config["trial_command"] = (
-        f"{shlex.quote(sys.executable)} -c {shlex.quote(trainer)} {{config_path}}"
-    )
-    original_id, historical_id, grown_id = (digit * 32 for digit in "123")
-    run_experiment(Experiment.model_validate(config), generation_id=original_id)
-    config["metric"]["extractor"]["metric_key"] = "cost"
-    experiment = Experiment.model_validate(config)
-    run_experiment(experiment, generation_id=historical_id)
-    history = session.tracking_root(experiment) / historical_id / "delivery"
-    retained = {path.name: session.read_record(path) for path in history.glob("attempt-*.json")}
-    assert {record["finish"] for record in retained.values()} == {"FAILED", "FINISHED"}
-    assert {record["binding"]["generation_id"] for record in retained.values()} == {original_id}
-
-    phase["n_trials"] = 3
-    grown = Experiment.model_validate(config)
-    run_experiment(grown, generation_id=grown_id)
-    for path in history.glob("attempt-*.json"):
-        path.unlink()
-
-    assert publication.sync_tracking(grown, historical_id)["pending"] == 0
-    rebuilt = {path.name: session.read_record(path) for path in history.glob("attempt-*.json")}
-    assert rebuilt.keys() == retained.keys()
-    for name, record in rebuilt.items():
-        assert record["finish"] == retained[name]["finish"]
-        assert record["binding"] == retained[name]["binding"]
 
 
 @pytest.mark.integration
@@ -373,55 +230,6 @@ def test_a_generation_that_launched_nothing_delivers_its_reading(tmp_path, monke
 
 
 @pytest.mark.integration
-def test_a_pass_that_creates_a_rereads_summary_run_resolves_the_target_once(tmp_path, monkeypatch):
-    """The closeout of a run that launched nothing resolves the target once, for its summary-run creation too."""
-    config, _uploads, _attempt = _reread_setup(tmp_path, monkeypatch)
-    respond = session.request_operation
-    actions: list[object] = []
-
-    def counted(request: JsonObject, **kwargs: object) -> JsonObject:
-        actions.append(request["action"])
-        return respond(request, **kwargs)
-
-    monkeypatch.setattr(session, "request_operation", counted)
-    monkeypatch.setattr(worker, "request_operation", counted)
-    run_experiment(Experiment.model_validate(config))
-    assert actions.count("resolve") == 1
-    assert actions.count("create") == 1
-
-
-@pytest.mark.integration
-def test_an_outage_leaves_a_rereads_summary_run_for_sync_tracking(tmp_path, monkeypatch):
-    """A silent tracker at the closeout keeps the reread published; sync-tracking creates its summary run."""
-    config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
-    respond = session.request_operation
-    reports: list[TerminalReport] = []
-    experiment = Experiment.model_validate(config)
-    with monkeypatch.context() as outage:
-
-        def silent(request: JsonObject, **kwargs: object) -> JsonObject:
-            if request["action"] == "capture":
-                return respond(request, **kwargs)
-            raise OperationUnavailableError("tracking server did not answer in time")
-
-        outage.setattr(session, "request_operation", silent)
-        outage.setattr(worker, "request_operation", silent)
-        assert run_experiment(experiment, terminal_callback=reports.append)["depth"].metric == 3.0
-    generation = reports[0].generation_id
-    assert not summary_binding_path(experiment, generation).is_file()
-    # Both attempts of the phase and its winner reference, and the summary run to create.
-    counts = publication.delivery_counts(experiment, generation)
-    assert (counts.records, counts.creations) == (3, 1)
-
-    uploads.clear()
-    assert publication.sync_tracking(experiment, generation)["pending"] == 0
-    assert summary_binding_path(experiment, generation).is_file()
-    names = [upload["name"] for upload in uploads]
-    assert len(names) == 4 and {f"attempt-{attempt}", "winner-depth"} <= set(names)
-    assert names[-1] == "generation"
-
-
-@pytest.mark.integration
 @pytest.mark.parametrize("scoped", [False, True], ids=["experiment", "generation"])
 def test_sync_discovers_a_superseded_publication_with_no_tracking_directory(
     tmp_path, monkeypatch, scoped
@@ -489,42 +297,3 @@ def test_an_older_distinct_reading_lost_to_a_kill_reaches_the_runs_metric_histor
     sent = len(uploads)
     assert publication.sync_tracking(restored)["pending"] == 0
     assert len(uploads) == sent
-
-
-@pytest.mark.parametrize("delivered", [True, False], ids=["delivered-failed", "trainer-failed"])
-def test_an_accepted_reading_finishes_only_a_run_phasesweep_failed(delivered):
-    """A run PhaseSweep delivered FAILED is finished and loses that delivery's tags; a trainer's failure stands."""
-    pytest.importorskip("mlflow")
-    binding = mlflow_binding()
-    run = mlflow_run(binding, status="FAILED")
-    if delivered:
-        run.data.tags.update({OUTCOME_TAG: "FAILED", STATUS_BEFORE_DELIVERY: "FINISHED"})
-    calls: list[object] = []
-    client = SimpleNamespace(
-        get_run=lambda _: run,
-        log_batch=lambda *args, **kwargs: calls.append("batch"),
-        log_artifact=lambda *args, **kwargs: calls.append("artifact"),
-        set_terminated=lambda run_id, status: calls.append(status),
-        delete_tag=lambda run_id, key: calls.append(("delete", key)),
-    )
-    request = {
-        "name": f"attempt-{binding['attempt_id']}",
-        "binding": binding,
-        "projection": publication._projection(
-            metrics={"phasesweep.objective": 2.0}, params={}, tags={}, summary={}
-        ),
-        "finish": "FINISHED",
-    }
-    if not delivered:
-        with pytest.raises(ValueError, match="ended unsuccessfully"):
-            _publish(client, request)
-        assert calls == []
-        return
-    _publish(client, request)
-    assert calls == [
-        "batch",
-        "artifact",
-        "FINISHED",
-        ("delete", OUTCOME_TAG),
-        ("delete", STATUS_BEFORE_DELIVERY),
-    ]

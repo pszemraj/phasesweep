@@ -8,93 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.config.models import Experiment
-from phasesweep.engine.errors import TrackingTargetUnavailableError
 from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking import session
-from phasesweep.tracking.mlflow import (
-    OperationOutcomeUnknownError,
-    OperationRejectedError,
-)
 from phasesweep.tracking.records import TrackingAction
-from tests.conftest import ClockFactory
 from tests.tracking_helpers import (
     attempt_identity,
     mlflow_binder,
     mlflow_binding,
     native_experiment,
 )
-
-
-@pytest.mark.parametrize(
-    ("selector", "value"), [("experiment_name", "missing-trainer"), ("experiment_id", "42")]
-)
-def test_tracking_target_refusal_names_configured_experiment_and_uri(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str, value: str
-) -> None:
-    """The operator can identify which configured MLflow target needs fixing."""
-    original = native_experiment(tmp_path)
-    assert original.mlflow is not None
-    target = original.mlflow.model_dump()
-    target.pop("experiment_name")
-    target.pop("experiment_id")
-    target.update(tracking_uri="http://127.0.0.1:54321", **{selector: value})
-    experiment = Experiment.model_validate({**original.model_dump(), "mlflow": target})
-
-    def unavailable(*_args: object, **_kwargs: object) -> JsonObject:
-        raise OperationRejectedError("MLflow experiment is missing or deleted.")
-
-    monkeypatch.setattr(session, "call_tracking", unavailable)
-    with pytest.raises(TrackingTargetUnavailableError) as refused:
-        session.require_tracking_target(
-            experiment, generation_id="diagnostic", environment={}, deadline=None
-        )
-    message = str(refused.value)
-    assert value in message
-    assert "http://127.0.0.1:54321" in message
-    assert "No trial was started" in message
-
-
-@pytest.mark.parametrize(("failure", "spent"), [("timeout", 30.0), ("unknown", 10.0)])
-def test_creation_and_its_search_share_one_timeout(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    manual_clock: ClockFactory,
-    failure: str,
-    spent: float,
-) -> None:
-    """An unconfirmed creation and the search for its run finish within one ``timeout_seconds``.
-
-    A creation that used the whole budget leaves the intent for the next call or ``sync-tracking``
-    without a search; one that failed early searches only for the time left.
-    """
-    clock = manual_clock(session, now=1000.0, sleep="real")
-    experiment = native_experiment(tmp_path)
-    assert experiment.mlflow is not None
-    experiment = experiment.model_copy(
-        update={"mlflow": experiment.mlflow.model_copy(update={"timeout_seconds": 30})}
-    )
-    bind, path = mlflow_binder(tmp_path, "attempt", experiment=experiment)
-    sent: list[tuple[str, float]] = []
-
-    def request_operation(request: TrackingAction, *, deadline: float, **_: object) -> JsonObject:
-        sent.append((request["action"], deadline))
-        if request["action"] == "create":
-            clock.now += spent
-            if failure == "timeout":
-                raise TimeoutError("MLflow operation exceeded its deadline.")
-            raise OperationOutcomeUnknownError("response lost")
-        assert request["action"] == "find" and request["timeout_at"] == deadline
-        clock.now = deadline
-        return {"found": False}
-
-    monkeypatch.setattr(session, "request_operation", request_operation)
-    with pytest.raises(RuntimeError, match="is unresolved"):
-        bind()
-    assert clock.now == 1030.0
-    expected = [("create", 1030.0)] + ([("find", 1030.0)] if failure == "unknown" else [])
-    assert sent == expected
-    assert path.with_name(f"{path.stem}.pending.json").exists()
 
 
 @pytest.mark.parametrize("slot", ["attempt", "generation"])

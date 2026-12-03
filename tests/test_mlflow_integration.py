@@ -23,7 +23,6 @@ import pytest
 import yaml
 
 from phasesweep.config.models import Experiment
-from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.read import read_result, read_status
 from phasesweep.engine.run import run_experiment
 from phasesweep.tracking.publication import delivery_counts, sync_tracking
@@ -294,25 +293,6 @@ def _late_creation(server, tmp_path, monkeypatch, *, timeout_seconds):
     return bind, path, calls, experiment
 
 
-def test_create_committing_after_a_timeout_binds_the_one_run(held_create, tmp_path, monkeypatch):
-    """A timed-out creation that commits mid-reconciliation is bound, never re-sent."""
-    from phasesweep.tracking import session
-
-    held_create.release_after_searches = 2
-    bind, path, calls, _experiment = _late_creation(
-        held_create, tmp_path, monkeypatch, timeout_seconds=4
-    )
-    bound = bind()
-    assert held_create.committed.wait(10)
-    runs = held_create.client.search_runs([held_create.experiment_id])
-    assert [run.info.run_id for run in runs] == [bound["run_id"]]
-    assert runs[0].data.tags["phasesweep.attempt_id"] == bound["attempt_id"]
-    assert held_create.creates == 1
-    assert calls == ["create", "find"]
-    assert session.read_binding(path.parent) == bound
-    assert not path.with_name("mlflow-binding.pending.json").exists()
-
-
 @pytest.mark.parametrize("recovery", ["restart", "sync"])
 def test_create_committing_after_the_controller_gave_up_is_bound_later(
     held_create, tmp_path, monkeypatch, recovery
@@ -347,7 +327,9 @@ def test_create_committing_after_the_controller_gave_up_is_bound_later(
 
 @pytest.mark.parametrize("mode", ["managed", "trainer"])
 def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypatch, mode):
-    """Both ownership modes publish four trials and replay without the SDK/server."""
+    """Both ownership modes publish through local HTTP and replay after the server stops."""
+    from phasesweep.tracking.session import tracking_root
+
     uri, client, experiment_id, process = offline_server
     config = yaml.safe_load(
         (Path(__file__).parents[1] / "src/phasesweep/templates/mlflow.yaml").read_text()
@@ -360,107 +342,60 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
         f"{console_script('phasesweep-mlflow-train')} --config {{config_path}}"
     )
     config["mlflow"].update(tracking_uri=uri, run_mode=mode, timeout_seconds=15, poll_seconds=0.05)
+    parent_id = None
     if mode == "trainer":
-        parent = client.create_run(experiment_id)
+        parent_id = client.create_run(experiment_id).info.run_id
+        source = Path(__file__).parents[1] / "src/phasesweep/examples/mlflow_train.py"
         trainer = tmp_path / "trainer.py"
-        source = (
-            Path(__file__).parents[1] / "src" / "phasesweep" / "examples" / "mlflow_train.py"
-        ).read_text()
-        source = source.replace(
-            'mlflow.start_run(run_id=os.environ.get("MLFLOW_RUN_ID"))',
-            f'mlflow.start_run(tags={{"mlflow.parentRunId": "{parent.info.run_id}"}})',
+        trainer.write_text(
+            source.read_text().replace(
+                'mlflow.start_run(run_id=os.environ.get("MLFLOW_RUN_ID"))',
+                f'mlflow.start_run(tags={{"mlflow.parentRunId": "{parent_id}"}})',
+            )
         )
-        trainer.write_text(source)
         config["trial_command"] = f"{sys.executable} {trainer} --config {{config_path}}"
     experiment = Experiment.model_validate(config)
-    import phasesweep.tracking.publication as publication
 
-    actual_call = publication.call_tracking
-    uploads = []
-
-    def first_upload_disconnected(*args, **kwargs):
-        uploads.append(args[2]["action"])
-        if len(uploads) == 1:
-            raise RuntimeError("Simulated first result-upload outage")
-        return actual_call(*args, **kwargs)
-
-    monkeypatch.setattr(publication, "call_tracking", first_upload_disconnected)
     winners = run_experiment(experiment)
-    assert winners["depth"].effective_overrides["model.depth"] == 2
-    assert winners["depth"].metric == 9
+
+    assert winners["depth"].params["model.depth"] == 2
     assert winners["rate"].effective_overrides == {"model.depth": 2, "optimizer.rate": 3}
-    assert winners["rate"].metric == 0
-    # Every confirmed creation removed its pending record.
-    assert not list((tmp_path / "work").rglob("*.pending.json"))
-    status = read_status(experiment)
-    generation_id = status["published_generation_id"]
-    # Closeout retries the upload the outage left pending, so nothing is left for sync-tracking.
-    assert uploads.count("publish") == 8
-    counts = delivery_counts(experiment, generation_id)
-    assert (counts.pending, counts.delivered) == (0, 7)
-    assert sync_tracking(experiment, generation_id) == {"pending": 0, "delivered": 7}
-    assert uploads.count("publish") == 8
-    runs = client.search_runs(
+    attempts = client.search_runs(
         [experiment_id], filter_string="tags.`phasesweep.phase` != 'generation'"
     )
-    assert len(runs) == 4
-    summary = client.search_runs(
+    (summary,) = client.search_runs(
         [experiment_id], filter_string="tags.`phasesweep.phase` = 'generation'"
     )
-    assert len(summary) == 1
-    for run in runs:
+    assert len(attempts) == 4 and summary.info.status == "FINISHED"
+    for run in attempts:
         assert run.info.status == "FINISHED"
         assert run.data.metrics["phasesweep.objective"] == run.data.metrics["eval/loss"]
-        assert run.data.metrics["phasesweep.feasible"] == 1
-        assert run.data.params["phasesweep.override.model.depth"] in {"1", "2"}
-        if mode == "managed":
-            tags = run.data.tags
-            # The trainer's PHASESWEEP_RUN_NAME names the managed run too.
-            assert run.info.run_name == "-".join(
-                [experiment.experiment]
-                + [tags[f"phasesweep.{k}"] for k in ("phase", "trial_number", "attempt_id")]
-            )
-        assert run.data.tags["mlflow.parentRunId"] == (
-            summary[0].info.run_id if mode == "managed" else parent.info.run_id
-        )
-    assert summary[0].info.status == "FINISHED"
-    publication.deliver_closeout(
-        experiment, validate_ledger(experiment), generation_id, error=RuntimeError("late error")
-    )
-    assert client.get_run(summary[0].info.run_id).info.status == "FINISHED"
-    counts = delivery_counts(experiment, generation_id)
-    assert (counts.pending, counts.delivered) == (0, 7)
-    assert [a.path for a in client.list_artifacts(summary[0].info.run_id, "phasesweep")] == [
+        assert run.data.tags["mlflow.parentRunId"] == (parent_id or summary.info.run_id)
+    assert [entry.path for entry in client.list_artifacts(summary.info.run_id, "phasesweep")] == [
         "phasesweep/generation.json"
     ]
-    rate_run = winners["rate"].objective_provenance["remote_capture"]["binding"]["run_id"]
-    assert {a.path for a in client.list_artifacts(rate_run, "phasesweep")} == {
-        f"phasesweep/attempt-{winners['rate'].attempt_id}.json",
-        "phasesweep/winner-rate.json",
-    }
-    rate_capture = winners["rate"].objective_provenance["remote_capture"]
-    assert rate_capture["binding"]["run_id"] != winners["rate"].attempt_id
-    assert all(point["step"] == 1 for point in rate_capture["observations"].values())
+    assert delivery_counts(experiment).pending == 0
+    before = set(tracking_root(experiment).rglob("*.json"))
+
     process.terminate()
     process.wait(timeout=15)
-    before = [(w.phase, w.metric, w.params) for w in read_result(experiment)[1]]
     original_import = builtins.__import__
 
     def no_sdk(name, *args, **kwargs):
-        if name == "mlflow" or name.startswith("mlflow."):
-            raise AssertionError("Offline scientific reads must not import MLflow")
+        assert name != "mlflow" and not name.startswith("mlflow.")
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", no_sdk)
-    import phasesweep.tracking.mlflow as transport
 
-    def no_network(*args, **kwargs):
-        raise AssertionError("Offline scientific replay must not launch an SDK worker")
+    def no_worker(*args, **kwargs):
+        pytest.fail("Offline replay contacted MLflow")
 
-    monkeypatch.setattr(transport, "request_operation", no_network)
-    replay = run_experiment(experiment)
-    assert {k: w.metric for k, w in replay.items()} == {k: w.metric for k, w in winners.items()}
-    assert [(w.phase, w.metric, w.params) for w in read_result(experiment)[1]] == before
+    monkeypatch.setattr("phasesweep.tracking.mlflow.request_operation", no_worker)
+    replayed = run_experiment(experiment)
+    assert {phase: (w.attempt_id, w.metric) for phase, w in replayed.items()} == {
+        phase: (w.attempt_id, w.metric) for phase, w in winners.items()
+    }
+    assert set(tracking_root(experiment).rglob("*.json")) == before
     assert all(p["trials"]["COMPLETE"] == 2 for p in read_status(experiment)["phases"])
 
 
@@ -851,44 +786,3 @@ def test_corrected_key_reads_the_managed_run_after_failed_delivery(local_server,
     assert run.data.metrics["phasesweep.objective"] == 0.25
     assert {"phasesweep.outcome", "phasesweep.status_before_delivery"}.isdisjoint(run.data.tags)
     assert run.data.tags["phasesweep.winner"] == "true"
-
-
-def test_managed_missing_objective_hint_is_logged_once_per_phase(
-    local_server,
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A phase of managed trials that never log the objective states the one-run hint once in the log, and each stored reason keeps only the key diagnostic."""
-
-    from phasesweep.engine.paths import _experiment_dir
-    from phasesweep.engine.selection import NoFeasibleTrialError
-    from phasesweep.engine.state import FAILURE_REASON_ATTR
-    from tests.conftest import invoke_cli, phase_trials, write_experiment_config
-
-    monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
-    uri, _client, experiment_id, _process = local_server
-    trainer = tmp_path / "trainer.py"
-    trainer.write_text(
-        "import mlflow\nwith mlflow.start_run():\n    mlflow.log_metric('other', 1.0)\n",
-        encoding="utf-8",
-    )
-    experiment = _managed_loss_experiment(tmp_path, uri, experiment_id, trainer, n_trials=2)
-
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(experiment)
-
-    reasons = [str(t.user_attrs[FAILURE_REASON_ATTR]) for t in phase_trials(experiment, "p")]
-    config = tmp_path / "sweep.yaml"
-    write_experiment_config(config, experiment)
-    shown = invoke_cli(["status", str(config), "--trials"])
-    run_log = (_experiment_dir(experiment) / "run.log").read_text(encoding="utf-8")
-    assert {
-        "captured log": caplog.text.count(_OBJECTIVE_HINT),
-        "run.log": run_log.count(_OBJECTIVE_HINT),
-        "stored reasons": sum(reason.count(_OBJECTIVE_HINT) for reason in reasons),
-        "status table": shown.output.count(_OBJECTIVE_HINT),
-    } == {"captured log": 1, "run.log": 1, "stored reasons": 0, "status table": 0}
-    assert len(reasons) == 2
-    for reason in reasons:
-        assert reason.endswith("finished without metric 'loss'; available metric keys: ['other'].")

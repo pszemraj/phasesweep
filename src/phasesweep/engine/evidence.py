@@ -51,8 +51,8 @@ from phasesweep.evidence.evaluation import (
     TrialPathError,
     extractor_config_fingerprint,
     resolve_evidence_file,
-    retained_evidence_digests,
     retained_evidence_dir,
+    retained_evidence_files,
     trial_file,
 )
 from phasesweep.evidence.mlflow import compile_query as compile_mlflow_query
@@ -202,12 +202,9 @@ def _preserve_shared_measurements(
     """
     for measurement in measurements:
         attempt_dir = _attempt_dir(trial_dir.parent, measurement.attempt_id)
-        if measurement.digest in retained_evidence_digests(attempt_dir, measurement.path):
-            retained = retained_evidence_dir(attempt_dir, measurement.path) / measurement.digest
-            if file_sha256(retained) == measurement.digest:
-                continue
-            # A damaged copy is rebuilt below while the original still holds the measured
-            # bytes; with neither, no reader can use the measurement and nothing is lost.
+        retained = retained_evidence_files(attempt_dir, measurement.path).get(measurement.digest)
+        if retained is not None and file_sha256(retained) == measurement.digest:
+            continue
         try:
             original = trial_file(trial_dir, attempt_dir, measurement.path)
             info = original.stat()

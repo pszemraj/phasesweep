@@ -7,7 +7,7 @@ import json
 import logging
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
@@ -1082,12 +1082,10 @@ def read_finished_attempt(
     if reader_generation_id is not None and (ctx.mlflow_query or ctx.wandb_query):
         worker = tracking_operation(current, reader_generation_id)
     with worker as process_slot:
+        ctx.worker_process = process_slot
         result = extract_trial_result(
             experiment=reading,
-            executed=ExecutedTrial(
-                replace(ctx, worker_process=process_slot),
-                ProcessResult(0, False, -1, trainer_duration),
-            ),
+            executed=ExecutedTrial(ctx, ProcessResult(0, False, -1, trainer_duration)),
             gates=gates,
             deadline=deadline,
         )
