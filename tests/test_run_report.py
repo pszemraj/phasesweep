@@ -58,6 +58,7 @@ from tests.conftest import (
     FAKE_TRAIN_METRIC,
     add_synthetic_trial,
     grid_experiment,
+    invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     phase_study,
@@ -1625,6 +1626,10 @@ def test_the_summary_says_how_many_results_reran_an_interrupted_trial(
         "             interrupted: 1 of 2 results came from a rerun, the winner among them"
     )
     assert sum("interrupted:" in line for line in lines) == 1
+    winners = invoke_cli(["show-winners", str(config)])
+    assert "\n# interrupted: 1 of 2 results came from a rerun, the winner among them\n" in (
+        winners.output
+    )
     assert interrupted_clause(InterruptedReruns(results=13, reruns=2, earlier_attempt=1)) == (
         "2 of 13 results came from a rerun; 1 scored from an earlier attempt's result"
     )
