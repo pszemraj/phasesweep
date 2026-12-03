@@ -1,5 +1,7 @@
 """Which configuration edits change the phase study or the published experiment identity."""
 
+from itertools import combinations
+
 import pytest
 
 from phasesweep.config.models import Constraint, Experiment, Metric, Observation, Phase
@@ -33,17 +35,21 @@ _REPEATS = {
 _GATES = {"gate-int": 1, "gate-str": "1", "gate-bool": True, "gate-float": 1.0, "gate-null": None}
 
 
-def _wandb_experiment(name: str, poll: float, timeout: float) -> Experiment:
+def _wandb_experiment(name: str, poll: float, timeout: float, axis: str = "_step") -> Experiment:
     """Give the metric, constraint and gate the same W&B read controls.
 
     :param str name: Metric label.
     :param float poll: Poll interval in seconds.
     :param float timeout: Read timeout in seconds.
+    :param str axis: Metric evaluation axis.
     :return Experiment: Experiment with a single W&B source.
     """
     source = {"entity": "e", "project": "p", "poll_seconds": poll, "timeout_seconds": timeout}
     return make_experiment(
-        metric=Metric(name=name, extractor=WandbExtractor(type="wandb", metric_key="m", **source)),
+        metric=Metric(
+            name=name,
+            extractor=WandbExtractor(type="wandb", metric_key="m", evaluation_axis=axis, **source),
+        ),
         constraints=[
             Constraint(
                 name="c", extractor=WandbExtractor(type="wandb", metric_key="c", **source), max=1
@@ -140,6 +146,7 @@ def variants(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Experiment]:
             for name, (metric, constraint) in _BOUNDS.items()
         },
         "wandb": wandb,
+        "wandb-axis": _wandb_experiment("loss", 2.0, 120.0, "eval/step"),
         "wandb-read-controls": _wandb_experiment("loss", 0.5, 600.0),
         "wandb-metric-name": _wandb_experiment("eval_loss", 2.0, 120.0),
         "wandb-goal": wandb.model_copy(
@@ -206,16 +213,17 @@ def variants(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Experiment]:
         pytest.param(("wandb", "wandb-read-controls"), False, False, id="tracker-read-controls"),
         pytest.param(("wandb", "wandb-metric-name"), False, False, id="metric-name"),
         pytest.param(("wandb", "wandb-goal"), True, True, id="metric-goal"),
+        pytest.param(("wandb", "wandb-axis"), True, True, id="evaluation-axis"),
         *(
             pytest.param(("base", name), False, False, id=name)
             for name in ("observe-peak", "observe-other-peak", "observe-two")
         ),
         *(
-            pytest.param(("no-repeats", name), True, True, id=name)
-            for name in _REPEATS
-            if name != "no-repeats"
+            pytest.param(pair, True, True, id="-vs-".join(pair))
+            for pair in combinations(_REPEATS, 2)
         ),
         *(pytest.param(("base", name), True, True, id=name) for name in _GATES),
+        *(pytest.param(pair, True, True, id="-vs-".join(pair)) for pair in combinations(_GATES, 2)),
     ],
 )
 def test_fingerprint_mutation(
@@ -253,20 +261,3 @@ def test_tracker_read_controls_and_the_metric_name_are_not_semantic(
         for name in ("wandb", "wandb-read-controls", "wandb-metric-name")
     ]
     assert len({extractor_config_fingerprint(source) for source in sources}) == 1
-
-
-def test_repeats_block_is_semantic(variants: dict[str, Experiment]) -> None:
-    """Every pair of repeat configurations yields distinct study and publication identities."""
-    repeats = [variants[name] for name in _REPEATS]
-    assert len({_phase_fingerprint(e, e.phases[0], {}) for e in repeats}) == len(repeats)
-    assert len({_experiment_semantic_fingerprint(e) for e in repeats}) == len(repeats)
-
-
-def test_json_equals_gate_scalar_types_move_the_phase_fingerprint(
-    variants: dict[str, Experiment],
-) -> None:
-    """JSON equality compares scalar types, so even true, 1 and 1.0 need distinct study identities."""
-    fingerprints = {
-        name: _phase_fingerprint(variants[name], variants[name].phases[0], {}) for name in _GATES
-    }
-    assert len(set(fingerprints.values())) == len(fingerprints), fingerprints

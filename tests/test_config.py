@@ -168,19 +168,6 @@ def test_config_load_normalizes_evidence_paths_and_refuses_one_outside_the_trial
             load_experiment(write_yaml(tmp_path, yaml.safe_dump(payload)))
 
 
-def test_evaluation_axis_is_part_of_study_identity():
-    from phasesweep.engine.fingerprints import _phase_fingerprint
-
-    def fingerprint(axis):
-        extractor = WandbExtractor(
-            type="wandb", entity="e", project="p", metric_key="eval/loss", evaluation_axis=axis
-        )
-        experiment = make_experiment(metric=Metric(extractor=extractor))
-        return _phase_fingerprint(experiment, experiment.phases[0], {})
-
-    assert fingerprint("_step") != fingerprint("eval/step")
-
-
 def test_wandb_numeric_duplicates_must_agree_on_merging_attempts() -> None:
     """An objective and a constraint using the same key must agree on its numeric policy."""
     objective = WandbExtractor(
