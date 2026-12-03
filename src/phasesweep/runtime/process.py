@@ -407,7 +407,7 @@ def _spawn_blocked_supervisor(
     stderr: IO[str],
     deadline: float | None = None,
     gpu_lease_fds: Collection[int] = (),
-    lifecycle_args: tuple[str, str, str] | tuple[()] = (),
+    lifecycle_args: tuple[str, str, str],
     label: str,
 ) -> tuple[subprocess.Popen[bytes], int, int, int]:
     """Spawn and register a supervisor whose trainer waits for a launch payload.
@@ -419,14 +419,13 @@ def _spawn_blocked_supervisor(
     :param IO[str] stderr: Already-open file handle that receives the subprocess stderr.
     :param float | None deadline: Absolute ``time.monotonic()`` launch deadline, or ``None``.
     :param Collection[int] gpu_lease_fds: GPU-lock descriptors inherited only by the guardian.
-    :param tuple[str, str, str] | tuple[()] lifecycle_args: Attempt dir, id, start, or none.
+    :param tuple[str, str, str] lifecycle_args: Attempt directory, identity, and start time.
     :param str label: What the interrupt line calls the registered group.
     :raises _LaunchDeadlineExpired: When readiness exceeds the deadline; the group is aborted.
     :raises RuntimeError: When readiness times out or the ready frame is invalid.
     :raises UnsafeProcessCleanupError: When a failed or interrupted launch leaves cleanup unsure.
     :return tuple[subprocess.Popen[bytes], int, int, int]: Guardian, group, ack pipe, status pipe.
     """
-    lifecycle = (*lifecycle_args, str(ATTEMPT_LIFECYCLE_SCHEMA_VERSION)) if lifecycle_args else ()
     ready_read, ready_write = os.pipe()
     ack_read, ack_write = os.pipe()
     proc: subprocess.Popen[bytes] | None = None
@@ -440,7 +439,8 @@ def _spawn_blocked_supervisor(
                 _SUPERVISOR_SCRIPT_PATH,
                 str(ready_write),
                 str(ack_read),
-                *lifecycle,
+                *lifecycle_args,
+                str(ATTEMPT_LIFECYCLE_SCHEMA_VERSION),
             ],
             # The trainer's environment arrives with its payload, after its identity is durable.
             env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},

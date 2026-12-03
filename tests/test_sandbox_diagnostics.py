@@ -9,6 +9,7 @@ from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.runner import _terminal_error
 from phasesweep.runtime.files import UnsafeLockPathError
 from phasesweep.runtime.gpu import GpuPool
+from tests.conftest import make_experiment
 
 
 def test_mcp_lock_access_failure_has_operator_remediation() -> None:
@@ -44,7 +45,7 @@ def test_gpu_enumeration_refusal_names_the_fix_and_the_host_shell_route(
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
 
     with pytest.raises(GpuConfigurationError, match="could not enumerate GPUs") as failure:
-        GpuPool.create(n_jobs=1)
+        GpuPool.for_phase(make_experiment().phases[0])
 
     step = operator_step(failure.value)
     assert step.startswith("Fix nvidia-smi.")
@@ -53,6 +54,7 @@ def test_gpu_enumeration_refusal_names_the_fix_and_the_host_shell_route(
     assert "sandboxed shell" not in str(failure.value)
     assert "gpu_policy" not in str(failure.value) + step
 
-    with GpuPool.create(n_jobs=1, policy="none").acquire() as assignment:
+    cpu = make_experiment(gpu_policy="none").phases[0]
+    with GpuPool.for_phase(cpu).acquire() as assignment:
         assert assignment.visible_devices is None
         assert assignment.lease_fds == ()

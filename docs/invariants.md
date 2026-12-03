@@ -50,7 +50,7 @@ The status lock probe controls resume advice only. Both status formats retain tr
 
 **Held by:** `cli._status_run_is_active`, `runtime.files.lock_dir`, `engine.locking._experiment_lock`, entered as the outermost durable-state context in `engine.run.run_experiment`, in `mcp.recovery.recover_run` only when the operator confirms, in `engine.prune.prune_trial_directories` around its plan and every deletion, and in `tracking.publication.sync_tracking` inside `runtime.shutdown.signal_handler_scope` for its whole body: `engine.ledger.validate_ledger` first, then tracking-only attempt resolution, record rebuilds, and deliveries
 
-**Tests:** `tests/test_locking.py::test_run_experiment_holds_experiment_lock_for_duration`
+**Tests:** `tests/test_locking.py::test_run_refused_for_a_held_experiment_lock_exits_75`
 
 #### 2. Validation writes nothing
 
@@ -210,7 +210,7 @@ Unconfirmed trainer cleanup records a phase-fatal `unsafe_process_cleanup` outco
 
 The lease keys on the physical card's canonical identity from `nvidia-smi`, so an index and its UUID contend for one lock. Numeric tokens force `CUDA_DEVICE_ORDER=PCI_BUS_ID` to bind the card actually locked. MPS uses one host lock without assigning CUDA visibility. See [GPU isolation](runtime.md#gpu-isolation) for the binding rules. The guardian stays outside the trainer group, passes no lease descriptors through the trainer's `exec` (its launch child closes every descriptor `/proc/self/fd` or `/dev/fd` lists as open, and the whole range up to the open-file limit only when neither can be read), and retains them until every group member and every descendant it adopted exits ([invariant 10](#10-lifecycle-states-that-skip-signalling-are-written-only-on-proof)), even if the orchestrator is killed. The [tiny decoder example](../examples/tiny_decoder_enwik8/README.md) uses that lease through final checkpoint evaluation and objective reporting in the trainer process.
 
-**Held by:** `runtime.gpu.GpuDevice.lock_identity`, `runtime.gpu.GpuDevice.lock_name`, and `runtime.gpu._bind_lock_identities`; `runtime.gpu.GpuPool.acquire`, which yields the lease descriptors; `engine.trial.launch_trial`, which forces `CUDA_DEVICE_ORDER` for numeric tokens and forwards the descriptors to `runtime.process.run_supervised`; `runtime.process._spawn_blocked_supervisor`, which passes them to the guardian; `runtime.supervisor.main`, `runtime.supervisor._close_trainer_fds`, `runtime.supervisor._become_subreaper`, and `runtime.supervisor.group_alive` with `runtime.supervisor.has_exited`, which the controller's reaper calls too
+**Held by:** `runtime.gpu.GpuPool.for_phase` resolves configured tokens through `runtime.gpu._bind_lock_identities`. `runtime.gpu.GpuDevice.lock_identity` and `runtime.gpu.GpuDevice.lock_name` key the lease, and `runtime.gpu.GpuPool.acquire` yields its descriptors; `engine.trial.launch_trial`, which forces `CUDA_DEVICE_ORDER` for numeric tokens and forwards the descriptors to `runtime.process.run_supervised`; `runtime.process._spawn_blocked_supervisor`, which passes them to the guardian; `runtime.supervisor.main`, `runtime.supervisor._close_trainer_fds`, `runtime.supervisor._become_subreaper`, and `runtime.supervisor.group_alive` with `runtime.supervisor.has_exited`, which the controller's reaper calls too
 
 **Tests:** `tests/test_gpu_pool.py::test_gpu_lease_survives_orchestrator_hard_exit`
 

@@ -809,23 +809,19 @@ def _staged_text(
         raise
 
 
-@contextlib.contextmanager
-def _private_atomic_writer(
-    path: Path,
-    *,
-    require_private_dir: bool = True,
-    strict_dir_fsync: bool = False,
-) -> Iterator[IO[str]]:
+def private_atomic_write_text(
+    path: Path, text: str, *, require_private_dir: bool = True, strict_dir_fsync: bool = False
+) -> None:
     """Stage private UTF-8 text and atomically replace a validated destination.
 
     The file stays ``0600`` whatever the directory policy, and an existing destination must be
     a private regular file.
 
     :param Path path: Destination path to replace.
+    :param str text: Complete UTF-8 text to write.
     :param bool require_private_dir: Require an owner-only destination directory.
     :param bool strict_dir_fsync: Raise on directory-fsync failure after replacement.
     :raises OSError: Staging or replacement failed, or strict directory fsync failed.
-    :return Iterator[IO[str]]: Writable handle on the staging file, replaced on clean exit.
     """
     parent_fd = open_directory_fd(
         path.parent,
@@ -840,7 +836,7 @@ def _private_atomic_writer(
         with _staged_text(
             path, directory_fd=parent_fd, mode=PRIVATE_FILE_MODE, file_mode=PRIVATE_FILE_MODE
         ) as (handle, temporary):
-            yield handle
+            handle.write(text)
         # Refuse to replace a destination that is a link, shared, or not ours.
         with contextlib.suppress(FileNotFoundError):
             _require_private(
@@ -859,23 +855,6 @@ def _private_atomic_writer(
             with contextlib.suppress(OSError):
                 os.unlink(temporary.name, dir_fd=parent_fd)
         os.close(parent_fd)
-
-
-def private_atomic_write_text(
-    path: Path, text: str, *, require_private_dir: bool = True, strict_dir_fsync: bool = False
-) -> None:
-    """Atomically replace a private UTF-8 text file.
-
-    :param Path path: Destination path to replace.
-    :param str text: Text to write.
-    :param bool require_private_dir: Require an owner-only destination directory.
-    :param bool strict_dir_fsync: Raise on directory-fsync failure after replacement.
-    :raises OSError: Writing failed, or strict fsync failed after the replacement was published.
-    """
-    with _private_atomic_writer(
-        path, require_private_dir=require_private_dir, strict_dir_fsync=strict_dir_fsync
-    ) as handle:
-        handle.write(text)
 
 
 @contextlib.contextmanager

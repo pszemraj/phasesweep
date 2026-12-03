@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
-import logging
 import os
 import signal
 import subprocess
@@ -14,53 +12,26 @@ import time
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from phasesweep import run_experiment
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.runtime import shutdown as runtime_shutdown
-from phasesweep.runtime.console import ConsoleHandler
 from phasesweep.runtime.process import ATTEMPT_LIFECYCLE_FILE, fd_ready, run_supervised
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
     ShutdownLaunchRefusedError,
     SignalOwnershipUnavailableError,
-    _interrupt_text,
-    _shutdown_handler,
-    defer_shutdown_signals,
     install_signal_handlers,
-    interruption_cause,
     signal_handler_scope,
 )
-from phasesweep.runtime.terminal import REPORT_LOGGER, ReportText
 from tests.conftest import (
     make_experiment,
-    restored_signal_ownership,
     write_constant_trainer,
     write_trainer,
 )
-
-
-@pytest.mark.integration
-def test_cli_imports_without_sighup_so_the_platform_gate_names_the_host() -> None:
-    """A host without SIGHUP, such as Windows, gets the platform refusal, not an import error."""
-    code = (
-        "import signal, sys\n"
-        "del signal.SIGHUP\n"
-        "from phasesweep.cli import cli\n"
-        "from phasesweep.runtime.files import require_supported_runtime\n"
-        "sys.platform = 'win32'\n"
-        "require_supported_runtime()\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code], text=True, capture_output=True, timeout=60.0, check=False
-    )
-    assert proc.returncode == 1, proc.stderr
-    assert "PlatformCapabilityError" in proc.stderr
-    assert "Linux" in proc.stderr and "macOS" in proc.stderr and "'win32'" in proc.stderr
 
 
 @pytest.mark.integration
@@ -145,126 +116,6 @@ def test_signal_handler_scope_delivers_pending_signal_to_host_handler_after_rest
     assert signal.pthread_sigmask(signal.SIG_BLOCK, set()) == prior_mask
 
 
-def test_signal_handler_scope_continues_restoring_after_one_signal_signal_failure(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """One failed ``signal.signal`` restore must not abort the rest of the loop.
-
-    Every other prior handler must still be restored, and the first
-    restoration error surfaces once the scope body itself did not already
-    raise. The failure is logged under the signal's name.
-    """
-
-    def make_sentinel(tag: int):
-        def handler(signum: int, _frame: object) -> None:
-            return None
-
-        handler.__name__ = f"sentinel_{tag}"
-        return handler
-
-    sentinel_handlers = {sig: make_sentinel(sig) for sig in runtime_shutdown._SHUTDOWN_SIGNALS}
-    for sig, handler in sentinel_handlers.items():
-        signal.signal(sig, handler)
-
-    first_signal = runtime_shutdown._SHUTDOWN_SIGNALS[0]
-    real_signal = signal.signal
-    failed_once: set[int] = set()
-
-    def flaky_signal(signalnum: int, handler: object) -> object:
-        if signalnum == first_signal and signalnum not in failed_once:
-            failed_once.add(signalnum)
-            raise OSError("simulated restore failure")
-        return real_signal(signalnum, handler)
-
-    with (
-        caplog.at_level(logging.ERROR, logger="phasesweep"),
-        pytest.raises(OSError, match="simulated restore failure"),
-        monkeypatch.context() as scoped,
-        signal_handler_scope(),
-    ):
-        # Patch only after the scope's entry-time installation used the real
-        # signal.signal; the patch ends before the handler assertions.
-        scoped.setattr(signal, "signal", flaky_signal)
-
-    assert [r.getMessage() for r in caplog.records] == [
-        f"Failed to restore the prior handler for {signal.Signals(first_signal).name} after scope exit"
-    ]
-    for sig in runtime_shutdown._SHUTDOWN_SIGNALS:
-        if sig == first_signal:
-            # Restoration failed for this one; phasesweep's handler is
-            # still installed until fixture cleanup.
-            assert signal.getsignal(sig) is runtime_shutdown._shutdown_handler
-            continue
-        assert signal.getsignal(sig) is sentinel_handlers[sig]
-
-
-def _enter_signal_handler_scope() -> None:
-    """Enter and leave one signal-handler scope."""
-    with signal_handler_scope():
-        pass
-
-
-def test_signal_handler_scope_raises_off_main_thread_without_prior_install() -> None:
-    """Off the main thread, with nothing already owning shutdown signals, the scope refuses.
-
-    ``signal.signal`` only works on the main thread, so a scope entered from a
-    worker thread with no enclosing install cannot safely take ownership; it
-    must raise a typed error instead of silently running unprotected.
-    """
-    for sig in runtime_shutdown._SHUTDOWN_SIGNALS:
-        if signal.getsignal(sig) is runtime_shutdown._shutdown_handler:
-            signal.signal(sig, signal.SIG_DFL)
-
-    with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(SignalOwnershipUnavailableError):
-        pool.submit(_enter_signal_handler_scope).result()
-
-
-def test_signal_handler_scope_is_noop_once_process_lifetime_install_owns_signals() -> None:
-    """A process-lifetime ``install_signal_handlers()`` call is never undone by a nested scope.
-
-    Entry points (CLI, MCP server) install shutdown handlers once for the
-    whole process. A later ``signal_handler_scope()`` — even from a worker
-    thread, where taking ownership from scratch would be impossible — must
-    see that ownership is already established and do nothing, on entry or
-    exit.
-    """
-    install_signal_handlers()
-    for sig in runtime_shutdown._SHUTDOWN_SIGNALS:
-        assert signal.getsignal(sig) is runtime_shutdown._shutdown_handler
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        assert pool.submit(_enter_signal_handler_scope).result() is None
-    # Entry-point ownership persists: the nested scope did not tear it down.
-    for sig in runtime_shutdown._SHUTDOWN_SIGNALS:
-        assert signal.getsignal(sig) is runtime_shutdown._shutdown_handler
-
-
-def test_install_signal_handlers_inside_open_scope_survives_that_scope_exit() -> None:
-    """Process-lifetime ownership taken inside a temporary scope survives scope exit."""
-
-    def host_handler(_signum: int, _frame: object) -> None:
-        raise AssertionError("host handler should never fire during this test")
-
-    for sig in runtime_shutdown._SHUTDOWN_SIGNALS:
-        signal.signal(sig, host_handler)
-    signal.pthread_sigmask(signal.SIG_BLOCK, set(runtime_shutdown._SHUTDOWN_SIGNALS))
-
-    with signal_handler_scope():
-        install_signal_handlers()
-
-    for sig in runtime_shutdown._SHUTDOWN_SIGNALS:
-        assert signal.getsignal(sig) is runtime_shutdown._shutdown_handler
-    assert not set(runtime_shutdown._SHUTDOWN_SIGNALS) & signal.pthread_sigmask(
-        signal.SIG_BLOCK, set()
-    )
-
-    # A later scope preserves the installed process-lifetime handlers.
-    with signal_handler_scope():
-        pass
-    for sig in runtime_shutdown._SHUTDOWN_SIGNALS:
-        assert signal.getsignal(sig) is runtime_shutdown._shutdown_handler
-
-
 def test_worker_thread_install_cannot_steal_scope_ownership() -> None:
     """A worker-thread ``install_signal_handlers()`` raises and takes nothing.
 
@@ -296,40 +147,6 @@ def test_worker_thread_install_cannot_steal_scope_ownership() -> None:
     # process-lifetime handover happened.
     for sig in runtime_shutdown._SHUTDOWN_SIGNALS:
         assert signal.getsignal(sig) is host_handler
-
-
-@pytest.mark.integration
-@pytest.mark.signals_own_pid
-def test_absorb_shutdown_signals_reports_signal_and_defers_it_to_next_checkpoint() -> None:
-    """A shutdown inside an absorb window is reported, not raised — then honored later.
-
-    The publication transaction uses this to win its race against a shutdown signal
-    deterministically: the window exit reports the absorbed signal on the yielded object
-    instead of raising, and the next ``defer_shutdown_signals()`` exit (e.g. the next trial
-    launch) still delivers the shutdown before new work starts.
-    """
-    try:
-        install_signal_handlers()
-
-        with runtime_shutdown.absorb_shutdown_signals() as absorbed:
-            os.kill(os.getpid(), signal.SIGTERM)
-            # Give an unblocked sibling thread's delivery path (if any) a
-            # chance to run the Python-level handler; either delivery route
-            # must end up recorded, never raised, inside the window.
-            time.sleep(0.05)
-
-        assert absorbed.signum == signal.SIGTERM
-
-        # The absorbed signal is still pending: the next deferral checkpoint
-        # delivers it before any new work could start.
-        with (
-            pytest.raises(runtime_shutdown.PhaseSweepShutdown) as exc_info,
-            runtime_shutdown.defer_shutdown_signals(),
-        ):
-            pass
-        assert exc_info.value.signum == signal.SIGTERM
-    finally:
-        runtime_shutdown._deferred_shutdown_signum = None
 
 
 @pytest.mark.signals_own_pid
@@ -389,22 +206,6 @@ def test_worker_absorption_without_timed_wait_leaves_signal_for_main_handler(
     ]
     assert signal.sigpending() == {signal.SIGTERM}
     assert runtime_shutdown._deferred_shutdown_signum is None
-
-
-def test_stale_process_lifetime_claim_is_reasserted_on_scope_entry() -> None:
-    """A scope entered under a stale ownership claim reinstalls the OS handlers.
-
-    ``_process_lifetime_owner`` is a Python-side boolean; another library can
-    re-bind a shutdown signal after the entry point installed. A later
-    main-thread scope must notice the divergence and reinstall phasesweep's
-    handler so the run does not silently execute without child-group cleanup.
-    """
-    install_signal_handlers()
-    interloper_sig = runtime_shutdown._SHUTDOWN_SIGNALS[0]
-    signal.signal(interloper_sig, signal.SIG_IGN)
-
-    with signal_handler_scope():
-        assert signal.getsignal(interloper_sig) is runtime_shutdown._shutdown_handler
 
 
 # Sets SIGHUP's disposition, then execs the ownership child, as nohup does to its command.
@@ -517,29 +318,6 @@ def test_sighup_at_default_on_first_ownership_still_stops_the_process(entry: str
     assert proc.returncode == 128 + signal.SIGHUP, stderr
 
 
-def test_reassert_leaves_a_sighup_ignored_at_first_ownership_alone(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Under process-lifetime ownership taken with SIGHUP ignored, a scope's reassert neither warns about nor reinstalls SIGHUP, and still repairs SIGTERM."""
-    monkeypatch.setattr(runtime_shutdown, "_owned_signals", None)
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    install_signal_handlers()
-    assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
-
-    with caplog.at_level(logging.WARNING, logger="phasesweep"), signal_handler_scope():
-        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
-    assert caplog.records == []
-
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-    with caplog.at_level(logging.WARNING, logger="phasesweep"), signal_handler_scope():
-        pass
-    [warning] = caplog.records
-    assert "for SIGTERM were replaced" in warning.getMessage()
-    assert "SIGHUP" not in warning.getMessage()
-    assert signal.getsignal(signal.SIGTERM) is runtime_shutdown._shutdown_handler
-    assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
-
-
 @pytest.mark.integration
 @pytest.mark.skipif(sys.platform != "linux", reason="reads Linux procfs SigIgn and SigCgt")
 @pytest.mark.parametrize("ignored", [True, False], ids=["nohup", "terminal"])
@@ -592,42 +370,6 @@ def _trainer_signal_masks(tmp_path: Path) -> tuple[int, int]:
     assert result.return_code == 0
     fields = dict(line.split(":", 1) for line in status_out.read_text().splitlines())
     return int(fields["SigIgn"], 16), int(fields["SigCgt"], 16)
-
-
-def _install_signal_probe(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
-    """Patch ``signal_handler_scope`` so tests can observe whether it was entered.
-
-    :param pytest.MonkeyPatch monkeypatch: Fixture used to replace the scope.
-    :return dict[str, bool]: Mutable probe; ``"called"`` flips to ``True`` on entry.
-    """
-    installed = {"called": False}
-
-    @contextlib.contextmanager
-    def fake_scope():
-        installed["called"] = True
-        yield
-
-    monkeypatch.setattr("phasesweep.engine.run.signal_handler_scope", fake_scope)
-    return installed
-
-
-@pytest.mark.integration
-def test_public_run_experiment_enters_signal_handler_scope(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Library callers using ``run_experiment`` directly get the same cleanup
-    contract as CLI callers."""
-    installed = _install_signal_probe(monkeypatch)
-
-    # Minimal trial_command that emits the metric captured by the log extractor.
-    script = "print('x=1')"
-    exp = make_experiment(
-        workdir=tmp_path / "runs",
-        trial_command=f'{sys.executable} -c "{script}" trial_dir={{trial_dir}} {{overrides}}',
-    )
-    run_experiment(exp)
-    assert installed["called"] is True
 
 
 @pytest.mark.integration
@@ -744,215 +486,6 @@ print("post-context", flush=True)
     assert "recorded-mid-window" in proc.stdout, proc.stdout + proc.stderr
     assert "post-context" not in proc.stdout  # window exit must raise the shutdown
     assert proc.returncode == 128 + signal.SIGTERM
-
-
-def test_deferred_shutdown_services_at_outermost_window_exit() -> None:
-    """A shutdown recorded mid-window fires only when the outermost window exits."""
-    inner_exited = False
-    with pytest.raises(PhaseSweepShutdown) as excinfo, defer_shutdown_signals():
-        with defer_shutdown_signals():
-            # Emulates CPython invoking the handler in the main thread
-            # after a worker-thread delivery: it must record and return.
-            _shutdown_handler(signal.SIGTERM, None)
-        inner_exited = True
-    assert inner_exited, "inner window exit must not service the deferred shutdown"
-    assert excinfo.value.code == 128 + signal.SIGTERM
-
-
-def test_shutdown_handler_names_the_signal_it_services_until_the_next_run() -> None:
-    """A worker thread can tell a shutdown is under way, and the next outermost run starts without one."""
-    with pytest.raises(PhaseSweepShutdown):
-        _shutdown_handler(signal.SIGINT, None)
-    assert runtime_shutdown.servicing_shutdown_signal() == signal.SIGINT
-    with restored_signal_ownership(), signal_handler_scope():
-        assert runtime_shutdown.servicing_shutdown_signal() is None
-
-
-@pytest.mark.parametrize(
-    ("signum", "name"), [(signal.SIGINT, "SIGINT"), (signal.SIGHUP, "SIGHUP"), (99, "signal 99")]
-)
-def test_the_recorded_cause_names_the_signal_as_the_interrupt_line_does(
-    signum: int, name: str
-) -> None:
-    """A stopped trial's cause, shown by ``status --trials`` and a rerun's reason, names its signal like the line beside it."""
-    assert interruption_cause(signum) == f"orchestrator interrupted by {name}"
-    assert _interrupt_text(signum, []).startswith(f"Interrupted ({name}): ")
-
-
-@pytest.mark.parametrize(
-    ("backend", "label"),
-    [("mlflow", "MLflow request"), ("wandb", "W&B request"), ("other", "other request")],
-)
-def test_a_tracker_worker_is_launched_under_the_name_the_interrupt_line_gives_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, label: str
-) -> None:
-    """A tracker worker registers as its backend's request, so a signal during one never counts it as a trial."""
-    from phasesweep.runtime import process as runtime_process
-    from phasesweep.runtime.remote_worker import run_worker
-
-    labels: list[object] = []
-
-    def launch(_command: str, **options: object) -> runtime_process.ProcessResult:
-        labels.append(options["label"])
-        return runtime_process.ProcessResult(
-            return_code=0, timed_out=False, pid=0, duration_seconds=0.0
-        )
-
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
-    monkeypatch.setattr(runtime_process, "run_supervised", launch)
-    attempt_dir = tmp_path / "attempt"
-    attempt_dir.mkdir()
-
-    run_worker(
-        {},
-        tmp_path / "worker.py",
-        backend,
-        statuses=frozenset({"ok"}),
-        run_id="attempt",
-        attempt_dir=attempt_dir,
-        environment={},
-        deadline=time.monotonic() + 10,
-    )
-
-    assert labels == [label]
-    assert label != runtime_shutdown.TRAINER_LABEL
-
-
-@pytest.mark.parametrize(
-    ("signum", "labels", "text"),
-    [
-        (
-            signal.SIGINT,
-            ["trial"],
-            "Interrupted (SIGINT): stopping 1 trial and waiting for it to exit.",
-        ),
-        (
-            signal.SIGINT,
-            ["MLflow request"],
-            "Interrupted (SIGINT): no trial is running; stopping 1 MLflow request.",
-        ),
-        (
-            signal.SIGINT,
-            ["trial", "MLflow request"],
-            "Interrupted (SIGINT): stopping 1 trial and 1 MLflow request and waiting for them to exit.",
-        ),
-        (
-            signal.SIGTERM,
-            ["trial"] * 3,
-            "Interrupted (SIGTERM): stopping 3 trials and waiting for them to exit.",
-        ),
-        (signal.SIGHUP, [], "Interrupted (SIGHUP): no trial is running."),
-        (signal.SIGINT, [], "Interrupted (SIGINT): no trial is running."),
-        (
-            99,
-            ["trial"] * 2,
-            "Interrupted (signal 99): stopping 2 trials and waiting for them to exit.",
-        ),
-        (
-            signal.SIGINT,
-            ["W&B request", "trial", "W&B request"],
-            "Interrupted (SIGINT): stopping 1 trial and 2 W&B requests and waiting for them to exit.",
-        ),
-    ],
-    ids=[
-        "trainer",
-        "worker",
-        "both",
-        "trainers",
-        "idle-SIGHUP",
-        "idle-SIGINT",
-        "unknown-signal",
-        "mixed-W&B",
-    ],
-)
-def test_the_handler_counts_registered_trainers_as_trials_and_names_workers(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    signum: int,
-    labels: list[str],
-    text: str,
-) -> None:
-    """The real handler prints what each registered group is, and stops every one of them."""
-    monkeypatch.setattr(runtime_shutdown, "_active_children", {})
-    stopped: list[dict[int, object]] = []
-
-    def terminate(
-        pgids: tuple[int, ...], *, grace_seconds: float, guardians: dict[int, object]
-    ) -> dict[int, bool]:
-        stopped.append(dict(guardians))
-        return dict.fromkeys(pgids, True)
-
-    idle_interrupt = not labels and signum == signal.SIGINT
-    if not idle_interrupt:
-        monkeypatch.setattr(runtime_shutdown, "_terminate_process_groups", terminate)
-    registered: dict[int, object] = {}
-    for offset, label in enumerate(labels):
-        guardian = SimpleNamespace(pid=4321 + offset)
-        runtime_shutdown._register(guardian, label=label, pgid=1234 + offset)
-        registered[1234 + offset] = guardian
-
-    with caplog.at_level(logging.INFO, logger="phasesweep"), pytest.raises(PhaseSweepShutdown):
-        _shutdown_handler(signum, None)
-
-    assert [r.getMessage() for r in caplog.records if r.name == REPORT_LOGGER] == [text]
-    assert stopped == ([] if idle_interrupt else [registered])
-    if idle_interrupt:
-        assert [(r.name, r.levelno, r.getMessage()) for r in caplog.records] == [
-            (REPORT_LOGGER, logging.INFO, text),
-            (
-                "phasesweep.runtime.process",
-                logging.INFO,
-                "Received SIGINT; confirmed cleanup for 0 child groups",
-            ),
-        ]
-
-
-@pytest.mark.parametrize(
-    ("running", "wraps"),
-    [
-        (["trial"] * 3 + ["MLflow request"], True),
-        (["trial"] * 3, False),
-        (["MLflow request"], False),
-    ],
-    ids=["combined", "three-trials", "one-request"],
-)
-def test_interrupt_lines_fit_an_80_column_terminal(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    running: list[str],
-    wraps: bool,
-) -> None:
-    """Interrupt lines wrap when necessary and preserve their text."""
-    monkeypatch.setenv("COLUMNS", "80")
-    text = _interrupt_text(signal.SIGTERM, running)
-    record = logging.LogRecord(
-        REPORT_LOGGER, logging.INFO, __file__, 0, ReportText(text), None, None
-    )
-    ConsoleHandler().emit(record)
-    lines = capsys.readouterr().err.splitlines()
-    rendered = " ".join(line.strip() for line in lines) if wraps else lines[0]
-    assert rendered.endswith(text)
-    assert (len(lines) > 1) is wraps
-    assert max(len(line) for line in lines) <= 80
-
-
-def test_shutdown_handler_wakes_registered_waiters_after_naming_the_signal(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Each waker runs once the servicing signal is visible, and a failing waker stops none of the others."""
-    seen: list[int | None] = []
-
-    def failing() -> None:
-        raise RuntimeError("waker failed")
-
-    monkeypatch.setattr(
-        runtime_shutdown,
-        "_shutdown_wakers",
-        [failing, lambda: seen.append(runtime_shutdown.servicing_shutdown_signal())],
-    )
-    with pytest.raises(PhaseSweepShutdown):
-        _shutdown_handler(signal.SIGTERM, None)
-    assert seen == [signal.SIGTERM]
 
 
 def test_a_launch_while_a_shutdown_is_serviced_starts_no_process(

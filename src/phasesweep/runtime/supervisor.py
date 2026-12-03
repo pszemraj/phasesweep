@@ -555,14 +555,16 @@ def _become_subreaper() -> bool:
 def main(argv: list[str] | None = None) -> int:
     """Fork a blocked trainer and guard its whole process group.
 
-    :param list[str] | None argv: Two or six arguments, defaults to ``sys.argv[1:]``.
+    :param list[str] | None argv: Launch descriptors and attempt details from the controller.
     :return int: ``64`` bad argv, ``75`` bad payload, ``76`` bad cwd, else the root's status.
     """
     args = sys.argv[1:] if argv is None else argv
-    if len(args) not in {2, 6}:
+    if len(args) != 6:
         return 64
-    ready_fd = int(args[0])
-    ack_fd = int(args[1])
+    ready, ack, attempt_dir, attempt_id, started, schema = args
+    ready_fd, ack_fd = int(ready), int(ack)
+    lifecycle_path = Path(attempt_dir) / ATTEMPT_LIFECYCLE_FILE
+    schema_version = int(schema)
     adopts = _become_subreaper()
     cancel_signals = {signal.SIGTERM, TIMEOUT_CANCEL_SIGNAL}
 
@@ -646,17 +648,16 @@ def main(argv: list[str] | None = None) -> int:
                 ENDED_BY_TIMED_OUT if cancel_signum == TIMEOUT_CANCEL_SIGNAL else ENDED_BY_CANCELLED
             )
             try:
-                if len(args) == 6:
-                    write_lifecycle_record(
-                        Path(args[2]) / ATTEMPT_LIFECYCLE_FILE,
-                        schema_version=int(args[5]),
-                        attempt_id=args[3],
-                        state="terminating",
-                        ended_by=cancelled_as,
-                        return_code=None,
-                        cleanup_confirmed=False,
-                        duration_seconds=None,
-                    )
+                write_lifecycle_record(
+                    lifecycle_path,
+                    schema_version=schema_version,
+                    attempt_id=attempt_id,
+                    state="terminating",
+                    ended_by=cancelled_as,
+                    return_code=None,
+                    cleanup_confirmed=False,
+                    duration_seconds=None,
+                )
             except OSError:
                 # Without durable intent, retain the lease and let the trainer finish; it
                 # then ends by itself, and the record says so.
@@ -682,38 +683,37 @@ def main(argv: list[str] | None = None) -> int:
                 os.write(ready_fd, _DESCENDANTS_REAPED + survivors.encode("ascii", "replace"))
             # A closed pipe is expected after an orchestrator hard exit: there
             # is no parent left to consume the diagnostic, but cleanup continues.
-        if len(args) == 6:
-            ended_by = cancelled_as
-            return_code: int | None = None
-            # A launch the controller aborted before delivering its payload is a launch
-            # failure even when the abort's cancellation reached this guardian first: an
-            # interruption is owed a rerun, and scheduling must not decide which one it is.
-            # Every write end is gone once the root is reaped, so the read cannot block; a
-            # child killed while awaiting its payload wrote nothing and reads as not started.
-            try:
-                started = os.read(exec_read, 2) == _PAYLOAD_BYTE
-            except OSError:
-                started = True
-            if not started:
-                ended_by = ENDED_BY_NOT_STARTED
-            elif ended_by is None:
-                ended_by = ENDED_BY_TRAINER
-                return_code = os.waitstatus_to_exitcode(status)
-                # Descendant cleanup is a failed trial even when its root returned zero.
-                if survivors is not None and return_code == 0:
-                    return_code = 1
-            ended = time.monotonic() if root_exited is None else root_exited
-            with contextlib.suppress(OSError):
-                write_lifecycle_record(
-                    Path(args[2]) / ATTEMPT_LIFECYCLE_FILE,
-                    schema_version=int(args[5]),
-                    attempt_id=args[3],
-                    state="exited",
-                    ended_by=ended_by,
-                    return_code=return_code,
-                    cleanup_confirmed=True,
-                    duration_seconds=ended - float(args[4]),
-                )
+        ended_by = cancelled_as
+        return_code: int | None = None
+        # A launch the controller aborted before delivering its payload is a launch
+        # failure even when the abort's cancellation reached this guardian first: an
+        # interruption is owed a rerun, and scheduling must not decide which one it is.
+        # Every write end is gone once the root is reaped, so the read cannot block; a
+        # child killed while awaiting its payload wrote nothing and reads as not started.
+        try:
+            started = os.read(exec_read, 2) == _PAYLOAD_BYTE
+        except OSError:
+            started = True
+        if not started:
+            ended_by = ENDED_BY_NOT_STARTED
+        elif ended_by is None:
+            ended_by = ENDED_BY_TRAINER
+            return_code = os.waitstatus_to_exitcode(status)
+            # Descendant cleanup is a failed trial even when its root returned zero.
+            if survivors is not None and return_code == 0:
+                return_code = 1
+        ended = time.monotonic() if root_exited is None else root_exited
+        with contextlib.suppress(OSError):
+            write_lifecycle_record(
+                lifecycle_path,
+                schema_version=schema_version,
+                attempt_id=attempt_id,
+                state="exited",
+                ended_by=ended_by,
+                return_code=return_code,
+                cleanup_confirmed=True,
+                duration_seconds=ended - float(started),
+            )
         return _return_child_status(status)
     finally:
         os.close(ready_fd)

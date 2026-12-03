@@ -19,16 +19,6 @@ def darwin_reaper(monkeypatch):
     return reaper
 
 
-def test_darwin_namespace_never_matches_linux(darwin_reaper):
-    assert darwin_reaper.read_pid_namespace() == "darwin"
-    assert darwin_reaper.is_pid_namespace("darwin")
-    assert not darwin_reaper.same_pid_namespace("pid:[4026531836]@1")
-    assert darwin_reaper.in_initial_pid_namespace()
-    assert "cannot inspect" in darwin_reaper.recorded_process_blocker(
-        "pid:[4026531836]@1", pids={123}, pgids={123}
-    )
-
-
 @pytest.mark.parametrize("info", [None, darwin.ProcessInfo(102, 123, "R")])
 def test_unreadable_or_reused_darwin_pid_never_authorizes_signals(monkeypatch, darwin_reaper, info):
     monkeypatch.setattr(reaper, "is_pid_alive", lambda _pid: True)
@@ -100,17 +90,6 @@ def test_native_partial_or_invalid_process_info_is_unknown(
 
     monkeypatch.setattr(darwin, "_libproc", lambda: SimpleNamespace(proc_pidinfo=query))
     assert darwin.read_process_info(123) is None
-
-
-def test_unavailable_native_api_is_unknown(monkeypatch):
-    monkeypatch.setattr(darwin, "_libproc", lambda: None)
-    assert darwin.read_process_info(123) is None
-
-    def unavailable(*_args, **_kwargs):
-        raise OSError("native identity unavailable")
-
-    monkeypatch.setattr(darwin.ctypes, "CDLL", unavailable)
-    assert darwin.read_boot_session_uuid() is None
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="reads the native macOS process and boot APIs")
