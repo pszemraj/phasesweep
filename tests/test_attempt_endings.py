@@ -554,6 +554,9 @@ def test_a_crash_whose_runner_was_killed_is_recovered_as_a_failure_that_trips_th
         assert time.monotonic() < deadline, "the guardian never recorded the exit"
         time.sleep(0.05)
     assert stale.state.name == "RUNNING" and TRIAL_OUTCOME_ATTR not in stale.user_attrs
+    # Status shows the unsettled trial and no abort: recovery has yet to record one.
+    idle = inspect_status(experiment, validate_ledger(experiment))
+    assert idle.unsettled_trials == 1 and "p" not in idle.refusals
 
     with (
         caplog.at_level(logging.INFO, logger="phasesweep"),
@@ -561,6 +564,8 @@ def test_a_crash_whose_runner_was_killed_is_recovered_as_a_failure_that_trips_th
     ):
         run_experiment(experiment)
 
+    settled = inspect_status(experiment, validate_ledger(experiment))
+    assert "previously aborted" in str(settled.refusals["p"])
     (trial,) = phase_trials(experiment)
     assert _outcome(trial) == (
         "FAIL",
