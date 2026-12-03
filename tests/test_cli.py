@@ -457,11 +457,10 @@ def test_validate_cli_renders_comment(tmp_path: Path) -> None:
             assert line.lstrip().startswith("#"), f"comment line not prefixed: {line!r}"
 
 
-def test_validate_cli_discloses_sampler_capability(tmp_path: Path) -> None:
+@pytest.mark.parametrize("persistent", [True, False], ids=["journal", "in-memory"])
+def test_validate_cli_discloses_sampler_capability(tmp_path: Path, persistent: bool) -> None:
     """Validation reports sampler capabilities and identifies fixed configurations."""
-    p = _write_validation_config(
-        tmp_path,
-        """
+    phases = """
         - name: depth
           n_trials: 2
           sampler: { type: grid }
@@ -484,11 +483,23 @@ def test_validate_cli_discloses_sampler_capability(tmp_path: Path) -> None:
         - name: baseline
           n_trials: 1
           fixed_overrides: { lr: 0.1 }
-        """,
-        persistent=True,
-    )
-
+        """
+    if not persistent:
+        phases = phases.replace("          sampler: { type: tpe, seed: 0 }\n", "")
+    p = _write_validation_config(tmp_path, phases, persistent=persistent)
     result = invoke_cli(["validate", str(p)])
+    if not persistent:
+        assert "phase 'lr': sampler=tpe (not resumable: in-memory storage)" in result.output
+        assert (
+            "phase 'wd': sampler=random seed=3 (reproducible, not resumable: in-memory storage)"
+            in result.output
+        )
+        assert (
+            "phase 'baseline': fixed configuration, no sampler draws "
+            "(not resumable: in-memory storage)" in result.output
+        )
+        assert "(resumable" not in result.output
+        return
 
     # Grid shuffles with a fixed seed when none is set, so it reproduces unseeded.
     assert "phase 'depth': sampler=grid (resumable, reproducible)" in result.output
@@ -503,38 +514,6 @@ def test_validate_cli_discloses_sampler_capability(tmp_path: Path) -> None:
     assert "- baseline: n_trials=1 (fixed configuration)" in result.output
     assert "phase 'baseline': fixed configuration, no sampler draws (resumable)" in result.output
     assert all("sampler=" not in line for line in result.output.splitlines() if "baseline" in line)
-
-
-def test_validate_says_an_in_memory_phase_cannot_resume(tmp_path: Path) -> None:
-    """Without persistent storage the study ends with the process, so no phase line claims a resume."""
-    p = _write_validation_config(
-        tmp_path,
-        """
-        - name: lr
-          n_trials: 11
-          search_space: { lr: { type: float, low: 0.1, high: 1.0 } }
-        - name: wd
-          n_trials: 2
-          sampler: { type: random, seed: 3 }
-          search_space: { wd: { type: float, low: 0.0, high: 0.3 } }
-        - name: baseline
-          n_trials: 1
-          fixed_overrides: { lr: 0.1 }
-        """,
-    )
-
-    result = invoke_cli(["validate", str(p)])
-
-    assert "phase 'lr': sampler=tpe (not resumable: in-memory storage)" in result.output
-    assert (
-        "phase 'wd': sampler=random seed=3 (reproducible, not resumable: in-memory storage)"
-        in result.output
-    )
-    assert (
-        "phase 'baseline': fixed configuration, no sampler draws "
-        "(not resumable: in-memory storage)" in result.output
-    )
-    assert "(resumable" not in result.output
 
 
 def _write_validation_config(tmp_path: Path, phases: str, *, persistent: bool = False) -> Path:
