@@ -136,20 +136,23 @@ def test_in_memory_run_snapshots_every_finished_trial_before_optimize_returns(
         (RETURN_CODE_ATTR, True),
         pytest.param(FAILURE_REASON_ATTR, True, id="crashed-trainer-diagnostic"),
         pytest.param(RETURN_CODE_ATTR, False, id="in-memory"),
+        pytest.param(None, True, id="ordinary-trainer-failure"),
     ],
 )
 def test_trial_write_error_reports_cause_and_storage_specific_recovery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    key: str,
+    key: str | None,
     persistent: bool,
 ) -> None:
     """Report the write failure and preserve recoverable failures without retraining."""
     crashed = key == FAILURE_REASON_ATTR
     trainer = write_trainer(
         tmp_path / "trainer.py",
-        f"""
+        "import sys\nsys.exit(1)\n"
+        if key is None
+        else f"""
         import os
         if os.environ["PHASESWEEP_TRIAL_ID"] == "0":
             if {crashed!r}:
@@ -163,10 +166,21 @@ def test_trial_write_error_reports_cause_and_storage_specific_recovery(
         persistent=tmp_path if persistent else None,
         workdir=tmp_path / "runs",
         trainer=trainer,
-        sampler=Sampler(type="random", seed=7),
+        **(
+            {"n_trials": 1, "gpu_policy": "none"}
+            if key is None
+            else {"sampler": Sampler(type="random", seed=7)}
+        ),
     )
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
     command = ["run", str(config)]
+    if key is None:
+        assert invoke_cli_boundary(command, monkeypatch) == 1
+        text = run_log_text(experiment)
+        assert "Run started" in text
+        assert "Run finished" not in text
+        return
+
     with monkeypatch.context() as writes:
         real_set_user_attr = patch_rejected_trial_user_attr(
             writes, key, "injected trial write fault"
@@ -615,25 +629,6 @@ def test_each_run_marks_its_start_in_run_log_and_never_on_the_console(
     )
     assert _field(first, r"pid (\d+)") == _field(first_end, r"pid (\d+)")
     assert "Run finished" not in first_console + second_console
-
-
-def test_a_run_that_fails_leaves_its_start_line_without_a_finish_line(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Only a run that finishes normally logs ``Run finished``, so an unmatched start marks a failure."""
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=write_trainer(tmp_path, "import sys\nsys.exit(1)\n"),
-        n_trials=1,
-        gpu_policy="none",
-    )
-    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-
-    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 1
-
-    text = run_log_text(experiment)
-    assert "Run started" in text
-    assert "Run finished" not in text
 
 
 def test_rerun_line_names_the_failure_reason_the_trial_table_shows(
