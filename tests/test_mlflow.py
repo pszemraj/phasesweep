@@ -1290,14 +1290,19 @@ def test_finished_without_a_required_metric_reaches_the_trial_as_the_extractor_e
     )
 
 
-def test_managed_missing_objective_is_a_diagnostic_without_advice(
-    manual_clock: ClockFactory,
+@pytest.mark.parametrize(
+    ("run_mode", "exception"),
+    [("managed", ObjectiveMissingError), ("trainer", ValueError)],
+)
+def test_missing_objective_keeps_key_diagnostic(
+    manual_clock: ClockFactory, run_mode: str, exception: type[ValueError]
 ) -> None:
-    """A missing managed objective names the key and the keys the run has, on one line, and carries no advice."""
+    """Missing objectives report their key and the available metric keys."""
     manual_clock(mlflow_worker)
-    client = _states_client(mlflow_binding(), "FINISHED", metrics={"other": 0.9})
-    with pytest.raises(ObjectiveMissingError) as failure:
-        _capture(client, _capture_request(mlflow_binding()))
+    binding = {**mlflow_binding(), "run_mode": run_mode}
+    client = _states_client(binding, "FINISHED", metrics={"other": 0.9})
+    with pytest.raises(exception) as failure:
+        _capture(client, _capture_request(binding))
     assert str(failure.value) == (
         "MLflow run finished without metric 'loss'; available metric keys: ['other']."
     )
@@ -1313,20 +1318,6 @@ def test_missing_param_in_a_managed_run_that_has_its_objective_is_a_plain_failur
     with pytest.raises(ValueError, match="finished without param 'lr'") as failure:
         _capture(client, _capture_request(mlflow_binding(), gates=[gate]))
     assert not isinstance(failure.value, ObjectiveMissingError)
-
-
-def test_trainer_owned_missing_objective_keeps_the_key_diagnostic(
-    manual_clock: ClockFactory,
-) -> None:
-    """A trainer-owned run is judged without managed environment advice."""
-    manual_clock(mlflow_worker)
-    binding = {**mlflow_binding(), "run_mode": "trainer"}
-    client = _states_client(binding, "FINISHED", metrics={"other": 0.9})
-    with pytest.raises(ValueError) as failure:
-        _capture(client, _capture_request(binding))
-    assert str(failure.value) == (
-        "MLflow run finished without metric 'loss'; available metric keys: ['other']."
-    )
 
 
 def test_running_run_is_polled_until_it_finishes_and_then_judged_at_once(
