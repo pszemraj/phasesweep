@@ -349,29 +349,6 @@ def test_absence_proof_names_every_blocker(tmp_path: Path, monkeypatch: pytest.M
     assert "600,601" in blocker
 
 
-def test_trial_process_identity_records_the_launching_namespace(tmp_path: Path) -> None:
-    namespace = read_pid_namespace()
-    if namespace is None:
-        pytest.skip("/proc is not this process's own procfs")
-
-    with (tmp_path / "out.log").open("w") as out:
-        result = run_supervised(
-            "true",
-            env={},
-            stdout=out,
-            stderr=out,
-            timeout=None,
-            attempt_dir=tmp_path,
-            attempt_id="ns-attempt",
-        )
-
-    identity = read_stale_process_identity(tmp_path, expected_attempt_id="ns-attempt")
-    assert identity.pid_namespace == namespace
-    assert identity.pgid == identity.pid == result.pid
-    assert identity.guardian_pid not in {result.pid, os.getpid()}
-    assert json.loads((tmp_path / PROCESS_IDENTITY_FILE).read_text())["pid_namespace"] == namespace
-
-
 def test_trial_launch_refuses_an_unreadable_pid_namespace_before_anything_exists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -41,6 +41,7 @@ from phasesweep.runtime.reaper import (
     _terminate_process_groups,
     cleanup_stale_trial_process,
     is_pid_alive,
+    read_pid_namespace,
     read_stale_process_identity,
     reap_child,
 )
@@ -149,6 +150,13 @@ def test_run_supervised_preserves_identity_and_records_terminal_lifecycle(
     )
     assert identity.pid == result.pid
     assert identity.pgid == result.pid
+    assert identity.guardian_pid not in {result.pid, os.getpid()}
+    if (namespace := read_pid_namespace()) is not None:
+        assert identity.pid_namespace == namespace
+        assert (
+            json.loads((attempt_dir / PROCESS_IDENTITY_FILE).read_text())["pid_namespace"]
+            == namespace
+        )
     assert identity.proc_starttime is not None
     assert identity.boot_id is not None
     assert result.duration_seconds >= 0.0
