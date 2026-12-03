@@ -12,9 +12,10 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from threading import Event, Thread
+from typing import Literal
 
 import pytest
 
@@ -23,6 +24,7 @@ from phasesweep.formats import CLEANUP_UNCERTAINTY_SCHEMA_VERSION, MCP_STATE_FOR
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.runs import (
     RunHandle,
+    RunState,
     RunStore,
     TerminalStatus,
     UnreadableRecord,
@@ -975,50 +977,138 @@ def test_latest_run_for_computes_newest_with_stable_tiebreaker(tmp_path: Path) -
     assert store.latest_run_for("missing") is None
 
 
+@dataclass(frozen=True)
+class _RunObservationCase:
+    """One run observation and the verdicts this input pins."""
+
+    state: RunState
+    runner: Literal["live", "dead", "earlier-boot", "missing-boot"] = "live"
+    record: dict[str, object] | Literal["cleanup-marker"] | None = None
+    recovery_required: bool | None = None
+    cleanup_recovery_required: bool | None = None
+    releases_slot: bool = False
+
+
 @pytest.mark.parametrize(
-    ("returncode", "error_class", "expected_state"),
+    "case",
     [
-        pytest.param(0, None, "succeeded", id="success"),
-        pytest.param(143, "cancelled", "cancelled", id="sigterm"),
-        pytest.param(130, "cancelled", "cancelled", id="sigint"),
-        pytest.param(1, "RuntimeError", "failed", id="failure"),
+        *[
+            pytest.param(
+                _RunObservationCase(
+                    state, record={"returncode": returncode, "error_class": error_class}
+                ),
+                id=f"live-terminal-{label}",
+            )
+            for label, returncode, error_class, state in (
+                ("success", 0, None, "succeeded"),
+                ("sigterm", 143, "cancelled", "cancelled"),
+                ("sigint", 130, "cancelled", "cancelled"),
+                ("failure", 1, "RuntimeError", "failed"),
+            )
+        ],
+        pytest.param(
+            _RunObservationCase(
+                "succeeded",
+                record={
+                    "returncode": 0,
+                    "error_class": None,
+                    "cleanup_confirmed": True,
+                    "result_snapshot_state": "failed",
+                    "result_snapshot_error": "InterruptedFinalization",
+                },
+            ),
+            id="success-with-failed-snapshot",
+        ),
+        pytest.param(
+            _RunObservationCase(
+                "failed",
+                runner="dead",
+                record={"returncode": 1, "error_class": "RuntimeError", "cleanup_confirmed": True},
+                releases_slot=True,
+            ),
+            id="dead-terminal-failure-releases-slot",
+        ),
+        pytest.param(_RunObservationCase("running"), id="live-without-status"),
+        pytest.param(
+            _RunObservationCase("running", runner="missing-boot", recovery_required=True),
+            id="dead-without-boot-id",
+        ),
+        pytest.param(
+            _RunObservationCase(
+                "failed",
+                runner="earlier-boot",
+                record="cleanup-marker",
+                recovery_required=False,
+                cleanup_recovery_required=False,
+            ),
+            id="earlier-boot-with-cleanup-marker",
+        ),
+        pytest.param(
+            _RunObservationCase(
+                "failed",
+                runner="earlier-boot",
+                record={
+                    "returncode": 1,
+                    "error_class": "UnsafeProcessCleanupError",
+                    "cleanup_confirmed": False,
+                },
+                recovery_required=True,
+                cleanup_recovery_required=True,
+            ),
+            id="earlier-boot-with-unconfirmed-terminal-cleanup",
+        ),
+        *[
+            pytest.param(
+                _RunObservationCase(
+                    state,
+                    runner="dead",
+                    record={"returncode": returncode, "error_class": error_class},
+                ),
+                id=f"dead-terminal-{label}",
+            )
+            for label, returncode, error_class, state in (
+                ("sigint", 130, "cancelled", "cancelled"),
+                ("sigterm", 143, "cancelled", "cancelled"),
+                ("sighup", 129, "cancelled", "cancelled"),
+                ("signal-code-without-cancellation", 143, "RuntimeError", "failed"),
+            )
+        ],
     ],
 )
-def test_terminal_status_determines_state(
-    tmp_path: Path,
-    returncode: int,
-    error_class: str | None,
-    expected_state: str,
-) -> None:
-    store = RunStore(tmp_path / "state")
-    handle = make_run_handle(run_id="exp-1")
-    write_run_status(store, "exp-1", returncode=returncode, error_class=error_class)
+def test_run_observation_from_saved_evidence(tmp_path: Path, case: _RunObservationCase) -> None:
+    """Run state and recovery follow runner identity and the status or marker it recorded."""
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir)
+    if case.runner == "live":
+        handle = make_run_handle(run_id="exp-1")
+    else:
+        boot_id = earlier_boot_id() if case.runner == "earlier-boot" else None
+        handle = make_dead_run_handle(run_id="exp-1", boot_id=boot_id)
+        if case.runner == "missing-boot":
+            handle = replace(handle, boot_id=None)
+            assert handle.boot_id is None
+        store.create(handle)
 
-    assert store.observe(handle).state == expected_state
+    before = None
+    if case.record == "cleanup-marker":
+        store.mark_cleanup_uncertain(handle)
+        before = tree_snapshot(state_dir)
+        assert store.cleanup_uncertain(handle)
+    elif case.record is not None:
+        write_run_status(store, handle.run_id, **case.record)
 
-
-def test_successful_process_with_failed_result_snapshot_is_still_succeeded(tmp_path: Path) -> None:
-    """The engine's exit status is the single authority on success.
-
-    A failed *result snapshot* capture degrades the run's frozen results
-    (result reads surface the finalization state explicitly), never the run
-    outcome itself — a ``returncode 0 + snapshot failed -> failed`` rule would
-    let an optional diagnostic contradict an engine-defined, already-published
-    success.
-    """
-    store = RunStore(tmp_path / "state")
-    handle = make_run_handle(run_id="exp-1")
-    write_run_status(
-        store,
-        handle.run_id,
-        returncode=0,
-        error_class=None,
-        cleanup_confirmed=True,
-        result_snapshot_state="failed",
-        result_snapshot_error="InterruptedFinalization",
-    )
-
-    assert store.observe(handle).state == "succeeded"
+    observation = store.observe(handle)
+    assert observation.state == case.state
+    if case.recovery_required is not None:
+        assert observation.recovery_required is case.recovery_required
+    if case.cleanup_recovery_required is not None:
+        assert observation.cleanup_recovery_required is case.cleanup_recovery_required
+    if case.releases_slot:
+        assert live_runs(store) == []
+    if case.runner == "missing-boot":
+        assert not store.cleanup_uncertain_path(handle.run_id).exists()
+    if before is not None:
+        assert tree_snapshot(state_dir) == before
 
 
 @pytest.mark.parametrize("runner_live", [True, False], ids=["live_runner", "dead_runner"])
@@ -1147,28 +1237,6 @@ def test_status_read_failures_do_not_break_state_scans(
     assert store.recorded_terminal_status(handle) is None
     assert store.observe(handle).state == "running"
     assert live_runs(store) == [handle]
-
-
-def test_state_failed_from_ordinary_cleanup_confirmed_failure(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-1")
-    store.create(handle)
-    write_run_status(
-        store,
-        "exp-1",
-        returncode=1,
-        error_class="RuntimeError",
-        cleanup_confirmed=True,
-    )
-
-    assert store.observe(handle).state == "failed"
-    assert live_runs(store) == []
-
-
-def test_state_running_for_live_pid_without_status(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    handle = make_run_handle(run_id="exp-1")
-    assert store.observe(handle).state == "running"
 
 
 def test_dead_runner_without_status_stays_live_until_recovery_evidence(tmp_path: Path) -> None:
@@ -1507,20 +1575,6 @@ def test_earlier_boot_identity_is_dead_without_cleanup_recovery(tmp_path: Path) 
     assert live_runs(store) == []
 
 
-def test_handle_without_boot_id_keeps_conservative_cleanup_uncertainty(tmp_path: Path) -> None:
-    # Same identity as the boot-mismatch case minus the boot id: an unknown
-    # boot id cannot rule out PID reuse, so it must still fail closed.
-    store = RunStore(tmp_path / "state")
-    handle = replace(make_dead_run_handle(run_id="exp-1"), boot_id=None)
-    assert handle.boot_id is None
-    store.create(handle)
-
-    observation = store.observe(handle)
-    assert observation.state == "running"
-    assert not store.cleanup_uncertain_path(handle.run_id).exists()
-    assert observation.recovery_required
-
-
 def test_terminal_status_written_during_liveness_check_does_not_require_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1543,35 +1597,6 @@ def test_terminal_status_written_during_liveness_check_does_not_require_recovery
     assert observation.state == "succeeded"
     assert observation.recovery_required is False
     assert not store.cleanup_uncertain_path(handle.run_id).exists()
-
-
-def test_earlier_boot_supersedes_a_persisted_cleanup_uncertainty_marker(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-1", boot_id=earlier_boot_id())
-    store.create(handle)
-    store.mark_cleanup_uncertain(handle)
-    before = tree_snapshot(tmp_path / "state")
-
-    assert store.cleanup_uncertain(handle)
-    observation = store.observe(handle)
-    assert observation.state == "failed"
-    assert not observation.cleanup_recovery_required
-    assert not observation.recovery_required
-    assert tree_snapshot(tmp_path / "state") == before
-
-
-def test_earlier_boot_settles_liveness_but_requires_trial_reconciliation(
-    tmp_path: Path,
-) -> None:
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-1", experiment_id="exp", boot_id=earlier_boot_id())
-    store.create(handle)
-    write_unsafe_cleanup_status(store, "exp-1")
-
-    observation = store.observe(handle)
-    assert observation.state == "failed"
-    assert observation.cleanup_recovery_required
-    assert observation.recovery_required
 
 
 def test_earlier_boot_orphans_a_pending_terminal_snapshot(tmp_path: Path) -> None:
@@ -1611,28 +1636,6 @@ def test_confirmed_terminal_status_supersedes_stale_cleanup_marker(tmp_path: Pat
     assert not observation.cleanup_recovery_required
     assert not observation.recovery_required
     assert tree_snapshot(tmp_path / "state") == before
-
-
-@pytest.mark.parametrize(
-    ("returncode", "error_class", "state"),
-    [
-        (130, "cancelled", "cancelled"),
-        (143, "cancelled", "cancelled"),
-        (129, "cancelled", "cancelled"),
-        (143, "RuntimeError", "failed"),
-    ],
-    ids=["sigint", "sigterm", "sighup", "signal-code-without-cancellation"],
-)
-def test_a_run_reads_cancelled_from_the_runners_cancellation_record_alone(
-    tmp_path: Path, returncode: int, error_class: str, state: str
-) -> None:
-    """The runner records each shutdown signal it honours as ``error_class: cancelled``; an exit code alone makes no run cancelled."""
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-1")
-    store.create(handle)
-    write_run_status(store, "exp-1", returncode=returncode, error_class=error_class)
-
-    assert store.observe(handle).state == state
 
 
 def test_terminal_cleanup_uncertain_status_keeps_run_live_until_recovered(
