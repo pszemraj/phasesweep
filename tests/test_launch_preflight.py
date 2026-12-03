@@ -137,30 +137,6 @@ def test_program_check_skips_what_it_cannot_judge(tmp_path: Path, command: str) 
     assert _trial_program_refusal(command, path=str(tmp_path), cwd=tmp_path) is None
 
 
-@pytest.mark.parametrize(
-    "command",
-    [
-        pytest.param(f"{_MISSING} --x 1", id="simple"),
-        pytest.param(f"{_MISSING} --note 'a b'", id="quoted-argument"),
-        pytest.param(f"{_MISSING} --lr $LR", id="parameter-argument"),
-        pytest.param(f"{_MISSING} >out.log", id="redirection"),
-        pytest.param(f"{_MISSING} >out.log 2>&1", id="file-descriptor-duplication"),
-        pytest.param(f"{_MISSING} \\\n  --x 1", id="continued-command"),
-        pytest.param(f"{_MISSING} --x 1 && true", id="and-chain"),
-        pytest.param(f"{_MISSING} --x 1\n", id="trailing-newline"),
-        pytest.param(f"\n  {_MISSING} --x 1  ", id="surrounding-whitespace"),
-    ],
-)
-def test_program_check_refuses_a_missing_program_in_a_simple_command(
-    tmp_path: Path, command: str
-) -> None:
-    """A simple command whose program is missing fails before allocating a trial."""
-    refusal = _trial_program_refusal(command, path=str(tmp_path), cwd=tmp_path)
-
-    assert refusal is not None
-    assert f"program {_MISSING!r} is not on the trainer's PATH" in refusal[0]
-
-
 def test_cohort_refusal_comes_before_the_program_check(monkeypatch: pytest.MonkeyPatch) -> None:
     """A changed PATH reads as a cohort change naming both entries, not as a missing program."""
     experiment = make_experiment(trial_command=f"{_MISSING} {{overrides}}")
@@ -175,14 +151,30 @@ def test_cohort_refusal_comes_before_the_program_check(monkeypatch: pytest.Monke
         _launch_preflight(experiment, "p", study)
 
 
-def test_fresh_tree_refuses_a_missing_program_before_creating_anything(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param(f"{_MISSING} --x 1 {{overrides}}", id="simple"),
+        pytest.param(f"{_MISSING} --note 'a b' {{overrides}}", id="quoted-argument"),
+        pytest.param(f"{_MISSING} --lr $LR {{overrides}}", id="parameter-argument"),
+        pytest.param(f"{_MISSING} {{overrides}} >out.log", id="redirection"),
+        pytest.param(f"{_MISSING} {{overrides}} >out.log 2>&1", id="file-descriptor-duplication"),
+        pytest.param(f"{_MISSING} \\\n  --x 1 {{overrides}}", id="continued-command"),
+        pytest.param(f"{_MISSING} --x 1 {{overrides}} && true", id="and-chain"),
+        pytest.param(f"{_MISSING} --x 1 {{overrides}}\n", id="trailing-newline"),
+        pytest.param(f"\n  {_MISSING} --x 1 {{overrides}}  ", id="surrounding-whitespace"),
+        pytest.param(f"{_MISSING} --note 'a b' \\\n  {{overrides}} >out.log 2>&1", id="combined"),
+    ],
+)
+def test_fresh_tree_refuses_a_missing_program_before_creating_anything(
+    tmp_path: Path, command: str
+) -> None:
     """A launch whose program PATH lacks is refused before it binds the tree or opens a ledger."""
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trial_command=f"{_MISSING} --note 'a b' \\\n  {{overrides}} >out.log 2>&1",
-    )
+    experiment = make_experiment(persistent=tmp_path, trial_command=command)
 
-    with pytest.raises(PhaseSweepError, match=f"program {_MISSING!r} is not on") as caught:
+    with pytest.raises(
+        PhaseSweepError, match=f"program {_MISSING!r} is not on the trainer's PATH"
+    ) as caught:
         run_experiment(experiment)
 
     assert type(caught.value) is LaunchEnvironmentError
