@@ -970,6 +970,7 @@ def _mutated(
         pytest.param(("schema_version",), True, id="schema-version-bool"),
         pytest.param(("ranked_trials",), [1, 0], id="ranked-unsorted"),
         pytest.param(("ranked_trials",), [], id="ranked-empty"),
+        pytest.param(("ranked_trials",), [0, 2], id="winner-not-ranked"),
         pytest.param(("checks", "tie"), ..., id="missing-check"),
         pytest.param(("checks", "speed"), {"verdict": "ok", "detail": {}}, id="unknown-check"),
         pytest.param(("checks", "tie", "verdict"), "clean", id="unknown-verdict"),
@@ -1013,7 +1014,8 @@ def _mutated(
     ],
 )
 def test_validator_rejects_malformed_blocks(path: tuple[str, ...], value: object) -> None:
-    with pytest.raises(ValueError, match="confound"):
+    match = "does not include the winner, trial 1" if value == [0, 2] else "confound"
+    with pytest.raises(ValueError, match=match):
         # Trial 1, at 0.4, won the default block.
         _validate_confound_block(_mutated(path, value), winner_trial=1)
 
@@ -1054,13 +1056,6 @@ def test_validator_reads_recorded_verdicts_without_rejudging_them(
     """
     block = _mutated(path, value, _all_checked())
     assert _validate_confound_block(block, winner_trial=0) == block
-
-
-def test_validator_anchors_the_block_to_its_own_winner() -> None:
-    """A block that does not rank the winner beside it cannot report its position."""
-    block = _all_checked()  # trial 0 won, tying with trial 1
-    with pytest.raises(ValueError, match="does not include the winner, trial 5"):
-        _validate_confound_block(block, winner_trial=5)
 
 
 def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
