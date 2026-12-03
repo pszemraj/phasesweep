@@ -774,19 +774,6 @@ def test_a_blocker_between_reads_never_reads_failed_and_never_unsettles_a_run(
     assert settled["recovery_required"] is False
 
 
-def test_finished_foreign_run_reports_runner_observable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Only a running run can be unobservable: a finished one needs no runner."""
-    app, _registry, store, handle = _stage_foreign_run(tmp_path, monkeypatch)
-    _write_finished_status(store, handle.run_id)
-
-    run = app.status(run_id=handle.run_id)["run"]
-
-    assert run["state"] == "succeeded"
-    assert run["runner_observable"] is True
-
-
 @pytest.mark.parametrize(
     ("heartbeat_age", "stale"),
     [
@@ -860,12 +847,18 @@ def test_an_observable_runner_is_judged_by_its_process_not_its_heartbeat(
     )
 
 
-@pytest.mark.parametrize("finalized", [True, False], ids=["terminal", "finalizing"])
+@pytest.mark.parametrize(
+    ("finalized", "heartbeat_age"),
+    [(True, None), (False, None), (True, 0.0)],
+    ids=["terminal", "finalizing", "terminal-fresh"],
+)
 def test_only_a_runner_still_owing_its_final_status_is_judged_by_its_heartbeat(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finalized: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finalized: bool, heartbeat_age: float | None
 ) -> None:
     """A final status needs no runner; a pending snapshot still waits on one."""
-    app, _registry, store, handle = _stage_foreign_run(tmp_path, monkeypatch, heartbeat_age=None)
+    app, _registry, store, handle = _stage_foreign_run(
+        tmp_path, monkeypatch, heartbeat_age=heartbeat_age
+    )
     if finalized:
         _write_finished_status(store, handle.run_id)
     else:
@@ -879,6 +872,8 @@ def test_only_a_runner_still_owing_its_final_status_is_judged_by_its_heartbeat(
     assert (run["state"], run["recovery_required"]) == (
         ("succeeded", False) if finalized else ("running", True)
     )
+    if finalized:
+        assert run["runner_observable"] is True
 
 
 def test_runner_heartbeat_starts_before_launch_ready_and_refreshes_until_exit(
