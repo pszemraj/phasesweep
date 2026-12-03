@@ -769,44 +769,6 @@ def test_shutdown_handler_names_the_signal_it_services_until_the_next_run() -> N
 
 
 @pytest.mark.parametrize(
-    ("signum", "running", "text"),
-    [
-        (
-            signal.SIGINT,
-            ["trial"],
-            "Interrupted (SIGINT): stopping 1 trial and waiting for it to exit.",
-        ),
-        (
-            signal.SIGTERM,
-            ["trial"] * 3,
-            "Interrupted (SIGTERM): stopping 3 trials and waiting for them to exit.",
-        ),
-        (signal.SIGHUP, [], "Interrupted (SIGHUP): no trial is running."),
-        (
-            99,
-            ["trial"] * 2,
-            "Interrupted (signal 99): stopping 2 trials and waiting for them to exit.",
-        ),
-        (
-            signal.SIGINT,
-            ["MLflow request"],
-            "Interrupted (SIGINT): no trial is running; stopping 1 MLflow request.",
-        ),
-        (
-            signal.SIGINT,
-            ["W&B request", "trial", "W&B request"],
-            "Interrupted (SIGINT): stopping 1 trial and 2 W&B requests and waiting for them to exit.",
-        ),
-    ],
-)
-def test_interrupt_text_names_the_signal_and_the_trials_it_stops(
-    signum: int, running: list[str], text: str
-) -> None:
-    """The line names the signal, counts only trainers as trials, and names each worker by its label."""
-    assert _interrupt_text(signum, running) == text
-
-
-@pytest.mark.parametrize(
     ("signum", "name"), [(signal.SIGINT, "SIGINT"), (signal.SIGHUP, "SIGHUP"), (99, "signal 99")]
 )
 def test_the_recorded_cause_names_the_signal_as_the_interrupt_line_does(
@@ -857,23 +819,56 @@ def test_a_tracker_worker_is_launched_under_the_name_the_interrupt_line_gives_it
 
 
 @pytest.mark.parametrize(
-    ("labels", "text"),
+    ("signum", "labels", "text"),
     [
-        (["trial"], "Interrupted (SIGINT): stopping 1 trial and waiting for it to exit."),
         (
+            signal.SIGINT,
+            ["trial"],
+            "Interrupted (SIGINT): stopping 1 trial and waiting for it to exit.",
+        ),
+        (
+            signal.SIGINT,
             ["MLflow request"],
             "Interrupted (SIGINT): no trial is running; stopping 1 MLflow request.",
         ),
         (
+            signal.SIGINT,
             ["trial", "MLflow request"],
             "Interrupted (SIGINT): stopping 1 trial and 1 MLflow request and waiting for them to exit.",
         ),
+        (
+            signal.SIGTERM,
+            ["trial"] * 3,
+            "Interrupted (SIGTERM): stopping 3 trials and waiting for them to exit.",
+        ),
+        (signal.SIGHUP, [], "Interrupted (SIGHUP): no trial is running."),
+        (signal.SIGINT, [], "Interrupted (SIGINT): no trial is running."),
+        (
+            99,
+            ["trial"] * 2,
+            "Interrupted (signal 99): stopping 2 trials and waiting for them to exit.",
+        ),
+        (
+            signal.SIGINT,
+            ["W&B request", "trial", "W&B request"],
+            "Interrupted (SIGINT): stopping 1 trial and 2 W&B requests and waiting for them to exit.",
+        ),
     ],
-    ids=["trainer", "worker", "both"],
+    ids=[
+        "trainer",
+        "worker",
+        "both",
+        "trainers",
+        "idle-SIGHUP",
+        "idle-SIGINT",
+        "unknown-signal",
+        "mixed-W&B",
+    ],
 )
 def test_the_handler_counts_registered_trainers_as_trials_and_names_workers(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    signum: int,
     labels: list[str],
     text: str,
 ) -> None:
@@ -887,18 +882,29 @@ def test_the_handler_counts_registered_trainers_as_trials_and_names_workers(
         stopped.append(dict(guardians))
         return dict.fromkeys(pgids, True)
 
-    monkeypatch.setattr(runtime_shutdown, "_terminate_process_groups", terminate)
+    idle_interrupt = not labels and signum == signal.SIGINT
+    if not idle_interrupt:
+        monkeypatch.setattr(runtime_shutdown, "_terminate_process_groups", terminate)
     registered: dict[int, object] = {}
     for offset, label in enumerate(labels):
         guardian = SimpleNamespace(pid=4321 + offset)
         runtime_shutdown._register(guardian, label=label, pgid=1234 + offset)
         registered[1234 + offset] = guardian
 
-    with caplog.at_level(logging.INFO, logger=REPORT_LOGGER), pytest.raises(PhaseSweepShutdown):
-        _shutdown_handler(signal.SIGINT, None)
+    with caplog.at_level(logging.INFO, logger="phasesweep"), pytest.raises(PhaseSweepShutdown):
+        _shutdown_handler(signum, None)
 
     assert [r.getMessage() for r in caplog.records if r.name == REPORT_LOGGER] == [text]
-    assert stopped == [registered]
+    assert stopped == ([] if idle_interrupt else [registered])
+    if idle_interrupt:
+        assert [(r.name, r.levelno, r.getMessage()) for r in caplog.records] == [
+            (REPORT_LOGGER, logging.INFO, text),
+            (
+                "phasesweep.runtime.process",
+                logging.INFO,
+                "Received SIGINT; confirmed cleanup for 0 child groups",
+            ),
+        ]
 
 
 @pytest.mark.parametrize(
@@ -928,22 +934,6 @@ def test_interrupt_lines_fit_an_80_column_terminal(
     assert rendered.endswith(text)
     assert (len(lines) > 1) is wraps
     assert max(len(line) for line in lines) <= 80
-
-
-def test_a_shutdown_prints_one_report_line_and_logs_the_confirmed_cleanup_quietly(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The console shows one plain line; the confirmed cleanup is INFO, which only run.log keeps, and names the signal as the console does."""
-    with caplog.at_level(logging.INFO, logger="phasesweep"), pytest.raises(PhaseSweepShutdown):
-        _shutdown_handler(signal.SIGINT, None)
-    assert [(r.name, r.levelno, r.getMessage()) for r in caplog.records] == [
-        (REPORT_LOGGER, logging.INFO, "Interrupted (SIGINT): no trial is running."),
-        (
-            "phasesweep.runtime.process",
-            logging.INFO,
-            "Received SIGINT; confirmed cleanup for 0 child groups",
-        ),
-    ]
 
 
 def test_unconfirmed_cleanup_is_logged_with_the_signals_name_and_the_groups_left(
