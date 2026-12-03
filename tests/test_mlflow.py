@@ -1083,16 +1083,13 @@ def _finished_failure(clock, *, gates=(), metrics=None, params=None, tags=None):
 
 
 def test_finished_run_missing_a_param_fails_at_once(manual_clock: ClockFactory):
+    """Missing required params or tags fail immediately once the run is finished."""
     clock = manual_clock(mlflow_worker)
     gate = MlflowRequiredGate(type="mlflow_required", params=["lr"])
     message = _finished_failure(clock, gates=[gate], params={"seed": "1", "batch": "8"})
     assert message == (
         "MLflow run finished without param 'lr'; available param keys: ['batch', 'seed']."
     )
-
-
-def test_finished_run_missing_a_tag_fails_at_once(manual_clock: ClockFactory):
-    clock = manual_clock(mlflow_worker)
     gate = MlflowRequiredGate(type="mlflow_required", tags=["dataset"])
     message = _finished_failure(clock, gates=[gate], tags={"stage": "dev"})
     available = sorted({*mlflow_run(mlflow_binding()).data.tags, "stage"})
