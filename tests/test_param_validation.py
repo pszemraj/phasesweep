@@ -297,6 +297,17 @@ def test_invalid_trainer_config_is_not_misreported_as_a_command_template_error()
     assert "unbalanced braces" not in message
 
 
+def test_bad_fixed_override_for_a_file_format_names_its_phase_block() -> None:
+    """A fixed override with no file form is refused at the phase that sets it."""
+    with pytest.raises(ValueError, match=r"phases\[p\]\.fixed_overrides\.lr must be finite"):
+        make_experiment(
+            trial_command="python train.py --config {config_path}",
+            override_format="json_file",
+            fixed_overrides={"lr": float("inf")},
+            n_trials=1,
+        )
+
+
 def test_override_keys_reject_malformed_and_shell_unsafe_values() -> None:
     """Override keys with empty or dot-edge segments, whitespace, shell-special characters, or path separators are rejected at config load."""
     malformed_keys = [
