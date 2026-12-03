@@ -419,30 +419,37 @@ def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
 
 
 def test_rows_with_different_key_sets_show_a_dash_and_sort_by_value() -> None:
-    """Config-order columns come first, a recorded extra key follows, a missing key reads ``-``."""
+    """Columns follow config order and numeric values sort first, with ties by trial number."""
     phase = _phase(
-        "p", a=IntParam(type="int", low=0, high=9), c=IntParam(type="int", low=0, high=9)
+        "p",
+        n_trials=6,
+        a=FloatParam(type="float", low=1e-5, high=1e-1, log=True),
+        c=IntParam(type="int", low=0, high=9),
     )
     tables = _tables(
         _table(
             "p",
             [
-                _row(0, 1.0, {"a": 5, "extra": "z"}),
-                _row(1, 2.0, {"c": 2, "a": 2}),
-                _row(2, 3.0, {"a": 2}),
-                _row(3, 4.0, {"a": 2, "c": 1}),
+                _row(0, 1.0, {"a": 0.001, "extra": "z"}),
+                _row(4, 0.5, {"a": 0.0001, "c": 2}),
+                _row(1, 2.0, {"c": 2, "a": 0.0001}),
+                _row(2, 3.0, {"a": 0.0001}),
+                _row(3, 4.0, {"a": 0.0001, "c": 1}),
+                _row(5, 6.0, {"a": 0.03162277}),
             ],
         ),
         winners={},
     )
 
     assert _render(tables, phase).splitlines()[3:] == [
-        "p: 4 of 4 trials, eval_loss (lower is better)",
-        "          trial  eval_loss  a  c  extra  state     time",
-        "              3          4  2  1  -      COMPLETE  0.5s",
-        "              1          2  2  2  -      COMPLETE  0.5s",
-        "              2          3  2  -  -      COMPLETE  0.5s",
-        "              0          1  5  -  z      COMPLETE  0.5s",
+        "p: 6 of 6 trials, eval_loss (lower is better)",
+        "          trial  eval_loss        a  c  extra  state     time",
+        "              3          4   0.0001  1  -      COMPLETE  0.5s",
+        "              1          2   0.0001  2  -      COMPLETE  0.5s",
+        "              4        0.5   0.0001  2  -      COMPLETE  0.5s",
+        "              2          3   0.0001  -  -      COMPLETE  0.5s",
+        "              0          1    0.001  -  z      COMPLETE  0.5s",
+        "              5          6  0.03162  -  -      COMPLETE  0.5s",
     ]
 
 
@@ -472,31 +479,6 @@ def test_a_categorical_parameter_sorts_by_configured_choice_order() -> None:
         "              0          1  gelu   COMPLETE  0.5s",
         "              2          1  swish  COMPLETE  0.5s",
         "              1          1  -      COMPLETE  0.5s",
-    ]
-
-
-def test_numeric_parameters_sort_by_value_and_ties_by_trial_number() -> None:
-    """A float parameter sorts ascending whatever the draw order, equal values by trial number."""
-    phase = _phase("p", lr=FloatParam(type="float", low=1e-5, high=1e-1, log=True))
-    tables = _tables(
-        _table(
-            "p",
-            [
-                _row(0, 0.9, {"lr": 0.001}),
-                _row(1, 0.8, {"lr": 0.0001}),
-                _row(2, 0.7, {"lr": 0.03162277}),
-                _row(3, 0.6, {"lr": 0.0001}),
-            ],
-        ),
-        winners={},
-    )
-
-    assert _render(tables, phase).splitlines()[4:] == [
-        "          trial  eval_loss       lr  state     time",
-        "              1        0.8   0.0001  COMPLETE  0.5s",
-        "              3        0.6   0.0001  COMPLETE  0.5s",
-        "              0        0.9    0.001  COMPLETE  0.5s",
-        "              2        0.7  0.03162  COMPLETE  0.5s",
     ]
 
 
