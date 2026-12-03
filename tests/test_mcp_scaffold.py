@@ -56,6 +56,17 @@ def test_init_catalog_writes_read_only_catalog(tmp_path: Path) -> None:
     assert entry.description == ""
 
 
+def test_init_catalog_refuses_an_invalid_config_and_writes_no_catalog(tmp_path: Path) -> None:
+    """A config that fails validation is refused before the catalog is published."""
+    config = tmp_path / "bad.yaml"
+    config.write_text("experiment: bad\nunknown_key: 1\n")
+    output = tmp_path / "catalog.yaml"
+    result = _init_catalog(config, output)
+    assert result.exit_code == 2, result.output
+    assert "phasesweep mcp init-catalog:" in result.output
+    assert not output.exists()
+
+
 def test_init_catalog_write_failure_exits_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

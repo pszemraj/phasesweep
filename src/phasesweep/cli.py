@@ -1625,8 +1625,12 @@ def init_catalog(from_configs: tuple[Path, ...], output: Path) -> None:
         """Validate the staged catalog and record where it is published.
 
         :param Path staged: The staged catalog.
+        :raises CatalogError: A cataloged config failed validation.
         """
         registry = Registry.load(staged)
+        if registry.failures:
+            first = registry.failures[0]
+            raise CatalogError(first.error or first.experiment_id, suggestion=first.suggestion)
         private_atomic_write_text(registry.state_dir / "origin", str(output.resolve()) + "\n")
 
     try:
