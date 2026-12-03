@@ -193,17 +193,24 @@ _TPE_STARTUP_WARNING = (
 
 def _sampler_input(phase: Phase, match: str, tmp_path: Path) -> WarningInput:
     """Run the same sampler phase through both preview surfaces."""
-    experiment = make_experiment(phases=[phase])
-    path = write_experiment_config(tmp_path / "exp.yaml", experiment)
-    return WarningInput(path, experiment, match, check_sampler=True)
+    path = write_experiment(
+        tmp_path / "exp.yaml", phases=[phase.model_dump(mode="json", exclude_unset=True)]
+    )
+    return WarningInput(path, load_experiment(path), match, check_sampler=True)
 
 
-def _startup_input(n_trials: int, sampler: Sampler, tmp_path: Path) -> WarningInput:
-    """Choose between a real floating-point search and one fixed value."""
+def _startup_input(n_trials: int, sampler: Sampler | None, tmp_path: Path) -> WarningInput:
+    """Use the default sampler when the config omits it.
+
+    :param int n_trials: Trial budget for a search, or one trial for a fixed value.
+    :param Sampler | None sampler: Explicit sampler, if the config sets it.
+    :param Path tmp_path: Scratch directory for the config.
+    :return WarningInput: Config path and dry-run experiment.
+    """
     phase = Phase(
         name="lr",
         n_trials=n_trials,
-        sampler=sampler,
+        **({"sampler": sampler} if sampler is not None else {}),
         search_space={"lr": FloatParam(type="float", low=0.1, high=1.0)} if n_trials > 1 else {},
         fixed_overrides={"lr": 0.1} if n_trials == 1 else {},
     )
@@ -213,17 +220,14 @@ def _startup_input(n_trials: int, sampler: Sampler, tmp_path: Path) -> WarningIn
 _WARNING_CASES = [
     *(
         pytest.param(
-            partial(_startup_input, budget, Sampler(type="tpe")),
-            [_TPE_STARTUP_WARNING.format(budget=budget)] if budget <= 10 else [],
+            partial(_startup_input, budget, None),
+            [_TPE_STARTUP_WARNING.format(budget=budget)],
             id=case,
         )
-        for budget, case in (
-            (5, "startup-only-budget"),
-            (10, "startup-boundary"),
-            (11, "budget-exceeds-startup"),
-        )
+        for budget, case in ((5, "startup-only-budget"), (10, "startup-boundary"))
     ),
-    pytest.param(partial(_startup_input, 1, Sampler(type="tpe")), [], id="empty-search-space"),
+    pytest.param(partial(_startup_input, 11, None), [], id="budget-exceeds-startup"),
+    pytest.param(partial(_startup_input, 1, None), [], id="empty-search-space"),
     pytest.param(
         partial(_startup_input, 5, Sampler(type="tpe", n_startup_trials=4)),
         [],
@@ -307,11 +311,8 @@ def test_preview_renders_config_warnings(
     """Validate prints the applicable warning and dry-run logs it at WARNING level."""
     case = build(tmp_path)
     if case.check_sampler:
-        assert [
-            warning
-            for warning in sampler_warnings(case.experiment.phases[0])
-            if case.match in warning
-        ] == warnings
+        found = sampler_warnings(case.experiment.phases[0])
+        assert [warning for warning in found if case.match in warning] == warnings
     if surface == "validate":
         result = invoke_cli(["validate", str(case.path)])
         lines = [line.strip() for line in result.output.splitlines()]
@@ -323,11 +324,9 @@ def test_preview_renders_config_warnings(
     else:
         caplog.set_level(logging.INFO)
         run_experiment(case.experiment, dry_run=True)
-        records = [
-            r
+        actual = [
+            (r.levelno, message)
             for r in caplog.records
-            if r.getMessage().startswith("DRY RUN warning:") and case.match in r.getMessage()
+            if (message := r.getMessage()).startswith("DRY RUN warning:") and case.match in message
         ]
-        assert [(r.levelno, r.getMessage()) for r in records] == [
-            (logging.WARNING, f"DRY RUN warning: {message}") for message in warnings
-        ]
+        assert actual == [(logging.WARNING, f"DRY RUN warning: {message}") for message in warnings]
