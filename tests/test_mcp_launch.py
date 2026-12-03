@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -13,7 +14,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import IO
 from unittest.mock import Mock
 
 import pytest
@@ -46,7 +47,7 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH
-from phasesweep.mcp.runs import RunHandle, RunnerView, RunStore
+from phasesweep.mcp.runs import RunHandle, RunnerView, RunStore, UnreadableRecord
 from phasesweep.mcp.server import (
     _safe_tool,
 )
@@ -68,6 +69,7 @@ from tests.conftest import (
 from tests.ledger_fixtures import republish_as_incomplete
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
+    PopenCapture,
     drift_experiment,
     live_runs,
     make_dead_run_handle,
@@ -107,7 +109,7 @@ def _fail_popen(*args: object, **kwargs: object) -> None:
 def _launch_with_poison_project(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[dict[str, Any], Path, Path, dict[str, str]]:
+) -> tuple[PopenCapture, Path, Path, dict[str, str]]:
     """Launch against a project dir seeded with import-time code and capture the spawn.
 
     The project directory holds every hook that runs before the runner's first
@@ -122,7 +124,7 @@ def _launch_with_poison_project(
 
     :param Path tmp_path: Test-scoped directory.
     :param pytest.MonkeyPatch monkeypatch: Patcher for env and ``Popen``.
-    :return tuple[dict[str, Any], Path, Path, dict[str, str]]: Captured spawn,
+    :return tuple[PopenCapture, Path, Path, dict[str, str]]: Captured spawn,
         project dir, marker dir, and the poisoned parent environment.
     """
     config = write_srv_config(tmp_path)
@@ -163,12 +165,11 @@ def _launch_with_poison_project(
 
 
 def test_safe_tool_returns_safe_mcp_error() -> None:
-    @_safe_tool
     def boom() -> None:
         raise UnknownExperimentError("srv")
 
     with pytest.raises(ValueError, match="unknown experiment id 'srv'"):
-        boom()
+        asyncio.run(_safe_tool(boom, "boom")())
 
 
 def test_concurrency_limit_error_bounds_actionable_run_ids() -> None:
@@ -288,12 +289,11 @@ def test_capacity_refusal_qualifies_unobservable_runner_liveness(
 
 
 def test_safe_tool_redacts_unexpected_exception() -> None:
-    @_safe_tool
-    def boom() -> None:
+    async def boom() -> None:
         raise OSError("/tmp/SECRET_PATH/config.yaml")
 
     with pytest.raises(ValueError) as excinfo:
-        boom()
+        asyncio.run(_safe_tool(boom, "boom")())
     assert str(excinfo.value) == (
         "internal server error in boom; report it to the operator and do not retry immediately"
     )
@@ -336,7 +336,7 @@ def test_resume_requires_prior_winner(tmp_path: Path) -> None:
     with pytest.raises(ResumeNotReadyError, match="earlier phase 'p' has no winner yet") as excinfo:
         app.launch("srv", from_phase="q")
 
-    assert "call get_latest_run('srv'), then get_run_results with its run_id" in str(excinfo.value)
+    assert str(excinfo.value).endswith("Call launch_run without from_phase so it runs first.")
 
 
 @pytest.mark.parametrize(
@@ -371,7 +371,7 @@ def test_resume_refuses_an_unusable_publication_instead_of_reporting_no_winner(
             pointer.chmod(0o600)
 
     assert "no winner yet" not in str(excinfo.value)
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
 
 @pytest.mark.parametrize("reason", ["stale", "incomplete", "bounds"])
@@ -409,7 +409,7 @@ def test_resume_rejects_incompatible_winner_before_spawn(
         current = current.model_copy(
             update={"metric": current.metric.model_copy(update={"min": 0.1})}
         )
-        message = "launch_run with from_phase='p' to reselect from recorded trials"
+        message = "Call launch_run with from_phase='p' to reselect from the phase's recorded trials"
     write_experiment_config(config, current)
     app, _registry, store = make_mcp_app(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
@@ -418,7 +418,34 @@ def test_resume_rejects_incompatible_winner_before_spawn(
     with pytest.raises(ResumeNotReadyError, match=message):
         app.launch("srv", from_phase="q")
 
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
+
+
+@pytest.mark.integration
+def test_resume_refusal_names_the_from_phase_that_runs_the_phase_missing_its_winner(
+    tmp_path: Path,
+) -> None:
+    """With only the first of three chained phases published, the step relaunches from the middle."""
+    trainer = write_constant_trainer(tmp_path)
+    phases = [
+        Phase(name=name, n_trials=1, inherits=[] if parent is None else [parent])
+        for name, parent in (("p", None), ("q", "p"), ("r", "q"))
+    ]
+    run_experiment(drift_experiment(tmp_path, trainer, phases=phases[:1]))
+    config = tmp_path / "srv.yaml"
+    write_experiment_config(config, drift_experiment(tmp_path, trainer, phases=phases))
+    app, registry, store = make_mcp_app(
+        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    )
+
+    with pytest.raises(ResumeNotReadyError) as refused:
+        app.launch("srv", from_phase="r")
+
+    assert str(refused.value).endswith(
+        "earlier phase 'q' has no winner yet. Call launch_run with from_phase='q' so it runs first."
+    )
+    assert store.launch_inventory()[0] == []
+    app._require_resume_ready(registry.get("srv"), "q")
 
 
 @pytest.mark.integration
@@ -459,23 +486,24 @@ def test_resume_gate_applies_the_run_preflight_acceptance_rule(
         write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
     )
 
-    validate = Mock(wraps=validation_ops._validate_generation_manifest)
-    monkeypatch.setattr(validation_ops, "_validate_generation_manifest", validate)
+    validate = Mock(wraps=validation_ops._validate_generation)
+    monkeypatch.setattr(validation_ops, "_validate_generation", validate)
 
     with pytest.raises(ResumeNotReadyError, match="earlier phase 'q' has no compatible winner"):
         app.launch("srv", from_phase="r")
 
     validate.assert_called_once()
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
 
 def test_capacity_refusal_notes_runs_files_only_for_the_records_it_lists() -> None:
     """A handle file past the listing cap gets no note about listed runs/ files."""
     # Run ids that sort before ``runs/`` fill the listing cap ahead of the handle file.
-    many_runs = {f"run:a-{index}" for index in range(6)}
+    many_runs = {UnreadableRecord(f"a-{index}", f"a-{index}") for index in range(6)}
+    handle_file = UnreadableRecord(None, "runs/zz bad.json")
 
-    unlisted_file = str(RunCapacityUnknownError(many_runs | {"handle:zz bad.json"}))
-    listed_file = str(RunCapacityUnknownError({"run:a-0", "handle:zz bad.json"}))
+    unlisted_file = str(RunCapacityUnknownError(many_runs | {handle_file}))
+    listed_file = str(RunCapacityUnknownError({UnreadableRecord("a-0", "a-0"), handle_file}))
 
     assert "and 2 more" in unlisted_file
     assert "move a listed `runs/` file as it is" not in unlisted_file
@@ -530,7 +558,7 @@ def test_launch_names_unreadable_run_records_and_passes_once_they_are_moved_away
     assert ("move a listed `runs/` file as it is" in message) is (run_id is None)
     assert "inspect and repair" not in message
     assert "cmd" not in captured
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
     check_args = ["mcp", "check", "--catalog", str(tmp_path / "srv.catalog.yaml")]
     check = CliRunner().invoke(cli_main, check_args)
@@ -566,7 +594,7 @@ def test_launch_names_unreadable_run_records_and_passes_once_they_are_moved_away
     result = app.launch("srv")
 
     assert "cmd" in captured
-    assert [handle.run_id for handle in store.list_handles()] == [result["run_id"]]
+    assert [handle.run_id for handle in store.launch_inventory()[0]] == [result["run_id"]]
     assert sorted(path.name for path in (state_dir / "runs").iterdir()) == [
         f"{result['run_id']}.json"
     ]
@@ -600,23 +628,20 @@ def test_launch_passes_config_snapshot_to_runner(
     result = app.launch("srv")
 
     cmd = captured["cmd"]
-    config_arg = Path(cmd[cmd.index("--config") + 1])
-    sha_arg = cmd[cmd.index("--config-sha256") + 1]
-    assert config_arg != config.resolve()
-    assert config_arg.read_bytes() == config.read_bytes()
+    snapshot = store.config_snapshot_path(result["run_id"])
+    assert snapshot.read_bytes() == config.read_bytes()
     assert snapshots_before_publish == [config.read_bytes()]
-    assert sha_arg == registry.get("srv").config_sha256
-    assert config_arg == registry.state_dir / "logs" / f"{result['run_id']}.config.yaml"
+    assert snapshot == registry.state_dir / "logs" / f"{result['run_id']}.config.yaml"
+    assert cmd[cmd.index("--run-id") + 1] == result["run_id"]
     assert Path(cmd[cmd.index("--state-dir") + 1]) == registry.state_dir
-    assert cmd[cmd.index("--experiment-id") + 1] == "srv"
-    assert list(config_arg.parent.glob("*.tmp")) == []
-    assert list(config_arg.parent.glob(".*.tmp")) == []
+    assert list(snapshot.parent.glob("*.tmp")) == []
+    assert list(snapshot.parent.glob(".*.tmp")) == []
     handle = store.get(result["run_id"])
     assert handle is not None
     assert handle.launch_state == "spawned"
+    assert handle.config_sha256 == registry.get("srv").config_sha256
     assert handle.allow_cancel is True
     assert handle.visible_params_at_launch == ["lr"]
-    assert cmd[cmd.index("--started-at") + 1] == handle.started_at
 
 
 def test_launch_retries_run_id_collision_without_touching_existing_run(
@@ -670,7 +695,7 @@ def test_launch_does_not_spawn_when_pending_handle_create_fails(
         app.launch("srv")
 
     assert "cmd" not in captured
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
     assert list((tmp_path / "state" / "logs").glob("*.config.yaml")) == []
 
 
@@ -684,7 +709,7 @@ def test_launch_finalizes_pending_handle_when_popen_fails(
     with pytest.raises(OSError, match="runner executable"):
         app.launch("srv")
 
-    (handle,) = store.list_handles()
+    (handle,) = store.launch_inventory()[0]
     assert handle.launch_state == "launching"
     observation = store.observe(handle)
     assert observation.state == "failed"
@@ -732,7 +757,7 @@ def test_launch_retains_recoverable_lease_when_failure_status_cannot_persist(
         with pytest.raises(OSError, match="runner executable"):
             app.launch("srv")
 
-    (pending,) = store.list_handles()
+    (pending,) = store.launch_inventory()[0]
     assert store.recorded_terminal_status(pending) is None
     assert store.launch_lease_path(pending.run_id).is_file()
     assert store.is_pre_spawn_orphan(pending.run_id)
@@ -755,19 +780,35 @@ def test_launch_terminates_real_runner_when_log_context_exit_fails(
     config, app, _registry, store = side_effect_app(tmp_path)
     real_popen = subprocess.Popen
     real_open_private_text = mcp_tools.open_private_text
-    spawned: list[subprocess.Popen[Any]] = []
+    spawned: list[subprocess.Popen[bytes]] = []
 
     @contextlib.contextmanager
-    def fail_log_close(path: Path, mode: str) -> Iterator[Any]:
+    def fail_log_close(path: Path, mode: str) -> Iterator[IO[str]]:
         with real_open_private_text(path, mode) as handle:
             yield handle
         if path.suffix == ".log":
             raise OSError("injected log context exit failure")
 
-    def sleeping_popen(cmd: list[str], **kwargs: Any) -> subprocess.Popen[Any]:
+    def sleeping_popen(
+        cmd: list[str],
+        *,
+        stdin: int,
+        stdout: IO[str],
+        stderr: int,
+        start_new_session: bool,
+        cwd: str,
+        env: dict[str, str],
+        pass_fds: tuple[int, ...],
+    ) -> subprocess.Popen[bytes]:
         proc = real_popen(
             [sys.executable, "-c", "import time; time.sleep(60)"],
-            **kwargs,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            start_new_session=start_new_session,
+            cwd=cwd,
+            env=env,
+            pass_fds=pass_fds,
         )
         run_id = cmd[cmd.index("--run-id") + 1]
         pending = store.get(run_id)
@@ -795,7 +836,7 @@ def test_launch_terminates_real_runner_when_log_context_exit_fails(
         assert len(spawned) == 1
         spawned[0].wait(timeout=5)
 
-        (pending,) = store.list_handles()
+        (pending,) = store.launch_inventory()[0]
         terminal = store.recorded_terminal_status(pending)
         assert terminal is not None
         assert terminal["cleanup_confirmed"] is True
@@ -865,7 +906,7 @@ def test_launch_records_real_cleanup_result_when_process_identity_read_fails(
     with pytest.raises(type(error), match=str(error) or None):
         app.launch("srv")
 
-    (pending,) = store.list_handles()
+    (pending,) = store.launch_inventory()[0]
     terminal = store.recorded_terminal_status(pending)
     assert terminal is not None
     assert terminal["cleanup_confirmed"] is cleanup_confirmed
@@ -973,7 +1014,7 @@ def test_missing_runner_receipt_fails_without_reserving_retry_capacity(
     assert [kwargs.get("grace_seconds") for kwargs in stopped] == [
         mcp_runs.RUNNER_STOP_GRACE_SECONDS
     ]
-    (failed,) = store.list_handles()
+    (failed,) = store.launch_inventory()[0]
     assert store.observe(failed).state == "failed"
     assert not store.launch_lease_path(failed.run_id).exists()
     patch_popen_capture(monkeypatch)
@@ -1015,7 +1056,7 @@ def test_acknowledgement_write_failure_keeps_spawn_cleanup_reserved(
     with pytest.raises(type(error), match=str(error) or None):
         app.launch("srv")
 
-    (handle,) = store.list_handles()
+    (handle,) = store.launch_inventory()[0]
     assert handle.launch_state == "spawned"
     assert cleanup_calls == [(handle.pid, handle.pid_starttime, handle.pgid)]
     observation = store.observe(handle)
@@ -1036,14 +1077,14 @@ def test_completed_lease_cleanup_failure_cannot_replace_launch_success(
     """Lease sidecar cleanup is non-authoritative after an acknowledged receipt."""
     config, app, _registry, store = side_effect_app(tmp_path)
     patch_popen_capture(monkeypatch)
-    real_unlink = mcp_runs._strict_unlink
+    real_unlink = mcp_runs.unlink_durably
 
-    def fail_lease_unlink(path: Path) -> None:
+    def fail_lease_unlink(path: Path, *, require_private_dir: bool) -> None:
         if path.suffix == ".lock":
             raise OSError("injected lease cleanup failure")
-        real_unlink(path)
+        real_unlink(path, require_private_dir=require_private_dir)
 
-    monkeypatch.setattr(mcp_runs, "_strict_unlink", fail_lease_unlink)
+    monkeypatch.setattr(mcp_runs, "unlink_durably", fail_lease_unlink)
     caplog.set_level(logging.WARNING, logger="phasesweep.mcp.runs")
 
     result = app.launch("srv")
@@ -1071,7 +1112,7 @@ def test_launch_refuses_runner_without_process_identity(
     with pytest.raises(RuntimeError, match="has no.*start time"):
         app.launch("srv")
 
-    handles = store.list_handles()
+    handles = store.launch_inventory()[0]
     assert len(handles) == 1
     assert handles[0].launch_state == "spawned"
     observation = store.observe(handles[0])
@@ -1160,7 +1201,7 @@ def test_post_ack_launch_failure_does_not_clear_reservation_from_runner_group_on
     with pytest.raises(OSError, match="runs directory"):
         app.launch("srv")
 
-    (pending,) = store.list_handles()
+    (pending,) = store.launch_inventory()[0]
     terminal = store.recorded_terminal_status(pending)
     assert terminal is not None
     assert terminal["cleanup_confirmed"] is False
@@ -1348,7 +1389,7 @@ def test_launch_refuses_a_runner_receipt_without_boot_identity(
     with pytest.raises(RuntimeError, match="boot id"):
         app.launch("srv")
 
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
     run_id = captured["cmd"][captured["cmd"].index("--run-id") + 1]
     assert store.get(run_id) is None
     terminal = json.loads(store.status_path(run_id).read_text())
@@ -1501,7 +1542,7 @@ def test_launch_bookkeeping_failure_preserves_runner_status(
     monkeypatch.setattr(mcp_tools, "kill_stale_group", lambda *_args, **_kwargs: True)
     with pytest.raises(KeyboardInterrupt):
         app.launch("srv")
-    (handle,) = store.list_handles()
+    (handle,) = store.launch_inventory()[0]
     terminal = store.recorded_terminal_status(handle)
     assert terminal is not None
     assert terminal["returncode"] == 0

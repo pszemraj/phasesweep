@@ -2,187 +2,132 @@
 
 from __future__ import annotations
 
+import importlib
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Literal, Self, TypeAlias, TypeGuard
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import AfterValidator, Field, SkipValidation, model_validator
 
 from phasesweep.config.common import (
     ConfigFloat,
     ConfigInt,
     StrictJsonScalar,
     _Frozen,
-    _require_finite,
+    check_bounds,
 )
 from phasesweep.runtime.terminal import plural
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Phase
+    from phasesweep.runtime.json import JsonObject
 
 
 _OPTUNA_EXACT_INT_LIMIT = 1 << 53
 _MAX_GRID_CARDINALITY = 4_096
 
 
-def _float_step_count(low: float, high: float, step: float) -> int:
-    """Return the exact decimal-string step count, rejecting off-lattice bounds.
+def _step_count(low: float, high: float, step: float) -> int:
+    """Count the steps from ``low`` to ``high``, compared on Python's shortest decimal spelling.
 
     :param float low: Inclusive lower bound.
     :param float high: Inclusive upper bound.
-    :param float step: Positive finite spacing.
-    :raises ValueError: The configured high is not on the step lattice.
-    :return int: Number of steps between the bounds, without enumeration.
+    :param float step: Positive spacing.
+    :raises ValueError: ``high - low`` is not a whole number of steps.
+    :return int: Number of steps between the bounds.
     """
     ratio = (Fraction(str(high)) - Fraction(str(low))) / Fraction(str(step))
     if ratio.denominator != 1:
         raise ValueError(
-            "float param: (high - low) / step must be an integer. "
-            f"Got low={low}, high={high}, step={step} (ratio={ratio}). "
-            "Pick a step that evenly divides the interval."
+            f"step {step} does not divide high - low ({high} - {low}); choose a step that does."
         )
     return ratio.numerator
 
 
-def _validate_optuna_integer_domain(low: int, high: int) -> None:
-    """Reject integer bounds that cannot round-trip through Optuna numeric storage.
+class _RangeParam(_Frozen):
+    """A numeric search parameter between inclusive bounds."""
 
-    :param int low: Inclusive lower bound.
-    :param int high: Inclusive upper bound.
-    :raises ValueError: If the bounds are reversed or exceed the exact integer
-        range of Optuna's floating-point internal representation.
-    """
-    if low > high:
-        raise ValueError(f"int param: low ({low}) > high ({high})")
-    if low < -_OPTUNA_EXACT_INT_LIMIT or high > _OPTUNA_EXACT_INT_LIMIT:
-        raise ValueError(
-            "numeric integer search bounds must stay within "
-            f"[{-_OPTUNA_EXACT_INT_LIMIT}, {_OPTUNA_EXACT_INT_LIMIT}]; use categorical choices "
-            "for larger integers"
-        )
+    type: str
+    low: float
+    high: float
+    log: bool = False
+    step: float | None = None
+
+    @model_validator(mode="after")
+    def _validate_range(self) -> Self:
+        """Refuse inverted bounds, a log scale from a nonpositive low, and an off-lattice step.
+
+        :raises ValueError: The range cannot be sampled as configured.
+        :return Self: Self, unchanged.
+        """
+        check_bounds(self.low, self.high, names=("low", "high"))
+        if self.log and self.low <= 0:
+            raise ValueError(f"log: true needs low > 0; got low={self.low}.")
+        if self.step is not None:
+            if self.log and self.step != type(self).model_fields["step"].default:
+                raise ValueError(
+                    f"log: true cannot be combined with step {self.step}; remove step."
+                )
+            _step_count(self.low, self.high, self.step)
+        return self
 
 
-class FloatParam(_Frozen):
-    """Continuous float search parameter with optional log-scale and step."""
+class FloatParam(_RangeParam):
+    """Float search parameter, optionally log-scaled or stepped."""
 
     type: Literal["float"]
     low: ConfigFloat
     high: ConfigFloat
-    log: bool = False
-    step: ConfigFloat | None = None
-
-    @model_validator(mode="after")
-    def _validate(self) -> FloatParam:
-        """Validate finite, ordered float bounds and compatible log/step settings.
-
-        :raises ValueError: Bounds are non-finite or reversed, log has a nonpositive low
-            or a step, or the step is nonpositive, non-finite, or misses the high bound.
-        :return FloatParam: Validated parameter.
-        """
-        _require_finite("float param low", self.low)
-        _require_finite("float param high", self.high)
-        if self.low > self.high:
-            raise ValueError(f"float param: low ({self.low}) > high ({self.high})")
-        if self.log and self.low <= 0:
-            raise ValueError("log-scale float param requires low > 0")
-        if self.step is not None:
-            _require_finite("float param step", self.step)
-            if self.step <= 0:
-                raise ValueError("float param step must be > 0")
-        if self.log and self.step is not None:
-            raise ValueError("float param cannot use both log=true and step")
-        if self.step is not None:
-            _float_step_count(self.low, self.high, self.step)
-        return self
+    step: ConfigFloat | None = Field(default=None, gt=0)
 
 
-class IntParam(_Frozen):
-    """Integer search parameter with optional log-scale and step."""
+class IntParam(_RangeParam):
+    """Integer search parameter, optionally log-scaled or stepped."""
 
     type: Literal["int"]
-    low: ConfigInt
-    high: ConfigInt
-    log: bool = False
-    step: ConfigInt = 1
+    low: ConfigInt = Field(ge=-_OPTUNA_EXACT_INT_LIMIT, le=_OPTUNA_EXACT_INT_LIMIT)
+    high: ConfigInt = Field(ge=-_OPTUNA_EXACT_INT_LIMIT, le=_OPTUNA_EXACT_INT_LIMIT)
+    step: ConfigInt = Field(default=1, ge=1)
 
-    @model_validator(mode="after")
-    def _validate(self) -> IntParam:
-        """Validate exact integer bounds and compatible log/step settings.
 
-        :raises ValueError: Bounds cannot round-trip through Optuna, the step is nonpositive
-            or misses the high bound, or log has a nonpositive low or a step other than one.
-        :return IntParam: Validated parameter.
-        """
-        _validate_optuna_integer_domain(self.low, self.high)
-        if self.log and self.low <= 0:
-            raise ValueError("log-scale int param requires low > 0")
-        if self.step <= 0:
-            raise ValueError("int param step must be > 0")
-        if self.log and self.step != 1:
-            raise ValueError("int param cannot use log=true with step != 1")
-        if (self.high - self.low) % self.step:
+def _check_choices(choices: list[StrictJsonScalar]) -> list[StrictJsonScalar]:
+    """Require Optuna-storable scalars that stay distinct once stored (Optuna keeps the first of equal choices, so ``1``, ``1.0`` and ``true`` cannot coexist).
+
+    :param list[StrictJsonScalar] choices: Choices in configured order.
+    :raises ValueError: A choice is not a scalar, is not finite, or equals an earlier one.
+    :return list[StrictJsonScalar]: The choices, unchanged.
+    """
+    for index, choice in enumerate(choices):
+        if not isinstance(choice, str | int | float | None):
             raise ValueError(
-                f"int param: step={self.step} must evenly divide "
-                f"high-low={self.high - self.low} so the configured high={self.high} is included."
+                f"element {index} is a {type(choice).__name__}; use null, a boolean, an "
+                "integer, a finite float or a string."
             )
-        return self
+        if isinstance(choice, float) and not math.isfinite(choice):
+            raise ValueError(f"element {index} is {choice!r}; use a finite float.")
+        earlier = next((i for i in range(index) if choices[i] == choice), None)
+        if earlier is not None:
+            raise ValueError(
+                f"elements {earlier} ({choices[earlier]!r}) and {index} ({choice!r}) are equal "
+                "under Python equality; remove one."
+            )
+    return choices
+
+
+# Unvalidated items let _check_choices name the offending element instead of a bare union error.
+OptunaChoices: TypeAlias = Annotated[
+    list[SkipValidation[StrictJsonScalar]], AfterValidator(_check_choices)
+]
 
 
 class CategoricalParam(_Frozen):
     """Categorical search parameter with an explicit list of choices."""
 
     type: Literal["categorical"]
-    choices: list[Any] = Field(min_length=1)
-
-    @field_validator("choices")
-    @classmethod
-    def _choices_are_unique_optuna_scalars(cls, choices: list[Any]) -> list[Any]:
-        """Require finite Optuna scalars distinct under Python equality.
-
-        Optuna persists the first equal choice, so ``1``, ``1.0``, and ``True``
-        cannot coexist as choices. Duplicates also alter random sampling weights.
-
-        :param list choices: Candidate choices in configured order.
-        :raises ValueError: A choice is unsupported, non-finite, or equal to an earlier choice.
-        :return list: The choices, unchanged.
-        """
-        _validate_optuna_choices(choices, label="categorical choices")
-        return choices
-
-
-def _validate_optuna_choices(choices: Sequence[object], *, label: str) -> None:
-    """Require Optuna-storable scalars that stay distinct after Optuna persistence.
-
-    Shared by categorical choices and repeat values, which both become an
-    Optuna ``CategoricalDistribution``.
-
-    :param Sequence[object] choices: Candidate choices in configured order.
-    :param str label: Field name that starts each diagnostic.
-    :raises ValueError: An element is not an Optuna-compatible scalar
-        (``None``/``bool``/``int``/``float``/``str``), is a non-finite float,
-        or compares equal to an earlier element.
-    """
-    allowed = (str, int, float, bool, type(None))
-    for index, c in enumerate(choices):
-        if not isinstance(c, allowed):
-            raise ValueError(
-                f"{label} must be Optuna-compatible scalars "
-                "(None, bool, int, float, or str); "
-                f"got {type(c).__name__}: {c!r}"
-            )
-        if isinstance(c, float) and not math.isfinite(c):
-            raise ValueError(f"{label} must be finite floats; got {c!r}")
-        for earlier_index in range(index):
-            earlier = choices[earlier_index]
-            if c == earlier:
-                raise ValueError(
-                    f"{label} must remain distinguishable after "
-                    f"Optuna persistence; {c!r} at index {index} compares equal "
-                    f"to {earlier!r} at index {earlier_index}. Remove equal choices."
-                )
+    choices: OptunaChoices = Field(min_length=1)
 
 
 SearchParam = Annotated[
@@ -195,7 +140,7 @@ class Repeats(_Frozen):
     """Run every configuration once per repeat value and rank it by a reducer over them."""
 
     key: str = Field(description="Override key that receives each repeat value, such as seed.")
-    values: list[StrictJsonScalar] = Field(
+    values: OptunaChoices = Field(
         min_length=2,
         description="Repeat values, at least two; every configuration runs once per value.",
     )
@@ -204,38 +149,20 @@ class Repeats(_Frozen):
         description="How a configuration's member metrics combine into the value it ranks by.",
     )
 
-    @field_validator("values")
-    @classmethod
-    def _values_are_distinct_optuna_scalars(
-        cls, values: list[StrictJsonScalar]
-    ) -> list[StrictJsonScalar]:
-        """Apply the categorical choice rules: the repeat axis is a categorical axis.
 
-        :param list[StrictJsonScalar] values: Configured repeat values.
-        :raises ValueError: A value is a non-finite float or equals an earlier value.
-        :return list[StrictJsonScalar]: The values, unchanged.
-        """
-        _validate_optuna_choices(values, label="repeats.values")
-        return values
+def sampler_search_space(
+    search_space: Mapping[str, SearchParam], repeats: Repeats | None
+) -> dict[str, SearchParam]:
+    """Return a search space with the repeat axis appended when configured.
 
-
-def sampler_search_space(phase: Phase) -> dict[str, SearchParam]:
-    """Return the search space with the repeat axis appended when configured.
-
-    :param Phase phase: Phase whose axes are listed.
-    :return dict[str, SearchParam]: ``search_space`` with ``repeats.key`` appended when set.
+    :param Mapping[str, SearchParam] search_space: A phase's ``search_space``.
+    :param Repeats | None repeats: The phase's repeat axis.
+    :return dict[str, SearchParam]: ``search_space`` plus ``repeats.key`` as a categorical axis.
     """
-    space: dict[str, SearchParam] = dict(phase.search_space)
-    if phase.repeats is not None:
-        space[phase.repeats.key] = CategoricalParam(
-            type="categorical", choices=list(phase.repeats.values)
-        )
+    space = dict(search_space)
+    if repeats is not None:
+        space[repeats.key] = CategoricalParam(type="categorical", choices=list(repeats.values))
     return space
-
-
-# Samplers that draw randomly and therefore need an explicit seed to make a
-# durable study reproducible. `grid` is excluded: it enumerates a fixed matrix.
-STOCHASTIC_SAMPLERS = frozenset({"tpe", "random", "cmaes"})
 
 
 class Sampler(_Frozen):
@@ -255,45 +182,35 @@ class Sampler(_Frozen):
 
     @model_validator(mode="after")
     def _validate_n_startup_trials_applies(self) -> Sampler:
-        """Reject non-default startup trials for samplers that ignore the setting.
+        """Refuse a non-default ``n_startup_trials`` for a sampler other than tpe.
 
-        An explicitly written default remains valid for every sampler.
-
-        :raises ValueError: ``n_startup_trials`` is not the default value for
-            a sampler type other than ``"tpe"``.
+        :raises ValueError: ``n_startup_trials`` is set for a type that ignores it.
         :return Sampler: Self, unchanged.
         """
         default = Sampler.model_fields["n_startup_trials"].default
         if self.type != "tpe" and self.n_startup_trials != default:
             raise ValueError(
-                f"sampler.n_startup_trials={self.n_startup_trials} is set for "
-                f"sampler.type={self.type!r}. Only the tpe sampler uses "
-                f"n_startup_trials (default {default}); remove it or set "
-                "sampler.type: tpe."
+                f"n_startup_trials={self.n_startup_trials} applies only to type tpe, not "
+                f"{self.type}; remove it."
             )
         return self
 
 
 def phase_draws(phase: Phase) -> bool:
-    """Return whether the search space or repeats supplies any sampler axis.
+    """Return whether the search space or repeats gives the sampler any axis to draw.
 
     :param Phase phase: Phase to inspect.
-    :return bool: ``True`` when the sampler has any axis to draw.
+    :return bool: ``True`` when the phase is not a fixed configuration.
     """
-    return bool(sampler_search_space(phase))
+    return bool(phase.search_space) or phase.repeats is not None
 
 
 def sampler_capability_line(phase: Phase, *, persistent: bool) -> str:
     """Describe a phase's resume and reproduction contract.
 
-    Resuming requires persistent storage. Grid and seeded draws are reproducible;
-    parallel TPE and CMA-ES draws also depend on trial completion order.
-
-    :param Phase phase: Phase whose sampler capability is described.
+    :param Phase phase: Phase whose sampler is described.
     :param bool persistent: Whether the experiment's trials outlive the run.
-    :return str: One line naming the phase and either its sampler type, seed,
-        capability and repeat axis, or that it is a fixed configuration with no
-        sampler draws.
+    :return str: One line naming the phase and its sampler, seed, capability and repeat axis, or that it is a fixed configuration.
     """
     resume = "resumable" if persistent else "not resumable: in-memory storage"
     if not phase_draws(phase):
@@ -319,28 +236,26 @@ def sampler_capability_line(phase: Phase, *, persistent: bool) -> str:
 
 
 def sampler_warnings(phase: Phase) -> list[str]:
-    """List advisory sampler and trial-budget warnings without blocking execution.
-
-    A fixed configuration warns when ``n_trials`` exceeds 1, since the extra trials
-    can only retry failed attempts.
+    """List advisory sampler and trial-budget warnings; none blocks a run.
 
     :param Phase phase: Phase whose sampler, trial target and failure budget are checked.
-    :return list[str]: One sentence per warning, empty when nothing is amiss.
+    :return list[str]: One sentence per warning.
     """
     sampler = phase.sampler
+    draws = phase_draws(phase)
     warnings: list[str] = []
-    if not phase_draws(phase) and phase.n_trials > 1:
+    if not draws and phase.n_trials > 1:
         warnings.append(
             f"phase {phase.name!r} is a fixed configuration: n_trials above 1 only retries "
             "failed attempts, and a launch refuses more than one past the failed ones."
         )
-    if sampler.type == "tpe" and phase_draws(phase) and phase.n_trials <= sampler.n_startup_trials:
+    if sampler.type == "tpe" and draws and phase.n_trials <= sampler.n_startup_trials:
         warnings.append(
             f"Phase {phase.name!r}: tpe with n_trials={phase.n_trials} <= "
             f"n_startup_trials={sampler.n_startup_trials} samples every trial at random; set "
             "sampler.n_startup_trials below n_trials."
         )
-    if sampler.type in ("tpe", "cmaes") and phase_draws(phase) and phase.n_jobs > 1:
+    if sampler.type in ("tpe", "cmaes") and draws and phase.n_jobs > 1:
         warnings.append(
             f"Phase {phase.name!r}: parallel {sampler.type} suggestions depend on trial "
             "completion order, so they are not reproducible; use n_jobs: 1 with sampler.seed."
@@ -367,11 +282,11 @@ _EXPONENT_LITERAL = re.compile(r"([+-]?\d+)(?:\.(\d*))?e([+-]?)(\d+)")
 _MAX_DECIMAL_SPELLING_CHARS = 24
 
 
-def _is_numeric_string(choice: object) -> bool:
+def _is_numeric_string(choice: object) -> TypeGuard[str]:
     """Say whether a categorical choice is a string that Python reads as a finite float.
 
     :param object choice: One configured categorical choice.
-    :return bool: ``True`` for a string such as ``"1e-4"`` that YAML 1.1 left as text.
+    :return TypeGuard[str]: ``True`` for a string such as ``"1e-4"``.
     """
     if not isinstance(choice, str):
         return False
@@ -385,8 +300,7 @@ def _numeric_spellings(text: str) -> str:
     """Spell a numeric string as the YAML 1.1 numbers that mean it.
 
     :param str text: A string for which :func:`_is_numeric_string` holds.
-    :return str: The decimal-point-and-signed-exponent form with a short plain decimal
-        alternative when representable, otherwise the number unquoted.
+    :return str: The decimal-point-and-signed-exponent form, with a short plain decimal when one exists, or the number unquoted.
     """
     stripped = text.strip()
     match = _EXPONENT_LITERAL.fullmatch(stripped.lower())
@@ -406,15 +320,10 @@ def _numeric_spellings(text: str) -> str:
 
 
 def search_space_warnings(phase: Phase) -> list[str]:
-    """List advisory search-space warnings without blocking execution.
-
-    A categorical choice that is a string reading as a float, such as ``1e-4``, is what
-    PyYAML's YAML 1.1 typing makes of an exponent without a decimal point and sign. The
-    trainer then receives text where it expects a number.
+    """Warn about categorical choices that are numeric-looking strings (PyYAML's YAML 1.1 loads ``1e-4`` as text).
 
     :param Phase phase: Phase whose categorical choices are checked.
-    :return list[str]: One sentence per categorical key with such choices, empty when
-        nothing is amiss.
+    :return list[str]: One sentence per categorical key with such choices.
     """
     warnings: list[str] = []
     for key, param in phase.search_space.items():
@@ -436,16 +345,10 @@ def search_space_warnings(phase: Phase) -> list[str]:
 
 
 def retry_target_ceiling(phase: Phase, *, finished: int, measured: int) -> int | None:
-    """Return the largest ``n_trials`` a fixed configuration or grid may be raised to.
-
-    A fixed configuration allows one attempt beyond its failures until it has a
-    COMPLETE result and no new attempts afterwards. A grid applies that rule per
-    cell: one new attempt for each cell without a COMPLETE result. Other sampled
-    phases have no ceiling.
+    """Return the largest ``n_trials`` a fixed configuration (one retry until COMPLETE) or grid (one per cell) may be raised to.
 
     :param Phase phase: Phase whose ceiling is computed.
-    :param int finished: Finished attempts its study holds, interrupted ones left
-        out, zero when the study does not exist yet.
+    :param int finished: Finished attempts its study holds, interrupted ones left out.
     :param int measured: Draws that have a COMPLETE attempt, feasible or not.
     :return int | None: The ceiling, or ``None`` when the phase is unrestricted.
     """
@@ -456,56 +359,16 @@ def retry_target_ceiling(phase: Phase, *, finished: int, measured: int) -> int |
     return finished + grid_cardinality(phase) - measured
 
 
-def fixed_configuration_target_refusal(
-    phase: Phase, *, finished: int, measured: int
-) -> tuple[str, str] | None:
-    """Refuse extra measurements of an already completed fixed configuration.
-
-    A COMPLETE result closes a fixed configuration, whether it was feasible or not.
-    Without one, the target may allow one attempt beyond its finished failures
-    (:func:`retry_target_ceiling`). Interrupted reruns do not count. Sampled
-    phases are unrestricted here.
-
-    :param Phase phase: Phase whose ``n_trials`` is checked.
-    :param int finished: Finished attempts its study already holds, interrupted
-        ones left out, zero when the study does not exist yet.
-    :param int measured: Draws that have a COMPLETE attempt, feasible or not.
-    :return tuple[str, str] | None: Refusal diagnosis and remedy, or ``None`` when the target is allowed.
-    """
-    if phase_draws(phase):
-        return None
-    name, target = phase.name, phase.n_trials
-    ceiling = retry_target_ceiling(phase, finished=finished, measured=measured)
-    if ceiling is None or target <= ceiling:
-        return None
-    if measured >= 1:
-        return (
-            f"Phase {name!r} is a fixed configuration that already has a COMPLETE or "
-            f"INFEASIBLE trial; n_trials={target} would run the same configuration again.",
-            f"Keep n_trials at {finished}.",
-        )
-    if finished == 0:
-        return (
-            f"Phase {name!r}: n_trials={target} with an empty search_space would run {target} "
-            "identical trials.",
-            "Use n_trials: 1.",
-        )
-    return (
-        f"Phase {name!r} is a fixed configuration with {plural(finished, 'failed attempt')} and "
-        "no completed one; raising n_trials retries it one attempt at a time.",
-        f"Use n_trials at most {finished + 1}, not {target}.",
-    )
-
-
 def grid_cardinality(phase: Phase) -> int:
     """Return the validated grid size, including its repeat axis.
 
     :param Phase phase: Phase whose grid can be enumerated.
     :return int: Number of cells in the grid.
     """
-    return math.prod(
-        _grid_value_counts(sampler_search_space(phase), phase_name=phase.name).values()
+    grid = grid_search_space(
+        sampler_search_space(phase.search_space, phase.repeats), phase_name=phase.name
     )
+    return math.prod(len(values) for values in grid.values())
 
 
 def _repeat_note(phase: Phase, cardinality: int) -> str:
@@ -521,264 +384,203 @@ def _repeat_note(phase: Phase, cardinality: int) -> str:
     return f" ({cardinality // repeats} configurations x {repeats} repeats)"
 
 
-def grid_target_refusal(phase: Phase, *, finished: int, measured: int) -> tuple[str, str] | None:
-    """Refuse a grid target above the ceiling :func:`retry_target_ceiling` allows.
+def trial_target_refusal(
+    phase: Phase, *, finished: int, measured: int, accepted: int
+) -> tuple[str, str] | None:
+    """Refuse a fixed-configuration or grid target above :func:`retry_target_ceiling`.
 
-    Finished failures remain spent. Raising the target may retry each failed
-    cell once, or visit an unvisited cell; a completed cell is closed even if
-    its metric was infeasible. With nothing finished there are no failures to count or retry,
-    so the diagnosis says only that the target exceeds the grid's cells. A grid that gained
-    values continues its study, and its ceiling counts the new cells.
-
-    :param Phase phase: Phase whose target is checked.
-    :param int finished: Finished attempts, excluding interruptions.
-    :param int measured: Grid cells whose trial is COMPLETE, in bounds or not.
-    :return tuple[str, str] | None: Refusal diagnosis and remedy when the target exceeds the available cells.
+    :param Phase phase: Phase whose ``n_trials`` is checked.
+    :param int finished: Finished attempts its study already holds, interrupted ones left out.
+    :param int measured: Draws that have a COMPLETE attempt, feasible or not.
+    :param int accepted: The target its study already accepted, 0 without one; a ceiling equal
+        to it is the only target the remedy can name.
+    :return tuple[str, str] | None: Diagnosis and remedy, or ``None`` when the target is allowed.
     """
-    maximum = retry_target_ceiling(phase, finished=finished, measured=measured)
-    if phase.sampler.type != "grid" or maximum is None or phase.n_trials <= maximum:
+    ceiling = retry_target_ceiling(phase, finished=finished, measured=measured)
+    name, target = phase.name, phase.n_trials
+    if ceiling is None or target <= ceiling:
         return None
-    cardinality = grid_cardinality(phase)
-    repeat_note = _repeat_note(phase, cardinality)
-    remedy = f"Set phases[{phase.name}].n_trials to at most {maximum}."
-    if finished == 0:
+    exact = f"Set phases[{name}].n_trials to {accepted}." if ceiling == accepted else None
+    if phase_draws(phase):
+        cardinality = grid_cardinality(phase)
+        repeat_note = _repeat_note(phase, cardinality)
+        remedy = exact or f"Set phases[{name}].n_trials to at most {ceiling}."
+        if finished == 0:
+            return (
+                f"phases[{name}].n_trials={target} exceeds the grid size "
+                f"{cardinality}{repeat_note}.",
+                remedy,
+            )
         return (
-            f"Phase {phase.name!r}: n_trials={phase.n_trials} exceeds the grid cardinality "
-            f"{cardinality}{repeat_note}.",
+            f"phases[{name}].n_trials={target} exceeds what the grid allows: "
+            f"{plural(finished, 'finished attempt')} and "
+            f"{plural(measured, 'COMPLETE or INFEASIBLE cell')} "
+            f"in a {cardinality}-cell grid{repeat_note} allow at most {ceiling}.",
             remedy,
         )
+    if measured >= 1:
+        return (
+            f"phases[{name}] is a fixed configuration that already has a COMPLETE or "
+            f"INFEASIBLE trial; n_trials={target} would run the same configuration again.",
+            f"Keep n_trials at {finished}.",
+        )
+    if finished == 0:
+        return (
+            f"phases[{name}].n_trials={target} with an empty search_space would run {target} "
+            "identical trials.",
+            exact or "Use n_trials: 1.",
+        )
     return (
-        f"Phase {phase.name!r}: n_trials={phase.n_trials} exceeds the grid's available "
-        f"attempts: {plural(finished, 'finished attempt')} and "
-        f"{plural(measured, 'COMPLETE or INFEASIBLE cell')} "
-        f"in a {cardinality}-cell grid{repeat_note} allow at most {maximum}.",
-        remedy,
+        f"phases[{name}] is a fixed configuration with {plural(finished, 'failed attempt')} "
+        "and no completed one; raising n_trials retries it one attempt at a time.",
+        exact or f"Use n_trials at most {finished + 1}, not {target}.",
     )
 
 
-def _validate_sampler_search_space(phase: Phase, *, persistent: bool = False) -> None:
-    """Validate sampler compatibility and the concrete trial target at config load.
-
-    Grid counts include the repeat axis, float rounding, step fidelity, bounds,
-    and the cardinality cap without materializing values. Fixed configurations
-    instead use :func:`fixed_configuration_target_refusal`.
+def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
+    """Check a phase's sampler against its search space, repeats, storage and trial target.
 
     :param Phase phase: Phase whose sampler and search space are checked together.
-    :param bool persistent: Whether recorded failed cells can justify grid retries.
-    :raises ValueError: If ``allow_partial_grid`` is set with a non-grid sampler
-        or with ``repeats``, if ``repeats`` is set without grid or seeded random
-        or with a trial count that does not cover every repeat, if the CMA-ES
-        sampler is paired with categorical params or the ``cmaes`` package is
-        not importable, if the grid sampler cannot enumerate a parameter
-        (raised by :func:`_grid_value_counts`), or if ``n_trials`` exceeds the
-        grid cardinality on in-memory storage or is below it without
-        ``allow_partial_grid``. Persistent upper targets are checked against
-        the recorded attempts at launch.
+    :param bool persistent: Whether the experiment's trials outlive the run.
+    :raises ValueError: The sampler cannot run this phase as configured.
     """
-    sampler_type = phase.sampler.type
-    space = phase.search_space
-
-    if phase.allow_partial_grid and sampler_type != "grid":
+    name = phase.name
+    sampler = phase.sampler
+    if phase.allow_partial_grid and sampler.type != "grid":
         raise ValueError(
-            f"Phase {phase.name!r}: allow_partial_grid: true applies only to "
-            f"sampler.type='grid', but this phase uses sampler.type={sampler_type!r}. "
-            "Remove allow_partial_grid."
+            f"phases[{name}].allow_partial_grid: true applies only to sampler.type grid, not "
+            f"{sampler.type}; remove it."
         )
-    if phase.repeats is not None:
-        _validate_repeat_sampling(phase, phase.repeats, persistent=persistent)
-
-    if sampler_type == "cmaes":
-        cats = [name for name, p in space.items() if isinstance(p, CategoricalParam)]
-        if cats:
+    if persistent and phase_draws(phase) and sampler.type != "grid" and sampler.seed is None:
+        raise ValueError(
+            f"phases[{name}].sampler.seed is unset, which sampler.type {sampler.type} needs "
+            "on persistent storage; add an integer seed to the sampler block."
+        )
+    repeats = phase.repeats
+    if repeats is not None:
+        count = len(repeats.values)
+        if sampler.type != "grid" and (sampler.type != "random" or sampler.seed is None):
             raise ValueError(
-                f"Phase {phase.name!r}: sampler.type='cmaes' does not support "
-                f"categorical parameters: {cats}. Use sampler.type='tpe' or "
-                f"remove the categorical params from this phase."
+                f"phases[{name}].repeats needs sampler.type grid, or random with a seed; this "
+                f"phase uses {sampler.type}"
+                + (" without a seed." if sampler.type == "random" else ".")
+            )
+        if phase.allow_partial_grid:
+            raise ValueError(
+                f"phases[{name}].allow_partial_grid and repeats cannot be combined; for a "
+                "subset of configurations use sampler.type random with a seed."
+            )
+        if (
+            not phase.search_space
+            and phase.n_trials != count
+            and not (persistent and sampler.type == "grid" and phase.n_trials > count)
+        ):
+            raise ValueError(
+                f"phases[{name}].n_trials={phase.n_trials} must equal the {count} "
+                "repeats.values, because an empty search_space runs one configuration once "
+                "per repeat value."
+            )
+        if sampler.type == "random" and phase.n_trials % count:
+            raise ValueError(
+                f"phases[{name}].n_trials={phase.n_trials} must be a multiple of the {count} "
+                "repeats.values, because seeded random runs each configuration once per value."
+            )
+    if sampler.type == "cmaes":
+        categorical = [k for k, p in phase.search_space.items() if isinstance(p, CategoricalParam)]
+        if categorical:
+            raise ValueError(
+                f"phases[{name}].sampler.type cmaes cannot sample the categorical search_space "
+                f"keys {categorical}; use sampler.type tpe or remove them."
             )
         try:
-            import cmaes  # type: ignore[import-untyped]  # noqa: F401
+            # cmaes ships no type information; importing it by name only proves it imports.
+            importlib.import_module("cmaes")
         except ImportError as exc:
             raise ValueError(
-                f"Phase {phase.name!r}: sampler.type='cmaes' requires the "
-                "'cmaes' package, which is not installed. Install it with `pip install cmaes`."
+                f"phases[{name}].sampler.type cmaes needs the cmaes package, which is not "
+                "installed; run `pip install cmaes`."
             ) from exc
-
-    if sampler_type == "grid" and phase_draws(phase):
+    if not persistent and (
+        refusal := trial_target_refusal(phase, finished=0, measured=0, accepted=0)
+    ):
+        raise ValueError(" ".join(refusal))
+    if sampler.type == "grid" and phase_draws(phase):
         cardinality = grid_cardinality(phase)
-        repeat_note = _repeat_note(phase, cardinality)
-        if not persistent:
-            refusal = grid_target_refusal(phase, finished=0, measured=0)
-            if refusal is not None:
-                raise ValueError(" ".join(refusal))
         if not phase.allow_partial_grid and phase.n_trials < cardinality:
             remedy = (
-                "increase n_trials or set allow_partial_grid: true."
-                if phase.repeats is None
-                else f"a grid with repeats always runs the full matrix, so set n_trials: "
-                f"{cardinality}."
+                "raise n_trials or set allow_partial_grid: true."
+                if repeats is None
+                else f"a grid with repeats runs every cell, so set n_trials: {cardinality}."
             )
             raise ValueError(
-                f"Phase {phase.name!r}: grid sampler has {cardinality} combinations"
-                f"{repeat_note} but n_trials={phase.n_trials}. Grid phases run the full "
-                f"matrix by default; {remedy}"
+                f"phases[{name}].n_trials={phase.n_trials} is below the grid size "
+                f"{cardinality}{_repeat_note(phase, cardinality)}; {remedy}"
             )
-
-
-def _validate_repeat_sampling(phase: Phase, repeats: Repeats, *, persistent: bool = False) -> None:
-    """Require complete repeat groups under grid or seeded random sampling.
-
-    Partial grids are refused because they can leave configuration groups incomplete.
-
-    :param Phase phase: Phase whose sampler and trial target are checked.
-    :param Repeats repeats: The phase's repeats block.
-    :param bool persistent: Whether a raised grid target may retry recorded failed cells.
-    :raises ValueError: The sampler is neither grid nor seeded random,
-        ``allow_partial_grid`` is set, an empty search space has ``n_trials``
-        below the repeat count (or differs from it without persistent grid
-        storage), or seeded random has ``n_trials`` that is not a multiple of it.
-    """
-    sampler = phase.sampler
-    count = len(repeats.values)
-    if sampler.type not in ("grid", "random") or (
-        sampler.type == "random" and sampler.seed is None
-    ):
-        spelled = f"sampler.type={sampler.type!r}" + (
-            " without a seed" if sampler.type == "random" else ""
-        )
-        raise ValueError(
-            f"Phase {phase.name!r}: repeats needs sampler.type grid, or sampler.type random "
-            f"with a seed; this phase uses {spelled}."
-        )
-    if phase.allow_partial_grid:
-        raise ValueError(
-            f"Phase {phase.name!r}: allow_partial_grid cannot be combined with repeats; for a "
-            "subset of configurations use sampler.type random with a seed."
-        )
-    if (
-        not phase.search_space
-        and phase.n_trials != count
-        and not (persistent and sampler.type == "grid" and phase.n_trials > count)
-    ):
-        raise ValueError(
-            f"Phase {phase.name!r}: repeats over an empty search_space runs one configuration "
-            f"once per repeat value, so n_trials must be {count} (the number of "
-            f"repeats.values), not {phase.n_trials}."
-        )
-    if sampler.type == "random" and phase.n_trials % count:
-        raise ValueError(
-            f"Phase {phase.name!r}: seeded random with repeats runs each configuration "
-            f"{count} times, once per repeats.values entry, so n_trials must be a multiple "
-            f"of {count}; got {phase.n_trials}."
-        )
-
-
-def _grid_value_counts(
-    search_space: Mapping[str, SearchParam],
-    *,
-    phase_name: str,
-) -> dict[str, int]:
-    """Return GridSampler value counts before materializing parameter lists.
-
-    Float counts include validation of 12-decimal rounding against uniqueness,
-    exact configured steps, and bounds. No parameter value lists are retained.
-
-    :param Mapping[str, SearchParam] search_space: Search-space specification to inspect.
-    :param str phase_name: Phase name included in validation errors.
-    :raises ValueError: If a parameter cannot be represented faithfully as a
-        grid or the concrete matrix exceeds the supported cardinality.
-    :return dict[str, int]: Number of concrete values for each parameter.
-    """
-    counts: dict[str, int] = {}
-    for name, param in search_space.items():
-        if isinstance(param, CategoricalParam):
-            counts[name] = len(param.choices)
-        elif isinstance(param, IntParam):
-            if param.log:
-                raise ValueError(
-                    f"Phase {phase_name!r}: grid sampler does not support "
-                    f"log-scale int param {name!r}."
-                )
-            counts[name] = (param.high - param.low) // param.step + 1
-        else:
-            if param.log:
-                raise ValueError(
-                    f"Phase {phase_name!r}: grid sampler does not support "
-                    f"log-scale float param {name!r}."
-                )
-            if param.step is None:
-                raise ValueError(
-                    f"Phase {phase_name!r}: grid sampler requires 'step' for float param {name!r}."
-                )
-            counts[name] = _float_step_count(param.low, param.high, param.step) + 1
-    cardinality = math.prod(counts.values())
-    if cardinality > _MAX_GRID_CARDINALITY:
-        raise ValueError(
-            f"Phase {phase_name!r}: grid sampler has {cardinality:,} combinations, "
-            f"which exceeds the supported maximum of {_MAX_GRID_CARDINALITY:,}. "
-            "Reduce the search space or use a stochastic sampler."
-        )
-
-    for name, param in search_space.items():
-        if isinstance(param, FloatParam):
-            assert param.step is not None
-            count = counts[name]
-            unique = len({round(param.low + i * param.step, 12) for i in range(count)})
-            if unique != count:
-                raise ValueError(
-                    f"Phase {phase_name!r}: grid float param {name!r} collapses to "
-                    f"{unique} unique value(s) instead of {count} after rounding "
-                    f"to 12 decimal places (low={param.low}, high={param.high}, "
-                    f"step={param.step}). Rescale it so adjacent grid points differ by more "
-                    "than 1e-12."
-                )
-            origin = Fraction(str(param.low))
-            spacing = Fraction(str(param.step))
-            if any(
-                not (param.low <= value <= param.high)
-                or Fraction(str(value)) != origin + index * spacing
-                for index, value in enumerate(
-                    round(param.low + i * param.step, 12) for i in range(count)
-                )
-            ):
-                raise ValueError(
-                    f"Phase {phase_name!r}: grid float param {name!r} cannot preserve its "
-                    "configured bounds and step after rounding to 12 decimal places. "
-                    "Rescale the parameter or use explicit categorical choices."
-                )
-    return counts
 
 
 def grid_search_space(
-    search_space: dict[str, SearchParam],
+    search_space: Mapping[str, SearchParam],
     *,
     phase_name: str = "<direct>",
 ) -> dict[str, list[StrictJsonScalar]]:
-    """Build Optuna ``GridSampler`` values and validate grid-only constraints.
+    """Enumerate Optuna ``GridSampler`` values, counting axes first so an oversized grid is refused cheaply.
 
-    :param dict[str, SearchParam] search_space: Search-space specification to enumerate.
-    :param str phase_name: Phase name included in validation errors.
-    :raises ValueError: If a parameter cannot be represented as a grid or the
-        concrete matrix exceeds the supported cardinality.
-    :return dict[str, list[StrictJsonScalar]]: Concrete grid values keyed by parameter name.
+    :param Mapping[str, SearchParam] search_space: Search space to enumerate.
+    :param str phase_name: Phase named in errors.
+    :raises ValueError: An axis cannot be enumerated faithfully, or the grid exceeds the supported size.
+    :return dict[str, list[StrictJsonScalar]]: Grid values keyed by parameter name.
     """
-    counts = _grid_value_counts(search_space, phase_name=phase_name)
+    counts: dict[str, int] = {}
+    for name, param in search_space.items():
+        where = f"phases[{phase_name}].search_space.{name}"
+        if isinstance(param, CategoricalParam):
+            counts[name] = len(param.choices)
+            continue
+        if param.log:
+            raise ValueError(
+                f"{where}: the grid sampler cannot enumerate log: true; remove log or use "
+                "another sampler."
+            )
+        if param.step is None:
+            raise ValueError(f"{where}: the grid sampler needs a step on a float; add one.")
+        counts[name] = _step_count(param.low, param.high, param.step) + 1
+    cardinality = math.prod(counts.values())
+    if cardinality > _MAX_GRID_CARDINALITY:
+        raise ValueError(
+            f"phases[{phase_name}]: the grid has {cardinality:,} combinations, above the limit "
+            f"of {_MAX_GRID_CARDINALITY:,}; shrink the search space or use a stochastic sampler."
+        )
     grid: dict[str, list[StrictJsonScalar]] = {}
     for name, param in search_space.items():
         if isinstance(param, CategoricalParam):
             grid[name] = list(param.choices)
-        elif isinstance(param, IntParam):
+            continue
+        if isinstance(param, IntParam):
             grid[name] = list(range(param.low, param.high + 1, param.step))
-        else:
-            assert param.step is not None
-            grid[name] = [round(param.low + i * param.step, 12) for i in range(counts[name])]
+            continue
+        assert param.step is not None
+        count = counts[name]
+        points = [round(param.low + i * param.step, 12) for i in range(count)]
+        origin, spacing = Fraction(str(param.low)), Fraction(str(param.step))
+        if len(set(points)) != count or any(
+            not (param.low <= value <= param.high)
+            or Fraction(str(value)) != origin + index * spacing
+            for index, value in enumerate(points)
+        ):
+            raise ValueError(
+                f"phases[{phase_name}].search_space.{name}: rounding the grid points to 12 "
+                f"decimal places breaks low={param.low}, high={param.high} or step="
+                f"{param.step}; rescale the parameter or use categorical choices."
+            )
+        grid[name] = list(points)
     return grid
 
 
-def _placeholder_values_for(search_space: Mapping[str, SearchParam]) -> dict[str, Any]:
-    """Choose deterministic preflight values for every sampler axis.
+def _placeholder_values_for(search_space: Mapping[str, SearchParam]) -> JsonObject:
+    """Choose one deterministic valid value per sampler axis for preflight rendering.
 
     :param Mapping[str, SearchParam] search_space: Parameters keyed by override name.
-    :return dict: One valid value per parameter.
+    :return JsonObject: The low bound or first choice of each parameter.
     """
     return {
         name: param.low if isinstance(param, (FloatParam, IntParam)) else param.choices[0]

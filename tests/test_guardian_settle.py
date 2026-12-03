@@ -583,7 +583,7 @@ def _spawn_guardian(
     try:
         process._write_all(
             ack_write,
-            process._encode_launch_payload("exec " + shlex.join(argv), os.environ.copy(), None),
+            supervisor.encode_launch_payload("exec " + shlex.join(argv), os.environ.copy(), None),
         )
     finally:
         os.close(ack_write)
@@ -605,9 +605,42 @@ def _finish_guardian(guardian: subprocess.Popen[bytes], pgid: int, status_read: 
         return os.read(status_read, 4096)
     finally:
         os.close(status_read)
-        if reaper._process_group_alive(pgid):
-            reaper._terminate_process_group(pgid, grace_seconds=0.1)
+        if supervisor.group_alive(pgid):
+            reaper._terminate_process_groups((pgid,), grace_seconds=0.1)
         process._unregister(pgid)
+
+
+def test_a_cancellation_before_the_payload_records_the_attempt_not_started(
+    tmp_path: Path,
+) -> None:
+    """A guardian cancelled while its trainer still waits for the payload records ``not_started``.
+
+    The controller aborts a launch whose identity or payload write failed by cancelling the
+    guardian. The cancellation can land before the trainer reads end-of-file, and the trainer
+    never ran either way, so the attempt is a launch failure, never an interruption owed a rerun.
+    Holding the payload pipe open forces that ordering.
+    """
+    process.write_attempt_lifecycle(tmp_path, attempt_id="settle", state="launching")
+    with (tmp_path / "guardian.log").open("w") as output:
+        guardian, pgid, ack_write, status_read = process._spawn_blocked_supervisor(
+            stdout=output,
+            stderr=output,
+            lifecycle_args=(str(tmp_path), "settle", str(time.monotonic())),
+            label="trial",
+        )
+    try:
+        # The ready frame has arrived, so the trainer is blocked reading the open payload pipe.
+        guardian.send_signal(signal.SIGTERM)
+        guardian.wait(timeout=10)
+    finally:
+        os.close(ack_write)
+        os.close(status_read)
+        process._unregister(pgid)
+
+    lifecycle = read_attempt_lifecycle(tmp_path, expected_attempt_id="settle")
+    assert lifecycle is not None and lifecycle.state == "exited" and lifecycle.cleanup_confirmed
+    assert (lifecycle.ended_by, lifecycle.return_code) == ("not_started", None)
+    assert not supervisor.group_alive(pgid)
 
 
 @pytest.mark.parametrize("child", ["helper", "persistent"])
@@ -771,9 +804,7 @@ def test_the_guarded_shutdown_window_allows_what_the_guardian_exit_wait_allows(
         clock[0] += seconds
 
     monkeypatch.setattr(reaper, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
-    monkeypatch.setattr(reaper, "_process_group_alive", lambda pgid: True)
-    monkeypatch.setattr(reaper, "_process_group_alive_with_members", lambda pgid, members: True)
-    monkeypatch.setattr(reaper, "_group_member_pids", lambda pgid: SimpleNamespace(pids=()))
+    monkeypatch.setattr(supervisor, "group_alive", lambda pgid: True)
     signalled: list[int] = []
     guardian = SimpleNamespace(pid=4321, poll=lambda: None, send_signal=signalled.append)
     waited: list[float] = []
@@ -1023,7 +1054,7 @@ def test_restart_during_the_settle_keeps_the_killed_controllers_finished_trial(
         assert identity.guardian_starttime is not None
         assert _parent_of(helper_pid) == identity.guardian_pid
         deadline = time.monotonic() + 5
-        while reaper._process_group_alive(identity.pgid):
+        while supervisor.group_alive(identity.pgid):
             assert time.monotonic() < deadline, "trainer group still lives"
             time.sleep(0.01)
         controller.kill()

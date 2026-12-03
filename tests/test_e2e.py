@@ -118,7 +118,7 @@ def test_bound_topup_survives_child_preflight_failure_with_empty_fingerprinted_s
 ) -> None:
     """An upstream top-up is not blocked by a fingerprinted child with no trials.
 
-    ``_resume_phase`` stamps a child study's fingerprint before
+    ``_run_phase`` stamps a child study's fingerprint before
     ``GpuPool.create``, so a child that fails GPU preflight leaves a
     fingerprinted study with zero trials. No child result exists whose meaning
     could change, so the parent top-up completes and the child binds to the
@@ -229,6 +229,5 @@ def test_appended_phase_runs_alone_and_inherits_the_replayed_winner(tmp_path: Pa
     assert winners["later"].effective_overrides["x"] == inherited_x
     assert len(phase_study(both, "first").trials) == 3
     assert len(phase_study(both, "later").trials) == 2
-    _, (published,) = read_result(both, phase_names=["later"])
-    assert published is not None
+    published = next(winner for winner in read_result(both)[1] if winner.phase == "later")
     assert published.params == winners["later"].params

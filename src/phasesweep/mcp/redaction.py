@@ -3,19 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal, TypeAlias
 
-from phasesweep.engine.read import ResultContext
 from phasesweep.engine.state import FINISHED_TRIAL_STATES, TRIAL_STATE_NAMES
-from phasesweep.mcp.errors import sync_tracking_command
 from phasesweep.mcp.registry import VisibleParamsPolicy
-from phasesweep.mcp.snapshots import (
-    McpPublicationState,
-    MetricSnapshot,
-    StatusSnapshot,
-    WinnerSnapshot,
-)
+from phasesweep.mcp.snapshots import StatusSnapshot, WinnerSnapshot
 from phasesweep.runtime.json import JsonObject, JsonValue, json_object
+
+if TYPE_CHECKING:
+    from phasesweep.tracking.publication import DeliveryCounts
 
 ResultSource: TypeAlias = Literal[
     "current_shared_study",
@@ -45,42 +41,27 @@ def intersect_visible_params(
 
 
 def _visible_winner_params(
-    params: dict[str, Any], policy: VisibleParamsPolicy
-) -> tuple[dict[str, Any], bool]:
+    params: Mapping[str, object], policy: VisibleParamsPolicy
+) -> tuple[JsonObject, bool]:
     """Filter sampled winner params and report whether any value was withheld.
 
-    :param dict[str, Any] params: Sampled winner parameters to filter.
+    :param Mapping[str, object] params: Sampled winner parameters to filter.
     :param VisibleParamsPolicy policy: Visibility policy or allowlist to apply.
-    :return tuple[dict[str, Any], bool]: Filtered parameters and whether any value was withheld.
+    :raises ValueError: A visible value is outside the JSON model, which a sampled
+        parameter read from Optuna's JSON-backed storage or a frozen snapshot never is.
+    :return tuple[JsonObject, bool]: Filtered parameters and whether any value was withheld.
     """
     if policy == "all":
-        return dict(params), False
+        return json_object(params), False
     if policy == "none":
         return {key: "<redacted>" for key in params}, bool(params)
     visible = set(policy)
     return (
-        {key: value if key in visible else "<redacted>" for key, value in params.items()},
+        json_object(
+            {key: value if key in visible else "<redacted>" for key, value in params.items()}
+        ),
         any(key not in visible for key in params),
     )
-
-
-def _tie_groups_payload(
-    view: WinnerSnapshot, policy: VisibleParamsPolicy
-) -> list[JsonObject] | None:
-    """Apply the winner parameter policy to every overlapping configuration.
-
-    :param WinnerSnapshot view: Live or frozen phase winner.
-    :param VisibleParamsPolicy policy: Catalog parameter visibility.
-    :return list[JsonObject] | None: Redacted comparisons, or null when trial details are unavailable.
-    """
-    if view.tie_groups is None:
-        return None
-    public: list[JsonObject] = []
-    for group in view.tie_groups:
-        payload = json_object(group.model_dump(mode="json"))
-        payload["params"] = json_object(_visible_winner_params(group.params, policy)[0])
-        public.append(payload)
-    return public
 
 
 def _run_wrote_generation(
@@ -102,53 +83,39 @@ def _run_wrote_generation(
 
 def winners_payload(
     experiment_id: str,
+    status: StatusSnapshot,
     views: Sequence[WinnerSnapshot],
     *,
-    metric: MetricSnapshot,
-    declared_phases: list[str],
     result_source: ResultSource,
-    publication_integrity: McpPublicationState,
-    current_generation_id: str | None,
-    run_id: str | None = None,
-    represented_generation_id: str | None = None,
-    visible_params: VisibleParamsPolicy = "none",
-    result_context: ResultContext = "current_config",
-    published_config_matches_current: bool | None = None,
-) -> dict[str, Any]:
+    run_id: str | None,
+    visible_params: VisibleParamsPolicy,
+) -> JsonObject:
     """Build the ``get_run_results`` payload from live or frozen winners.
 
     Expose sampled params under the visibility policy; omit effective overrides, fixed
     values and inherited values.
 
     :param str experiment_id: Catalog id whose winners are being returned.
+    :param StatusSnapshot status: Status of the represented generation, live or frozen.
     :param Sequence[WinnerSnapshot] views: Live winners projected by
-        :func:`phasesweep.mcp.snapshots.winner_snapshot`, or the frozen ones.
-    :param MetricSnapshot metric: Optimization metric and objective-evidence
-        kind the represented generation recorded.
-    :param list[str] declared_phases: Phase plan the represented generation
-        published under, in execution order.
+        :func:`phasesweep.mcp.snapshots.run_result_snapshot`, or the frozen ones.
     :param ResultSource result_source: Whether results came from current shared
         state or a frozen terminal run snapshot.
-    :param McpPublicationState publication_integrity: Last-success validation verdict,
-        or ``unknown`` when the terminal snapshot is unavailable.
-    :param str | None current_generation_id: Current generation the result facts record,
-        which names ``run_id`` only when that run wrote its own generation.
-    :param str | None run_id: Run id represented by a frozen snapshot, if any.
-    :param str | None represented_generation_id: Generation whose results are being represented.
+    :param str | None run_id: Queried run, or ``None`` when no run is queried.
     :param VisibleParamsPolicy visible_params: Catalog policy for sampled param values.
-    :param ResultContext result_context: Source of the metric and phase plan:
-        represented generation, or current config when nothing is published.
-    :param bool | None published_config_matches_current: Represented/current config
-        fingerprint agreement, or ``None`` when undeterminable.
-    :return dict[str, Any]: MCP-safe winners payload.
+    :return JsonObject: MCP-safe winners payload.
     """
+    represented_generation_id = status.represented_generation_id
+    declared_phases = status.result_phase_plan
     winner_phases = {view.phase for view in views}
-    missing_phases = [phase for phase in declared_phases if phase not in winner_phases]
-    phases: list[dict[str, Any]] = []
+    missing_phases: list[JsonValue] = [
+        phase for phase in declared_phases if phase not in winner_phases
+    ]
+    phases: list[JsonValue] = []
     for view in views:
         params, redacted = _visible_winner_params(view.params, visible_params)
         source = view.source
-        winner_source = {
+        winner_source: JsonObject = {
             "kind": source.kind,
             "phase": source.phase,
             "trial_number": source.trial_number,
@@ -180,7 +147,17 @@ def winners_payload(
                     "the operator can inspect show-winners for its parameters."
                 ),
                 "cost_advisory_status": view.cost_advisory_status,
-                "tie_groups": _tie_groups_payload(view, visible_params),
+                "tie_groups": (
+                    None
+                    if view.tie_groups is None
+                    else [
+                        {
+                            **json_object(group.model_dump(mode="json")),
+                            "params": _visible_winner_params(group.params, visible_params)[0],
+                        }
+                        for group in view.tie_groups
+                    ]
+                ),
                 "edge_advisory": (
                     view.edge_advisory
                     if visible_params == "all" or view.edge_advisory is None
@@ -198,11 +175,13 @@ def winners_payload(
         "run_id": run_id,
         "result_source": result_source,
         "represented_generation_id": represented_generation_id,
-        "run_wrote_generation": _run_wrote_generation(result_source, current_generation_id, run_id),
-        "publication_integrity": publication_integrity,
-        "result_context": result_context,
-        "published_config_matches_current": published_config_matches_current,
-        "metric": metric.model_dump(mode="json"),
+        "run_wrote_generation": _run_wrote_generation(
+            result_source, status.current_generation_id, run_id
+        ),
+        "publication_integrity": status.publication_integrity,
+        "result_context": status.result_context,
+        "published_config_matches_current": status.published_config_matches_current,
+        "metric": status.metric.model_dump(mode="json"),
         "declared_phase_count": len(declared_phases),
         "winner_count": len(views),
         "missing_phases": missing_phases,
@@ -211,36 +190,12 @@ def winners_payload(
     }
 
 
-def _tracking_delivery_payload(counts: Mapping[str, int], run: Mapping[str, object]) -> JsonObject:
-    """Attach the retry step to a run's tracking counts once sync can acquire the lock.
-
-    :param Mapping[str, int] counts: Pending ``records`` and unconfirmed ``creations``, and
-        ``delivered`` uploads.
-    :param Mapping[str, object] run: Path-free detached-run state.
-    :return JsonObject: ``pending`` (records and creations together), ``delivered`` and
-        ``remedy``, the retry step when anything is pending after the run ended, otherwise
-        ``None``.
-    """
-    from phasesweep.tracking.session import count_text
-
-    pending = counts["records"] + counts["creations"]
-    remedy = None
-    if pending and run["state"] != "running":
-        remedy = (
-            f"MLflow: {count_text(counts['records'], counts['creations'])} pending for this "
-            "run; its scores and winners are unaffected. The operator can send "
-            f"{'it' if pending == 1 else 'them'} with "
-            f"`{sync_tracking_command(str(run['run_id']))}` (the config this run launched with)."
-        )
-    return {"pending": pending, "delivered": counts["delivered"], "remedy": remedy}
-
-
 def status_payload(
     experiment_id: str,
     status: StatusSnapshot,
     run: JsonObject,
     *,
-    tracking_delivery: Mapping[str, int] | None,
+    tracking_delivery: DeliveryCounts | None,
     result_source: ResultSource,
     elapsed_seconds: int | None,
 ) -> JsonObject:
@@ -251,9 +206,9 @@ def status_payload(
 
     :param str experiment_id: Catalog id whose status is being returned.
     :param StatusSnapshot status: Live status projected by
-        :func:`phasesweep.mcp.snapshots.status_snapshot`, or the frozen one.
+        :func:`phasesweep.mcp.snapshots.run_result_snapshot`, or the frozen one.
     :param JsonObject run: Path-free detached-run state.
-    :param Mapping[str, int] | None tracking_delivery: This run's MLflow delivery counts,
+    :param DeliveryCounts | None tracking_delivery: This run's MLflow delivery counts,
         or ``None`` when it uses no MLflow or its config is unavailable.
     :param ResultSource result_source: Whether status came from current shared
         state or a frozen terminal run snapshot.
@@ -307,14 +262,29 @@ def status_payload(
             }
         )
     run_id = run["run_id"]
+    delivery: JsonObject = {}
+    if tracking_delivery is not None:
+        from phasesweep.tracking.session import count_text, sync_tracking_command
+
+        pending = tracking_delivery.pending
+        remedy = None
+        if pending and run["state"] != "running":
+            remedy = (
+                "MLflow: "
+                f"{count_text(tracking_delivery.records, tracking_delivery.creations)} pending "
+                "for this run; its scores and winners are unaffected. The operator can send "
+                f"{'it' if pending == 1 else 'them'} with "
+                f"`{sync_tracking_command(str(run_id))}` (the config this run launched with)."
+            )
+        delivery["tracking_delivery"] = {
+            "pending": pending,
+            "delivered": tracking_delivery.delivered,
+            "remedy": remedy,
+        }
     return {
         "experiment_id": experiment_id,
         "result_source": result_source,
-        **(
-            {"tracking_delivery": _tracking_delivery_payload(tracking_delivery, run)}
-            if tracking_delivery is not None
-            else {}
-        ),
+        **delivery,
         "current_generation_id": status.current_generation_id,
         "published_generation_id": status.published_generation_id,
         "represented_generation_id": status.represented_generation_id,

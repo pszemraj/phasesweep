@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import posixpath
 import re
 from collections.abc import Mapping, Sequence
@@ -25,62 +26,35 @@ from phasesweep.config.common import (
     StrictJsonScalar,
     _Frozen,
     _normalize_http_endpoint,
-    _require_finite,
-    _validate_optional_bounds,
+    check_bounds,
 )
-
-#: Configured paths that name the attempt's own captured streams in its attempt directory,
-#: so every extractor, gate and verification reading one sees only what this attempt printed.
-CAPTURED_STREAMS = frozenset({"stdout.log", "stderr.log"})
 
 
 def is_captured_stream(relative: str | Path) -> bool:
-    """Say whether a configured path names one of the attempt's captured streams.
-
-    Config load normalizes every configured path, so an exact name match is the whole test.
+    """Say whether a normalized configured path names one of the attempt's captured streams.
 
     :param str | Path relative: Configured trial-relative path.
-    :return bool: Whether it is in :data:`CAPTURED_STREAMS`.
+    :return bool: Whether it is ``stdout.log`` or ``stderr.log``.
     """
-    return str(relative) in CAPTURED_STREAMS
+    return str(relative) in {"stdout.log", "stderr.log"}
 
 
-def _validate_trial_path(value: str) -> str:
-    """Require a non-empty path inside the trial directory, normalized.
-
-    The normalized spelling is the one stored and fingerprinted, so ``./stdout.log`` names
-    the captured stream exactly as ``stdout.log`` does and both are one config.
+def validate_trial_path(value: str, *, allow_root: bool = False) -> str:
+    """Normalize a path inside the trial directory.
 
     :param str value: Candidate trial-relative path.
-    :raises ValueError: If ``value`` is empty, absolute, has a ``..`` part, or contains a
-        NUL byte that no filesystem call can accept.
-    :return str: The normalized trial-relative path.
+    :param bool allow_root: Accept ``.``, the trial directory itself, defaults to False.
+    :raises ValueError: ``value`` is empty, absolute, has a ``..`` part, contains NUL, or
+        names the trial directory when ``allow_root`` is False.
+    :return str: The normalized path, the spelling stored and fingerprinted.
     """
     path = Path(value)
     if not value or "\0" in value or path.is_absolute() or ".." in path.parts:
         raise ValueError(f"trial-relative path required; got {value!r}.")
-    # With no `..` part, normalizing only drops `.` parts and repeated slashes, so the
-    # result names the same file whatever links the path crosses.
-    return posixpath.normpath(value)
-
-
-def _validate_trial_file_path(value: str) -> str:
-    """Require a descendant-file path relative to the trial directory.
-
-    Unlike an artifact-size directory source, a file source cannot name the root.
-
-    :param str value: Candidate trial-relative file path.
-    :raises ValueError: If ``value`` violates the shared path contract or
-        resolves to the trial directory itself.
-    :return str: The normalized descendant file path.
-    """
-    validated = _validate_trial_path(value)
-    if not Path(validated).parts:
-        raise ValueError(
-            "trial-relative path required; a file path must name a descendant "
-            f"of trial_dir, not {value!r}."
-        )
-    return validated
+    normalized = posixpath.normpath(value)
+    if not allow_root and normalized == ".":
+        raise ValueError(f"trial-relative path required; got {value!r}, the trial directory.")
+    return normalized
 
 
 def _validate_json_key(value: str | None) -> str | None:
@@ -97,10 +71,8 @@ def _validate_json_key(value: str | None) -> str | None:
     return value
 
 
-_TrialFilePath: TypeAlias = Annotated[str, AfterValidator(_validate_trial_file_path)]
-"""A validated descendant-file path relative to the trial directory."""
+_TrialFilePath: TypeAlias = Annotated[str, AfterValidator(validate_trial_path)]
 _JsonKey: TypeAlias = Annotated[str, AfterValidator(_validate_json_key)]
-"""A dotted JSON lookup key with nonempty segments."""
 
 
 class JsonExtractor(_Frozen):
@@ -210,10 +182,10 @@ class _WandbSummarySource(_Frozen):
     base_url: str = "https://api.wandb.ai"
     entity: str = Field(min_length=1, pattern=r"^[^/\s]+$")
     project: str = Field(min_length=1, pattern=r"^[^/\s]+$")
-    poll_seconds: ConfigFloat = Field(default=2.0, gt=0, allow_inf_nan=False)
+    poll_seconds: ConfigFloat = Field(default=2.0, gt=0)
     # W&B can serve a finished run's summary minutes after the run finished, so the default
     # rides out that lag.
-    timeout_seconds: ConfigFloat = Field(default=600.0, ge=1, allow_inf_nan=False)
+    timeout_seconds: ConfigFloat = Field(default=600.0, ge=1)
 
     @property
     def destination(self) -> WandbDestination:
@@ -337,27 +309,22 @@ ObjectiveExtractor = (
     JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor | WandbExtractor | MlflowExtractor
 )
 LocalExtractor = JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor
-"""The extractors that read a trial's own files. The remote kinds fail the trial when a requested key is missing."""
 
 ExtractorKind = Literal["json", "json_envelope", "log_regex", "wandb", "mlflow"]
-"""The ``type`` of every objective extractor, as recorded evidence names it."""
 
 EXTRACTOR_KINDS: frozenset[ExtractorKind] = frozenset(get_args(ExtractorKind))
-""":data:`ExtractorKind` as a set, for checking a ``kind`` read back from disk."""
 
+#: The kinds whose recorded evidence names where on the evaluation axis the objective was measured.
 POSITIONED_EXTRACTOR_KINDS: frozenset[ExtractorKind] = frozenset(
     {"json_envelope", "wandb", "mlflow"}
 )
-"""The kinds whose recorded evidence names where on the evaluation axis the objective was
-measured. ``json`` and ``log_regex`` objectives record no position, so selection's
-``evaluation_point`` check cannot run on them."""
 
 
 def no_position_reason(kinds: Sequence[str]) -> str:
     """State why objectives of these extractor kinds leave the ``evaluation_point`` check n/a.
 
     :param Sequence[str] kinds: The extractor kinds that record no position.
-    :return str: The clause both ``validate`` and the selection record use.
+    :return str: A clause without a final period.
     """
     return f"{', '.join(kinds)} objectives record no evaluation position"
 
@@ -366,7 +333,7 @@ def best_value_position_reason(select: str) -> str:
     """State why an MLflow best-value selector leaves the ``evaluation_point`` check n/a.
 
     :param str select: The MLflow selector, ``min`` or ``max``.
-    :return str: The clause both ``validate`` and the selection record use.
+    :return str: A clause without a final period.
     """
     return (
         f"mlflow select: {select} records the step where the best value fell, "
@@ -409,8 +376,8 @@ class JsonEqualsGate(_Frozen):
                 f"null); got {type(value).__name__}. Quote YAML dates ('2024-01-01') "
                 "to compare against a JSON string."
             )
-        if isinstance(value, float):
-            _require_finite("json_equals gate value", value)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"json_equals gate value must be finite; got {value!r}.")
         return value
 
 
@@ -429,11 +396,7 @@ class JsonScalarBoundGate(_Frozen):
 
         :return JsonScalarBoundGate: Validated gate config.
         """
-        _validate_optional_bounds(
-            label="json_scalar_bound gate",
-            min_value=self.min,
-            max_value=self.max,
-        )
+        check_bounds(self.min, self.max)
         return self
 
 
@@ -446,21 +409,10 @@ class ArtifactSizeGate(_Frozen):
 
     type: Literal["artifact_size"]
     source: Literal["file", "directory", "json"]
-    path: str
+    path: Annotated[str, AfterValidator(lambda value: validate_trial_path(value, allow_root=True))]
     key: _JsonKey | None = None
     min_bytes: ConfigInt | None = Field(default=None, ge=0)
     max_bytes: ConfigInt | None = Field(default=None, ge=0)
-
-    @field_validator("path")
-    @classmethod
-    def _trial_path_is_relative(cls, value: str) -> str:
-        """Validate and normalize the trial-relative artifact path.
-
-        :param str value: Candidate trial-relative path.
-        :raises ValueError: The path is empty, absolute, escapes upward, or contains NUL.
-        :return str: The normalized trial-relative path.
-        """
-        return _validate_trial_path(value)
 
     @model_validator(mode="after")
     def _validate_source_and_bounds(self) -> ArtifactSizeGate:
@@ -478,11 +430,7 @@ class ArtifactSizeGate(_Frozen):
             raise ValueError("artifact_size gate with source=json must define key.")
         if self.source != "json" and self.key is not None:
             raise ValueError("artifact_size gate key is only valid with source=json.")
-        _validate_optional_bounds(
-            label="artifact_size gate",
-            min_value=self.min_bytes,
-            max_value=self.max_bytes,
-        )
+        check_bounds(self.min_bytes, self.max_bytes, names=("min_bytes", "max_bytes"))
         return self
 
 
@@ -552,10 +500,7 @@ def compose_wandb_environment(
     *,
     require_online: bool = True,
 ) -> dict[str, str]:
-    """Bind remote evidence before environment identity, preserving other settings.
-
-    The run ID and resume policy are the attempt's, bound at launch: every attempt, a rerun
-    from its trial's checkpoint included, starts a new run named by its attempt ID.
+    """Bind the W&B destination into the trainer environment, leaving run ID and resume to launch.
 
     :param WandbQuery query: Phase's agreed target and evidence requirements.
     :param Mapping[str, str] configured: Explicit experiment environment entries.

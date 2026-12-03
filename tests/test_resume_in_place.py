@@ -20,7 +20,7 @@ from click.testing import CliRunner
 
 from phasesweep import run_experiment
 from phasesweep.cli import cli
-from phasesweep.config.models import Experiment, Metric, Observation
+from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import _verify_winner_evidence
 from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trial_dir_for
@@ -28,6 +28,7 @@ from phasesweep.engine.selection import NoFeasibleTrialError, _ranked_revision_s
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     EARLIER_ATTEMPT_RESULT_ATTR,
+    FAILURE_REASON_ATTR,
     GENERATION_ID_ATTR,
     LEFT_NOTHING_TO_SCORE_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
@@ -54,20 +55,26 @@ from phasesweep.evidence.evaluation import (
     ExtractorError,
     NothingToScoreError,
     TrialContext,
+    evaluate_gates,
     run_extractor,
 )
 from phasesweep.evidence.mlflow import observation_id
 from phasesweep.evidence.models import (
+    ArtifactSizeGate,
     JsonEnvelopeExtractor,
     JsonExtractor,
     LogRegexExtractor,
     MlflowExtractor,
+    RequiredFileGate,
+    Sha256Gate,
 )
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
 from phasesweep.tracking import mlflow as mlflow_worker
 from phasesweep.tracking import publication, session
 from tests.conftest import (
+    addressed_phase_study,
+    await_later_tick,
     make_experiment,
     make_trial_context,
     phase_trials,
@@ -85,7 +92,9 @@ _JSON_METRIC = Metric(extractor=JsonExtractor(type="json", path="r.json", key="l
 
 
 def _age(path: Path) -> None:
-    """Date a file an hour back, as an earlier attempt's write would be.
+    """Date a file's modification time an hour back, as an earlier attempt's write would be.
+
+    Its change time becomes the time of this call, which no call can set back.
 
     :param Path path: File to backdate.
     """
@@ -110,6 +119,7 @@ def _resumed_context(
     for path in trial_dir.rglob("*"):
         if path.is_file() and not path.is_symlink():
             _age(path)
+    await_later_tick(trial_dir)
     write_evidence_baseline(experiment, experiment.phases[0], trial_dir, attempt_dir, reused=True)
     return trial_dir, dataclasses.replace(
         make_trial_context(tmp_path),
@@ -182,6 +192,55 @@ def test_a_reused_directory_without_a_readable_value_leaves_nothing_to_score(
     assert not isinstance(raised.value, NothingToScoreError)
 
 
+@pytest.mark.parametrize(
+    "gate",
+    [
+        RequiredFileGate(type="required_file", path="model.bin"),
+        Sha256Gate(type="sha256", path="model.bin", sha256="0" * 64),
+        ArtifactSizeGate(type="artifact_size", path="model.bin", source="file", min_bytes=1),
+    ],
+    ids=lambda gate: gate.type,
+)
+def test_a_gate_file_that_is_a_directory_fails_and_only_a_missing_one_leaves_nothing_to_score(
+    tmp_path: Path, gate: RequiredFileGate | Sha256Gate | ArtifactSizeGate
+) -> None:
+    """In a reused directory a file gate whose path is absent leaves nothing to score, and one whose path is a directory is an ordinary failure naming it."""
+    (tmp_path / "trial").mkdir()
+    trial_dir, ctx = _resumed_context(tmp_path, _JSON_METRIC.extractor)
+    (missing,) = evaluate_gates(ctx, [gate])
+    assert (missing.passed, missing.nothing_to_score) == (False, True)
+
+    (trial_dir / "model.bin").mkdir()
+    (present,) = evaluate_gates(ctx, [gate])
+    assert (present.passed, present.nothing_to_score) == (False, False)
+    assert present.detail == "model.bin is not a file"
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        RequiredFileGate(type="required_file", path="sub/model.bin"),
+        Sha256Gate(type="sha256", path="sub/model.bin", sha256="0" * 64),
+        ArtifactSizeGate(type="artifact_size", path="sub/model.bin", source="file", min_bytes=1),
+    ],
+    ids=lambda gate: gate.type,
+)
+def test_a_gate_file_that_cannot_be_inspected_fails_the_gate(
+    tmp_path: Path, gate: RequiredFileGate | Sha256Gate | ArtifactSizeGate
+) -> None:
+    """A file gate whose path cannot be inspected fails with the error, rather than ending gate evaluation."""
+    blocked = tmp_path / "trial" / "sub"
+    blocked.mkdir(parents=True)
+    (blocked / "model.bin").write_bytes(b"x")
+    blocked.chmod(0o000)
+    try:
+        (result,) = evaluate_gates(make_trial_context(tmp_path / "trial"), [gate])
+    finally:
+        blocked.chmod(0o700)
+    assert (result.passed, result.nothing_to_score) == (False, False)
+    assert "Permission denied" in result.detail
+
+
 def test_an_earlier_attempts_unreadable_envelope_leaves_nothing_to_score(tmp_path: Path) -> None:
     """A truncated result envelope an earlier attempt left in a reused directory leaves nothing to score, as a truncated JSON file does; the readable envelope naming that attempt scores as its, and the same truncated bytes written after launch fail as the attempt's own malformed envelope.
 
@@ -216,6 +275,22 @@ def test_an_earlier_attempts_unreadable_envelope_leaves_nothing_to_score(tmp_pat
     with pytest.raises(ExtractorError, match="Invalid JSON envelope") as raised:
         _read(ctx, extractor)
     assert not isinstance(raised.value, NothingToScoreError)
+
+
+def test_a_hard_link_backup_leaves_an_earlier_attempts_score_readable(tmp_path: Path) -> None:
+    """A later attempt that hard-links the result file, as a backup does, changes its ctime and link count and not its bytes, so the earlier attempt is still read from it."""
+    result = tmp_path / "trial" / "r.json"
+    result.parent.mkdir()
+    result.write_text('{"loss": 0.1}', encoding="utf-8")
+    _, rerun = _resumed_context(tmp_path, _JSON_METRIC.extractor)
+    earlier = dataclasses.replace(rerun, baseline=None, next_launch=rerun.baseline)
+    stamped = result.stat()
+
+    result.with_suffix(".bak").hardlink_to(result)
+
+    linked = result.stat()
+    assert linked.st_nlink == 2 and linked.st_ctime_ns != stamped.st_ctime_ns
+    assert run_extractor(earlier, _JSON_METRIC.extractor) == 0.1
 
 
 def test_a_same_size_copy_preserving_mtime_is_fresh(tmp_path: Path) -> None:
@@ -298,6 +373,47 @@ def test_a_retargeted_link_uses_change_time_when_modification_time_is_inconclusi
     os.utime(baseline_path, ns=(copied.st_ctime_ns, copied.st_ctime_ns))
     assert copied.st_mtime_ns < baseline_path.stat().st_mtime_ns == copied.st_ctime_ns
     assert _read(ctx, extractor) == (0.75, False)
+
+
+def test_a_reread_refuses_a_file_a_retry_rewrote_in_its_launch_second(tmp_path: Path) -> None:
+    """An earlier attempt's re-read refuses the file a retry rewrote even when the file's stamp predates the retry's recorded launch time, as on a filesystem with one-second timestamps; the retry scores it.
+
+    :param Path tmp_path: Scratch directory for the experiment and trainer.
+    """
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import json, os
+        from pathlib import Path
+        result = Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "r.json"
+        result.write_text(json.dumps({"loss": 2 if result.exists() else 1}))
+        """,
+    )
+    first = Phase(name="p", n_trials=1, gpu_policy="none")
+    retried = first.model_copy(update={"n_trials": 2})
+    typo = Metric(extractor=JsonExtractor(type="json", path="r.json", key="typo"))
+    for phase in (first, retried):
+        misread = make_experiment(persistent=tmp_path, trainer=trainer, metric=typo, phases=[phase])
+        with pytest.raises(NoFeasibleTrialError):
+            run_experiment(misread)
+    _, retry = addressed_phase_study(misread).get_trials()
+    trial_dir = Path(retry.user_attrs[TRIAL_DIR_ATTR])
+    record = (
+        _attempt_dir(trial_dir.parent, retry.user_attrs[ATTEMPT_ID_ATTR]) / EVIDENCE_BASELINE_FILE
+    )
+    baseline = json.loads(record.read_text(encoding="utf-8"))
+    # A one-second filesystem stamps a write in the retry's launch second before its launch time.
+    baseline["launched_at"] = (trial_dir / "r.json").stat().st_ctime_ns / 1e9 + 0.5
+    record.write_text(json.dumps(baseline), encoding="utf-8")
+
+    corrected = make_experiment(
+        persistent=tmp_path, trainer=trainer, metric=_JSON_METRIC, phases=[retried]
+    )
+    assert run_experiment(corrected)["p"].metric == 2
+    older, rerun = addressed_phase_study(corrected).get_trials()
+    assert older.value is None
+    assert "changed after this attempt finished" in older.user_attrs[FAILURE_REASON_ATTR]
+    assert rerun.value == 2
 
 
 def _interrupt_first_attempt(
@@ -648,6 +764,7 @@ def test_a_reruns_winner_verifies_in_its_owners_directory(tmp_path: Path) -> Non
         _verify_winner_evidence(experiment, phase, winner)
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("directory_missing", [False, True])
 def test_each_attempt_delivers_its_own_mlflow_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory_missing: bool

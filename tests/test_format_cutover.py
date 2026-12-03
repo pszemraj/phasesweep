@@ -12,21 +12,17 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import IO
 
 import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine import ledger as engine_ledger
-from phasesweep.engine.artifact_roots import (
-    ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
-    _artifact_root_binding_payload,
-)
+from phasesweep.engine.artifact_roots import _artifact_root_binding_payload
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     IncompleteJournalRecordError,
@@ -42,6 +38,7 @@ from phasesweep.engine.ledger import (
     open_phase_study,
     open_registry_study,
     repair_incomplete_journal_record,
+    resolved_ledger_path,
     validate_ledger,
 )
 from phasesweep.engine.locking import _experiment_lock
@@ -53,21 +50,23 @@ from phasesweep.engine.read import read_status
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
 )
-from phasesweep.engine.study_policy import _initialize_study_schema, _validate_study_schema
+from phasesweep.engine.study_policy import _validate_study_schema
 from phasesweep.errors import (
     OTHER_FORMAT_STEP,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
 )
+from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import (
     _load_recovery_studies,
 )
+from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_handler_scope
 from tests.conftest import (
     JOURNAL_CREATE_STUDY,
+    cli_refusal_text,
     invoke_cli_boundary,
     make_experiment,
     mark_current_format,
@@ -194,22 +193,24 @@ def test_artifact_root_format_refusal_names_a_step_that_is_accepted(
     run_experiment(old.model_copy(update=followed))
 
 
-def test_artifact_binding_without_a_version_is_refused_as_unversioned(tmp_path: Path) -> None:
-    """A binding that records no format version is worded as unversioned, never as format None."""
+@pytest.mark.parametrize("version", [None, True, "x"], ids=["missing", "boolean", "text"])
+def test_artifact_binding_without_an_integer_version_is_restored_not_a_format(
+    tmp_path: Path, version: JsonValue
+) -> None:
+    """A binding with no integer version is damage to restore, never another format to start over from."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
     binding_path = _artifact_root_binding_path(materialized.experiment)
     binding = json.loads(binding_path.read_text())
-    del binding["schema_version"]
+    if version is None:
+        del binding["schema_version"]
+    else:
+        binding["schema_version"] = version
     binding_path.write_text(json.dumps(binding) + "\n")
 
-    with pytest.raises(
-        ArtifactRootConflictError,
-        match=(
-            "has no format version; this PhaseSweep reads format "
-            f"{ARTIFACT_ROOT_BINDING_SCHEMA_VERSION}\\.$"
-        ),
-    ):
+    with pytest.raises(ArtifactRootConflictError, match="is malformed: its? ") as caught:
         run_experiment(materialized.experiment)
+    assert caught.value.action is OperatorAction.RESTORE_TREE
+    assert "this PhaseSweep reads format" not in str(caught.value)
 
 
 @pytest.mark.parametrize("format_record", ["artifact-root", "study"])
@@ -318,29 +319,26 @@ def test_float_schema_is_refused_by_live_and_snapshot_checks(tmp_path: Path) -> 
     study = optuna.create_study(study_name="t::p", storage=_resolve_storage(storage))
     study.set_user_attr(STUDY_SCHEMA_ATTR, float(STUDY_SCHEMA_VERSION))
     study.ask()
-    trials = study.get_trials(deepcopy=False)
     before = tree_snapshot(tmp_path)
 
-    with pytest.raises(StudySchemaMismatchError, match=r"t::p.*Affected trial numbers: \[0\]"):
-        _initialize_study_schema(study)
+    with pytest.raises(
+        StudySchemaMismatchError, match=r"unsupported PhaseSweep study state: 't::p'"
+    ):
+        _validate_study_schema(study)
     uses = rf"t::p. uses format {float(STUDY_SCHEMA_VERSION)}"
     with pytest.raises(StudySchemaMismatchError, match=uses):
-        engine_ledger._check_study_schema(study, trials)
+        engine_ledger._load_snapshot_study(study._storage, "t::p")
     with pytest.raises(StudySchemaMismatchError, match=uses):
         engine_ledger._scan_ledger_format(storage)
 
     assert tree_snapshot(tmp_path) == before
 
 
-def test_empty_unmarked_schema_check_is_read_only_and_live_initializer_stamps() -> None:
-    """Only the live initializer stamps a valid empty allocation, using an integer."""
+def test_empty_unmarked_schema_check_is_read_only() -> None:
+    """The schema check accepts an empty unstamped study and writes nothing."""
     study = optuna.create_study()
     _validate_study_schema(study)
     assert STUDY_SCHEMA_ATTR not in study.user_attrs
-
-    _initialize_study_schema(study)
-    assert type(study.user_attrs[STUDY_SCHEMA_ATTR]) is int
-    assert study.user_attrs[STUDY_SCHEMA_ATTR] == STUDY_SCHEMA_VERSION
 
 
 @pytest.mark.parametrize("leftover_study", ["t::retired", "other_experiment::phase"])
@@ -372,8 +370,7 @@ def test_validate_ledger_on_a_fresh_root_creates_nothing(tmp_path: Path) -> None
     ledger = validate_ledger(experiment)
 
     assert ledger.binding_state == "unbound"
-    assert ledger.backend == "journal"
-    assert ledger.experiment_name == experiment.experiment
+    assert ledger.storage_url == experiment.resolved_storage
     assert ledger.artifact_root == str(_experiment_dir(experiment).resolve())
     assert not ledger_path.exists()
     assert not ledger_path.parent.exists()
@@ -398,8 +395,7 @@ def test_claim_ledger_creates_ledger_parent_but_validate_does_not(tmp_path: Path
 
     ledger = validate_ledger(experiment)
 
-    assert ledger.backend == "journal"
-    assert ledger.ledger_path == ledger_file
+    assert resolved_ledger_path(experiment) == ledger_file
     assert not missing.exists()
 
     claimed = claim_ledger(ledger)
@@ -425,10 +421,12 @@ def test_unwritable_ledger_directory_fails_before_the_tree_is_bound(
     experiment = _experiment(tmp_path, storage=f"journal:///{missing / 'study.journal'}")
     real_mkdir = Path.mkdir
 
-    def refuse_ledger_directory(path: Path, *args: object, **kwargs: object) -> None:
+    def refuse_ledger_directory(
+        path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
         if path == missing:
             raise PermissionError(13, "Permission denied", str(path))
-        real_mkdir(path, *args, **kwargs)  # type: ignore[arg-type]
+        real_mkdir(path, mode, parents, exist_ok)
 
     if denial == "permissions":
         parent.mkdir()
@@ -446,30 +444,6 @@ def test_unwritable_ledger_directory_fails_before_the_tree_is_bound(
     assert type(refused.value) is PhaseSweepError
     assert refused.value.action is OperatorAction.RESTORE_TREE
     assert type(refused.value.__cause__) is PermissionError
-    assert not _artifact_root_binding_path(experiment).exists()
-
-
-@pytest.mark.parametrize("offered", ["storage-url", "validated-ledger"])
-def test_live_openers_reject_unvalidated_storage(tmp_path: Path, offered: str) -> None:
-    """Nothing weaker than a claimed handle reaches the live opener.
-
-    The annotation already refuses both at type-check time; this pins the
-    runtime guard for callers the checker never sees. A bare validated handle
-    is the dangerous case: it carries every field the opener reads, and the
-    only thing it lacks is the proof that the tree and studies were claimed.
-    The refusal lands before storage is resolved, so nothing is created.
-    """
-    missing = tmp_path / "ledger"
-    storage = f"journal:///{missing / 'study.journal'}"
-    experiment = _experiment(tmp_path, storage=storage)
-    handle: object = storage if offered == "storage-url" else validate_ledger(experiment)
-    # Typed loosely so the call can offer what the annotation already refuses.
-    opener: Callable[..., object] = open_phase_study
-
-    with pytest.raises(TypeError, match="requires the ClaimedLedger"):
-        opener(handle, experiment.phases[0], "t::p")
-
-    assert not missing.exists()
     assert not _artifact_root_binding_path(experiment).exists()
 
 
@@ -500,8 +474,8 @@ def test_claim_ledger_binds_tree_then_returns_bound_handle(tmp_path: Path) -> No
     assert study.user_attrs[ARTIFACT_ROOT_ATTR] == claimed.artifact_root
     reclaimed = claim_ledger(validate_ledger(experiment))
     assert list(reclaimed.studies) == [experiment.phases[0].name]
-    with pytest.raises(TypeError):
-        reclaimed.studies["other"] = study  # type: ignore[index]
+    # A read-only view: item assignment on it raises TypeError.
+    assert isinstance(reclaimed.studies, MappingProxyType)
 
 
 def test_reopening_phase_studies_appends_no_journal_records(tmp_path: Path) -> None:
@@ -689,7 +663,7 @@ def test_unverified_handle_records_the_gap_and_opens_nothing_live(
     assert ledger.binding_state == "bound"
     assert ledger.format_verified is False
     with pytest.raises(StudyStorageUnavailableError, match="briefly locked"):
-        open_existing_studies(ledger, experiment.phases[0].name)
+        open_existing_studies(ledger)
 
 
 @pytest.mark.parametrize("second_scan", ["completes", "fails-again"])
@@ -756,9 +730,9 @@ def test_startup_scans_the_ledger_format_once(
         calls += 1
         real_validate(candidate)
 
-    def checked_load(candidate: ValidatedLedger, phase_name: str) -> list[optuna.Study]:
+    def checked_load(candidate: ValidatedLedger) -> dict[str, tuple[optuna.Study, ...]]:
         assert calls == 1
-        return real_load(candidate, phase_name)
+        return real_load(candidate)
 
     monkeypatch.setattr(ledger, "_scan_ledger_format", counted_validate)
     monkeypatch.setattr(ledger, "open_existing_studies", checked_load)
@@ -786,6 +760,7 @@ def test_empty_unstamped_phase_study_can_resume_in_current_ledger(tmp_path: Path
     run_experiment(resumed)
 
     study = phase_study(resumed, "q")
+    assert type(study.user_attrs[STUDY_SCHEMA_ATTR]) is int
     assert study.user_attrs[STUDY_SCHEMA_ATTR] == STUDY_SCHEMA_VERSION
     assert len(study.trials) == 1
 
@@ -839,7 +814,7 @@ def test_writers_repair_a_partial_final_journal_record(tmp_path: Path, damage: s
     assert_repaired(journal, complete, damaged)
 
     experiment, journal, complete, damaged = freshly_damaged("inspect")
-    _load_recovery_studies(experiment, load_only_recovery_needs())
+    _load_recovery_studies(experiment, load_only_recovery_needs(), confirm=False)
     assert journal.read_bytes() == damaged
     assert not list(journal.parent.glob(f"{journal.name}.*.bak"))
 
@@ -1119,8 +1094,8 @@ def test_repair_never_truncates_under_or_releases_a_lock_another_process_took_ov
         with pytest.raises(IncompleteJournalRecordError, match="removed or replaced") as excinfo:
             repair_incomplete_journal_record(validate_ledger(materialized.experiment))
         assert excinfo.value.action == OperatorAction.RETRY
-        rendered = _operational_error_text(excinfo.value)
-        assert "fix: Retry once the reported blocker clears." in rendered
+        rendered = cli_refusal_text(excinfo.value)
+        assert "fix: retry once the reported blocker clears." in rendered
         assert "start a new run" not in rendered
         assert journal.read_bytes() == (damaged if taken_over == "before truncation" else complete)
         assert successor[0].held()
@@ -1201,7 +1176,6 @@ def test_journal_kernel_lock_is_released_when_its_owner_dies(tmp_path: Path) -> 
     _assert_journal_unlocked(journal)
 
 
-@pytest.mark.integration
 @pytest.mark.signals_own_pid
 @pytest.mark.parametrize("stage", ["acquire", "release"])
 def test_journal_lock_shutdown_closes_the_acquired_inode(

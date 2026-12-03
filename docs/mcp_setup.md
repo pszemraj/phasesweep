@@ -86,7 +86,9 @@ ssh -T HOST 'cd /absolute/path/to/entry-cwd && /absolute/path/to/phasesweep run 
 
 The dry run names a missing program when the study still needs trials. Confirm that nothing is printed before the server starts by running `ssh -T HOST true | wc -c`. It must print `0` because output from a shell start-up file corrupts the protocol stream.
 
-A dropped connection ordinarily leaves the detached runner and its trainer going. Follow the [reconnection workflow](mcp.md#tool-workflow) after reconnecting. If the host kills everything the session started, the run needs [recovery](mcp.md#run-state-and-recovery). Run recovery and the other troubleshooting commands in a shell on the remote machine as the server's user.
+The server starts each runner in a new process session. On hosts that put SSH logins in a systemd session scope, the runner and trainer stay in that scope, so check the server's logout policy with `loginctl show-session --property=KillUserProcesses --property=KillOnlyUsers --property=KillExcludeUsers`. If `KillUserProcesses` is enabled for the server's account after the user-list overrides, logind kills the scope on logout and the run needs [recovery](mcp.md#run-state-and-recovery). Otherwise logind leaves the scope running. The systemd build sets the default, and lingering only keeps the user service manager running. See [logind.conf](https://www.freedesktop.org/software/systemd/man/latest/logind.conf.html#KillUserProcesses=).
+
+Follow the [reconnection workflow](mcp.md#tool-workflow) after reconnecting. Run recovery and the other troubleshooting commands in a shell on the remote machine as the server's user.
 
 For an [environment mismatch](runtime.md#resolve-a-changed-study-or-trainer-environment), the runner log lists the recorded and current values. MCP remediation omits those values. A replay of a finished study reuses its result and logs `reused winner ran under a different trainer environment`. Confirm the difference cannot affect the metric, or rerun the phase under a new `experiment` name.
 

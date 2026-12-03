@@ -19,19 +19,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 
 from phasesweep import run_experiment
 from phasesweep.config.search import Sampler, grid_cardinality
-from phasesweep.engine.artifact_roots import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
 from phasesweep.engine.errors import ArtifactRootConflictError, TrialTargetRefusedError
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint, _phase_fingerprint
 from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.read import read_result, read_status, read_trial_tables
-from phasesweep.engine.state import STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION
+from phasesweep.engine.state import STUDY_SCHEMA_ATTR
+from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.snapshots import capture_result_snapshot
@@ -47,6 +47,9 @@ from tests.ledger_fixtures import (
     tree_snapshot,
 )
 from tests.mcp_helpers import stage_dead_run
+
+if TYPE_CHECKING:
+    from _pytest.mark.structures import ParameterSet
 
 pytestmark = pytest.mark.contract
 
@@ -157,10 +160,10 @@ def _recover_inspect(materialized: Materialized, tmp_path: Path) -> tuple[str, d
     return verdict, tree_changes(state_before, tree_snapshot(state_dir))
 
 
-def _mode_cells() -> list[Any]:
+def _mode_cells() -> list[ParameterSet]:
     """Build the fixture x mode half of the matrix.
 
-    :return list[Any]: One parameter set per readable fixture/mode pair.
+    :return list[ParameterSet]: One parameter set per readable fixture/mode pair.
     """
     return [
         pytest.param(fixture.name, mode, id=f"{fixture.name}-{mode}")
@@ -203,10 +206,7 @@ def test_read_path_never_constructs_file_backed_storage_or_writes_bytes(
         if read_path == "engine-read_status":
             read_status(materialized.experiment)
         elif read_path == "engine-read_result":
-            read_result(
-                materialized.experiment,
-                phase_names=[phase.name for phase in materialized.experiment.phases],
-            )
+            read_result(materialized.experiment)
         elif read_path == "engine-read_trial_tables":
             read_trial_tables(materialized.experiment)
         elif read_path == "engine-validate_trial_targets":

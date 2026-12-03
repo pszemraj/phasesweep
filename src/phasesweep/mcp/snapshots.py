@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Mapping
-from dataclasses import asdict
-from typing import Annotated, Any, Literal
+from collections.abc import Collection, Iterable, Mapping
+from dataclasses import asdict, replace
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.artifacts import read_yaml_or_none
-from phasesweep.engine.confound import ConfoundCheck, ConfoundVerdict, _confound_summary
+from phasesweep.engine.confound import ConfoundCheck, ConfoundVerdict
 from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint
-from phasesweep.engine.ledger import ValidatedLedger, validate_ledger
+from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _published_phase_trial_refs
 from phasesweep.engine.paths import _generation_record_path
 from phasesweep.engine.read import (
@@ -22,12 +22,10 @@ from phasesweep.engine.read import (
     EngineStatus,
     PhaseWinnerView,
     ResultContext,
-    _recorded_count,
+    phase_winner_view,
     read_result,
     read_status,
-    with_winner_advisories,
 )
-from phasesweep.engine.repeats import _repeats_summary
 from phasesweep.engine.state import (
     TRIAL_STATE_NAMES,
     InterruptedReruns,
@@ -38,6 +36,7 @@ from phasesweep.engine.state import (
     WinnerSourceKind,
 )
 from phasesweep.evidence.models import ExtractorKind
+from phasesweep.formats import RESULT_SNAPSHOT_SCHEMA_VERSION, ResultSnapshotSchemaVersion
 from phasesweep.runtime.json import JsonObject, dump_json
 
 log = logging.getLogger("phasesweep.mcp.snapshots")
@@ -45,10 +44,7 @@ log = logging.getLogger("phasesweep.mcp.snapshots")
 NonNegativeInt = Annotated[int, Field(ge=0)]
 PositiveInt = Annotated[int, Field(ge=1)]
 NonNegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
-McpPublicationState = PublicationState | Literal["unknown"]
-"""Engine publication verdict plus the MCP snapshot-unavailable state."""
-
-RESULT_SNAPSHOT_SCHEMA_VERSION: Literal[8] = 8
+McpPublicationState = PublicationState | Literal["unknown"]  # "unknown": snapshot unavailable
 
 
 class _SnapshotModel(BaseModel):
@@ -77,27 +73,23 @@ class MetricSnapshot(_SnapshotModel):
 
 
 class RunningAttemptSnapshot(_SnapshotModel):
-    """Concrete RUNNING row identity captured with a terminal snapshot."""
+    """A trial that was RUNNING when the terminal snapshot was captured."""
 
     trial_number: NonNegativeInt
     generation_id: str | None = None
     attempt_id: str | None = None
-    recovers_as: RecoveredTrialState
-    """Captured recovery prediction; successful trainer evidence stays pending until extraction."""
+    recovers_as: RecoveredTrialState  # predicted at capture; recovery may settle it otherwise
 
 
 class RereadPendingSnapshot(_SnapshotModel):
-    """A phase whose study waits to be filled from the kept evidence of earlier reading settings."""
+    """A phase whose counts wait for the next run to re-read kept evidence."""
 
     statement: str
-    """:attr:`phasesweep.engine.reread.PendingRereadNotice.statement`, free of config values."""
     finished_trials: NonNegativeInt
-    """Finished trials the next run re-reads without launching a trainer, if each parent it
-    re-reads first keeps its winner."""
 
 
 class PhaseStatusSnapshot(_SnapshotModel):
-    """One phase's trial counts by state at capture, and winner presence."""
+    """One phase's trial counts by state and winner presence at capture."""
 
     phase: str
     trials: dict[str, NonNegativeInt]
@@ -107,58 +99,25 @@ class PhaseStatusSnapshot(_SnapshotModel):
     interrupted_reruns_earlier_attempt: NonNegativeInt
     winner_present: bool
     trial_data_available: bool
-    published_study_unavailable: bool | None = None
-    """Published study unavailable at capture; ``None`` means unchecked."""
-    running_attempts: list[RunningAttemptSnapshot] | None = None
-    """RUNNING rows behind the frozen counts; ``None`` means no trial data was read.
-
-    Known counts carry a list, empty when no row is RUNNING or the study is absent.
-    """
+    published_study_unavailable: bool | None = None  # None: unchecked
+    running_attempts: list[RunningAttemptSnapshot] | None = None  # None: no trial data read
     reread_pending: RereadPendingSnapshot | None = None
-    """Set while the phase's counts are empty because its re-read of kept attempts is pending."""
 
 
 class StatusSnapshot(_SnapshotModel):
-    """Terminal status with generation identity and publication frozen at capture."""
+    """A run's status with generation identity and publication verdict at capture."""
 
     current_generation_id: str | None = None
     published_generation_id: str | None = None
     represented_generation_id: str | None = None
     is_published: bool = False
     publication_integrity: McpPublicationState
-    """Publication verdict recorded at capture time."""
-
     metric: MetricSnapshot
     phases: list[PhaseStatusSnapshot]
     summary_present: bool
-
     result_context: ResultContext
-    """Source of ``metric`` and ``result_phase_plan``: represented generation or config."""
-
-    published_config_matches_current: bool | None = None
-    """Config agreement at capture, recomputed against the catalog on run-scoped reads.
-
-    ``None`` means the comparison config or represented fingerprint was unavailable.
-    """
-
+    published_config_matches_current: bool | None = None  # recomputed on each run-scoped read
     result_phase_plan: list[str]
-    """Phase plan the represented generation published under."""
-
-
-def status_snapshot(status: EngineStatus) -> StatusSnapshot:
-    """Project an engine status read onto the model frozen reads and redaction share.
-
-    Engine-only keys (the experiment label, the operator-only publication error and the
-    mutable tracking counts) have no snapshot field and are dropped.
-
-    :param EngineStatus status: Path-free status from :func:`phasesweep.engine.read.read_status`
-        or :func:`phasesweep.engine.read.read_result`.
-    :raises ValidationError: The read does not fit the strict snapshot model.
-    :return StatusSnapshot: Validated status.
-    """
-    return StatusSnapshot.model_validate(
-        {key: value for key, value in status.items() if key in StatusSnapshot.model_fields}
-    )
 
 
 class WinnerSourceSnapshot(_SnapshotModel):
@@ -237,12 +196,6 @@ class SurvivorshipSummary(_SnapshotModel):
     failed: NonNegativeInt = Field(
         description="Configurations whose every attempt failed, with no rerun pending."
     )
-    untried: NonNegativeInt = Field(
-        description=(
-            "Grid cells' configurations no trial reached although the grid finished a "
-            "target covering every cell; 0 for any other phase."
-        )
-    )
     failed_trials: list[NonNegativeInt] = Field(
         description="The latest failed attempt of each failed configuration, by trial number."
     )
@@ -253,7 +206,7 @@ class TieSummary(_SnapshotModel):
 
     Without repeats, ok only means no other configuration matched the winner's value
     exactly; it says nothing about the margin. With mean repeats, it also flags groups whose
-    mean is within the noise band pooled over every ranked group. A unit is a trial, or a
+    mean is within the noise band pooled over every ranked configuration. A unit is a trial, or a
     complete repeat group in a repeats phase.
     """
 
@@ -283,28 +236,33 @@ class TieSummary(_SnapshotModel):
     )
     pooled_sd: NonNegativeFloat | None = Field(
         description=(
-            "Run-to-run standard deviation pooled over every ranked repeat group, assuming the "
+            "Run-to-run standard deviation pooled over every ranked configuration, assuming the "
             "noise is about the same size at each configuration. Null when within_noise is."
         )
     )
     df: PositiveInt | None = Field(
-        description="Degrees of freedom of pooled_sd: the sum of n - 1 over the ranked groups."
+        description=(
+            "Degrees of freedom of pooled_sd: the sum of n - 1 over the ranked configurations, "
+            "counting a configuration that several slots drew once."
+        )
     )
 
 
 class CodeRevisionSummary(_SnapshotModel):
     """Whether ranked results may have used more than one recorded trainer code state.
 
-    A generation is one recorded state: the trainer working directory's git commit, and
-    whether tracked files differed from it. Edits made during a generation, and differences
-    between two dirty trees, are not recorded. An interrupted attempt that may have trained
-    in a ranked rerun's directory contributes its generation to the comparison.
+    A generation is one recorded state: the files of the trainer working directory's git
+    commit, and whether tracked files differed from it, both without the sweep config the run
+    was launched from, so a commit that only edits that config is the same state. Edits made
+    during a generation, and differences between two dirty work trees, are not recorded. An
+    interrupted attempt that may have trained in a ranked rerun's directory contributes its
+    generation to the comparison.
     """
 
     verdict: ConfoundVerdict = Field(
         description=(
             f"{_VERDICT_DESCRIPTION} Heterogeneous when ranked trials span generations that "
-            "recorded more than one commit, a dirty tree, or no readable revision; a single "
+            "recorded more than one tree, a dirty work tree, or no readable revision; a single "
             "generation is never flagged."
         )
     )
@@ -314,11 +272,17 @@ class CodeRevisionSummary(_SnapshotModel):
     generations: NonNegativeInt | None = Field(
         description="Generations that may have trained the ranked trials; null when not checked."
     )
-    commits: NonNegativeInt | None = Field(
-        description="Distinct commits those generations recorded; null when not checked."
+    trees: NonNegativeInt | None = Field(
+        description=(
+            "Distinct trees those generations recorded: their commit's files without the sweep "
+            "config; null when not checked."
+        )
     )
     dirty: NonNegativeInt | None = Field(
-        description="Generations that recorded a dirty tree; null when not checked."
+        description=(
+            "Generations whose tracked files, other than the sweep config, differed from their "
+            "commit; null when not checked."
+        )
     )
     unknown: NonNegativeInt | None = Field(
         description=(
@@ -385,7 +349,9 @@ class WinnerSnapshot(_SnapshotModel):
     phase: str
     trial_number: NonNegativeInt
     metric: float
-    params: dict[str, Any]
+    # Sampled values are only redacted or forwarded, never interpreted, so any recorded
+    # value is accepted as it is.
+    params: dict[str, object]
     gates_passed: bool | None
     incomplete: bool
     generation_id: str | None = None
@@ -404,120 +370,86 @@ class WinnerSnapshot(_SnapshotModel):
     winner_interrupted_rerun: bool
 
 
-def _engine_winner_view(
-    phase: str,
-    winner: Winner,
-    *,
-    experiment: Experiment,
-    ledger: ValidatedLedger,
-) -> PhaseWinnerView:
-    """Give an engine winner the facts and read-time advice a read view carries.
-
-    :param str phase: Phase under which the winner is exposed.
-    :param Winner winner: Winner from the engine's terminal report.
-    :param Experiment experiment: The config the runner executed: it locates the trials the
-        advice is recomputed from (:func:`phasesweep.engine.read.with_winner_advisories`) and
-        decides the survivorship remedy.
-    :param ValidatedLedger ledger: Handle the snapshot validated once for ``experiment``.
-    :raises RuntimeError: The winner carries no confound verdicts.
-    :return PhaseWinnerView: View of the winner with its advice.
-    """
-    provenance = winner.objective_provenance
-    extractor = provenance.get("extractor") if isinstance(provenance, Mapping) else None
-    kind = extractor.get("kind") if isinstance(extractor, Mapping) else None
-    if winner.confound is None:
-        raise RuntimeError("Current-format winner is missing confound verdicts.")
-    view = PhaseWinnerView(
-        phase=phase,
-        trial_number=winner.trial_number,
-        metric=winner.metric,
-        params=dict(winner.params),
-        effective_overrides={},
-        gates_passed=(
-            all(bool(gate.get("passed")) for gate in winner.gates) if winner.gates else None
-        ),
-        incomplete=bool(winner.completion.get("incomplete", False)),
-        source=winner.source,
-        study_name=winner.study_name,
-        confound=_confound_summary(
-            winner.confound,
-            winner_trial=winner.trial_number,
-            extractor_kind=kind if isinstance(kind, str) else "unknown",
-            persistent=experiment.persistent,
-            dependents=experiment.phases_inheriting(phase),
-        ),
-        observed=dict(winner.observed),
-        repeats=None if winner.repeats is None else _repeats_summary(winner.repeats),
-        repeats_detail=winner.repeats,
-        confound_detail=winner.confound,
-        finished_trials=_recorded_count(winner.completion.get("finished_trials")),
-    )
-    return with_winner_advisories(experiment, view, config_matches=True, ledger=ledger)
-
-
-def winner_snapshot(view: PhaseWinnerView) -> WinnerSnapshot:
-    """Project a winner view onto the model frozen reads and redaction share.
-
-    The execution identity comes from the source trial: a view's own ``generation_id``
-    names the generation that represents it, which differs for a reselected earlier trial.
-
-    :param PhaseWinnerView view: Live read view, or an engine winner's view from
-        :func:`_engine_winner_view`.
-    :raises RuntimeError: The view carries no source provenance or no confound verdicts.
-    :raises ValidationError: The view does not fit the strict snapshot model.
-    :return WinnerSnapshot: Validated path-free winner.
-    """
-    source = view.source
-    if source is None:
-        raise RuntimeError("Current-format winner is missing source provenance.")
-    if view.confound is None:
-        raise RuntimeError("Current-format winner is missing confound verdicts.")
-    return WinnerSnapshot(
-        phase=view.phase,
-        trial_number=view.trial_number,
-        metric=view.metric,
-        params=dict(view.params),
-        gates_passed=view.gates_passed,
-        incomplete=view.incomplete,
-        generation_id=source.generation_id,
-        attempt_id=source.attempt_id,
-        source=WinnerSourceSnapshot.model_validate(asdict(source)),
-        confound=ConfoundSummary.model_validate(view.confound),
-        observed=dict(view.observed),
-        repeats=None if view.repeats is None else RepeatsSpread.model_validate(view.repeats),
-        cost_advisory=view.cost_advisory,
-        cost_advisory_status=view.cost_advisory_status,
-        tie_groups=(
-            None
-            if view.tie_groups is None
-            else [TieGroupSnapshot.model_validate(group) for group in view.tie_groups]
-        ),
-        edge_advisory=view.edge_advisory,
-        edge_advisory_status=view.edge_advisory_status,
-        interrupted_reruns=view.reruns.reruns,
-        interrupted_reruns_earlier_attempt=view.reruns.earlier_attempt,
-        winner_interrupted_rerun=view.reruns.winner,
-    )
-
-
 class RunResultSnapshot(_SnapshotModel):
     """Terminal status and winners frozen for one MCP run id."""
 
-    schema_version: Literal[8]
+    schema_version: ResultSnapshotSchemaVersion
     status: StatusSnapshot
     winners: list[WinnerSnapshot]
     represented_config_fingerprint: str | None = None
     """Represented config's semantic fingerprint, captured using the run's working directory."""
 
 
+def run_result_snapshot(
+    status: EngineStatus,
+    views: Iterable[PhaseWinnerView],
+    *,
+    represented_config_fingerprint: str | None,
+) -> RunResultSnapshot:
+    """Project an engine status and winner views onto the result snapshot model.
+
+    Engine-only status keys are dropped, and each winner takes its execution identity from
+    its source trial, which differs from the view's own generation for a reselected trial.
+
+    :param EngineStatus status: Path-free status from :func:`phasesweep.engine.read.read_status`
+        or :func:`phasesweep.engine.read.read_result`.
+    :param Iterable[PhaseWinnerView] views: Winner views of the represented generation.
+    :param str | None represented_config_fingerprint: Semantic fingerprint of the config
+        that produced the result, or ``None`` when unknown.
+    :raises RuntimeError: A view carries no source provenance.
+    :raises ValidationError: The read does not fit the strict snapshot model.
+    :return RunResultSnapshot: Validated path-free result.
+    """
+    winners: list[WinnerSnapshot] = []
+    for view in views:
+        source = view.source
+        if source is None:
+            raise RuntimeError("Current-format winner is missing source provenance.")
+        winners.append(
+            WinnerSnapshot(
+                phase=view.phase,
+                trial_number=view.trial_number,
+                metric=view.metric,
+                params=dict(view.params),
+                gates_passed=view.gates_passed,
+                incomplete=view.incomplete,
+                generation_id=source.generation_id,
+                attempt_id=source.attempt_id,
+                source=WinnerSourceSnapshot.model_validate(asdict(source)),
+                confound=ConfoundSummary.model_validate(view.confound),
+                observed=dict(view.observed),
+                repeats=(
+                    None if view.repeats is None else RepeatsSpread.model_validate(view.repeats)
+                ),
+                cost_advisory=view.cost_advisory,
+                cost_advisory_status=view.cost_advisory_status,
+                tie_groups=(
+                    None
+                    if view.tie_groups is None
+                    else [TieGroupSnapshot.model_validate(group) for group in view.tie_groups]
+                ),
+                edge_advisory=view.edge_advisory,
+                edge_advisory_status=view.edge_advisory_status,
+                interrupted_reruns=view.reruns.reruns,
+                interrupted_reruns_earlier_attempt=view.reruns.earlier_attempt,
+                winner_interrupted_rerun=view.reruns.winner,
+            )
+        )
+    return RunResultSnapshot(
+        schema_version=RESULT_SNAPSHOT_SCHEMA_VERSION,
+        status=StatusSnapshot.model_validate(
+            {key: value for key, value in status.items() if key in StatusSnapshot.model_fields}
+        ),
+        winners=winners,
+        represented_config_fingerprint=represented_config_fingerprint,
+    )
+
+
 def capture_pre_generation_result_snapshot(experiment: Experiment) -> RunResultSnapshot:
-    """Freeze config shape with zero trial counts, no winners and no generation ID.
+    """Build the placeholder snapshot of a run whose result is unknown, from its config alone.
 
-    Reads no mutable study or winner state; publication and trial availability are unknown.
-
-    :param Experiment experiment: Exact config snapshot the detached runner
-        attempted to execute.
-    :return RunResultSnapshot: Validated placeholder result snapshot.
+    :param Experiment experiment: The run's config snapshot.
+    :return RunResultSnapshot: Zero counts, no winners, no generation, ``unknown`` publication.
     """
     zero_counts: dict[str, int] = {state: 0 for state in TRIAL_STATE_NAMES}
     return RunResultSnapshot(
@@ -553,28 +485,18 @@ def capture_result_snapshot(
     trial_generation_id: str | None = None,
     generation_claimed: bool = True,
     engine_winners: Mapping[str, Winner] | None = None,
-) -> dict[str, Any]:
-    """Capture path-free status and winners for the requested generation.
+) -> JsonObject:
+    """Capture the path-free status and winners of one generation for a run's terminal status.
 
-    A pinned generation retains its own partial winners even if unpublished. One tolerant
-    status read supplies all counts and RUNNING identities; unreadable phases retain
-    ``trial_data_available: false``. Engine-supplied winners are authoritative, and each
-    phase's ``winner_present`` says whether they hold its winner; otherwise read the
-    generation's validated winner bytes and recorded phase plan.
-
-    An absent post-commit lifecycle record is tolerated; mismatches are logged.
-
-    :param Experiment experiment: Exact config snapshot the detached runner executed.
-    :param str | None generation_id: Generation to represent: the engine generation that
-        owns the experiment lock, or the published generation a replay matched.
+    :param Experiment experiment: The run's config snapshot.
+    :param str | None generation_id: Generation to represent.
     :param str | None trial_generation_id: Generation whose trials ``generation_trials``
-        counts when it differs from ``generation_id``; only with ``engine_winners``.
-    :param bool generation_claimed: ``False`` when ``generation_id`` is the id of an
-        invocation that never claimed its generation; that id names no files, so the
-        snapshot represents no generation while still counting its trials.
-    :param Mapping[str, Winner] | None engine_winners: The engine's own
-        winner mapping from its terminal report, when the run succeeded.
-    :return dict[str, Any]: JSON-serializable terminal result snapshot.
+        counts, when it differs; only with ``engine_winners``.
+    :param bool generation_claimed: ``False`` when ``generation_id`` never claimed its
+        generation, so the snapshot represents none while still counting its trials.
+    :param Mapping[str, Winner] | None engine_winners: The engine's winners from its terminal
+        report; ``None`` reads the generation's winner files instead.
+    :return JsonObject: The snapshot as JSON.
     """
     if generation_id is not None:
         lifecycle = read_yaml_or_none(_generation_record_path(experiment, generation_id))
@@ -598,46 +520,43 @@ def capture_result_snapshot(
         for phase in status["phases"]:
             phase["winner_present"] = phase["phase"] in engine_winners
         winner_views = [
-            _engine_winner_view(phase_name, winner, experiment=experiment, ledger=ledger)
+            phase_winner_view(
+                experiment,
+                replace(winner, effective_overrides={}),
+                phase_name,
+                config_matches=True,
+                ledger=ledger,
+            )
             for phase_name, winner in engine_winners.items()
         ]
     else:
         status, winner_views = read_result(experiment, generation_id=generation_id, ledger=ledger)
     if not generation_claimed:
         status["represented_generation_id"] = None
-    snapshot = RunResultSnapshot(
-        schema_version=RESULT_SNAPSHOT_SCHEMA_VERSION,
-        status=status_snapshot(status),
-        winners=[winner_snapshot(view) for view in winner_views],
-        represented_config_fingerprint=(
-            _experiment_semantic_fingerprint(
-                experiment, phase_count=len(status["result_phase_plan"])
-            )
-            if status["published_config_matches_current"] is True
-            else None
-        ),
+    fingerprint = (
+        _experiment_semantic_fingerprint(experiment, phase_count=len(status["result_phase_plan"]))
+        if status["published_config_matches_current"] is True
+        else None
     )
-    return snapshot.model_dump(mode="json")
+    return dump_json(
+        run_result_snapshot(status, winner_views, represented_config_fingerprint=fingerprint)
+    )
 
 
 def mark_result_snapshot_published(
     snapshot: Mapping[str, object],
     *,
     generation_id: str,
-    published_summary: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Bind a prepared snapshot to its committed publication and summary availability flags.
-
-    Preserve captured winner facts without rereading shared study state.
+    published_summary: Mapping[str, object],
+) -> JsonObject:
+    """Mark a prepared snapshot as published by the generation whose pointer just committed.
 
     :param Mapping[str, object] snapshot: Snapshot prepared under the experiment lock.
-    :param str generation_id: Generation whose last-success pointer just committed.
-    :param Mapping[str, Any] published_summary: Already-validated summary committed by
-        that pointer.
-    :return dict[str, Any]: Validated snapshot recording the committed publication.
-    :raises RuntimeError: If the snapshot represents another generation or was
-        captured without that generation's summary.
-    :raises ValidationError: If ``snapshot`` is not a valid :class:`RunResultSnapshot`.
+    :param str generation_id: Generation that published.
+    :param Mapping[str, object] published_summary: The committed, validated summary.
+    :raises RuntimeError: The snapshot represents another generation or has no summary.
+    :raises ValidationError: ``snapshot`` is not a valid :class:`RunResultSnapshot`.
+    :return JsonObject: The published snapshot.
     """
     parsed = RunResultSnapshot.model_validate(snapshot)
     status = parsed.status
@@ -655,7 +574,7 @@ def mark_result_snapshot_published(
     status.published_generation_id = generation_id
     status.is_published = True
     status.publication_integrity = "ok"
-    return parsed.model_dump(mode="json")
+    return dump_json(parsed)
 
 
 def finalize_result_snapshot(
@@ -666,28 +585,21 @@ def finalize_result_snapshot(
     confirmed_attempt_states: Mapping[str, TrialStateName] | None = None,
     confirmed_attempt_reruns: Mapping[str, InterruptedReruns] | None = None,
 ) -> JsonObject:
-    """Reconcile captured RUNNING identities without rereading shared state.
+    """Move the captured RUNNING attempts recovery settled into their terminal states.
 
-    Use the exact recovered terminal state for completed evidence awaiting extraction,
-    and the captured prediction for other attempts. A reconciled attempt's result adds what
-    recovery read it counts toward the phase's interrupted-rerun counters. Preserve all
-    unrelated frozen counts.
-
-    :param Mapping[str, object] snapshot: Raw snapshot captured under the experiment lock.
-    :param Collection[str] confirmed_attempt_ids: Exact RUNNING attempts reconciled by recovery.
-    :param Mapping[str, tuple[str, int, str]] | None confirmed_attempt_locations:
-        Reconciled attempt ids mapped to phase, trial number, and generation;
-        used when the frozen row was captured before its Optuna identity attrs
-        were set.
-    :param Mapping[str, TrialStateName] | None confirmed_attempt_states: Actual terminal states of reconciled attempts, required for captured pending evidence.
-    :param Mapping[str, InterruptedReruns] | None confirmed_attempt_reruns: Each reconciled
-        attempt's own :func:`phasesweep.engine.state._interrupted_reruns` counts, read from its
-        settled row, defaults to none.
-    :return JsonObject: Validated terminal snapshot with truthful trial states.
-    :raises RuntimeError: If the cleanup report names more recovered attempts
-        than the snapshot counts as RUNNING, for a phase or for the represented
-        generation.
-    :raises ValidationError: If ``snapshot`` is not a valid ``RunResultSnapshot``.
+    :param Mapping[str, object] snapshot: Snapshot captured under the experiment lock.
+    :param Collection[str] confirmed_attempt_ids: RUNNING attempts recovery settled.
+    :param Mapping[str, tuple[str, int, str]] | None confirmed_attempt_locations: Settled
+        attempt ids to phase, trial number and generation, for rows captured before their
+        identity attrs were set.
+    :param Mapping[str, TrialStateName] | None confirmed_attempt_states: Settled states,
+        required for attempts captured as ``EVIDENCE_PENDING``.
+    :param Mapping[str, InterruptedReruns] | None confirmed_attempt_reruns: Each settled
+        attempt's interrupted-rerun counts.
+    :raises RuntimeError: More attempts settled than the snapshot counts as RUNNING, or a
+        pending attempt has no settled state.
+    :raises ValidationError: ``snapshot`` is not a valid ``RunResultSnapshot``.
+    :return JsonObject: The reconciled snapshot.
     """
     parsed = RunResultSnapshot.model_validate(snapshot)
     confirmed = set(confirmed_attempt_ids)

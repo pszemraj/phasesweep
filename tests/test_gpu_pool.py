@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import os
+import resource
 import shlex
 import shutil
 import signal
@@ -34,6 +35,7 @@ from phasesweep.runtime.gpu import (
 )
 from phasesweep.runtime.process import run_supervised
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, _shutdown_handler
+from tests.conftest import use_guardian_timing
 
 # Bound before any monkeypatching so live tests can restore the real probe.
 _real_detect_gpu_inventory = _detect_gpu_inventory
@@ -185,7 +187,7 @@ def test_whole_node_policy_cancels_while_waiting_for_host_lock(tmp_path, monkeyp
     assert not worker.is_alive()
     assert len(result) == 1
     assert isinstance(result[0], GpuLeaseCancelledError)
-    assert pool._whole_node_in_use is False
+    assert pool._available == [tuple(pool._devices)]
 
     competitor = GpuPool.create(n_jobs=1, explicit_ids=[0])
     with competitor.acquire(deadline=time.monotonic() + 1.0) as assignment:
@@ -543,6 +545,67 @@ def test_gpu_lease_survives_orchestrator_hard_exit(tmp_path, monkeypatch) -> Non
         if worker_pid is not None:
             with suppress(ProcessLookupError):
                 os.kill(worker_pid, signal.SIGKILL)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("listing", [True, False], ids=["fd-listing", "no-fd-listing"])
+def test_trainer_inherits_no_lease_descriptor_and_closing_does_not_walk_the_limit(
+    tmp_path, monkeypatch, listing
+) -> None:
+    """A high-numbered lease descriptor never reaches the trainer. The launch child closes the descriptors it lists as open instead of every number up to ``RLIMIT_NOFILE``, and closes the whole range only when neither ``/proc/self/fd`` nor ``/dev/fd`` can be read."""
+    walks = tmp_path / "closerange_calls"
+    use_guardian_timing(
+        monkeypatch,
+        tmp_path,
+        settle_seconds=0.2,
+        term_grace_seconds=0.2,
+        patch=f"""
+        real_closerange = guardian.os.closerange
+        def recorded(low: int, high: int) -> None:
+            with open({str(walks)!r}, "a") as calls:
+                calls.write(f"{{low}} {{high}}\\n")
+            real_closerange(low, high)
+        guardian.os.closerange = recorded
+        if not {listing!r}:
+            def unreadable(path: str) -> list[str]:
+                raise FileNotFoundError(path)
+            guardian.os.listdir = unreadable
+        """,
+    )
+    seen = tmp_path / "open_fds.json"
+    lease_fd_number = min(3000, resource.getrlimit(resource.RLIMIT_NOFILE)[0] - 1)
+    trainer = (
+        "import json, os\n"
+        "open_fds = []\n"
+        f"for fd in range(3, {lease_fd_number + 1}):\n"
+        "    try:\n"
+        "        os.fstat(fd)\n"
+        "    except OSError:\n"
+        "        continue\n"
+        "    open_fds.append(fd)\n"
+        f"open({str(seen)!r}, 'w').write(json.dumps(open_fds))\n"
+    )
+    lease = tmp_path / "gpu.lock"
+    with lease.open("w") as held:
+        high_fd = fcntl.fcntl(held.fileno(), fcntl.F_DUPFD_CLOEXEC, lease_fd_number)
+        try:
+            with (tmp_path / "out.log").open("w") as out, (tmp_path / "err.log").open("w") as err:
+                result = run_supervised(
+                    shlex.join([sys.executable, "-c", trainer]),
+                    env=os.environ.copy(),
+                    stdout=out,
+                    stderr=err,
+                    timeout=30.0,
+                    attempt_dir=tmp_path,
+                    attempt_id="fd-scrub",
+                    gpu_lease_fds=(high_fd,),
+                )
+        finally:
+            os.close(high_fd)
+
+    assert result.return_code == 0, (tmp_path / "err.log").read_text()
+    assert json.loads(seen.read_text()) == []
+    assert walks.exists() is not listing
 
 
 @pytest.mark.parametrize(
@@ -964,10 +1027,9 @@ def test_lock_layer_failure_rolls_back_gpu_pool(
     with pytest.raises(OSError, match="lock layer failure"), pool.acquire():
         pass
 
-    if policy == "single_per_trial":
-        assert [device.visible_token for device in pool._available] == [expected_visible]
-    else:
-        assert pool._whole_node_in_use is False
+    assert [",".join(d.visible_token for d in slot) for slot in pool._available] == [
+        expected_visible
+    ]
     with pool.acquire(deadline=time.monotonic() + 2.0) as gid:
         assert gid.visible_devices == expected_visible
 
@@ -1014,33 +1076,33 @@ def test_real_nvidia_smi_resolves_index_zero_to_a_uuid(monkeypatch) -> None:
     [
         pytest.param(
             {"gpu_ids": [0, -1, 2]},
-            "non-negative CUDA device indices",
+            r"gpu_ids\.1\n.*greater than or equal to 0",
             id="gpu-ids-negative",
         ),
         pytest.param(
             {"gpu_ids": []},
-            "at least one CUDA device index",
+            r"gpu_ids\n.*at least 1 item",
             id="gpu-ids-empty",
         ),
         pytest.param(
             {"gpu_devices": ["GPU-ok", "bad,token"]},
-            "gpu_devices entries",
+            r"entries \['bad,token'\] are not CUDA_VISIBLE_DEVICES tokens",
             id="gpu-devices-ambiguous-token",
         ),
         pytest.param(
             {"gpu_ids": [0], "gpu_devices": ["GPU-deadbeef"]},
-            "mutually exclusive",
+            "gpu_ids and gpu_devices cannot be combined",
             id="gpu-ids-and-gpu-devices-exclusive",
         ),
         pytest.param(
             {"n_jobs": 2, "gpu_policy": "whole_node"},
-            "whole_node.*requires n_jobs=1",
+            "whole_node needs n_jobs 1; got n_jobs=2",
             id="whole-node-requires-single-job",
         ),
         # whole_node's device set is the trainer's world size, a semantic input, so leaving it to ambient detection is rejected.
         pytest.param(
             {"gpu_policy": "whole_node"},
-            "whole_node.*explicit gpu_ids or gpu_devices",
+            "whole_node needs gpu_ids or gpu_devices",
             id="whole-node-requires-explicit-device-set",
         ),
         pytest.param(
@@ -1051,13 +1113,13 @@ def test_real_nvidia_smi_resolves_index_zero_to_a_uuid(monkeypatch) -> None:
         # The fingerprint records the declared count, so a repeat is a semantic lie: gpu_ids=[0, 0] would fingerprint a 2-GPU world and lease one card.
         pytest.param(
             {"gpu_policy": "whole_node", "gpu_ids": [0, 0]},
-            "whole_node.*requires unique device tokens",
+            r"whole_node needs each device once; gpu_ids repeats \['0'\]",
             id="whole-node-duplicate-gpu-ids",
         ),
         # Whitespace is not a distinguishing feature: the runtime strips tokens before deduping, so the declared count must be counted post-strip too.
         pytest.param(
             {"gpu_policy": "whole_node", "gpu_devices": [" GPU-a ", "GPU-a"]},
-            "whole_node.*requires unique device tokens",
+            r"whole_node needs each device once; gpu_devices repeats \['GPU-a'\]",
             id="whole-node-duplicate-gpu-devices-after-stripping",
         ),
     ],
@@ -1065,7 +1127,7 @@ def test_real_nvidia_smi_resolves_index_zero_to_a_uuid(monkeypatch) -> None:
 def test_phase_rejects_invalid_gpu_config(gpu_kwargs: dict[str, object], match: str) -> None:
     """Each invalid GPU declaration is rejected at config validation, not at run time."""
     with pytest.raises(ValueError, match=match):
-        Phase(  # type: ignore[arg-type]
+        Phase(
             name="p",
             n_trials=1,
             search_space={"x": IntParam(type="int", low=0, high=1)},
@@ -1074,8 +1136,10 @@ def test_phase_rejects_invalid_gpu_config(gpu_kwargs: dict[str, object], match: 
 
 
 def test_gpu_policy_none_parallel_requires_explicit_no_isolation_opt_in() -> None:
-    with pytest.raises(ValueError, match="gpu_policy='none'.*allow_no_gpu_isolation"):
-        Phase(  # type: ignore[arg-type]
+    with pytest.raises(
+        ValueError, match="gpu_policy none with n_jobs=2 needs allow_no_gpu_isolation"
+    ):
+        Phase(
             name="p",
             n_trials=1,
             n_jobs=2,
@@ -1083,7 +1147,7 @@ def test_gpu_policy_none_parallel_requires_explicit_no_isolation_opt_in() -> Non
             search_space={"x": IntParam(type="int", low=0, high=1)},
         )
 
-    Phase(  # type: ignore[arg-type]
+    Phase(
         name="p",
         n_trials=1,
         n_jobs=2,
@@ -1094,7 +1158,7 @@ def test_gpu_policy_none_parallel_requires_explicit_no_isolation_opt_in() -> Non
 
 
 def test_gpu_policy_whole_node_accepts_distinct_gpu_ids() -> None:
-    phase = Phase(  # type: ignore[arg-type]
+    phase = Phase(
         name="p",
         n_trials=1,
         gpu_policy="whole_node",
@@ -1107,7 +1171,7 @@ def test_gpu_policy_whole_node_accepts_distinct_gpu_ids() -> None:
 
 def test_single_per_trial_still_accepts_duplicate_device_tokens() -> None:
     """Dedup stays supported pool behavior: only whole_node's count is semantic."""
-    phase = Phase(  # type: ignore[arg-type]
+    phase = Phase(
         name="p",
         n_trials=1,
         gpu_ids=[0, 0, 1],
@@ -1163,3 +1227,17 @@ def test_single_per_trial_still_dedupes_aliased_tokens_with_a_warning(monkeypatc
 
     assert [device.visible_token for device in pool._devices] == ["0"]
     assert any("same physical GPU" in record.message for record in caplog.records)
+
+
+def test_single_per_trial_leases_a_repeated_gpu_id_once_with_a_warning(monkeypatch, caplog) -> None:
+    """A repeated index is the same physical GPU, deduped by lock identity and said so."""
+    uuid_map = {"0": "GPU-aaa11111", "1": "GPU-bbb22222"}
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], uuid_map))
+
+    with caplog.at_level(logging.WARNING, logger="phasesweep.runtime.gpu"):
+        pool = GpuPool.create(n_jobs=2, explicit_ids=[0, 0, 1])
+
+    assert [device.visible_token for device in pool._devices] == ["0", "1"]
+    assert [record.message for record in caplog.records] == [
+        "CUDA device token '0' names the same physical GPU as '0'; leasing it once."
+    ]

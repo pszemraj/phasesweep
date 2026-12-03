@@ -6,8 +6,8 @@ import copy
 import json
 import logging
 import math
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import optuna
 import pytest
@@ -21,26 +21,30 @@ from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.confound import (
     CONFOUND_CHECKS,
     CONFOUND_VERDICTS,
-    RevisionRead,
+    ConfoundBlock,
+    PositionGroup,
     _assess_population,
     _confound_summary,
     _describe_flagged,
     _evaluation_point_remedy,
     _flagged_checks,
-    _noise_remedy,
     _validate_confound_block,
 )
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import _validate_objective_provenance
 from phasesweep.engine.fingerprints import _phase_fingerprint
 from phasesweep.engine.paths import _generation_winner_path
+from phasesweep.engine.provenance import RevisionRead
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.read import read_status
-from phasesweep.engine.repeats import ReduceName, RepeatAxis, ranked_group
-from phasesweep.engine.selection import (
-    select_winner,
+from phasesweep.engine.repeats import (
+    RankedGroup,
+    ReduceName,
+    RepeatAxis,
+    ranked_group,
     tie_group_comparisons,
 )
+from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -51,8 +55,8 @@ from phasesweep.engine.state import (
     TRIAL_DIR_ATTR,
     Winner,
 )
-from phasesweep.evidence.evaluation import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.evidence.models import MlflowExtractor
+from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
@@ -68,18 +72,23 @@ from tests.ledger_fixtures import published_generation_id, winner_payload
 
 _COMPLETE = optuna.trial.TrialState.COMPLETE
 _FAIL = optuna.trial.TrialState.FAIL
+# The tie remedy asks for coverage, never for seeds.
+_NOISE_REMEDY = (
+    "The tied configurations scored identically, so draw order chose the winner; compare more "
+    "distinct values around them."
+)
 _RUNNING = optuna.trial.TrialState.RUNNING
 
 
 def _envelope(
     checkpoint: str = "final.pt", step: int = 1000, *, tokens: int | None = None
-) -> dict[str, Any]:
+) -> JsonObject:
     """Return a current-format ``json_envelope`` objective provenance record.
 
     With ``tokens``, the extractor declared ``evaluation_axis: tokens`` and the
     trainer reported that position beside its step.
     """
-    progress = (
+    progress: JsonObject = (
         {"axis": "step", "value": step} if tokens is None else {"axis": "tokens", "value": tokens}
     )
     return {
@@ -122,9 +131,9 @@ def test_envelope_provenance_requires_an_evaluation_axis_position(progress):
         _validate_objective_provenance(record, subject="Trial 0")
 
 
-def _wandb(value: float | None = 1000, axis: str = "eval/step") -> dict[str, Any]:
+def _wandb(value: float | None = 1000, axis: str = "eval/step") -> JsonObject:
     """Return a current-format ``wandb`` objective provenance record."""
-    located = {"axis": axis, "value": value}
+    located: JsonObject = {"axis": axis, "value": value}
     return {
         "schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION,
         "extractor": {"kind": "wandb", "config_sha256": "0" * 64},
@@ -184,17 +193,23 @@ def _trials(
 
 
 def _assess(
-    trials: list[Any],
-    ranked: list[Any],
+    trials: list[optuna.trial.FrozenTrial],
+    ranked: list[optuna.trial.FrozenTrial],
     *,
-    provenance: dict[int, dict[str, Any]] | None = None,
+    provenance: Mapping[int, JsonObject] | None = None,
     revisions: dict[str, RevisionRead] | None = None,
-) -> dict[str, Any]:
+) -> ConfoundBlock:
     """Assess ``ranked`` with the lowest value winning, as minimize selection does."""
     winner = min(ranked, key=lambda trial: (trial.value, trial.number))
     records = provenance or {trial.number: log_regex_provenance() for trial in ranked}
+    recorded = revisions or {}
     return _assess_population(
-        trials, ranked, winner, provenance=records, revisions=revisions or {}, revision_sources={}
+        trials,
+        ranked,
+        winner,
+        provenance=records,
+        read_revision=lambda generation: recorded.get(generation, "unreadable"),
+        revision_sources={},
     )
 
 
@@ -216,19 +231,24 @@ def _generation_trials(*generations: str) -> list[optuna.trial.FrozenTrial]:
 
 _COMMIT_A = "a" * 40
 _COMMIT_B = "b" * 40
+_COMMIT_C = "c" * 40
+_TREE_A = "1" * 64
+_TREE_B = "2" * 64
 
 
 def test_code_revision_never_flags_one_generation_or_an_identical_clean_commit() -> None:
     """One generation is one recorded code state; two generations at one clean commit agree."""
     single = _generation_trials("g1", "g1", "g1")
-    block = _assess(single, single, revisions={"g1": {"commit": _COMMIT_A, "dirty": True}})
+    block = _assess(
+        single, single, revisions={"g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": True}}
+    )
     assert block["checks"]["code_revision"]["verdict"] == "ok"
     assert _flagged_checks(block) == []
 
     pair = _generation_trials("g1", "g2")
     same = {
-        "g1": {"commit": _COMMIT_A, "dirty": False},
-        "g2": {"commit": _COMMIT_A, "dirty": False},
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
     }
     check = _assess(pair, pair, revisions=same)["checks"]["code_revision"]
     assert check["verdict"] == "ok"
@@ -237,7 +257,7 @@ def test_code_revision_never_flags_one_generation_or_an_identical_clean_commit()
     one = _generation_trials("g1")
     assert _assess(one, one)["checks"]["code_revision"] == {
         "verdict": "n/a",
-        "reason": "only one trial was ranked",
+        "reason": "only one configuration was ranked",
     }
 
 
@@ -245,8 +265,8 @@ def test_code_revision_flags_what_cannot_be_shown_equal_and_never_raises() -> No
     """Another commit, a dirty tree, an unknown revision and an unreadable record each flag the check."""
     trials = _generation_trials("g1", "g1", "g2", "g3", "g4")
     revisions = {
-        "g1": {"commit": _COMMIT_A, "dirty": False},
-        "g2": {"commit": _COMMIT_A, "dirty": True},
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": True},
         "g3": "unknown",
     }
     block = _assess(trials, trials, revisions=revisions)
@@ -270,7 +290,7 @@ def test_code_revision_flags_what_cannot_be_shown_equal_and_never_raises() -> No
         block, winner_trial=4, extractor_kind="json_envelope", persistent=True
     )["code_revision"]
     assert summary["verdict"] == "heterogeneous"
-    assert (summary["generations"], summary["commits"], summary["dirty"], summary["unknown"]) == (
+    assert (summary["generations"], summary["trees"], summary["dirty"], summary["unknown"]) == (
         4,
         1,
         1,
@@ -280,23 +300,38 @@ def test_code_revision_flags_what_cannot_be_shown_equal_and_never_raises() -> No
 
     commits = _generation_trials("g1", "g2")
     split = {
-        "g1": {"commit": _COMMIT_A, "dirty": False},
-        "g2": {"commit": _COMMIT_B, "dirty": False},
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
     }
     assert _assess(commits, commits, revisions=split)["checks"]["code_revision"]["verdict"] == (
         "heterogeneous"
     )
 
 
+def test_validator_rejects_a_recorded_revision_without_a_full_commit_id() -> None:
+    """A recorded generation's commit is held to the reproducibility record's full hex id."""
+    trials = _generation_trials("g1", "g2")
+    revisions: dict[str, RevisionRead] = {
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
+    }
+    block = _assess(trials, trials, revisions=revisions)
+    assert _validate_confound_block(block, winner_trial=1) == block
+    edited = json.loads(json.dumps(block).replace(_COMMIT_A, "abc1234"))
+
+    with pytest.raises(ValueError, match="code_revision generation record is inconsistent"):
+        _validate_confound_block(edited, winner_trial=1)
+
+
 def test_code_revision_warning_lists_each_distinct_revision_once_with_its_trials() -> None:
     """Generations at one commit read as one revision with its trial ranges, so the commit that differs stays listed."""
     trials = _generation_trials("g1", "g1", "g2", "g2", "g2", "g3", "g4", "g5")
-    clean_a = {"commit": _COMMIT_A, "dirty": False}
+    clean_a = {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False}
     revisions = {
         "g1": clean_a,
         "g2": clean_a,
-        "g3": {"commit": _COMMIT_B, "dirty": False},
-        "g4": {"commit": _COMMIT_B, "dirty": False},
+        "g3": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
+        "g4": {"commit": _COMMIT_B, "tree": _TREE_B, "dirty": False},
         "g5": clean_a,
     }
     block = _assess(trials, trials, revisions=revisions)
@@ -305,6 +340,40 @@ def test_code_revision_warning_lists_each_distinct_revision_once_with_its_trials
     assert line == (
         "code_revision: ranked trials span 5 generations with 2 distinct trainer revisions "
         f"whose code may differ: {_COMMIT_A[:12]} (trials 0-4, 7), {_COMMIT_B[:12]} (trials 5, 6)"
+    )
+
+
+def test_code_revision_keeps_one_clean_commit_comparable_across_sweep_config_paths() -> None:
+    """Excluding different tracked sweep configs changes the digests without changing trainer code."""
+    pair = _generation_trials("g1", "g2")
+    revisions = {
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_A, "tree": _TREE_B, "dirty": False},
+    }
+
+    block = _assess(pair, pair, revisions=revisions)
+
+    assert block["checks"]["code_revision"]["verdict"] == "ok"
+    assert "code_revision" not in _flagged_checks(block)
+
+
+def test_code_revision_compares_trees_so_commits_to_the_sweep_config_alone_agree() -> None:
+    """Commits with one tree are one code state; the warning names a tree by its first commit."""
+    pair = _generation_trials("g1", "g2")
+    config_only = {
+        "g1": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False},
+        "g2": {"commit": _COMMIT_B, "tree": _TREE_A, "dirty": False},
+    }
+    check = _assess(pair, pair, revisions=config_only)["checks"]["code_revision"]
+    assert check["verdict"] == "ok"
+    assert [entry["commit"] for entry in check["detail"]["generations"]] == [_COMMIT_A, _COMMIT_B]
+
+    trials = _generation_trials("g1", "g2", "g3")
+    revisions = {**config_only, "g3": {"commit": _COMMIT_C, "tree": _TREE_B, "dirty": False}}
+    (line,) = _describe_flagged(_assess(trials, trials, revisions=revisions), winner_trial=0)
+    assert line == (
+        "code_revision: ranked trials span 3 generations with 2 distinct trainer revisions "
+        f"whose code may differ: {_COMMIT_A[:12]} (trials 0, 1), {_COMMIT_C[:12]} (trial 2)"
     )
 
 
@@ -327,7 +396,9 @@ def test_code_revision_is_unjudged_when_no_generation_recorded_a_revision() -> N
     assert (summary["verdict"], summary["generations"], summary["unknown"]) == ("n/a", 2, 2)
 
     mixed = _assess(
-        pair, pair, revisions={"g1": "unknown", "g2": {"commit": _COMMIT_A, "dirty": False}}
+        pair,
+        pair,
+        revisions={"g1": "unknown", "g2": {"commit": _COMMIT_A, "tree": _TREE_A, "dirty": False}},
     )
     assert mixed["checks"]["code_revision"]["verdict"] == "heterogeneous"
     unreadable = _assess(pair, pair, revisions={"g1": "unknown"})
@@ -404,7 +475,7 @@ def test_fixed_token_budget_reached_within_a_batch_is_one_point() -> None:
     ],
 )
 def test_evaluation_point_disagreement_is_heterogeneous(
-    records: dict[int, dict[str, Any]], axis: str, groups: list[dict[str, Any]]
+    records: dict[int, JsonObject], axis: str, groups: list[PositionGroup]
 ) -> None:
     trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.4, 2), (_COMPLETE, 0.3, 3))
     block = _assess(trials, trials, provenance=records)
@@ -440,7 +511,7 @@ def test_evaluation_point_disagreement_is_heterogeneous(
     ],
 )
 def test_evaluation_point_is_not_checked_without_every_position(
-    records: dict[int, dict[str, Any]] | None, reason: str
+    records: dict[int, JsonObject] | None, reason: str
 ) -> None:
     trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.4, 2), (_COMPLETE, 0.3, 3))
     block = _assess(trials, trials, provenance=records)
@@ -497,8 +568,8 @@ def test_evaluation_point_line_names_the_winner_and_the_short_trials() -> None:
 
     assert line == (
         "evaluation_point: the winner, trial 7, was measured at step 995; 6 ranked trials fell "
-        "more than 1% short of the furthest, 1000: trial 1 at 400, trial 2 at 500, trial 3 at "
-        "600, trial 4 at 700, trial 5 at 800 and 1 more"
+        "more than 1% short of the furthest, 1000: trial 1 at 400; trial 2 at 500; trial 3 at "
+        "600; trial 4 at 700; trial 5 at 800; and 1 more"
     )
 
 
@@ -563,7 +634,6 @@ def test_survivorship_flags_any_configuration_without_a_result(
             "ranked": ranked,
             "infeasible": infeasible,
             "failed": failed,
-            "untried": 0,
             "failed_trials": list(range(ranked + infeasible, ranked + infeasible + failed)),
         },
     }
@@ -586,7 +656,6 @@ def test_survivorship_counts_a_configuration_once_however_often_it_ran() -> None
         "ranked": 2,
         "infeasible": 0,
         "failed": 1,
-        "untried": 0,
         "failed_trials": [2],
     }
 
@@ -602,49 +671,16 @@ def test_survivorship_warning_names_each_failed_configuration() -> None:
         trials[:1],
         trials[0],
         provenance={0: log_regex_provenance()},
-        revisions={},
+        read_revision=lambda _: "unreadable",
         revision_sources={},
-        untried_cells=[{"x": 99}],
     )
 
-    (line,) = _describe_flagged(block, winner_trial=0, trials=trials, untried_cells=[{"x": 99}])
+    (line,) = _describe_flagged(block, winner_trial=0, trials=trials)
 
     assert line == (
-        "survivorship: 7 of 8 configurations have no result (trial 1 x=10 failed, trial 2 x=11 "
-        "failed, trial 3 x=12 failed, trial 4 x=13 failed, trial 5 x=14 failed and 2 more)"
+        "survivorship: 6 of 7 configurations have no result (trial 1 x=10 failed; trial 2 x=11 "
+        "failed; trial 3 x=12 failed; trial 4 x=13 failed; trial 5 x=14 failed; and 1 more)"
     )
-
-
-def test_survivorship_counts_a_grid_cell_no_trial_reached() -> None:
-    """A full grid that skipped a cell flags it; with repeats the cell joins its group."""
-    trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.4, 2))
-    plain = _assess_population(
-        trials,
-        trials,
-        trials[1],
-        provenance={trial.number: log_regex_provenance() for trial in trials},
-        revisions={},
-        revision_sources={},
-        untried_cells=[{"x": 3}],
-    )
-    assert plain["checks"]["survivorship"] == {
-        "verdict": "heterogeneous",
-        "detail": {"ranked": 2, "infeasible": 0, "failed": 0, "untried": 1, "failed_trials": []},
-    }
-    (line,) = _describe_flagged(plain, winner_trial=1, untried_cells=[{"x": 3}])
-    assert line == "survivorship: 1 of 3 configurations has no result (x=3 was never tried)"
-
-    members = _trials((_COMPLETE, 0.5, 1, 0), (_COMPLETE, 0.6, 1, 1), (_COMPLETE, 0.5, 2, 0))
-    grouped = _assess_groups(
-        members, [[0, 1]], incomplete=(2,), untried_cells=[{"x": 2, "seed": 1}]
-    )
-    assert grouped["checks"]["survivorship"]["detail"] == {
-        "ranked": 1,
-        "infeasible": 0,
-        "failed": 0,
-        "untried": 1,
-        "failed_trials": [],
-    }
 
 
 def test_tie_between_distinct_params_is_heterogeneous() -> None:
@@ -672,7 +708,7 @@ def test_noise_remedy_accompanies_only_a_flagged_tie() -> None:
     )["tie"]
 
     assert (clear_tie["verdict"], clear_tie["remedy"]) == ("ok", None)
-    assert (tied_tie["verdict"], tied_tie["remedy"]) == ("heterogeneous", _noise_remedy())
+    assert (tied_tie["verdict"], tied_tie["remedy"]) == ("heterogeneous", _NOISE_REMEDY)
 
 
 @pytest.mark.parametrize("values", [(0.5, 0.5), (0.5, 0.6, 0.7)])
@@ -698,17 +734,12 @@ def test_tie_between_repeats_of_one_config_is_unchecked(values: tuple[float, ...
     }
 
 
-def _assess_groups(
-    trials: list[optuna.trial.FrozenTrial],
-    groups: list[list[int]],
-    *,
-    incomplete: tuple[int, ...] = (),
-    reduce: ReduceName = "mean",
-    untried_cells: tuple[dict[str, object], ...] | list[dict[str, object]] = (),
-) -> dict[str, object]:
-    """Assess complete grid repeat groups over ``seed`` by ``reduce``, lowest aggregate winning."""
+def _ranked_groups(
+    trials: list[optuna.trial.FrozenTrial], groups: list[list[int]], reduce: ReduceName = "mean"
+) -> list[RankedGroup]:
+    """Rank complete grid repeat groups over ``seed`` by ``reduce``."""
     by_number = {trial.number: trial for trial in trials}
-    ranked_groups = [
+    return [
         ranked_group(
             [(number, float(by_number[number].value or 0.0)) for number in members],
             {"x": by_number[members[0]].params["x"]},
@@ -716,6 +747,18 @@ def _assess_groups(
         )
         for members in groups
     ]
+
+
+def _assess_groups(
+    trials: list[optuna.trial.FrozenTrial],
+    groups: list[list[int]],
+    *,
+    incomplete: tuple[int, ...] = (),
+    reduce: ReduceName = "mean",
+) -> dict[str, object]:
+    """Assess complete grid repeat groups over ``seed`` by ``reduce``, lowest aggregate winning."""
+    by_number = {trial.number: trial for trial in trials}
+    ranked_groups = _ranked_groups(trials, groups, reduce)
     best = min(ranked_groups, key=lambda group: (group.aggregate, group.numbers[0]))
     ranked = [by_number[number] for members in groups for number in members]
     return _assess_population(
@@ -723,33 +766,12 @@ def _assess_groups(
         ranked,
         by_number[best.representative],
         provenance={trial.number: log_regex_provenance() for trial in ranked},
-        revisions={},
+        read_revision=lambda _: "unreadable",
         revision_sources={},
         axis=RepeatAxis(key="seed", values=(0, 1, 2), reduce=reduce, slot_size=None),
         groups=ranked_groups,
         incomplete_group=incomplete,
-        untried_cells=untried_cells,
     )
-
-
-def _noise_gaps(
-    trials: list[optuna.trial.FrozenTrial], groups: list[list[int]]
-) -> dict[int, tuple[float, float]]:
-    """Return what selection hands the tie line: each group within noise's gap and threshold."""
-    by_number = {trial.number: trial for trial in trials}
-    ranked = [
-        ranked_group(
-            [(number, float(by_number[number].value or 0.0)) for number in members],
-            {"x": by_number[members[0]].params["x"]},
-            "mean",
-        )
-        for members in groups
-    ]
-    best = min(ranked, key=lambda group: (group.aggregate, group.numbers[0]))
-    return {
-        comparison["trial_number"]: (comparison["gap"], comparison["threshold"])
-        for comparison in tie_group_comparisons(best, ranked)
-    }
 
 
 def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
@@ -780,13 +802,18 @@ def test_repeats_tie_pools_the_spread_of_every_ranked_group() -> None:
         "pooled_sd": pytest.approx(math.sqrt(0.015)),
         "df": 3,
     }
-    gaps = _noise_gaps(trials, groups)
-    assert gaps == {3: (pytest.approx(0.1), pytest.approx(3.182446 * math.sqrt(0.015)))}
+    ranked = _ranked_groups(trials, groups)
+    (comparison,) = tie_group_comparisons(ranked[0], ranked)
+    assert (comparison["trial_number"], comparison["gap"], comparison["threshold"]) == (
+        3,
+        pytest.approx(0.1),
+        pytest.approx(3.182446 * math.sqrt(0.015)),
+    )
     assert _validate_confound_block(block, winner_trial=1) == block
-    (line,) = _describe_flagged(block, winner_trial=1, noise_gaps=gaps)
+    (line,) = _describe_flagged(block, winner_trial=1, groups=ranked)
     assert line == (
         "tie: 1 group is within noise of the winner, threshold 0.389768 (sd 0.122474 pooled "
-        "over 3 groups, df 3): group 3 at gap 0.1"
+        "over 3 configurations, df 3): group 3 at gap 0.1"
     )
     assert _confound_summary(
         block, winner_trial=1, extractor_kind="json_envelope", persistent=True
@@ -820,7 +847,9 @@ def test_pooled_band_holds_a_quiet_pair_the_per_pair_rule_called_clear() -> None
 
     assert block["checks"]["tie"]["detail"]["within_noise"] == [3]
     assert block["checks"]["tie"]["detail"]["pooled_sd"] == pytest.approx(math.sqrt(0.08 / 3))
-    assert _noise_gaps(trials, groups)[3][1] == pytest.approx(0.519691, abs=1e-6)
+    ranked = _ranked_groups(trials, groups)
+    (comparison,) = tie_group_comparisons(ranked[0], ranked)
+    assert comparison["threshold"] == pytest.approx(0.519691, abs=1e-6)
 
 
 def test_repeats_exact_group_tie_is_within_noise_and_clear_groups_are_ok() -> None:
@@ -838,8 +867,8 @@ def test_repeats_exact_group_tie_is_within_noise_and_clear_groups_are_ok() -> No
         "pooled_sd": 0.0,
         "df": 2,
     }
-    (line,) = _describe_flagged(tied, winner_trial=1, noise_gaps=_noise_gaps(trials, groups))
-    assert line.endswith("(sd 0 pooled over 2 groups, df 2): group 3 at gap 0")
+    (line,) = _describe_flagged(tied, winner_trial=1, groups=_ranked_groups(trials, groups))
+    assert line.endswith("(sd 0 pooled over 2 configurations, df 2): group 3 at gap 0")
 
     clear = _trials(
         (_COMPLETE, 0.50, 1, 0),
@@ -857,6 +886,23 @@ def test_repeats_exact_group_tie_is_within_noise_and_clear_groups_are_ok() -> No
             "df": 2,
         },
     }
+
+
+def test_repeats_tie_warning_counts_slot_groups_of_one_configuration_once() -> None:
+    """Two seeded-random slots that drew the same params are one configuration in the band."""
+    trials = _trials(
+        (_COMPLETE, 0.50, 1, 0),
+        (_COMPLETE, 0.52, 1, 1),
+        (_COMPLETE, 0.51, 2, 0),
+        (_COMPLETE, 0.53, 2, 1),
+        (_COMPLETE, 0.50, 1, 0),
+        (_COMPLETE, 0.52, 1, 1),
+    )
+    groups = [[0, 1], [2, 3], [4, 5]]
+    block = _assess_groups(trials, groups)
+    assert block["checks"]["tie"]["detail"]["df"] == 2
+    (line,) = _describe_flagged(block, winner_trial=1, groups=_ranked_groups(trials, groups))
+    assert line.endswith("(sd 0.0141421 pooled over 2 configurations, df 2): group 3 at gap 0.01")
 
 
 def test_repeats_median_reducer_flags_only_an_exact_tie_and_judges_no_noise() -> None:
@@ -928,7 +974,7 @@ def test_repeats_single_group_leaves_tie_unchecked() -> None:
 
     assert block["checks"]["tie"] == {
         "verdict": "n/a",
-        "reason": "only one repeat group was ranked",
+        "reason": "only one configuration was ranked",
     }
     assert _validate_confound_block(block, winner_trial=1) == block
     assert _confound_summary(
@@ -958,7 +1004,7 @@ def test_survivorship_counts_repeat_groups_as_configurations() -> None:
 
     assert block["checks"]["survivorship"] == {
         "verdict": "heterogeneous",
-        "detail": {"ranked": 1, "infeasible": 1, "failed": 1, "untried": 0, "failed_trials": [3]},
+        "detail": {"ranked": 1, "infeasible": 1, "failed": 1, "failed_trials": [3]},
     }
     assert _validate_confound_block(block, winner_trial=1) == block
 
@@ -976,7 +1022,7 @@ def test_survivorship_leaves_out_the_failed_attempts_of_a_fixed_configuration_on
 
     assert _assess(trials, trials[2:])["checks"]["survivorship"] == {
         "verdict": "ok",
-        "detail": {"ranked": 1, "infeasible": 0, "failed": 0, "untried": 0, "failed_trials": []},
+        "detail": {"ranked": 1, "infeasible": 0, "failed": 0, "failed_trials": []},
     }
 
 
@@ -1011,7 +1057,6 @@ def test_survivorship_discounts_a_failure_only_when_its_retry_chain_completed() 
             "ranked": 1,
             "infeasible": 0,
             "failed": 2,
-            "untried": 0,
             "failed_trials": [2, 4],
         },
     }
@@ -1050,15 +1095,17 @@ def test_assessed_block_survives_yaml_and_validation_unchanged() -> None:
 
 
 def _mutated(
-    path: tuple[Any, ...], value: Any, block: dict[str, Any] | None = None
-) -> dict[str, Any]:
+    path: tuple[str, ...], value: object, block: ConfoundBlock | None = None
+) -> Mapping[str, object]:
     """Return a valid block with the value at ``path`` replaced, or deleted for ``...``."""
     if block is None:
         trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.4, 2))
         block = _assess(trials, trials)
-    target = block
+    target: object = block
     for key in path[:-1]:
+        assert isinstance(target, dict)
         target = target[key]
+    assert isinstance(target, dict)
     if value is ...:
         del target[path[-1]]
     else:
@@ -1087,7 +1134,7 @@ def _mutated(
         pytest.param(("checks", "survivorship", "detail"), ..., id="checked-without-detail"),
         pytest.param(("checks", "survivorship", "detail", "failed"), -1, id="negative-count"),
         pytest.param(("checks", "survivorship", "detail", "failed"), True, id="bool-count"),
-        pytest.param(("checks", "survivorship", "detail", "untried"), ..., id="missing-untried"),
+        pytest.param(("checks", "survivorship", "detail", "untried"), 0, id="untried-count"),
         pytest.param(
             ("checks", "survivorship", "detail", "incomplete_group"), 0, id="old-count-field"
         ),
@@ -1117,19 +1164,19 @@ def _mutated(
         ),
     ],
 )
-def test_validator_rejects_malformed_blocks(path: tuple[Any, ...], value: Any) -> None:
+def test_validator_rejects_malformed_blocks(path: tuple[str, ...], value: object) -> None:
     with pytest.raises(ValueError, match="confound"):
         # Trial 1, at 0.4, won the default block.
         _validate_confound_block(_mutated(path, value), winner_trial=1)
 
 
-def _all_checked() -> dict[str, Any]:
+def _all_checked() -> ConfoundBlock:
     """Assess two ranked trials that tie on distinct params beside one failure."""
     trials = _trials((_COMPLETE, 0.5, 1), (_COMPLETE, 0.5, 2), (_FAIL, None, 3))
     return _assess(trials, trials[:2], provenance={0: _envelope(), 1: _envelope()})
 
 
-def _evaluation(verdict: str, *groups: tuple[int, list[int]]) -> dict[str, Any]:
+def _evaluation(verdict: str, *groups: tuple[int, list[int]]) -> dict[str, object]:
     values = [{"value": value, "trials": trials} for value, trials in groups]
     return {"verdict": verdict, "detail": {"axis": "step", "values": values}}
 
@@ -1203,12 +1250,11 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
             "ranked": 2,
             "infeasible": 0,
             "failed": 1,
-            "untried": 0,
             "failed_trials": [2],
         },
         "tie": {
             "verdict": "heterogeneous",
-            "remedy": _noise_remedy(),
+            "remedy": _NOISE_REMEDY,
             "tied_trials": 1,
             "within_noise": None,
             "pooled_sd": None,
@@ -1218,7 +1264,7 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
             "verdict": "ok",
             "remedy": None,
             "generations": 1,
-            "commits": 0,
+            "trees": 0,
             "dirty": 0,
             "unknown": 1,
         },
@@ -1226,29 +1272,24 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
     rendered = json.dumps(summary)
     assert "/abs/ckpt.pt" not in rendered
     assert summary["evaluation_point"]["axis"] == "tokens"
-    # The tie remedy asks for coverage, never for seeds.
-    assert _noise_remedy().endswith("compare more distinct values around them.")
-    assert "repeats" not in _noise_remedy()
 
 
 @pytest.mark.parametrize(
-    ("failed", "untried", "persistent", "dependents", "remedy"),
+    ("failed", "persistent", "dependents", "remedy"),
     [
-        (0, 0, True, ("child",), None),
-        (0, 2, True, (), "Raise the phase's n_trials and rerun to run its untried cells."),
+        (0, True, ("child",), None),
         (
-            0,
-            2,
+            1,
             True,
             ("child",),
-            "Raise the phase's n_trials and rerun to run its untried cells. "
-            "Dependent studies keep their trials if their inherited values still match. "
-            "If those values change, the run keeps the top-up and names the phase that "
-            "needs a new study.",
+            "Fix the failure, then raise the phase's n_trials and rerun: a grid or fixed "
+            "configuration retries its failed cells, and another sampler draws new "
+            "configurations. Dependent studies keep their trials if their inherited values "
+            "still match. If those values change, the run keeps the top-up and names the phase "
+            "that needs a new study.",
         ),
         (
             1,
-            0,
             False,
             ("child",),
             "Fix the failure and rerun; storage: null keeps no completed trials between runs.",
@@ -1256,17 +1297,16 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
     ],
 )
 def test_survivorship_remedy_follows_the_configurations_left_and_the_storage(
-    failed: int, untried: int, persistent: bool, dependents: tuple[str, ...], remedy: str | None
+    failed: int, persistent: bool, dependents: tuple[str, ...], remedy: str | None
 ) -> None:
-    """The remedy accounts for missing results, storage, and the phase's dependents."""
+    """The remedy accounts for failed configurations, storage, and the phase's dependents."""
     block = single_trial_confound(0)
     block["checks"]["survivorship"] = {
-        "verdict": "heterogeneous" if failed or untried else "ok",
+        "verdict": "heterogeneous" if failed else "ok",
         "detail": {
             "ranked": 1,
             "infeasible": 0,
             "failed": failed,
-            "untried": untried,
             "failed_trials": [3] if failed else [],
         },
     }
@@ -1367,7 +1407,7 @@ def test_summary_reports_unchecked_counts_as_null() -> None:
 
 
 def test_validator_rejects_an_absent_block() -> None:
-    with pytest.raises(ValueError, match="confound block is missing"):
+    with pytest.raises(ValueError, match="confound block is not a JSON object"):
         _validate_confound_block(None, winner_trial=0)
 
 
@@ -1404,7 +1444,7 @@ def test_confound_block_never_moves_a_downstream_fingerprint() -> None:
     assert len(fingerprints) == 1
 
 
-def _candidate_attrs(number: int, provenance: dict[str, Any]) -> dict[str, Any]:
+def _candidate_attrs(number: int, provenance: JsonObject) -> JsonObject:
     """Return the user attrs a selection candidate carries."""
     return {
         GENERATION_ID_ATTR: "generation-test",
@@ -1470,7 +1510,7 @@ def test_selection_records_the_block_and_logs_each_flagged_check(
     assert warnings[0] == (
         "[p] evaluation_point: the winner, trial 0, was measured at step 1000; 1 ranked trial "
         "fell more than 1% short of the furthest, 1000: trial 1 at 400; survivorship: 2 of 4 "
-        "configurations have no result (trial 2 x=5 failed, trial 3 x=6 failed)"
+        "configurations have no result (trial 2 x=5 failed; trial 3 x=6 failed)"
     )
 
 

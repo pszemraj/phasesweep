@@ -72,10 +72,6 @@ def _libproc() -> ctypes.CDLL | None:
 def read_process_info(pid: int) -> ProcessInfo | None:
     """Read the kernel's microsecond start time and group in one snapshot.
 
-    ``PROC_PIDTBSDINFO`` supplies the same start timeval as ``kinfo_proc``
-    through the smaller public libproc ABI. Partial or unreadable records
-    never supply an identity that could authorize a signal.
-
     :param int pid: Positive process identifier to inspect.
     :return ProcessInfo | None: Complete process information, or unknown.
     """

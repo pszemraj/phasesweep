@@ -37,8 +37,12 @@ def test_a_failure_the_engine_never_reported_is_a_preflight_failure() -> None:
         failure_stage="execution",
     )
 
-    assert mcp_runner._terminal_error(None, error) == (error, "preflight")
-    assert mcp_runner._terminal_error(reported, RuntimeError("other")) == (error, "execution")
+    assert mcp_runner._terminal_error(None, error) == (error, "preflight", None)
+    assert mcp_runner._terminal_error(reported, RuntimeError("other")) == (
+        error,
+        "execution",
+        reported.cleanup_error,
+    )
 
 
 @pytest.mark.integration

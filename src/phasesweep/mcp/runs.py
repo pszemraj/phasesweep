@@ -12,28 +12,38 @@ import os
 import stat
 import time
 from collections.abc import Iterator, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import MISSING, asdict, dataclass, fields
 from datetime import datetime
 from pathlib import Path
 from typing import IO, Annotated, Literal, NotRequired, TypeAlias, TypeGuard
 from uuid import UUID, uuid4
 
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import Field, StrictBool, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from phasesweep.config.common import SAFE_NAME_PATTERN, is_sha256_hex
+from phasesweep.config.io import load_experiment_snapshot
+from phasesweep.config.models import Experiment
+from phasesweep.formats import CLEANUP_UNCERTAINTY_SCHEMA_VERSION, MCP_STATE_FORMAT_VERSION
 from phasesweep.runtime.files import (
     UnsafePrivatePathError,
     absolute_path,
     ensure_private_dir,
+    entry_exists,
     open_directory_fd,
     open_lock_file,
     private_atomic_create_text,
     private_atomic_write_text,
     read_private_text,
     try_lock_file,
+    unlink_durably,
     unlock_file,
-    validate_private_dir,
+)
+from phasesweep.runtime.json import (
+    RecordFormatError,
+    json_list,
+    strict_json_loads,
+    versioned_object,
 )
 from phasesweep.runtime.reaper import (
     foreign_pid_namespace_reason,
@@ -93,47 +103,45 @@ _RUN_EVIDENCE_SUFFIXES = (
     ".transition.lock",
     ".heartbeat",
 )
-#: Prefixes of the identities :meth:`RunStore.launch_inventory` gives records it cannot
-#: read: ``run:<id>`` names a run id, and ``handle:<file name>`` a handle file under
-#: ``runs/`` whose stem is no safe run id.
-_UNREADABLE_RUN = "run:"
-_UNREADABLE_HANDLE_FILE = "handle:"
+# Every record of a run is a file named after it, and a filename holds at most 255 bytes.
+_MAX_RUN_ID_LENGTH = 255 - max(len(suffix) for suffix in (".json", *_RUN_EVIDENCE_SUFFIXES))
+
+
+def _is_run_id(value: str) -> bool:
+    """Return whether ``value`` can name a run: safe characters, short enough for its records.
+
+    :param str value: Candidate run id, from an agent or a filename.
+    :return bool: Whether every record of a run with that id fits in one filename.
+    """
+    return len(value) <= _MAX_RUN_ID_LENGTH and SAFE_NAME_PATTERN.fullmatch(value) is not None
+
+
 #: The operator's step for a state directory in another format, which nothing migrates.
 FRESH_STATE_DIR_STEP = "Point the catalog's `state_dir` at a new directory."
-MCP_STATE_FORMAT_VERSION = 16
-CLEANUP_UNCERTAINTY_SCHEMA_VERSION = 1
 _STATE_FORMAT_MARKER_NAME = ".phasesweep-format.json"
 _STATE_FORMAT_MARKER_PAYLOAD = {"schema_version": MCP_STATE_FORMAT_VERSION}
 
 
-def decode_unreadable_record(identity: str) -> tuple[str | None, str]:
-    """Decode an unreadable-record identity from :meth:`RunStore.launch_inventory`.
+@dataclass(frozen=True)
+class UnreadableRecord:
+    """A persisted run record :meth:`RunStore.launch_inventory` cannot read."""
 
-    :param str identity: ``run:<id>`` or ``handle:<file name under runs/>``.
-    :return tuple[str | None, str]: The run id it names, or ``None`` for a handle file, and
-        how the operator finds it: the run id, or ``runs/<file name>``.
-    """
-    if identity.startswith(_UNREADABLE_RUN):
-        run_id = identity.removeprefix(_UNREADABLE_RUN)
-        return run_id, run_id
-    return None, f"runs/{identity.removeprefix(_UNREADABLE_HANDLE_FILE)}"
+    run_id: str | None
+    """The run the record belongs to, or ``None`` for a handle file whose stem is no run id."""
+    label: str
+    """How the operator finds it: the run id, or ``runs/<file name>``."""
 
 
 class UnsupportedStateFormatError(ValueError):
     """An MCP state directory uses an unsupported format and requires a fresh state directory."""
 
+    def __init__(self, state_dir: Path, detail: str) -> None:
+        """Name the state directory and what its format check found.
 
-def _strict_unlink(path: Path) -> None:
-    """Unlink one private file and durably record its removal.
-
-    :param Path path: File to unlink.
-    """
-    directory_fd = open_directory_fd(path.parent, create=False, private_final=True)
-    try:
-        os.unlink(path.name, dir_fd=directory_fd)
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
+        :param Path state_dir: The MCP state directory.
+        :param str detail: What is wrong with its format.
+        """
+        super().__init__(f"MCP state directory {state_dir}: {detail}.")
 
 
 def _read_json_object(path: Path) -> dict[str, object] | None:
@@ -229,7 +237,8 @@ class CleanupRecovery(TypedDict):
 
     run_id: str
     config_sha256: str
-    cleanup_confirmed: Literal[True]
+    # Only JSON true: Literal[True] would also accept 1 and 1.0, which equal True.
+    cleanup_confirmed: Annotated[StrictBool, Field(gt=False)]
     reaped_attempt_ids: list[Annotated[str, Field(min_length=1)]]
     reaped_attempt_locations: dict[Annotated[str, Field(min_length=1)], RecoveredAttemptLocation]
 
@@ -266,10 +275,11 @@ class RunHandle:
     run_id: str
     experiment_id: str
     config_sha256: str
-    # Absolute directory of the cataloged config file. The run's config
-    # snapshot lives in the state directory, so its relative paths resolve
-    # against this recorded directory, never the snapshot's own location.
-    config_dir: str
+    # Absolute path of the cataloged config file. The run's config snapshot
+    # lives in the state directory, so its relative paths resolve against this
+    # file's directory, never the snapshot's own location, and the recorded
+    # trainer code revision leaves this file out.
+    config_path: str
     pid: int | None
     pgid: int | None
     # Native process start time; None only before spawn.
@@ -295,12 +305,17 @@ class RunHandle:
         )
 
 
+_RUN_HANDLE_KEYS = frozenset(item.name for item in fields(RunHandle))
+_RUN_HANDLE_REQUIRED_KEYS = frozenset(
+    item.name for item in fields(RunHandle) if item.default is MISSING
+)
+
+
 @dataclass
 class PreparedRun:
     """Owned pre-spawn launch preparation and its inherited kernel lease."""
 
     handle: RunHandle
-    config_snapshot_path: Path
     lease: IO[str]
 
     @property
@@ -316,39 +331,54 @@ class PreparedRun:
 class RunStore:
     """Filesystem store for run handles, logs, and status files under a state dir."""
 
-    def __init__(self, state_dir: Path) -> None:
-        """Create the run-handle store under ``state_dir``.
+    def __init__(self, state_dir: Path, *, existing: bool = False) -> None:
+        """Bind the store to ``state_dir``, creating and marking a fresh layout unless ``existing``.
 
-        :param Path state_dir: Root directory for runs, logs, config snapshots, and launch lock.
+        :param Path state_dir: Root directory for runs, logs, config snapshots and the launch lock.
+        :param bool existing: Open a recorded layout without creating paths or changing modes.
+        :raises UnsupportedStateFormatError: The marker names another format, or durable run
+            data has no marker.
+        :raises UnsafePrivatePathError: A layout directory or the marker is unsafe, unreadable
+            or malformed, or the marker exists and a layout directory is missing.
+        :raises ValueError: ``existing`` is set and ``state_dir`` is not an MCP state directory.
         """
-        self._set_paths(state_dir)
-        needs_marker = self._inspect_format_boundary()
-        ensure_private_dir(state_dir)
-        ensure_private_dir(self._runs_dir)
-        ensure_private_dir(self._logs_dir)
-        if needs_marker:
-            self._create_format_marker()
+        self._runs_dir = state_dir / "runs"
+        self._logs_dir = state_dir / "logs"
+        self._launch_lock_path = state_dir / ".launch.lock"
+        self._format_marker_path = state_dir / _STATE_FORMAT_MARKER_NAME
+        if existing:
+            self._require_existing_layout(state_dir)
+            return
+        fresh = True
+        if entry_exists(state_dir):
+            ensure_private_dir(state_dir, create=False)
+            fresh = not entry_exists(self._format_marker_path)
+            if not fresh:
+                self._require_current_marker()
+            elif self._has_durable_state_evidence():
+                raise UnsupportedStateFormatError(
+                    state_dir, "durable run data has no format marker"
+                )
+        for directory in (state_dir, self._runs_dir, self._logs_dir):
+            ensure_private_dir(directory)
+        if fresh:
+            try:
+                private_atomic_create_text(
+                    self._format_marker_path, json.dumps(_STATE_FORMAT_MARKER_PAYLOAD) + "\n"
+                )
+            except FileExistsError:
+                # A concurrent initializer won the create.
+                self._require_current_marker()
 
-    @classmethod
-    def open_existing(cls, state_dir: Path) -> RunStore:
-        """Open an existing run store without creating paths or changing permissions.
+    def _require_existing_layout(self, state_dir: Path) -> None:
+        """Require a recorded, marked, private store layout at ``state_dir``.
 
-        The marker distinguishes state damage from an unsupported format. Without a marker,
-        run handles identify unmarked state; otherwise the path is an unrelated directory.
-        Unwalkable ancestors refuse opening.
-
-        :param Path state_dir: Existing MCP state directory containing ``runs/``
-            and ``logs/`` subdirectories.
-        :return RunStore: Store bound to the recognized existing layout.
-        :raises UnsupportedStateFormatError: The marker names another format,
-            or run handles exist without a marker.
-        :raises UnsafePrivatePathError: The marker is present but it, or a
-            directory of the layout, is missing, unreadable, malformed, shared,
-            symlinked, or not a real directory.
-        :raises ValueError: If ``state_dir`` is not an MCP run-store layout.
+        :param Path state_dir: Candidate MCP state directory.
+        :raises UnsupportedStateFormatError: The marker names another format, or durable run
+            data has no marker.
+        :raises UnsafePrivatePathError: The marker exists and the layout is damaged.
+        :raises ValueError: ``state_dir`` is not an MCP state directory.
         """
-        store = cls.__new__(cls)
-        store._set_paths(state_dir)
         parent = absolute_path(state_dir).parent
         if parent != parent.parent:
             try:
@@ -359,192 +389,84 @@ class RunStore:
                     f"through real directories: {exc}"
                 ) from None
         try:
-            os.lstat(store._format_marker_path)
+            os.lstat(self._format_marker_path)
         except (FileNotFoundError, NotADirectoryError):
-            if store._has_run_handles():
-                raise store._format_refusal("durable run data has no format marker") from None
+            if self._has_durable_state_evidence():
+                raise UnsupportedStateFormatError(
+                    state_dir, "durable run data has no format marker"
+                ) from None
             # A missing state directory already says its subdirectories are missing.
-            layout = (store._runs_dir, store._logs_dir) if state_dir.is_dir() else (state_dir,)
+            layout = (self._runs_dir, self._logs_dir) if state_dir.is_dir() else (state_dir,)
             missing = [str(path) for path in layout if not path.is_dir()]
             detail = (
                 "expected directories are missing: " + ", ".join(missing)
                 if missing
-                else f"it has no format marker and no run handles under {store._runs_dir}"
+                else f"it has no format marker and no run data under {state_dir}"
             )
             raise ValueError(f"not an existing MCP state directory; {detail}.") from None
         except OSError:
             # Marker presence is unknown until directory validation succeeds.
             pass
         missing = []
-        for path in (state_dir, store._runs_dir, store._logs_dir):
+        for path in (state_dir, self._runs_dir, self._logs_dir):
             try:
-                validate_private_dir(path)
+                ensure_private_dir(path, create=False)
             except FileNotFoundError:
                 missing.append(str(path))
         if missing:
             raise UnsafePrivatePathError(
                 f"MCP state directory {state_dir} has its format marker but is missing "
-                f"{', '.join(missing)}. Restore the state directory before retrying recovery."
+                f"{', '.join(missing)}.",
+                remediation="restore the state directory from a backup",
             )
-        store._require_current_marker_for_recovery()
-        return store
+        self._require_current_marker()
 
-    def _has_run_handles(self) -> bool:
-        """Return whether ``runs/`` holds any run handle, without validating it.
+    def _require_current_marker(self) -> None:
+        """Require the exact current format marker.
 
-        :return bool: Whether a ``*.json`` handle entry is present.
-        """
-        try:
-            with os.scandir(self._runs_dir) as entries:
-                return any(entry.name.endswith(".json") for entry in entries)
-        except OSError:
-            return False
-
-    def _require_current_marker_for_recovery(self) -> None:
-        """Require the supported format marker; report unreadable or malformed markers as damage.
-
-        :raises UnsupportedStateFormatError: The marker names another format.
-        :raises UnsafePrivatePathError: The marker is unreadable, unsafe, or malformed.
+        :raises UnsupportedStateFormatError: The marker declares another format.
+        :raises UnsafePrivatePathError: The marker is unreadable, unsafe or malformed.
         """
         marker = self._format_marker_path
         try:
             raw = read_private_text(marker)
         except (OSError, UnicodeError) as exc:
             raise UnsafePrivatePathError(
-                f"MCP state directory {marker.parent} format marker {marker} cannot be "
-                f"read: {exc}. Restore it and access to it before retrying recovery."
+                f"MCP state format marker {marker} cannot be read: {exc}.",
+                remediation="restore the marker and this account's access to it",
             ) from exc
         try:
-            payload = json.loads(raw)
+            payload = versioned_object(
+                strict_json_loads(raw), record="format marker", version=MCP_STATE_FORMAT_VERSION
+            )
+        except RecordFormatError as exc:
+            raise UnsupportedStateFormatError(marker.parent, str(exc)) from exc
         except ValueError:
             payload = None
-        keys = set(payload) if isinstance(payload, dict) else set()
-        version = payload.get("schema_version") if isinstance(payload, dict) else None
-        if type(version) is int and version != MCP_STATE_FORMAT_VERSION:
-            raise self._marker_version_refusal(version)
-        if type(version) is not int or keys != {"schema_version"}:
+        if payload != _STATE_FORMAT_MARKER_PAYLOAD:
             raise UnsafePrivatePathError(
-                f"MCP state directory {marker.parent} format marker {marker} is malformed. "
-                "Restore it before retrying recovery."
+                f"MCP state format marker {marker} is malformed.",
+                remediation="restore the marker from a backup of the state directory",
             )
 
-    def _set_paths(self, state_dir: Path) -> None:
-        """Bind store paths without touching the filesystem.
-
-        :param Path state_dir: Root directory for the MCP run store.
-        """
-        self._runs_dir = state_dir / "runs"
-        self._logs_dir = state_dir / "logs"
-        self._launch_lock_path = state_dir / ".launch.lock"
-        self._format_marker_path = state_dir / _STATE_FORMAT_MARKER_NAME
-
-    def _inspect_format_boundary(self) -> bool:
-        """Inspect an existing namespace before initialization can mutate it.
-
-        A marker is written only for a namespace with no durable run-store
-        evidence. A namespace that already contains handles, logs, leases,
-        or audit records without a marker is refused as unmarked PhaseSweep state.
-
-        :return bool: Whether this fresh namespace needs its first marker.
-        :raises ValueError: The namespace contains unsupported or unmarked
-            durable state.
-        :raises UnsafePrivatePathError: An existing state path is unsafe.
-        """
-        try:
-            self._format_marker_path.parent.lstat()
-        except FileNotFoundError:
-            return True
-
-        validate_private_dir(self._format_marker_path.parent)
-        if self._path_entry_exists(self._format_marker_path):
-            self._require_supported_format_marker()
-            return False
-        if self._has_durable_state_evidence():
-            raise self._format_refusal("durable run data has no format marker")
-        return True
-
-    @staticmethod
-    def _path_entry_exists(path: Path) -> bool:
-        """Return whether a path entry exists without ignoring dangling links.
-
-        :param Path path: Entry to inspect without following it.
-        :return bool: Whether any filesystem entry is present at ``path``.
-        """
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            return False
-        return True
-
     def _has_durable_state_evidence(self) -> bool:
-        """Return whether an unmarked namespace contains run-store evidence.
+        """Return whether the layout holds an audit log or any run or log entry.
 
-        Empty run/log directories and the scaffold's root ``origin`` record remain fresh.
-        Any run/log entry, including interrupted writes or unknown records, counts as evidence.
-
-        :return bool: Whether durable unmarked run-store evidence is present.
-        :raises UnsafePrivatePathError: A present run-store directory is unsafe.
+        :return bool: Whether run-store data is present.
+        :raises UnsafePrivatePathError: A run or log directory cannot be listed.
         """
-        if self._path_entry_exists(self._format_marker_path.parent / "audit.jsonl"):
+        if entry_exists(self._format_marker_path.parent / "audit.jsonl"):
             return True
         for directory in (self._runs_dir, self._logs_dir):
-            if not self._path_entry_exists(directory):
+            if not directory.is_dir():
                 continue
-            validate_private_dir(directory)
             try:
                 with os.scandir(directory) as entries:
                     if next(entries, None) is not None:
                         return True
             except OSError as exc:
-                raise self._format_refusal("durable run data could not be inspected") from exc
+                raise UnsafePrivatePathError(f"cannot list {directory}: {exc}") from exc
         return False
-
-    def _require_supported_format_marker(self) -> None:
-        """Require the exact current private namespace marker without writing it.
-
-        :raises UnsupportedStateFormatError: The marker is unreadable, malformed, or
-            declares another format.
-        """
-        payload = _read_json_object(self._format_marker_path)
-        version = None if payload is None else payload.get("schema_version")
-        if type(version) is int and version != MCP_STATE_FORMAT_VERSION:
-            raise self._marker_version_refusal(version)
-        if payload is None or set(payload) != {"schema_version"} or type(version) is not int:
-            raise self._format_refusal("format marker is unreadable or malformed")
-
-    def _create_format_marker(self) -> None:
-        """Atomically claim the current format for a verified fresh namespace.
-
-        A concurrent fresh initializer can win the exclusive create; in that
-        case its marker is re-read and must be the exact supported record.
-        """
-        payload = json.dumps(_STATE_FORMAT_MARKER_PAYLOAD) + "\n"
-        try:
-            private_atomic_create_text(self._format_marker_path, payload)
-        except FileExistsError:
-            self._require_supported_format_marker()
-
-    def _format_refusal(self, detail: str) -> UnsupportedStateFormatError:
-        """Build the actionable refusal for unmarked or unsupported MCP state.
-
-        :param str detail: Specific format-boundary failure observed.
-        :return UnsupportedStateFormatError: Refusal naming the directory and the detail; the
-            caller adds :data:`FRESH_STATE_DIR_STEP`.
-        """
-        return UnsupportedStateFormatError(
-            f"MCP state directory {self._format_marker_path.parent}: {detail}."
-        )
-
-    def _marker_version_refusal(self, version: int) -> UnsupportedStateFormatError:
-        """Build the refusal for a well-formed marker that declares another format.
-
-        :param int version: Format the marker declares.
-        :return UnsupportedStateFormatError: Refusal naming both formats.
-        """
-        return self._format_refusal(
-            f"format marker declares format {version}; "
-            f"this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}"
-        )
 
     @contextlib.contextmanager
     def launch_lock(self) -> Iterator[bool]:
@@ -563,12 +485,9 @@ class RunStore:
 
     @contextlib.contextmanager
     def transition_lock(self, handle: RunHandle | str) -> Iterator[None]:
-        """Serialize cancellation markers with confirmed recovery for one run.
+        """Serialize cancellation markers with confirmed recovery for one run, across processes.
 
-        The lock is shared across MCP servers and the operator CLI. Cancellation
-        holds it only while rereading state and writing its marker; recovery
-        holds it until cleanup evidence, terminal results, and marker removal
-        have all been persisted. Only writers take it: deriving state never does.
+        Only writers take it; deriving state never does.
 
         :param RunHandle | str handle: Run or run id whose cleanup transition is protected.
         :return Iterator[None]: Context manager holding the lock until exit.
@@ -583,7 +502,8 @@ class RunStore:
         finally:
             unlock_file(lock_handle)
 
-    def new_run_id(self, experiment_id: str) -> str:
+    @staticmethod
+    def new_run_id(experiment_id: str) -> str:
         """Mint a fresh, collision-resistant run id prefixed with the experiment id.
 
         :param str experiment_id: Catalog id to include in the run id prefix.
@@ -614,6 +534,23 @@ class RunStore:
         :return Path: Config snapshot YAML path in the store's log directory.
         """
         return self._logs_dir / f"{run_id}.config.yaml"
+
+    def load_config_snapshot(self, handle: RunHandle) -> Experiment:
+        """Load the run's config snapshot, verified against the digest its handle records.
+
+        Relative paths in the snapshot resolve against the cataloged config's directory.
+
+        :param RunHandle handle: Run whose snapshot and digest are read.
+        :raises OSError: If the snapshot cannot be read.
+        :raises ValueError: If the snapshot is not a valid experiment or its digest differs.
+        :return Experiment: Parsed experiment from the verified snapshot bytes.
+        """
+        return load_experiment_snapshot(
+            self.config_snapshot_path(handle.run_id),
+            handle.config_sha256,
+            source=f"run snapshot {handle.run_id}",
+            config_dir=Path(handle.config_path).parent,
+        )
 
     def cleanup_uncertain_path(self, run_id: str) -> Path:
         """Return the operator-only unconfirmed-cleanup marker path.
@@ -672,31 +609,24 @@ class RunStore:
             created.append(snapshot_path)
             self.create(handle)
             created.append(self._runs_dir / f"{handle.run_id}.json")
-            return PreparedRun(handle=handle, config_snapshot_path=snapshot_path, lease=lease)
+            return PreparedRun(handle=handle, lease=lease)
         except BaseException as exc:
             if lease is not None:
                 lease.close()
             cleanup_failed = False
             for path in reversed([path for path in created if path != lease_path]):
                 try:
-                    _strict_unlink(path)
-                except FileNotFoundError:
-                    pass
+                    unlink_durably(path, require_private_dir=True)
                 except OSError:
                     cleanup_failed = True
                     log.exception("failed to roll back pre-spawn artifact %s", path)
             unpublished_survivor = not isinstance(exc, FileExistsError) and any(
-                path.exists() or path.is_symlink()
-                for path in (
-                    snapshot_path,
-                    self._runs_dir / f"{handle.run_id}.json",
-                )
+                entry_exists(path)
+                for path in (snapshot_path, self._runs_dir / f"{handle.run_id}.json")
             )
             if lease_path in created and not cleanup_failed and not unpublished_survivor:
                 try:
-                    _strict_unlink(lease_path)
-                except FileNotFoundError:
-                    pass
+                    unlink_durably(lease_path, require_private_dir=True)
                 except OSError:
                     log.exception("failed to roll back pre-spawn artifact %s", lease_path)
             raise
@@ -728,9 +658,7 @@ class RunStore:
         :param str run_id: Run whose durable spawned identity supersedes the lease.
         """
         try:
-            _strict_unlink(self.launch_lease_path(run_id))
-        except FileNotFoundError:
-            pass
+            unlink_durably(self.launch_lease_path(run_id), require_private_dir=True)
         except OSError:
             log.warning(
                 "could not remove completed launch lease for run %s",
@@ -762,7 +690,7 @@ class RunStore:
             "run_id",
             "experiment_id",
             "config_sha256",
-            "config_dir",
+            "config_path",
             "started_at",
             "allow_cancel",
             "visible_params_at_launch",
@@ -786,7 +714,7 @@ class RunStore:
         :param str run_id: Agent-supplied run id to look up.
         :return RunHandle | None: Persisted handle when present and well-shaped, otherwise ``None``.
         """
-        if not SAFE_NAME_PATTERN.fullmatch(run_id):
+        if not _is_run_id(run_id):
             return None
         path = self._runs_dir / f"{run_id}.json"
         if not path.is_file():
@@ -799,62 +727,40 @@ class RunStore:
         :param str run_id: Looked-up run id with no readable handle.
         :return bool: Whether a handle entry or sibling launch evidence exists.
         """
-        if not SAFE_NAME_PATTERN.fullmatch(run_id):
+        if not _is_run_id(run_id):
             return False
         paths = (
             self._runs_dir / f"{run_id}.json",
             *(self._logs_dir / f"{run_id}{suffix}" for suffix in _RUN_EVIDENCE_SUFFIXES),
         )
-        return any(self._path_entry_exists(path) for path in paths)
+        return any(entry_exists(path) for path in paths)
 
-    def _scan_handles(self) -> tuple[list[RunHandle], set[str]]:
-        """Load persisted handles and identify malformed handle records.
+    def launch_inventory(self) -> tuple[list[RunHandle], set[UnreadableRecord]]:
+        """Load every readable handle and name the records no handle accounts for.
 
-        :return tuple: Readable handles and stable identities for malformed
-            handle files. Orphaned sibling evidence is outside
-            this scan and is added only by :meth:`launch_inventory`.
+        A launch holds :meth:`launch_lock` across this scan and its spawn.
+
+        :return tuple[list[RunHandle], set[UnreadableRecord]]: Readable handles, and the
+            malformed handles and orphaned log evidence.
         """
         handles: list[RunHandle] = []
-        unreadable: set[str] = set()
+        unreadable: set[UnreadableRecord] = set()
         for path in self._runs_dir.glob("*.json"):
             handle = self._load_handle(path, expected_run_id=path.stem)
-            if handle is None:
-                unreadable.add(
-                    f"{_UNREADABLE_RUN}{path.stem}"
-                    if SAFE_NAME_PATTERN.fullmatch(path.stem)
-                    else f"{_UNREADABLE_HANDLE_FILE}{path.name}"
-                )
-                continue
-            handles.append(handle)
-        return handles, unreadable
-
-    def list_handles(self) -> list[RunHandle]:
-        """Load every persisted handle, skipping any that are malformed or partial.
-
-        :return list[RunHandle]: Successfully decoded run handles.
-        """
-        handles, _unreadable = self._scan_handles()
-        return handles
-
-    def launch_inventory(self) -> tuple[list[RunHandle], set[str]]:
-        """Load handles and identify unreadable records that reserve launch capacity.
-
-        Read tools skip malformed handles; launch cannot assume those records are terminal.
-        The caller must hold :meth:`launch_lock` across this scan and spawn.
-
-        :return tuple[list[RunHandle], set[str]]: Readable handles and stable
-            identities for malformed handles or orphan evidence.
-        """
-        handles, unreadable = self._scan_handles()
+            if handle is not None:
+                handles.append(handle)
+            elif _is_run_id(path.stem):
+                unreadable.add(UnreadableRecord(path.stem, path.stem))
+            else:
+                unreadable.add(UnreadableRecord(None, f"runs/{path.name}"))
         readable_ids = {handle.run_id for handle in handles}
-
         for path in self._logs_dir.iterdir():
             for suffix in _RUN_EVIDENCE_SUFFIXES:
                 if not path.name.endswith(suffix):
                     continue
                 run_id = path.name[: -len(suffix)]
-                if SAFE_NAME_PATTERN.fullmatch(run_id) and run_id not in readable_ids:
-                    unreadable.add(f"{_UNREADABLE_RUN}{run_id}")
+                if _is_run_id(run_id) and run_id not in readable_ids:
+                    unreadable.add(UnreadableRecord(run_id, run_id))
                 break
         return handles, unreadable
 
@@ -878,7 +784,7 @@ class RunStore:
         :param str run_id: Candidate prepared run identity.
         :return IO[str] | None: Held lease when the preparation is abandoned.
         """
-        if not SAFE_NAME_PATTERN.fullmatch(run_id):
+        if not _is_run_id(run_id):
             return None
         lease_path = self.launch_lease_path(run_id)
         if not lease_path.is_file() or lease_path.is_symlink():
@@ -896,10 +802,10 @@ class RunStore:
             self.cleanup_uncertain_path(run_id),
             self.cleanup_recovery_path(run_id),
         )
-        invalid = any(path.exists() or path.is_symlink() for path in terminal_evidence)
-        if handle_path.exists() or handle_path.is_symlink():
+        invalid = any(entry_exists(path) for path in terminal_evidence)
+        if entry_exists(handle_path):
             invalid = invalid or handle is None or handle.launch_state != "launching"
-        elif self.log_path(run_id).exists() or self.log_path(run_id).is_symlink():
+        elif entry_exists(self.log_path(run_id)):
             # A log without its handle prevents a stale lease from proving abandonment.
             invalid = True
         if invalid:
@@ -915,18 +821,14 @@ class RunStore:
         :return Path | None: Preserved runner log path, including an archive from an
             interrupted recovery, or None when no log existed.
         """
-        recovered_log: Path | None = None
         with self.transition_lock(run_id):
             lease = self._claim_abandoned_launch_lease(run_id)
             if lease is None:
                 raise ValueError(f"run {run_id!r} is not a provably abandoned preparation")
             try:
-                log_path = self.log_path(run_id)
-                archive_path = log_path.with_suffix(".log.recovered")
-                if log_path.exists() or log_path.is_symlink():
-                    recovered_log = archive_path
+                log_path, recovered_log = self.orphan_log(run_id)
+                if log_path is not None and recovered_log is not None:
                     # Archive diagnostics durably before removing the reservation.
-                    # UUID-based run IDs are not reused.
                     directory_fd = open_directory_fd(
                         self._logs_dir,
                         create=False,
@@ -942,8 +844,6 @@ class RunStore:
                         os.fsync(directory_fd)
                     finally:
                         os.close(directory_fd)
-                elif archive_path.exists() or archive_path.is_symlink():
-                    recovered_log = archive_path
                 paths = (
                     self._runs_dir / f"{run_id}.json",
                     self._logs_dir / f"{run_id}.transition.lock",
@@ -952,11 +852,23 @@ class RunStore:
                     self.launch_lease_path(run_id),
                 )
                 for path in paths:
-                    with contextlib.suppress(FileNotFoundError):
-                        _strict_unlink(path)
+                    unlink_durably(path, require_private_dir=True)
             finally:
                 lease.close()
         return recovered_log
+
+    def orphan_log(self, run_id: str) -> tuple[Path | None, Path | None]:
+        """Return an abandoned preparation's runner log still to archive, and its archive.
+
+        :param str run_id: Run id of the abandoned launch preparation.
+        :return tuple[Path | None, Path | None]: The log, if present, and the archive path
+            when a log is present or an interrupted recovery already archived it.
+        """
+        log_path = self.log_path(run_id)
+        archive = log_path.with_suffix(".log.recovered")
+        if entry_exists(log_path):
+            return log_path, archive
+        return None, archive if entry_exists(archive) else None
 
     def _load_handle(self, path: Path, *, expected_run_id: str) -> RunHandle | None:
         """Load and normalize one run handle, returning ``None`` when malformed.
@@ -965,81 +877,75 @@ class RunStore:
         :param str expected_run_id: Run id implied by the filename.
         :return RunHandle | None: Normalized handle, or ``None`` when validation fails.
         """
-        if not SAFE_NAME_PATTERN.fullmatch(expected_run_id):
+        if not _is_run_id(expected_run_id):
             return None
         payload = _read_json_object(path)
-        if payload is None:
+        # The keys name every field without a default and nothing else.
+        if payload is None or not _RUN_HANDLE_REQUIRED_KEYS <= payload.keys() <= _RUN_HANDLE_KEYS:
             return None
-        try:
-            handle = RunHandle(**payload)  # type: ignore[arg-type]
-        except TypeError:
+        experiment_id, config_sha256 = payload["experiment_id"], payload["config_sha256"]
+        config_path, started_at = payload["config_path"], payload["started_at"]
+        allow_cancel = payload.get("allow_cancel", False)
+        if payload["run_id"] != expected_run_id:
             return None
-        if handle.run_id != expected_run_id:
+        if not isinstance(experiment_id, str) or not SAFE_NAME_PATTERN.fullmatch(experiment_id):
             return None
-        if not isinstance(handle.experiment_id, str) or not SAFE_NAME_PATTERN.fullmatch(
-            handle.experiment_id
+        if (
+            not is_sha256_hex(config_sha256)
+            or not isinstance(config_path, str)
+            or "\0" in config_path
+            or not Path(config_path).is_absolute()
         ):
             return None
-        if not is_sha256_hex(handle.config_sha256):
+        if type(allow_cancel) is not bool:
             return None
-        if not _valid_config_dir(handle.config_dir):
-            return None
-        if type(handle.allow_cancel) is not bool:
-            return None
-        visible_params = handle.visible_params_at_launch
-        if isinstance(visible_params, str):
-            if visible_params not in {"none", "all"}:
-                return None
-        elif isinstance(visible_params, list):
-            if not all(
-                type(key) is str and key and key == key.strip() for key in visible_params
-            ) or len(set(visible_params)) != len(visible_params):
-                return None
+        raw_visible = payload["visible_params_at_launch"]
+        visible_params: Literal["none", "all"] | list[str]
+        if raw_visible == "none" or raw_visible == "all":
+            visible_params = "none" if raw_visible == "none" else "all"
         else:
-            return None
-        if handle.launch_state not in {"launching", "spawned"}:
-            return None
-        if parse_utc_iso(handle.started_at) is None:
-            return None
-        if not _valid_optional_boot_id(handle.boot_id):
-            return None
-        if handle.pid_namespace is not None and not is_pid_namespace(handle.pid_namespace):
-            return None
-        if handle.launch_state == "launching":
-            if (
-                handle.pid is not None
-                or handle.pgid is not None
-                or handle.pid_starttime is not None
-                or handle.boot_id is not None
-                or handle.pid_namespace is not None
-            ):
+            keys = json_list(raw_visible, str)
+            if keys is None or not all(key and key == key.strip() for key in keys):
                 return None
-        else:
-            if type(handle.pid) is not int or handle.pid <= 0:
+            if len(set(keys)) != len(keys):
                 return None
-            if type(handle.pgid) is not int or handle.pgid <= 0:
-                return None
-            if type(handle.pid_starttime) is not int or handle.pid_starttime <= 0:
-                return None
-            if handle.boot_id is None or handle.pid_namespace is None:
-                return None
-        return handle
+            visible_params = keys
+        raw_state = payload.get("launch_state", "spawned")
+        if raw_state != "launching" and raw_state != "spawned":
+            return None
+        launch_state: RunLaunchState = "launching" if raw_state == "launching" else "spawned"
+        if not isinstance(started_at, str) or parse_utc_iso(started_at) is None:
+            return None
+        identity = _recorded_process_identity(payload)
+        if identity is None:
+            return None
+        # A launching handle has no process identity yet; a spawned one has all of it.
+        recorded = asdict(identity).values()
+        if launch_state == "launching" and any(value is not None for value in recorded):
+            return None
+        if launch_state == "spawned" and any(value is None for value in recorded):
+            return None
+        return RunHandle(
+            run_id=expected_run_id,
+            experiment_id=experiment_id,
+            config_sha256=config_sha256,
+            config_path=config_path,
+            pid=identity.pid,
+            pgid=identity.pgid,
+            pid_starttime=identity.pid_starttime,
+            started_at=started_at,
+            visible_params_at_launch=visible_params,
+            launch_state=launch_state,
+            allow_cancel=allow_cancel,
+            boot_id=identity.boot_id,
+            pid_namespace=identity.pid_namespace,
+        )
 
     def observe(self, handle: RunHandle, *, view: RunnerView | None = None) -> RunObservation:
         """Read and classify one run without mutating its persisted evidence.
 
-        Finalized return codes determine terminal state independently of snapshot capture.
-        A dead or unverifiable runner without terminal evidence stays running until
-        recovery reconciles its trial cleanup.
-
-        A valid uncertainty marker reserves capacity unless terminal cleanup
-        or an ended boot supersedes it. An ended boot settles processes but
-        leaves explicit uncertain trial cleanup subject to reconciliation.
-        Pending snapshots reserve capacity until finalization; only a dead
-        runner makes that pending state require operator recovery.
-
-        Only an ``unobservable`` runner's heartbeat is read, and its staleness
-        changes neither the state nor any recovery requirement.
+        A dead or unverifiable runner without terminal evidence stays running until recovery
+        reconciles its cleanup, so its capacity stays reserved.
 
         :param RunHandle handle: Run whose state and recovery facts are needed.
         :param RunnerView | None view: Runner visibility already derived for this decision.
@@ -1072,7 +978,7 @@ class RunStore:
         needs_recovery_evidence = cleanup_confirmed is False or (
             status is None and handle.launch_state == "spawned" and not runner_alive and not gone
         )
-        cleanup_recovered = needs_recovery_evidence and self._cleanup_recovered(handle)
+        cleanup_recovered = needs_recovery_evidence and self.cleanup_recovery(handle) is not None
         terminal_cleanup_uncertain = cleanup_confirmed is False and not cleanup_recovered
         cleanup_recovery = marker_reserves or terminal_cleanup_uncertain
         snapshot_recovery = (
@@ -1142,15 +1048,11 @@ class RunStore:
         :param RunHandle handle: Run handle whose cleanup is uncertain.
         :param Mapping[str, object] | None failure: Operator failure retained for readers that cannot inspect the runner.
         """
-        existing = self._read_cleanup_identity(handle)
-        candidate = handle.process_identity
-        candidate_has_identity = candidate.pid is not None or candidate.pgid is not None
-        identity = existing if existing is not None and not candidate_has_identity else candidate
         payload = {
             "schema_version": CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
             "run_id": handle.run_id,
             "config_sha256": handle.config_sha256,
-            **asdict(identity),
+            **asdict(self.cleanup_identity(handle)),
             "cleanup_confirmed": False,
             "failure": dict(failure) if failure is not None else self.cleanup_failure(handle),
         }
@@ -1165,18 +1067,15 @@ class RunStore:
         :param RunHandle handle: Run whose cleanup failure should be read.
         :return object: Recorded failure for validation by the tool layer, or None.
         """
-        if self._read_cleanup_identity(handle) is None:
-            return None
-        payload = _read_json_object(self.cleanup_uncertain_path(handle.run_id))
-        return None if payload is None else payload.get("failure")
+        marker = self._read_cleanup_marker(handle)
+        return None if marker is None else marker[1]
 
     def clear_cleanup_uncertain(self, handle: RunHandle) -> None:
         """Clear a previously persisted cleanup uncertainty marker.
 
         :param RunHandle handle: Run handle whose process group is now confirmed gone.
         """
-        with contextlib.suppress(FileNotFoundError):
-            _strict_unlink(self.cleanup_uncertain_path(handle.run_id))
+        unlink_durably(self.cleanup_uncertain_path(handle.run_id), require_private_dir=True)
 
     def cleanup_uncertain(self, handle: RunHandle) -> bool:
         """Return whether a valid cleanup uncertainty marker exists for ``handle``.
@@ -1184,23 +1083,18 @@ class RunStore:
         :param RunHandle handle: Run handle whose cleanup marker should be checked.
         :return bool: Whether a valid cleanup uncertainty marker exists.
         """
-        return self._read_cleanup_identity(handle) is not None
+        return self._read_cleanup_marker(handle) is not None
 
     def cleanup_identity(self, handle: RunHandle) -> ProcessIdentity:
-        """Return a valid cleanup marker's process identity, or the durable handle identity.
-
-        A marker may hold the only PID/PGID when the saved handle is still pre-spawn.
+        """Return the runner identity: a pre-spawn handle's cleanup marker's, else the handle's.
 
         :param RunHandle handle: Run handle whose runner identity is needed.
-        :return ProcessIdentity: Marker identity when stronger, otherwise handle identity.
+        :return ProcessIdentity: The marker's identity for a launching handle with a valid
+            marker, otherwise the handle's.
         """
-        marker_identity = self._read_cleanup_identity(handle)
-        if (
-            handle.launch_state == "launching"
-            and marker_identity is not None
-            and (marker_identity.pid is not None or marker_identity.pgid is not None)
-        ):
-            return marker_identity
+        marker = self._read_cleanup_marker(handle)
+        if handle.launch_state == "launching" and marker is not None:
+            return marker[0]
         return handle.process_identity
 
     def runner_view(self, handle: RunHandle) -> RunnerView:
@@ -1241,7 +1135,7 @@ class RunStore:
             experiment has no recorded MCP runs.
         """
         matching = [
-            handle for handle in self.list_handles() if handle.experiment_id == experiment_id
+            handle for handle in self.launch_inventory()[0] if handle.experiment_id == experiment_id
         ]
         if not matching:
             return None
@@ -1274,7 +1168,7 @@ class RunStore:
                     for attempt_id in recovered_ids
                     if generations.get(attempt_id) == handle.run_id
                 )
-        payload = self._read_cleanup_recovery(handle)
+        payload = self.cleanup_recovery(handle)
         if payload is None:
             return attempt_ids, {}
         authorized = set(payload["reaped_attempt_ids"])
@@ -1304,7 +1198,7 @@ class RunStore:
         :param RunnerView | None view: The caller's derivation of the runner,
             or ``None`` to derive it here.
         :return bool: True when PID and starttime still identify a process that has
-            not exited, by :func:`phasesweep.runtime.reaper._has_exited`, in the boot
+            not exited, by :func:`phasesweep.runtime.supervisor.has_exited`, in the boot
             and PID namespace the handle was written under, or when the runner lives
             in a PID namespace this process cannot observe. False when it is provably
             gone or absent, or observably exited.
@@ -1345,78 +1239,54 @@ class RunStore:
         payload = _read_json_object(self.status_path(handle.run_id))
         return payload if payload is not None and _valid_terminal_status(payload, handle) else None
 
-    def _cleanup_recovered(self, handle: RunHandle) -> bool:
-        """Return whether operator recovery evidence confirms cleanup for this run.
+    def cleanup_recovery(self, handle: RunHandle) -> CleanupRecovery | None:
+        """Read operator cleanup evidence bound to this run and its config digest.
 
-        :param RunHandle handle: Run handle whose recovery evidence should be checked.
-        :return bool: Whether valid recovery evidence confirms cleanup.
-        """
-        return self._read_cleanup_recovery(handle) is not None
-
-    def _read_cleanup_recovery(self, handle: RunHandle) -> CleanupRecovery | None:
-        """Read matching operator cleanup evidence for a run handle.
-
-        :param RunHandle handle: Run handle whose recovery evidence should be read.
-        :return CleanupRecovery | None: The recovery payload when the file
-            exists, parses as a JSON object, and its ``run_id``,
-            ``config_sha256``, and ``cleanup_confirmed`` fields match this
-            handle; ``None`` otherwise.
+        :param RunHandle handle: Run whose recovery evidence is read.
+        :return CleanupRecovery | None: The validated record, or ``None`` when absent or invalid.
         """
         payload = _read_json_object(self.cleanup_recovery_path(handle.run_id))
-        return payload if payload is not None and _valid_cleanup_recovery(payload, handle) else None
+        if payload is None or (payload.get("run_id"), payload.get("config_sha256")) != (
+            handle.run_id,
+            handle.config_sha256,
+        ):
+            return None
+        try:
+            return _CLEANUP_RECOVERY_ADAPTER.validate_python(payload, strict=True)
+        except ValidationError:
+            return None
 
-    def _read_cleanup_identity(
-        self,
-        handle: RunHandle,
-    ) -> ProcessIdentity | None:
-        """Read and validate this run's cleanup uncertainty marker.
+    def _read_cleanup_marker(self, handle: RunHandle) -> tuple[ProcessIdentity, object] | None:
+        """Read this run's cleanup uncertainty marker.
 
-        :param RunHandle handle: Run handle whose cleanup marker should be read.
-        :return ProcessIdentity | None: Valid marker identity, or ``None`` if unavailable.
+        :param RunHandle handle: Run whose marker is read.
+        :return tuple[ProcessIdentity, object] | None: The marker's runner identity and recorded
+            failure, or ``None`` when absent or invalid.
         """
-        payload = _read_json_object(self.cleanup_uncertain_path(handle.run_id))
-        if payload is None:
+        try:
+            payload = versioned_object(
+                _read_json_object(self.cleanup_uncertain_path(handle.run_id)),
+                record="cleanup marker",
+                version=CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
+            )
+        except ValueError:
             return None
-        if payload.get("schema_version") != CLEANUP_UNCERTAINTY_SCHEMA_VERSION:
+        if payload.get("cleanup_confirmed") is not False or (
+            payload.get("run_id"),
+            payload.get("config_sha256"),
+        ) != (handle.run_id, handle.config_sha256):
             return None
-        if payload.get("run_id") != handle.run_id:
-            return None
-        if payload.get("config_sha256") != handle.config_sha256:
-            return None
-        if payload.get("cleanup_confirmed") is not False:
-            return None
-
-        pid = payload.get("pid")
-        pgid = payload.get("pgid")
-        pid_starttime = payload.get("pid_starttime")
-        boot_id = payload.get("boot_id")
-        pid_namespace = payload.get("pid_namespace")
-        if not _valid_positive_optional_int(pid):
-            return None
-        if not _valid_positive_optional_int(pgid):
-            return None
-        if not _valid_positive_optional_int(pid_starttime):
-            return None
-        if not _valid_optional_boot_id(boot_id):
-            return None
-        if pid_namespace is not None and not is_pid_namespace(pid_namespace):
+        identity = _recorded_process_identity(payload)
+        if identity is None:
             return None
         # A PID means nothing without the namespace that numbers it.
-        if (pid is None) != (pid_namespace is None):
+        if (identity.pid is None) != (identity.pid_namespace is None):
             return None
-        if pid is None:
-            if pgid is not None or pid_starttime is not None:
+        if identity.pid is None:
+            if identity.pgid is not None or identity.pid_starttime is not None:
                 return None
-        elif pgid is None:
+        elif identity.pgid is None:
             return None
-
-        identity = ProcessIdentity(
-            pid=pid,
-            pgid=pgid,
-            pid_starttime=pid_starttime,
-            boot_id=boot_id,
-            pid_namespace=pid_namespace,
-        )
         if handle.launch_state == "spawned":
             durable_identity = asdict(handle.process_identity)
             if any(
@@ -1424,7 +1294,7 @@ class RunStore:
                 for name, value in asdict(identity).items()
             ):
                 return None
-        return identity
+        return identity, payload.get("failure")
 
 
 def _valid_terminal_status(
@@ -1461,26 +1331,32 @@ def _valid_terminal_status(
     return True
 
 
-def _valid_cleanup_recovery(
-    payload: dict[str, object], handle: RunHandle
-) -> TypeGuard[CleanupRecovery]:
-    """Validate run binding and every operator-authorized recovered trial location.
+def _recorded_process_identity(payload: Mapping[str, object]) -> ProcessIdentity | None:
+    """Read the process-identity fields a run handle or cleanup marker records.
 
-    :param dict[str, object] payload: Decoded operator cleanup recovery JSON.
-    :param RunHandle handle: Run and configuration identity that the record must name.
-    :return bool: Whether the binding and every recovered attempt location are valid.
+    Each field may be absent; which combinations a record allows is its caller's rule.
+
+    :param Mapping[str, object] payload: Decoded run handle or cleanup marker JSON.
+    :return ProcessIdentity | None: The recorded identity, or ``None`` if any field is malformed.
     """
+    pid, pgid = payload.get("pid"), payload.get("pgid")
+    pid_starttime, boot_id = payload.get("pid_starttime"), payload.get("boot_id")
+    pid_namespace = payload.get("pid_namespace")
     if not (
-        payload.get("run_id") == handle.run_id
-        and payload.get("config_sha256") == handle.config_sha256
-        and payload.get("cleanup_confirmed") is True
+        _valid_positive_optional_int(pid)
+        and _valid_positive_optional_int(pgid)
+        and _valid_positive_optional_int(pid_starttime)
+        and _valid_optional_boot_id(boot_id)
+        and (pid_namespace is None or is_pid_namespace(pid_namespace))
     ):
-        return False
-    try:
-        _CLEANUP_RECOVERY_ADAPTER.validate_python(payload, strict=True)
-    except ValidationError:
-        return False
-    return True
+        return None
+    return ProcessIdentity(
+        pid=pid,
+        pgid=pgid,
+        pid_starttime=pid_starttime,
+        boot_id=boot_id,
+        pid_namespace=pid_namespace,
+    )
 
 
 def _valid_positive_optional_int(value: object) -> TypeGuard[int | None]:
@@ -1490,15 +1366,6 @@ def _valid_positive_optional_int(value: object) -> TypeGuard[int | None]:
     :return TypeGuard[int | None]: Whether the value is None or a positive built-in integer.
     """
     return value is None or (type(value) is int and value > 0)
-
-
-def _valid_config_dir(value: object) -> TypeGuard[str]:
-    """Accept absolute path strings without NUL.
-
-    :param object value: Candidate configuration-directory path.
-    :return TypeGuard[str]: Whether the value is a built-in string naming an absolute path without NUL.
-    """
-    return type(value) is str and "\0" not in value and Path(value).is_absolute()
 
 
 def _valid_optional_boot_id(value: object) -> TypeGuard[str | None]:

@@ -16,6 +16,7 @@ import yaml
 from pydantic import ValidationError
 
 import phasesweep.config.models as config_models
+import phasesweep.config.reference as reference
 import phasesweep.config.search as search_models
 import phasesweep.evidence.models as evidence_models
 import phasesweep.tracking.models as tracking_models
@@ -24,16 +25,14 @@ from phasesweep.config.models import Experiment
 from phasesweep.config.reference import (
     ReferenceEntry,
     _parse,
-    _parse_notes,
-    _reference_resource,
+    _reference_text,
     closest,
     first_sentence,
     loc_to_path,
     lookup,
+    packaged_reference,
     plain_path,
-    reference_entries,
     reference_notes,
-    sub_key_count,
     top_level_entries,
 )
 from phasesweep.mcp.registry import _Allow, _Catalog, _Entry
@@ -131,7 +130,7 @@ def _schema_inventory() -> dict[str, str]:
                 suffix = " = " + json.dumps(default)
             kind = _type_signature(value)
             if name == "CategoricalParam" and key == "choices":
-                # The schema uses Any; its validator narrows the scalar domain.
+                # The reference spells this scalar domain null-first, unlike the schema's order.
                 kind = "list[null | bool | int | float | string]"
             path = f"{prefix}.{key}" if prefix else key
             inventory[path] = kind + suffix
@@ -154,7 +153,7 @@ def _reference_inventory() -> dict[str, str]:
 
     :return dict[str, str]: Signature per documented path, every shared block expanded.
     """
-    entries = reference_entries()
+    entries = packaged_reference().entries
     tags = {
         entry.blocks[-1]: match[1]
         for entry in entries
@@ -212,29 +211,29 @@ def test_top_level_entries_are_the_undotted_paths_in_file_order() -> None:
     """Top-level keys are exactly the entries whose path has no dot."""
     paths = [entry.path for entry in top_level_entries()]
     assert paths[:4] == ["experiment", "trial_command", "metric", "phases"]
-    assert paths == [entry.path for entry in reference_entries() if "." not in entry.path]
+    assert paths == [entry.path for entry in packaged_reference().entries if "." not in entry.path]
 
 
-def test_sub_key_count_counts_entries_below_a_key() -> None:
-    """A leaf has none, and a container counts every entry below it."""
-    by_path = {entry.path: entry for entry in reference_entries()}
-    assert sub_key_count(by_path["storage"]) == 0
-    assert sub_key_count(by_path["execution"]) == len(
-        [path for path in by_path if path.startswith("execution.")]
-    )
-    assert sub_key_count(by_path["phases"]) > 40
+def test_lookup_returns_a_key_and_every_entry_below_it() -> None:
+    """A leaf matches itself alone, and a container matches itself and every entry below it."""
+    paths = [entry.path for entry in packaged_reference().entries]
+    assert [entry.path for entry in lookup("storage")] == ["storage"]
+    assert [entry.path for entry in lookup("execution")] == [
+        path for path in paths if path == "execution" or path.startswith("execution.")
+    ]
+    assert len(lookup("phases")) > 40
 
 
 def test_first_sentence_stops_at_the_first_full_stop_and_shortens_long_ones() -> None:
     """A listing row shows one sentence, cut at a word boundary when it is long."""
-    storage = next(entry for entry in reference_entries() if entry.path == "storage")
+    storage = next(entry for entry in packaged_reference().entries if entry.path == "storage")
     sentence = first_sentence(storage, None)
     assert sentence
     assert storage.comments[0].startswith(sentence)
     long = ReferenceEntry("k", "string", ("Word " * 40 + "end. Second.",), "S")
     assert first_sentence(long, 30) == "Word Word Word Word Word..."
     assert first_sentence(long, None) == "Word " * 40 + "end."
-    assert first_sentence(ReferenceEntry("k", "string", (), "S")) == ""
+    assert first_sentence(ReferenceEntry("k", "string", (), "S"), None) == ""
 
 
 def test_mcp_catalog_table_matches_all_catalog_paths() -> None:
@@ -260,11 +259,11 @@ def test_mcp_catalog_table_matches_all_catalog_paths() -> None:
 
 def test_reference_entries_record_their_section_and_are_immutable() -> None:
     """Every entry names the section marker above it, and entries cannot be edited."""
-    entries = reference_entries()
+    entries = packaged_reference().entries
     assert entries[0].path == "experiment"
     markers = re.findall(
         r"^ *# -{10} (.+?) -{10}$",
-        _reference_resource().read_text(encoding="utf-8"),
+        _reference_text(),
         re.MULTILINE,
     )
     # Each marker, nested ones included, heads one unbroken run of entries, in file order.
@@ -290,16 +289,28 @@ def test_reference_parser_rejects_unrecognized_lines_and_duplicate_paths() -> No
     assert parsed.entries == (ReferenceEntry("name", "string (required)", ("one",), "First"),)
 
 
-def test_reference_notes_are_the_second_header_block_and_never_reach_an_entry() -> None:
+def test_reference_notes_are_the_second_header_block_and_never_reach_an_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The first header block is the title, the block after its blank line is the notes."""
     text = (
         "# about this file\n# parsed by x\n\n# note one\n# note two\n\n"
         "# ---------- First ----------\n\n# one\nname: string (required)\n"
     )
-    assert _parse_notes(text) == ("note one", "note two")
-    assert _parse(text).entries == (ReferenceEntry("name", "string (required)", ("one",), "First"),)
-    with pytest.raises(ValueError, match="no general notes"):
-        _parse_notes("# about this file\n\n# ---------- First ----------\n\n# one\nname: string\n")
+    served = [text, "# about this file\n\n# ---------- First ----------\n\n# one\nname: string\n"]
+    monkeypatch.setattr(reference, "_reference_text", lambda: served[0])
+    reference_notes.cache_clear()
+    try:
+        assert reference_notes() == ("note one", "note two")
+        assert _parse(text).entries == (
+            ReferenceEntry("name", "string (required)", ("one",), "First"),
+        )
+        served.pop(0)
+        reference_notes.cache_clear()
+        with pytest.raises(ValueError, match="no general notes"):
+            reference_notes()
+    finally:
+        reference_notes.cache_clear()
 
 
 _SAMPLE = """\
@@ -451,13 +462,15 @@ def test_parser_rejects_malformed_blocks_and_comments_it_cannot_place(
 
 def test_packaged_reference_notes_are_neither_the_title_block_nor_an_entry_comment() -> None:
     """The packaged notes are the header's second block, apart from the title and every entry."""
-    first_block = _reference_resource().read_text(encoding="utf-8").split("\n\n", 1)[0]
+    first_block = _reference_text().split("\n\n", 1)[0]
     title_lines = {line.removeprefix("#").strip() for line in first_block.splitlines()}
     notes = set(reference_notes())
     assert notes
     assert title_lines
     assert not notes & title_lines
-    assert not notes & {comment for entry in reference_entries() for comment in entry.comments}
+    assert not notes & {
+        comment for entry in packaged_reference().entries for comment in entry.comments
+    }
 
 
 @pytest.mark.parametrize(
@@ -513,7 +526,7 @@ def test_lookup_labels_each_variant_of_a_shared_key() -> None:
 def test_lookup_of_an_unknown_key_is_empty_and_an_empty_key_is_everything() -> None:
     """Misses return nothing so callers can fall back to suggestions."""
     assert lookup("phases.sampler.typ") == ()
-    assert lookup("") == reference_entries()
+    assert lookup("") == packaged_reference().entries
 
 
 def test_closest_suggests_the_documented_key_for_a_partial_or_misspelled_one() -> None:
@@ -618,7 +631,8 @@ def test_describe_validation_error_adds_no_hint_without_a_location() -> None:
         Experiment.model_validate(data)
     assert [error["loc"] for error in caught.value.errors()] == [()]
     assert describe_validation_error(caught.value) == (
-        "Phase 'baseline' inherits from 'baseline', which is not a prior phase."
+        "phases[baseline].inherits names 'baseline', which is not an earlier phase; list only "
+        "phases declared before this one."
     )
 
 

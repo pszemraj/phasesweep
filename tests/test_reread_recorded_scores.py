@@ -78,6 +78,7 @@ def _reread_under_alt(tmp_path: Path) -> tuple[Path, Path]:
     return trainer, launches
 
 
+@pytest.mark.integration
 def test_a_goal_flip_carries_the_scores_a_changed_extractor_recorded(tmp_path: Path) -> None:
     """A score file edited after the re-read never reaches a later study that flips only the goal.
 
@@ -97,6 +98,7 @@ def test_a_goal_flip_carries_the_scores_a_changed_extractor_recorded(tmp_path: P
     assert len(launches.read_text().splitlines()) == 3
 
 
+@pytest.mark.integration
 def test_a_goal_flip_names_the_missing_winner_directory_a_changed_extractor_scored(
     tmp_path: Path,
 ) -> None:

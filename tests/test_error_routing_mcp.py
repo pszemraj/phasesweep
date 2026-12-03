@@ -17,23 +17,23 @@ from pathlib import Path
 import pytest
 import yaml
 
-from phasesweep.cli import _operational_error_text
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import _generation_summary_path
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.mcp import errors as mcp_errors
 from phasesweep.mcp.recovery import (
     RunRecoveryError,
-    _cleanup_runner,
+    _CleanupEvidence,
     _finalize_stored_terminal_result_snapshot,
     _load_recovery_studies,
     _publication_recovery_action,
+    _require_dead_runner,
     recover_run,
 )
 from phasesweep.mcp.runs import _STATE_FORMAT_MARKER_NAME, RunHandle, RunnerView, RunStore
 from phasesweep.mcp.snapshots import capture_pre_generation_result_snapshot
 from phasesweep.runtime.files import UnsafePrivatePathError
-from tests.conftest import make_experiment, reaped_pid, requires_nonroot
+from tests.conftest import cli_refusal_text, make_experiment, reaped_pid, requires_nonroot
 from tests.error_routing_helpers import (
     RoutingCase,
     Trigger,
@@ -100,7 +100,7 @@ def _recovery_studies_damaged(
         needs = load_only_recovery_needs(
             ownership_storage_unavailable=ownership_storage_unavailable
         )
-        return _load_recovery_studies(materialized.experiment, needs)
+        return _load_recovery_studies(materialized.experiment, needs, confirm=False)
 
     return trigger
 
@@ -157,7 +157,7 @@ def _recover_pending_snapshot_while(failing: str, error: Exception) -> Trigger:
         materialized = materialize("current-journal", tmp_path, mode="tree")
         state_dir, run_id = _dead_uncertain_run(materialized, tmp_path)
         write_run_status(
-            RunStore.open_existing(state_dir),
+            RunStore(state_dir, existing=True),
             run_id,
             returncode=1,
             result_snapshot=capture_pre_generation_result_snapshot(
@@ -187,8 +187,7 @@ def _finalize_complete_snapshot_while(failing: str, error: Exception) -> Trigger
             RunStore(tmp_path / "mcp-state"),
             "wrap-recover",
             terminal_status,
-            confirmed_attempt_ids=set(),
-            confirmed_attempt_locations={},
+            _CleanupEvidence(set(), {}),
         )
 
     return trigger
@@ -273,7 +272,7 @@ def _recover_with_config_snapshot(change: Callable[[Path], None]) -> Trigger:
     def trigger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
         materialized = materialize("current-journal", tmp_path, mode="tree")
         state_dir, run_id = _dead_uncertain_run(materialized, tmp_path)
-        change(RunStore.open_existing(state_dir).config_snapshot_path(run_id))
+        change(RunStore(state_dir, existing=True).config_snapshot_path(run_id))
         return recover_run(state_dir, run_id, confirm=False, emit=lambda _message: None)
 
     return trigger
@@ -284,6 +283,19 @@ def _recover_without_boot_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     materialized = materialize("current-journal", tmp_path, mode="tree")
     state_dir, run_id = _dead_uncertain_run(materialized, tmp_path)
     monkeypatch.setattr("phasesweep.mcp.recovery.read_boot_id", lambda: None)
+    return recover_run(state_dir, run_id, confirm=False, emit=lambda _message: None)
+
+
+def _recover_without_start_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
+    """Inspect recovery of an exited runner whose recorded identity has no start time."""
+    materialized = materialize("current-journal", tmp_path, mode="tree")
+    state_dir, run_id = _dead_uncertain_run(materialized, tmp_path)
+    recorded = RunStore.cleanup_identity
+    monkeypatch.setattr(
+        RunStore,
+        "cleanup_identity",
+        lambda self, handle: replace(recorded(self, handle), pid_starttime=None),
+    )
     return recover_run(state_dir, run_id, confirm=False, emit=lambda _message: None)
 
 
@@ -310,13 +322,11 @@ def _recover_live_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> obj
 def _recheck_live_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
     """Re-check, as confirmed recovery does under its lock, a runner that is alive."""
     store, handle = _live_uncertain_run(tmp_path / "mcp-state")
-    return _cleanup_runner(
+    return _require_dead_runner(
         store.cleanup_identity(handle),
         handle.run_id,
-        load_only_recovery_needs(),
-        confirm=True,
         view=RunnerView("observable"),
-        cleanup_recorded=False,
+        stop_group=True,
     )
 
 
@@ -329,13 +339,11 @@ def _recheck_runner_group_that_survives_the_kill(
     store.create(handle)
     store.mark_cleanup_uncertain(handle)
     monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *_a, **_k: False)
-    return _cleanup_runner(
+    return _require_dead_runner(
         store.cleanup_identity(handle),
         handle.run_id,
-        replace(load_only_recovery_needs(), cleanup_needed=True),
-        confirm=True,
         view=RunnerView("observable"),
-        cleanup_recorded=False,
+        stop_group=True,
     )
 
 
@@ -358,7 +366,7 @@ CASES = (
         trigger=_recovery_studies_damaged("tree", garbage),
         raised=RunRecoveryError,
         action=OperatorAction.RESTORE_LEDGER,
-        message="Retry phasesweep mcp recover-run after repairing the storage ledger.",
+        message="Repair the storage ledger, then run the same recover-run command again.",
     ),
     RoutingCase(
         id="recovery_published_missing",
@@ -367,7 +375,7 @@ CASES = (
         ),
         raised=RunRecoveryError,
         action=OperatorAction.RESTORE_LEDGER,
-        message="Retry phasesweep mcp recover-run after repairing the storage ledger.",
+        message="Repair the storage ledger, then run the same recover-run command again.",
     ),
     RoutingCase(
         id="recover_run_lock_busy",
@@ -461,7 +469,7 @@ CASES = (
         trigger=_recover_during_launch,
         raised=RunRecoveryError,
         action=OperatorAction.RETRY,
-        message="another MCP launch is in progress",
+        message="another MCP launch or recovery holds the launch lock",
     ),
     RoutingCase(
         id="recover_unsettled_launch",
@@ -484,14 +492,14 @@ CASES = (
         trigger=_recover_with_config_snapshot(Path.unlink),
         raised=RunRecoveryError,
         action=OperatorAction.RESTORE_TREE,
-        message="run config snapshot is missing:",
+        message=".config.yaml is unusable: No such file or directory.",
     ),
     RoutingCase(
         id="recover_config_snapshot_unreadable",
         trigger=_recover_with_config_snapshot(lambda path: path.chmod(0o000)),
         raised=RunRecoveryError,
         action=OperatorAction.RESTORE_TREE,
-        message="cannot read run config snapshot:",
+        message=".config.yaml is unusable: Permission denied.",
         marks=(requires_nonroot,),
     ),
     RoutingCase(
@@ -500,7 +508,14 @@ CASES = (
         trigger=_recover_without_boot_id,
         raised=RunRecoveryError,
         action=OperatorAction.INSPECT_LOGS,
-        message="runner boot id is unavailable",
+        message="runner boot id or process start time is unavailable",
+    ),
+    RoutingCase(
+        id="recover_start_time_unavailable",
+        trigger=_recover_without_start_time,
+        raised=RunRecoveryError,
+        action=OperatorAction.INSPECT_LOGS,
+        message="runner boot id or process start time is unavailable",
     ),
     RoutingCase(
         id="recover_live_runner",
@@ -625,7 +640,32 @@ def test_surviving_runner_refusal_names_the_runner_and_the_host_step(
     assert ("cancel_run" in step) is runner_is_live
     assert "is still running on the host, clear what blocks SIGKILL" in step
     assert "uninterruptible I/O ignores it" in step
-    assert step in _operational_error_text(excinfo.value)
+    assert step in cli_refusal_text(excinfo.value)
+
+
+def test_an_unreconcilable_prepared_publication_names_the_validator_detail(
+    tmp_path: Path,
+) -> None:
+    """recover-run's refusal over a damaged publication says what the validator found."""
+    experiment = materialize("current-journal", tmp_path, mode="tree").experiment
+    published = published_generation_id(experiment)
+    assert published is not None
+    phases = _generation_summary_path(experiment, published).parent / "phases"
+    winner = next(phases.glob("*/winner.yaml"))
+    (phases / "extra").mkdir()
+    (phases / "extra" / "winner.yaml").write_bytes(winner.read_bytes())
+    needs = replace(load_only_recovery_needs(), prepared_publication_generation="prepared")
+
+    with pytest.raises(RunRecoveryError) as excinfo:
+        _publication_recovery_action(experiment, needs)
+
+    message = str(excinfo.value)
+    assert message.startswith(
+        "the prepared run result cannot be reconciled because the last-success publication "
+        "is invalid or unreadable. "
+    )
+    assert "unlisted winner artifact for phase 'extra'" in message
+    assert message.endswith(".")
 
 
 def test_runner_payload_follows_the_routed_steps() -> None:

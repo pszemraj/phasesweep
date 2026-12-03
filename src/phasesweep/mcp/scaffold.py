@@ -1,9 +1,7 @@
 """Catalog scaffolding for ``phasesweep mcp init-catalog``.
 
-Builds an annotated MCP catalog from existing experiment
-configs: absolute ``state_dir`` outside the project, one read-only entry per
-config, ``visible_params: none``, and no ``allow`` block - side effects stay a
-deliberate operator edit. Operator-facing: rendered output contains real paths.
+Each config gets a read-only entry with ``visible_params: none`` and no ``allow`` block, so
+side effects stay a deliberate operator edit.
 """
 
 from __future__ import annotations
@@ -37,19 +35,6 @@ def derive_experiment_id(config: Path) -> str:
             suggestion="rename the config file to letters, digits, '-' or '_'",
         )
     return derived
-
-
-def _path_beneath_catalog(config: Path, catalog_dir: Path) -> Path | None:
-    """Locate a config under the catalog's directory.
-
-    :param Path config: Experiment config being cataloged.
-    :param Path catalog_dir: Directory the catalog file will live in.
-    :return Path | None: Config path relative to ``catalog_dir``, or ``None`` when the config sits elsewhere.
-    """
-    try:
-        return config.resolve().relative_to(catalog_dir)
-    except ValueError:
-        return None
 
 
 def _yaml_string_scalar(value: str | Path) -> str:
@@ -87,8 +72,7 @@ def scaffold_catalog_text(output: Path, configs: Sequence[Path]) -> str:
             )
         seen[experiment_id] = config
         experiment_id_scalar = _yaml_string_scalar(experiment_id)
-        beneath = _path_beneath_catalog(config, catalog_dir)
-        if beneath is None:
+        if not config.resolve().is_relative_to(catalog_dir):
             # A project outside the catalog's directory keeps the registry's default, its own directory.
             config_ref = str(config.resolve())
             config_note = "absolute; a relative path resolves against this catalog file"
@@ -97,7 +81,7 @@ def scaffold_catalog_text(output: Path, configs: Sequence[Path]) -> str:
                 "(the trainer too, unless execution.cwd is set)"
             )
         else:
-            config_ref = f"./{beneath}"
+            config_ref = f"./{config.resolve().relative_to(catalog_dir)}"
             config_note = "resolved relative to this catalog file"
             cwd_line = (
                 'cwd: "."                     # detached runner cwd, relative to this catalog; '

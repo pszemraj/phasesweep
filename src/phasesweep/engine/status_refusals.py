@@ -20,16 +20,17 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import _verify_recorded_identity
 from phasesweep.engine.ledger import phase_studies_for
-from phasesweep.engine.optuna import _finished_trial_count, study_named
+from phasesweep.engine.optuna import study_named
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.reread import PendingRereadNotice, pending_reread
 from phasesweep.engine.selection import (
     PhaseAbortRefusedError,
-    _eligible,
     _no_feasible_remedy,
     _phase_refusal,
     _rank_groups,
+    _ranked_value,
 )
+from phasesweep.engine.state import _finished_trials
 from phasesweep.engine.study_policy import (
     _at_accepted_partial_target,
     _load_accepted_partial_decision,
@@ -41,6 +42,7 @@ from phasesweep.errors import (
     START_AGAIN_STEP,
     OperatorAction,
     PhaseSweepError,
+    ProcessCleanupUncertainError,
     operator_step,
 )
 
@@ -51,22 +53,6 @@ class UnpublishedWinnerStep:
 
     cause: str | None
     fix: str
-
-
-def _status_phase_refusal(
-    experiment: Experiment, phase: Phase, study: optuna.Study
-) -> PhaseAbortRefusedError | None:
-    """Give status the failure-policy refusal when a partial decision does not take precedence.
-
-    :param Experiment experiment: Config whose bounds judge the recorded trials.
-    :param Phase phase: Phase whose target and failure limit apply.
-    :param optuna.Study study: Read-only phase study containing the recorded decisions.
-    :return PhaseAbortRefusedError | None: Failure-policy refusal to report, if any.
-    """
-    policy = _load_phase_policy_state(study, experiment)
-    if _at_accepted_partial_target(_load_accepted_partial_decision(study), phase):
-        return None
-    return _phase_refusal(experiment, phase, study, policy)
 
 
 class PendingParentNotice(PhaseSweepError):
@@ -83,6 +69,7 @@ PhaseRefusal: TypeAlias = (
     | StudyFingerprintMismatchError
     | PendingRereadNotice
     | PendingParentNotice
+    | ProcessCleanupUncertainError
     | TrialEvidenceMissingError
     | TrialTargetRefusedError
 )
@@ -93,16 +80,10 @@ def _study_diagnostics(
 ) -> tuple[PhaseRefusal | None, tuple[int, ...]]:
     """Report the identity, target, failure policy or evidence refusal for a known study.
 
-    The checks run in the order of a run's preflight and phase start, and the target is judged
-    by the run's own preflight check
-    (:func:`~phasesweep.engine.study_policy._validate_recorded_adoption_target`).
-
     :param Experiment experiment: Current config.
     :param Phase phase: The phase the study belongs to.
     :param optuna.Study study: The study the phase addresses.
-    :return tuple[PhaseRefusal | None, tuple[int, ...]]: The refusal a run would
-        meet, and the finished trials whose directory is gone
-        (:func:`phasesweep.engine.evidence._selection_evidence`).
+    :return tuple[PhaseRefusal | None, tuple[int, ...]]: The refusal, and finished trials gone.
     """
     try:
         _verify_recorded_identity(study, experiment, phase)
@@ -111,13 +92,29 @@ def _study_diagnostics(
             return None, ()
         projected = study_named(recovery.studies, study.study_name)
         assert projected is not None
-        study = projected
+        recorded, study = study, projected
         _validate_recorded_adoption_target(experiment, phase, study, recovery.studies)
-        refusal = _status_phase_refusal(experiment, phase, study)
-        if refusal is not None:
-            return refusal, ()
+        policy = _load_phase_policy_state(study, experiment)
+        if not _at_accepted_partial_target(_load_accepted_partial_decision(study), phase):
+            refusal = _phase_refusal(experiment, phase, study, policy)
+            if (
+                refusal is not None
+                and recovery.running.get(study.study_name)
+                and _phase_refusal(
+                    experiment, phase, recorded, _load_phase_policy_state(recorded, experiment)
+                )
+                is None
+            ):
+                # An abort that follows only from how a RUNNING trial would settle is not
+                # recorded yet: status already says to rerun to settle the trial, and that run
+                # reports the abort beside the trial's failure reason. One a finished trial
+                # already recorded is shown with the step the settled study will need.
+                refusal = None
+            if refusal is not None:
+                return refusal, ()
         return None, _selection_evidence(experiment, phase, study)
     except (
+        ProcessCleanupUncertainError,
         StudyFingerprintMismatchError,
         StudySchemaMismatchError,
         TrialEvidenceMissingError,
@@ -134,16 +131,11 @@ def _pending_study_notices(
 ) -> dict[str, PhaseRefusal]:
     """Describe pending evidence reads and child studies that depend on a parent's next result.
 
-    Diagnostics for a historical fallback cannot refuse a run until the parent selects the
-    values that would send the child back to that study.
-
     :param Experiment experiment: Current config.
-    :param Mapping[str, Sequence[optuna.Study]] every: Every study of each phase, oldest first,
-        from the caller's one capture.
+    :param Mapping[str, Sequence[optuna.Study]] every: Every study of each phase, oldest first.
     :param Mapping[str, str] study_names: The study each phase addresses.
-    :param Mapping[str, tuple[str, ...]] unresolved: Parents that may change the displayed address.
-    :return dict[str, PhaseRefusal]: The notice, or the refusal of a study with the same
-        inherited values and another training identity or a malformed one, by phase name.
+    :param Mapping[str, tuple[str, ...]] unresolved: Parents that may change the address.
+    :return dict[str, PhaseRefusal]: The notice or study refusal, by phase name.
     """
     pending: dict[str, PhaseRefusal] = {}
     for phase in experiment.phases:
@@ -169,7 +161,11 @@ def _pending_study_notices(
             if recovery.evidence_pending:
                 continue
             notice = pending_reread(experiment, phase, name, recovery.studies, unsettled=parents)
-        except (StudyFingerprintMismatchError, StudySchemaMismatchError) as exc:
+        except (
+            ProcessCleanupUncertainError,
+            StudyFingerprintMismatchError,
+            StudySchemaMismatchError,
+        ) as exc:
             if not parents:
                 pending[phase.name] = exc
             continue
@@ -185,21 +181,11 @@ def _phase_refusals(
 ) -> tuple[dict[str, PhaseRefusal], dict[str, tuple[int, ...]]]:
     """Give the refusal a run would meet at each phase, in the study it would address.
 
-    A phase whose addressed study holds no rows yet and would re-read the kept evidence of its
-    other studies reports that, with the command that runs it (:mod:`phasesweep.engine.reread`).
-    Otherwise a phase's recorded failure policy is judged first, as a run's preflight does,
-    then a populated study is judged against its recorded identity, whose inherited values and
-    reading settings are the ones that address it, so only a change to what was trained
-    refuses, then its selection evidence (:func:`_study_diagnostics`). Invalid policy state is
-    reported for its phase alongside other refusals. It does not prevent status from reporting
-    trial counts and publication facts.
-
-    :param Experiment experiment: Current config, which decides whether a recorded abort is
-        retired.
-    :param Mapping[str, optuna.Study] studies: Addressed studies from the status read's capture.
-    :param Mapping[str, PhaseRefusal] pending: :func:`_pending_study_notices` from the same read.
-    :return tuple[dict[str, PhaseRefusal], dict[str, tuple[int, ...]]]: Notices and refusals by
-        phase name, and the finished trials whose directory is gone in each phase that has any.
+    :param Experiment experiment: Current config.
+    :param Mapping[str, optuna.Study] studies: Addressed studies by phase name.
+    :param Mapping[str, PhaseRefusal] pending: Pending notices by phase name.
+    :return tuple[dict[str, PhaseRefusal], dict[str, tuple[int, ...]]]: Refusals by phase, and
+        finished trials gone by phase.
     """
     refusals: dict[str, PhaseRefusal] = dict(pending)
     pruned: dict[str, tuple[int, ...]] = {}
@@ -220,10 +206,9 @@ def _point_children_at_refused_parents(
 ) -> dict[str, PhaseRefusal]:
     """Give a child waiting on a refused parent the parent's fix, not a run that would be refused.
 
-    :param Experiment experiment: Config whose phase order and inheritance are followed.
+    :param Experiment experiment: Current config.
     :param dict[str, PhaseRefusal] refusals: Refusals and notices by phase name.
-    :return dict[str, PhaseRefusal]: The same, each pending-parent notice of a child behind a
-        refused parent carrying that parent's operator step.
+    :return dict[str, PhaseRefusal]: The same, with child notices carrying the parent's step.
     """
     blockers: dict[str, PhaseRefusal] = {}
     resolved = dict(refusals)
@@ -246,12 +231,9 @@ def unpublished_winner_step(
 ) -> UnpublishedWinnerStep:
     """Give one publication remedy from a phase without a feasible winner, for an idle experiment.
 
-    A recorded abort or failure streak, or a study whose own config changed, is
-    :func:`inspect_status`' refusals to report.
-
-    :param Experiment experiment: Current config used to inspect durable phase policy.
-    :param Mapping[str, optuna.Study] studies: Addressed studies from the status read's capture.
-    :return UnpublishedWinnerStep: The recorded cause and remedy or the rerun instruction.
+    :param Experiment experiment: Current config.
+    :param Mapping[str, optuna.Study] studies: Addressed studies by phase name.
+    :return UnpublishedWinnerStep: The recorded cause and remedy, or the rerun instruction.
     """
     if not experiment.persistent:
         return UnpublishedWinnerStep(None, START_AGAIN_STEP)
@@ -260,18 +242,18 @@ def unpublished_winner_step(
         if study is None:
             continue
         trials = study.get_trials(deepcopy=False)
-        if _finished_trial_count(trials) < phase.n_trials:
+        if len(_finished_trials(trials)) < phase.n_trials:
             continue
-        axis = repeat_axis(phase)
+        axis = repeat_axis(phase.repeats, phase.sampler.type)
         eligible = (
-            any(_eligible(trial, experiment) for trial in trials)
+            any(_ranked_value(trial, experiment) is not None for trial in trials)
             if axis is None
             else bool(_rank_groups(trials, experiment, axis).groups)
         )
         if not eligible:
             return UnpublishedWinnerStep(
                 f"Phase {phase.name!r} has no feasible winner.",
-                _no_feasible_remedy(experiment, trials, phase.name),
+                _no_feasible_remedy(experiment, trials, phase),
             )
     return UnpublishedWinnerStep(
         None, f"Rerun the same config to resume and publish; {PERSISTENT_STUDY_KEEPS_TRIALS}."

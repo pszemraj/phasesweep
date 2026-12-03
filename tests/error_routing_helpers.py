@@ -16,13 +16,13 @@ import pytest
 
 import phasesweep.cli as cli_module
 import phasesweep.engine.ledger as engine_ledger
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _register_active_attempt
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
-from phasesweep.mcp import runner as mcp_runner
-from tests.conftest import invoke_cli_boundary
+from phasesweep.mcp import failures as mcp_failures
+from phasesweep.mcp.errors import run_log_reference
+from tests.conftest import cli_refusal_text, invoke_cli_boundary
 from tests.ledger_fixtures import Materialized, materialize
 
 Trigger = Callable[[Path, pytest.MonkeyPatch], object]
@@ -129,15 +129,15 @@ def assert_routes_declared_action(
     assert error.action is case.action
     if case.cause is not None:
         assert type(error.__cause__) is case.cause
-    assert case.message in _operational_error_text(error)
+    assert case.message in cli_refusal_text(error)
     if error.remediation is not None:
-        rendered = _operational_error_text(error)
+        rendered = cli_refusal_text(error)
         assert rendered.split("\nfix: ", 1)[1] == error.remediation
         assert "correct the experiment configuration" not in rendered
         assert rendered.count(error.remediation) == 1
         assert error.remediation not in str(error)
         assert error.remediation not in caplog.text
-        failure = mcp_runner._terminal_failure_payload(
+        failure = mcp_failures.terminal_failure_payload(
             error, run_id="r0", stage="execution", cleanup_confirmed=True
         )
         if isinstance(error, ProcessCleanupUncertainError):
@@ -148,7 +148,7 @@ def assert_routes_declared_action(
             expected = (
                 error.remediation
                 if error.action is OperatorAction.RETRY
-                else f"Ask the operator: {error.remediation} {mcp_runner._run_log_details('r0')}"
+                else f"Ask the operator: {error.remediation} Details: {run_log_reference('r0')}."
             )
             assert failure["remediation"] == expected
         if case.id.startswith("live_abort_with_"):
@@ -157,9 +157,9 @@ def assert_routes_declared_action(
             assert logged.count(error.remediation) == 1
             assert logged.index(str(error)) < logged.index(f"fix: {error.remediation}")
     if case.action is OperatorAction.RETRY:
-        rendered = _operational_error_text(error)
+        rendered = cli_refusal_text(error)
         if error.remediation is None:
-            assert "fix: Retry once the reported blocker clears." in rendered
+            assert "fix: retry once the reported blocker clears." in rendered
         else:
             assert error.remediation in rendered
         assert "start a new run" not in rendered
@@ -218,7 +218,7 @@ def assert_runner_payload_follows_routing(errors: Iterable[PhaseSweepError]) -> 
     :param Iterable[PhaseSweepError] errors: Errors whose routed action the payload must follow.
     """
     for error in errors:
-        failure = mcp_runner._terminal_failure_payload(
+        failure = mcp_failures.terminal_failure_payload(
             error, run_id="r0", stage="preflight", cleanup_confirmed=True
         )
         assert_payload_follows(failure, [error.action])

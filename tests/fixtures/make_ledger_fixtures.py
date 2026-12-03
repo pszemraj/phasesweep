@@ -21,7 +21,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from phasesweep.runtime.json import JsonObject
 
 logger = logging.getLogger(__name__)
 
@@ -61,12 +64,12 @@ FIXTURE_ENVIRONMENT: dict[str, str | None] = {
 }
 
 #: PhaseSweep study schema this fixture set is asserted against. Mirrors
-#: ``phasesweep.engine.state.STUDY_SCHEMA_VERSION``; kept as a literal so this
+#: ``phasesweep.formats.STUDY_SCHEMA_VERSION``; kept as a literal so this
 #: module names no PhaseSweep import before ``_isolate_environment`` runs.
-TARGET_STUDY_SCHEMA_VERSION = 27
+TARGET_STUDY_SCHEMA_VERSION = 28
 #: Artifact-root binding schema this fixture set is asserted against. Mirrors
-#: ``phasesweep.engine.artifact_roots.ARTIFACT_ROOT_BINDING_SCHEMA_VERSION``.
-TARGET_BINDING_SCHEMA_VERSION = 35
+#: ``phasesweep.formats.ARTIFACT_ROOT_BINDING_SCHEMA_VERSION``.
+TARGET_BINDING_SCHEMA_VERSION = 36
 #: Study user attribute holding the PhaseSweep study schema version.
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
 #: Optuna journal op code for ``SET_STUDY_USER_ATTR``.
@@ -91,7 +94,7 @@ FIXTURE_EXPECT = {"tree": "ok", "ledger-only": "ok"}
 FIXTURE_NOTES = "Golden journal fixture."
 
 
-def experiment_payload(*, storage_url: str, workdir: Path) -> dict[str, Any]:
+def experiment_payload(*, storage_url: str, workdir: Path) -> JsonObject:
     """Build the one experiment config every golden ledger fixture is produced from.
 
     Tests re-materialize a fixture by calling this with the copied ledger and
@@ -102,7 +105,7 @@ def experiment_payload(*, storage_url: str, workdir: Path) -> dict[str, Any]:
 
     :param str storage_url: Resolved ``journal:///`` ledger URL.
     :param Path workdir: Artifact root parent; artifacts land in ``workdir/t``.
-    :return dict[str, Any]: Experiment config ready for YAML serialization.
+    :return JsonObject: Experiment config ready for YAML serialization.
     """
     return {
         "experiment": EXPERIMENT,
@@ -219,7 +222,7 @@ def _git_describe(path: Path) -> str:
     commit reproduces. Repository-local environment variables do not override
     the requested checkout.
 
-    :param Path path: Any path inside the checkout.
+    :param Path path: A path inside the checkout.
     :return str: ``git describe --tags --always --dirty`` output, or ``"unknown"``.
     """
     from phasesweep.engine.provenance import _git_stdout

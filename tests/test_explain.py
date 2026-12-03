@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import shlex
 from collections.abc import Iterator
-from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -12,13 +11,12 @@ from click.testing import CliRunner
 import phasesweep.config.reference as reference
 from phasesweep.cli import cli as cli_main
 from phasesweep.config.reference import (
-    explain_command,
-    reference_entries,
+    packaged_reference,
     reference_notes,
-    rules_for,
     top_level_entries,
 )
 from phasesweep.mcp.tools import PhaseSweepMCP
+from phasesweep.runtime.terminal import command_line
 
 _SAMPLE = """\
 # sample reference
@@ -64,22 +62,19 @@ Target:
 
 
 @pytest.fixture
-def sample_reference(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def sample_reference(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Serve a small reference with section rules and shared blocks in place of the packaged one.
 
-    :param Path tmp_path: Directory for the sample file.
-    :param pytest.MonkeyPatch monkeypatch: Replaces the packaged resource lookup.
+    :param pytest.MonkeyPatch monkeypatch: Replaces the packaged reference text.
     :return Iterator[None]: Yields while the sample is served, then restores the packaged one.
     """
-    path = tmp_path / "config_reference.yaml"
-    path.write_text(_SAMPLE, encoding="utf-8")
     caches = (
-        reference._packaged,
+        reference.packaged_reference,
         reference.reference_notes,
         reference._display_by_segments,
         reference._variant_tags,
     )
-    monkeypatch.setattr(reference, "_reference_resource", lambda: path)
+    monkeypatch.setattr(reference, "_reference_text", lambda: _SAMPLE)
     for cache in caches:
         cache.cache_clear()
     yield
@@ -118,14 +113,14 @@ def test_explain_links_pin_installed_release_or_source_revision(
     with monkeypatch.context() as patch:
         patch.setattr(reference, "__version__", version)
         patch.setattr(reference, "_editable_install", lambda: editable)
-        reference._packaged.cache_clear()
+        reference.packaged_reference.cache_clear()
         try:
             code, out, err = _explain("metric.extractor")
             assert code == 0 and not err
             assert f"https://github.com/pszemraj/phasesweep/blob/{ref}/docs/mlflow.md#" in out
             assert "See: docs/" not in out
         finally:
-            reference._packaged.cache_clear()
+            reference.packaged_reference.cache_clear()
 
 
 @pytest.mark.parametrize("editable", [False, True])
@@ -240,10 +235,12 @@ def test_explain_a_subtree_prints_each_entry_with_indented_comments() -> None:
     assert code == 0
     assert err == ""
     blocks = out.rstrip("\n").split("\n\n")
-    expected = [entry for entry in reference_entries() if entry.path.startswith("phases[].sampler")]
+    expected = [
+        entry for entry in packaged_reference().entries if entry.path.startswith("phases[].sampler")
+    ]
     heads = [
         "\n".join([f"{rules.title}:", *(f"  {line}" for line in rules.lines)])
-        for rules in rules_for(expected)
+        for rules in packaged_reference().rules_for(expected)
     ]
     assert heads and heads[0].startswith("Section Phases:\n")
     assert blocks[: len(heads)] == heads
@@ -342,15 +339,18 @@ def test_every_suggestion_is_a_whole_command_that_a_shell_runs_and_explain_accep
         words = shlex.split(line)
         assert words[:2] == ["phasesweep", "explain"]
         assert len(words) == 3
-        assert line == explain_command(words[2])
+        assert line == command_line("explain", words[2])
         code, out, followed = _explain(words[2])
         assert code == 0 and out and not followed
 
 
 def test_the_explain_command_quotes_only_a_key_the_shell_would_expand() -> None:
     """A bracketed key is quoted, as the validation hints print it, and a plain key is not."""
-    assert explain_command("phases[].sampler") == "phasesweep explain 'phases[].sampler'"
-    assert explain_command("execution.inherit_env") == "phasesweep explain execution.inherit_env"
+    assert command_line("explain", "phases[].sampler") == "phasesweep explain 'phases[].sampler'"
+    assert (
+        command_line("explain", "execution.inherit_env")
+        == "phasesweep explain execution.inherit_env"
+    )
 
 
 @pytest.mark.parametrize("key", ["zzzzzz", ".", "[]", " "])

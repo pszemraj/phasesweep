@@ -14,7 +14,7 @@ Use `golden_publication` from [`ledger_fixtures.py`](../../ledger_fixtures.py) f
 
 | Fixture | Backend | Modes | Binding schema | tree verdict | ledger-only verdict |
 | --- | --- | --- | --- | --- | --- |
-| `current-journal` | journal | tree, ledger-only | 35 | ok | ok |
+| `current-journal` | journal | tree, ledger-only | 36 | ok | ok |
 
 `tree` reads the fixture's own artifact root, so the artifact-root binding is validated first. `ledger-only` points the same ledger at a workdir that has never existed, testing the ledger format scan without a binding. The table reports direct-reader format verdicts; CLI `status`, `status --trials` and `show-winners` instead refuse the missing study directory, which the read-path matrix classifies as `study-absent`.
 
@@ -28,7 +28,7 @@ The fixture is regenerated, never hand-edited. From the repository root:
 python -m tests.fixtures.make_ledger_fixtures
 ```
 
-`--out DIR` writes the fixture to another directory, `--notes TEXT` replaces its manifest notes, and `-v` raises log verbosity. Generation fails if the produced bytes disagree with the expected read verdicts. The first change on a branch to a persisted record sets its own schema and its enclosing stamp to one above `main`'s: `STUDY_SCHEMA_VERSION` for ledger records or `ARTIFACT_ROOT_BINDING_SCHEMA_VERSION` for artifact-root records. Then set `TARGET_STUDY_SCHEMA_VERSION` and `TARGET_BINDING_SCHEMA_VERSION` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py) to the matching source constants, and update the `Binding schema` column above. Later changes to a record's layout on the same branch keep those numbers; regenerate the fixture each time.
+`--out DIR` writes the fixture to another directory, `--notes TEXT` replaces its manifest notes, and `-v` raises log verbosity. Generation fails if the produced bytes disagree with the expected read verdicts. The first change on a branch to a persisted record sets its own schema and its enclosing stamp to one above `main`'s, all in [`src/phasesweep/formats.py`](../../../src/phasesweep/formats.py): `STUDY_SCHEMA_VERSION` for ledger records or `ARTIFACT_ROOT_BINDING_SCHEMA_VERSION` for artifact-root records. Then set `TARGET_STUDY_SCHEMA_VERSION` and `TARGET_BINDING_SCHEMA_VERSION` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py) to the matching source constants, and update the `Binding schema` column above. Later changes to a record's layout on the same branch keep those numbers; regenerate the fixture each time.
 
 The generator keeps the fixture tracked and independent of the generating host:
 

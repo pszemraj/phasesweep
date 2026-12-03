@@ -6,6 +6,8 @@ import builtins
 import http.client
 import http.server
 import os
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -24,18 +26,63 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.read import read_result, read_status
 from phasesweep.engine.run import run_experiment
-from phasesweep.tracking.publication import delivery_status, sync_tracking
+from phasesweep.tracking.publication import delivery_counts, sync_tracking
 from tests.conftest import console_script
 
 pytestmark = pytest.mark.integration
 
+# The suite opts MLflow out of usage telemetry in tests/conftest.py. The server takes the opt-out
+# whichever fixture starts first; trainers inherit no other ambient variable, so it passes through.
+_SERVER_ENV = {"MLFLOW_DISABLE_AGENT_HINT": "1", "MLFLOW_DISABLE_TELEMETRY": "true"}
+_TRAINER_PASSTHROUGH = ["MLFLOW_DISABLE_TELEMETRY"]
+
+
+@pytest.fixture(scope="session")
+def migrated_store(tmp_path_factory):
+    """Return an empty SQLite store migrated once per test session, for each server to copy.
+
+    Migrating a new store takes about ten seconds, three times what a server takes to start on a
+    migrated one. Every xdist worker of one session shares the copy under the session's common
+    temporary root, and the first to arrive migrates it under a lock.
+    """
+    pytest.importorskip("mlflow.server")
+    import fcntl
+
+    root = tmp_path_factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        root = root.parent
+    store = root / "mlflow-migrated.db"
+    with (root / "mlflow-migrated.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not store.exists():
+            partial = store.with_name(f"{store.name}.{os.getpid()}.partial")
+            subprocess.run(
+                [str(console_script("mlflow")), "db", "upgrade", f"sqlite:///{partial}"],
+                check=True,
+                capture_output=True,
+                env={**os.environ, **_SERVER_ENV},
+                timeout=120,
+            )
+            # The rename publishes the store whole, so a worker killed mid-migration leaves
+            # nothing another one would copy.
+            partial.rename(store)
+    return store
+
+
+def _die_with_parent():
+    """Ask the kernel to stop the server if the pytest process that started it dies first."""
+    import ctypes
+
+    pr_set_pdeathsig = 1
+    ctypes.CDLL(None).prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0)
+
 
 @contextmanager
-def _server(tmp_path):
+def _server(tmp_path, store):
     """Provision explicit SQLite and proxied artifact storage outside the tree."""
-    pytest.importorskip("mlflow.server")
     from mlflow import MlflowClient
 
+    shutil.copyfile(store, tmp_path / "mlflow.db")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -59,7 +106,10 @@ def _server(tmp_path):
             ],
             stdout=log,
             stderr=log,
-            env={**os.environ, "MLFLOW_DISABLE_AGENT_HINT": "1"},
+            env={**os.environ, **_SERVER_ENV},
+            # The server stops its uvicorn and job-runner children on SIGTERM, so a killed
+            # xdist worker leaves none of the three behind.
+            preexec_fn=_die_with_parent,
         )
         try:
             stop = time.monotonic() + 45
@@ -76,13 +126,22 @@ def _server(tmp_path):
             yield uri, client, process
         finally:
             process.terminate()
-            process.wait(timeout=15)
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=15)
 
 
 @pytest.fixture(scope="module")
-def shared_server(tmp_path_factory):
-    """Keep one HTTP server for cases that leave its process running."""
-    with _server(tmp_path_factory.mktemp("mlflow-server")) as server:
+def shared_server(tmp_path_factory, migrated_store):
+    """Keep one HTTP server per xdist worker for cases that leave its process running.
+
+    Each case gets its own experiment on it, and its own workdir, state and cache under its
+    ``tmp_path``. Module scope frees the server's 0.7 GB once a worker moves on; a worker that
+    comes back to this module pays three seconds for a new one.
+    """
+    with _server(tmp_path_factory.mktemp("mlflow-server"), migrated_store) as server:
         yield server
 
 
@@ -94,9 +153,9 @@ def local_server(shared_server, tmp_path):
 
 
 @pytest.fixture
-def offline_server(tmp_path):
+def offline_server(tmp_path, migrated_store):
     """Give an offline replay its own server process to terminate."""
-    with _server(tmp_path) as (uri, client, process):
+    with _server(tmp_path, migrated_store) as (uri, client, process):
         yield uri, client, client.create_experiment("phasesweep-native"), process
 
 
@@ -274,8 +333,10 @@ def test_create_committing_after_the_controller_gave_up_is_bound_later(
     if recovery == "restart":
         bound = bind()
     else:
+        from tests.tracking_helpers import resolve_creations
+
         generation_id = "a" * 32
-        session.resolve_pending_creations(experiment, {}, generation_id)
+        resolve_creations(experiment, generation_id)
         bound = session.read_binding(path.parent)
     runs = held_create.client.search_runs([held_create.experiment_id])
     assert [run.info.run_id for run in runs] == [bound["run_id"]]
@@ -294,6 +355,7 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
     config.update(
         workdir=str(tmp_path / "work"), storage=f"journal:///{tmp_path / 'study.journal'}"
     )
+    config["execution"]["passthrough_env"] = _TRAINER_PASSTHROUGH
     config["trial_command"] = (
         f"{console_script('phasesweep-mlflow-train')} --config {{config_path}}"
     )
@@ -334,7 +396,8 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
     generation_id = status["published_generation_id"]
     # Closeout retries the upload the outage left pending, so nothing is left for sync-tracking.
     assert uploads.count("publish") == 8
-    assert delivery_status(experiment, generation_id) == {"pending": 0, "delivered": 7}
+    counts = delivery_counts(experiment, generation_id)
+    assert (counts.pending, counts.delivered) == (0, 7)
     assert sync_tracking(experiment, generation_id) == {"pending": 0, "delivered": 7}
     assert uploads.count("publish") == 8
     runs = client.search_runs(
@@ -365,7 +428,8 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
         experiment, validate_ledger(experiment), generation_id, error=RuntimeError("late error")
     )
     assert client.get_run(summary[0].info.run_id).info.status == "FINISHED"
-    assert delivery_status(experiment, generation_id) == {"pending": 0, "delivered": 7}
+    counts = delivery_counts(experiment, generation_id)
+    assert (counts.pending, counts.delivered) == (0, 7)
     assert [a.path for a in client.list_artifacts(summary[0].info.run_id, "phasesweep")] == [
         "phasesweep/generation.json"
     ]
@@ -379,10 +443,7 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
     assert all(point["step"] == 1 for point in rate_capture["observations"].values())
     process.terminate()
     process.wait(timeout=15)
-    before = [
-        (w.phase, w.metric, w.params)
-        for w in read_result(experiment, phase_names=[phase.name for phase in experiment.phases])[1]
-    ]
+    before = [(w.phase, w.metric, w.params) for w in read_result(experiment)[1]]
     original_import = builtins.__import__
 
     def no_sdk(name, *args, **kwargs):
@@ -399,10 +460,7 @@ def test_two_phases_native_http_then_offline(offline_server, tmp_path, monkeypat
     monkeypatch.setattr(transport, "request_operation", no_network)
     replay = run_experiment(experiment)
     assert {k: w.metric for k, w in replay.items()} == {k: w.metric for k, w in winners.items()}
-    assert [
-        (w.phase, w.metric, w.params)
-        for w in read_result(experiment, phase_names=[phase.name for phase in experiment.phases])[1]
-    ] == before
+    assert [(w.phase, w.metric, w.params) for w in read_result(experiment)[1]] == before
     assert all(p["trials"]["COMPLETE"] == 2 for p in read_status(experiment)["phases"])
 
 
@@ -455,6 +513,7 @@ def test_failed_trainer_http_summary_delivery_and_sync(local_server, tmp_path, m
     config.update(
         workdir=str(tmp_path / "work"), storage=f"journal:///{tmp_path / 'study.journal'}"
     )
+    config["execution"]["passthrough_env"] = _TRAINER_PASSTHROUGH
     config["trial_command"] = f"{sys.executable} {trainer} --config {{config_path}}"
     config["mlflow"].update(
         tracking_uri=uri,
@@ -527,6 +586,7 @@ def _managed_loss_experiment(
             "provenance": {"revision": "test-contract"},
             "trial_command": f"{sys.executable} {trainer} {{overrides}}",
             "override_format": "argparse",
+            "execution": {"passthrough_env": _TRAINER_PASSTHROUGH},
             "mlflow": {
                 "tracking_uri": uri,
                 "experiment_id": experiment_id,
@@ -609,7 +669,92 @@ with mlflow.start_run() as run:
     assert WINNER_TAG not in client.get_run(second_run).data.tags
     attempts = client.search_runs([experiment_id], filter_string="tags.`phasesweep.phase` = 'p'")
     assert {run.info.run_id for run in attempts} == {first_run, second_run}
-    assert delivery_status(original)["pending"] == 0
+    assert delivery_counts(original).pending == 0
+
+
+@pytest.mark.parametrize(
+    "stopped", ["after_its_run_ended", "inside_its_run", "before_its_final_evaluation"]
+)
+def test_a_trainer_owned_rerun_that_binds_no_run_is_scored_from_its_earlier_run(
+    local_server, harness, tmp_path: Path, stopped: str
+) -> None:
+    """A trainer-owned rerun that finds its training finished and exits 0 without a run is scored from the selected point in the earlier attempt's run, whatever MLflow status the interruption left that run in, so nothing trains twice; only an earlier run without the selected point leaves nothing to score, and the trial trains once more from step 0 in a fresh directory."""
+    from phasesweep.tracking.records import OUTCOME_TAG, WINNER_TAG
+
+    uri, client, experiment_id, _process = local_server
+    gate = harness.gate
+    trainer = tmp_path / "resuming_trainer.py"
+    trainer.write_text(
+        f"""import argparse, os, time
+from pathlib import Path
+import mlflow
+from phasesweep.tracking import bind_mlflow_run
+
+gate = Path({str(gate)!r})
+stopped = {stopped!r}
+parser = argparse.ArgumentParser()
+parser.add_argument("--x", type=int)
+x = parser.parse_args().x
+done = Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "trained"
+if done.exists():
+    raise SystemExit(0)
+log = gate / "trainings"
+first = not log.exists()
+with log.open("a") as handle:
+    handle.write("trained\\n")
+
+
+def hold():
+    if (gate / "hold-0").exists():
+        (gate / "reached-0").touch()
+        while (gate / "hold-0").exists():
+            time.sleep(0.05)
+
+
+with mlflow.start_run() as run:
+    bind_mlflow_run(run.info.run_id)
+    mlflow.log_metric("loss", x + 6, step=1)
+    # The final checkpoint goes before the final evaluation in the last case's first training.
+    if not (first and stopped == "before_its_final_evaluation"):
+        mlflow.log_metric("loss", x + 5, step=2)
+    done.touch()
+    if stopped == "inside_its_run":
+        hold()
+hold()
+""",
+        encoding="utf-8",
+    )
+    config = _managed_loss_experiment(tmp_path, uri, experiment_id, trainer, n_trials=1).model_dump(
+        mode="json"
+    )
+    config["mlflow"]["run_mode"] = "trainer"
+    config["metric"]["extractor"].update(select="step", step=2)
+    config["storage"] = f"journal:///{tmp_path / 'study.journal'}"
+    experiment = Experiment.model_validate(config)
+    path = harness.config(experiment)
+
+    attempts = "tags.`phasesweep.phase` = 'p'"
+    harness.interrupt(path, 0, signal.SIGINT)
+    (first,) = client.search_runs([experiment_id], filter_string=attempts)
+    assert first.info.status == ("RUNNING" if stopped == "inside_its_run" else "FINISHED")
+    harness.release()
+    harness.complete(path)
+
+    _, (winner,) = read_result(experiment)
+    assert winner is not None and winner.metric in (5, 6)
+    trained = 2 if stopped == "before_its_final_evaluation" else 1
+    assert len((gate / "trainings").read_text().splitlines()) == trained
+    assert len(client.search_runs([experiment_id], filter_string=attempts)) == trained
+    if trained == 2:
+        return
+    scored = client.get_run(first.info.run_id)
+    # The run keeps its own attempt's interruption beside the trial's winner tag.
+    assert (scored.data.tags[WINNER_TAG], scored.data.tags[OUTCOME_TAG]) == ("true", "KILLED")
+    # Replaying the published winner verifies the earlier run it was scored from.
+    replayed = run_experiment(experiment)["p"]
+    assert replayed.metric == winner.metric
+    capture = replayed.objective_provenance["remote_capture"]
+    assert capture["binding"]["run_id"] == first.info.run_id
 
 
 @pytest.mark.parametrize(

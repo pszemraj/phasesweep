@@ -18,6 +18,7 @@ from collections.abc import Mapping
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NoReturn, Unpack
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -37,12 +38,6 @@ from phasesweep.runtime.process import (
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
     StaleProcessIdentity,
-    _group_member_pids,
-    _GroupMemberScan,
-    _process_group_alive,
-    _process_group_alive_with_members,
-    _ProcStat,
-    _terminate_process_group,
     _terminate_process_groups,
     cleanup_stale_trial_process,
     is_pid_alive,
@@ -60,6 +55,7 @@ from tests.conftest import (
     make_experiment,
     raise_after_first_successful_call,
 )
+from tests.process_helpers import PopenKwargs
 
 pytestmark = pytest.mark.integration
 
@@ -296,24 +292,22 @@ def test_spawn_interrupt_after_popen_preserves_cleanup_evidence(
     real_popen = subprocess.Popen
     spawned: list[subprocess.Popen] = []
 
-    def capture_popen(argv: list[str], **kwargs: object) -> subprocess.Popen:
-        proc = real_popen(argv, **kwargs)  # type: ignore[arg-type]
-        spawned.append(proc)
-        return proc
+    def capture_popen(argv: list[str], **kwargs: Unpack[PopenKwargs]) -> subprocess.Popen[bytes]:
+        spawned.append(real_popen(argv, **kwargs))
+        return spawned[-1]
 
-    def interrupt_read(_fd: int, _size: int, *, deadline: float) -> bytes:
-        del deadline
+    def interrupt_read(_fd: int, _size: int) -> bytes:
         raise KeyboardInterrupt
 
-    real_abort = process._abort_launch
+    real_kill = process._kill_group
 
-    def abort_with_verdict(proc: subprocess.Popen, pgid: int | None) -> bool:
-        real_abort(proc, pgid)
+    def kill_with_verdict(proc: subprocess.Popen, pgid: int | None = None) -> bool:
+        real_kill(proc, pgid)
         return cleanup_confirmed
 
     monkeypatch.setattr(process.subprocess, "Popen", capture_popen)
-    monkeypatch.setattr(process, "_read_pipe_frame", interrupt_read)
-    monkeypatch.setattr(process, "_abort_launch", abort_with_verdict)
+    monkeypatch.setattr(process._supervisor, "read_exact", interrupt_read)
+    monkeypatch.setattr(process, "_kill_group", kill_with_verdict)
     attempt_dir = tmp_path / "trial"
 
     expected = KeyboardInterrupt if cleanup_confirmed else UnsafeProcessCleanupError
@@ -340,7 +334,7 @@ def test_spawn_interrupt_after_popen_preserves_cleanup_evidence(
         assert lifecycle.state in {"launching", "terminating", "exited"}
         if lifecycle.state == "exited":
             assert lifecycle.cleanup_confirmed is True
-            assert lifecycle.ended_by in {"cancelled", "not_started"}
+            assert lifecycle.ended_by == "not_started"
             assert lifecycle.duration_seconds is not None
         elif lifecycle.state == "terminating":
             assert lifecycle.ended_by == "cancelled"
@@ -356,36 +350,33 @@ def test_payload_delivery_interrupt_cleans_registered_trainer_group(
 ) -> None:
     """An interrupt after payload delivery cannot leave training alive."""
     import phasesweep.runtime.process as process
-    import phasesweep.runtime.reaper as reaper
     import phasesweep.runtime.shutdown as shutdown
 
     real_write_all = process._write_all
+    os.mkfifo(started := tmp_path / "started")
 
     def deliver_then_interrupt(
-        fd: int,
-        data: bytes,
-        *,
-        deadline: float | None = None,
-        pid: int = -1,
+        fd: int, data: bytes, *, deadline: float | None = None, pid: int = -1
     ) -> None:
         real_write_all(fd, data, deadline=deadline, pid=pid)
+        started.read_bytes()  # Blocks until the trainer runs, so the interrupt cancels it.
         raise KeyboardInterrupt
 
-    real_abort = process._abort_launch
+    real_kill = process._kill_group
 
-    def abort_with_verdict(proc: subprocess.Popen, pgid: int | None) -> bool:
-        real_abort(proc, pgid)
+    def kill_with_verdict(proc: subprocess.Popen, pgid: int | None = None) -> bool:
+        real_kill(proc, pgid)
         return cleanup_confirmed
 
     monkeypatch.setattr(process, "_write_all", deliver_then_interrupt)
-    monkeypatch.setattr(process, "_abort_launch", abort_with_verdict)
+    monkeypatch.setattr(process, "_kill_group", kill_with_verdict)
     attempt_dir = tmp_path / "trial"
 
     expected = KeyboardInterrupt if cleanup_confirmed else UnsafeProcessCleanupError
     with pytest.raises(expected):
         _run_supervised(
             attempt_dir,
-            "exec sleep 30",
+            f"echo > {shlex.quote(str(started))}; exec sleep 30",
             timeout=None,
             attempt_id="interrupted-payload-delivery",
         )
@@ -394,7 +385,7 @@ def test_payload_delivery_interrupt_cleans_registered_trainer_group(
         attempt_dir,
         expected_attempt_id="interrupted-payload-delivery",
     )
-    assert not reaper._process_group_alive(identity.pgid)
+    assert not supervisor.group_alive(identity.pgid)
     with shutdown._lock:
         assert identity.pgid not in shutdown._active_children
     lifecycle = read_attempt_lifecycle(
@@ -415,14 +406,14 @@ def test_identity_write_failure_marks_launch_before_popen(
     """Guardian exit evidence survives a parent cleanup probe reporting uncertainty."""
     import phasesweep.runtime.process as process
 
-    real_abort_launch = process._abort_launch
+    real_kill = process._kill_group
 
-    def abort_but_report_uncertain(proc: object, pgid: int | None) -> bool:
-        real_abort_launch(proc, pgid)  # type: ignore[arg-type]
+    def kill_but_report_uncertain(proc: subprocess.Popen[bytes], pgid: int | None = None) -> bool:
+        real_kill(proc, pgid)
         return False
 
     _patch_process_identity_write_failure(monkeypatch)
-    monkeypatch.setattr(process, "_abort_launch", abort_but_report_uncertain)
+    monkeypatch.setattr(process, "_kill_group", kill_but_report_uncertain)
 
     attempt_dir = tmp_path / "trial"
     result = _run_supervised(
@@ -440,9 +431,9 @@ def test_identity_write_failure_marks_launch_before_popen(
     assert lifecycle is not None
     assert lifecycle.state == "exited"
     assert lifecycle.cleanup_confirmed is True
-    assert lifecycle.ended_by in {"cancelled", "not_started"} and lifecycle.return_code is None
+    assert (lifecycle.ended_by, lifecycle.return_code) == ("not_started", None)
     assert lifecycle.duration_seconds is not None and lifecycle.duration_seconds >= 0
-    assert not _process_group_alive(result.pid)
+    assert not supervisor.group_alive(result.pid)
     assert not (attempt_dir / PROCESS_IDENTITY_FILE).exists()
 
 
@@ -481,7 +472,7 @@ def test_kill_group_reports_unconfirmed_when_direct_child_reap_times_out(
     proc = Mock(pid=424243, returncode=None)
     proc.wait.side_effect = subprocess.TimeoutExpired(cmd="fake", timeout=0.0)
 
-    assert _kill_group(999999, proc) is False
+    assert _kill_group(proc, 999999) is False
 
 
 def test_hard_parent_death_before_identity_commit_never_starts_trainer(tmp_path: Path) -> None:
@@ -603,7 +594,7 @@ with open(os.devnull, "w") as output:
 
         os.kill(parent.pid, signal.SIGKILL)
         parent.wait(timeout=5)
-        assert cleanup_stale_trial_process(identity, grace_seconds=0.2) is True
+        assert cleanup_stale_trial_process(identity) is True
     finally:
         if parent.poll() is None:
             parent.kill()
@@ -738,15 +729,13 @@ def test_spawn_blocked_supervisor_launch_argv_and_env(
     ``-I -S`` with a minimal sanitized environment; the trainer command must
     never appear in argv."""
     import phasesweep.runtime.process as process
-    import phasesweep.runtime.shutdown as shutdown
 
     captured: dict[str, object] = {}
     real_popen = subprocess.Popen
 
-    def spy_popen(argv: list[str], **kwargs: object) -> subprocess.Popen:
-        captured["argv"] = list(argv)
-        captured["env"] = dict(kwargs.get("env") or {})  # type: ignore[arg-type]
-        return real_popen(argv, **kwargs)  # type: ignore[arg-type]
+    def spy_popen(argv: list[str], **kwargs: Unpack[PopenKwargs]) -> subprocess.Popen[bytes]:
+        captured.update(argv=list(argv), env=dict(kwargs.get("env") or {}))
+        return real_popen(argv, **kwargs)
 
     monkeypatch.setattr(process.subprocess, "Popen", spy_popen)
 
@@ -775,8 +764,7 @@ def test_spawn_blocked_supervisor_launch_argv_and_env(
     finally:
         os.close(ack_write)
         os.close(status_read)
-        _kill_group(pgid, proc)
-        shutdown._unregister(pgid)
+        _kill_group(proc, pgid)
 
 
 def test_spawn_blocked_supervisor_invalidates_pipe_fd_before_close(
@@ -795,7 +783,7 @@ def test_spawn_blocked_supervisor_invalidates_pipe_fd_before_close(
         InjectedClose(),
     )
     monkeypatch.setattr(process.subprocess, "Popen", lambda *args, **kwargs: fake_proc)
-    monkeypatch.setattr(process, "_abort_launch", lambda proc, pgid: True)
+    monkeypatch.setattr(process, "_kill_group", lambda proc, pgid=None: True)
     monkeypatch.setattr(process.os, "close", close_then_fail)
 
     with (
@@ -806,6 +794,45 @@ def test_spawn_blocked_supervisor_invalidates_pipe_fd_before_close(
         process._spawn_blocked_supervisor(stdout=fout, stderr=ferr, label="trial")
 
     assert close_calls
+
+
+def test_supervisor_exit_before_readiness_needs_no_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A root-exit tag without a PID fails launch even while the guardian keeps the pipe open."""
+    import phasesweep.runtime.process as process
+
+    fake_proc = object()
+    held_ready_writer: int | None = None
+
+    def exit_before_ready(argv: list[str], **kwargs: object) -> object:
+        nonlocal held_ready_writer
+        held_ready_writer = os.dup(int(argv[4]))
+        os.write(held_ready_writer, supervisor._TRAINER_ROOT_EXITED)
+        return fake_proc
+
+    real_pipe = os.pipe
+
+    def nonblocking_test_pipe() -> tuple[int, int]:
+        read_fd, write_fd = real_pipe()
+        # Expose a read that would block on missing PID bytes while the guardian still owns it.
+        os.set_blocking(read_fd, False)
+        return read_fd, write_fd
+
+    monkeypatch.setattr(process.os, "pipe", nonblocking_test_pipe)
+    monkeypatch.setattr(process.subprocess, "Popen", exit_before_ready)
+    monkeypatch.setattr(process, "_kill_group", lambda proc, pgid=None: True)
+
+    try:
+        with (
+            (tmp_path / "out.log").open("w") as stdout,
+            (tmp_path / "err.log").open("w") as stderr,
+            pytest.raises(RuntimeError, match="trial supervisor did not become ready"),
+        ):
+            process._spawn_blocked_supervisor(stdout=stdout, stderr=stderr, label="trial")
+    finally:
+        if held_ready_writer is not None:
+            os.close(held_ready_writer)
 
 
 def _frame(body: bytes) -> bytes:
@@ -854,29 +881,22 @@ def test_supervisor_main_rejects_malformed_payload(
     os.close(ready_read)
 
 
-@pytest.mark.parametrize(
-    ("waitpid_result", "reaped"),
-    [
-        pytest.param((0, 0), False, id="still-running"),
-        pytest.param((12345, 0), True, id="reaped"),
-    ],
-)
-def test_reap_child_is_strictly_nonblocking_and_reports_whether_it_reaped(
-    monkeypatch: pytest.MonkeyPatch,
-    waitpid_result: tuple[int, int],
-    reaped: bool,
-) -> None:
+def test_reap_child_is_strictly_nonblocking(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reap never waits for a child that is still running, and a missing child is no error."""
     calls: list[tuple[int, int]] = []
 
     def fake_waitpid(pid: int, flags: int) -> tuple[int, int]:
         calls.append((pid, flags))
-        return waitpid_result
+        if pid != 12345:
+            raise ChildProcessError(pid)
+        return (0, 0)
 
     monkeypatch.setattr("phasesweep.runtime.reaper.os.waitpid", fake_waitpid)
 
-    assert reap_child(12345) is reaped
+    reap_child(12345)
+    reap_child(54321)
 
-    assert calls == [(12345, os.WNOHANG)]
+    assert calls == [(12345, os.WNOHANG), (54321, os.WNOHANG)]
 
 
 _SIGTERM_IGNORING_CHILD_SCRIPT = (
@@ -932,26 +952,27 @@ def test_unexpected_status_read_failure_preserves_cleanup_evidence(
 ) -> None:
     """A post-launch wait failure cannot leave an untracked trainer running."""
     import phasesweep.runtime.process as process
-    import phasesweep.runtime.reaper as reaper
     import phasesweep.runtime.shutdown as shutdown
 
     attempt_dir = tmp_path / "trial"
-    real_read_frame = process._read_pipe_frame
-    frame_reads = 0
+    real_read_exact = process._supervisor.read_exact
+    real_fd_ready = process.fd_ready
 
-    def fail_execution_status_read(_fd: int, _size: int) -> bytes:
+    def fail_execution_status_read(*_args: object, **_kwargs: object) -> NoReturn:
         raise OSError("injected execution status read failure")
 
-    def read_ready_then_arm_failure(fd: int, size: int, *, deadline: float) -> bytes | None:
-        nonlocal frame_reads
-        frame_reads += 1
-        if frame_reads == 2:
-            raise OSError("injected execution status read failure")
-        frame = real_read_frame(fd, size, deadline=deadline)
+    def fail_status_wait(fd: int, *, timeout: float, write: bool = False) -> bool:
+        if write:
+            return real_fd_ready(fd, timeout=timeout, write=True)
+        fail_execution_status_read()
+
+    def read_ready_then_arm_failure(fd: int, size: int) -> bytes | None:
+        frame = real_read_exact(fd, size)
         monkeypatch.setattr(process.os, "read", fail_execution_status_read)
+        monkeypatch.setattr(process, "fd_ready", fail_status_wait)
         return frame
 
-    monkeypatch.setattr(process, "_read_pipe_frame", read_ready_then_arm_failure)
+    monkeypatch.setattr(process._supervisor, "read_exact", read_ready_then_arm_failure)
     if not cleanup_confirmed:
         _report_uncertain_after_real_terminate(monkeypatch)
 
@@ -975,7 +996,7 @@ def test_unexpected_status_read_failure_preserves_cleanup_evidence(
         attempt_dir,
         expected_attempt_id="status-read-failure",
     )
-    assert not reaper._process_group_alive(identity.pgid)
+    assert not supervisor.group_alive(identity.pgid)
     with shutdown._lock:
         assert identity.pgid not in shutdown._active_children
     lifecycle = read_attempt_lifecycle(
@@ -1333,64 +1354,30 @@ def test_in_band_guardian_wait_reports_uncertainty_instead_of_hanging() -> None:
 
 @pytest.mark.parametrize("state", ["Z", "X"])
 @pytest.mark.parametrize(
-    ("unreadable_pgid", "expected"),
-    [
-        pytest.param(9999, ((11,), True, True), id="unrelated-entry-is-irrelevant"),
-        pytest.param(1234, ((11, 22), False, False), id="possible-member-is-uncertain"),
-    ],
-)
-def test_proc_scan_scopes_unreadable_entries_to_the_target_group(
-    monkeypatch: pytest.MonkeyPatch,
-    state: str,
-    unreadable_pgid: int,
-    expected: tuple[tuple[int, ...], bool, bool],
-) -> None:
-    """Exited Z/X members stay conclusive despite unreadable unrelated processes.
-
-    The ``Z`` member lists only its own thread, as a dead, unreaped zombie does.
-    """
-    monkeypatch.setattr("phasesweep.runtime.reaper.sys", SimpleNamespace(platform="linux"))
-    real_iterdir = Path.iterdir
-
-    def fake_iterdir(path: Path):
-        if path == Path("/proc"):
-            return iter((Path("/proc/11"), Path("/proc/22")))
-        if path == Path("/proc/11/task"):
-            return iter((Path("/proc/11/task/11"),))
-        return real_iterdir(path)
-
-    def fake_stat(path: Path) -> tuple[_ProcStat | None, bool]:
-        if path.name == "11":
-            return _ProcStat(state=state, pgrp=1234, starttime=1), True
-        return None, False
-
-    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
-    monkeypatch.setattr("phasesweep.runtime.reaper._read_proc_stat_result", fake_stat)
-    monkeypatch.setattr("phasesweep.runtime.reaper.os.getpgid", lambda _pid: unreadable_pgid)
-
-    scan = _group_member_pids(1234)
-
-    assert (scan.pids, scan.complete, scan.all_members_terminal) == expected
-
-
-@pytest.mark.parametrize("state", ["Z", "X"])
-@pytest.mark.parametrize(
     ("unreadable_pgid", "expected_alive"),
     [
         pytest.param(9999, False, id="unrelated-entry-is-irrelevant"),
         pytest.param(1234, True, id="possible-member-keeps-lease"),
+        pytest.param(ProcessLookupError, False, id="vanished-entry-is-irrelevant"),
+        pytest.param(PermissionError, True, id="unknown-group-keeps-lease"),
     ],
 )
-def test_guardian_proc_scan_ignores_only_proven_unrelated_entries(
+def test_group_probe_ignores_only_proven_unrelated_entries(
     monkeypatch: pytest.MonkeyPatch,
     state: str,
-    unreadable_pgid: int,
+    unreadable_pgid: int | type[OSError],
     expected_alive: bool,
 ) -> None:
-    """The stdlib guardian releases Z/X groups only with target-scoped complete evidence.
+    """A Z/X group is gone only when ``getpgid`` proves each unreadable entry outside it.
 
     The ``Z`` member lists only its own thread, as a dead, unreaped zombie does.
     """
+
+    def fake_getpgid(target: int) -> int:
+        if isinstance(unreadable_pgid, int):
+            return unreadable_pgid
+        raise unreadable_pgid(target)
+
     monkeypatch.setattr(supervisor, "sys", SimpleNamespace(platform="linux"))
 
     real_open = builtins.open
@@ -1410,34 +1397,10 @@ def test_guardian_proc_scan_ignores_only_proven_unrelated_entries(
     tasks.__iter__.return_value = (SimpleNamespace(name="11"),)
     listings = {"/proc": entries, "/proc/11/task": tasks}
     monkeypatch.setattr("phasesweep.runtime.supervisor.os.scandir", listings.__getitem__)
-    monkeypatch.setattr("phasesweep.runtime.supervisor.os.getpgid", lambda _pid: unreadable_pgid)
+    monkeypatch.setattr("phasesweep.runtime.supervisor.os.getpgid", fake_getpgid)
     monkeypatch.setattr(builtins, "open", fake_open)
 
-    assert supervisor._trainer_group_alive(1234) is expected_alive
-
-
-@pytest.mark.parametrize(
-    ("pgid_result", "expected"),
-    [
-        pytest.param(1234, True, id="group-member"),
-        pytest.param(99, False, id="other-group"),
-        pytest.param(ProcessLookupError, False, id="gone-process"),
-        pytest.param(PermissionError, None, id="unknown-group"),
-    ],
-)
-def test_guardian_decides_an_unreadable_process_by_getpgid(
-    monkeypatch: pytest.MonkeyPatch, pgid_result: int | type[OSError], expected: bool | None
-) -> None:
-    """Without ``stat``, ``getpgid`` says whether a process is in the trainer group."""
-
-    def fake_getpgid(target: int) -> int:
-        if isinstance(pgid_result, int):
-            return pgid_result
-        raise pgid_result(target)
-
-    monkeypatch.setattr("phasesweep.runtime.supervisor.os.getpgid", fake_getpgid)
-
-    assert supervisor._unreadable_member(22, 1234) is expected
+    assert supervisor.group_alive(1234) is expected_alive
 
 
 @pytest.mark.parametrize(
@@ -1524,7 +1487,7 @@ def test_guardian_asks_about_adopted_children_after_the_group(
         seen.append("adopted")
         return [1235, 22]
 
-    monkeypatch.setattr(supervisor, "_trainer_group_alive", group_check)
+    monkeypatch.setattr(supervisor, "group_alive", group_check)
     monkeypatch.setattr(supervisor, "_children_remain", children_check)
     monkeypatch.setattr(supervisor, "_adopted_children", adopted)
     members: list[int] = []
@@ -1713,88 +1676,16 @@ def test_shutdown_handler_ignores_reentrant_signal_during_cleanup(
     assert subsequent.value.signum == signal.SIGINT
 
 
-def test_process_group_alive_uses_cached_members(
-    tmp_path: Path,
+def test_group_probe_keeps_a_visible_group_without_listed_members(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Linux procfs probes reuse live cached members without rescanning."""
-    monkeypatch.setattr("phasesweep.runtime.reaper.sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr("phasesweep.runtime.reaper._PROC", tmp_path)
-    monkeypatch.setattr("phasesweep.runtime.reaper._process_group_exists", lambda pgid: True)
-    monkeypatch.setattr(
-        "phasesweep.runtime.reaper._group_member_pids",
-        lambda pgid: (_ for _ in ()).throw(AssertionError("must not rescan /proc")),
-    )
-    monkeypatch.setattr("phasesweep.runtime.reaper._member_pids_alive", lambda pgid, pids: True)
+    """A group ``killpg`` finds but the procfs scan lists no member of stays alive."""
+    entries = MagicMock()
+    entries.__iter__.return_value = ()
+    monkeypatch.setattr("phasesweep.runtime.supervisor.os.killpg", lambda *_args: None)
+    monkeypatch.setattr("phasesweep.runtime.supervisor.os.scandir", lambda _path: entries)
 
-    assert _process_group_alive_with_members(1234, {11}) is True
-
-
-def test_process_group_alive_refreshes_when_cached_members_are_gone(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Linux procfs probes replace exhausted cached members with the current scan."""
-    monkeypatch.setattr("phasesweep.runtime.reaper.sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr("phasesweep.runtime.reaper._PROC", tmp_path)
-    member_sets: list[set[int]] = []
-    scans: list[int] = []
-
-    monkeypatch.setattr("phasesweep.runtime.reaper._process_group_exists", lambda pgid: True)
-
-    def fake_group_member_pids(pgid: int) -> _GroupMemberScan:
-        scans.append(pgid)
-        return _GroupMemberScan(pids=(22,), complete=True, all_members_terminal=False)
-
-    def fake_member_pids_alive(pgid: int, pids: set[int] | list[int]) -> bool:
-        member_sets.append(set(pids))
-        return 22 in pids
-
-    monkeypatch.setattr("phasesweep.runtime.reaper._group_member_pids", fake_group_member_pids)
-    monkeypatch.setattr("phasesweep.runtime.reaper._member_pids_alive", fake_member_pids_alive)
-
-    member_pids = {11}
-
-    assert _process_group_alive_with_members(1234, member_pids) is True
-    assert member_pids == {22}
-    assert scans == [1234]
-    assert member_sets == [{11}, {22}]
-
-
-@pytest.mark.parametrize(
-    ("scan", "expected_alive"),
-    [
-        pytest.param(
-            _GroupMemberScan(pids=(), complete=True, all_members_terminal=False),
-            True,
-            id="empty-kernel-visible-group-is-uncertain",
-        ),
-        pytest.param(
-            _GroupMemberScan(pids=(22,), complete=False, all_members_terminal=True),
-            True,
-            id="incomplete-zombie-scan-is-uncertain",
-        ),
-        pytest.param(
-            _GroupMemberScan(pids=(22,), complete=True, all_members_terminal=True),
-            False,
-            id="complete-zombie-only-group-is-dead",
-        ),
-    ],
-)
-def test_process_group_absence_requires_complete_terminal_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    scan: _GroupMemberScan,
-    expected_alive: bool,
-) -> None:
-    """Linux procfs marks a visible group dead only with complete terminal evidence."""
-    monkeypatch.setattr("phasesweep.runtime.reaper.sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr("phasesweep.runtime.reaper._PROC", tmp_path)
-    monkeypatch.setattr("phasesweep.runtime.reaper._process_group_exists", lambda pgid: True)
-    monkeypatch.setattr("phasesweep.runtime.reaper._group_member_pids", lambda pgid: scan)
-    monkeypatch.setattr("phasesweep.runtime.reaper._member_pids_alive", lambda pgid, pids: False)
-
-    assert _process_group_alive_with_members(1234, None) is expected_alive
+    assert supervisor.group_alive(1234)
 
 
 @pytest.mark.parametrize(
@@ -1821,12 +1712,9 @@ def test_terminate_process_group_reports_cleanup_status(
             raise kill_error
 
     monkeypatch.setattr("phasesweep.runtime.reaper.os.killpg", fake_killpg)
-    monkeypatch.setattr(
-        "phasesweep.runtime.reaper._process_group_alive_with_members",
-        lambda pgid, member_pids: group_survives,
-    )
+    monkeypatch.setattr(supervisor, "group_alive", lambda pgid: group_survives)
 
-    assert _terminate_process_group(1234, grace_seconds=0.0) is expected
+    assert _terminate_process_groups((1234,), grace_seconds=0.0) == {1234: expected}
     assert required_signals.issubset({sig for _, sig in calls})
 
 

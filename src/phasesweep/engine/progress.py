@@ -1,8 +1,7 @@
 """Engine progress lines and process-scoped warnings.
 
 A live phase reports one rerun line per rerun, and per trial a line as its trainer starts and
-one as it finishes; recovery reports the trials it settles as trial lines marked recovered. A
-dry run previews its phases with the plain ``phase=… study=…`` header on the same report channel.
+one as it finishes; recovery reports the trials it settles as trial lines marked recovered.
 """
 
 from __future__ import annotations
@@ -13,23 +12,24 @@ from collections.abc import Hashable, Mapping, Sequence
 import optuna
 
 from phasesweep.config.models import Experiment, Phase, _wandb_query
-from phasesweep.engine.bounds import trial_outcome_reason
+from phasesweep.engine.bounds import trial_reason
 from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, RERUN_OF_ATTR
 from phasesweep.evidence.models import is_extremum_key
-from phasesweep.run_report import report, rerun_line, trial_line, trial_start_line
+from phasesweep.run_report import duration_text, progress_line, report
+from phasesweep.runtime.terminal import Style, objective_text, param_facts, param_text
 
 # Warnings keep the phase channel that run.log readers match on.
 log = logging.getLogger("phasesweep.engine.phase")
 _WARNED: set[Hashable] = set()
 
+#: How the console styles a trial state that needs attention; other states print plain.
+_STATE_STYLES: dict[str, Style] = {"FAIL": "error", "INFEASIBLE": "error", "INTERRUPTED": "warning"}
+
 
 def _warn_once(logger: logging.Logger, key: Hashable, message: str, *args: object) -> None:
-    """Log a warning once per process for its namespaced identity.
-
-    Callers include the warning kind in ``key`` so separate diagnostics never
-    suppress one another. The supplied logger retains each diagnostic's channel.
+    """Log a warning once per process for its key, which leads with the warning kind.
 
     :param logging.Logger logger: Logger that emits the warning.
     :param Hashable key: Warning kind and the identities defining its scope.
@@ -45,8 +45,6 @@ def _warn_deferred_extraction(
     attempt_id: str, phase_name: str, trial_number: int, *, persistent: bool
 ) -> None:
     """Explain once across shutdown and reconciliation what becomes of unextracted training.
-
-    Only a persistent study outlives the run to extract it later; ``storage: null`` loses it.
 
     :param str attempt_id: Attempt whose completed training was not extracted.
     :param str phase_name: Owning phase.
@@ -65,123 +63,67 @@ def _warn_deferred_extraction(
     _warn_once(log, ("deferred-extraction", attempt_id), message, trial_number, phase_name)
 
 
-def _log_phase_header(
-    phase: Phase,
-    study_name: str,
-    *,
-    finished: int,
-    remaining: int,
-    reruns: int,
-    logger: logging.Logger,
-) -> None:
-    """Log the line that opens a phase's preview in a dry run.
+def _configuration_tail(phase: Phase, params: Mapping[str, object]) -> list[str]:
+    """Name what a trial runs, for the start of its line's tail: params, then its repeat.
 
-    :param Phase phase: The phase about to run or replay.
-    :param str study_name: Its Optuna study name.
-    :param int finished: Trials that count toward its target.
-    :param int remaining: Trials still needed to reach ``phase.n_trials``.
-    :param int reruns: Reruns it schedules, for interrupted trials and for the failed grid
-        cells a raised ``n_trials`` retries.
-    :param logging.Logger logger: The dry run's report channel.
-    """
-    logger.info(
-        "phase=%s study=%s finished=%d remaining=%d reruns=%d n_jobs=%d",
-        phase.name,
-        study_name,
-        finished,
-        remaining,
-        reruns,
-        phase.n_jobs,
-    )
-
-
-def _log_finished_trial(
-    experiment: Experiment, phase: Phase, trial: optuna.trial.FrozenTrial, finished: int
-) -> None:
-    """Report one finished trial's state, objective, duration, parameters and first cause line.
-
-    The state is the one :func:`~phasesweep.engine.optuna._trial_count_state` reports, which
-    fixes the trial's recorded outcome: ``COMPLETE`` is a success, ``INFEASIBLE`` and
-    ``FAIL`` are failures, and ``INTERRUPTED`` is an interruption. Repeat values and rerun
-    sources are noted beside the configuration parameters.
-
-    :param Experiment experiment: The experiment the phase belongs to.
-    :param Phase phase: The phase the trial belongs to.
-    :param optuna.trial.FrozenTrial trial: The just-finished trial.
-    :param int finished: Trials of the phase's study that counted toward its target when
-        this trial's outcome was recorded, this one included unless it was interrupted.
-    """
-    seconds = None if trial.duration is None else trial.duration.total_seconds()
-    _report_trial(experiment, phase, trial, finished, seconds=seconds, recovered=False)
-
-
-def _log_recovered_trial(
-    experiment: Experiment, phase: Phase, trial: optuna.trial.FrozenTrial, finished: int
-) -> None:
-    """Report a trial a later run's recovery settled, as its own run would have, marked recovered.
-
-    The seconds are the trainer's recorded duration: Optuna's own spans the recovery too.
-
-    :param Experiment experiment: The producing configuration of the trial's attempt.
-    :param Phase phase: That configuration's phase.
-    :param optuna.trial.FrozenTrial trial: The trial, reloaded after its terminal transition.
-    :param int finished: Trials of the phase's study that count toward its target now.
-    """
-    duration = trial.user_attrs.get(DURATION_ATTR)
-    seconds = float(duration) if isinstance(duration, int | float) else None
-    _report_trial(experiment, phase, trial, finished, seconds=seconds, recovered=True)
-
-
-def _repeat_split(
-    phase: Phase, params: Mapping[str, object]
-) -> tuple[dict[str, object], tuple[str, object] | None]:
-    """Split a trial's parameters into its configuration and the repeat value it runs.
-
-    :param Phase phase: The trial's phase.
+    :param Phase phase: The trial's phase, whose repeat key is named apart.
     :param Mapping[str, object] params: The trial's parameters.
-    :return tuple[dict[str, object], tuple[str, object] | None]: The parameters without the
-        repeat key, and that key and value when the phase repeats.
+    :return list[str]: One ``key=value`` fact per param, then ``repeat key=value``.
     """
-    axis = repeat_axis(phase)
-    repeat = None
+    axis = repeat_axis(phase.repeats, phase.sampler.type)
+    tail = param_facts(
+        {key: value for key, value in params.items() if axis is None or key != axis.key}
+    )
     if axis is not None and axis.key in params:
-        repeat = (axis.key, params[axis.key])
-    return {key: value for key, value in params.items() if axis is None or key != axis.key}, repeat
+        tail.append(f"repeat {axis.key}={param_text(params[axis.key])}")
+    return tail
 
 
-def _report_trial(
+def log_trial_line(
     experiment: Experiment,
     phase: Phase,
     trial: optuna.trial.FrozenTrial,
     finished: int,
     *,
-    seconds: float | None,
     recovered: bool,
 ) -> None:
-    """Report one finished trial's line.
+    """Report one finished trial's state, objective, duration, parameters and first cause line.
 
-    :param Experiment experiment: The experiment the phase belongs to.
+    :param Experiment experiment: The experiment the phase belongs to, for a recovered trial
+        the configuration that produced its attempt.
     :param Phase phase: The phase the trial belongs to.
     :param optuna.trial.FrozenTrial trial: The finished trial.
-    :param int finished: The trial's place in the phase's completion order.
-    :param float | None seconds: Trainer seconds, ``None`` when none were recorded.
-    :param bool recovered: Whether recovery settled the trial.
+    :param int finished: Trials of the phase's study that count toward its target now.
+    :param bool recovered: Whether a later run's recovery settled the trial.
     """
-    params, repeat = _repeat_split(phase, trial.params)
+    if recovered:
+        # Optuna's span also covers the recovery, so the trainer's recorded time is shown.
+        duration = trial.user_attrs.get(DURATION_ATTR)
+        seconds = float(duration) if isinstance(duration, int | float) else None
+    else:
+        seconds = None if trial.duration is None else trial.duration.total_seconds()
+    state = _trial_count_state(trial, experiment)
+    facts = [
+        f"trial {trial.number}",
+        state,
+        None if trial.value is None else f"{experiment.metric.name} {objective_text(trial.value)}",
+        None if seconds is None else duration_text(seconds),
+        f"{finished}/{phase.n_trials}",
+    ]
+    tail = _configuration_tail(phase, trial.params)
+    if (rerun_of := trial.user_attrs.get(RERUN_OF_ATTR)) is not None:
+        tail.append(f"rerun of {rerun_of}")
+    if recovered:
+        tail.append("recovered")
+    style = _STATE_STYLES.get(state)
     report.info(
-        trial_line(
+        progress_line(
             experiment,
             phase,
-            number=trial.number,
-            state=_trial_count_state(trial, experiment),
-            value=trial.value,
-            seconds=seconds,
-            finished=finished,
-            params=params,
-            repeat=repeat,
-            rerun_of=trial.user_attrs.get(RERUN_OF_ATTR),
-            reason=_first_cause_line(trial, experiment),
-            recovered=recovered,
+            [fact for fact in facts if fact is not None],
+            tail,
+            note=_first_cause_line(trial, experiment),
+            marked=None if style is None else (state, style),
         )
     )
 
@@ -202,29 +144,22 @@ def _log_trial_start(
     :param str | None gpu: The devices its trainer sees, ``None`` or empty when it leases none.
     :param bool in_place: Whether it continues its source's trial directory.
     """
-    params, repeat = _repeat_split(phase, trial.params)
-    report.info(
-        trial_start_line(
-            experiment,
-            phase,
-            number=trial.number,
-            gpu=gpu,
-            params=params,
-            repeat=repeat,
-            resumes=trial.user_attrs.get(RERUN_OF_ATTR) if in_place else None,
-        )
-    )
+    tail = _configuration_tail(phase, trial.params)
+    if in_place and (resumes := trial.user_attrs.get(RERUN_OF_ATTR)) is not None:
+        tail.append(f"resumes trial {resumes}")
+    head = [f"trial {trial.number}", "RUNNING", *([f"gpu {gpu}"] if gpu else [])]
+    report.info(progress_line(experiment, phase, head, tail))
 
 
 def _first_cause_line(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str | None:
-    """Return the first line of a trial's recorded outcome cause, or of its measurement's notes.
+    """Return the first line of the reason the trial table shows for a trial.
 
-    :param optuna.trial.FrozenTrial trial: Trial whose outcome record is read.
+    :param optuna.trial.FrozenTrial trial: Trial whose failure or outcome record is read.
     :param Experiment experiment: Config whose bounds judge a measured trial.
-    :return str | None: The first line of :func:`~phasesweep.engine.bounds.trial_outcome_reason`,
+    :return str | None: The first line of :func:`~phasesweep.engine.bounds.trial_reason`,
         or ``None`` when it supplies no text.
     """
-    cause = trial_outcome_reason(trial, experiment)
+    cause = trial_reason(trial, experiment)
     lines = cause.strip().splitlines() if cause else []
     return lines[0] if lines else None
 
@@ -235,12 +170,7 @@ def _log_reruns(
     study: optuna.Study,
     reruns: Sequence[tuple[int, int]],
 ) -> None:
-    """Report each interrupted rerun or failed grid-cell retry and its source's cause.
-
-    One further line warns when reruns launch in a directory that holds a finished attempt's
-    model, which an interrupted attempt's resume never does, and one when they continue an
-    earlier attempt's directory while a W&B ``.min`` or ``.max`` key is read without
-    ``merge_attempts``.
+    """Report each interrupted rerun or failed grid-cell retry and its source's cause, and warn about directory reuse.
 
     :param Experiment experiment: The experiment the phase belongs to.
     :param Phase phase: The phase whose study scheduled the reruns.
@@ -253,23 +183,19 @@ def _log_reruns(
     trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
     for source, rerun in reruns:
         report.info(
-            rerun_line(
+            progress_line(
                 experiment,
                 phase,
-                number=rerun,
-                source=source,
-                reason=_first_cause_line(trials[source], experiment),
+                [f"trial {rerun}", f"RERUN of trial {source}"],
+                note=_first_cause_line(trials[source], experiment),
             )
         )
     # The trial-directory rules import this module, so they load on first use.
     from phasesweep.engine.ledger import phase_studies_for
     from phasesweep.engine.paths import _phase_dir
-    from phasesweep.engine.trial_dirs import (
-        reruns_continuing_a_directory,
-        reruns_over_finished_results,
-    )
+    from phasesweep.engine.trial_dirs import rerun_directory_reuse
 
-    overwriting = reruns_over_finished_results(
+    overwriting, continuing = rerun_directory_reuse(
         phase_studies_for(study), trials, [rerun for _, rerun in reruns]
     )
     if len(overwriting) == 1:
@@ -294,10 +220,7 @@ def _log_reruns(
     unmerged = [
         key for key in query.numeric_keys if key not in query.merged_keys and is_extremum_key(key)
     ]
-    continuing = unmerged and reruns_continuing_a_directory(
-        phase_studies_for(study), trials, [rerun for _, rerun in reruns]
-    )
-    if continuing:
+    if unmerged and continuing:
         # W&B computes a define_metric aggregate per run, so a resumed trainer's covers only
         # the rows it logged; a key the trainer writes itself is right as read.
         log.warning(

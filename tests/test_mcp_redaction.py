@@ -14,27 +14,28 @@ from phasesweep.config.models import Metric
 from phasesweep.config.search import FloatParam
 from phasesweep.engine.confound import _confound_summary
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.read import PhaseWinnerView, read_status
+from phasesweep.engine.read import PhaseWinnerView, ResultContext, read_status
 from phasesweep.engine.repeats import RepeatsSummary
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import WinnerSource
 from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.mcp.redaction import (
-    _tracking_delivery_payload,
     intersect_visible_params,
     status_payload,
     winners_payload,
 )
+from phasesweep.mcp.registry import VisibleParamsPolicy
 from phasesweep.mcp.snapshots import (
     MetricSnapshot,
     ObjectiveEvidenceSnapshot,
+    StatusSnapshot,
     WinnerSnapshot,
     capture_result_snapshot,
-    status_snapshot,
-    winner_snapshot,
+    run_result_snapshot,
 )
 from phasesweep.runtime.json import json_object
+from phasesweep.tracking.publication import DeliveryCounts
 from tests.conftest import (
     make_experiment,
     single_trial_confound,
@@ -57,6 +58,28 @@ _METRIC = MetricSnapshot(
 )
 
 
+def _status(
+    result_phase_plan: list[str],
+    *,
+    current_generation_id: str | None = None,
+    represented_generation_id: str | None = None,
+    result_context: ResultContext = "current_config",
+    published_config_matches_current: bool | None = None,
+) -> StatusSnapshot:
+    """Build a status with no phase counts, as the winners payload reads it."""
+    return StatusSnapshot(
+        current_generation_id=current_generation_id,
+        represented_generation_id=represented_generation_id,
+        publication_integrity="ok",
+        metric=_METRIC,
+        phases=[],
+        summary_present=False,
+        result_context=result_context,
+        published_config_matches_current=published_config_matches_current,
+        result_phase_plan=result_phase_plan,
+    )
+
+
 def _winner(view: PhaseWinnerView) -> WinnerSnapshot:
     """Project a hand-built read view as a live read does, with one-trial confound verdicts."""
     confound = _confound_summary(
@@ -65,24 +88,38 @@ def _winner(view: PhaseWinnerView) -> WinnerSnapshot:
         extractor_kind="json",
         persistent=False,
     )
-    return winner_snapshot(replace(view, confound=confound))
+    status = {
+        "current_generation_id": None,
+        "published_generation_id": None,
+        "represented_generation_id": None,
+        "is_published": False,
+        "publication_integrity": "absent",
+        "result_context": "current_config",
+        "published_config_matches_current": None,
+        "result_phase_plan": [],
+        "metric": _METRIC.model_dump(),
+        "phases": [],
+        "summary_present": False,
+    }
+    snapshot = run_result_snapshot(
+        status, [replace(view, confound=confound)], represented_config_fingerprint=None
+    )
+    return snapshot.winners[0]
 
 
 def _winners_payload(
     experiment_id: str,
     views: list[PhaseWinnerView],
     *,
-    visible_params: object = "none",
+    visible_params: VisibleParamsPolicy = "none",
 ) -> dict[str, object]:
     return winners_payload(
         experiment_id,
+        _status(["p"]),
         [_winner(view) for view in views],
-        metric=_METRIC,
-        declared_phases=["p"],
         result_source="current_shared_study",
-        publication_integrity="ok",
-        current_generation_id=None,
-        visible_params=visible_params,  # type: ignore[arg-type]
+        run_id=None,
+        visible_params=visible_params,
     )
 
 
@@ -260,7 +297,7 @@ def test_assert_no_sensitive_actually_catches_a_leak() -> None:
 )
 def test_winners_payload_applies_visible_params_policy(
     params: dict[str, object],
-    policy: object,
+    policy: VisibleParamsPolicy,
     expected: dict[str, object],
     redacted: bool,
 ) -> None:
@@ -315,16 +352,23 @@ def test_winners_payload_applies_visible_params_policy(
     ],
 )
 def test_visible_params_intersection_never_broadens_either_policy(
-    launch_policy: object,
-    current_policy: object,
-    expected: object,
+    launch_policy: VisibleParamsPolicy,
+    current_policy: VisibleParamsPolicy,
+    expected: VisibleParamsPolicy,
 ) -> None:
-    assert intersect_visible_params(launch_policy, current_policy) == expected  # type: ignore[arg-type]
+    assert intersect_visible_params(launch_policy, current_policy) == expected
 
 
 def test_winners_payload_computes_phase_completeness_and_provenance() -> None:
     payload = winners_payload(
         "exp",
+        _status(
+            ["p1", "p2"],
+            current_generation_id="generation-new",
+            represented_generation_id="generation-new",
+            result_context="represented_generation",
+            published_config_matches_current=False,
+        ),
         [
             _winner(
                 PhaseWinnerView(
@@ -345,15 +389,9 @@ def test_winners_payload_computes_phase_completeness_and_provenance() -> None:
                 )
             )
         ],
-        metric=_METRIC,
-        declared_phases=["p1", "p2"],
         result_source="frozen_run_snapshot",
-        publication_integrity="ok",
-        current_generation_id="generation-new",
         run_id="exp-run",
-        represented_generation_id="generation-new",
-        result_context="represented_generation",
-        published_config_matches_current=False,
+        visible_params="none",
     )
 
     assert payload["run_id"] == "exp-run"
@@ -382,6 +420,11 @@ def test_winners_payload_exposes_observed_values() -> None:
     )
     payload = winners_payload(
         "exp",
+        _status(
+            ["p1", "p2"],
+            current_generation_id="generation-1",
+            represented_generation_id="generation-1",
+        ),
         [
             _winner(
                 PhaseWinnerView(
@@ -390,13 +433,9 @@ def test_winners_payload_exposes_observed_values() -> None:
             ),
             _winner(PhaseWinnerView("p2", 3, 0.2, {}, {}, None, False, source=source)),
         ],
-        metric=_METRIC,
-        declared_phases=["p1", "p2"],
         result_source="frozen_run_snapshot",
-        publication_integrity="ok",
-        current_generation_id="generation-1",
         run_id="exp-run",
-        represented_generation_id="generation-1",
+        visible_params="none",
     )
 
     assert [phase["observed"] for phase in payload["phases"]] == [{"peak": 7.5}, {}]
@@ -423,6 +462,11 @@ def test_winner_payload_exposes_repeats_spread_but_not_repeat_key() -> None:
     }
     payload = winners_payload(
         "exp",
+        _status(
+            ["p1"],
+            current_generation_id="generation-1",
+            represented_generation_id="generation-1",
+        ),
         [
             _winner(
                 PhaseWinnerView(
@@ -438,13 +482,9 @@ def test_winner_payload_exposes_repeats_spread_but_not_repeat_key() -> None:
                 )
             )
         ],
-        metric=_METRIC,
-        declared_phases=["p1"],
         result_source="frozen_run_snapshot",
-        publication_integrity="ok",
-        current_generation_id="generation-1",
         run_id="exp-run",
-        represented_generation_id="generation-1",
+        visible_params="none",
     )
 
     (phase,) = payload["phases"]
@@ -504,7 +544,7 @@ def test_trial_failure_reasons_and_their_stderr_quote_never_reach_status_or_snap
         status,
         status_payload(
             "srv",
-            status_snapshot(status),
+            run_result_snapshot(status, [], represented_config_fingerprint=None).status,
             {"run_id": "run-1"},
             tracking_delivery=None,
             result_source="current_shared_study",
@@ -517,15 +557,27 @@ def test_trial_failure_reasons_and_their_stderr_quote_never_reach_status_or_snap
         assert_no_sensitive(payload, ["STDERR_SENTINEL", "leaked-credential-123", "non-zero exit"])
 
 
-def test_the_delivery_remedy_counts_records_and_run_creations_apart() -> None:
+def test_the_delivery_remedy_counts_records_and_run_creations_apart(tmp_path: Path) -> None:
     """``pending`` sums the two, and the remedy words them as a run's closing line does, once the run has ended."""
-    ended = {"state": "stopped", "run_id": "run-1"}
+    status = run_result_snapshot(
+        read_status(make_experiment(persistent=tmp_path)), [], represented_config_fingerprint=None
+    ).status
 
-    both = _tracking_delivery_payload({"records": 2, "creations": 1, "delivered": 3}, ended)
-    creations = _tracking_delivery_payload({"records": 0, "creations": 1, "delivered": 0}, ended)
-    running = _tracking_delivery_payload(
-        {"records": 2, "creations": 1, "delivered": 3}, {"state": "running", "run_id": "run-1"}
-    )
+    def delivery(counts: DeliveryCounts, state: str) -> dict[str, object]:
+        payload = status_payload(
+            "srv",
+            status,
+            {"state": state, "run_id": "run-1"},
+            tracking_delivery=counts,
+            result_source="current_shared_study",
+            elapsed_seconds=None,
+        )["tracking_delivery"]
+        assert isinstance(payload, dict)
+        return payload
+
+    both = delivery(DeliveryCounts(records=2, creations=1, delivered=3), "stopped")
+    creations = delivery(DeliveryCounts(records=0, creations=1, delivered=0), "stopped")
+    running = delivery(DeliveryCounts(records=2, creations=1, delivered=3), "running")
 
     assert (both["pending"], both["delivered"]) == (3, 3)
     assert isinstance(both["remedy"], str) and both["remedy"].startswith(
@@ -537,16 +589,3 @@ def test_the_delivery_remedy_counts_records_and_run_creations_apart() -> None:
         "MLflow: 1 unconfirmed run creation pending for this run; "
     )
     assert (running["pending"], running["remedy"]) == (3, None)
-
-
-def test_winners_payload_defaults_claim_no_historical_provenance() -> None:
-    """An undisclosed provenance reads as unknown, never as "no drift".
-
-    The defaults exist for callers that have no represented generation to
-    describe (nothing published), so they must not assert that the current
-    config produced the result or that it still matches.
-    """
-    payload = _winners_payload("exp", [])
-
-    assert payload["result_context"] == "current_config"
-    assert payload["published_config_matches_current"] is None

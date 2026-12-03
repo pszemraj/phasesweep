@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from phasesweep.runtime import darwin, reaper
+from phasesweep.runtime import darwin, reaper, supervisor
 
 
 @pytest.fixture
@@ -33,7 +33,7 @@ def test_darwin_namespace_never_matches_linux(darwin_reaper):
 def test_unreadable_or_reused_darwin_pid_never_authorizes_signals(monkeypatch, darwin_reaper, info):
     monkeypatch.setattr(reaper, "is_pid_alive", lambda _pid: True)
     monkeypatch.setattr(reaper, "read_process_info", lambda _pid: info)
-    monkeypatch.setattr(reaper, "_process_group_exists", lambda _pgid: True)
+    monkeypatch.setattr(supervisor, "group_alive", lambda _pgid: True)
     monkeypatch.setattr(
         reaper.os, "killpg", lambda *_args: pytest.fail("unverified identity must not be signalled")
     )
@@ -43,28 +43,37 @@ def test_unreadable_or_reused_darwin_pid_never_authorizes_signals(monkeypatch, d
 
 def test_darwin_saved_group_leader_requires_exact_starttime(monkeypatch, darwin_reaper):
     monkeypatch.setattr(reaper, "is_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(supervisor, "group_alive", lambda _pgid: True)
     for info, expected in [
-        (None, None),
-        (darwin.ProcessInfo(101, 123, "R"), False),
-        (darwin.ProcessInfo(102, 123, "R"), True),
-        (darwin.ProcessInfo(102, 456, "R"), False),
+        (None, "refuse"),
+        (darwin.ProcessInfo(101, 123, "R"), "terminate"),
+        (darwin.ProcessInfo(102, 123, "R"), "refuse"),
+        (darwin.ProcessInfo(102, 456, "R"), "terminate"),
     ]:
         monkeypatch.setattr(reaper, "read_process_info", lambda _pid, value=info: value)
-        assert reaper._stored_pgid_is_reused_group_leader(123, 101) is expected
+        assert reaper._stale_group_decision(None, 101, pgid=123).action == expected
 
 
 def test_darwin_zombie_is_not_a_live_runner(monkeypatch, darwin_reaper):
     monkeypatch.setattr(reaper, "is_pid_alive", lambda _pid: True)
     monkeypatch.setattr(reaper, "read_process_info", lambda _pid: darwin.ProcessInfo(101, 123, "Z"))
-    assert not reaper.is_same_live_process(123, 101)
+    # A PID above Linux's largest pid_max has no task listing on the host running the test.
+    assert not reaper.is_same_live_process(2**22 + 1, 101)
 
 
-def test_darwin_group_probe_fails_closed_without_procfs(monkeypatch, darwin_reaper):
-    monkeypatch.setattr(reaper, "_process_group_exists", lambda _pgid: True)
-    assert reaper._process_group_alive(123)
-    assert not reaper._group_member_pids(123).complete
-    monkeypatch.setattr(reaper, "_process_group_exists", lambda _pgid: False)
-    assert not reaper._process_group_alive(123)
+def test_group_probe_fails_closed_without_procfs(monkeypatch):
+    def no_procfs(path):
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(supervisor.os, "scandir", no_procfs)
+    monkeypatch.setattr(supervisor.os, "killpg", lambda _pgid, _signum: None)
+    assert supervisor.group_alive(123)
+
+    def no_group(_pgid, _signum):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(supervisor.os, "killpg", no_group)
+    assert not supervisor.group_alive(123)
 
 
 @pytest.mark.parametrize(

@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Hashable
 from pathlib import Path
-from typing import Any
 
 import yaml
 from pydantic import ValidationError
 
 from phasesweep.config.common import CONFIG_DIR_CONTEXT
 from phasesweep.config.models import Experiment
-from phasesweep.config.reference import explain_command, loc_to_path
-
-# Hint lines after a validation error; the first errors are the likeliest root causes.
-_MAX_HINTS = 3
+from phasesweep.config.reference import loc_to_path
+from phasesweep.runtime.terminal import command_line
 
 
 class ConfigError(ValueError):
@@ -27,16 +25,16 @@ class _StrictMappingLoader(yaml.SafeLoader):
 
 def _construct_mapping_strict(
     loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False
-) -> dict[Any, Any]:
+) -> dict[Hashable, object]:
     """Construct a YAML mapping, rejecting unhashable or duplicate keys.
 
     :param yaml.SafeLoader loader: Active loader for nested values.
     :param yaml.MappingNode node: Mapping node to construct.
     :param bool deep: Whether to construct nested objects deeply.
     :raises yaml.constructor.ConstructorError: A key is unhashable or duplicated.
-    :return dict: Constructed mapping.
+    :return dict[Hashable, object]: Constructed mapping.
     """
-    literal_keys: dict[Any, None] = {}
+    literal_keys: dict[Hashable, None] = {}
     merge_key_seen = False
     for key_node, _value_node in node.value:
         if key_node.tag == "tag:yaml.org,2002:merge":
@@ -112,13 +110,13 @@ def load_yaml_document(text: str) -> object:
     return value
 
 
-def _load_yaml_mapping_from_text(text: str, source: str | Path) -> dict[str, Any]:
-    """Load YAML text as a strict mapping.
+def load_yaml_mapping(text: str, source: str | Path) -> dict[object, object]:
+    """Parse YAML text whose top level must be a mapping.
 
     :param str text: YAML text to parse.
-    :param str | Path source: Human-readable source label for errors.
-    :raises ConfigError: If parsing fails or the top level is not a mapping.
-    :return dict[str, Any]: Parsed top-level YAML mapping.
+    :param str | Path source: Source label for errors.
+    :raises ConfigError: Parsing fails or the top level is not a mapping.
+    :return dict[object, object]: Parsed top-level mapping.
     """
     try:
         data = load_yaml_document(text)
@@ -139,36 +137,25 @@ def _load_yaml_mapping_from_text(text: str, source: str | Path) -> dict[str, Any
     return data
 
 
-def format_validation_error(exc: ValidationError) -> str:
-    """Render validation locations and messages without inputs or library help URLs.
+def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> str:
+    """Render one ``location: message`` line per error, without library URLs.
 
     :param ValidationError exc: Model validation failure.
-    :return str: One concise line per invalid field or model-level condition.
+    :param bool hints: Append ``see: phasesweep explain KEY`` for the first three distinct documented config keys; only an :class:`Experiment` failure has such keys.
+    :return str: The error lines, then any hint lines.
     """
     lines: list[str] = []
-    for error in exc.errors(include_input=False, include_url=False):
+    paths: list[str] = []
+    for error in exc.errors(include_url=False):
         location = ".".join(str(part) for part in error["loc"])
         message = error["msg"].removeprefix("Value error, ")
+        if error["type"] == "finite_number":
+            message = f"must be finite; got {error['input']!r}"
         lines.append(f"{location}: {message}" if location else message)
-    return "\n".join(lines)
-
-
-def describe_validation_error(exc: ValidationError) -> str:
-    """Append up to three configuration-reference hints to a validation error.
-
-    Hints name the deepest documented key for each distinct error location,
-    in error order, and are shell-quoted. Undocumented locations add no hint.
-
-    :param ValidationError exc: Validation failure of an :class:`Experiment`.
-    :return str: Concise validation messages plus up to three hint lines.
-    """
-    paths: list[str] = []
-    for error in exc.errors(include_input=False):
-        path = loc_to_path(error["loc"])
+        path = loc_to_path(error["loc"]) if hints else None
         if path is not None and path not in paths:
             paths.append(path)
-    hints = [f"see: {explain_command(path)}" for path in paths[:_MAX_HINTS]]
-    return "\n".join([format_validation_error(exc), *hints])
+    return "\n".join([*lines, *(f"see: {command_line('explain', path)}" for path in paths[:3])])
 
 
 def load_experiment_bytes(
@@ -178,8 +165,7 @@ def load_experiment_bytes(
 
     :param bytes data: Exact configuration bytes.
     :param str | Path source: Source label included in errors.
-    :param Path | None config_dir: Absolute source directory for resolving relative
-        workdir, storage, and execution.cwd paths; None keeps working-directory semantics.
+    :param Path | None config_dir: Absolute source directory for resolving relative workdir, storage, and execution.cwd paths; None keeps working-directory semantics.
     :raises ValueError: The supplied config directory is relative.
     :raises ConfigError: Invalid UTF-8, malformed YAML, duplicate keys, or a non-mapping root.
     :raises pydantic.ValidationError: Experiment model or cross-phase validation fails.
@@ -191,16 +177,13 @@ def load_experiment_bytes(
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ConfigError(f"{source}: config must be UTF-8 text: {exc}") from exc
-    parsed = _load_yaml_mapping_from_text(text, source)
+    parsed = load_yaml_mapping(text, source)
     context = None if config_dir is None else {CONFIG_DIR_CONTEXT: config_dir}
     return Experiment.model_validate(parsed, context=context)
 
 
 def load_experiment(path: str | Path) -> Experiment:
-    """Read and validate experiment YAML, rejecting duplicate keys.
-
-    Relative workdir, journal storage, and execution.cwd paths resolve against
-    the source file's directory after symlink resolution.
+    """Read and validate experiment YAML, rejecting duplicate keys; relative paths resolve against the symlink-resolved file's directory.
 
     :param str | Path path: Experiment YAML file.
     :raises OSError: The file cannot be read.

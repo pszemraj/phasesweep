@@ -22,10 +22,10 @@ from phasesweep.config.search import (
     SearchParam,
 )
 from phasesweep.engine.attempts import _record_stale_trial_outcome
+from phasesweep.engine.grid_order import _derived_seed
 from phasesweep.engine.optuna import (
     _build_sampler,
     _draw_positions,
-    _position_seed,
     _PositionCmaEsSampler,
     _sampling_trial_for_reread,
     _suggest,
@@ -139,7 +139,7 @@ def _interrupt_and_rerun(study: optuna.Study) -> int:
     for trial in [t for t in study.get_trials(deepcopy=False) if t.state.name == "RUNNING"]:
         _record_stale_trial_outcome(study, trial)
         study.tell(trial.number, state=optuna.trial.TrialState.FAIL)
-    reruns = _record_reruns(study)
+    reruns = _record_reruns(study, None)
     trials = study.get_trials(deepcopy=False)
     # A rerun reuses its source's configuration; it never redraws one.
     assert all(trials[rerun].params == trials[source].params for source, rerun in reruns)
@@ -289,7 +289,7 @@ def test_seeded_random_draws_the_same_set_however_it_is_interrupted(
 
 def test_a_seeded_draw_is_pinned_by_seed_study_position_and_label() -> None:
     """A seeded draw is a fixed function of the seed, study name, position and label, so any change to that derivation fails here."""
-    assert _position_seed(11, "t::p", 3, "lr") == 2070613593
+    assert _derived_seed(11, "t::p", 3, "lr") == 2070613593
     space = {"lr": _RANDOM_SPACE["lr"]}
     study = _study(_build_sampler(Sampler(type="random", seed=11), space))
     _run(study, space, 4)

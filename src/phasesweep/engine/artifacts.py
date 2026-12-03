@@ -5,32 +5,22 @@ from __future__ import annotations
 import contextlib
 import csv
 import logging
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
 
 import optuna
 import yaml
 
-import phasesweep.engine.fingerprints as fingerprint_ops
 import phasesweep.engine.paths as path_ops
-from phasesweep.config.io import load_experiment_bytes
-from phasesweep.config.models import Experiment, Phase
-from phasesweep.engine.errors import (
-    ResumeWinnerMissingError,
-    StudyFingerprintMismatchError,
-    WinnerIntegrityError,
-)
-from phasesweep.engine.optuna import _trial_count_state, study_named
-from phasesweep.engine.paths import _valid_trial_dir_name
+from phasesweep.config.models import Experiment
+from phasesweep.engine.fingerprints import capped_listing
+from phasesweep.engine.optuna import _study_phase, _trial_count_state, study_named
 from phasesweep.engine.progress import _warn_once
-from phasesweep.engine.publication_validation import ValidatedPublication
 from phasesweep.engine.repeats import (
     RepeatAxis,
-    _check_repeats_axis,
     group_labels_for,
-    repeat_axis,
+    recorded_repeat_axis,
 )
 from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
@@ -38,14 +28,13 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _trial_attempt_dir,
 )
-from phasesweep.engine.study_policy import _describe_environment_changes
+from phasesweep.engine.study_policy import _environment_entries
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import (
-    ACCEPT_INCOMPLETE_STEP,
-    OperatorAction,
     PhaseSweepError,
     operator_step,
     short_digest,
+    with_fix,
 )
 from phasesweep.runtime.files import atomic_text_writer
 
@@ -55,9 +44,6 @@ log = logging.getLogger(__name__)
 # carry the date (``%Y-%m-%d %H:%M:%S``) because those files outlive the day; the CLI console
 # prints its own clock-time layout (``phasesweep.runtime.console``).
 LOG_FORMAT = "%(asctime)s %(levelname).1s %(name)s %(message)s"
-
-# The only way past a skipped phase's published winner when no study outlives the run.
-_WITHOUT_FROM_PHASE_IN_MEMORY = "without --from-phase to start every phase again"
 
 
 def read_yaml_or_none(path: Path) -> object:
@@ -73,11 +59,11 @@ def read_yaml_or_none(path: Path) -> object:
         return None
 
 
-def _write_yaml_atomic(path: Path, payload: Any) -> None:
+def _write_yaml_atomic(path: Path, payload: object) -> None:
     """Atomically write a YAML document to ``path``.
 
     :param Path path: Destination YAML path to replace.
-    :param Any payload: YAML-serializable value to write.
+    :param object payload: YAML-serializable value to write.
     """
     text = yaml.safe_dump(payload, sort_keys=False)
     with atomic_text_writer(path, newline="") as handle:
@@ -86,10 +72,7 @@ def _write_yaml_atomic(path: Path, payload: Any) -> None:
 
 @contextlib.contextmanager
 def _file_log_handler(path: Path) -> Iterator[None]:
-    """Capture phasesweep logs, and a routed failure with its advice, in the run log.
-
-    The logger keeps a ``DEBUG`` level a caller set, so a verbose run records debug messages and
-    the traceback of a routed failure; otherwise it records from ``INFO``.
+    """Capture phasesweep logs from ``INFO``, or ``DEBUG`` when a caller set it, and a routed failure with its advice, in the run log.
 
     :param Path path: Log file path to append to.
     :raises PhaseSweepError: The operational failure raised inside the context.
@@ -117,10 +100,10 @@ def _file_log_handler(path: Path) -> Iterator[None]:
         error_info = (
             (type(exc), exc, exc.__traceback__) if logger.isEnabledFor(logging.DEBUG) else None
         )
-        for line, info in ((str(exc), error_info), (f"fix: {operator_step(exc)}", None)):
-            handler.handle(
-                logger.makeRecord(logger.name, logging.ERROR, __file__, 0, "%s", (line,), info)
-            )
+        text = with_fix(exc, operator_step(exc))
+        handler.handle(
+            logger.makeRecord(logger.name, logging.ERROR, __file__, 0, "%s", (text,), error_info)
+        )
         raise
     finally:
         logger.removeHandler(handler)
@@ -135,19 +118,7 @@ def _write_trials_csv(
     *,
     repeats: RepeatAxis | None = None,
 ) -> None:
-    """Snapshot every trial in ``study`` to ``path`` as stdlib CSV.
-
-    The ``state`` column is the label run logs and status tables use, so an
-    interrupted trial reads ``INTERRUPTED`` and one outside the current bounds ``INFEASIBLE``.
-    A repeats phase gets a ``repeat_group`` column: the highest trial number
-    in the trial's group so far, grouped by the same key selection uses. An
-    incomplete group's label moves as more members are allocated.
-
-    Every user attribute is a column except the tracked trainer environment, which is
-    ledger provenance: its ``PATH`` and ``HOME`` values are noise in a results table.
-    A rerun's source therefore shows as ``user_attr:phasesweep_rerun_of``. The
-    ``attempt_dir`` column names the directory holding the attempt's own logs and records;
-    ``user_attr:phasesweep_trial_dir`` is the trainer's directory.
+    """Snapshot every trial in ``study`` to ``path`` as stdlib CSV, with run-log state labels and every user attribute but the environment.
 
     :param optuna.Study study: Study whose trials are serialized.
     :param Path path: Destination CSV path.
@@ -158,7 +129,9 @@ def _write_trials_csv(
     if not trials:
         return
     param_names = sorted({n for t in trials for n in t.params})
+    # The tracked environment is ledger provenance; its PATH and HOME are noise in a results table.
     attr_names = sorted({n for t in trials for n in t.user_attrs} - {TRAINER_ENV_ATTR})
+    # The highest trial number in each trial's repeat group so far, grouped as selection groups.
     labels = group_labels_for(trials, repeats)
     fieldnames = [
         "number",
@@ -177,7 +150,7 @@ def _write_trials_csv(
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for t in trials:
-            row: dict[str, Any] = {
+            row: dict[str, object] = {
                 "number": t.number,
                 "state": _trial_count_state(t, experiment),
                 "value": t.value,
@@ -196,44 +169,53 @@ def _write_trials_csv(
 
 
 def _refresh_recovered_trials_csv(
-    studies: Mapping[str, Sequence[optuna.Study]], experiment: Experiment
+    studies: Mapping[str, Sequence[optuna.Study]],
+    experiment: Experiment,
+    *,
+    settled: Iterable[optuna.Study] = (),
 ) -> None:
-    """Refresh the same addressed studies as status, from the studies recovery opened.
+    """Refresh each phase's ``trials.csv``, grouped by its recorded repeat axis, from the studies recovery opened and settled.
 
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every recovered study by phase.
-    :param Experiment experiment: Config that locates the CSV and checks the study semantics.
+    :param Mapping[str, Sequence[optuna.Study]] studies: Every recovered study by configured
+        phase.
+    :param Experiment experiment: Config that locates the CSV and judges each trial's bounds.
+    :param Iterable[optuna.Study] settled: Studies the attempt registry settled a trial in,
+        whichever phase they belong to, defaults to none.
     """
     from phasesweep.engine.preview import replay_study_names
     from phasesweep.engine.read import _latest_parent_overrides, _read_generation_selection
 
-    if not studies:
-        return
-    try:
-        current, _, publication = _read_generation_selection(experiment)
-        latest = _latest_parent_overrides(experiment, publication, current)
-        addressed, _ = replay_study_names(experiment, studies, latest)
-    except Exception as exc:
-        log.warning("Could not address recovered studies for trials.csv: %s", exc)
-        return
-
-    for phase in experiment.phases:
-        name = addressed.get(phase.name)
-        study = study_named(studies.get(phase.name, ()), name)
-        if study is None:
-            continue
-        # Recovery can settle work even when a launch would refuse the supplied phase.
-        # Keep the prior projection when that phase cannot supply the study's repeat grouping.
+    projected: dict[str, optuna.Study] = {}
+    if studies:
+        try:
+            selection = _read_generation_selection(experiment)
+            latest = _latest_parent_overrides(
+                experiment, selection.publication, selection.latest_id
+            )
+            addressed, _ = replay_study_names(experiment, studies, latest)
+        except Exception as exc:
+            log.warning("Could not address recovered studies for trials.csv: %s", exc)
+        else:
+            for phase in experiment.phases:
+                study = study_named(studies.get(phase.name, ()), addressed.get(phase.name))
+                if study is not None:
+                    projected[phase.name] = study
+    configured = {phase.name for phase in experiment.phases}
+    # A configured phase shows the study status addresses; a renamed or removed one shows the
+    # study the registry settled a trial in.
+    for study in settled:
+        owner = _study_phase(study.study_name)
+        if owner is not None and owner[0] == experiment.experiment and owner[1] not in configured:
+            projected[owner[1]] = study
+    for phase_name, study in projected.items():
         try:
             recorded = _recorded_identity(study)
-            if recorded is not None and recorded["payload"].get(
-                "phase"
-            ) == fingerprint_ops._identity_phase_dump(phase):
-                _write_trials_csv(
-                    study,
-                    path_ops._trials_csv_path(experiment, phase.name),
-                    experiment,
-                    repeats=repeat_axis(phase),
-                )
+            _write_trials_csv(
+                study,
+                path_ops._trials_csv_path(experiment, phase_name),
+                experiment,
+                repeats=None if recorded is None else recorded_repeat_axis(recorded),
+            )
         except Exception as exc:
             log.warning("Could not refresh trials.csv for study %r: %s", study.study_name, exc)
 
@@ -245,11 +227,7 @@ def _save_winner(
     *,
     generation_id: str,
 ) -> None:
-    """Persist a phase winner into its immutable generation namespace.
-
-    Real winners carry a phase fingerprint for resume validation; dry-run placeholders
-    are never saved. Environment identity excludes ambient values. Evidence
-    provenance remains a winner-only field.
+    """Persist a phase winner, with its fingerprint for resume validation, into its immutable generation namespace.
 
     :param Experiment experiment: Parsed experiment config; supplies the metric name used in
         the persisted payload.
@@ -282,15 +260,15 @@ def _winner_payload(experiment: Experiment, phase_name: str, winner: Winner) -> 
     }
 
 
-def _winner_common_payload(winner: Winner) -> dict[str, Any]:
+def _winner_common_payload(winner: Winner) -> dict[str, object]:
     """Serialize winner fields shared by persisted and summary representations.
 
     :param Winner winner: Winner whose common fields should be serialized.
-    :return dict[str, Any]: Shared trial, parameter, evidence, identity, and source fields.
+    :return dict[str, object]: Shared trial, parameter, evidence, identity, and source fields.
     """
     source = winner.source
     assert source is not None, "only the never-persisted dry-run placeholder has no source"
-    payload = {
+    payload: dict[str, object] = {
         "trial_number": winner.trial_number,
         "params": winner.params,
         "effective_overrides": winner.effective_overrides,
@@ -317,13 +295,7 @@ def _warn_environment_drift(
     stored_digest: str,
     stored_environment: dict[str, str] | None = None,
 ) -> None:
-    """Warn once when result reuse crosses semantic environment cohorts.
-
-    Skipped-phase loading and no-work replay reuse results without allocating trials;
-    ordinary top-ups refuse cohort drift before allocation. The warning names the
-    variables that differ as the cohort refusal does
-    (:func:`phasesweep.engine.study_policy._describe_environment_changes`) when the caller
-    holds the winning trial's recorded mapping, and shows the two digests otherwise.
+    """Warn once when reusing a result without allocating crosses environment cohorts, naming the changes or the digests.
 
     :param Experiment experiment: Parsed experiment supplying the current contract.
     :param str phase_name: Phase whose winner was reused, used in the warn-once key.
@@ -339,7 +311,9 @@ def _warn_environment_drift(
     if stored_digest == current.digest:
         return
     differences = (
-        _describe_environment_changes(stored_environment, current.tracked)
+        capped_listing(
+            [change.text for change in _environment_entries(stored_environment, current.tracked)]
+        )
         if stored_environment is not None
         else ""
     )
@@ -354,147 +328,12 @@ def _warn_environment_drift(
     )
 
 
-def _matches_with_previous_reading(
-    experiment: Experiment,
-    phase: Phase,
-    inherited_winners: dict[str, Winner],
-    publication: ValidatedPublication,
-    stored_fingerprint: str,
-) -> bool:
-    """Test whether restoring the published reading accounts for the whole mismatch.
+def resume_start(experiment: Experiment, phase_name: str) -> str | None:
+    """Name the phase to resume from after a resume refused a skipped phase's winner.
 
-    :param Experiment experiment: Current experiment supplying training inputs.
-    :param Phase phase: Skipped phase whose fingerprint differs.
-    :param dict[str, Winner] inherited_winners: Current parent winners.
-    :param ValidatedPublication publication: The captured publication supplying the old reading.
-    :param str stored_fingerprint: Fingerprint on the published winner.
-    :return bool: Whether the previous reading restores the fingerprint.
+    :param Experiment experiment: The experiment being resumed.
+    :param str phase_name: The skipped phase whose winner was refused.
+    :return str | None: That phase, or ``None`` when it is the first phase, where a run with
+        no resume point is the same step.
     """
-    path = path_ops._generation_config_snapshot_path(
-        path_ops._experiment_dir(experiment), publication.generation_id
-    )
-    try:
-        previous = load_experiment_bytes(publication.config_snapshot, path, config_dir=path.parent)
-    except ValueError:
-        # The snapshot may support publication inspection without loading as a full config.
-        return False
-    previous_reader, previous_phase = fingerprint_ops.with_reading_of(experiment, phase, previous)
-    return (
-        fingerprint_ops._phase_fingerprint(previous_reader, previous_phase, inherited_winners)
-        == stored_fingerprint
-    )
-
-
-def _load_winner(
-    experiment: Experiment,
-    phase: Phase,
-    inherited_winners: dict[str, Winner],
-    *,
-    publication: ValidatedPublication | None,
-) -> Winner:
-    """Load validated winner bytes and check reuse against the current config.
-
-    Recompute the phase fingerprint with the current inherited overrides. A skipped
-    winner's recorded environment drift warns; ordinary top-ups refuse that drift.
-    Publication validation already checked persisted identities and structure, so
-    this function checks only current-config-dependent requirements.
-
-    :param Experiment experiment: Parsed experiment config.
-    :param Phase phase: The phase whose winner is being loaded.
-    :param dict[str, Winner] inherited_winners: Winners loaded for phases earlier in the chain;
-        contribute to the recomputed fingerprint.
-    :param ValidatedPublication | None publication: The last-success publication the caller
-        resolved with ``raise_on_manifest_error=True``; ``None`` when nothing is published. A
-        caller loading several phases resolves it once.
-    :raises ResumeWinnerMissingError: The publication holds no winner for the phase.
-    :raises WinnerIntegrityError: The winner is incomplete, incompatible with the current
-        partial-result policy, or carries a ``repeats`` block that is not the phase's
-        configured repeat axis.
-    :raises StudyFingerprintMismatchError: The stored fingerprint disagrees with the freshly
-        computed one.
-    :return Winner: The reconstructed winner for ``phase``.
-    """
-    if publication is None or phase.name not in publication.winners:
-        absent = (
-            "no generation has been published."
-            if publication is None
-            else "The last published generation holds no winner for it."
-        )
-        raise ResumeWinnerMissingError(
-            f"Winner file missing for phase {phase.name!r}: {absent}",
-            remediation=(
-                "Run without --from-phase so the earlier phases run first."
-                if experiment.persistent
-                else f"Run {_WITHOUT_FROM_PHASE_IN_MEMORY}."
-            ),
-        )
-    path = path_ops._generation_winner_path(experiment, publication.generation_id, phase.name)
-    validated = publication.winners[phase.name]
-    data = validated.payload
-
-    current_fp = fingerprint_ops._phase_fingerprint(experiment, phase, inherited_winners)
-    stored_fp = data["phase_fingerprint"]
-    if stored_fp != current_fp:
-        if experiment.persistent and _matches_with_previous_reading(
-            experiment, phase, inherited_winners, publication, stored_fp
-        ):
-            raise StudyFingerprintMismatchError(
-                f"Skipped phase {phase.name!r} was selected under different reading settings.",
-                action=OperatorAction.FIX_CONFIG,
-                remediation=f"Run with `--from-phase {phase.name}` to re-read the phase's kept trials.",
-            )
-        # A winner file records only the hash, so the refusal can name no changed key. MCP shows
-        # the step without the message, so the step names the winner it means.
-        produced = f"the config that produced the winner of `{phase.name}`"
-        raise StudyFingerprintMismatchError(
-            f"Winner file {path} was produced by a different config (stored fingerprint "
-            f"{short_digest(stored_fp)} != current {short_digest(current_fp)}).",
-            action=OperatorAction.FIX_CONFIG,
-            remediation=(
-                f"{fingerprint_ops.restore_or_rename_step(phase, recorded=produced)} "
-                f"If its search_space only gained values, run from `{phase.name}` "
-                f"(`--from-phase {phase.name}`)."
-                if experiment.persistent
-                else f"Restore {produced}, or run {_WITHOUT_FROM_PHASE_IN_MEMORY}."
-            ),
-        )
-
-    completion = data["completion"]
-    if completion.get("incomplete") is True and not phase.allow_incomplete_on_timeout:
-        raise WinnerIntegrityError(
-            f"Winner file {path} records an incomplete result for skipped phase {phase.name!r}.",
-            action=OperatorAction.FIX_CONFIG,
-            remediation=ACCEPT_INCOMPLETE_STEP,
-        )
-
-    try:
-        stored_env_digest = data["trainer_env_digest"]
-        _check_repeats_axis(validated.repeats, phase.repeats)
-        winner = Winner(
-            trial_number=int(data["trial_number"]),
-            params=dict(data["params"]),
-            effective_overrides=dict(data["effective_overrides"]),
-            metric=validated.metric,
-            constraints={k: float(v) for k, v in (data.get("constraints") or {}).items()},
-            gates=[item for item in (data.get("gates") or []) if isinstance(item, dict)],
-            completion=dict(completion),
-            phase_fingerprint=stored_fp,
-            study_name=validated.study_name,
-            study_outcome_sequence=validated.study_outcome_sequence,
-            generation_id=data["generation_id"],
-            attempt_id=data["attempt_id"],
-            trial_dir=_valid_trial_dir_name(data["trial_dir"], label="winner trial_dir"),
-            source=validated.source,
-            objective_provenance=dict(data["objective_provenance"]),
-            trainer_input=dict(data["trainer_input"]),
-            trainer_env_digest=stored_env_digest,
-            confound=validated.confound.copy(),
-            observed=dict(validated.observed),
-            repeats=validated.repeats,
-        )
-    except (KeyError, TypeError, ValueError, OverflowError) as exc:
-        raise WinnerIntegrityError(
-            f"Winner file {path} is invalid or incomplete for skipped phase {phase.name!r}: {exc}"
-        ) from exc
-    _warn_environment_drift(experiment, phase.name, stored_env_digest)
-    return winner
+    return None if phase_name == experiment.phases[0].name else phase_name

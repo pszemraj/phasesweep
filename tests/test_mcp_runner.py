@@ -24,7 +24,7 @@ import phasesweep.engine.generation as generation_ops
 import phasesweep.engine.ledger as engine_ledger
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
-from phasesweep.engine.artifact_roots import _bind_study_artifact_root
+from phasesweep.engine.artifact_roots import _claim_study_artifact_root
 from phasesweep.engine.attempts import _register_active_attempt
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
@@ -39,6 +39,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
+    _artifact_root_identity,
     _experiment_dir,
     _generation_path,
     _generation_record_path,
@@ -67,6 +68,7 @@ from phasesweep.errors import (
 )
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.errors import NEW_RUN_RESUMES, ConcurrencyLimitError
+from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore
 from phasesweep.mcp.snapshots import capture_result_snapshot
@@ -75,11 +77,11 @@ from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.process import write_attempt_lifecycle
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
-    _process_group_alive,
     read_boot_id,
     read_proc_starttime,
 )
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
+from phasesweep.runtime.supervisor import group_alive
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import (
     console_script,
@@ -106,6 +108,7 @@ from tests.mcp_helpers import (
     run_claimed_runner,
     runner_argv,
     runner_main,
+    wait_for_mcp_terminal,
     write_mcp_catalog,
     write_slow_mcp_config,
     write_srv_catalog,
@@ -114,7 +117,6 @@ from tests.mcp_helpers import (
 from tests.recovery_helpers import make_stale_trial_dirs, recover_run_cli
 
 
-@pytest.mark.integration
 def test_in_process_runner_helper_restores_host_signal_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -211,22 +213,16 @@ def _spawned_runner(
         store,
         run_id=run_id,
         config_sha256=config_sha256,
-        config_dir=config.resolve().parent,
+        config_path=config.resolve(),
         started_at=started_at,
         experiment_id="cancel_me",
     )
+    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
     cmd = [
         sys.executable,
         "-P",
         str(mcp_runner.RUNNER_SCRIPT_PATH),
-        *runner_argv(
-            store,
-            run_id=run_id,
-            config=config,
-            config_sha256=config_sha256,
-            experiment_id="cancel_me",
-            started_at=started_at,
-        ),
+        *runner_argv(store, run_id),
         "--cwd",
         str(cwd),
     ]
@@ -281,7 +277,7 @@ def test_continuation_preflight_failures_have_actionable_mcp_categories(
     toward a new experiment name or archiving a healthy study; falling through to
     ``internal_error`` would report a plain misconfiguration as a bug.
     """
-    failure = mcp_runner._terminal_failure_payload(
+    failure = terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
 
@@ -298,7 +294,7 @@ def test_attempt_registry_failure_routes_the_workdir_repair() -> None:
     Only persistent storage keeps the abort this refusal records, so raising
     n_trials is not a step every such raise requires; the message says when.
     """
-    failure = mcp_runner._terminal_failure_payload(
+    failure = terminal_failure_payload(
         ActiveAttemptPersistenceError("attempt registry is unwritable"),
         run_id="r0",
         stage="execution",
@@ -451,7 +447,7 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
             store,
             run_id=run_id,
             config_sha256=digest,
-            config_dir=config_path.resolve().parent,
+            config_path=config_path.resolve(),
             started_at=started_at,
             experiment_id="t",
         )
@@ -462,14 +458,7 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
                 sys.executable,
                 "-P",
                 str(mcp_runner.RUNNER_SCRIPT_PATH),
-                *runner_argv(
-                    store,
-                    run_id=run_id,
-                    config=snapshot,
-                    config_sha256=digest,
-                    experiment_id="t",
-                    started_at=started_at,
-                ),
+                *runner_argv(store, run_id),
                 "--cwd",
                 str(tmp_path),
                 *resume_args,
@@ -504,9 +493,11 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
         for confirm in (False, True):
             blocked = recover_run_cli(state_dir, run_id, confirm=confirm)
             assert blocked.exit_code != 0
-            assert "could not be" in blocked.output
+            assert (
+                "could not be read" if damage == "permission-denied" else "holds a malformed record"
+            ) in blocked.output
             assert f"fix: {OPERATOR_STEPS[OperatorAction.RESTORE_LEDGER]}." in blocked.output
-            assert "Retry phasesweep mcp recover-run after repairing" in blocked.output
+            assert "then run the same recover-run command again" in blocked.output
             if damage == "permission-denied":
                 assert ledger.stat().st_mode & 0o777 == 0
             else:
@@ -559,12 +550,16 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
     assert (
         _generation_path(experiment).read_bytes() if _generation_path(experiment).exists() else None
     ) == generation_before
-    relaunch = app.launch("t", from_phase=from_phase)
-    relaunch_status = asyncio.run(app.await_run(relaunch["run_id"], timeout_seconds=30))
+    relaunch_id = app.launch("t", from_phase=from_phase)["run_id"]
+    assert isinstance(relaunch_id, str)
+    assert wait_for_mcp_terminal(app, relaunch_id, timeout=30) == "succeeded"
+    relaunch_status = asyncio.run(app.await_run(relaunch_id, timeout_seconds=30))
     assert relaunch_status["reason"] == "terminal"
     assert relaunch_status["run"]["state"] == "succeeded"
-    other_relaunch = app.launch("other")
-    other_status = asyncio.run(app.await_run(other_relaunch["run_id"], timeout_seconds=30))
+    other_id = app.launch("other")["run_id"]
+    assert isinstance(other_id, str)
+    assert wait_for_mcp_terminal(app, other_id, timeout=30) == "succeeded"
+    other_status = asyncio.run(app.await_run(other_id, timeout_seconds=30))
     assert other_status["reason"] == "terminal"
     assert other_status["run"]["state"] == "succeeded"
 
@@ -878,9 +873,11 @@ def test_terminal_report_preserves_secondary_cleanup_uncertainty(
     calls = 0
     cleanup_error = ProcessCleanupUncertainError("cleanup could not be proven")
 
-    def preflight(_ledger: engine_ledger.ClaimedLedger, *, cleanup_report, from_phase) -> dict:
+    def preflight(
+        _ledger: engine_ledger.ClaimedLedger, *, cleanup_report, from_phase, after_run=False
+    ) -> dict:
         nonlocal calls
-        del from_phase
+        del from_phase, after_run
         calls += 1
         if calls == 2:
             cleanup_report.mark_uncertain(cleanup_error)
@@ -958,7 +955,9 @@ def test_cleanup_uncertainty_outer_failure_controls_a_cancelled_cause() -> None:
         ),
     )
 
-    failure = mcp_runner._cleanup_failure_payload(shutdown, run_id="r0", cause_stage="execution")
+    failure = terminal_failure_payload(
+        shutdown, run_id="r0", stage="execution", cleanup_confirmed=False
+    )
 
     assert failure["code"] == "cleanup_uncertain"
     assert failure["actor"] == "operator"
@@ -1114,8 +1113,9 @@ def test_runner_makes_cleanup_uncertainty_actionable_and_preserves_primary_cause
         terminal_callback,
         generation_id: str,
         publication_hook: object,
+        config_file: Path,
     ) -> None:
-        del config_obj, from_phase, dry_run, publication_hook
+        del config_obj, from_phase, dry_run, publication_hook, config_file
         terminal_callback(
             TerminalReport(
                 generation_id=generation_id,
@@ -1166,7 +1166,7 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     assert isinstance(experiment, Experiment)
     phase = experiment.phases[0]
     study = new_phase_study(experiment, phase.name)
-    _bind_study_artifact_root(study, experiment)
+    _claim_study_artifact_root(study, _artifact_root_identity(experiment))
     trial = study.ask()
     attempt_id = "terminal-identity-attempt"
     generation_id = "earlier-generation"
@@ -1197,8 +1197,8 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     assert status["failure"]["code"] == "cleanup_uncertain"
     assert status["failure"]["remediation"] == (
         "Ask the operator to restore or repair the storage ledger and access to it, then "
-        f"run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id}` on the "
-        "server host (STATE_DIR is the catalog's `state_dir`), then repeat it with "
+        f"run `phasesweep mcp recover-run --state-dir STATE_DIR --run-id {run_id}` (STATE_DIR "
+        "is the MCP catalog's `state_dir`) on the server host, then repeat it with "
         f"`--confirm` before another launch. Details: `logs/{run_id}.log` under the "
         "catalog's `state_dir`."
     )
@@ -1442,7 +1442,7 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
         store,
         run_id=run_id,
         config_sha256=config_sha256,
-        config_dir=config_path.resolve().parent,
+        config_path=config_path.resolve(),
         started_at=started_at,
         experiment_id=crash_boundary,
     )
@@ -1494,20 +1494,7 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
 
     child = os.fork()
     if child == 0:
-        mcp_runner.main(
-            [
-                *runner_argv(
-                    store,
-                    run_id=run_id,
-                    config=config_path,
-                    config_sha256=config_sha256,
-                    experiment_id=crash_boundary,
-                    started_at=started_at,
-                ),
-                "--cwd",
-                str(tmp_path),
-            ]
-        )
+        mcp_runner.main([*runner_argv(store, run_id), "--cwd", str(tmp_path)])
         os._exit(0)
     _pid, wait_status = os.waitpid(child, 0)
     assert os.waitstatus_to_exitcode(wait_status) == expected_exit
@@ -1596,57 +1583,19 @@ def test_runner_binds_its_persisted_identity_to_the_current_boot(tmp_path: Path)
         store,
         run_id="r-boot",
         config_sha256="a" * 64,
-        config_dir=tmp_path,
+        config_path=tmp_path / "exp.yaml",
         started_at=started_at,
         experiment_id="cancel_me",
         visible_params_at_launch=["lr"],
     )
 
-    mcp_runner._persist_spawned_handle(
-        state_dir=tmp_path / "state",
-        run_id="r-boot",
-        experiment_id="cancel_me",
-        config_sha256="a" * 64,
-        started_at=started_at,
-        allow_cancel=False,
-    )
+    mcp_runner._persist_spawned_handle(store=store, run_id="r-boot")
 
     handle = store.get("r-boot")
     assert handle is not None
     assert handle.boot_id is not None
     assert handle.boot_id == read_boot_id()
     assert handle.visible_params_at_launch == ["lr"]
-
-
-@pytest.mark.parametrize("field", ["experiment_id", "config_sha256", "started_at", "allow_cancel"])
-def test_runner_refuses_protocol_metadata_that_differs_from_launch_reservation(
-    tmp_path: Path, field: str
-) -> None:
-    """Process identity cannot replace the immutable metadata reserved by the server."""
-    store = RunStore(tmp_path / "state")
-    run_id = "srv-identity-metadata"
-    started_at = "2026-06-24T00:00:00Z"
-    claim_runner_handle(
-        store,
-        run_id=run_id,
-        config_sha256="a" * 64,
-        config_dir=tmp_path,
-        started_at=started_at,
-    )
-    pending = store.get(run_id)
-    assert pending is not None
-
-    with pytest.raises(ValueError, match=field):
-        mcp_runner._persist_spawned_handle(
-            state_dir=tmp_path / "state",
-            run_id=run_id,
-            experiment_id="other" if field == "experiment_id" else "srv",
-            config_sha256="b" * 64 if field == "config_sha256" else "a" * 64,
-            started_at="2026-06-25T00:00:00Z" if field == "started_at" else started_at,
-            allow_cancel=field == "allow_cancel",
-        )
-
-    assert store.get(run_id) == pending
 
 
 @pytest.mark.integration
@@ -1669,8 +1618,10 @@ def test_runner_persists_spawned_handle_for_restart_recovery(
         terminal_callback,
         generation_id: str,
         publication_hook: object,
+        config_file: Path,
     ) -> None:
         del publication_hook
+        assert config_file == config.resolve()
         assert generation_id == run_id
         calls.append((config_obj.experiment, from_phase, dry_run))
         mark_current_format(config_obj)
@@ -1736,7 +1687,7 @@ def test_runner_persists_spawned_handle_for_restart_recovery(
 @pytest.mark.parametrize(
     ("reader", "match"),
     [
-        pytest.param("read_proc_starttime", "start time is unavailable", id="proc_starttime"),
+        pytest.param("read_proc_starttime", "start time unavailable", id="proc_starttime"),
         pytest.param("read_boot_id", "boot id", id="boot_id"),
     ],
 )
@@ -1754,20 +1705,13 @@ def test_runner_does_not_persist_a_receipt_without_process_identity(
         store,
         run_id=run_id,
         config_sha256="0" * 64,
-        config_dir=tmp_path,
+        config_path=tmp_path / "exp.yaml",
         started_at=started_at,
     )
     monkeypatch.setattr(mcp_runner, reader, lambda *_args: None)
 
     with pytest.raises(RuntimeError, match=match):
-        mcp_runner._persist_spawned_handle(
-            state_dir=tmp_path / "state",
-            run_id=run_id,
-            experiment_id="srv",
-            config_sha256="0" * 64,
-            started_at=started_at,
-            allow_cancel=False,
-        )
+        mcp_runner._persist_spawned_handle(store=store, run_id=run_id)
 
     pending = store.get(run_id)
     assert pending is not None
@@ -1816,20 +1760,13 @@ def test_runner_enters_the_project_directory_after_its_identity_is_durable(
         raise ValueError("stop once the project directory is in effect")
 
     monkeypatch.setattr(mcp_runner, "_persist_spawned_handle", persist_with_held_lease)
-    monkeypatch.setattr(mcp_runner, "load_experiment_snapshot", record_cwd)
+    monkeypatch.setattr(RunStore, "load_config_snapshot", record_cwd)
 
     try:
         with pytest.raises(RuntimeError, match="stop once the project directory"):
             runner_main(
                 [
-                    *runner_argv(
-                        store,
-                        run_id="r-cwd",
-                        config=preparation.config_snapshot_path,
-                        config_sha256="a" * 64,
-                        experiment_id="cancel_me",
-                        started_at=pending.started_at,
-                    ),
+                    *runner_argv(store, "r-cwd"),
                     "--launch-ready-fd",
                     str(ready_write),
                     "--launch-ack-fd",
@@ -1862,6 +1799,8 @@ def test_runner_persists_identity_even_when_the_project_directory_is_gone(
     ``launching`` handle that only operator recovery could retire.
     """
     store = RunStore(tmp_path / "state")
+    # The snapshot is copied at launch; the runner fails on its working directory before reading it.
+    (tmp_path / "unread.yaml").write_text("experiment: unread\n")
 
     with pytest.raises(FileNotFoundError):
         run_claimed_runner(
@@ -1906,7 +1845,7 @@ def test_runner_cancel_records_cancelled(tmp_path: Path) -> None:
     assert status["result_snapshot_state"] == "complete"
     assert status["result_snapshot"]["status"]["phases"][0]["trials"]["INTERRUPTED"] == 1
     assert status["result_snapshot"]["winners"] == []
-    assert not _process_group_alive(trial_pgid)
+    assert not group_alive(trial_pgid)
 
 
 @pytest.mark.integration

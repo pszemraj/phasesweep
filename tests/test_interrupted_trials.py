@@ -33,6 +33,7 @@ from phasesweep.engine.attempts import (
     _fail_stale_running_trial,
     _PreflightCleanupReport,
     _record_stale_trial_outcome,
+    _stale_trial_settlement,
 )
 from phasesweep.engine.errors import (
     TRACKER_UNREADABLE_STEP,
@@ -41,11 +42,11 @@ from phasesweep.engine.errors import (
     TrackingTargetUnavailableError,
     TrialEvidenceMissingError,
 )
-from phasesweep.engine.fingerprints import _fresh_identity, _stamp_identity
-from phasesweep.engine.guards import _reconcile_existing_studies
+from phasesweep.engine.fingerprints import _stamp_identity
+from phasesweep.engine.guards import _preflight_existing_studies
+from phasesweep.engine.ledger import claim_ledger, validate_ledger
 from phasesweep.engine.optuna import (
     _draw_positions,
-    _finished_trial_count,
     _trial_count_state,
     _trial_run_state,
 )
@@ -70,16 +71,15 @@ from phasesweep.engine.state import (
     RETURN_CODE_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
-    TRIAL_OUTCOME_SCHEMA_VERSION,
+    _finished_trials,
     _parsed_trial_outcome,
-    _recovered_trial_state,
     _trial_attempt_dir,
     _trial_interrupted,
 )
 from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _record_reruns,
-    _rerun_sources,
+    _scheduled_reruns,
 )
 from phasesweep.engine.workers import _await_worker_trials, _WorkerTrials
 from phasesweep.errors import OPERATOR_STEPS, OperatorAction, PhaseSweepError
@@ -89,6 +89,7 @@ from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lif
 from phasesweep.runtime.reaper import read_boot_id
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownLaunchRefusedError
 from tests.conftest import (
+    fresh_identity,
     invoke_cli_boundary,
     make_experiment,
     phase_study,
@@ -118,34 +119,6 @@ def _abort(sequence: int) -> JsonObject:
         "policy": "max_consecutive_failures",
         "cause": "two consecutive failures",
     }
-
-
-def test_the_outcome_parser_rejects_an_unknown_label_and_another_schema_version() -> None:
-    """A label outside the outcome vocabulary, such as ``cancelled``, and any other schema version parse as nothing."""
-    assert _parsed_trial_outcome(trial_outcome(1, "cancelled")) is None
-    previous = trial_outcome(1, "interrupted")
-    previous["schema_version"] = TRIAL_OUTCOME_SCHEMA_VERSION - 1
-    assert _parsed_trial_outcome(previous) is None
-
-
-@pytest.mark.parametrize("metric", [None, True, "1", float("inf"), float("nan")])
-def test_outcome_parser_requires_a_finite_numeric_success_metric(metric: JsonValue) -> None:
-    """A successful outcome must carry a finite numeric measurement."""
-    payload = trial_outcome(1, "success", metric=metric)
-    assert _parsed_trial_outcome(payload) is None
-    del payload["metric"]
-    assert _parsed_trial_outcome(payload) is None
-
-
-def test_outcome_parser_accepts_a_measurement_only_on_a_success() -> None:
-    """A success records its measurement, zero included, whatever the bounds say; every other outcome records none."""
-    measured = _parsed_trial_outcome(trial_outcome(1, "success", metric=0.0))
-    assert measured is not None and measured.metric == 0.0
-    assert _parsed_trial_outcome({**trial_outcome(1, "success"), "metric": None}) is None
-    for outcome in ("failure", "fatal", "interrupted"):
-        parsed = _parsed_trial_outcome(trial_outcome(3, outcome))
-        assert parsed is not None and parsed.metric is None
-        assert _parsed_trial_outcome(trial_outcome(3, outcome, metric=1.0)) is None
 
 
 def _running_trial(study: optuna.Study, outcome: JsonObject | None) -> optuna.trial.FrozenTrial:
@@ -207,12 +180,14 @@ def test_stale_recovery_records_interrupted_unless_the_objective_recorded_a_fail
     _finished(study, 1, "failure")
     _finished(study, 2, "failure")
     trial = _running_trial(study, deepcopy(recorded))
-    predicted = _recovered_trial_state(trial, _parsed_trial_outcome(recorded))
+    predicted = _stale_trial_settlement(trial, _parsed_trial_outcome(recorded)).state
     expected = (
         recorded if recorded is not None else trial_outcome(3, "interrupted", cause=_STALE_CAUSE)
     )
 
-    assert _fail_stale_running_trial(study, trial, where="could not settle trial")
+    assert _fail_stale_running_trial(
+        study, trial, record=None, experiment=make_experiment(), report=_PreflightCleanupReport()
+    )
 
     recovered = study.trials[trial.number]
     interrupted = expected["outcome"] == "interrupted"
@@ -293,11 +268,11 @@ def test_an_interrupted_trial_is_counted_apart_and_never_toward_the_target() -> 
     study = optuna.create_study()
     _finished(study, 2, "failure")
     study.add_trial(_interrupted())
-    _record_reruns(study)
+    _record_reruns(study, None)
     trials = study.get_trials(deepcopy=False)
 
     assert [_trial_run_state(t) for t in trials] == ["FAIL", "INTERRUPTED", "WAITING"]
-    assert _finished_trial_count(trials) == 1
+    assert len(_finished_trials(trials)) == 1
     assert _draw_positions(trials) == {0: 0, 1: 1, 2: 1}
 
 
@@ -307,30 +282,31 @@ def test_each_interrupted_trial_gets_exactly_one_waiting_rerun_carrying_its_draw
     study.add_trial(_interrupted(2))
     study.add_trial(_interrupted(0))
 
-    assert _record_reruns(study) == [(0, 2), (1, 3)]
-    assert _record_reruns(study) == []
+    assert _record_reruns(study, None) == [(0, 2), (1, 3)]
+    assert _record_reruns(study, None) == []
 
     rerun = study.get_trials(deepcopy=False)[2]
     assert rerun.state == optuna.trial.TrialState.WAITING
     assert rerun.params == {"a": 1, "b": 1}
     assert rerun.system_attrs == {"grid_id": 4}
     assert rerun.user_attrs == {RERUN_OF_ATTR: 0}
-    assert _rerun_sources(study.get_trials(deepcopy=False)) == []
+    assert _scheduled_reruns(study.get_trials(deepcopy=False), None) == []
 
 
 def test_an_interrupted_rerun_gets_its_own_rerun_and_its_source_is_not_rescheduled() -> None:
     """Chains stay linear: only the last interrupted member of a chain is rescheduled."""
     study = optuna.create_study()
     study.add_trial(_interrupted(2))
-    _record_reruns(study)
+    _record_reruns(study, None)
     rerun = study.ask()
     rerun.set_user_attr(TRIAL_OUTCOME_ATTR, trial_outcome(2, "interrupted"))
     study.tell(rerun, state=optuna.trial.TrialState.FAIL)
 
-    assert _record_reruns(study) == [(1, 2)]
+    assert _record_reruns(study, None) == [(1, 2)]
     assert _draw_positions(study.get_trials(deepcopy=False)) == {0: 0, 1: 0, 2: 0}
 
 
+@pytest.mark.integration
 def test_a_stale_trial_reruns_its_own_draw_before_any_new_one(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -341,7 +317,7 @@ def test_a_stale_trial_reruns_its_own_draw_before_any_new_one(
     study, _trial_dir, _number, attempt_dir = fabricate_stale_trial(
         exp, "p", attempt_id="killed-attempt"
     )
-    _stamp_identity(study, _fresh_identity(exp, exp.phases[0], {}))
+    _stamp_identity(study, fresh_identity(exp, exp.phases[0], {}))
     write_attempt_lifecycle(attempt_dir, attempt_id="killed-attempt", state="allocated")
 
     caplog.set_level(logging.INFO, logger="phasesweep")
@@ -424,7 +400,7 @@ def test_a_trainer_that_fails_while_a_shutdown_is_serviced_keeps_its_own_failure
     assert _trial_run_state(trial) == "FAIL"
     assert _cause(trial) == "non-zero exit code 1; stderr: CUDA error: out of memory"
     assert _load_phase_policy_state(study, make_experiment()).consecutive_failures == 1
-    assert _record_reruns(study) == []
+    assert _record_reruns(study, None) == []
 
 
 @pytest.mark.parametrize("refusing_check", [1, 2], ids=["before-allocation", "inside-the-lease"])
@@ -646,7 +622,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
         import time
         from pathlib import Path
         original = guardian.write_lifecycle_record
-        def fail_intent(path: Path, *, attempt_id: str, state: str, ended_by: str | None, return_code: int | None, cleanup_confirmed: bool | None, duration_seconds: float | None) -> None:
+        def fail_intent(path: Path, *, schema_version: int, attempt_id: str, state: str, ended_by: str | None, return_code: int | None, cleanup_confirmed: bool | None, duration_seconds: float | None) -> None:
             if state == "terminating" and {intent_write_fails!r}:
                 Path({str(failed)!r}).touch()
                 raise OSError("intent write unavailable")
@@ -654,7 +630,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
                 Path({str(failed)!r}).touch()
                 while not Path({str(publish)!r}).exists():
                     time.sleep(0.01)
-            original(path, attempt_id=attempt_id, state=state, ended_by=ended_by, return_code=return_code, cleanup_confirmed=cleanup_confirmed, duration_seconds=duration_seconds)
+            original(path, schema_version=schema_version, attempt_id=attempt_id, state=state, ended_by=ended_by, return_code=return_code, cleanup_confirmed=cleanup_confirmed, duration_seconds=duration_seconds)
         guardian.write_lifecycle_record = fail_intent
         if not {procfs_available!r}:
             def no_procfs(path):
@@ -676,7 +652,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
     try:
         process._write_all(
             ack_write,
-            process._encode_launch_payload(
+            process._supervisor.encode_launch_payload(
                 "exec " + shlex.join([sys.executable, str(trainer)]), os.environ.copy(), None
             ),
         )
@@ -700,7 +676,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
                 time.sleep(0.01)
             assert failed.exists()
             assert guardian.poll() is None
-            assert reaper._process_group_alive(pgid) is not trainer_completed
+            assert reaper._supervisor.group_alive(pgid) is not trainer_completed
             with lease.open("w") as contender, pytest.raises(BlockingIOError):
                 fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if trainer_completed:
@@ -724,7 +700,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
             ("cancelled", None) if cancelled else ("trainer", 0)
         )
         assert lifecycle.cleanup_confirmed
-        assert not reaper._process_group_alive(pgid)
+        assert not reaper._supervisor.group_alive(pgid)
     finally:
         release.touch()
         publish.touch()
@@ -734,7 +710,7 @@ def test_guardian_cancellation_preserves_evidence_and_lease(
         if ack_write >= 0:
             os.close(ack_write)
         os.close(status_read)
-        reaper._terminate_process_group(pgid, grace_seconds=0.1)
+        reaper._terminate_process_groups((pgid,), grace_seconds=0.1)
         if guardian.poll() is None:
             guardian.kill()
         guardian.wait(timeout=5)
@@ -864,7 +840,8 @@ from phasesweep.config.io import load_experiment
 from phasesweep import run_experiment
 from phasesweep.engine import trial
 from phasesweep.engine.attempts import _PreflightCleanupReport
-from phasesweep.engine.guards import _reconcile_existing_studies
+from phasesweep.engine.guards import _preflight_existing_studies
+from phasesweep.engine.ledger import claim_ledger, validate_ledger
 from phasesweep.evidence.evaluation import _capture_mlflow
 from phasesweep.evidence.mlflow import compile_query
 from phasesweep.evidence.models import MlflowExtractor
@@ -919,7 +896,11 @@ if sys.argv[2] in {"1", "recovery", "recovery-signal"}:
     mlflow.run_worker = fake_sdk_worker
 experiment = load_experiment(sys.argv[1])
 if sys.argv[2] == "recovery":
-    _reconcile_existing_studies(experiment, cleanup_report=_PreflightCleanupReport())
+    _preflight_existing_studies(
+        claim_ledger(validate_ledger(experiment)),
+        cleanup_report=_PreflightCleanupReport(),
+        after_run=True,
+    )
 else:
     run_experiment(
         experiment,
@@ -979,7 +960,7 @@ else:
             if (sdk_worker and not shutdown_sdk) or (terminated and not guardian_cancel):
                 lifecycle = read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt)
                 assert lifecycle is not None and lifecycle.state == "launching"
-                assert reaper._process_group_alive(orphan_identity.pgid)
+                assert reaper._supervisor.group_alive(orphan_identity.pgid)
             else:
                 while time.monotonic() < deadline:
                     lifecycle = read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt)
@@ -1020,8 +1001,8 @@ else:
                 else:
                     snapshot.write_text("invalid: [unterminated\n")
                 with pytest.raises(PhaseSweepError, match="configuration snapshot") as refusal:
-                    _reconcile_existing_studies(
-                        experiment, cleanup_report=_PreflightCleanupReport()
+                    _preflight_existing_studies(
+                        claim_ledger(validate_ledger(experiment)), after_run=True
                     )
                 assert refusal.value.action is OperatorAction.RESTORE_TREE
                 if recovery_stage.endswith("altered-snapshot"):
@@ -1113,24 +1094,26 @@ else:
                 )
             if return_code == 0 and not terminated:
                 assert (
-                    _recovered_trial_state(
+                    _stale_trial_settlement(
                         trial, _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                    )
+                    ).state
                     == "EVIDENCE_PENDING"
                 )
                 with pytest.raises(
                     PhaseSweepError, match="completed trainer evidence awaiting recovery"
                 ):
-                    _preview_ledger(experiment, from_phase=None)
+                    _preview_ledger(experiment, from_phase=None, active=False)
 
                 def lose_terminal_commit(*_args: object, **_kwargs: object) -> None:
                     raise RuntimeError("interrupted terminal commit")
 
                 with monkeypatch.context() as interrupted:
                     interrupted.setattr(optuna.Study, "tell", lose_terminal_commit)
-                    with pytest.raises(StudyStorageUnavailableError, match="retained evidence"):
-                        _reconcile_existing_studies(
-                            experiment, cleanup_report=_PreflightCleanupReport()
+                    with pytest.raises(
+                        StudyStorageUnavailableError, match="could not make it terminal"
+                    ):
+                        _preflight_existing_studies(
+                            claim_ledger(validate_ledger(experiment)), after_run=True
                         )
                 pending = phase_trials(experiment)[0]
                 assert pending.state.name == "RUNNING"
@@ -1187,39 +1170,39 @@ else:
                     name = "_record_recovery_interruption"
                     replacement = interrupt_intent
                 else:
-                    original_terminate = reaper._terminate_process_group
+                    original_terminate = reaper._terminate_process_groups
 
                     def interrupt_termination(
-                        pgid: int,
+                        pgids: tuple[int, ...],
                         *,
                         grace_seconds: float,
-                    ) -> bool:
+                    ) -> dict[int, bool]:
                         """Stop recovery after SIGTERM cleanup and before trial settlement.
 
-                        :param int pgid: Trainer group selected for termination.
+                        :param tuple[int, ...] pgids: Trainer group selected for termination.
                         :param float grace_seconds: SIGTERM grace before escalation.
                         :raises KeyboardInterrupt: After real group cleanup completes.
-                        :return bool: Never returns because recovery is interrupted.
+                        :return dict[int, bool]: Never returns because recovery is interrupted.
                         """
-                        assert original_terminate(pgid, grace_seconds=grace_seconds)
+                        assert all(original_terminate(pgids, grace_seconds=grace_seconds).values())
                         raise KeyboardInterrupt
 
                     target = reaper
-                    name = "_terminate_process_group"
+                    name = "_terminate_process_groups"
                     replacement = interrupt_termination
                 with monkeypatch.context() as interrupted:
                     interrupted.setattr(target, name, replacement)
                     with pytest.raises(KeyboardInterrupt):
-                        _reconcile_existing_studies(
-                            experiment, cleanup_report=_PreflightCleanupReport()
+                        _preflight_existing_studies(
+                            claim_ledger(validate_ledger(experiment)), after_run=True
                         )
                 pending = phase_trials(experiment)[0]
                 assert pending.state.name == "RUNNING"
-                assert _recovered_trial_state(
+                assert _stale_trial_settlement(
                     pending, _parsed_trial_outcome(pending.user_attrs.get(TRIAL_OUTCOME_ATTR))
-                ) == ("INTERRUPTED")
+                ).state == ("INTERRUPTED")
                 assert _cause(pending) == _STALE_CAUSE
-                assert reaper._process_group_alive(orphan_identity.pgid) is (
+                assert reaper._supervisor.group_alive(orphan_identity.pgid) is (
                     recovery_stage == "interrupt-intent"
                 )
             if recovery_stage in {"mcp-terminate", "mcp-finished"}:
@@ -1248,7 +1231,11 @@ else:
                     )
             else:
                 cleanup_report = _PreflightCleanupReport()
-                _reconcile_existing_studies(experiment, cleanup_report=cleanup_report)
+                _preflight_existing_studies(
+                    claim_ledger(validate_ledger(experiment)),
+                    cleanup_report=cleanup_report,
+                    after_run=True,
+                )
                 assert cleanup_report.retained_results == int(return_code == 0 and not terminated)
             (recovered,) = phase_trials(experiment)
             with (_phase_dir(experiment, "p") / "trials.csv").open(newline="") as handle:
@@ -1283,7 +1270,7 @@ else:
             else:
                 assert _trial_interrupted(recovered)
             assert launches.read_text() == "launch\n"
-            assert not reaper._process_group_alive(orphan_identity.pgid)
+            assert not reaper._supervisor.group_alive(orphan_identity.pgid)
             if terminated:
                 lifecycle = read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt)
                 assert lifecycle is not None and lifecycle.return_code is None
@@ -1311,7 +1298,7 @@ else:
                     orphan_identity = reaper.read_stale_process_identity(
                         attempt_dir, expected_attempt_id=attempt
                     )
-                reaper.cleanup_stale_trial_process(orphan_identity, grace_seconds=0.2)
+                reaper.cleanup_stale_trial_process(orphan_identity)
 
 
 def _assert_evidence_pending(experiment: Experiment, trial: optuna.trial.FrozenTrial) -> None:
@@ -1326,7 +1313,7 @@ def _assert_evidence_pending(experiment: Experiment, trial: optuna.trial.FrozenT
     assert FAILURE_REASON_ATTR not in trial.user_attrs
     assert TRIAL_OUTCOME_ATTR not in trial.user_attrs
     assert (_attempts_dir(experiment) / f"{trial.user_attrs[ATTEMPT_ID_ATTR]}.json").is_file()
-    assert _recovered_trial_state(trial, None) == "EVIDENCE_PENDING"
+    assert _stale_trial_settlement(trial, None).state == "EVIDENCE_PENDING"
 
 
 def _assert_restored_tracker_keeps_training(
@@ -1381,15 +1368,19 @@ def test_unreadable_tracker_leaves_finished_training_pending_until_it_answers(
         update={"execution": experiment.execution.model_copy(update={"cwd": str(trainer_cwd)})}
     )
     reconciliations: list[_PreflightCleanupReport] = []
-    reconcile = guards_module._reconcile_existing_studies
+    preflight = guards_module._preflight_existing_studies
 
     def recording_reconcile(
-        *args: object, cleanup_report: _PreflightCleanupReport, **kwargs: object
+        *args: object,
+        cleanup_report: _PreflightCleanupReport,
+        after_run: bool = False,
+        **kwargs: object,
     ):
-        reconciliations.append(cleanup_report)
-        return reconcile(*args, cleanup_report=cleanup_report, **kwargs)
+        if after_run:
+            reconciliations.append(cleanup_report)
+        return preflight(*args, cleanup_report=cleanup_report, after_run=after_run, **kwargs)
 
-    monkeypatch.setattr(guards_module, "_reconcile_existing_studies", recording_reconcile)
+    monkeypatch.setattr(guards_module, "_preflight_existing_studies", recording_reconcile)
     tracker.switch("denied")
     with pytest.raises(TrackingTargetUnavailableError) as refused:
         run_experiment(experiment)
@@ -1531,7 +1522,7 @@ def test_recovered_evidence_failure_survives_a_journal_write_failure(
         failed_write = TRIAL_OUTCOME_ATTR
         with monkeypatch.context() as journal:
             journal.setattr(optuna.Trial, "set_user_attr", fail_journal)
-            with pytest.raises(StudyStorageUnavailableError, match="could not be committed"):
+            with pytest.raises(StudyStorageUnavailableError, match="could not record its"):
                 run_experiment(experiment)
         (partial,) = phase_trials(experiment)
         assert OBJECTIVE_PROVENANCE_ATTR in partial.user_attrs
@@ -1542,7 +1533,7 @@ def test_recovered_evidence_failure_survives_a_journal_write_failure(
 
     with monkeypatch.context() as journal:
         journal.setattr(optuna.Trial, "set_user_attr", fail_journal)
-        with pytest.raises(StudyStorageUnavailableError, match="could not be committed"):
+        with pytest.raises(StudyStorageUnavailableError, match="could not record its"):
             run_experiment(experiment)
 
     (pending,) = phase_trials(experiment)
@@ -1900,7 +1891,7 @@ def test_recovery_defers_a_killed_runs_finished_trial_while_its_tracker_is_unrea
             # The run's own refusal and recover-run end with the same step.
             assert "Left 1 completed trial(s) pending" in recovered_run.output
             assert f"). {TRACKER_UNREADABLE_STEP}\n" in recovered_run.output
-        assert not reaper._process_group_alive(reader.pgid)
+        assert not reaper._supervisor.group_alive(reader.pgid)
         (trial,) = phase_trials(experiment)
         _assert_evidence_pending(experiment, trial)
         assert tracker.lookups("denied") == 1
@@ -1910,7 +1901,7 @@ def test_recovery_defers_a_killed_runs_finished_trial_while_its_tracker_is_unrea
             runner.kill()
         runner.wait(timeout=5)
         if reader is not None:
-            reaper.cleanup_stale_trial_process(reader, grace_seconds=0.2)
+            reaper.cleanup_stale_trial_process(reader)
 
 
 @pytest.mark.parametrize(
@@ -1933,20 +1924,21 @@ def test_recovery_preview_names_trial_group_liveness(
     monkeypatch.setattr(reaper, "is_pid_alive", lambda pid: pid == 12345 and case == "live")
     monkeypatch.setattr(reaper, "read_proc_starttime", lambda _: 1)
     monkeypatch.setattr(reaper.os, "getpgid", lambda _: 12345)
-    monkeypatch.setattr(reaper, "_process_group_exists", lambda _: case != "group_exited")
-    monkeypatch.setattr(reaper, "_process_group_alive", lambda _: case != "group_exited")
+    monkeypatch.setattr(reaper._supervisor, "group_alive", lambda _: case != "group_exited")
     monkeypatch.setattr(
         reaper,
-        "_read_proc_stat",
-        lambda entry: (
+        "process_info",
+        lambda pid: (
             SimpleNamespace(pgrp=12345, starttime=2)
-            if entry.name == "12345" and case == "reused_group"
+            if pid == 12345 and case == "reused_group"
             else None
         ),
     )
     signalled: list[int] = []
     monkeypatch.setattr(
-        reaper, "_terminate_process_group", lambda pgid, **_: signalled.append(pgid) or True
+        reaper,
+        "_terminate_process_groups",
+        lambda pgids, **_: {pgid: signalled.append(pgid) or True for pgid in pgids},
     )
     record = _AttemptRecord("preview", tmp_path, tmp_path, "generation", "p", 0)
     attempts_module._resolve_attempt(

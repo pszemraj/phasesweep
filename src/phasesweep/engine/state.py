@@ -7,11 +7,24 @@ from collections.abc import Container, Iterable, Mapping
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast, get_args
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from phasesweep.config.common import _validate_safe_name
 from phasesweep.engine.errors import StudySchemaMismatchError
-from phasesweep.runtime.json import JsonObject, finite_nonnegative, json_object
+from phasesweep.formats import (
+    ABORT_RECORD_SCHEMA_VERSION,
+    PHASE_IDENTITY_SCHEMA_VERSION,
+    STUDY_SCHEMA_VERSION,
+    TRIAL_OUTCOME_SCHEMA_VERSION,
+)
+from phasesweep.runtime.json import (
+    JsonObject,
+    finite_nonnegative,
+    finite_number,
+    float_or_none,
+    json_object,
+    versioned_object,
+)
 
 if TYPE_CHECKING:
     from optuna import Study
@@ -66,24 +79,16 @@ class WinnerSource:
 
 
 def _parse_winner_source(data: object, *, expected_phase: str) -> WinnerSource:
-    """Parse the exact winner-source key set, recognized kind, and execution identity.
+    """Parse a ``winner.yaml`` ``winner_source`` block that must name ``expected_phase``.
 
-    Require its phase to match ``expected_phase``. Callers apply their own error policy.
-
-    :param object data: Parsed ``winner_source`` block from a persisted
-        ``winner.yaml``.
-    :param str expected_phase: Phase name the caller expects this source to
-        name.
-    :raises ValueError: ``data`` is not a mapping, its ``kind`` is not a
-        recognized :data:`WinnerSourceKind`, it is missing a required key or
-        carries an extra one, a field does not have its expected
-        type, or its ``phase`` disagrees with ``expected_phase``.
-    :return WinnerSource: The reconstructed source.
+    :param object data: The parsed block.
+    :param str expected_phase: Phase the source must name.
+    :raises ValueError: The block is malformed or names another phase.
+    :return WinnerSource: The source.
     """
     if not isinstance(data, Mapping):
         raise ValueError("no valid winner_source; refusing ambiguous provenance")
-    kind = data.get("kind")
-    if kind not in get_args(WinnerSourceKind):
+    if data.get("kind") != "phase_trial":
         raise ValueError("invalid winner_source kind")
     fields = {"kind", "phase", "trial_number", "generation_id", "attempt_id"}
     if set(data) != fields:
@@ -109,7 +114,7 @@ def _parse_winner_source(data: object, *, expected_phase: str) -> WinnerSource:
     if not isinstance(attempt_id, str) or not attempt_id:
         raise ValueError("invalid winner_source attempt_id")
     return WinnerSource(
-        kind=cast(WinnerSourceKind, kind),
+        kind="phase_trial",
         phase=phase,
         trial_number=trial_number,
         generation_id=generation_id,
@@ -126,12 +131,12 @@ class Winner:
     """
 
     trial_number: int
-    params: dict[str, Any]  # sampled params only
-    effective_overrides: dict[str, Any]  # full composed overrides (fixed + inherited + sampled)
+    params: JsonObject  # sampled params only
+    effective_overrides: JsonObject  # full composed overrides (fixed + inherited + sampled)
     metric: float
     constraints: dict[str, float] = field(default_factory=dict)
-    gates: list[dict[str, Any]] = field(default_factory=list)
-    completion: dict[str, Any] = field(default_factory=dict)
+    gates: list[JsonObject] = field(default_factory=list)
+    completion: JsonObject = field(default_factory=dict)
     phase_fingerprint: str | None = None
     # Address of the study that selected this winner, including its reading settings.
     study_name: str | None = None
@@ -145,11 +150,11 @@ class Winner:
     # Frozen evidence provenance captured when the winning objective was
     # extracted: extractor config fingerprint plus source digest / frozen
     # remote summary subset.
-    objective_provenance: dict[str, Any] | None = None
+    objective_provenance: JsonObject | None = None
     # Versioned identity of the generated input consumed by the source trial.
     # Persisted with the winner so --from-phase can verify carried evidence
     # even if the source study is no longer available.
-    trainer_input: dict[str, Any] | None = None
+    trainer_input: JsonObject | None = None
     # SHA-256 of the tracked name/value mapping stored on the source trial.
     trainer_env_digest: str | None = None
     # Advisory verdicts on the population the source selection ranked, frozen
@@ -173,14 +178,10 @@ class Winner:
 
 @dataclass(frozen=True)
 class InterruptedReruns:
-    """How far a phase's results lean on reruns of interrupted trials (:func:`_interrupted_reruns`).
+    """How far a phase's finished results lean on reruns of interrupted trials; never saved.
 
-    ``results`` counts the trials in a state of :data:`FINISHED_TRIAL_STATES`, ``reruns`` those
-    of them whose :data:`RERUN_OF_ATTR` chain, followed through the study that launched each
-    attempt, reaches an interrupted trial, ``earlier_attempt``
-    those reruns scored from a value an earlier attempt wrote
-    (:data:`EARLIER_ATTEMPT_RESULT_ATTR`), and ``winner`` whether a trial the winner stands on
-    is among the reruns. Computed from the ledger at read time and never saved.
+    ``earlier_attempt`` counts reruns scored from a value an earlier attempt wrote, and ``winner``
+    says whether the winner stands on a rerun.
     """
 
     results: int = 0
@@ -193,12 +194,8 @@ class InterruptedReruns:
 class PhaseCounts:
     """A phase's trials by recorded state when the phase ended, as the run's summary reports them.
 
-    ``earlier`` counts the trials of a state in :data:`FINISHED_TRIAL_STATES` that a previous run
-    recorded, so it is a part of :attr:`counted`. ``winner_dirs`` holds the trial directory of
-    each trial the phase's winner stands on, in trial order, leaving out one that recorded none;
-    it is read for the summary and never saved. ``interrupted`` counts the interrupted trials
-    still waiting for a rerun (:func:`_unreplaced_attempts`), as the status heading does, and
-    ``reruns`` the results that reran one.
+    ``earlier`` is the part of :attr:`counted` a previous run recorded, ``winner_dirs`` the trial
+    directories the winner stands on, and ``interrupted`` the trials still waiting for a rerun.
     """
 
     complete: int = 0
@@ -213,18 +210,9 @@ class PhaseCounts:
     def counted(self) -> int:
         """Count the trials that count toward ``n_trials``, as the status heading does.
 
-        An interrupted trial is in none of the :data:`FINISHED_TRIAL_STATES`: its rerun counts
-        in its place.
-
         :return int: Trials in a state of :data:`FINISHED_TRIAL_STATES`.
         """
-        by_state: dict[TrialStateName, int] = {
-            "COMPLETE": self.complete,
-            "INFEASIBLE": self.infeasible,
-            "FAIL": self.failed,
-            "INTERRUPTED": self.interrupted,
-        }
-        return sum(by_state[state] for state in FINISHED_TRIAL_STATES)
+        return self.complete + self.infeasible + self.failed
 
 
 TRIAL_DIR_ATTR = "phasesweep_trial_dir"
@@ -235,9 +223,7 @@ ATTEMPT_ID_ATTR = "phasesweep_attempt_id"
 # space the study has run under with the draw position each took effect at. One attr, so a
 # crash cannot leave a fingerprint beside a payload or history it does not describe.
 PHASE_IDENTITY_ATTR = "phasesweep_phase_identity"
-PHASE_IDENTITY_SCHEMA_VERSION = 4
 STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
-STUDY_SCHEMA_VERSION = 27
 TRIAL_TARGET_ATTR = "phasesweep_trial_target"
 # Ordered terminal outcome used to reconstruct the failure circuit breaker
 # after a restart. Every terminal trial in a current-schema study has one. The
@@ -247,7 +233,6 @@ TRIAL_TARGET_ATTR = "phasesweep_trial_target"
 # completed phase. A trial whose values were measured records ``success`` with its metric,
 # whatever the bounds say: the failure policy judges the values when it replays the outcomes.
 TRIAL_OUTCOME_ATTR = "phasesweep_trial_outcome"
-TRIAL_OUTCOME_SCHEMA_VERSION = 4
 TRIAL_OUTCOME_ABORT_KEY = "abort"
 # ``interrupted`` is the one label for a trial whose orchestrator stopped it before it
 # could finish: a signal, a phase or run deadline, or recovery after the orchestrator died.
@@ -262,10 +247,8 @@ RERUN_OF_ATTR = "phasesweep_rerun_of"
 # after an abort. Outcomes through this sequence belong to the aborted attempt;
 # later failures form the new recovery streak.
 PHASE_RECOVERY_ATTR = "phasesweep_phase_recovery"
-PHASE_RECOVERY_SCHEMA_VERSION = 1
 # Accepted partial-timeout decision; replay selects without allocating the remaining trials.
 PHASE_DECISION_ATTR = "phasesweep_phase_decision"
-PHASE_DECISION_SCHEMA_VERSION = 3
 GATES_ATTR = "phasesweep_gates"
 # JSON-encoded frozen objective evidence provenance; written when metric
 # extraction succeeds.
@@ -274,7 +257,6 @@ OBJECTIVE_PROVENANCE_ATTR = "phasesweep_objective_provenance"
 # The record stores only format, trial-relative filename, byte length, and
 # SHA-256; the generated file itself remains the evidence.
 TRAINER_INPUT_ATTR = "phasesweep_trainer_input"
-TRAINER_INPUT_SCHEMA_VERSION = 1
 # The environment cohort key: the SHA-256 of the tracked mapping recorded under
 # ``TRAINER_ENV_ATTR``, so the cohort check, winner.yaml, publication validation, the
 # allocation context and the drift warning compare one string. It is a checksum of that
@@ -346,20 +328,18 @@ class PhaseIdentityRecord(TypedDict):
     search_spaces: list[SearchSpaceEntry]
 
 
-def _parsed_search_space_entry(value: object, *, previous: int | None) -> SearchSpaceEntry:
-    """Parse one recorded search-space entry.
+def _malformed_record(study: Study, attr: str, detail: object) -> StudySchemaMismatchError:
+    """Build the refusal of a study's malformed durable record.
 
-    :param object value: Decoded entry.
-    :param int | None previous: The previous entry's ``first_position``, or None for the first.
-    :raises ValueError: The entry is malformed, or its position does not follow the previous one.
-    :return SearchSpaceEntry: The entry.
+    :param Study study: Study holding the record.
+    :param str attr: Name of the attr holding the record.
+    :param object detail: The stored value, or a sentence saying what is wrong with it.
+    :return StudySchemaMismatchError: The refusal.
     """
-    if not isinstance(value, dict) or set(value) != {"search_space", "first_position"}:
-        raise ValueError("a search-space entry needs exactly search_space and first_position")
-    position = value["first_position"]
-    if type(position) is not int or (position != 0 if previous is None else position < previous):
-        raise ValueError(f"first_position {position!r} does not follow {previous!r}")
-    return {"search_space": json_object(value["search_space"]), "first_position": position}
+    shown = detail if isinstance(detail, str) else repr(detail)
+    return StudySchemaMismatchError(
+        f"Study {study.study_name!r} has a malformed {attr!r} record: {shown}."
+    )
 
 
 def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
@@ -369,35 +349,35 @@ def _recorded_identity(study: Study) -> PhaseIdentityRecord | None:
     :raises StudySchemaMismatchError: The recorded identity is malformed.
     :return PhaseIdentityRecord | None: The record, or None when the study has none yet.
     """
-    return _parsed_phase_identity(study.user_attrs.get(PHASE_IDENTITY_ATTR), study.study_name)
-
-
-def _parsed_phase_identity(value: object, study_name: str) -> PhaseIdentityRecord | None:
-    """Parse a study's recorded identity.
-
-    :param object value: Stored identity record, or None.
-    :param str study_name: Study named in a schema refusal.
-    :raises StudySchemaMismatchError: The identity is malformed.
-    :return PhaseIdentityRecord | None: The identity, or None when absent.
-    """
+    value = study.user_attrs.get(PHASE_IDENTITY_ATTR)
     if value is None:
         return None
     try:
-        if not isinstance(value, dict) or set(value) != PhaseIdentityRecord.__required_keys__:
+        record = versioned_object(value, record="the record", version=PHASE_IDENTITY_SCHEMA_VERSION)
+        if set(record) != PhaseIdentityRecord.__required_keys__:
             raise ValueError("the record's fields differ from the current format")
-        if value["schema_version"] != PHASE_IDENTITY_SCHEMA_VERSION:
-            raise ValueError(f"schema_version {value['schema_version']!r}")
         fingerprint, payload, entries = (
-            value["fingerprint"],
-            value["payload"],
-            value["search_spaces"],
+            record["fingerprint"],
+            record["payload"],
+            record["search_spaces"],
         )
         if not isinstance(fingerprint, str) or not isinstance(entries, list) or not entries:
             raise ValueError("fingerprint or search_spaces is malformed")
         parsed: list[SearchSpaceEntry] = []
         for entry in entries:
             previous = parsed[-1]["first_position"] if parsed else None
-            parsed.append(_parsed_search_space_entry(entry, previous=previous))
+            if not isinstance(entry, dict) or set(entry) != {"search_space", "first_position"}:
+                raise ValueError(
+                    "a search-space entry needs exactly search_space and first_position"
+                )
+            position = entry["first_position"]
+            if type(position) is not int or (
+                position != 0 if previous is None else position < previous
+            ):
+                raise ValueError(f"first_position {position!r} does not follow {previous!r}")
+            parsed.append(
+                {"search_space": json_object(entry["search_space"]), "first_position": position}
+            )
         return {
             "schema_version": PHASE_IDENTITY_SCHEMA_VERSION,
             "fingerprint": fingerprint,
@@ -405,9 +385,7 @@ def _parsed_phase_identity(value: object, study_name: str) -> PhaseIdentityRecor
             "search_spaces": parsed,
         }
     except (KeyError, ValueError) as exc:
-        raise StudySchemaMismatchError(
-            f"Study {study_name!r} has a malformed {PHASE_IDENTITY_ATTR!r} record: {exc}."
-        ) from exc
+        raise _malformed_record(study, PHASE_IDENTITY_ATTR, str(exc)) from exc
 
 
 def constraint_attr(name: str) -> str:
@@ -443,15 +421,7 @@ def _validate_observed_block(value: object) -> dict[str, float]:
     for name, number in value.items():
         if not isinstance(name, str) or not name:
             raise ValueError(f"observed name {name!r} must be a nonempty string")
-        if isinstance(number, bool) or not isinstance(number, int | float):
-            raise ValueError(f"observed value for {name!r} must be a number")
-        try:
-            finite = math.isfinite(number)
-        except OverflowError:
-            finite = False
-        if not finite:
-            raise ValueError(f"observed value for {name!r} must be finite")
-        observed[name] = float(number)
+        observed[name] = finite_number(number, label=f"observed value for {name!r}")
     return observed
 
 
@@ -466,33 +436,6 @@ class _ParsedTrialOutcome:
     policy: str | None
     abort: JsonObject | None
     """The phase abort this outcome tripped, recorded with the outcome itself."""
-
-
-def _valid_abort_record(value: object, *, sequence: int) -> bool:
-    """Return whether the abort record stored with an outcome is well formed.
-
-    :param object value: Raw abort record carried by a terminal outcome.
-    :param int sequence: Completion sequence of the outcome that carries it.
-    :return bool: Whether the record names that sequence, a positive trial
-        target, and a non-empty policy and cause.
-    """
-    if not isinstance(value, dict):
-        return False
-    completion_sequence = value.get("completion_sequence")
-    trial_target = value.get("trial_target")
-    policy = value.get("policy")
-    cause = value.get("cause")
-    return (
-        value.get("schema_version") == 1
-        and type(completion_sequence) is int
-        and completion_sequence == sequence
-        and type(trial_target) is int
-        and trial_target >= 1
-        and isinstance(policy, str)
-        and bool(policy)
-        and isinstance(cause, str)
-        and bool(cause)
-    )
 
 
 def _trial_outcome_payload(
@@ -534,51 +477,56 @@ def _parsed_trial_outcome(value: object) -> _ParsedTrialOutcome | None:
     """Return the ordered outcome fields when a trial attr is well formed.
 
     :param object value: Raw ``TRIAL_OUTCOME_ATTR`` user-attr value to validate.
-    :return _ParsedTrialOutcome | None: Validated outcome, including the fatal
-        policy needed to distinguish cleanup uncertainty from ordinary errors
-        and the abort record a failure, fatal or out-of-bounds success outcome tripped;
-        ``None`` when the payload is malformed.
+    :return _ParsedTrialOutcome | None: The outcome, or ``None`` when the payload is malformed.
     """
-    if not isinstance(value, dict):
+    try:
+        record = versioned_object(value, record="the outcome", version=TRIAL_OUTCOME_SCHEMA_VERSION)
+        abort = record.get(TRIAL_OUTCOME_ABORT_KEY)
+        abort_record = (
+            None
+            if abort is None
+            else versioned_object(abort, record="the abort", version=ABORT_RECORD_SCHEMA_VERSION)
+        )
+    except ValueError:
         return None
-    schema_version = value.get("schema_version")
-    sequence = value.get("sequence")
-    outcome = value.get("outcome")
-    metric = value.get("metric")
-    cause = value.get("cause")
-    policy = value.get("policy")
-    abort = value.get(TRIAL_OUTCOME_ABORT_KEY)
+    sequence = record.get("sequence")
+    outcome = record.get("outcome")
+    metric = record.get("metric")
+    cause = record.get("cause")
+    policy = record.get("policy")
     if (
-        schema_version != TRIAL_OUTCOME_SCHEMA_VERSION
-        or type(sequence) is not int
+        type(sequence) is not int
         or sequence < 1
         or not isinstance(outcome, str)
         or outcome not in _TRIAL_OUTCOMES
         or (outcome == "success") != (metric is not None)
-        or (cause is not None and not isinstance(cause, str))
+        or not isinstance(cause, str | None)
         or (
             policy is not None and (outcome != "fatal" or not isinstance(policy, str) or not policy)
         )
         or (
-            abort is not None
-            and (outcome == "interrupted" or not _valid_abort_record(abort, sequence=sequence))
+            abort_record is not None
+            and (
+                outcome == "interrupted"
+                or type(abort_record.get("completion_sequence")) is not int
+                or abort_record["completion_sequence"] != sequence
+                or type(trial_target := abort_record.get("trial_target")) is not int
+                or trial_target < 1
+                or not isinstance(abort_policy := abort_record.get("policy"), str)
+                or not abort_policy
+                or not isinstance(abort_cause := abort_record.get("cause"), str)
+                or not abort_cause
+            )
         )
     ):
         return None
-    try:
-        if metric is not None and (
-            isinstance(metric, bool)
-            or not isinstance(metric, int | float)
-            or not math.isfinite(metric)
-        ):
-            return None
-        abort_record = None if abort is None else json_object(abort)
-    except (ValueError, OverflowError):
+    number = None if metric is None else float_or_none(metric)
+    if metric is not None and (number is None or not math.isfinite(number)):
         return None
     return _ParsedTrialOutcome(
         sequence=sequence,
         outcome=outcome,
-        metric=None if metric is None else float(metric),
+        metric=number,
         cause=cause,
         policy=policy,
         abort=abort_record,
@@ -612,33 +560,37 @@ def _unique_trial_outcomes(
     return outcomes
 
 
+def _failure_reason_starts(trial: FrozenTrial | Trial, prefix: str) -> bool:
+    """Say whether a trial's recorded failure reason starts with a prefix.
+
+    :param FrozenTrial | Trial trial: Trial to read.
+    :param str prefix: Such as ``TIMEOUT_REASON_PREFIX`` or ``f"{METRIC_EXTRACTOR_LABEL}: "``.
+    :return bool: Whether it does.
+    """
+    reason = trial.user_attrs.get(FAILURE_REASON_ATTR)
+    return isinstance(reason, str) and reason.startswith(prefix)
+
+
 def _completed_trainer_duration(
     trial: FrozenTrial | Trial,
     lifecycle: AttemptLifecycle | None,
     *,
     rechecking_evidence: bool = False,
 ) -> float | None:
-    """Return completed trainer time without confusing SDK worker exits with trainer exits.
-
-    Evidence workers reuse the process slot after trainer exit. The ledger records
-    trainer metadata before extraction; the guardian record covers an earlier runner death,
-    and only a record of the trainer's own ending carries its exit.
+    """Return a trainer's duration when it exited 0, from the ledger or its own lifecycle record.
 
     :param FrozenTrial | Trial trial: Trial carrying trainer exit attributes, when committed.
-    :param AttemptLifecycle | None lifecycle: Current process-slot evidence, or None to require trainer ledger attributes.
-    :param bool rechecking_evidence: A committed outcome can record an extraction failure
-        after a successful trainer exit. Count that trainer for a re-read, but skip a trainer
-        interrupted by its per-trial timeout, even if it exited cleanly on termination.
-    :return float | None: Successful trainer duration, or None when exit evidence is incomplete or invalid.
+    :param AttemptLifecycle | None lifecycle: The attempt's lifecycle record, or None.
+    :param bool rechecking_evidence: Count a trainer whose extraction failed, but not one its
+        per-trial timeout stopped.
+    :return float | None: The duration, or None when exit evidence is incomplete or invalid.
     """
-    if FAILURE_REASON_ATTR in trial.user_attrs:
-        from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
+    from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 
-        reason = trial.user_attrs[FAILURE_REASON_ATTR]
-        if not rechecking_evidence or (
-            isinstance(reason, str) and reason.startswith(TIMEOUT_REASON_PREFIX)
-        ):
-            return None
+    if FAILURE_REASON_ATTR in trial.user_attrs and (
+        not rechecking_evidence or _failure_reason_starts(trial, TIMEOUT_REASON_PREFIX)
+    ):
+        return None
     record = lifecycle if lifecycle is not None and lifecycle.ended_by == "trainer" else None
     return_code = trial.user_attrs.get(
         RETURN_CODE_ATTR, None if record is None else record.return_code
@@ -656,11 +608,9 @@ def _trial_lifecycle(trial: FrozenTrial | Trial) -> AttemptLifecycle | None:
     """Read the attempt lifecycle record in the directory a trial recorded for its attempt.
 
     :param FrozenTrial | Trial trial: Trial whose directory and attempt id attributes name the record.
-    :raises ValueError: The recorded trial directory is malformed, or the record is
-        unreadable, malformed or belongs to another attempt. A caller that acts on the process
-        treats that as cleanup uncertainty, not as absence.
-    :return AttemptLifecycle | None: The validated record, or ``None`` when the trial recorded
-        no directory or attempt id, or its directory holds no record.
+    :raises ValueError: The trial directory or the record is malformed, or the record belongs
+        to another attempt.
+    :return AttemptLifecycle | None: The record, or ``None`` when there is none to read.
     """
     from phasesweep.runtime.process import read_attempt_lifecycle
 
@@ -687,42 +637,8 @@ def _trial_attempt_dir(trial: FrozenTrial | Trial) -> Path | None:
     return _attempt_dir(directory.parent, attempt_id)
 
 
-def _recovered_trial_state(
-    trial: FrozenTrial, outcome: _ParsedTrialOutcome | None
-) -> RecoveredTrialState:
-    """Predict the recovery disposition of a RUNNING trial.
-
-    A lifecycle record that cannot be read predicts an interruption: this only previews what
-    recovery will settle, and recovery itself refuses the unreadable record.
-
-    :param FrozenTrial trial: Trial whose finished training may await extraction.
-    :param _ParsedTrialOutcome | None outcome: Its unique committed outcome, if any.
-    :return RecoveredTrialState: Pending evidence, a recorded failure or a trainer's own
-        crash, or an interruption.
-    """
-    if outcome is not None:
-        if outcome.metric is not None:
-            return "EVIDENCE_PENDING"
-        return "INTERRUPTED" if outcome.outcome == "interrupted" else "FAIL"
-    from phasesweep.engine.trial import _trainer_failure_reason
-
-    try:
-        lifecycle = _trial_lifecycle(trial)
-    except ValueError:
-        return "INTERRUPTED"
-    if lifecycle is not None and _completed_trainer_duration(trial, lifecycle) is not None:
-        return "EVIDENCE_PENDING"
-    directory = _trial_attempt_dir(trial)
-    if directory is not None and _trainer_failure_reason(trial, lifecycle, directory) is not None:
-        return "FAIL"
-    return "INTERRUPTED"
-
-
 def _trial_interrupted(trial: FrozenTrial) -> bool:
-    """Return whether a terminal trial was interrupted rather than measured.
-
-    A RUNNING trial whose objective recorded ``interrupted`` is not counted yet;
-    stale recovery makes it terminal before any count is taken.
+    """Return whether a finished trial was interrupted rather than measured.
 
     :param FrozenTrial trial: Trial to classify.
     :return bool: Whether the trial is finished and its recorded outcome is ``interrupted``.
@@ -733,13 +649,22 @@ def _trial_interrupted(trial: FrozenTrial) -> bool:
     return parsed is not None and parsed.outcome == "interrupted"
 
 
+def _finished_trials(trials: Iterable[FrozenTrial]) -> list[FrozenTrial]:
+    """Return the trials that count toward ``n_trials`` whatever the bounds, in input order.
+
+    :param Iterable[FrozenTrial] trials: Trials to filter.
+    :return list[FrozenTrial]: Those in a state of :data:`FINISHED_TRIAL_STATES` and not
+        interrupted.
+    """
+    return [
+        trial
+        for trial in trials
+        if trial.state.name in FINISHED_TRIAL_STATES and not _trial_interrupted(trial)
+    ]
+
+
 def _unreplaced_attempts(trials: Iterable[FrozenTrial], *, interrupted: bool) -> list[FrozenTrial]:
     """Return the attempts no rerun names, either the interrupted ones or all the others.
-
-    A rerun names the attempt it replaces (:data:`RERUN_OF_ATTR`): an interrupted trial, or a
-    failed grid cell a raised target retries. Of the attempts no rerun names, an interrupted
-    one still waits for its rerun, and every other one stands for its cell: the cell's
-    measurement, its latest failure, or an attempt still queued or running.
 
     :param Iterable[FrozenTrial] trials: Every trial of one study.
     :param bool interrupted: ``True`` for the interrupted attempts that wait for a rerun,
@@ -762,21 +687,13 @@ def _interrupted_reruns(
     producers: Mapping[str, ProducingAttempt],
     counted: Container[int] | None = None,
 ) -> InterruptedReruns:
-    """Count a phase's results that rerun an interrupted trial, the one rule every report uses.
-
-    A result is a trial that counts toward ``n_trials``. It reran an interrupted trial when
-    any attempt its physical :data:`RERUN_OF_ATTR` chain names was interrupted
-    (:func:`phasesweep.engine.trial_dirs._rerun_chain`), so a failed grid cell's retry of an
-    interrupted cell counts too, and so does an attempt another reading of the phase adopted
-    into a slot that names no rerun. A frozen MCP result that recovery settles adds what its
-    settled trials count here (``counted``).
+    """Count a phase's results whose rerun chain reaches an interrupted attempt.
 
     :param Iterable[FrozenTrial] trials: Every trial of one study.
-    :param Mapping[int, str | None] | None standing: The winner's trials
-        (:func:`_winning_trials`), or ``None`` where the caller has no winner, defaults to None.
-    :param Mapping[str, ProducingAttempt] producers: The phase's launching rows by attempt ID
-        (:func:`phasesweep.engine.trial_dirs.producing_attempts`), from the same capture as
-        ``trials``.
+    :param Mapping[int, str | None] | None standing: The winner's trials, or ``None`` where the
+        caller has no winner, defaults to None.
+    :param Mapping[str, ProducingAttempt] producers: The phase's launching rows by attempt ID,
+        from the same capture as ``trials``.
     :param Container[int] | None counted: The trial numbers to count, defaults to every result.
     :raises ProcessCleanupUncertainError: A rerun link does not name an earlier trial.
     :return InterruptedReruns: The counts, all zero for a phase no interruption touched.
@@ -786,10 +703,8 @@ def _interrupted_reruns(
     by_number = {trial.number: trial for trial in trials}
     results = [
         trial
-        for trial in by_number.values()
-        if trial.state.name in FINISHED_TRIAL_STATES
-        and not _trial_interrupted(trial)
-        and (counted is None or trial.number in counted)
+        for trial in _finished_trials(by_number.values())
+        if counted is None or trial.number in counted
     ]
     reruns = [
         trial
@@ -813,17 +728,12 @@ def _interrupted_reruns(
 def _winning_trials(
     trial_number: int, attempt_id: str | None, repeats: RepeatsRecord | None
 ) -> dict[int, str | None]:
-    """Map the trial numbers a phase winner stands on to the attempt each must carry.
+    """Map the trial numbers a phase winner stands on, every repeats member, to their attempts.
 
-    A repeats winner stands on every member of its group, each with the attempt it was ranked
-    on; any other winner stands on its one trial.
-
-    :param int trial_number: The winner's trial number; for a repeats winner, its
-        highest-numbered member's.
+    :param int trial_number: The winner's trial number.
     :param str | None attempt_id: That trial's attempt, or ``None`` where only the number is known.
     :param RepeatsRecord | None repeats: The winner's repeats block, if its phase has repeats.
-    :return dict[int, str | None]: The attempt id to require by trial number, for
-        :func:`_stands_under_winner`.
+    :return dict[int, str | None]: The attempt id to require by trial number.
     """
     if repeats is None:
         return {trial_number: attempt_id}
@@ -848,8 +758,7 @@ def _recorded_trial_dir(trial: FrozenTrial | Trial) -> Path | None:
     """Return the trial directory a trial recorded when it launched, if it recorded one.
 
     :param FrozenTrial | Trial trial: Trial to read.
-    :raises ValueError: The attribute is present but malformed (:func:`_required_trial_dir`);
-        a damaged record is never read as no record.
+    :raises ValueError: The attribute is present but malformed.
     :return Path | None: The directory, or ``None`` when the attribute is absent.
     """
     if TRIAL_DIR_ATTR not in trial.user_attrs:
@@ -858,10 +767,7 @@ def _recorded_trial_dir(trial: FrozenTrial | Trial) -> Path | None:
 
 
 def _required_trial_dir(trial: FrozenTrial | Trial) -> Path:
-    """Return the trial directory a trial recorded when it launched.
-
-    PhaseSweep records the absolute path of the directory it built, so any other value is a
-    damaged ledger.
+    """Return the absolute trial directory a trial recorded when it launched.
 
     :param FrozenTrial | Trial trial: Trial to read.
     :raises ValueError: The attribute is absent, or not a non-empty absolute path string.
@@ -875,13 +781,9 @@ def _required_trial_dir(trial: FrozenTrial | Trial) -> Path:
     return Path(stored)
 
 
-GENERATION_SUMMARY_SCHEMA_VERSION = 10
-PUBLICATION_POINTER_SCHEMA_VERSION = 2
 # Configuration and reproducibility files frozen into every generation namespace at claim time.
 GENERATION_CONFIG_SNAPSHOT_FILENAME = "config.snapshot.yaml"
 GENERATION_REPRODUCIBILITY_FILENAME = "reproducibility.json"
-# generation_id_source records whether the caller supplied the generation ID or the engine minted it.
-REPRODUCIBILITY_SCHEMA_VERSION = 4
 
 WINNER_FILENAME = "winner.yaml"
 # Manifest kinds that name a file in the generation namespace root rather than
@@ -891,4 +793,3 @@ _GENERATION_FILE_FILENAMES = {
     "config_snapshot": GENERATION_CONFIG_SNAPSHOT_FILENAME,
     "reproducibility": GENERATION_REPRODUCIBILITY_FILENAME,
 }
-_MANIFEST_GENERATION_FILE_KINDS = frozenset(_GENERATION_FILE_FILENAMES)

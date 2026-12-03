@@ -346,15 +346,15 @@ def _await_with_timed_reads(
     app, _registry, _store = _app_with_run(tmp_path)
     clock = _fake_clock(monkeypatch)
     read_starts: list[float] = []
-    real_read = app._read_status_target
+    real_read = app.status
 
-    def timed_read(**kwargs):
+    def timed_read(run_id: str) -> JsonObject:
         read_starts.append(clock["now"])
-        result = real_read(**kwargs)
+        result = real_read(run_id)
         clock["now"] += read_seconds
         return result
 
-    monkeypatch.setattr(app, "_read_status_target", timed_read)
+    monkeypatch.setattr(app, "status", timed_read)
 
     result = asyncio.run(app.await_run("r1", timeout_seconds=AWAIT_MIN_TIMEOUT_SECONDS))
     return result, read_starts, clock["now"]
@@ -478,20 +478,17 @@ def test_await_run_storage_read_does_not_block_event_loop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, _registry, _store = _app_with_run(tmp_path)
-    target_id, status, run, handle, result_source, delivery = app._read_status_target(
-        run_id="r1",
-    )
-    assert run is not None and handle is not None
-    terminal_run = {**run, "state": "failed"}
+    payload = app.status("r1")
+    terminal = {**payload, "run": {**payload["run"], "state": "failed"}}
     entered = threading.Event()
     release = threading.Event()
 
-    def blocked_read(**_kwargs: object):
+    def blocked_read(_run_id: str) -> JsonObject:
         entered.set()
         release.wait(timeout=2.0)
-        return target_id, status, terminal_run, handle, result_source, delivery
+        return dict(terminal)
 
-    monkeypatch.setattr(app, "_read_status_target", blocked_read)
+    monkeypatch.setattr(app, "status", blocked_read)
 
     async def exercise() -> None:
         loop = asyncio.get_running_loop()

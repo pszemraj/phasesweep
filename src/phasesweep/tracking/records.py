@@ -9,35 +9,44 @@ from pydantic import Field, TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 from phasesweep.config.common import is_sha256_hex
-from phasesweep.runtime.json import JsonObject
+from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION, MlflowRecordSchemaVersion
+from phasesweep.runtime.json import JsonObject, versioned_object
 
 RunMode: TypeAlias = Literal["managed", "trainer"]
 """Whether PhaseSweep creates the attempt's MLflow run or the trainer does."""
 IdentityText: TypeAlias = Annotated[str, Field(min_length=1)]
-CaptureRunState: TypeAlias = Literal["FINISHED", "FAILED", "KILLED"]
+CaptureRunState: TypeAlias = Literal["RUNNING", "FINISHED", "FAILED", "KILLED"]
 STATUS_BEFORE_DELIVERY = "phasesweep.status_before_delivery"
 # The terminal status PhaseSweep delivered to a run whose attempt or generation it did not accept.
 OUTCOME_TAG = "phasesweep.outcome"
 # Marks the run the newest reading that names it selected as a phase winner.
 WINNER_TAG = "phasesweep.winner"
 WINNER_GENERATION_TAG_PREFIX = "phasesweep.winner_generation."
+# The full generation ID must fit in MLflow's 250-character tag key.
+MLFLOW_GENERATION_ID_MAX_LENGTH = 250 - len(WINNER_GENERATION_TAG_PREFIX)
 
 
 def readable_run_state(
-    status: object, mode: RunMode, tags: Mapping[str, str]
+    status: object, mode: RunMode, tags: Mapping[str, str], *, borrowed: bool = False
 ) -> TypeGuard[CaptureRunState]:
     """Recognize a finished trainer's native status or the outcome PhaseSweep applied to it.
 
     :param object status: MLflow status at capture.
     :param RunMode mode: Owner of the bound run.
     :param Mapping[str, str] tags: Native tags at capture, or their retained subset.
+    :param bool borrowed: The run is a trainer-owned rerun's earlier run, read whatever its
+        status, defaults to False.
     :return bool: Whether MLflow permits reading evidence after successful local training.
     """
-    return status == "FINISHED" or (
-        mode == "managed"
-        and status in ("FAILED", "KILLED")
-        and tags.get(OUTCOME_TAG) == status
-        and tags.get(STATUS_BEFORE_DELIVERY) in ("RUNNING", "FINISHED")
+    return (
+        status == "FINISHED"
+        or (borrowed and mode == "trainer" and status in ("RUNNING", "FAILED", "KILLED"))
+        or (
+            mode == "managed"
+            and status in ("FAILED", "KILLED")
+            and tags.get(OUTCOME_TAG) == status
+            and tags.get(STATUS_BEFORE_DELIVERY) in ("RUNNING", "FINISHED")
+        )
     )
 
 
@@ -60,7 +69,7 @@ class MlflowTarget(SourceIdentity):
 class RunIdentity(TypedDict):
     """The exact attempt a native run must carry, known before the run exists."""
 
-    schema_version: Literal[1]
+    schema_version: MlflowRecordSchemaVersion
     tracking_uri: IdentityText
     experiment_id: IdentityText
     experiment: IdentityText
@@ -99,8 +108,8 @@ class MlflowQuery(TypedDict):
 class MlflowCapture(TypedDict):
     """Frozen native evidence captured from one finished run and the trial's earlier runs.
 
-    ``earlier_bindings`` names, oldest first, the runs of the earlier attempts that ran in
-    the same trial directory, whose metric histories were merged under the bound run's.
+    ``binding`` is the attempt's run, or the trial's newest earlier run for a trainer-owned
+    rerun that bound none; ``earlier_bindings`` are the other runs merged under it, oldest first.
     """
 
     kind: Literal["mlflow"]
@@ -127,7 +136,7 @@ class Projection(TypedDict):
 class DeliveryRecord(TypedDict):
     """A projection retained until its upload is acknowledged."""
 
-    schema_version: Literal[1]
+    schema_version: MlflowRecordSchemaVersion
     generation_id: str
     source: SourceIdentity
     binding: RunBinding
@@ -196,17 +205,21 @@ class FindResult(TypedDict):
 class PendingCreation(TypedDict):
     """A creation request kept until its run is bound or recovery retires it."""
 
-    schema_version: Literal[1]
+    schema_version: MlflowRecordSchemaVersion
     identity: RunIdentity
     run_name: str
 
 
 class CaptureRequest(TypedDict):
-    """Worker request to fetch finished evidence for a bound run and the trial's earlier runs."""
+    """Worker request to fetch finished evidence for a bound run and the trial's earlier runs.
+
+    ``binding`` is ``None`` for a trainer-owned rerun that bound no run, which ``earlier``
+    then scores alone.
+    """
 
     action: Literal["capture"]
     settings: MlflowTarget
-    binding: RunBinding
+    binding: RunBinding | None
     earlier: list[RunBinding]
     query: MlflowQuery
     timeout_at: float
@@ -228,51 +241,39 @@ class PublishRequest(TypedDict):
 _IDENTITY_ADAPTER: TypeAdapter[RunIdentity] = TypeAdapter(RunIdentity)
 
 
-def _parse_identity(value: object) -> tuple[RunIdentity, Mapping[str, object]]:
-    """Require the current format's source and immutable attempt identities.
-
-    :param object value: Decoded local identity or binding.
-    :raises ValueError: A required identity is absent or invalid.
-    :return tuple[RunIdentity, Mapping[str, object]]: The narrowed identity and the record it
-        was read from.
-    """
-    if not isinstance(value, dict) or value.get("schema_version") != 1:
-        raise ValueError("Invalid MLflow run binding format.")
-    if not is_sha256_hex(value.get("overrides_sha256")):
-        raise ValueError("MLflow binding lacks a valid source/attempt identity.")
-    try:
-        identity = _IDENTITY_ADAPTER.validate_python(
-            {
-                key: item
-                for key, item in value.items()
-                if key != "parent_run_id" or item is not None
-            },
-            strict=True,
-        )
-    except ValidationError:
-        raise ValueError("MLflow binding lacks a valid source/attempt identity.") from None
-    return identity, value
+_INVALID_BINDING = "MLflow run binding is malformed."
 
 
 def validate_identity(identity: object) -> RunIdentity:
-    """Narrow a decoded attempt identity; extra keys such as ``run_id`` are dropped, not refused.
+    """Narrow a decoded attempt identity; extra keys such as ``run_id`` are dropped.
 
-    :param object identity: Decoded identity a run will be bound to.
-    :raises ValueError: A required identity is absent or invalid.
+    :param object identity: Decoded identity or binding.
+    :raises ValueError: The identity is malformed or not in the current format.
     :return RunIdentity: The narrowed identity.
     """
-    return _parse_identity(identity)[0]
+    identity = versioned_object(
+        identity, record="MLflow run binding", version=MLFLOW_RECORD_SCHEMA_VERSION
+    )
+    if not is_sha256_hex(identity.get("overrides_sha256")):
+        raise ValueError(_INVALID_BINDING)
+    try:
+        return _IDENTITY_ADAPTER.validate_python(
+            {k: v for k, v in identity.items() if k != "parent_run_id" or v is not None},
+            strict=True,
+        )
+    except ValidationError:
+        raise ValueError(_INVALID_BINDING) from None
 
 
 def validate_binding(binding: object) -> RunBinding:
-    """Require the current binding's source, native run, and immutable attempt identities.
+    """Narrow a decoded run binding: an identity plus its native run ID.
 
     :param object binding: Decoded local run binding.
-    :raises ValueError: A required identity is absent or invalid.
+    :raises ValueError: The binding is malformed or not in the current format.
     :return RunBinding: The narrowed binding.
     """
-    identity, record = _parse_identity(binding)
-    run_id = record.get("run_id")
+    identity = validate_identity(binding)
+    run_id = binding.get("run_id") if isinstance(binding, dict) else None
     if not isinstance(run_id, str) or not run_id:
-        raise ValueError("MLflow binding lacks a valid source/attempt identity.")
+        raise ValueError(_INVALID_BINDING)
     return {**identity, "run_id": run_id}

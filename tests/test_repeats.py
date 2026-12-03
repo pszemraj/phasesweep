@@ -15,7 +15,6 @@ from phasesweep.engine.paths import _trial_dir_name
 from phasesweep.engine.repeats import (
     RepeatAxis,
     _check_repeats_axis,
-    _repeats_summary,
     _validate_repeats_block,
     group_key,
     group_labels_for,
@@ -112,8 +111,6 @@ def test_group_key_keeps_seeded_random_slots_apart_and_ignores_the_repeat_key() 
     assert group_key(0, params, random_axis) == group_key(1, {"lr": 0.1, "seed": 1}, random_axis)
     assert group_key(1, params, random_axis) != group_key(2, params, random_axis)
     assert group_key(1, params, grid_axis) == group_key(6, {"seed": 1, "lr": 0.1}, grid_axis)
-    assert random_axis.index_of(1) == 1
-    assert random_axis.index_of(7) is None
 
 
 def test_group_labels_name_each_grid_configuration_by_its_last_member() -> None:
@@ -170,6 +167,31 @@ def test_noise_band_pools_every_group_and_compares_means_against_student_t() -> 
     assert band.within(winner, winner)
 
 
+def test_noise_band_counts_each_configuration_seed_pair_once() -> None:
+    """A configuration two seeded-random slots drew adds its seeds' degrees of freedom once.
+
+    Drawn once, variances 0.04 and 0.01 pool to 0.025 on 4 df. A deterministic trainer repeats
+    the slot exactly, which must leave that band as it is, not move it to 0.03 on 6 df. A
+    nondeterministic trainer's second slot is another reading of the same three seeds: its
+    variance 0.09 joins the configuration's mean variance 0.065, still on 2 df, so the band is
+    sqrt((2 * 0.065 + 2 * 0.01) / 4) on 4 df.
+    """
+    once = ranked_group([(0, 1.0), (1, 1.2), (2, 1.4)], {"lr": 0.1}, "mean")
+    other = ranked_group([(3, 2.0), (4, 2.1), (5, 2.2)], {"lr": 0.2}, "mean")
+    repeated = ranked_group([(6, 1.0), (7, 1.2), (8, 1.4)], {"lr": 0.1}, "mean")
+    reread = ranked_group([(6, 0.9), (7, 1.2), (8, 1.5)], {"lr": 0.1}, "mean")
+
+    single = noise_band([once, other])
+    duplicated = noise_band([once, other, repeated])
+    nondeterministic = noise_band([once, other, reread])
+
+    assert single is not None and duplicated is not None and nondeterministic is not None
+    assert (single.df, duplicated.df, nondeterministic.df) == (4, 4, 4)
+    assert single.pooled_sd == pytest.approx(math.sqrt(0.025))
+    assert duplicated.pooled_sd == pytest.approx(math.sqrt(0.025))
+    assert nondeterministic.pooled_sd == pytest.approx(math.sqrt(0.0375))
+
+
 @pytest.mark.parametrize(("df", "critical"), [(1, 12.706205), (2, 4.302653), (30, 2.042272)])
 def test_t_critical_reads_the_table_up_to_thirty_degrees_of_freedom(
     df: int, critical: float
@@ -222,15 +244,6 @@ def test_repeats_block_survives_yaml_and_validation(reduce: str) -> None:
 
     assert record is not None
     assert record == payload["repeats"]
-    assert _repeats_summary(record) == {
-        "reduce": reduce,
-        "n": 3,
-        "mean": statistics.fmean([0.5, 0.7, 0.9]),
-        "sd": statistics.stdev([0.5, 0.7, 0.9]),
-        "min": 0.5,
-        "max": 0.9,
-        "member_trials": [1, 3, 5],
-    }
 
 
 def test_repeats_block_is_null_without_repeats_and_required_as_a_key() -> None:

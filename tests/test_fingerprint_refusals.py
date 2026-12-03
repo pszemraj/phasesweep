@@ -10,7 +10,6 @@ import optuna
 import pytest
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.artifact_roots import (
@@ -22,9 +21,8 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
 )
 from phasesweep.engine.fingerprints import (
-    _fresh_identity,
+    _identity_payload,
     _phase_fingerprint,
-    _phase_fingerprint_payload,
     _render_changed_values,
     _semantic_payload_digest,
     _stamp_identity,
@@ -38,7 +36,12 @@ from phasesweep.errors import (
     NEW_STUDY_STEP,
     OperatorAction,
 )
-from tests.conftest import fingerprint_refusal, make_experiment
+from tests.conftest import (
+    cli_refusal_text,
+    fingerprint_refusal,
+    fresh_identity,
+    make_experiment,
+)
 from tests.experiments import (
     anchored_phase,
     phase_payload,
@@ -154,7 +157,7 @@ def test_refusal_names_the_trainer_cwd_when_the_same_config_runs_from_another_di
     with pytest.raises(StudyFingerprintMismatchError, match="different config") as caught:
         run_experiment(load_experiment(config))
 
-    message = _operational_error_text(caught.value)
+    message = cli_refusal_text(caught.value)
     # No ";" before the closing quote: the invocation directory is the only change.
     assert re.search(r'Changed: execution\.cwd: [^;]*first" -> [^;]*second"\.\nfix:', message)
     assert str(caught.value) == str(caught.value).rstrip()
@@ -182,7 +185,7 @@ def test_stored_payload_hashes_to_the_stored_fingerprint(tmp_path: Path) -> None
     assert stored is not None
     assert stored["fingerprint"] == fingerprint
     assert _semantic_payload_digest(stored["payload"]) == fingerprint
-    assert stored["payload"] == _phase_fingerprint_payload(experiment, phase, {})
+    assert stored["payload"] == _identity_payload(experiment, phase, {})
     assert fingerprint == _phase_fingerprint(experiment, phase, {})
 
 
@@ -228,7 +231,7 @@ def test_refusal_leads_with_restoring_the_recorded_value_it_shows() -> None:
     assert 'Changed: provenance.revision: "toy-v1" -> "toy-v2".' in str(error)
     assert str(error) == str(error).rstrip()
     assert error.remediation == f"Restore the recorded value(s), or {FRESH_STUDY}."
-    assert _operational_error_text(error).endswith(error.remediation)
+    assert cli_refusal_text(error).endswith(error.remediation)
     assert error.action is OperatorAction.FRESH_NAMESPACE
 
 
@@ -249,7 +252,7 @@ def test_refusal_of_a_digest_its_payload_does_not_explain_names_only_the_hashes(
     experiment = make_experiment()
     study = optuna.create_study()
     _stamp_identity(
-        study, {**_fresh_identity(experiment, experiment.phases[0], {}), "fingerprint": "0" * 64}
+        study, {**fresh_identity(experiment, experiment.phases[0], {}), "fingerprint": "0" * 64}
     )
     study.optimize(lambda trial: 0.0, n_trials=1)
 
@@ -350,7 +353,7 @@ def test_a_binding_of_another_shape_is_malformed_not_a_mismatch(tmp_path: Path, 
         experiment, binding_path = _bound_tree(tmp_path)
         binding_path.write_text("[1, 2]\n")
 
-    with pytest.raises(ArtifactRootConflictError, match="is malformed") as caught:
+    with pytest.raises(ArtifactRootConflictError, match="malformed") as caught:
         _check_artifact_root_binding(experiment)
 
     assert caught.value.action is OperatorAction.RESTORE_TREE
@@ -370,6 +373,19 @@ def test_a_study_bound_to_another_root_gets_a_step_that_fits(tmp_path: Path) -> 
         "Restore the `workdir` and `experiment` that give the recorded artifact root, or "
         f"{FRESH_STUDY}."
     )
+
+
+def test_a_study_holding_trials_without_a_root_is_refused_and_an_empty_one_is_claimable(
+    tmp_path: Path,
+) -> None:
+    """Claims, previews and recovery refuse a populated study that records no root alike."""
+    experiment = make_experiment(workdir=tmp_path / "runs")
+    study = optuna.create_study(study_name="t::p")
+
+    assert _check_study_artifact_root(study, experiment) is True
+    study.ask()
+    with pytest.raises(ArtifactRootConflictError, match="holds 1 trial but records no"):
+        _check_study_artifact_root(study, experiment)
 
 
 def test_a_renamed_parent_that_supplies_the_same_values_keeps_the_childs_study() -> None:

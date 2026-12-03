@@ -11,14 +11,16 @@ import pytest
 
 from phasesweep.engine import attempts
 from phasesweep.engine.attempts import _attempt_process_resolution, _AttemptRecord, _resolve_attempt
+from phasesweep.engine.cleanup import project_stale_trials
 from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.paths import _attempts_dir
+from phasesweep.engine.state import _trial_interrupted
 from phasesweep.errors import OperatorAction
+from phasesweep.formats import ATTEMPT_LIFECYCLE_SCHEMA_VERSION, PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import reaper
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import (
     ATTEMPT_LIFECYCLE_FILE,
-    ATTEMPT_LIFECYCLE_SCHEMA_VERSION,
     AttemptEnd,
     AttemptLifecycle,
     _write_process_identity,
@@ -27,11 +29,79 @@ from phasesweep.runtime.process import (
 )
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
-    PROCESS_IDENTITY_SCHEMA_VERSION,
     StaleProcessIdentity,
 )
 from tests.conftest import make_experiment, reaped_pid
-from tests.recovery_helpers import fabricate_registered_attempt
+from tests.recovery_helpers import fabricate_registered_attempt, fabricate_stale_trial
+
+
+def test_a_crashed_stale_trial_settles_when_the_config_no_longer_has_its_phase(
+    tmp_path: Path,
+) -> None:
+    """A stale trial whose trainer crashed, with no generation recorded and a phase the config dropped, has its failure recorded; only its trial line is left out."""
+    experiment = make_experiment(
+        workdir=tmp_path / "runs", storage=f"journal:///{tmp_path / 'e.journal'}"
+    )
+    study, trial_dir, number, attempt_dir = fabricate_stale_trial(
+        experiment, "p", attempt_id="crashed"
+    )
+    write_attempt_lifecycle(
+        attempt_dir,
+        attempt_id="crashed",
+        state="exited",
+        ended_by="trainer",
+        return_code=3,
+        cleanup_confirmed=True,
+    )
+    trial = study.get_trials(deepcopy=False)[number]
+    record = _AttemptRecord("crashed", attempt_dir, trial_dir, None, "renamed-away", number)
+
+    assert (
+        attempts._record_unfinished_trial_outcome(
+            study, trial, None, record=record, experiment=experiment
+        )
+        is None
+    )
+    settled = study.get_trials(deepcopy=False)[number]
+    assert str(settled.user_attrs[attempts.FAILURE_REASON_ATTR]).startswith("non-zero exit code 3")
+
+
+@pytest.mark.parametrize("unaccepted", ["no-baseline", "no-generation"])
+def test_the_recovery_projection_settles_a_finished_trainer_as_recovery_does(
+    tmp_path: Path, unaccepted: str
+) -> None:
+    """A trainer that exited 0 but whose training recovery cannot accept, for want of an evidence baseline or a generation, projects as the interruption recovery records."""
+    experiment = make_experiment(persistent=tmp_path, gpu_policy="none")
+    stale = fabricate_stale_trial(
+        experiment,
+        "p",
+        attempt_id="finished-attempt",
+        persist_generation_id=unaccepted != "no-generation",
+    )
+    write_attempt_lifecycle(
+        stale.attempt_dir,
+        attempt_id="finished-attempt",
+        state="exited",
+        ended_by="trainer",
+        return_code=0,
+        cleanup_confirmed=True,
+        duration_seconds=3.0,
+    )
+
+    projection = project_stale_trials(experiment, "p", [stale.study])
+    trial = stale.study.trials[stale.number]
+    assert attempts._fail_stale_running_trial(
+        stale.study,
+        trial,
+        record=attempts._trial_attempt(trial, "p"),
+        experiment=experiment,
+        report=attempts._PreflightCleanupReport(),
+    )
+
+    assert _trial_interrupted(stale.study.trials[stale.number])
+    assert not projection.evidence_pending
+    (projected,) = projection.studies
+    assert _trial_interrupted(projected.trials[stale.number])
 
 
 @pytest.mark.parametrize(
@@ -51,7 +121,11 @@ from tests.recovery_helpers import fabricate_registered_attempt
     ],
 )
 def test_attempt_process_resolution_table(
-    state: str | None, cleanup_confirmed: bool | None, identity_exists: bool, resolution: str
+    tmp_path: Path,
+    state: str | None,
+    cleanup_confirmed: bool | None,
+    identity_exists: bool,
+    resolution: str,
 ) -> None:
     """Only proof that no process can remain skips the identity read; any identity file keeps it."""
     lifecycle = (
@@ -65,24 +139,26 @@ def test_attempt_process_resolution_table(
             duration_seconds=None,
         )
     )
-    assert _attempt_process_resolution(lifecycle, identity_exists=identity_exists) == resolution
+    if identity_exists:
+        (tmp_path / PROCESS_IDENTITY_FILE).write_text("")
+    assert _attempt_process_resolution(tmp_path, lifecycle) == resolution
 
 
 def test_read_attempt_lifecycle_rejects_unreadable_record(tmp_path: Path) -> None:
     attempt_dir = tmp_path / "attempt"
     (attempt_dir / ATTEMPT_LIFECYCLE_FILE).mkdir(parents=True)
-    with pytest.raises(ValueError, match="is unreadable"):
+    with pytest.raises(ValueError, match="cannot be read"):
         read_attempt_lifecycle(attempt_dir, expected_attempt_id="expected")
 
 
 @pytest.mark.parametrize(
     ("fields", "message"),
     [
-        ("{", "Malformed attempt lifecycle record"),
-        ("[]", "must be a JSON object"),
+        ("{", "Attempt lifecycle record at .* cannot be read: Expecting"),
+        ("[]", "cannot be read: the record is not a JSON object"),
         (
             {"schema_version": ATTEMPT_LIFECYCLE_SCHEMA_VERSION + 1},
-            "Unsupported attempt lifecycle schema",
+            f"the record uses format {ATTEMPT_LIFECYCLE_SCHEMA_VERSION + 1}",
         ),
         ({"attempt_id": "other"}, "belongs to another attempt"),
         ({"state": "unknown"}, "Unknown attempt lifecycle state"),

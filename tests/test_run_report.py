@@ -11,38 +11,42 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import optuna
 import pytest
+from optuna.distributions import BaseDistribution, CategoricalDistribution
+from optuna.trial import TrialState
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import _console_logging, _rerun_command, _resume_hint
+from phasesweep.cli import _console_logging
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sampler
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.paths import _phase_dir
+from phasesweep.engine.progress import _log_trial_start, log_trial_line
 from phasesweep.engine.read import read_result, read_trial_tables
 from phasesweep.engine.run import _phase_counts
 from phasesweep.engine.selection import PhaseTrialsFailedError
 from phasesweep.engine.state import (
+    DURATION_ATTR,
+    FAILURE_REASON_ATTR,
     GENERATION_ID_ATTR,
     RERUN_OF_ATTR,
     TRIAL_OUTCOME_ATTR,
     InterruptedReruns,
     Winner,
 )
-from phasesweep.errors import UnsafeProcessCleanupError, operator_step
-from phasesweep.evidence.models import RequiredFileGate, WandbExtractor
+from phasesweep.errors import STORAGE_NULL_KEEPS_NOTHING, UnsafeProcessCleanupError, operator_step
+from phasesweep.evidence.models import RequiredFileGate, WandbExtractor, WandbSummaryRequiredGate
+from phasesweep.next_steps import config_command, stopped_text
 from phasesweep.run_report import (
     LogLine,
     banner,
     interrupted_clause,
     phase_start,
-    rerun_line,
-    skipped_line,
-    trial_line,
-    trial_start_line,
+    progress_line,
     winner_line,
 )
 from phasesweep.runtime.console import ConsoleHandler
@@ -77,6 +81,73 @@ def console(block: ReportBlock, width: int = 80) -> list[str]:
     return [(STAMP if index == 0 else " " * len(STAMP)) + line for index, line in enumerate(lines)]
 
 
+def finished_trial(
+    number: int,
+    state: optuna.trial.TrialState,
+    *,
+    value: float | None = None,
+    seconds: float = 0.5,
+    params: dict[str, float] | None = None,
+    user_attrs: dict[str, object] | None = None,
+) -> optuna.trial.FrozenTrial:
+    """Build a finished trial whose Optuna span is ``seconds`` long."""
+    params = {"model.n_layers": 8} if params is None else params
+    start = datetime(2026, 1, 1, 12)
+    return optuna.trial.FrozenTrial(
+        number=number,
+        state=state,
+        value=value,
+        datetime_start=start,
+        datetime_complete=start + timedelta(seconds=seconds),
+        params=params,
+        distributions={name: CategoricalDistribution([choice]) for name, choice in params.items()},
+        user_attrs={} if user_attrs is None else user_attrs,
+        system_attrs={},
+        intermediate_values={},
+        trial_id=number,
+    )
+
+
+def logged_line(caplog: pytest.LogCaptureFixture, log: Callable[[], None]) -> ReportBlock:
+    """Return the one report line ``log`` logs."""
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=REPORT_LOGGER):
+        log()
+    (block,) = [record.msg for record in caplog.records if record.name == REPORT_LOGGER]
+    assert isinstance(block, ReportBlock)
+    return block
+
+
+def trial_block(
+    caplog: pytest.LogCaptureFixture,
+    experiment: Experiment,
+    phase: Phase,
+    trial: optuna.trial.FrozenTrial,
+    finished: int,
+    *,
+    recovered: bool = False,
+) -> ReportBlock:
+    """Return the line the engine logs for a finished trial."""
+    return logged_line(
+        caplog, lambda: log_trial_line(experiment, phase, trial, finished, recovered=recovered)
+    )
+
+
+def start_block(
+    caplog: pytest.LogCaptureFixture,
+    experiment: Experiment,
+    phase: Phase,
+    trial: optuna.Trial,
+    *,
+    gpu: str | None,
+    in_place: bool = False,
+) -> ReportBlock:
+    """Return the line the engine logs as a trial's trainer starts."""
+    return logged_line(
+        caplog, lambda: _log_trial_start(experiment, phase, trial, gpu=gpu, in_place=in_place)
+    )
+
+
 @pytest.fixture
 def experiment() -> Experiment:
     """Two phases whose names are 5 and 13 characters wide, objective ``eval_loss``."""
@@ -93,11 +164,14 @@ def experiment() -> Experiment:
 def test_phase_start_says_what_will_run(experiment: Experiment) -> None:
     """A fresh phase names its trials and parallelism; finished and rerun counts appear when nonzero."""
     depth, lr = experiment.phases
-    fresh = phase_start(experiment, depth, finished=0, remaining=4, reruns=0)
+    fresh = phase_start(experiment, depth, finished=0, remaining=4, reruns=0, study=None)
     assert console(fresh) == ["12:00:00  depth          4 trials to run, 1 at a time"]
     assert str(fresh) == "depth  4 trials to run, 1 at a time"
 
-    resumed = phase_start(experiment, lr, finished=2, remaining=2, reruns=2)
+    previewed = phase_start(experiment, depth, finished=0, remaining=4, reruns=0, study="t::depth")
+    assert str(previewed) == "depth  4 trials to run, 1 at a time, study t::depth"
+
+    resumed = phase_start(experiment, lr, finished=2, remaining=2, reruns=2, study=None)
     assert console(resumed) == [
         "12:00:00  learning_rate  2 trials to run, 2 of them reruns, 1 at a time,",
         "                         2 already finished",
@@ -110,13 +184,13 @@ def test_phase_start_says_what_will_run(experiment: Experiment) -> None:
         "                         1 at a time, 2 already finished",
     ]
 
-    rerun = phase_start(experiment, depth, finished=3, remaining=1, reruns=1)
+    rerun = phase_start(experiment, depth, finished=3, remaining=1, reruns=1, study=None)
     assert str(rerun) == "depth  1 trial to run, 1 of them a rerun, 1 at a time, 3 already finished"
 
-    many = phase_start(experiment, depth, finished=0, remaining=1500, reruns=1200)
+    many = phase_start(experiment, depth, finished=0, remaining=1500, reruns=1200, study=None)
     assert str(many) == "depth  1,500 trials to run, 1,200 of them reruns, 1 at a time"
 
-    replay = phase_start(experiment, depth, finished=4, remaining=0, reruns=0)
+    replay = phase_start(experiment, depth, finished=4, remaining=0, reruns=0, study=None)
     assert console(replay) == [
         "12:00:00  depth          nothing to run, 4 trials already finished,",
         "                         replaying the recorded result",
@@ -127,21 +201,13 @@ def test_phase_start_says_what_will_run(experiment: Experiment) -> None:
     )
 
 
-def test_trial_params_share_the_line_only_when_it_fits(experiment: Experiment) -> None:
+def test_trial_params_share_the_line_only_when_it_fits(
+    experiment: Experiment, caplog: pytest.LogCaptureFixture
+) -> None:
     """The configuration sits beside the trial when the whole line fits, else under its text."""
     depth, lr = experiment.phases
-    trial = trial_line(
-        experiment,
-        depth,
-        number=0,
-        state="COMPLETE",
-        value=0.3,
-        seconds=0.5,
-        finished=1,
-        params={"model.n_layers": 8},
-        repeat=None,
-        rerun_of=None,
-        reason=None,
+    trial = trial_block(
+        caplog, experiment, depth, finished_trial(0, TrialState.COMPLETE, value=0.3), 1
     )
     assert console(trial, 120) == [
         "12:00:00  depth          trial 0  COMPLETE  eval_loss 0.3  0.5s  1/4  model.n_layers=8"
@@ -152,26 +218,23 @@ def test_trial_params_share_the_line_only_when_it_fits(experiment: Experiment) -
     ]
     assert str(trial) == "depth  trial 0  COMPLETE  eval_loss 0.3  0.5s  1/4  model.n_layers=8"
 
-    wide = trial_line(
-        experiment,
-        lr,
-        number=1,
-        state="COMPLETE",
+    repeated = lr.model_copy(update={"repeats": Repeats(key="seed", values=[0, 1])})
+    rerun = finished_trial(
+        1,
+        TrialState.COMPLETE,
         value=123456789.0,
         seconds=61.04,
-        finished=2,
-        params={"optimizer.lr": 0.00031234, "model.n_layers": 8},
-        repeat=("seed", 1),
-        rerun_of=0,
-        reason=None,
+        params={"optimizer.lr": 0.00031234, "model.n_layers": 8, "seed": 1},
+        user_attrs={RERUN_OF_ATTR: 0},
     )
+    wide = trial_block(caplog, experiment, repeated, rerun, 2)
     assert console(wide) == [
-        "12:00:00  learning_rate  trial 1  COMPLETE  eval_loss 123456789  61.0s  2/4",
+        "12:00:00  learning_rate  trial 1  COMPLETE  eval_loss 123456789  1m01s  2/4",
         "                         optimizer.lr=0.0003123  model.n_layers=8  repeat seed=1",
         "                         rerun of 0",
     ]
     assert str(wide) == (
-        "learning_rate  trial 1  COMPLETE  eval_loss 123456789  61.0s  2/4  optimizer.lr=0.0003123"
+        "learning_rate  trial 1  COMPLETE  eval_loss 123456789  1m01s  2/4  optimizer.lr=0.0003123"
         "  model.n_layers=8  repeat seed=1  rerun of 0"
     )
 
@@ -205,64 +268,41 @@ def test_trial_params_share_the_line_only_when_it_fits(experiment: Experiment) -
     ],
 )
 def test_failed_trial_wraps_its_reason_to_the_terminal(
-    experiment: Experiment, width: int, expected: list[str]
+    experiment: Experiment, caplog: pytest.LogCaptureFixture, width: int, expected: list[str]
 ) -> None:
     """A failure has no objective, and its cause hangs under the text after ``reason:``."""
-    failed = trial_line(
-        experiment,
-        experiment.phases[0],
-        number=3,
-        state="FAIL",
-        value=None,
-        seconds=0.5,
-        finished=3,
-        params={"model.n_layers": 8},
-        repeat=None,
-        rerun_of=None,
-        reason=OOM,
-    )
+    trial = finished_trial(3, TrialState.FAIL, user_attrs={FAILURE_REASON_ATTR: OOM})
+    failed = trial_block(caplog, experiment, experiment.phases[0], trial, 3)
     assert console(failed, width) == expected
     assert all(len(line) <= width for line in console(failed, width))
     assert str(failed) == f"depth  trial 3  FAIL  0.5s  3/4  model.n_layers=8  reason: {OOM}"
 
 
-def test_infeasible_and_interrupted_trials_keep_what_was_recorded(experiment: Experiment) -> None:
-    """An infeasible trial shows its measured objective; an interrupted one has none and no time."""
+def test_infeasible_and_interrupted_trials_keep_what_was_recorded(
+    experiment: Experiment, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An infeasible trial shows its measured objective and the bound it broke; an interrupted one has no objective and shows its cause."""
     depth = experiment.phases[0]
-    infeasible = trial_line(
-        experiment,
-        depth,
-        number=2,
-        state="INFEASIBLE",
-        value=52.5,
-        seconds=0.5,
-        finished=3,
-        params={"model.n_layers": 8},
-        repeat=None,
-        rerun_of=None,
-        reason="objective 52.5 > max=50",
+    bounded = experiment.model_copy(
+        update={"metric": experiment.metric.model_copy(update={"max": 50.0})}
     )
+    measured = finished_trial(2, TrialState.COMPLETE, value=52.5)
+    infeasible = trial_block(caplog, bounded, depth, measured, 3)
     assert console(infeasible) == [
         "12:00:00  depth          trial 2  INFEASIBLE  eval_loss 52.5  0.5s  3/4",
         "                         model.n_layers=8",
-        "                         reason: objective 52.5 > max=50",
+        "                         reason: outside the metric bounds or constraints:",
+        "                                 metric 'eval_loss'=52.5 > max=50.0",
     ]
-    interrupted = trial_line(
-        experiment,
-        depth,
-        number=4,
-        state="INTERRUPTED",
-        value=None,
-        seconds=None,
-        finished=3,
-        params={"model.n_layers": 8},
-        repeat=None,
-        rerun_of=None,
-        reason="orchestrator interrupted by SIGINT",
+    cause = "orchestrator interrupted by SIGINT"
+    stopped = finished_trial(
+        4,
+        TrialState.FAIL,
+        user_attrs={TRIAL_OUTCOME_ATTR: trial_outcome(3, "interrupted", cause=cause)},
     )
+    interrupted = trial_block(caplog, experiment, depth, stopped, 3)
     assert str(interrupted) == (
-        "depth  trial 4  INTERRUPTED  3/4  model.n_layers=8  "
-        "reason: orchestrator interrupted by SIGINT"
+        f"depth  trial 4  INTERRUPTED  0.5s  3/4  model.n_layers=8  reason: {cause}"
     )
 
 
@@ -302,38 +342,26 @@ def test_infeasible_and_interrupted_trials_keep_what_was_recorded(experiment: Ex
     ],
 )
 def test_a_trial_recovery_settled_is_a_trial_line_marked_recovered(
-    experiment: Experiment, width: int, kept: list[str], crashed: list[str]
+    experiment: Experiment,
+    caplog: pytest.LogCaptureFixture,
+    width: int,
+    kept: list[str],
+    crashed: list[str],
 ) -> None:
-    """A result recovery kept and a crash it recorded print as trial lines noted ``recovered``."""
+    """A result recovery kept and a crash it recorded print as trial lines noted ``recovered``, timed by the trainer's recorded duration rather than Optuna's span."""
     depth = experiment.phases[0]
-    result = trial_line(
-        experiment,
-        depth,
-        number=3,
-        state="COMPLETE",
-        value=0.3,
-        seconds=0.5,
-        finished=3,
-        params={"model.n_layers": 8},
-        repeat=None,
-        rerun_of=None,
-        reason=None,
-        recovered=True,
+    kept_trial = finished_trial(
+        3, TrialState.COMPLETE, value=0.3, seconds=900, user_attrs={DURATION_ATTR: 0.5}
     )
-    crash = trial_line(
-        experiment,
-        depth,
-        number=0,
-        state="FAIL",
-        value=None,
-        seconds=0.5,
-        finished=1,
-        params={"model.n_layers": 8},
-        repeat=None,
-        rerun_of=None,
-        reason="non-zero exit code 1; stderr: loading the dataset failed: shard 3 is truncated",
-        recovered=True,
+    result = trial_block(caplog, experiment, depth, kept_trial, 3, recovered=True)
+    reason = "non-zero exit code 1; stderr: loading the dataset failed: shard 3 is truncated"
+    crashed_trial = finished_trial(
+        0,
+        TrialState.FAIL,
+        seconds=900,
+        user_attrs={DURATION_ATTR: 0.5, FAILURE_REASON_ATTR: reason},
     )
+    crash = trial_block(caplog, experiment, depth, crashed_trial, 1, recovered=True)
     assert console(result, width) == kept
     assert console(crash, width) == crashed
     assert (
@@ -347,59 +375,64 @@ def test_a_trial_recovery_settled_is_a_trial_line_marked_recovered(
     [
         pytest.param(
             80,
-            ["12:00:00  depth          trial 3  RUNNING  gpu 1  model.n_layers=8"],
+            ["12:00:00  depth          trial 0  RUNNING  gpu 1  model.n_layers=8"],
             [
-                "12:00:00  depth          trial 5  RUNNING  gpu 1",
-                "                         model.n_layers=8  resumes trial 3",
+                "12:00:00  depth          trial 1  RUNNING  gpu 1",
+                "                         model.n_layers=8  resumes trial 0",
             ],
             id="80",
         ),
         pytest.param(
             60,
             [
-                "12:00:00  depth          trial 3  RUNNING  gpu 1",
+                "12:00:00  depth          trial 0  RUNNING  gpu 1",
                 "                         model.n_layers=8",
             ],
             [
-                "12:00:00  depth          trial 5  RUNNING  gpu 1",
-                "                         model.n_layers=8  resumes trial 3",
+                "12:00:00  depth          trial 1  RUNNING  gpu 1",
+                "                         model.n_layers=8  resumes trial 0",
             ],
             id="60",
         ),
     ],
 )
 def test_a_launching_trial_names_its_gpu_and_the_trial_it_resumes(
-    experiment: Experiment, width: int, fresh: list[str], resumed: list[str]
+    experiment: Experiment,
+    caplog: pytest.LogCaptureFixture,
+    width: int,
+    fresh: list[str],
+    resumed: list[str],
 ) -> None:
-    """A trial's start line names the devices it sees and, for a rerun in place, the trial it resumes."""
+    """A trial's start line names the devices it sees and, for a rerun in place, the trial it resumes; a rerun in a directory of its own names none."""
     depth = experiment.phases[0]
-    started = trial_start_line(
-        experiment,
-        depth,
-        number=3,
-        gpu="1",
-        params={"model.n_layers": 8},
-        repeat=None,
-        resumes=None,
-    )
-    resuming = trial_start_line(
-        experiment, depth, number=5, gpu="1", params={"model.n_layers": 8}, repeat=None, resumes=3
-    )
+    study = optuna.create_study()
+    layers: dict[str, BaseDistribution] = {"model.n_layers": CategoricalDistribution([8])}
+    first = study.ask(layers)
+    rerun = study.ask(layers)
+    rerun.set_user_attr(RERUN_OF_ATTR, 0)
+    started = start_block(caplog, experiment, depth, first, gpu="1")
+    resuming = start_block(caplog, experiment, depth, rerun, gpu="1", in_place=True)
     assert console(started, width) == fresh
     assert console(resuming, width) == resumed
+    elsewhere = start_block(caplog, experiment, depth, rerun, gpu="1")
+    assert str(elsewhere) == "depth  trial 1  RUNNING  gpu 1  model.n_layers=8"
+    repeated = depth.model_copy(update={"repeats": Repeats(key="seed", values=[0, 1])})
+    seeded = optuna.create_study().ask({"seed": CategoricalDistribution([0, 1])})
     for unleased in (None, ""):
-        cpu = trial_start_line(
-            experiment, depth, number=0, gpu=unleased, params={}, repeat=("seed", 1), resumes=None
-        )
-        assert str(cpu) == "depth  trial 0  RUNNING  repeat seed=1"
+        cpu = start_block(caplog, experiment, repeated, seeded, gpu=unleased)
+        assert str(cpu) == f"depth  trial 0  RUNNING  repeat seed={seeded.params['seed']}"
 
 
 def test_rerun_and_skipped_lines(experiment: Experiment) -> None:
     """A rerun names its source and that trial's cause; a skipped phase says where its winner is."""
     depth = experiment.phases[0]
-    rerun = rerun_line(
-        experiment, depth, number=4, source=2, reason="orchestrator interrupted by SIGINT"
-    )
+
+    def rerun_line(number: int, source: int, reason: str | None) -> ReportBlock:
+        """Build a rerun's line as the engine logs it."""
+        head = [f"trial {number}", f"RERUN of trial {source}"]
+        return progress_line(experiment, depth, head, note=reason)
+
+    rerun = rerun_line(4, 2, "orchestrator interrupted by SIGINT")
     assert console(rerun) == [
         "12:00:00  depth          trial 4  RERUN of trial 2",
         "                         reason: orchestrator interrupted by SIGINT",
@@ -407,10 +440,8 @@ def test_rerun_and_skipped_lines(experiment: Experiment) -> None:
     assert (
         str(rerun) == "depth  trial 4  RERUN of trial 2  reason: orchestrator interrupted by SIGINT"
     )
-    assert console(rerun_line(experiment, depth, number=5, source=3, reason=None)) == [
-        "12:00:00  depth          trial 5  RERUN of trial 3"
-    ]
-    assert console(rerun_line(experiment, depth, number=4, source=2, reason=OOM), 60) == [
+    assert console(rerun_line(5, 3, None)) == ["12:00:00  depth          trial 5  RERUN of trial 3"]
+    assert console(rerun_line(4, 2, OOM), 60) == [
         "12:00:00  depth          trial 4  RERUN of trial 2",
         "                         reason: non-zero exit code 1;",
         "                                 stderr:",
@@ -419,7 +450,8 @@ def test_rerun_and_skipped_lines(experiment: Experiment) -> None:
         "                                 to allocate 2.00 GiB",
     ]
 
-    skipped = skipped_line(experiment, depth, "no published or required winner")
+    why = "no published or required winner"
+    skipped = progress_line(experiment, depth, (), note=why, note_label="skipped:")
     assert console(skipped) == ["12:00:00  depth          skipped: no published or required winner"]
     assert console(skipped, 60) == [
         "12:00:00  depth          skipped: no published or required",
@@ -541,7 +573,9 @@ def test_a_report_record_prints_bare_with_the_time(
     """A report block prints as the time and its text, with no level or logger name."""
     stderr = redirect_stderr()
     handler = ConsoleHandler()
-    start = phase_start(experiment, experiment.phases[1], finished=0, remaining=4, reruns=0)
+    start = phase_start(
+        experiment, experiment.phases[1], finished=0, remaining=4, reruns=0, study=None
+    )
     handler.handle(record(REPORT_LOGGER, logging.INFO, start))
     handler.handle(record(REPORT_LOGGER, logging.INFO, "DRY RUN example command:\n  run --x 1"))
     assert stderr.getvalue() == (
@@ -708,24 +742,14 @@ def test_a_failure_record_prints_no_traceback(redirect_stderr: Callable[..., Fak
 def test_styling_needs_a_terminal_and_no_no_color(
     redirect_stderr: Callable[..., FakeStderr],
     experiment: Experiment,
+    caplog: pytest.LogCaptureFixture,
     tty: bool,
     no_color: str | None,
 ) -> None:
     """Escapes appear only on a terminal with ``NO_COLOR`` absent; an empty value disables them too."""
     fake = redirect_stderr(tty=tty, no_color=no_color)
-    failed = trial_line(
-        experiment,
-        experiment.phases[0],
-        number=3,
-        state="FAIL",
-        value=None,
-        seconds=0.5,
-        finished=3,
-        params={},
-        repeat=None,
-        rerun_of=None,
-        reason=None,
-    )
+    trial = finished_trial(3, TrialState.FAIL, params={})
+    failed = trial_block(caplog, experiment, experiment.phases[0], trial, 3)
     handler = ConsoleHandler()
     handler.handle(record(REPORT_LOGGER, logging.INFO, failed))
     handler.handle(record("phasesweep.engine.phase", logging.WARNING, "slow"))
@@ -858,10 +882,30 @@ def test_a_dry_run_prints_its_lines_on_stderr_alone(
     assert captured.out == ""
     lines = [re.sub(r"^\d\d:\d\d:\d\d  ", "", line) for line in captured.err.splitlines()]
     study = study_name(load_experiment(config))
-    assert f"phase=p study={study} finished=0 remaining=2 reruns=0 n_jobs=1" in lines
+    assert f"p  2 trials to run, 1 at a time, study {study}" in lines
     assert "DRY RUN phase=p would launch 2 trials" in lines
     assert lines[-1] == "DRY RUN complete. No trials launched, no summary written."
     assert not any(line.startswith(("phasesweep run", "Finished in", "log:")) for line in lines)
+
+
+def test_a_dry_run_example_command_keeps_a_multiline_argument_on_one_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An argument with a newline prints as one ``$'...'`` word, so the pasted command passes it."""
+    monkeypatch.setenv("COLUMNS", "500")
+    experiment = make_experiment(
+        workdir=tmp_path / "runs",
+        trial_command="echo {overrides}",
+        trainer_config={"note": "first\n    two  words"},
+        gpu_policy="none",
+    )
+    config = write_experiment_config(tmp_path / "multiline.yaml", experiment)
+    assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
+    lines = capsys.readouterr().err.splitlines()
+    command = lines[[i for i, line in enumerate(lines) if "example command" in line][0] + 1]
+    assert command.strip().startswith("echo $'--note=first\\n    two  words' --x=")
 
 
 def test_a_dry_run_prints_every_info_line_of_the_starter(
@@ -897,15 +941,13 @@ def test_a_dry_run_prints_every_info_line_of_the_starter(
         "DRY RUN grid order: configurations are shuffled by sampler.seed, not listed choice order.",
         "DRY RUN phase 'learning_rate': sampler=grid (resumable, reproducible)",
         "DRY RUN grid order: configurations are shuffled by sampler.seed, not listed choice order.",
-        f"phase=depth study={study_name(starter, 'depth')} finished=0 remaining=2 reruns=0 "
-        "n_jobs=1",
+        f"depth          2 trials to run, 1 at a time, study {study_name(starter, 'depth')}",
         "GPU isolation disabled by gpu_policy='none'.",
         "DRY RUN phase=depth would launch 2 trials",
         "DRY RUN example command:",
         "  phasesweep-fake-train --config "
         "TMP/runs/phasesweep_starter/depth/trial_dryrun/trainer_config.yaml",
-        "phase=learning_rate study=phasesweep_starter::learning_rate finished=0 remaining=2 "
-        "reruns=0 n_jobs=1",
+        "learning_rate  2 trials to run, 1 at a time, study phasesweep_starter::learning_rate",
         "GPU isolation disabled by gpu_policy='none'.",
         "DRY RUN phase=learning_rate would launch 2 trials",
         "DRY RUN example command (placeholders until 'depth' publishes a winner: model.n_layers):",
@@ -1004,6 +1046,18 @@ def test_banner_names_trackers_devices_and_the_starting_phase() -> None:
     ]
 
 
+def test_banner_names_wandb_when_its_only_reader_is_a_phase_gate() -> None:
+    """The tracker row comes from each phase's W&B query, which a summary gate alone creates."""
+    gate = WandbSummaryRequiredGate(
+        type="wandb_summary_required", entity="lab", project="gated", keys=["eval/loss"]
+    )
+    experiment = make_experiment(phases=[Phase(name="p", n_trials=1, gates=[gate])])
+    block = banner(
+        experiment, config_path="a.yaml", workdir="runs", log_path="/r.log", from_phase=None
+    )
+    assert "  tracker   wandb lab/gated" in block.render(100, color=False)
+
+
 def test_banner_breaks_a_long_path_at_slashes_and_never_shows_the_environment() -> None:
     """A path wider than the terminal breaks after a slash; env values and passthrough stay out."""
     experiment = grid_experiment().model_copy(
@@ -1060,11 +1114,11 @@ def test_the_log_path_comes_last_after_an_operational_error(
 
 
 _RESUME_HINT_AT = {
-    500: ["phasesweep: stopped. Rerun the same command to resume."],
-    80: ["phasesweep: stopped. Rerun the same command to resume."],
+    500: ["phasesweep: stopped. Rerun the same command to resume:"],
+    80: ["phasesweep: stopped. Rerun the same command to resume:"],
     40: [
         "phasesweep: stopped. Rerun the same",
-        "command to resume.",
+        "command to resume:",
     ],
 }
 
@@ -1146,44 +1200,47 @@ def test_the_stop_hint_repeats_the_command_quoted_with_its_settings(
     ]
 
 
+_START_OVER = f"start over ({STORAGE_NULL_KEEPS_NOTHING})"
+
+
 @pytest.mark.parametrize(
-    ("persistent", "width", "expected"),
+    ("step", "width", "expected"),
     [
         pytest.param(
-            True,
+            "resume",
             80,
             [
-                "phasesweep: stopped. Rerun the same command to resume.",
+                "phasesweep: stopped. Rerun the same command to resume:",
                 "phasesweep run sweep.yaml --set optimizer.lr=0.01",
             ],
             id="persistent-80",
         ),
         pytest.param(
-            True,
+            "resume",
             40,
             [
                 "phasesweep: stopped. Rerun the same",
-                "command to resume.",
+                "command to resume:",
                 "phasesweep run sweep.yaml --set optimizer.lr=0.01",
             ],
             id="persistent-40",
         ),
         pytest.param(
-            False,
+            _START_OVER,
             80,
             [
-                "phasesweep: stopped. Rerun the same command to start over: storage: null keeps",
-                "no completed trials between runs.",
+                "phasesweep: stopped. Rerun the same command to start over (storage: null keeps",
+                "no completed trials between runs):",
                 "phasesweep run sweep.yaml --set optimizer.lr=0.01",
             ],
             id="in-memory-80",
         ),
         pytest.param(
-            False,
+            _START_OVER,
             60,
             [
-                "phasesweep: stopped. Rerun the same command to start over:",
-                "storage: null keeps no completed trials between runs.",
+                "phasesweep: stopped. Rerun the same command to start over",
+                "(storage: null keeps no completed trials between runs):",
                 "phasesweep run sweep.yaml --set optimizer.lr=0.01",
             ],
             id="in-memory-60",
@@ -1191,23 +1248,24 @@ def test_the_stop_hint_repeats_the_command_quoted_with_its_settings(
     ],
 )
 def test_the_stop_hint_wraps_its_sentence_and_keeps_the_command_on_one_line(
-    tmp_path: Path, persistent: bool, width: int, expected: list[str]
+    monkeypatch: pytest.MonkeyPatch, step: str, width: int, expected: list[str]
 ) -> None:
     """Both forms wrap the prose to the terminal, and the command line below it is never broken."""
-    config = make_experiment(persistent=tmp_path if persistent else None)
-    command = _rerun_command(Path("sweep.yaml"), ("optimizer.lr=0.01",), None)
+    monkeypatch.setenv("COLUMNS", str(width))
+    command = config_command("run", Path("sweep.yaml"), ("optimizer.lr=0.01",))
 
-    assert _resume_hint(config, command=command, width=width).splitlines() == expected
+    assert stopped_text(command, step=step).splitlines() == expected
 
 
-def test_the_stop_hint_never_breaks_a_command_wider_than_the_terminal(tmp_path: Path) -> None:
+def test_the_stop_hint_never_breaks_a_command_wider_than_the_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A long config path stays whole on its line at 60 columns, so the line can be pasted."""
+    monkeypatch.setenv("COLUMNS", "60")
     long_path = Path("experiments/a-long-project-name/phasesweep_starter/sweeps/sweep.yaml")
-    command = _rerun_command(long_path, (), "depth")
+    command = config_command("run", long_path, (), "--from-phase", "depth")
 
-    lines = _resume_hint(
-        make_experiment(persistent=tmp_path), command=command, width=60
-    ).splitlines()
+    lines = stopped_text(command, step="resume").splitlines()
 
     assert lines[-1] == f"phasesweep run {long_path} --from-phase depth"
     assert len(lines[-1]) > 60
@@ -1507,6 +1565,7 @@ def test_a_replay_says_nothing_ran_and_lists_no_written_files(
     assert err.splitlines()[-1].startswith("log: ")
 
 
+@pytest.mark.integration
 def test_a_resumed_run_counts_the_trials_a_previous_run_recorded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

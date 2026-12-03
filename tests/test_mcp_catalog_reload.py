@@ -93,7 +93,7 @@ def test_edited_config_is_inspected_and_launched_with_its_new_bytes(
     assert handle.config_sha256 == _sha256(config) != startup_sha256
     assert store.config_snapshot_path(handle.run_id).read_bytes() == config.read_bytes()
     cmd = captured["cmd"]
-    assert cmd[cmd.index("--config-sha256") + 1] == handle.config_sha256
+    assert cmd[cmd.index("--run-id") + 1] == handle.run_id
 
 
 def test_launch_refuses_a_config_edited_after_its_reread(
@@ -113,7 +113,7 @@ def test_launch_refuses_a_config_edited_after_its_reread(
     with pytest.raises(ConfigChangedError, match="changed on disk during this call; retry once"):
         app.launch("srv")
     assert "cmd" not in captured
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
     monkeypatch.setattr(store, "launch_inventory", original_inventory)
     handle = store.get(str(app.launch("srv")["run_id"]))

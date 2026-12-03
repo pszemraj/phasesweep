@@ -44,6 +44,7 @@ from tests.mcp_helpers import (
 from tests.recovery_helpers import (
     make_stale_trial_dirs,
     stale_trial_rerun_config,
+    stamp_artifact_root,
     write_trial_identity,
 )
 
@@ -93,6 +94,7 @@ def test_recovery_counts_a_settled_pending_rerun_in_the_frozen_status(
     experiment = load_experiment(config)
     assert isinstance(experiment, Experiment)
     study = new_phase_study(experiment, "p")
+    stamp_artifact_root(study, experiment)
     study.add_trial(
         optuna.trial.create_trial(
             state=optuna.trial.TrialState.FAIL,

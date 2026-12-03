@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import json
 import math
-from typing import TYPE_CHECKING, NoReturn, TypeAlias
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, NoReturn, TypeAlias, TypeVar
+
+from phasesweep.errors import format_mismatch
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from pydantic import BaseModel
 
 JsonValue: TypeAlias = "str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]"
-"""Any value the JSON data model can carry, for payloads whose keys are open."""
+"""Every value the JSON data model can carry, for payloads whose keys are open."""
 
 JsonObject: TypeAlias = dict[str, JsonValue]
 """A JSON object: string keys over :data:`JsonValue`."""
+
+T = TypeVar("T", bound=str | int | float | None)
 
 
 def nonempty_text(value: object, *, label: str) -> str:
@@ -87,7 +90,7 @@ def strict_json_loads(text: str) -> JsonValue:
 def finite_nonnegative(value: object) -> int | float | None:
     """Return a finite, nonnegative JSON number or None, excluding booleans.
 
-    Integers stay exact, which evaluation-axis grouping relies on.
+    Integers stay exact because evaluation-axis grouping relies on it.
 
     :param object value: Candidate number, such as an evaluation position or a duration.
     :return int | float | None: The number unchanged, or None for an unsupported value.
@@ -103,13 +106,8 @@ def finite_nonnegative(value: object) -> int | float | None:
 def float_or_none(value: object) -> float | None:
     """Return a non-boolean number as a float, or None when it is not one.
 
-    The trial tables read user attrs and the edge advisory reads params and configured choices
-    through it, so an integer too large for a float, such as ``10**400``, reads as no number
-    in each of them.
-
     :param object value: A recorded param, a configured choice or a trial user attr.
-    :return float | None: The value as a float, or None for booleans, nonnumbers and an
-        integer that overflows a float.
+    :return float | None: The value as a float, or None for a non-number or an overflowing int.
     """
     if isinstance(value, bool) or not isinstance(value, int | float):
         return None
@@ -117,6 +115,36 @@ def float_or_none(value: object) -> float | None:
         return float(value)
     except OverflowError:
         return None
+
+
+def finite_number(value: object, *, label: str) -> float:
+    """Require a non-boolean number that is finite as a float.
+
+    :param object value: Candidate number.
+    :param str label: What the value is, for the message.
+    :raises ValueError: ``value`` is a boolean, not a number, non-finite or too large for a float.
+    :return float: The value as a float.
+    """
+    number = float_or_none(value)
+    if number is None or not math.isfinite(number):
+        raise ValueError(f"{label} is not a finite number")
+    return number
+
+
+def json_float(value: object, *, label: str) -> float:
+    """Require what :func:`float_or_none` reads as a number.
+
+    :param object value: JSON scalar value to coerce.
+    :param str label: Key or metric the value came from, for the message.
+    :raises ValueError: ``value`` is a boolean, not a number, or an integer a float cannot hold.
+    :return float: The value as a float.
+    """
+    number = float_or_none(value)
+    if number is None:
+        raise ValueError(
+            f"Value at {label!r} ({type(value).__name__}) is not a number a float can hold."
+        )
+    return number
 
 
 def json_value(value: object) -> JsonValue:
@@ -153,6 +181,33 @@ def json_object(value: object) -> JsonObject:
     return narrowed
 
 
+class RecordFormatError(ValueError):
+    """Raised when a record's ``schema_version`` is not the version this PhaseSweep reads."""
+
+
+def versioned_object(value: object, *, record: str, version: int) -> JsonObject:
+    """Narrow a decoded record whose ``schema_version`` must be ``version``.
+
+    :param object value: Decoded JSON or YAML value.
+    :param str record: What the record is, as the subject of the message.
+    :param int version: The format version this PhaseSweep reads.
+    :raises RecordFormatError: The version is another integer, so another PhaseSweep wrote it.
+    :raises ValueError: The value is not a JSON object, or its version is missing or not an
+        integer, so the record is damaged.
+    :return JsonObject: The narrowed record.
+    """
+    if not isinstance(value, dict):
+        raise ValueError(f"{record} is not a JSON object")
+    if "schema_version" not in value:
+        raise ValueError(f"{record} is malformed: it has no schema_version")
+    found = value["schema_version"]
+    if type(found) is not int:
+        raise ValueError(f"{record} is malformed: its schema_version {found!r} is not an integer")
+    if found != version:
+        raise RecordFormatError(f"{record} {format_mismatch(found, version)}")
+    return json_object(value)
+
+
 def dump_json(model: BaseModel) -> JsonObject:
     """Dump a Pydantic model's fields as a JSON-mode object.
 
@@ -164,111 +219,62 @@ def dump_json(model: BaseModel) -> JsonObject:
     return json_object(dumped)
 
 
-def json_text(record: Mapping[str, object], key: str) -> str:
-    """Read a string member.
+def json_path(value: object, *keys: str) -> object:
+    """Follow member names through nested objects, as chained subscripts do.
 
-    :param Mapping[str, object] record: Object containing the member.
-    :param str key: Member name to read.
-    :raises KeyError: The member is absent.
-    :raises ValueError: The member is not a string.
-    :return str: The member value, unchanged.
+    :param object value: Decoded object at the start of the path.
+    :param str keys: Member names, outermost first.
+    :raises KeyError: A member on the path is absent.
+    :raises TypeError: A value on the path is not an object.
+    :return object: The value at the end of the path, unchanged and uncopied.
     """
-    value = record[key]
-    if not isinstance(value, str):
-        raise ValueError(f"JSON member {key!r} must be a string, not {type(value).__name__}.")
+    for key in keys:
+        if not isinstance(value, Mapping):
+            raise TypeError(f"{type(value).__name__!r} object is not subscriptable by {key!r}")
+        value = value[key]
     return value
 
 
-def json_optional_text(record: Mapping[str, object], key: str) -> str | None:
-    """Read a string-or-null member.
+def json_required(value: object, *kinds: type[T], label: str) -> T:
+    """Require a decoded value of one of ``kinds``, booleans excluded, and return it unchanged.
 
-    :param Mapping[str, object] record: Object containing the member.
-    :param str key: Member name to read.
-    :raises KeyError: The member is absent.
-    :raises ValueError: The member is neither a string nor None.
-    :return str | None: The member value, unchanged.
+    :param object value: Decoded JSON value, such as ``record[key]``.
+    :param type[T] kinds: Accepted types; ``int, float`` keeps an integer exact.
+    :param str label: Member name or path, for the message.
+    :raises ValueError: The value has another type.
+    :return T: The value.
     """
-    value = record[key]
-    if value is not None and not isinstance(value, str):
-        raise ValueError(
-            f"JSON member {key!r} must be a string or null, not {type(value).__name__}."
-        )
+    if isinstance(value, bool) or not isinstance(value, kinds):
+        names = " or ".join("null" if kind is type(None) else kind.__name__ for kind in kinds)
+        raise ValueError(f"JSON member {label!r} must be {names}, not {type(value).__name__}.")
     return value
 
 
-def json_integer(record: Mapping[str, object], key: str) -> int:
-    """Read an integer member, excluding booleans.
+def json_map(value: object, *kinds: type[T]) -> dict[str, T] | None:
+    """Copy a string-keyed object whose values all have one of ``kinds``, booleans excluded.
 
-    :param Mapping[str, object] record: Object containing the member.
-    :param str key: Member name to read.
-    :raises KeyError: The member is absent.
-    :raises ValueError: The member is not an integer or is a boolean.
-    :return int: The member value, unchanged.
+    :param object value: Candidate object.
+    :param type[T] kinds: Accepted value types.
+    :return dict[str, T] | None: The copy, or None for another shape.
     """
-    value = record[key]
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"JSON member {key!r} must be an integer, not {type(value).__name__}.")
-    return value
-
-
-def json_number(record: Mapping[str, object], key: str) -> float:
-    """Read a numeric member unchanged, rejecting booleans; absence raises KeyError.
-
-    Wrong types raise ValueError. Integers remain exact; finiteness is not checked.
-
-    :param Mapping[str, object] record: Object containing the member.
-    :param str key: Member name to read.
-    :raises KeyError: The member is absent.
-    :raises ValueError: The member is not numeric or is a boolean.
-    :return float: The numeric member unchanged, retaining an integer's exact value.
-    """
-    value = record[key]
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"JSON member {key!r} must be a number, not {type(value).__name__}.")
-    return value
-
-
-def json_text_map(value: object) -> dict[str, str] | None:
-    """Copy a string-to-string object, or return None for other shapes.
-
-    :param object value: Candidate object to narrow.
-    :return dict[str, str] | None: A copy when every key and value is a string, otherwise None.
-    """
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
         return None
-    narrowed: dict[str, str] = {}
-    for key, item in value.items():
-        if not isinstance(key, str) or not isinstance(item, str):
-            return None
-        narrowed[key] = item
-    return narrowed
+    items = json_list(list(value.values()), *kinds)
+    return None if items is None else dict(zip(value, items, strict=True))
 
 
-def json_text_list(value: object) -> list[str] | None:
-    """Copy a list of strings, or return None for other shapes.
+def json_list(value: object, *kinds: type[T]) -> list[T] | None:
+    """Copy a list whose items all have one of ``kinds``, booleans excluded.
 
-    :param object value: Candidate list to narrow.
-    :return list[str] | None: A copy when every item is a string, otherwise None.
+    :param object value: Candidate list.
+    :param type[T] kinds: Accepted item types.
+    :return list[T] | None: The copy, or None for another shape.
     """
     if not isinstance(value, list):
         return None
-    items = [item for item in value if isinstance(item, str)]
-    return items if len(items) == len(value) else None
-
-
-def json_number_map(value: object) -> dict[str, float] | None:
-    """Copy a string-to-number object unchanged, or return None for other shapes.
-
-    Booleans are excluded; integers remain exact and finiteness is not checked.
-
-    :param object value: Candidate object to narrow.
-    :return dict[str, float] | None: A copy with string keys and numeric values, or None for other shapes.
-    """
-    if not isinstance(value, dict):
-        return None
-    narrowed: dict[str, float] = {}
-    for key, item in value.items():
-        if not isinstance(key, str) or isinstance(item, bool) or not isinstance(item, int | float):
+    items: list[T] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, kinds):
             return None
-        narrowed[key] = item
-    return narrowed
+        items.append(item)
+    return items

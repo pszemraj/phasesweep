@@ -4,24 +4,67 @@ from __future__ import annotations
 
 import hashlib
 import os
-import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from phasesweep import load_experiment
-from phasesweep.evidence.evaluation import evaluate_gates
+from phasesweep.config.models import Phase
+from phasesweep.evidence.baseline import read_evidence_baseline, write_evidence_baseline
+from phasesweep.evidence.evaluation import ExtractorError, evaluate_gates, run_extractor
 from phasesweep.evidence.models import (
     ArtifactSizeGate,
     JsonEqualsGate,
+    JsonExtractor,
+    RequiredFileGate,
     Sha256Gate,
 )
 from tests.conftest import (
+    make_experiment,
     make_trial_context,
     patch_path_method_failure,
     requires_nonroot,
     write_yaml,
 )
+
+
+def test_reread_presence_and_size_gates_follow_unchanged_external_links(tmp_path: Path) -> None:
+    """A re-read applies the same link policy as a live read and checks the next launch's stamps."""
+    trial_dir, attempt_dir = tmp_path / "trial", tmp_path / "attempt"
+    trial_dir.mkdir()
+    attempt_dir.mkdir()
+    checkpoints = tmp_path / "outside" / "checkpoints"
+    checkpoints.mkdir(parents=True)
+    payload = b'{"value": 1}'
+    result_file = checkpoints / "result.json"
+    result_file.write_bytes(payload)
+    (trial_dir / "external").symlink_to(checkpoints.parent, target_is_directory=True)
+    relative = "external/checkpoints/result.json"
+    gates = [
+        RequiredFileGate(type="required_file", path=relative),
+        ArtifactSizeGate(type="artifact_size", source="file", path=relative, min_bytes=1),
+        ArtifactSizeGate(
+            type="artifact_size", source="directory", path="external/checkpoints", min_bytes=1
+        ),
+        Sha256Gate(type="sha256", path=relative, sha256=hashlib.sha256(payload).hexdigest()),
+    ]
+    phase = Phase(name="p", n_trials=1, gpu_policy="none", gates=gates)
+    experiment = make_experiment(persistent=tmp_path, phases=[phase])
+    write_evidence_baseline(experiment, phase, trial_dir, attempt_dir, reused=True)
+    ctx = replace(
+        make_trial_context(tmp_path),
+        trial_dir=trial_dir,
+        attempt_dir=attempt_dir,
+        next_launch=read_evidence_baseline(attempt_dir),
+    )
+
+    assert [result.passed for result in evaluate_gates(ctx, gates)] == [True, True, True, False]
+    with pytest.raises(ExtractorError, match="outside the trial"):
+        run_extractor(ctx, JsonExtractor(type="json", path=relative, key="value"))
+    result_file.write_bytes(b'{"value": 10}')
+    for result in evaluate_gates(ctx, gates[:3]):
+        assert not result.passed and "another attempt reused" in result.detail
 
 
 def test_artifact_size_gate_supports_file_directory_and_json_estimate(tmp_path: Path) -> None:
@@ -89,7 +132,7 @@ def test_sha256_gate_streams_file_without_read_bytes(
     ("gate_kind", "path_method", "error_detail"),
     [
         pytest.param("sha256", "open", "could not read model.bin", id="sha256-open"),
-        pytest.param("artifact_size", "stat", "could not inspect model.bin", id="size-stat"),
+        pytest.param("artifact_size", "stat", "could not read model.bin", id="size-stat"),
     ],
 )
 def test_file_gate_io_failures_are_failed_evidence(
@@ -219,9 +262,9 @@ def test_artifact_size_gate_reports_bad_sources(tmp_path: Path) -> None:
     )
 
     assert results[0].passed is False
-    assert "not a file" in results[0].detail
+    assert results[0].detail == "missing.bin is missing"
     assert results[1].passed is False
-    assert "not an integer" in results[1].detail
+    assert "not a non-negative integer: '7'" in results[1].detail
 
 
 @requires_nonroot
@@ -247,7 +290,7 @@ def test_artifact_size_directory_gate_rejects_unreadable_subtree(tmp_path: Path)
         private.chmod(0o700)
 
     assert result.passed is False
-    assert "could not inspect checkpoint" in result.detail
+    assert "could not read checkpoint" in result.detail
 
 
 def test_artifact_size_directory_gate_counts_file_symlinks_not_directory_symlinks(
@@ -328,7 +371,7 @@ def test_artifact_size_directory_gate_reports_stat_failure(
     )[0]
 
     assert result.passed is False
-    assert str(failing_path) in result.detail
+    assert failing in result.detail
     assert message in result.detail
 
 
@@ -342,32 +385,3 @@ def test_gate_results_mark_expired_local_gate(tmp_path: Path, deadline: float) -
 
     assert expired.deadline_exhausted is True
     assert ordinary.deadline_exhausted is False
-
-
-class _UnregisteredGate:
-    """Stand-in for an unsupported gate kind."""
-
-    type = "unregistered"
-
-    def __repr__(self) -> str:
-        return "_UnregisteredGate()"
-
-
-@pytest.mark.parametrize("deadline", [None, 0.0, "future"])
-def test_unregistered_gate_type_fails_instead_of_raising(
-    tmp_path: Path, deadline: float | str | None
-) -> None:
-    """An unhandled gate type fails without aborting the remaining evaluations."""
-    ctx = make_trial_context(tmp_path)
-    resolved = time.monotonic() + 5.0 if deadline == "future" else deadline
-    known = JsonEqualsGate(type="json_equals", path="result.json", key="ok", value=True)
-
-    results = evaluate_gates(ctx, [_UnregisteredGate(), known], deadline=resolved)  # type: ignore[list-item]
-
-    assert len(results) == 2
-    assert results[0].passed is False
-    assert results[0].gate_type == "_UnregisteredGate"
-    assert "unknown gate" in results[0].detail
-    # Evaluation continues past the unknown gate rather than aborting the trial.
-    assert results[1].gate_type == "json_equals"
-    assert results[1].passed is False

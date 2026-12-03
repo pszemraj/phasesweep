@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 from phasesweep.errors import GpuConfigurationError, OperatorAction, operator_step
-from phasesweep.mcp.runner import _terminal_error, _terminal_failure_payload
+from phasesweep.mcp.failures import terminal_failure_payload
+from phasesweep.mcp.runner import _terminal_error
 from phasesweep.runtime.files import UnsafeLockPathError
 from phasesweep.runtime.gpu import GpuPool
 
@@ -16,8 +17,8 @@ def test_mcp_lock_access_failure_has_operator_remediation() -> None:
         action=OperatorAction.PROVISION_LOCK_DIR,
     )
     # The lock is taken before the engine can report, so the runner has no report to read.
-    primary, stage = _terminal_error(None, error)
-    failure = _terminal_failure_payload(primary, run_id="r0", stage=stage, cleanup_confirmed=True)
+    primary, stage, _cleanup_error = _terminal_error(None, error)
+    failure = terminal_failure_payload(primary, run_id="r0", stage=stage, cleanup_confirmed=True)
 
     assert failure["code"] == "storage_unavailable"
     assert failure["stage"] == "preflight"

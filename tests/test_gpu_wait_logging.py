@@ -33,7 +33,6 @@ def test_gpu_wait_emits_one_info_message(
         monkeypatch.setattr(pool, "_wait_for_retry", stop_waiting)
     else:
         pool._available.clear()
-        pool._whole_node_in_use = True
         monkeypatch.setattr(pool._condition, "wait", stop_waiting)
 
     with (

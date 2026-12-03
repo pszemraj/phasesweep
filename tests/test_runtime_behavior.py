@@ -11,18 +11,24 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Literal, TypedDict
 
 import optuna
 import pytest
 import yaml
 
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text
+from phasesweep.config.common import StrictJsonScalar
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
+from phasesweep.config.search import (
+    CategoricalParam,
+    FloatParam,
+    IntParam,
+    Sampler,
+    SearchParam,
+)
 from phasesweep.engine import phase as phase_module
-from phasesweep.engine.attempts import _fail_stale_running_trial
+from phasesweep.engine.attempts import _fail_stale_running_trial, _PreflightCleanupReport
 from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.ledger import (
     _resolve_storage,
@@ -59,16 +65,15 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
-    TRIAL_OUTCOME_SCHEMA_VERSION,
     TRIAL_TARGET_ATTR,
     _parsed_trial_outcome,
 )
 from phasesweep.engine.study_policy import (
+    _abort_decision,
     _launch_preflight,
     _load_phase_policy_state,
     _record_recovery_boundary,
@@ -93,8 +98,11 @@ from phasesweep.evidence.models import (
     LogRegexExtractor,
     WandbSummaryRequiredGate,
 )
+from phasesweep.formats import STUDY_SCHEMA_VERSION, TRIAL_OUTCOME_SCHEMA_VERSION
 from phasesweep.runtime import process as process_module
 from phasesweep.runtime import remote_worker
+from phasesweep.runtime.gpu import GpuPool
+from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.process import (
     ProcessResult,
     read_attempt_lifecycle,
@@ -106,6 +114,7 @@ from tests.conftest import (
     FAKE_TRAIN_METRIC,
     addressed_phase_study,
     bounded_metric,
+    cli_refusal_text,
     copy_fake_train,
     make_experiment,
     make_trial_context,
@@ -322,7 +331,9 @@ def test_stale_trial_holding_last_grid_point_recovers(tmp_path: Path) -> None:
     study._storage.set_trial_system_attr(stale._trial_id, "grid_id", 0)
     stale = study.get_trials(deepcopy=False)[stale_number]
 
-    _fail_stale_running_trial(study, stale, where="stale grid trial")
+    _fail_stale_running_trial(
+        study, stale, record=None, experiment=exp, report=_PreflightCleanupReport()
+    )
 
     assert study.get_trials(deepcopy=False)[stale_number].state == optuna.trial.TrialState.FAIL
 
@@ -509,7 +520,7 @@ def test_repeated_in_memory_run_cannot_reuse_stale_trial_and_preserves_last_good
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(second)
 
-    _, (published_winner,) = read_result(second, phase_names=["p"])
+    _, (published_winner,) = read_result(second)
     status = read_status(second)
     assert published_winner is not None
     # The failed rerun (second) claimed a new current generation, but the
@@ -964,6 +975,14 @@ def test_parallel_abort_stamps_environment_before_stopping_a_queued_trial(tmp_pa
     ]
 
 
+class _ParallelPhaseFields(TypedDict, total=False):
+    """Phase keywords that run trials in parallel without GPU isolation."""
+
+    n_jobs: int
+    gpu_policy: Literal["none"]
+    allow_no_gpu_isolation: bool
+
+
 def _outcome_write_experiment(
     tmp_path: Path,
     *,
@@ -973,7 +992,7 @@ def _outcome_write_experiment(
 ) -> Experiment:
     """Build the two-trial experiment the outcome-write-failure tests share."""
     trainer = write_trainer(tmp_path / "trainer.py", trainer_body)
-    extra: dict[str, Any] = {}
+    extra: _ParallelPhaseFields = {}
     if n_jobs > 1:
         extra = {"n_jobs": n_jobs, "gpu_policy": "none", "allow_no_gpu_isolation": True}
     return make_experiment(
@@ -1368,7 +1387,7 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     # A preview cannot confirm cleanup, so it names the recovery that retires the abort.
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as previewed:
         run_experiment(_exp(2), dry_run=True)
-    message = _operational_error_text(previewed.value)
+    message = cli_refusal_text(previewed.value)
     assert "cleanup could not be confirmed" in message
     assert "First confirm the cleanup:" in message
     assert "phasesweep run" in message and "phasesweep mcp recover-run" in message
@@ -1377,7 +1396,7 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     # and asks only for the cleanup that target still waits on.
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as raised:
         run_experiment(_exp(3), dry_run=True)
-    message = _operational_error_text(raised.value)
+    message = cli_refusal_text(raised.value)
     assert "First confirm the cleanup:" in message
     assert "phasesweep mcp recover-run" in message
     assert "Then n_trials=3 retires the abort." in message
@@ -1400,8 +1419,8 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     # Once the preflight has confirmed cleanup, only the target is left to raise.
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as confirmed:
         run_experiment(_exp(2))
-    assert "phases[p].n_trials above 2" in _operational_error_text(confirmed.value)
-    assert "mcp recover-run" not in _operational_error_text(confirmed.value)
+    assert "phases[p].n_trials above 2" in cli_refusal_text(confirmed.value)
+    assert "mcp recover-run" not in cli_refusal_text(confirmed.value)
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(_exp(3))
 
@@ -1534,11 +1553,11 @@ def test_live_outcome_transition_agrees_with_durable_replay(outcomes: list[str])
         inherited_winners={},
         generation_id="generation",
         environment_identity=_environment_identity(experiment, phase.name),
-        gpu_pool=None,  # type: ignore[arg-type]  # outcome transitions never launch
+        gpu_pool=GpuPool(devices=[]),  # outcome transitions never launch
         optimize_deadline=None,
         timeout_source=None,
     )
-    first_abort: dict[str, Any] | None = None
+    first_abort: JsonObject | None = None
     streak: list[int] = []
     abort_streak: tuple[int, ...] = ()
     for outcome in outcomes:
@@ -1547,7 +1566,14 @@ def test_live_outcome_transition_agrees_with_durable_replay(outcomes: list[str])
             streak.append(trial.number)
         elif outcome == "success":
             streak.clear()
-        abort = run.abort_decision(trial.number, outcome, cause=None, fatal_policy=None)
+        abort = _abort_decision(
+            phase,
+            trial.number,
+            outcome,
+            completion_sequence=run.completion_sequence,
+            consecutive_failures=run.consecutive_failures,
+            abort_recorded=run.abort_recorded,
+        )
         payload = trial_outcome(run.completion_sequence + 1, outcome)
         if abort is not None:
             payload[TRIAL_OUTCOME_ABORT_KEY] = abort
@@ -1660,7 +1686,7 @@ def test_gpu_unavailability_preserves_accepted_target_and_old_config(
 
 # A pairwise-unequal mixed-type choice set: `True` equals none of the others, so
 # config validation accepts it and each sampled value keeps its own index.
-_FIDELITY_CHOICES: list[Any] = [0, 1.5, "one", True]
+_FIDELITY_CHOICES: list[StrictJsonScalar] = [0, 1.5, "one", True]
 
 # Trainer losses keyed by the rendered argparse token for each choice, chosen so
 # the bool wins. A bool is the value most likely to be silently downgraded to
@@ -1668,14 +1694,14 @@ _FIDELITY_CHOICES: list[Any] = [0, 1.5, "one", True]
 _FIDELITY_LOSSES = {"0": 3.0, "1.5": 2.0, "one": 1.0, "true": 0.0}
 
 
-def _assert_identical_scalar(actual: Any, expected: Any, *, surface: str) -> None:
+def _assert_identical_scalar(actual: object, expected: object, *, surface: str) -> None:
     """Assert two scalars match in both value and concrete type.
 
     Equality alone cannot distinguish ``1`` from ``True``; both value and
     concrete type must match.
 
-    :param Any actual: Value read back from the surface under test.
-    :param Any expected: Value the engine actually sampled.
+    :param object actual: Value read back from the surface under test.
+    :param object expected: Value the engine actually sampled.
     :param str surface: Human-readable name of the surface, for the failure message.
     """
     assert type(actual) is type(expected) and actual == expected, (
@@ -1684,16 +1710,16 @@ def _assert_identical_scalar(actual: Any, expected: Any, *, surface: str) -> Non
     )
 
 
-def _resolved_overrides_by_trial(phase_dir: Path) -> dict[int, dict[str, Any]]:
+def _resolved_overrides_by_trial(phase_dir: Path) -> dict[int, JsonObject]:
     """Read every ``overrides_resolved.json`` under a phase dir, keyed by trial number.
 
     :param Path phase_dir: ``<workdir>/<experiment>/<phase>``.
-    :return dict[int, dict[str, Any]]: Trial number -> resolved override payload.
+    :return dict[int, JsonObject]: Trial number -> resolved override payload.
     """
-    resolved: dict[int, dict[str, Any]] = {}
+    resolved: dict[int, JsonObject] = {}
     for path in sorted(phase_dir.glob("trial_*/overrides_resolved.json")):
         number = int(path.parent.name.split("__")[0].removeprefix("trial_"))
-        resolved[number] = json.loads(path.read_text())
+        resolved[number] = json_object(json.loads(path.read_text()))
     return resolved
 
 
@@ -1748,10 +1774,10 @@ def test_categorical_value_keeps_its_type_across_every_persisted_surface(
     )
 
     # (a) The live value handed to _composed_overrides, i.e. the trainer input.
-    live: dict[int, Any] = {}
+    live: dict[int, StrictJsonScalar] = {}
     real_suggest = _suggest
 
-    def recording_suggest(trial: optuna.Trial, name: str, param: Any) -> Any:
+    def recording_suggest(trial: optuna.Trial, name: str, param: SearchParam) -> StrictJsonScalar:
         value = real_suggest(trial, name, param)
         live[trial.number] = value
         return value
@@ -1826,7 +1852,7 @@ def test_categorical_suggestion_round_trips_through_storage_for_every_sampler(
     param = CategoricalParam(type="categorical", choices=list(_FIDELITY_CHOICES))
     storage_url = _resolve_storage(f"journal:///{tmp_path / 'round-trip.journal'}")
     study_name = f"round-trip::{sampler.type}"
-    live: dict[int, Any] = {}
+    live: dict[int, StrictJsonScalar] = {}
 
     def objective(trial: optuna.Trial) -> float:
         live[trial.number] = _suggest(trial, "x", param)
@@ -1849,6 +1875,7 @@ def test_categorical_suggestion_round_trips_through_storage_for_every_sampler(
         )
 
 
+@pytest.mark.integration
 def test_metric_outside_bounds_is_complete_and_infeasible(tmp_path: Path) -> None:
     """A metric outside min/max completes with its real value, cannot win, and counts as a failure."""
     trainer = write_trainer(

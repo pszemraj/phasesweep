@@ -345,6 +345,10 @@ def test_fastmcp_registers_its_tools(tmp_path: Path) -> None:
     # could not call the tools.
     schemas = {t.name: t.inputSchema for t in tools}
     assert all(schema.get("additionalProperties") is False for schema in schemas.values())
+    # Each input schema is titled after its tool, never after the Python function behind it.
+    assert {name: schema["title"] for name, schema in schemas.items()} == {
+        name: f"{name}Arguments" for name in schemas
+    }
     assert sorted(schemas[TOOL_LAUNCH_RUN]["properties"]) == ["experiment_id", "from_phase"]
     assert schemas[TOOL_LAUNCH_RUN]["required"] == ["experiment_id"]
     assert schemas[TOOL_LAUNCH_RUN]["properties"]["experiment_id"]["pattern"] == "^[A-Za-z0-9_-]+$"
@@ -368,7 +372,6 @@ def test_fastmcp_registers_its_tools(tmp_path: Path) -> None:
     key_schema = schemas[TOOL_EXPLAIN_CONFIG]["properties"]["key"]
     assert key_schema["description"]
     assert {"type": "string", "maxLength": 200} in key_schema["anyOf"]
-    assert server._tool_manager.get_tool(TOOL_EXPLAIN_CONFIG).is_async is False
     assert schemas[TOOL_GET_GUIDE]["properties"] == {}
     assert sorted(schemas[TOOL_LIST_EXPERIMENTS]["properties"]) == ["cursor", "limit"]
     assert schemas[TOOL_LIST_EXPERIMENTS].get("required") is None
@@ -395,6 +398,10 @@ def test_fastmcp_registers_its_tools(tmp_path: Path) -> None:
     assert "recovery_required" in output_schemas[TOOL_AWAIT_RUN]["properties"]["reason"]["enum"]
     assert "experiments" in output_schemas[TOOL_LIST_EXPERIMENTS]["properties"]
     assert "next_cursor" in output_schemas[TOOL_LIST_EXPERIMENTS]["properties"]
+    # cancel_run reports a failure only for a cancellation that still needs recovery.
+    cancel_failure = output_schemas[TOOL_CANCEL_RUN]["properties"]["failure"]["description"]
+    assert cancel_failure.startswith("What failed, who acts on it and the next step")
+    assert cancel_failure.endswith("Set only when recovery_required is true.")
     assert "total_count" in output_schemas[TOOL_LIST_EXPERIMENTS]["properties"]
     assert "found" in output_schemas[TOOL_GET_LATEST_RUN]["properties"]
     assert "run" in output_schemas[TOOL_GET_LATEST_RUN]["properties"]

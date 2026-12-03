@@ -10,15 +10,17 @@ error at the moment it is violated rather than a diff noticed afterwards.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import stat
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import NoReturn, ParamSpec, Protocol
 
 import pytest
 import yaml
@@ -37,7 +39,7 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, json_list, json_object
 from tests.fixtures.make_ledger_fixtures import (
     FIXTURE_ENVIRONMENT,
     LEDGER_FILENAME,
@@ -46,6 +48,14 @@ from tests.fixtures.make_ledger_fixtures import (
 )
 
 LEDGER_FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "ledgers"
+_P = ParamSpec("_P")
+
+
+class _Refusal(Protocol):
+    """A stand-in constructor that records its call and always raises."""
+
+    def __call__(self, *args: object, **kwargs: object) -> NoReturn: ...
+
 
 #: Read modes a fixture can be exercised under. ``tree`` keeps the fixture's own
 #: artifact root, so the artifact-root binding participates; ``ledger-only``
@@ -111,13 +121,31 @@ def tree_changes(before: dict[str, TreeEntry], after: dict[str, TreeEntry]) -> d
     return diff
 
 
+@contextlib.contextmanager
+def readonly_tree(root: Path) -> Iterator[None]:
+    """Fail when anything below ``root`` changes before the block exits.
+
+    A tree several tests share is read-only by construction: the first test
+    that writes to it fails here, naming what it changed, instead of leaving a
+    later reader to fail on state it never set up.
+
+    :param Path root: Shared directory the block must leave as it found it.
+    :return Iterator[None]: Context in which ``root`` is only read.
+    """
+    before = tree_snapshot(root)
+    yield
+    changes = tree_changes(before, tree_snapshot(root))
+    if changes:
+        pytest.fail(f"a test changed the shared read-only tree {root}: {changes}")
+
+
 @dataclass(frozen=True)
 class LedgerFixture:
     """One committed golden ledger fixture and its manifest."""
 
     name: str
     path: Path
-    manifest: dict[str, Any]
+    manifest: JsonObject
 
     @property
     def modes(self) -> tuple[str, ...]:
@@ -125,7 +153,9 @@ class LedgerFixture:
 
         :return tuple[str, ...]: Declared modes, possibly empty.
         """
-        return tuple(self.manifest["modes"])
+        modes = json_list(self.manifest["modes"], str)
+        assert modes is not None, f"{self.name} manifest modes are not a list of strings"
+        return tuple(modes)
 
     def expected(self, mode: str) -> str:
         """Return the verdict this fixture owes a read path in one mode.
@@ -133,7 +163,9 @@ class LedgerFixture:
         :param str mode: ``"tree"`` or ``"ledger-only"``.
         :return str: ``"ok"``, ``"schema-mismatch"``, or ``"root-conflict"``.
         """
-        return str(self.manifest["expect"][mode])
+        expect = self.manifest["expect"]
+        assert isinstance(expect, dict), f"{self.name} manifest expect is not an object"
+        return str(expect[mode])
 
 
 @dataclass(frozen=True)
@@ -180,7 +212,7 @@ def discover_ledger_fixtures() -> list[LedgerFixture]:
             LedgerFixture(
                 name=path.name,
                 path=path,
-                manifest=json.loads(manifest_path.read_text(encoding="utf-8")),
+                manifest=json_object(json.loads(manifest_path.read_text(encoding="utf-8"))),
             )
         )
     return fixtures
@@ -340,7 +372,9 @@ def materialize(name: str, tmp_path: Path, *, mode: str) -> Materialized:
         workdir=workdir,
     )
     if mode == "tree":
-        _rebind(experiment, fixture.manifest["binding_schema_version"])
+        binding_version = fixture.manifest["binding_schema_version"]
+        assert binding_version is None or isinstance(binding_version, int)
+        _rebind(experiment, binding_version)
         _rebind_studies(experiment, root / "ledger" / LEDGER_FILENAME)
     return Materialized(
         root=root,
@@ -351,20 +385,14 @@ def materialize(name: str, tmp_path: Path, *, mode: str) -> Materialized:
     )
 
 
-def published_generation_id(
-    experiment: Experiment, *, raise_on_manifest_error: bool = False
-) -> str | None:
+def published_generation_id(experiment: Experiment) -> str | None:
     """Return the last-success generation id when its publication validates.
 
     :param Experiment experiment: Experiment whose pointer is resolved.
-    :param bool raise_on_manifest_error: Re-raise a manifest failure instead of
-        returning ``None``.
     :return str | None: The validated generation id, or ``None`` when nothing
         usable is published.
     """
-    pointer = _resolve_publication_pointer(
-        experiment, raise_on_manifest_error=raise_on_manifest_error
-    )
+    pointer = _resolve_publication_pointer(experiment)
     return pointer.generation_id if pointer.state == "ok" else None
 
 
@@ -491,14 +519,14 @@ def forbid_file_backed_storage(
 
     attempts: list[str] = []
 
-    def refuse(label: str) -> Any:
+    def refuse(label: str) -> _Refusal:
         """Build a replacement constructor that records and refuses every call.
 
         :param str label: Name reported in the recorded attempt.
-        :return Any: Callable to install in place of the real constructor.
+        :return _Refusal: Callable to install in place of the real constructor.
         """
 
-        def constructor(*args: Any, **kwargs: Any) -> Any:
+        def constructor(*args: object, **kwargs: object) -> NoReturn:
             """Record this construction attempt and refuse it.
 
             :raises AssertionError: Always; a read path must never get here.
@@ -529,20 +557,29 @@ def forbid_file_backed_storage(
 
     monkeypatch.setattr(optuna, "create_study", guarded_create_study)
 
-    real_connect = sqlite3.connect
+    def read_only(
+        real_connect: Callable[_P, sqlite3.Connection],
+    ) -> Callable[_P, sqlite3.Connection]:
+        """Wrap ``sqlite3.connect`` so only read-only URI connections reach it.
 
-    def guarded_connect(database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
-        """Allow only read-only URI connections, recording and refusing the rest.
-
-        :param Any database: Database string or URI the caller passed.
-        :return sqlite3.Connection: The real read-only connection.
-        :raises AssertionError: The connection was not an explicit ``mode=ro`` URI.
+        :param Callable[_P, sqlite3.Connection] real_connect: The real ``sqlite3.connect``.
+        :return Callable[_P, sqlite3.Connection]: The guarded replacement.
         """
-        if not kwargs.get("uri") or "mode=ro" not in str(database):
-            detail = f"sqlite3.connect({database!r}, uri={kwargs.get('uri')!r})"
-            attempts.append(detail)
-            raise AssertionError(f"read path opened SQLite read-write: {detail}")
-        return real_connect(database, *args, **kwargs)
 
-    monkeypatch.setattr(sqlite3, "connect", guarded_connect)
+        def guarded_connect(*args: _P.args, **kwargs: _P.kwargs) -> sqlite3.Connection:
+            """Allow only read-only URI connections, recording and refusing the rest.
+
+            :return sqlite3.Connection: The real read-only connection.
+            :raises AssertionError: The connection was not an explicit ``mode=ro`` URI.
+            """
+            database = args[0] if args else kwargs.get("database")
+            if not kwargs.get("uri") or "mode=ro" not in str(database):
+                detail = f"sqlite3.connect({database!r}, uri={kwargs.get('uri')!r})"
+                attempts.append(detail)
+                raise AssertionError(f"read path opened SQLite read-write: {detail}")
+            return real_connect(*args, **kwargs)
+
+        return guarded_connect
+
+    monkeypatch.setattr(sqlite3, "connect", read_only(sqlite3.connect))
     return attempts

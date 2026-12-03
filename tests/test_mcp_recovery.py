@@ -13,7 +13,6 @@ from unittest.mock import DEFAULT, Mock
 import optuna
 import pytest
 import yaml
-from click.testing import Result
 
 import phasesweep.engine.attempts as attempts_module
 import phasesweep.mcp.recovery as mcp_recovery
@@ -31,9 +30,10 @@ from phasesweep.engine.attempts import (
     _register_tracking_operation,
     _tracking_cleanup_receipts,
 )
-from phasesweep.engine.cleanup import _reap_stale_trials
+from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import TrackingSyncRefusedError
-from phasesweep.engine.guards import _reconcile_existing_studies
+from phasesweep.engine.guards import _preflight_existing_studies
+from phasesweep.engine.ledger import claim_ledger, validate_ledger
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _attempt_dir,
@@ -49,6 +49,7 @@ from phasesweep.engine.state import (
     CLEANUP_RECOVERED_TRIALS_ATTR,
 )
 from phasesweep.evidence.models import JsonExtractor
+from phasesweep.formats import MCP_STATE_FORMAT_VERSION
 from phasesweep.mcp.errors import (
     NEW_RUN_RESUMES,
     ExperimentBusyError,
@@ -56,7 +57,6 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
-    MCP_STATE_FORMAT_VERSION,
     RunHandle,
     RunStore,
 )
@@ -98,6 +98,7 @@ from tests.mcp_helpers import (
     write_unsafe_cleanup_status,
 )
 from tests.recovery_helpers import (
+    CliOutcome,
     make_stale_trial_dirs,
     recover_run_cli,
     stamp_artifact_root,
@@ -117,7 +118,7 @@ def test_recovery_cli_renders_state_directory_remedy(tmp_path: Path) -> None:
 
     assert result.exit_code == 1
     assert result.output.startswith("phasesweep: ")
-    assert f"format marker declares format {MCP_STATE_FORMAT_VERSION + 1}" in result.output
+    assert f"format marker uses format {MCP_STATE_FORMAT_VERSION + 1}" in result.output
     assert f"fix: {FRESH_STATE_DIR_STEP}" in result.output
     assert "artifact root" not in result.output
     assert marker.read_bytes() == before
@@ -211,7 +212,7 @@ def _stage_stale_running_recovery_scaffold(
     monkeypatch: pytest.MonkeyPatch,
     allow_cancel: bool = False,
     earlier_boot: bool = False,
-) -> tuple[PhaseSweepMCP, RunStore, RunHandle, str, Callable[[], Result]]:
+) -> tuple[PhaseSweepMCP, RunStore, RunHandle, str, Callable[[], CliOutcome]]:
     """Shared scaffold for the interrupted-recovery --confirm retry tests: a
     stale RUNNING trial, a run handle, and a terminal status with a captured
     ``result_snapshot``, with ``kill_stale_group``/``cleanup_stale_trial_process``
@@ -280,7 +281,7 @@ def _stage_terminal_uncertain_run(
     *,
     run_id: str,
     mark_uncertain: bool,
-) -> tuple[RunStore, RunHandle, int, Path, Path, Callable[[], Result]]:
+) -> tuple[RunStore, RunHandle, int, Path, Path, Callable[[], CliOutcome]]:
     """Stage a run whose only cleanup evidence is one of its own
     cleanup-uncertain terminal trials (generation id == run id, matching the
     detached-runner contract). Returns ``(store, handle, trial_number,
@@ -347,11 +348,11 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
 
     if interrupted_recovery:
 
-        def interrupt_unlink(_path: Path) -> None:
+        def interrupt_unlink(_path: Path, *, require_private_dir: bool) -> None:
             raise OSError("interrupted after archiving runner log")
 
         with monkeypatch.context() as patch:
-            patch.setattr(mcp_runs, "_strict_unlink", interrupt_unlink)
+            patch.setattr(mcp_runs, "unlink_durably", interrupt_unlink)
             with pytest.raises(OSError, match="interrupted after archiving"):
                 store.clear_pre_spawn_orphan(run_id)
         assert recovered_log.read_bytes() == log_bytes
@@ -511,7 +512,7 @@ def test_recovery_preserves_status_written_after_initial_read(
             result_snapshot=snapshot,
         )
 
-    monkeypatch.setattr(mcp_recovery, "_cleanup_runner", runner_finishes_during_cleanup)
+    monkeypatch.setattr(mcp_recovery, "_require_dead_runner", runner_finishes_during_cleanup)
     result = recover_run_cli(registry.state_dir, run_id, confirm=True)
     assert result.exit_code == 0, result.output
     terminal = store.recorded_terminal_status(handle)
@@ -544,7 +545,7 @@ def test_operator_recovery_refuses_unknown_boot_process_cleanup(
     for confirmed in (False, True):
         result = recover_run_cli(registry.state_dir, run_id, confirm=confirmed)
         assert result.exit_code != 0
-        assert "boot id" in f"{result.output} {result.exception}".lower()
+        assert "boot id" in result.output.lower()
 
     signal_group.assert_not_called()
     assert store.cleanup_uncertain_path(run_id).is_file()
@@ -751,7 +752,7 @@ def test_operator_recovery_keeps_unresolved_launch_reserved(
     assert "launch outcome is unresolved" in result.output
     assert "stays reserved" in result.output
     assert "look for its runner on the host" in result.output
-    assert "fix: Retry once the reported blocker clears." in result.output
+    assert "fix: retry once the reported blocker clears." in result.output
     assert "start a new run" not in result.output
     assert not store.cleanup_recovery_path(run_id).exists()
     assert not store.status_path(run_id).exists()
@@ -939,7 +940,7 @@ def test_operator_recovery_accepts_a_resolved_tracking_operation_as_evidence(
             run.experiment, _PreflightCleanupReport(), confirm=True, tracking_only=True
         )
     elif consumer == "run_preflight":
-        _reconcile_existing_studies(run.experiment, cleanup_report=_PreflightCleanupReport())
+        _preflight_existing_studies(claim_ledger(validate_ledger(run.experiment)), after_run=True)
     assert run.entry_path.exists() == (consumer == "nobody")
     assert run.receipt_path(run.handle.run_id).is_file() == (consumer != "nobody")
 
@@ -1355,10 +1356,10 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
     preflight = recover_run_cli(registry.state_dir, run_id)
 
     assert preflight.exit_code == 0, preflight.output
-    planned = "recover 1 cleanup-uncertain trial" if terminal else "settle 1 stale trial"
+    planned = "confirm 1 cleanup-uncertain trial" if terminal else "settle 1 stale trial"
     assert planned in preflight.output
     assert preflight.output.count(f"Attempt {attempt_id} phase=") == 1
-    assert "training process group: recorded process group has exited" in preflight.output
+    assert "training process group: the recorded process group has exited" in preflight.output
     confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)
 
     assert confirmed.exit_code == 0, confirmed.output
@@ -1388,7 +1389,7 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
         pytest.param(
             partial(write_launched_stale_trial, terminal=True),
             111,
-            "recover 1 cleanup-uncertain trial",
+            "confirm 1 cleanup-uncertain trial",
             "Cleared cleanup uncertainty",
             0,
             1,
@@ -1709,16 +1710,13 @@ def test_operator_recovery_uses_runner_reconciliation_evidence(
         "phasesweep.engine.attempts.cleanup_stale_trial_process",
         lambda _identity, **_kwargs: True,
     )
-    assert (
-        _reap_stale_trials(
-            study,
-            experiment,
-            experiment.phases[0].name,
-            confirm=True,
-            recovered_attempts=reconciled_attempts,
-        )
-        == 1
-    )
+    assert _recover_study_trials(
+        study,
+        experiment,
+        experiment.phases[0].name,
+        confirm=True,
+        recovered_attempts=reconciled_attempts,
+    ) == (0, 1)
     reconciled_attempt_ids = set(reconciled_attempts)
     reconciled_attempt_generations = {
         aid: record.generation_id for aid, record in reconciled_attempts.items()
@@ -1948,7 +1946,7 @@ def test_operator_recovery_retry_clears_marker_after_terminal_only_recovery(
             "run snapshot hash mismatch",
             id="snapshot-hash-mismatch",
         ),
-        pytest.param(None, False, "run config snapshot is missing", id="snapshot-missing"),
+        pytest.param(None, False, "is unusable: No such file or directory", id="snapshot-missing"),
     ],
 )
 def test_operator_recovery_refuses_unverifiable_run(

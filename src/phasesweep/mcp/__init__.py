@@ -1,8 +1,4 @@
-"""Optional MCP tools for operator-cataloged experiments.
-
-Agents select experiment IDs and receive path-free results under catalog permissions.
-Only :mod:`phasesweep.mcp.server` imports the MCP SDK.
-"""
+"""Optional MCP tools that let agents run operator-cataloged experiments and read path-free results."""
 
 from __future__ import annotations
 
@@ -14,11 +10,9 @@ MCP_EXTRA_INSTALL_COMMAND = 'pip install "phasesweep[mcp]"'
 
 @functools.cache
 def agent_prompt_text() -> str:
-    """Return the packaged guide for agents using the MCP tools.
+    """Return the packaged agent guide.
 
-    The ``get_guide`` tool and the ``phasesweep_run_and_monitor`` prompt both serve this text.
-
-    :return str: Contents of the packaged ``agent_prompt.md`` resource.
+    :return str: Contents of ``agent_prompt.md``.
     """
     text = (
         importlib.resources.files("phasesweep.mcp")

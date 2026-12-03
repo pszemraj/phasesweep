@@ -8,10 +8,9 @@ from unittest.mock import Mock
 import optuna
 import pytest
 
-from phasesweep.config.models import Constraint, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, Sampler
+from phasesweep.config.models import Constraint, Experiment, Phase
+from phasesweep.config.search import CategoricalParam, FloatParam, Repeats, Sampler
 from phasesweep.engine.errors import TrialEvidenceMissingError
-from phasesweep.engine.repeats import RepeatAxis
 from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -146,6 +145,19 @@ def test_corrupt_winner_evidence_attrs_fail_closed(attr: str, value: str) -> Non
         select_winner(study, exp)
 
 
+@pytest.mark.parametrize("value", ["{not-json", json.dumps([{"type": "required_file"}]), "[1]"])
+def test_unparseable_and_misshapen_gates_get_one_refusal(value: str) -> None:
+    """Gates that do not parse and gates without a boolean ``passed`` are refused in one wording."""
+    exp = _make_exp()
+    study = _make_study()
+    _add_trial(study, 0.1, extra_user_attrs={GATES_ATTR: value})
+
+    with pytest.raises(TrialEvidenceMissingError) as refused:
+        select_winner(study, exp)
+
+    assert str(refused.value) == f"Winning trial 0 has malformed {GATES_ATTR!r} evidence."
+
+
 @pytest.mark.parametrize(
     ("goal", "first_metric", "second_metric", "expected_x"),
     [
@@ -158,7 +170,7 @@ def test_corrupt_winner_evidence_attrs_fail_closed(attr: str, value: str) -> Non
 def test_metric_ordering_preserves_representable_differences(
     goal: str, first_metric: float, second_metric: float, expected_x: int
 ) -> None:
-    """Any representable metric difference decides the winner, never the trial number.
+    """Every representable metric difference decides the winner, never the trial number.
 
     1e-13 and 3e-13 are 2e-13 apart, which an absolute 1e-12 tie epsilon would
     swallow — the lower draw position would win regardless of which result was
@@ -313,10 +325,19 @@ def test_metric_bounds_note_without_a_completed_value() -> None:
         select_winner(study, _with_bounds(_make_exp(), min=1.0, max=2.0))
 
 
-def _axis(reduce: str = "mean", *, slot_size: int | None = None) -> RepeatAxis:
-    """Return a ``seed`` repeat axis over values 0-2 with the given ``reduce`` and ``slot_size`` (None leaves it unslotted)."""
+def _repeats(exp: Experiment, reduce: str = "mean", *, sampler: str = "tpe") -> Experiment:
+    """Return ``exp`` with phase ``p`` repeating over ``seed`` values 0-2 by ``reduce``.
+
+    A ``random`` sampler slots groups by draw position; any other leaves them unslotted.
+    """
     assert reduce in ("mean", "median")
-    return RepeatAxis(key="seed", values=(0, 1, 2), reduce=reduce, slot_size=slot_size)
+    phase = exp.phases[0].model_copy(
+        update={
+            "repeats": Repeats(key="seed", values=[0, 1, 2], reduce=reduce),
+            "sampler": Sampler(type=sampler, seed=0),
+        }
+    )
+    return exp.model_copy(update={"phases": [phase]})
 
 
 def _add_group(study, x: int, values: list[float], **kwargs) -> None:
@@ -345,7 +366,7 @@ def test_repeats_rank_complete_groups_by_reducer(reduce: str, winner_x: int) -> 
     _add_group(study, 1, [0.1, 0.2, 0.9])  # mean 0.4, median 0.2
     _add_group(study, 2, [0.3, 0.3, 0.3])  # mean 0.3, median 0.3
 
-    winner = select_winner(study, _make_exp(), repeats=_axis(reduce))
+    winner = select_winner(study, _repeats(_make_exp(), reduce), phase_name="p")
 
     assert winner.params == {"x": winner_x}
     assert winner.metric == pytest.approx(0.2 if reduce == "median" else 0.3)
@@ -370,7 +391,7 @@ def test_repeats_group_with_failed_or_infeasible_member_cannot_rank(member: str)
         _add_trial(study, 9.0, params={"x": 1, "seed": 2})
     _add_group(study, 2, [0.5, 0.5, 0.5])
 
-    winner = select_winner(study, _with_bounds(_make_exp(), max=5.0), repeats=_axis())
+    winner = select_winner(study, _repeats(_with_bounds(_make_exp(), max=5.0)), phase_name="p")
 
     assert winner.params == {"x": 2}
     assert winner.metric == pytest.approx(0.5)
@@ -381,12 +402,11 @@ def test_repeats_group_with_failed_or_infeasible_member_cannot_rank(member: str)
         "ranked": 1,
         "infeasible": int(member == "infeasible"),
         "failed": int(member == "failed"),
-        "untried": 0,
         "failed_trials": [2] if member == "failed" else [],
     }
     assert winner.confound["checks"]["tie"] == {
         "verdict": "n/a",
-        "reason": "only one repeat group was ranked",
+        "reason": "only one configuration was ranked",
     }
 
 
@@ -396,8 +416,8 @@ def test_repeats_collapsed_member_outside_metric_bounds_excludes_its_configurati
     _add_group(study, 1, [0.0, 0.3, 0.3])  # a leaked or collapsed seed scores exactly 0
     _add_group(study, 2, [0.25, 0.25, 0.25])
 
-    unbounded = select_winner(study, _make_exp(), repeats=_axis())
-    bounded = select_winner(study, _with_bounds(_make_exp(), min=0.01), repeats=_axis())
+    unbounded = select_winner(study, _repeats(_make_exp()), phase_name="p")
+    bounded = select_winner(study, _repeats(_with_bounds(_make_exp(), min=0.01)), phase_name="p")
 
     assert unbounded.params == {"x": 1}
     assert bounded.params == {"x": 2}
@@ -414,7 +434,7 @@ def test_repeats_without_complete_group_names_incomplete_groups() -> None:
     _add_trial(study, 0.2, params={"x": 2, "seed": 2})
 
     with pytest.raises(NoFeasibleTrialError) as excinfo:
-        select_winner(study, _with_bounds(_make_exp(), min=0.01), repeats=_axis())
+        select_winner(study, _repeats(_with_bounds(_make_exp(), min=0.01)), phase_name="p")
 
     assert str(excinfo.value).startswith(
         "No complete repeat group: a configuration ranks only when all 3 trials (one per "
@@ -430,7 +450,7 @@ def test_repeats_tie_goes_to_lowest_group_and_highest_member_names_it() -> None:
         _add_trial(study, value, params={"x": x, "seed": seed})
     _add_trial(study, 0.3, params={"x": 1, "seed": 2})
 
-    winner = select_winner(study, _make_exp(), repeats=_axis())
+    winner = select_winner(study, _repeats(_make_exp()), phase_name="p")
 
     assert winner.params == {"x": 1}
     assert winner.trial_number == 5
@@ -455,7 +475,7 @@ def test_repeats_tie_goes_to_the_group_with_the_lowest_member_draw_position() ->
     _add_trial(study, 0.3, params={"x": 2, "seed": 2})
     _add_trial(study, 0.3, params={"x": 2, "seed": 0}, extra_user_attrs={RERUN_OF_ATTR: 0})
 
-    winner = select_winner(study, _make_exp(), repeats=_axis())
+    winner = select_winner(study, _repeats(_make_exp()), phase_name="p")
 
     assert winner.params == {"x": 2}
     assert winner.trial_number == 6
@@ -473,7 +493,7 @@ def test_repeats_within_noise_flags_a_close_runner_up_and_clears_a_distant_one()
     _add_group(study, 2, [0.52, 0.62, 0.57])
     _add_group(study, 3, [0.90, 0.91, 0.92])
 
-    winner = select_winner(study, _make_exp(), repeats=_axis())
+    winner = select_winner(study, _repeats(_make_exp()), phase_name="p")
 
     assert winner.params == {"x": 1}
     assert winner.confound["checks"]["tie"] == {
@@ -493,7 +513,7 @@ def test_seeded_random_duplicate_configs_rank_as_separate_slots() -> None:
     _add_group(study, 1, [0.4, 0.4, 0.4])
     _add_group(study, 1, [0.3, 0.3, 0.3])
 
-    slotted = select_winner(study, _make_exp(), repeats=_axis(slot_size=3))
+    slotted = select_winner(study, _repeats(_make_exp(), sampler="random"), phase_name="p")
 
     assert slotted.trial_number == 5
     assert slotted.metric == pytest.approx(0.3)
@@ -503,7 +523,7 @@ def test_seeded_random_duplicate_configs_rank_as_separate_slots() -> None:
         "reason": "only one configuration was ranked",
     }
     with pytest.raises(NoFeasibleTrialError, match="1 group was incomplete"):
-        select_winner(study, _make_exp(), repeats=_axis())
+        select_winner(study, _repeats(_make_exp()), phase_name="p")
 
 
 @pytest.mark.parametrize("persistent", [False, True], ids=["memory", "persistent"])
@@ -660,7 +680,7 @@ def test_incomplete_repeats_remedy_uses_judged_feasibility(
     _add_failed(study, 1, 2)
 
     with pytest.raises(NoFeasibleTrialError) as refused:
-        select_winner(study, experiment, phase_name="p", repeats=_axis())
+        select_winner(study, _repeats(experiment), phase_name="p")
 
     remedy = refused.value.remediation
     assert remedy is not None

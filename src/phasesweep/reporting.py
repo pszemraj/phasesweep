@@ -8,8 +8,8 @@ import numbers
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
+from phasesweep.formats import OBJECTIVE_ENVELOPE_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_write_text
 from phasesweep.runtime.json import finite_nonnegative, nonempty_text
 
@@ -45,14 +45,11 @@ def _required_trial_environment(name: str) -> str:
     return value
 
 
-def _json_number(value: Any) -> int | float | None:
+def _json_number(value: object) -> int | float | None:
     """Convert a Python or NumPy real scalar to the JSON number it reports.
 
-    NumPy scalars register as :class:`numbers.Integral` or :class:`numbers.Real`,
-    so an ``np.int64`` token count or ``np.float32`` loss reports like a Python
-    number. Bools and tensors are not numbers here.
-
-    :param Any value: Candidate number.
+    :param object value: Candidate number; NumPy scalars register as :class:`numbers.Real`, and
+        bools and tensors are not numbers here.
     :return int | float | None: The ``int`` or ``float``, or ``None`` if
         ``value`` is not a real number or a float overflows.
     """
@@ -66,10 +63,10 @@ def _json_number(value: Any) -> int | float | None:
         return None
 
 
-def _progress_values(progress: Mapping[str, Any]) -> dict[str, int | float]:
+def progress_values(progress: Mapping[str, object]) -> dict[str, int | float]:
     """Validate named training-progress counters reported beside the step.
 
-    :param Mapping[str, Any] progress: Axis name to position, such as
+    :param Mapping[str, object] progress: Axis name to position, such as
         ``{"tokens": 2_000_000}``.
     :raises ValueError: If a name is not a string, is empty or ``step`` (the
         envelope's own axis), or a position is not a finite, non-negative number.
@@ -102,13 +99,9 @@ def report_objective(
     checkpoint: str,
     step: int,
     progress: Mapping[str, int | float] | None = None,
-    extra: Mapping[str, Any] | None = None,
+    extra: Mapping[str, object] | None = None,
 ) -> Path:
-    """Atomically publish this attempt's objective as a result envelope.
-
-    The managed trial environment supplies destination and attempt identity.
-    Extra JSON fields may serve constraints, observations, or gates but cannot
-    replace envelope fields. Missing destination parent directories are created.
+    """Atomically publish this attempt's objective as a result envelope where the trial says.
 
     :param float value: Finite objective value produced by the evaluation. Here
         and in ``step`` and ``progress``, NumPy scalars count as numbers;
@@ -123,13 +116,15 @@ def report_objective(
         training-progress axes at this evaluation, such as ``{"tokens": n}``. An
         extractor whose ``evaluation_axis`` names one of them compares trials on
         it instead of ``step``.
-    :param Mapping[str, Any] | None extra: Optional additional top-level JSON fields.
+    :param Mapping[str, object] | None extra: Optional additional top-level JSON fields, for
+        constraints, observations or gates; they cannot replace envelope fields.
     :raises RuntimeError: If called outside a compatible PhaseSweep trial.
     :raises ValueError: If objective metadata is invalid or ``extra`` replaces a
         reserved envelope field.
     :raises TypeError: If ``extra`` cannot be encoded as JSON.
     :raises OSError: If the completed envelope cannot be written atomically.
-    :return Path: Configured objective path replaced by the completed envelope.
+    :return Path: The trial environment's objective path, its parents created, now holding
+        the completed envelope.
     """
     number = _json_number(value)
     if number is None:
@@ -143,13 +138,13 @@ def report_objective(
     step_number = _json_number(step)
     if not isinstance(step_number, int) or step_number < 0:
         raise ValueError(f"step must be a non-negative integer, got {step!r}.")
-    evaluation: dict[str, Any] = {
+    evaluation: dict[str, object] = {
         "policy": nonempty_text(policy, label="policy"),
         "checkpoint": nonempty_text(checkpoint, label="checkpoint"),
         "step": step_number,
     }
     if progress is not None:
-        evaluation["progress"] = _progress_values(progress)
+        evaluation["progress"] = progress_values(progress)
 
     destination = Path(_required_trial_environment("PHASESWEEP_OBJECTIVE_PATH"))
     identity = {key: _required_trial_environment(key) for key in _IDENTITY_ENV}
@@ -158,9 +153,9 @@ def report_objective(
     if collisions:
         raise ValueError(f"extra cannot replace reserved result field(s): {collisions!r}.")
 
-    payload: dict[str, Any] = {
+    payload: dict[str, object] = {
         **additional,
-        "schema_version": 1,
+        "schema_version": OBJECTIVE_ENVELOPE_SCHEMA_VERSION,
         "status": "complete",
         "generation_id": identity["PHASESWEEP_GENERATION_ID"],
         "attempt_id": identity["PHASESWEEP_ATTEMPT_ID"],

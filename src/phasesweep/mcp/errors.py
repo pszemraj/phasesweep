@@ -9,7 +9,8 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from typing import Literal, TypeAlias
 
-from phasesweep.mcp.runs import decode_unreadable_record
+from phasesweep.errors import recover_run_command
+from phasesweep.mcp.runs import UnreadableRecord
 from phasesweep.runtime.reaper import in_initial_pid_namespace
 from phasesweep.runtime.terminal import command_line, plural
 
@@ -20,6 +21,8 @@ CatalogReloadRefusal: TypeAlias = Literal["invalid", "state_dir_changed"]
 
 #: What the next launch does with an experiment whose run ended early, for a run that stopped.
 NEW_RUN_RESUMES = "a new run of this experiment keeps its finished trials"
+#: The operator-side refusal when the launch lock is held: ``mcp check`` and recover-run.
+LAUNCH_LOCK_BUSY = "another MCP launch or recovery holds the launch lock"
 
 #: The operator's step for a published result an agent cannot use, by ``publication_integrity``
 #: verdict, after "ask the operator to".
@@ -29,37 +32,16 @@ PUBLICATION_STEPS = {
 }
 
 
-def check_catalog_command(catalog: str = "CATALOG") -> str:
-    """Return the operator's command that shows why a catalog or one of its entries fails.
-
-    :param str catalog: The catalog file; the placeholder for an agent, which never sees the path.
-    :return str: The command, without backticks.
-    """
-    return command_line("mcp", "check", "--catalog", catalog)
-
-
 #: The operator's command for a catalog that does not load, for an agent that never sees the
 #: catalog's path, which the command refuses to run without.
-CHECK_CATALOG_COMMAND = f"`{check_catalog_command()}` (CATALOG is this server's catalog file)"
-
-
-def sync_tracking_command(run_id: str | None = None) -> str:
-    """Return the operator's command that sends a run's pending MLflow records.
-
-    An MCP run has no ``--set`` overrides, so the config it launched with is the whole input.
-
-    :param str | None run_id: Run whose records are sent, or ``None`` for every generation.
-    :return str: The command with a ``CONFIG`` placeholder, without backticks.
-    """
-    scope = () if run_id is None else ("--generation", run_id)
-    return command_line("sync-tracking", "CONFIG", *scope)
+CHECK_CATALOG_COMMAND = (
+    f"`{command_line('mcp', 'check', '--catalog', 'CATALOG')}` (CATALOG is this server's "
+    "catalog file)"
+)
 
 
 def recover_run_step(run_id: str, *, outside_sandbox: bool = False) -> str:
     """Return the operator's whole ``recover-run`` step for one run, to follow "ask the operator to".
-
-    The command refuses to run without its state directory and run id, and the agent never
-    sees the state directory's path, so the step names it as the catalog's ``state_dir``.
 
     :param str run_id: Run to recover, or the placeholder ``RUN_ID`` for several.
     :param bool outside_sandbox: The run's processes are in another PID namespace, which only
@@ -67,11 +49,7 @@ def recover_run_step(run_id: str, *, outside_sandbox: bool = False) -> str:
     :return str: A lower-case clause ending without a full stop.
     """
     where = "on the server host, outside any sandbox" if outside_sandbox else "on the server host"
-    command = command_line("mcp", "recover-run", "--state-dir", "STATE_DIR", "--run-id", run_id)
-    return (
-        f"run `{command}` {where} (STATE_DIR is the catalog's `state_dir`), then repeat it "
-        "with `--confirm`"
-    )
+    return f"run {recover_run_command(run_id)} {where}, then repeat it with `--confirm`"
 
 
 def run_log_reference(run_id: str) -> str:
@@ -83,36 +61,18 @@ def run_log_reference(run_id: str) -> str:
     return f"`logs/{run_id}.log` under the catalog's `state_dir`"
 
 
-def _host_runner_numbers(pid: int | None, pgid: int | None) -> tuple[int | None, int | None]:
-    """Keep a recorded PID and process group only where a host shell reads them the same.
-
-    A process in a container or sandbox records the PID numbers of its own namespace, and in
-    a host shell the same number can name an unrelated process group. Only the host's
-    initial namespace numbers its processes as the operator's shell does.
-
-    :param int | None pid: The runner's PID as recorded.
-    :param int | None pgid: The runner's process group as recorded.
-    :return tuple[int | None, int | None]: ``(pid, pgid)`` in the host's initial PID
-        namespace, else ``(None, None)``, which the step wording below answers by naming
-        the run for the shell to resolve.
-    """
-    return (pid, pgid) if in_initial_pid_namespace() else (None, None)
-
-
 def live_runner_step(pid: int | None, pgid: int | None, run_id: str) -> str:
     """Return the host step for a runner that cancellation or recovery found still alive.
 
-    ``cancel_run`` and ``recover-run`` give the operator this one step, so neither refusal
-    leaves a runner that survived SIGKILL unnamed. It names the recorded numbers only in
-    the host's initial PID namespace, and the run to find the runner by anywhere else.
+    Recorded numbers mean the same in a host shell only in the host's initial PID namespace,
+    so elsewhere the step names the run to find the runner by.
 
     :param int | None pid: The runner's recorded PID, if any.
     :param int | None pgid: The runner's recorded process group, if any.
     :param str run_id: The run, to find the runner by when no number is named.
     :return str: One sentence naming the runner and what to clear on the host.
     """
-    pid, pgid = _host_runner_numbers(pid, pgid)
-    if pid is not None and pgid is not None:
+    if pid is not None and pgid is not None and in_initial_pid_namespace():
         who = f"runner PID {pid} (process group {pgid})"
     else:
         who = (
@@ -141,14 +101,7 @@ def runner_stop_step(run_id: str, pid: int | None) -> str:
 
 
 class CatalogError(Exception):
-    """Catalog could not be loaded or validated. Operator-facing.
-
-    A catalog-level error (unreadable or malformed catalog, unusable ``state_dir``,
-    unsupported host) is fatal at startup. An entry error fails only that entry: the
-    server starts on the entries that load and refuses launches, and a running server
-    that cannot reload an edited catalog keeps serving reads from the last valid one and
-    refuses launches.
-    """
+    """Catalog could not be loaded or validated; an entry error fails only that entry."""
 
     def __init__(self, message: str, *, suggestion: str | None = None) -> None:
         """Create an operator-facing catalog error.
@@ -176,16 +129,7 @@ class UnknownExperimentError(McpToolError):
 
         :param str experiment_id: Agent-supplied catalog id that is not served.
         """
-        super().__init__(self._message(experiment_id))
-
-    @staticmethod
-    def _message(experiment_id: str) -> str:
-        """Say why the id is not served and what the agent does next.
-
-        :param str experiment_id: Agent-supplied catalog id.
-        :return str: The tool error text.
-        """
-        return (
+        super().__init__(
             f"unknown experiment id {experiment_id!r}; call "
             "list_experiments and use an id from its response"
         )
@@ -194,20 +138,18 @@ class UnknownExperimentError(McpToolError):
 class CatalogEntryInvalidError(UnknownExperimentError):
     """Raised when a tool references a catalog entry that failed to load.
 
-    A subclass of :class:`UnknownExperimentError` so run reads that fall back to a saved
-    snapshot when an id is not served treat a failed entry the same way.
+    Run reads that fall back to a saved snapshot for an unserved id treat a failed entry alike.
     """
 
-    @staticmethod
-    def _message(experiment_id: str) -> str:
+    def __init__(self, experiment_id: str) -> None:
         """Say that the entry failed to load, without paths or validation detail.
 
         :param str experiment_id: Agent-supplied catalog id whose entry failed to load.
-        :return str: The tool error text.
         """
-        return (
+        McpToolError.__init__(
+            self,
             f"experiment {experiment_id!r} failed to load from the catalog. Ask the operator to "
-            f"run {CHECK_CATALOG_COMMAND} and fix what it reports; do not retry until they do."
+            f"run {CHECK_CATALOG_COMMAND} and fix what it reports; do not retry until they do.",
         )
 
 
@@ -472,12 +414,11 @@ class RunCapacityUnknownError(McpToolError):
     """Raised when persisted run records cannot prove launch capacity."""
 
     def __init__(
-        self, unreadable: Collection[str], recoverable_run_ids: Sequence[str] = ()
+        self, unreadable: Collection[UnreadableRecord], recoverable_run_ids: Sequence[str] = ()
     ) -> None:
         """Create a fail-closed capacity error without exposing state paths.
 
-        :param Collection[str] unreadable: Distinct malformed or orphaned record identities,
-            ``run:<id>`` or ``handle:<file name under runs/>``.
+        :param Collection[UnreadableRecord] unreadable: Distinct malformed or orphaned records.
         :param Sequence[str] recoverable_run_ids: Safe run ids whose only
             evidence is a provably pre-spawn config snapshot.
         """
@@ -488,12 +429,10 @@ class RunCapacityUnknownError(McpToolError):
                 f" Pre-spawn orphan run id(s): {ids}. Ask the operator to "
                 f"{recover_run_step('RUN_ID')} for each of them."
             )
-        decoded = (decode_unreadable_record(identity) for identity in unreadable)
-        # Each label is a run id, or ``runs/<file name>`` for a handle file that names none.
         listed = sorted(
-            (label, run_id is None)
-            for run_id, label in decoded
-            if run_id is None or run_id not in recoverable_run_ids
+            (record.label, record.run_id is None)
+            for record in unreadable
+            if record.run_id is None or record.run_id not in recoverable_run_ids
         )
         remaining = ""
         if listed:
@@ -590,6 +529,8 @@ class ResumeNotReadyError(McpToolError):
         from_phase: str,
         missing_phase: str,
         reason: str = "has no winner yet",
+        *,
+        step: str | None = None,
     ) -> None:
         """Create a resume-not-ready tool error.
 
@@ -597,12 +538,29 @@ class ResumeNotReadyError(McpToolError):
         :param str from_phase: Requested resume phase.
         :param str missing_phase: Earlier phase whose winner could not be loaded.
         :param str reason: Safe explanation of why the earlier winner is unusable.
+        :param str | None step: The launch that gets past the refusal, from
+            :func:`relaunch_step`; ``None`` points the agent at the published winners instead.
         """
+        step = step or (
+            f"To see which winners exist, call get_latest_run({experiment_id!r}), then "
+            "get_run_results with its run_id"
+        )
         super().__init__(
             f"cannot resume {experiment_id!r} from phase {from_phase!r}: "
-            f"earlier phase {missing_phase!r} {reason}. To see which winners exist, call "
-            f"get_latest_run({experiment_id!r}), then get_run_results with its run_id."
+            f"earlier phase {missing_phase!r} {reason}. {step}."
         )
+
+
+def relaunch_step(start: str | None, purpose: str) -> str:
+    """Spell the ``launch_run`` call that resumes from the phase a refusal names.
+
+    :param str | None start: Phase to resume from, from
+        :func:`phasesweep.engine.artifacts.resume_start`; ``None`` for a launch without one.
+    :param str purpose: What the launch does, such as ``so that phase runs first``.
+    :return str: The step, without a full stop.
+    """
+    call = "without from_phase" if start is None else f"with from_phase={start!r}"
+    return f"Call launch_run {call} {purpose}"
 
 
 class ResumePublicationUnusableError(McpToolError):

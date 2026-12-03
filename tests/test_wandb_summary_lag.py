@@ -27,7 +27,8 @@ from phasesweep.evidence.evaluation import (
     NothingToScoreError,
     run_extractor,
 )
-from phasesweep.evidence.mlflow import merge_histories, select_observation
+from phasesweep.evidence.history import merge_attempt_histories
+from phasesweep.evidence.mlflow import select_observation
 from phasesweep.evidence.models import MlflowExtractor, WandbExtractor, WandbSummaryRequiredGate
 from tests.conftest import (
     make_experiment,
@@ -48,6 +49,7 @@ from tests.tracking_helpers import (
 _KEY = "eval/loss.min"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("delayed_run", ["opener", "retry"])
 def test_sibling_retry_replaces_tracker_history_before_recovery_and_reread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delayed_run: str
@@ -658,9 +660,12 @@ def test_a_run_that_never_logs_the_axis_fails_the_read(monkeypatch: pytest.Monke
 def test_wandb_and_mlflow_retain_the_same_history(monkeypatch: pytest.MonkeyPatch) -> None:
     """Both trackers keep an earlier attempt's values only below a later attempt's lowest position."""
     attempts = (((100, 0.5), (200, 0.1)), ((300, 0.3), (150, 0.9)))
-    mlflow_history = merge_histories(
+    mlflow_history = merge_attempt_histories(
         [
-            [{"step": step, "timestamp": 10 * n + i, "value": v} for i, (step, v) in enumerate(a)]
+            [
+                (step, {"step": step, "timestamp": 10 * n + i, "value": v})
+                for i, (step, v) in enumerate(a)
+            ]
             for n, a in enumerate(attempts)
         ]
     )
@@ -761,7 +766,7 @@ def test_the_missing_key_report_crosses_the_worker_with_its_wait(tmp_path, monke
     extractor = WandbExtractor(
         type="wandb", entity="e", project="p", metric_key=_KEY, poll_seconds=5, timeout_seconds=240
     )
-    ctx = make_trial_context(tmp_path)
+    ctx = make_trial_context(tmp_path, wandb=extractor)
     with pytest.raises(ExtractorError) as caught:
         run_extractor(ctx, extractor)
     assert type(caught.value) is ExtractorError
@@ -795,7 +800,7 @@ def test_a_deadline_verdict_cut_short_by_the_phase_is_an_interruption(
     monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", poll)
     extractor = WandbExtractor(type="wandb", entity="e", project="p", metric_key=_KEY)
     deadline = time.monotonic() + 10 if capped else None
-    context = make_trial_context(tmp_path)
+    context = make_trial_context(tmp_path, wandb=extractor)
     if verdict in {"earlier-run", "borrowed-key"} and not capped:
         assert run_extractor(context, extractor, deadline=deadline) == 0.5
         earlier = ["wandb:opener"] if verdict == "earlier-run" else []
@@ -824,7 +829,8 @@ def test_a_missing_run_names_the_project_the_attempt_logged_to(
     extractor = WandbExtractor(type="wandb", entity="e", project="configured", metric_key=_KEY)
     recorded = extractor.destination._replace(project="recorded")
     context = replace(
-        make_trial_context(tmp_path), baseline=EvidenceBaseline(False, {}, None, recorded)
+        make_trial_context(tmp_path, wandb=extractor),
+        baseline=EvidenceBaseline(False, {}, None, recorded),
     )
     with pytest.raises(ExtractorError) as caught:
         run_extractor(context, extractor)

@@ -8,10 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from phasesweep.engine.run import run_experiment
 from phasesweep.mcp.errors import CatalogEntryInvalidError, CatalogError, UnknownExperimentError
 from phasesweep.mcp.registry import RegisteredExperiment, Registry
+from phasesweep.mcp.runs import _MAX_RUN_ID_LENGTH, RunStore
+from phasesweep.tracking import session
+from phasesweep.tracking.records import WINNER_GENERATION_TAG_PREFIX
 from tests.conftest import REPO
-from tests.mcp_helpers import mcp_experiment_config_text, write_mcp_catalog
+from tests.mcp_helpers import make_run_handle, mcp_experiment_config_text, write_mcp_catalog
 
 
 def _write(path: Path, body: str) -> Path:
@@ -93,7 +97,7 @@ def test_valid_catalog_loads_and_summaries_are_path_free(tmp_path: Path) -> None
     config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
     registry = Registry.load(_catalog(tmp_path, config))
 
-    summaries = registry.summaries()
+    summaries = registry.summaries(launch_refused=False)
     assert len(summaries) == 1
     summary = summaries[0]
     assert summary["id"] == "reg_ok"
@@ -120,7 +124,7 @@ def test_auto_storage_is_absolute_for_mcp(tmp_path: Path) -> None:
 
     from phasesweep.config.io import load_experiment_snapshot
     from phasesweep.config.models import Experiment
-    from phasesweep.runtime.files import canonical_storage_identity, file_sha256
+    from phasesweep.runtime.files import file_sha256, storage_locator
 
     payload = yaml.safe_load(_experiment_yaml(tmp_path))
     payload["storage"] = "auto"
@@ -136,7 +140,7 @@ def test_auto_storage_is_absolute_for_mcp(tmp_path: Path) -> None:
         config, file_sha256(config), source="test", config_dir=config.resolve().parent
     )
     assert isinstance(snapshot, Experiment)
-    assert canonical_storage_identity(snapshot.resolved_storage) == canonical_storage_identity(
+    assert storage_locator(snapshot.resolved_storage) == storage_locator(
         registered.experiment.resolved_storage
     )
 
@@ -423,7 +427,7 @@ def test_collecting_load_records_failed_entries_and_serves_the_rest(tmp_path: Pa
 
     assert [failure.experiment_id for failure in registry.failures] == ["bad"]
     assert "storage must be persistent" in (registry.failures[0].error or "")
-    assert [summary["id"] for summary in registry.summaries()] == ["good"]
+    assert [summary["id"] for summary in registry.summaries(launch_refused=False)] == ["good"]
     assert registry.get("good").id == "good"
     with pytest.raises(CatalogEntryInvalidError, match="failed to load") as caught:
         registry.get("bad")
@@ -578,6 +582,72 @@ def test_unsafe_catalog_id_rejected(tmp_path: Path) -> None:
     config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
     with pytest.raises(CatalogError):
         Registry.load(_catalog(tmp_path, config, entry_id="bad-id.evil"))
+
+
+def test_mlflow_generation_names_fit_tracking_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An MLflow-backed run admits only IDs it can tag and keeps the full ID in its display name."""
+    config = _write(
+        tmp_path / "exp.yaml",
+        (REPO / "src/phasesweep/templates/mlflow.yaml")
+        .read_text()
+        .replace("experiment: native_mlflow", "experiment: long-experiment-name"),
+    )
+    entry_id = "a" * 188
+    experiment = (
+        Registry.load(_catalog(tmp_path, config, entry_id=entry_id)).get(entry_id).experiment
+    )
+    generation_id = RunStore.new_run_id(entry_id)
+    assert len(WINNER_GENERATION_TAG_PREFIX + generation_id) == 250
+    with pytest.raises(CatalogError, match="at most 188.*MLflow"):
+        Registry.load(_catalog(tmp_path, config, entry_id=entry_id + "a"))
+
+    def create(_experiment, _generation_id, request, _environment, _deadline):
+        assert request["action"] == "create"
+        assert len(request["run_name"]) == 250
+        assert request["run_name"].endswith(f"-generation-{generation_id}")
+        assert request["binding"]["generation_id"] == generation_id
+        return {**request["binding"], "run_id": "summary"}
+
+    monkeypatch.setattr(session, "call_tracking", create)
+    with pytest.raises(ValueError, match="MLflow generation IDs.*at most 221"):
+        run_experiment(experiment, generation_id=generation_id + "a")
+    assert not Path(experiment.workdir).exists()
+
+    binding = session.prepare_generation(
+        experiment, generation_id=generation_id, environment={}, deadline=None, experiment_id="1"
+    )
+    assert binding["run_id"] == "summary"
+
+
+def test_catalog_id_limit_fits_launch_and_cleanup_records(tmp_path: Path) -> None:
+    """The largest catalog id supports launch and cleanup records, and a longer id is refused."""
+    config = _write(tmp_path / "exp.yaml", _experiment_yaml(tmp_path))
+    limit = 199
+    longest = "a" * limit
+    registry = Registry.load(_catalog(tmp_path, config, entry_id=longest))
+    entry = registry.get(longest)
+    store = RunStore(registry.state_dir)
+    run_id = store.new_run_id(entry.id)
+    assert len(run_id) == _MAX_RUN_ID_LENGTH
+    pending = make_run_handle(
+        run_id=run_id,
+        experiment_id=entry.id,
+        config_sha256=entry.config_sha256,
+        config_path=str(entry.config_path),
+        launch_state="launching",
+    )
+    preparation = store.prepare_launch(pending, config.read_bytes())
+    try:
+        assert store.get(run_id) == pending
+        assert store.load_config_snapshot(pending).experiment == entry.experiment.experiment
+        store.mark_cleanup_uncertain(pending)
+        assert store.cleanup_uncertain(pending)
+    finally:
+        preparation.close()
+    with pytest.raises(CatalogError, match=f"has {limit + 1} characters, but at most {limit}"):
+        Registry.load(_catalog(tmp_path, config, entry_id=longest + "a"))
 
 
 @pytest.mark.parametrize(

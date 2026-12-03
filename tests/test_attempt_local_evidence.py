@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -373,6 +374,38 @@ def test_a_trainer_file_named_stdout_log_is_not_the_captured_stream(tmp_path: Pa
     assert trial.state == optuna.trial.TrialState.COMPLETE
     assert trial.value == 0.9
     assert (Path(trial.user_attrs[TRIAL_DIR_ATTR]) / "stdout.log").resolve() == outside.resolve()
+
+
+def test_recorded_files_reject_bad_type_or_size_before_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verification refuses a FIFO or a changed size without opening the source for hashing."""
+
+    def unexpected_hash(path: Path) -> str:
+        pytest.fail(f"Verification tried to hash {path} before checking its type and size.")
+
+    def verify() -> None:
+        evidence_ops._verify_recorded_file(
+            tmp_path,
+            tmp_path,
+            "result.json",
+            subject="Trial 0",
+            what="its objective evidence",
+            size=0,
+            digest="0" * 64,
+            verify_digest=True,
+        )
+
+    monkeypatch.setattr(evidence_ops, "file_sha256", unexpected_hash)
+    source = tmp_path / "result.json"
+    os.mkfifo(source)
+    with pytest.raises(TrialEvidenceMissingError, match="is not a regular file"):
+        verify()
+
+    source.unlink()
+    source.write_bytes(b"x")
+    with pytest.raises(TrialEvidenceMissingError, match="that file is now 1 bytes"):
+        verify()
 
 
 @pytest.mark.parametrize("filename", ["r.json", "overrides_resolved.json", "stdout.log"])

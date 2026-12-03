@@ -2,7 +2,7 @@ PhaseSweep runs hyperparameter sweeps on this server's host. The operator owns t
 
 Call `list_experiments`, `inspect_experiment`, then `launch_run` once the user authorizes that experiment. Use `await_run` with the returned `run_id` while the run is `running`. Stop monitoring and report the operator step if `run.recovery_required` is true. Call `get_run_results` once the run is terminal.
 
-If `catalog_status.stale` is true, report its `remediation` and pause launches. Use `get_latest_run` to reconnect, keep monitoring by `run_id`, and cancel only at the user's request when permitted. For a run `failure`, report its `remediation` and any retained results.
+If `catalog_status.stale` is true, report its `remediation` and pause launches. No run restarts after a reboot or runner death. Use `get_latest_run` to reconnect, keep monitoring by `run_id`, and cancel only at the user's request when permitted. For a run `failure`, report its `remediation` and any retained results.
 
 When you report a winner, include its `winner_generation` and the `represented_generation_id`, every flagged `confound` check as a flag with its counts, any `remedy`, `cost_advisory` or `edge_advisory` a response carries, and an `incomplete` selection. When `run_wrote_generation` is false, say the run launched no trials and its winners are an earlier generation's. Do not call a difference significant, and a check that reads `n/a` was not run. With `repeats`, report the metric with its `sd`, `min`, `max` and `n`. One winner per phase does not show convergence, trends, robustness, causality or what lies beyond the search range. `observed` values were recorded with a winner and did not decide it. `<redacted>` values are hidden by the catalog's policy.
 

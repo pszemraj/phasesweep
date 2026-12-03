@@ -23,8 +23,8 @@ from phasesweep.mcp.errors import (
     PermissionDeniedError,
     RunLaunchUnsettledError,
 )
+from phasesweep.mcp.failures import cleanup_uncertain_payload, terminal_failure_payload
 from phasesweep.mcp.registry import Registry
-from phasesweep.mcp.runner import _cleanup_failure_payload, _cleanup_uncertain_payload
 from phasesweep.mcp.runs import RunHandle, RunnerView, RunObservation, RunStore
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import reaper
@@ -555,7 +555,7 @@ def test_cancel_cleanup_confirmation_policy(
         run_id=run_id,
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
-        config_dir=str(config.parent),
+        config_path=str(config),
         allow_cancel=True,
     )
     store.create(handle)
@@ -657,13 +657,14 @@ def test_terminal_cleanup_failure_precedes_the_cancellation_marker(
     handle = stage_dead_run(
         store, "srv-terminal-failure", config, "srv", cleanup_uncertain=False, allow_cancel=True
     )
-    specific = _cleanup_failure_payload(
+    specific = terminal_failure_payload(
         StudyStorageUnavailableError("ledger unavailable"),
         run_id=handle.run_id,
-        cause_stage="execution",
+        stage="execution",
+        cleanup_confirmed=False,
     )
     store.mark_cleanup_uncertain(
-        handle, failure=_cleanup_uncertain_payload([], run_id=handle.run_id)
+        handle, failure=cleanup_uncertain_payload([], run_id=handle.run_id)
     )
     write_unsafe_cleanup_status(store, handle.run_id, failure=specific)
     if unobservable:
@@ -687,14 +688,15 @@ def test_live_cancellation_reservation_preserves_a_runner_failure(
         experiment_id="srv",
         allow_cancel=True,
         config_sha256=hashlib.sha256(snapshot).hexdigest(),
-        config_dir=str(config.parent),
+        config_path=str(config),
     )
     store.create(handle)
     store.config_snapshot_path(handle.run_id).write_bytes(snapshot)
-    specific = _cleanup_failure_payload(
+    specific = terminal_failure_payload(
         StudyStorageUnavailableError("ledger unavailable"),
         run_id=handle.run_id,
-        cause_stage="execution",
+        stage="execution",
+        cleanup_confirmed=False,
     )
 
     def record_terminal_failure(*_args: object, **_kwargs: object) -> bool:

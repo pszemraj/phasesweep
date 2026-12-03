@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,10 +18,7 @@ import yaml
 from phasesweep import __version__, run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
-from phasesweep.engine.artifact_roots import (
-    ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
-    _check_artifact_root_binding,
-)
+from phasesweep.engine.artifact_roots import _check_artifact_root_binding
 from phasesweep.engine.artifacts import _save_winner
 from phasesweep.engine.attempts import _register_active_attempt
 from phasesweep.engine.errors import (
@@ -32,10 +30,7 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     TrialTargetRefusedError,
 )
-from phasesweep.engine.fingerprints import (
-    FINGERPRINT_SCHEMA_VERSION,
-    _phase_fingerprint,
-)
+from phasesweep.engine.fingerprints import _phase_fingerprint
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import ClaimedLedger, _resolve_storage
 from phasesweep.engine.paths import (
@@ -57,7 +52,6 @@ from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     ATTEMPT_ID_ATTR,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_TARGET_ATTR,
@@ -71,6 +65,11 @@ from phasesweep.errors import (
     operator_step,
 )
 from phasesweep.evidence.models import JsonEqualsGate, LogRegexExtractor, WandbExtractor
+from phasesweep.formats import (
+    ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
+    FINGERPRINT_SCHEMA_VERSION,
+    STUDY_SCHEMA_VERSION,
+)
 from phasesweep.runtime.files import (
     atomic_text_writer,
     file_url_path,
@@ -400,7 +399,7 @@ def test_execution_context_is_semantic_in_experiment_and_phase_fingerprints(
     """
     from phasesweep.engine.fingerprints import (
         _experiment_semantic_fingerprint,
-        _phase_fingerprint_payload,
+        _identity_payload,
     )
 
     invocation_a = tmp_path / "invocation-a"
@@ -443,7 +442,7 @@ def test_execution_context_is_semantic_in_experiment_and_phase_fingerprints(
 
     # The phase payload carries the same resolved contract as the experiment one.
     cwd_exp = variants["cwd"]
-    payload = _phase_fingerprint_payload(cwd_exp, cwd_exp.phases[0], {})
+    payload = _identity_payload(cwd_exp, cwd_exp.phases[0], {})
     assert payload["execution"] == {
         "cwd": str(tmp_path.resolve()),
         "inherit_env": "none",
@@ -943,11 +942,9 @@ def test_artifact_tree_rejects_a_second_storage_ledger(tmp_path: Path) -> None:
     with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
         read_status(foreign)
     with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
-        read_result(foreign, phase_names=["p"])
+        read_result(foreign)
     with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
-        read_result(foreign, generation_id=published, phase_names=["p"])
-    with pytest.raises(ArtifactRootConflictError, match="different storage ledger"):
-        read_result(foreign, phase_names=[phase.name for phase in foreign.phases])[1]
+        read_result(foreign, generation_id=published)
 
     assert not (tmp_path / "foreign.journal").exists()
     assert published_generation_id(owner) == published
@@ -1144,14 +1141,14 @@ def test_unreadable_study_blocks_binding_for_its_siblings_too(
             direction="minimize",
         )
         study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-    real_loader = ledger.open_existing_studies
+    real_open = ledger._open_live
 
-    def _fail_for_lr(handle: ledger.ValidatedLedger, phase_name: str) -> list[optuna.Study]:
-        if phase_name == "lr":
+    def _fail_for_lr(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:
+        if any("::lr::" in study.study_name for study in captured):
             raise RuntimeError("storage went away")
-        return real_loader(handle, phase_name)
+        return real_open(storage_url, captured)
 
-    monkeypatch.setattr(ledger, "open_existing_studies", _fail_for_lr)
+    monkeypatch.setattr(ledger, "_open_live", _fail_for_lr)
 
     with pytest.raises(ProcessCleanupUncertainError) as excinfo:
         run_experiment(experiment)
@@ -1383,11 +1380,11 @@ def test_transient_study_read_failure_aborts_before_any_recovery(tmp_path: Path)
     real_loader = ledger.open_existing_studies
     calls = {"count": 0}
 
-    def _fail_first_read(handle: ledger.ValidatedLedger, phase_name: str) -> list[optuna.Study]:
+    def _fail_first_read(handle: ledger.ValidatedLedger) -> dict[str, tuple[optuna.Study, ...]]:
         calls["count"] += 1
         if calls["count"] == 1:
             raise RuntimeError("transient storage failure")
-        return real_loader(handle, phase_name)
+        return real_loader(handle)
 
     with pytest.MonkeyPatch.context() as patched:
         patched.setattr(ledger, "open_existing_studies", _fail_first_read)
@@ -1502,12 +1499,12 @@ def test_version_audit_metadata_is_separate_from_fingerprint_schema() -> None:
     """
     from importlib.metadata import version as pkg_version
 
-    from phasesweep.engine.fingerprints import _phase_fingerprint_payload
+    from phasesweep.engine.fingerprints import _identity_payload
 
     assert __version__ == pkg_version("phasesweep")
 
     exp = make_experiment()
-    payload = _phase_fingerprint_payload(exp, exp.phases[0], {})
+    payload = _identity_payload(exp, exp.phases[0], {})
     assert payload["fingerprint_schema_version"] == FINGERPRINT_SCHEMA_VERSION
     assert "phasesweep_version" not in payload
 
@@ -1636,9 +1633,8 @@ def test_from_phase_preflight_consumes_run_deadline(
 
     run_module = importlib.import_module("phasesweep.engine.run")
     resume_ops = importlib.import_module("phasesweep.engine.resume")
-    artifact_io = importlib.import_module("phasesweep.engine.artifacts")
     clock = {"now": 100.0}
-    original_load_winner = artifact_io._load_winner
+    original_load_winner = resume_ops._load_winner
 
     def delayed_load_winner(*args: object, **kwargs: object) -> Winner:
         winner = original_load_winner(*args, **kwargs)
@@ -1651,7 +1647,7 @@ def test_from_phase_preflight_consumes_run_deadline(
         SimpleNamespace(monotonic=lambda: clock["now"]),
     )
     monkeypatch.setattr(resume_ops, "time", run_module.time)
-    monkeypatch.setattr(artifact_io, "_load_winner", delayed_load_winner)
+    monkeypatch.setattr(resume_ops, "_load_winner", delayed_load_winner)
 
     with pytest.raises(TimeoutError, match="before phase 'lr' could start") as refused:
         run_experiment(resumed, from_phase="lr")
@@ -1677,8 +1673,9 @@ def test_fresh_run_preflight_consumes_run_deadline(
         *,
         cleanup_report: object,
         from_phase: str | None,
+        after_run: bool = False,
     ) -> dict[str, optuna.Study]:
-        del cleanup_report, from_phase
+        del cleanup_report, from_phase, after_run
         clock["now"] += 2.0
         return {}
 
@@ -1838,14 +1835,11 @@ def test_zero_trial_crash_after_target_record_does_not_poison_fingerprint(
             gpu_policy="none",
         )
 
-    real_record = phase_module._record_trial_target
-
-    def record_then_crash(study: optuna.Study, phase: Phase) -> None:
-        real_record(study, phase)
+    def crash_after_target_record(study: optuna.Study, **_: str) -> None:
         raise RuntimeError("simulated crash after target record")
 
     with monkeypatch.context() as ctx:
-        ctx.setattr(phase_module, "_record_trial_target", record_then_crash)
+        ctx.setattr(phase_module, "_record_allocation_context", crash_after_target_record)
         with pytest.raises(RuntimeError, match="simulated crash"):
             run_experiment(_exp("false {overrides}"))
 

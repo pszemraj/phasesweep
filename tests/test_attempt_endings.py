@@ -8,41 +8,59 @@ import signal
 import subprocess
 import time
 from pathlib import Path
+from typing import NoReturn
 
+import optuna
 import pytest
 from optuna.trial import FrozenTrial
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
+from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine import phase as phase_module
-from phasesweep.engine.cleanup import _reap_stale_trials
+from phasesweep.engine.attempts import _stale_trial_settlement
+from phasesweep.engine.cleanup import _recover_study_trials
+from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _trial_run_state
 from phasesweep.engine.paths import _run_log_path
+from phasesweep.engine.read import inspect_status
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     DURATION_ATTR,
+    FAILURE_REASON_ATTR,
     TRIAL_OUTCOME_ATTR,
+    RecoveredTrialState,
     _parsed_trial_outcome,
     _trial_attempt_dir,
 )
 from phasesweep.engine.study_policy import _load_phase_policy_state, _record_reruns
-from phasesweep.errors import PhaseSweepError
+from phasesweep.engine.trial import TrialExecutionError
+from phasesweep.errors import PhaseSweepError, ProcessCleanupUncertainError
+from phasesweep.evidence.baseline import EVIDENCE_BASELINE_FILE
 from phasesweep.runtime.process import (
+    ATTEMPT_LIFECYCLE_FILE,
     AttemptEnd,
     read_attempt_lifecycle,
     run_supervised,
     write_attempt_lifecycle,
 )
 from phasesweep.runtime.reaper import read_proc_starttime
+from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
+    invoke_cli_boundary,
     make_experiment,
     phase_study,
     phase_trials,
     write_experiment_config,
     write_trainer,
 )
-from tests.recovery_helpers import fabricate_stale_trial, runner_once, write_trial_identity
+from tests.recovery_helpers import (
+    fabricate_stale_trial,
+    runner_once,
+    stale_trial_rerun_config,
+    write_trial_identity,
+)
 
 
 def _outcome(trial: FrozenTrial) -> tuple[str, str | None]:
@@ -162,6 +180,312 @@ def test_a_shutdown_interrupts_only_a_trainer_phasesweep_stopped(
     assert _outcome(trial) == (state, cause)
 
 
+_FINISHED = """
+import sys
+open(sys.argv[-1], "w").close()
+print("x=0.5")
+"""
+_FAILED = """
+import sys
+open(sys.argv[-1], "w").close()
+sys.exit(1)
+"""
+_CANCELLED = """
+import os, signal, sys, time
+open(sys.argv[-1], "w").close()
+os.kill(os.getppid(), signal.SIGTERM)
+time.sleep(30)
+"""
+_KILLED = """
+import os, signal, sys
+open(sys.argv[-1], "w").close()
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+
+
+@pytest.mark.parametrize(
+    ("body", "damaged", "verdict"),
+    [
+        pytest.param(_FINISHED, None, "EVIDENCE_PENDING", id="finished-with-baseline"),
+        pytest.param(
+            _FINISHED, EVIDENCE_BASELINE_FILE, "INTERRUPTED", id="finished-without-baseline"
+        ),
+        pytest.param(
+            _FINISHED,
+            ATTEMPT_LIFECYCLE_FILE,
+            None,
+            id="finished-with-an-unreadable-lifecycle",
+        ),
+        pytest.param(_FAILED, None, "FAIL", id="failed"),
+        pytest.param(_FAILED, ATTEMPT_LIFECYCLE_FILE, None, id="failed-unreadable-lifecycle"),
+        pytest.param(_CANCELLED, None, "INTERRUPTED", id="killed-by-its-guardian"),
+        pytest.param(_KILLED, None, "FAIL", id="killed-by-another-sender"),
+    ],
+)
+def test_a_shutdown_after_the_trainer_exits_settles_the_trial_as_recovery_would(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    body: str,
+    damaged: str | None,
+    verdict: RecoveredTrialState | None,
+) -> None:
+    """Live shutdown and recovery agree on the verdict, or both defer it if the lifecycle cannot be read."""
+    started = tmp_path / "started"
+    experiment = _exec_trainer(tmp_path, body, n_trials=1, max_consecutive_failures=5)
+    experiment = experiment.model_copy(
+        update={"trial_command": f"{experiment.trial_command} {started}"}
+    )
+
+    def servicing() -> int | None:
+        if not started.exists():
+            return None
+        if damaged is not None:
+            for record in tmp_path.rglob(damaged):
+                record.write_text("{")
+        return signal.SIGINT
+
+    monkeypatch.setattr(phase_module, "servicing_shutdown_signal", servicing)
+    execute = phase_module._execute_objective
+    verdicts: list[tuple[RecoveredTrialState | None, RecoveredTrialState | None]] = []
+
+    def record_verdicts(run: phase_module._PhaseExecution, trial: optuna.Trial) -> float:
+        try:
+            return execute(run, trial)
+        except (PhaseSweepShutdown, TrialExecutionError) as exc:
+            live: RecoveredTrialState | None = (
+                None
+                if isinstance(exc.__cause__, ProcessCleanupUncertainError)
+                else "EVIDENCE_PENDING"
+                if isinstance(exc, PhaseSweepShutdown)
+                else "INTERRUPTED"
+                if isinstance(exc, phase_module._InterruptedTrialError)
+                else "FAIL"
+            )
+            recorded = run.study._storage.get_trial(trial._trial_id)
+            projected: RecoveredTrialState | None
+            try:
+                projected = _stale_trial_settlement(recorded, None).state
+            except ProcessCleanupUncertainError:
+                projected = None
+            verdicts.append((live, projected))
+            raise
+
+    monkeypatch.setattr(phase_module, "_execute_objective", record_verdicts)
+    with pytest.raises((PhaseSweepShutdown, RuntimeError, PhaseSweepError)):
+        run_experiment(experiment)
+    assert verdicts == [(verdict, verdict)]
+
+    if damaged == ATTEMPT_LIFECYCLE_FILE:
+        with pytest.raises(ProcessCleanupUncertainError, match="Attempt lifecycle record"):
+            run_experiment(experiment, dry_run=True)
+        with pytest.raises(ProcessCleanupUncertainError, match="attempt lifecycle record"):
+            run_experiment(experiment)
+        assert phase_trials(experiment)[0].state == optuna.trial.TrialState.RUNNING
+        status = inspect_status(experiment, validate_ledger(experiment))
+        assert status.unsettled_trials == 1
+        assert isinstance(status.refusals["p"], ProcessCleanupUncertainError)
+
+
+class _Landing:
+    """A shutdown raised into a running objective, and the trial its handler left behind."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.live: tuple[phase_module._PhaseExecution, optuna.Trial] | None = None
+        self.settled: RecoveredTrialState | None = None
+        self.left: FrozenTrial | None = None
+        objective = phase_module._objective
+
+        def watched(run: phase_module._PhaseExecution, trial: optuna.Trial) -> float:
+            self.live = (run, trial)
+            try:
+                return objective(run, trial)
+            except PhaseSweepShutdown:
+                self.left = run.study._storage.get_trial(trial._trial_id)
+                raise
+
+        monkeypatch.setattr(phase_module, "_objective", watched)
+
+    def shut_down(self) -> NoReturn:
+        """Raise a shutdown here, after noting how recovery would settle the trial's records."""
+        assert self.live is not None
+        run, trial = self.live
+        recorded = run.study._storage.get_trial(trial._trial_id)
+        try:
+            self.settled = _stale_trial_settlement(recorded, None).state
+        except ProcessCleanupUncertainError:
+            self.settled = None
+        raise PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
+
+    def outcome(self) -> tuple[str | None, bool]:
+        """Return the outcome the handler left recorded, and whether a failure reason is set."""
+        assert self.left is not None
+        parsed = _parsed_trial_outcome(self.left.user_attrs.get(TRIAL_OUTCOME_ATTR))
+        return (
+            None if parsed is None else parsed.outcome,
+            FAILURE_REASON_ATTR in self.left.user_attrs,
+        )
+
+
+def _training_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """Return the warnings that say what becomes of a trial's finished training."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "finished training" in record.getMessage()
+        or "cannot be recovered as finished" in record.getMessage()
+    ]
+
+
+@pytest.mark.parametrize(
+    ("body", "damaged", "settled", "recorded", "retained"),
+    [
+        pytest.param(_FINISHED, None, "EVIDENCE_PENDING", None, True, id="finished-with-baseline"),
+        pytest.param(
+            _FINISHED,
+            EVIDENCE_BASELINE_FILE,
+            "INTERRUPTED",
+            "interrupted",
+            False,
+            id="finished-without-baseline",
+        ),
+        pytest.param(_FAILED, None, "FAIL", "failure", False, id="failed"),
+        pytest.param(_CANCELLED, None, "INTERRUPTED", "interrupted", False, id="cancelled"),
+        pytest.param(_KILLED, None, "FAIL", "failure", False, id="killed-by-another-sender"),
+        pytest.param(
+            _FINISHED,
+            ATTEMPT_LIFECYCLE_FILE,
+            None,
+            None,
+            False,
+            id="finished-unreadable-lifecycle-defers",
+        ),
+        pytest.param(
+            _FAILED,
+            ATTEMPT_LIFECYCLE_FILE,
+            None,
+            None,
+            False,
+            id="failed-unreadable-lifecycle-defers",
+        ),
+    ],
+)
+def test_a_shutdown_raised_into_the_objective_records_the_stale_trial_settlement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    body: str,
+    damaged: str | None,
+    settled: RecoveredTrialState | None,
+    recorded: str | None,
+    retained: bool,
+) -> None:
+    """A shutdown that lands after the trainer exited records what recovery would settle the same records as, and says training is retained only when it is; an unreadable lifecycle record defers the trial unrecorded."""
+    started = tmp_path / "started"
+    experiment = _exec_trainer(tmp_path, body, n_trials=1, max_consecutive_failures=5)
+    experiment = experiment.model_copy(
+        update={"trial_command": f"{experiment.trial_command} {started}"}
+    )
+    landing = _Landing(monkeypatch)
+    landed = False
+
+    def servicing() -> int | None:
+        nonlocal landed
+        if not started.exists():
+            return None
+        if landed:
+            return signal.SIGINT
+        landed = True
+        if damaged is not None:
+            for record in tmp_path.rglob(damaged):
+                record.write_text("{")
+        landing.shut_down()
+
+    monkeypatch.setattr(phase_module, "servicing_shutdown_signal", servicing)
+    with pytest.raises((PhaseSweepShutdown, RuntimeError, PhaseSweepError)):
+        run_experiment(experiment)
+    assert landing.settled == settled
+    assert landing.outcome() == (recorded, recorded == "failure")
+    warnings = _training_warnings(caplog)
+    assert any("result is retained" in warning for warning in warnings) is retained
+
+
+@pytest.mark.parametrize("damaged", [None, EVIDENCE_BASELINE_FILE], ids=["baseline", "no-baseline"])
+@pytest.mark.parametrize("persistent", [True, False], ids=["persistent", "storage-null"])
+def test_a_shutdown_after_a_recorded_success_changes_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    persistent: bool,
+    damaged: str | None,
+) -> None:
+    """A shutdown that lands once a success is recorded leaves that outcome and its reasons alone; only an in-memory study says its result is lost."""
+    started = tmp_path / "started"
+    if persistent:
+        experiment = _exec_trainer(tmp_path, _FINISHED, n_trials=1)
+    else:
+        experiment = make_experiment(
+            workdir=tmp_path / "runs",
+            trainer=write_trainer(tmp_path / "trainer.py", _FINISHED),
+            n_trials=1,
+        )
+    experiment = experiment.model_copy(
+        update={"trial_command": f"{experiment.trial_command} {started}"}
+    )
+    landing = _Landing(monkeypatch)
+    set_attr = optuna.Trial.set_user_attr
+
+    def record_then_shut_down(trial: optuna.Trial, key: str, value: object) -> None:
+        set_attr(trial, key, value)
+        outcome = _parsed_trial_outcome(value) if key == TRIAL_OUTCOME_ATTR else None
+        if outcome is None or outcome.outcome != "success":
+            return
+        if damaged is not None:
+            for baseline in tmp_path.rglob(damaged):
+                baseline.write_text("{")
+        # The study has the outcome, but _record_outcome has yet to advance the live phase.
+        landing.shut_down()
+
+    monkeypatch.setattr(optuna.Trial, "set_user_attr", record_then_shut_down)
+    with pytest.raises((PhaseSweepShutdown, RuntimeError, PhaseSweepError)):
+        run_experiment(experiment)
+    assert landing.outcome() == ("success", False)
+    warnings = _training_warnings(caplog)
+    assert [warning for warning in warnings if "cannot be recovered" in warning] == []
+    assert any("is lost" in warning for warning in warnings) is not persistent
+    assert not any("result is retained" in warning for warning in warnings)
+
+
+def test_only_the_recovery_that_settles_a_refused_finished_trainer_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``status`` and ``run --dry-run`` predict silently that a finished trainer without its evidence baseline reruns; the run whose recovery settles it warns once."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    experiment, config = stale_trial_rerun_config(tmp_path)
+    (stale,) = phase_trials(experiment)
+    attempt_dir = _trial_attempt_dir(stale)
+    assert attempt_dir is not None
+    write_attempt_lifecycle(
+        attempt_dir,
+        attempt_id=stale.user_attrs[ATTEMPT_ID_ATTR],
+        state="exited",
+        ended_by="trainer",
+        return_code=0,
+        cleanup_confirmed=True,
+        duration_seconds=5.0,
+    )
+    refusal = f"Attempt {attempt_dir.name} cannot be recovered as finished: Evidence baseline"
+
+    def warnings_logged() -> int:
+        return sum(record.getMessage().startswith(refusal) for record in caplog.records)
+
+    for command in (["status"], ["run", "--dry-run"]):
+        assert invoke_cli_boundary([command[0], str(config), *command[1:]], monkeypatch) == 0
+    assert warnings_logged() == 0
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    assert warnings_logged() == 1
+    assert _outcome(phase_trials(experiment)[0])[0] == "INTERRUPTED"
+
+
 @pytest.mark.integration
 def test_a_crash_keeps_its_failure_when_a_ctrl_c_lands_in_the_helper_settle(
     tmp_path: Path,
@@ -189,7 +513,7 @@ def test_a_crash_keeps_its_failure_when_a_ctrl_c_lands_in_the_helper_settle(
     (trial,) = phase_trials(experiment)
     assert _outcome(trial) == ("FAIL", "non-zero exit code 1; stderr: loss went NaN at step 7")
     assert _load_phase_policy_state(phase_study(experiment), experiment).consecutive_failures == 1
-    assert _record_reruns(phase_study(experiment)) == []
+    assert _record_reruns(phase_study(experiment), None) == []
     # The failure's trial line prints once, whichever run settles it, and the rerun has
     # nothing left to settle or run.
     with pytest.raises(NoFeasibleTrialError):
@@ -231,6 +555,9 @@ def test_a_crash_whose_runner_was_killed_is_recovered_as_a_failure_that_trips_th
         assert time.monotonic() < deadline, "the guardian never recorded the exit"
         time.sleep(0.05)
     assert stale.state.name == "RUNNING" and TRIAL_OUTCOME_ATTR not in stale.user_attrs
+    # Status shows the unsettled trial and no abort: recovery has yet to record one.
+    idle = inspect_status(experiment, validate_ledger(experiment))
+    assert idle.unsettled_trials == 1 and "p" not in idle.refusals
 
     with (
         caplog.at_level(logging.INFO, logger="phasesweep"),
@@ -238,6 +565,8 @@ def test_a_crash_whose_runner_was_killed_is_recovered_as_a_failure_that_trips_th
     ):
         run_experiment(experiment)
 
+    settled = inspect_status(experiment, validate_ledger(experiment))
+    assert "previously aborted" in str(settled.refusals["p"])
     (trial,) = phase_trials(experiment)
     assert _outcome(trial) == (
         "FAIL",
@@ -254,7 +583,65 @@ def test_a_crash_whose_runner_was_killed_is_recovered_as_a_failure_that_trips_th
     assert all(r.levelno < logging.WARNING for r in caplog.records if "trial 0" in r.getMessage())
     parsed = _parsed_trial_outcome(trial.user_attrs[TRIAL_OUTCOME_ATTR])
     assert parsed is not None and parsed.abort is not None
-    assert _record_reruns(phase_study(experiment)) == []
+    assert _record_reruns(phase_study(experiment), None) == []
+
+
+@pytest.mark.integration
+def test_status_gives_a_recorded_abort_the_step_its_unsettled_trial_will_need(
+    tmp_path: Path,
+) -> None:
+    """An abort one parallel trial recorded before its runner died is reported by status although the other trial is still recorded RUNNING, with the step the study needs once that trial settles as the failure its trainer left; the rerun refuses with the same step."""
+    started, release = tmp_path / "started", tmp_path / "release"
+    experiment = _exec_trainer(
+        tmp_path,
+        f"""
+        import os, time
+        from pathlib import Path
+        started, release = Path({str(started)!r}), Path({str(release)!r})
+        if os.environ["PHASESWEEP_TRIAL_ID"] == "1":
+            started.touch()
+            while not release.exists():
+                time.sleep(0.01)
+            raise SystemExit(1)
+        while not started.exists():
+            time.sleep(0.01)
+        raise SystemExit(1)
+        """,
+        gpu_policy="none",
+        allow_no_gpu_isolation=True,
+        n_jobs=2,
+        n_trials=2,
+        max_consecutive_failures=1,
+        sampler=Sampler(type="grid"),
+        search_space={"x": IntParam(type="int", low=0, high=1)},
+    )
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    with runner_once(config, started) as runner:
+        deadline = time.monotonic() + 30
+        while not any(trial.state.name == "FAIL" for trial in phase_trials(experiment)):
+            assert time.monotonic() < deadline, "the failing trial never settled"
+            time.sleep(0.05)
+        # Hold the runner so the second trainer's exit goes unrecorded, as after a kill.
+        os.kill(runner.pid, signal.SIGSTOP)
+        os.waitpid(runner.pid, os.WUNTRACED)
+        failed, stale = phase_trials(experiment)
+        assert failed.user_attrs[TRIAL_OUTCOME_ATTR]["abort"] and stale.state.name == "RUNNING"
+        attempt_dir = _trial_attempt_dir(stale)
+        assert attempt_dir is not None
+        release.touch()
+        while (
+            lifecycle := read_attempt_lifecycle(
+                attempt_dir, expected_attempt_id=stale.user_attrs[ATTEMPT_ID_ATTR]
+            )
+        ) is None or lifecycle.state != "exited":
+            assert time.monotonic() < deadline, "the guardian never recorded the exit"
+            time.sleep(0.05)
+
+    reported = inspect_status(experiment, validate_ledger(experiment)).refusals["p"]
+    with pytest.raises(PhaseSweepError, match="previously aborted") as refused:
+        run_experiment(experiment)
+    assert reported.remediation == refused.value.remediation
+    assert "from 2 to 4" in str(reported.remediation)
 
 
 def test_a_reboot_leaves_its_launching_attempt_interrupted(tmp_path: Path) -> None:
@@ -273,7 +660,7 @@ def test_a_reboot_leaves_its_launching_attempt_interrupted(tmp_path: Path) -> No
             boot_id="previous-boot",
         )
 
-        assert _reap_stale_trials(stale.study, experiment, "p", confirm=True) == 1
+        assert _recover_study_trials(stale.study, experiment, "p", confirm=True) == (0, 1)
 
         assert holder.poll() is None
     finally:

@@ -18,7 +18,7 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import IO, TypedDict
 
 import pytest
 import yaml
@@ -48,8 +48,9 @@ from phasesweep.engine.trial import (
     prepare_trainer_input,
 )
 from phasesweep.evidence.evaluation import MlflowObjectiveMissingError
-from phasesweep.evidence.models import JsonEnvelopeExtractor, WandbSummaryRequiredGate
+from phasesweep.evidence.models import Gate, JsonEnvelopeExtractor, WandbSummaryRequiredGate
 from phasesweep.runtime import supervisor
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import ProcessResult, fd_ready, read_attempt_lifecycle
 from phasesweep.tracking.session import attempt_tracking_dir, write_record
 from tests.conftest import make_experiment, make_trial_context, phase_study, write_trainer
@@ -84,6 +85,16 @@ def _launch_attempt_dir(tmp_path: Path) -> Path:
     return _attempt_dir(tmp_path, "attempt-test")
 
 
+class _ExperimentFields(TypedDict, total=False):
+    """Experiment and default-phase fields ``_capture_launch_env`` forwards to ``make_experiment``."""
+
+    trial_command: str
+    override_format: str
+    trainer_config: JsonObject
+    fixed_overrides: dict[str, object]
+    gates: list[Gate]
+
+
 def _capture_launch_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -93,19 +104,19 @@ def _capture_launch_env(
     metric: Metric | None = None,
     gpu_id: int | str | None = 2,
     gpu_lease_fds: tuple[int, ...] = (),
-    experiment_kwargs: dict[str, Any] | None = None,
-    overrides: dict[str, Any] | None = None,
+    experiment_kwargs: _ExperimentFields | None = None,
+    overrides: JsonObject | None = None,
     environment_identity: EnvironmentIdentity | None = None,
     experiment: Experiment | None = None,
-) -> dict[str, Any]:
-    captured: dict[str, Any] = {}
+) -> dict[str, object]:
+    captured: dict[str, object] = {}
 
     def fake_run_supervised(
         _cmd: str,
         *,
         env: dict[str, str],
-        stdout: Any,
-        stderr: Any,
+        stdout: IO[str],
+        stderr: IO[str],
         timeout: float | None,
         attempt_dir: Path,
         attempt_id: str,
@@ -1457,7 +1468,8 @@ def test_guardian_sigkill_interrupts_its_trial_which_reruns_in_place(
 ) -> None:
     """A killed guardian leaves its live trainer for direct cleanup; the trial is interrupted, not failed, and reruns in its directory in the same run."""
     import phasesweep.runtime.process as process
-    from phasesweep.runtime.reaper import _process_group_alive, read_stale_process_identity
+    from phasesweep.runtime.reaper import read_stale_process_identity
+    from phasesweep.runtime.supervisor import group_alive
 
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -1523,7 +1535,7 @@ def test_guardian_sigkill_interrupts_its_trial_which_reruns_in_place(
             attempt = trial.user_attrs.get(ATTEMPT_ID_ATTR)
             if attempt_dir is not None and isinstance(attempt, str):
                 identity = read_stale_process_identity(attempt_dir, expected_attempt_id=attempt)
-                if _process_group_alive(identity.pgid):
+                if group_alive(identity.pgid):
                     real_terminate((identity.pgid,), grace_seconds=0.05)
 
     first, second, rerun = phase_study(experiment).trials
@@ -1535,7 +1547,7 @@ def test_guardian_sigkill_interrupts_its_trial_which_reruns_in_place(
     assert rerun.user_attrs[RERUN_OF_ATTR] == first.number
     assert rerun.user_attrs[TRIAL_DIR_ATTR] == first.user_attrs[TRIAL_DIR_ATTR]
     assert winners["p"].metric == 0.5
-    assert len(cleaned) == 1 and not _process_group_alive(cleaned[0])
+    assert len(cleaned) == 1 and not group_alive(cleaned[0])
     first_attempt_dir = _trial_attempt_dir(first)
     assert first_attempt_dir is not None
     lifecycle = read_attempt_lifecycle(

@@ -16,7 +16,6 @@ import yaml
 
 import phasesweep.engine.evidence as evidence_ops
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import TrialEvidenceMissingError
@@ -38,9 +37,10 @@ from phasesweep.engine.state import (
     _trial_attempt_dir,
 )
 from phasesweep.errors import NEW_STUDY_STEP, OTHER_FORMAT_STEP, OperatorAction
-from phasesweep.evidence.evaluation import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.evidence.models import JsonExtractor, WandbExtractor, WandbSummaryRequiredGate
+from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from tests.conftest import (
+    cli_refusal_text,
     make_experiment,
     phase_study,
     phase_trials,
@@ -289,10 +289,7 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
     monkeypatch.delenv("WANDB_API_KEY", raising=False)
     monkeypatch.setitem(sys.modules, "wandb", None)
     monkeypatch.setitem(sys.modules, "wandb.apis.public", None)
-    assert (
-        len(read_result(experiment, phase_names=[phase.name for phase in experiment.phases])[1])
-        == 2
-    )
+    assert len(read_result(experiment)[1]) == 2
     with monkeypatch.context() as replay_env:
         replay_env.setenv("WANDB_MODE", "offline")
         assert run_experiment(experiment)["next"].attempt_id == winners["next"].attempt_id
@@ -788,7 +785,7 @@ def test_log_regex_evaluation_revision_change_blocks_study_reuse(
         run_experiment(_evidence_experiment(tmp_path, n_trials=2))
 
     assert excinfo.value.action is OperatorAction.FRESH_NAMESPACE
-    assert _operational_error_text(excinfo.value).endswith(f"\nfix: {NEW_STUDY_STEP}")
+    assert cli_refusal_text(excinfo.value).endswith(f"\nfix: {NEW_STUDY_STEP}")
     assert len(phase_trials(experiment)) == 1
     assert _pointer_bytes(experiment) == pointer_before
 
@@ -1091,3 +1088,15 @@ def test_winner_carried_from_a_generation_that_crashed_before_publication_publis
     payload = winner_payload(recovering, published)
     assert payload["winner_source"]["generation_id"] == crashed_generation
     assert read_status(recovering)["publication_integrity"] == "ok"
+
+
+@pytest.mark.parametrize("raw", ["", "{not json", "[]", 7])
+def test_unreadable_objective_provenance_is_one_malformed_refusal(raw: object) -> None:
+    """An empty, non-JSON, non-object or non-string provenance record is refused as malformed."""
+    trial = optuna.trial.create_trial(state=optuna.trial.TrialState.COMPLETE, value=1.0)
+    trial.set_user_attr(OBJECTIVE_PROVENANCE_ATTR, raw)
+
+    with pytest.raises(
+        TrialEvidenceMissingError, match=f"has malformed '{OBJECTIVE_PROVENANCE_ATTR}'"
+    ):
+        evidence_ops._trial_objective_provenance(trial)

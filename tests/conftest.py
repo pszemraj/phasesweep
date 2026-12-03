@@ -20,8 +20,8 @@ import tty
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Literal, NoReturn, ParamSpec, TypeVar
+from types import ModuleType, SimpleNamespace
+from typing import TYPE_CHECKING, Literal, NoReturn, ParamSpec, TypeVar
 
 import optuna
 import pytest
@@ -46,35 +46,50 @@ from phasesweep.engine.artifact_roots import (
     _check_artifact_root_binding,
     _write_artifact_root_binding,
 )
-from phasesweep.engine.confound import CONFOUND_SCHEMA_VERSION
 from phasesweep.engine.errors import StudyFingerprintMismatchError
-from phasesweep.engine.fingerprints import _verify_fingerprint, phase_study_name
+from phasesweep.engine.fingerprints import _judge_record, _verify_fingerprint, phase_study_name
 from phasesweep.engine.ledger import _resolve_storage
-from phasesweep.engine.optuna import _finished_trial_count, _measured_trial_count
+from phasesweep.engine.optuna import _measured_trial_count
 from phasesweep.engine.paths import _last_successful_generation_path, _run_log_path
 from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     FAILURE_REASON_ATTR,
     PHASE_DECISION_ATTR,
-    PHASE_DECISION_SCHEMA_VERSION,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
-    TRIAL_OUTCOME_SCHEMA_VERSION,
     TRIAL_TARGET_ATTR,
+    PhaseIdentityRecord,
+    _finished_trials,
 )
 from phasesweep.engine.study_policy import _recorded_outcome_sequence
-from phasesweep.engine.trial import EnvironmentIdentity
-from phasesweep.evidence.evaluation import EVIDENCE_PROVENANCE_SCHEMA_VERSION, TrialContext
-from phasesweep.evidence.models import JsonEnvelopeExtractor, LogRegexExtractor
-from phasesweep.runtime.darwin import read_process_info
+from phasesweep.engine.trial import EnvironmentIdentity, ExecutedTrial
+from phasesweep.errors import PhaseSweepError
+from phasesweep.evidence.evaluation import TrialContext
+from phasesweep.evidence.models import (
+    JsonEnvelopeExtractor,
+    JsonExtractor,
+    LogRegexExtractor,
+    WandbExtractor,
+    WandbQuery,
+    WandbSummaryRequiredGate,
+)
+from phasesweep.formats import (
+    CONFOUND_SCHEMA_VERSION,
+    EVIDENCE_PROVENANCE_SCHEMA_VERSION,
+    PHASE_DECISION_SCHEMA_VERSION,
+    STUDY_SCHEMA_VERSION,
+    TRIAL_OUTCOME_SCHEMA_VERSION,
+)
+from phasesweep.next_steps import refusal_lines
 from phasesweep.runtime.files import file_url_path
 from phasesweep.runtime.json import JsonObject, JsonValue
-from phasesweep.runtime.reaper import _read_proc_stat
+from phasesweep.runtime.process import ProcessResult
+from phasesweep.runtime.reaper import process_info
 
 if TYPE_CHECKING:
+    from phasesweep.engine.confound import ConfoundBlock
     from tests.recovery_helpers import RerunHarness
 
 # Repository root, derived from the conftest location. Tests that copy/edit
@@ -223,11 +238,11 @@ def patch_rejected_trial_user_attr(
     monkeypatch: pytest.MonkeyPatch,
     rejected_key: str,
     message: str,
-) -> Callable[[optuna.Trial, str, Any], None]:
+) -> Callable[[optuna.Trial, str, object], None]:
     """Make one Optuna trial-user-attribute key fail to persist."""
     real_set_user_attr = optuna.Trial.set_user_attr
 
-    def reject_key(trial: optuna.Trial, key: str, value: Any) -> None:
+    def reject_key(trial: optuna.Trial, key: str, value: object) -> None:
         if key == rejected_key:
             raise RuntimeError(message)
         real_set_user_attr(trial, key, value)
@@ -248,12 +263,8 @@ def temporary_umask(mask: int) -> Iterator[None]:
 
 def is_pid_zombie(pid: int) -> bool:
     """Return whether a test subprocess has exited but awaits parent reaping."""
-    stat = (
-        read_process_info(pid)
-        if sys.platform == "darwin"
-        else _read_proc_stat(Path("/proc") / str(pid))
-    )
-    return stat is not None and stat.state == "Z"
+    info = process_info(pid)
+    return info is not None and info.state == "Z"
 
 
 # Bound at import, so a test that patches ``subprocess.Popen`` or ``os.waitpid``
@@ -506,12 +517,26 @@ def record_accepted_partial_timeout(study: optuna.Study, target: int) -> None:
             "decision": "accepted_partial_timeout",
             "trial_target": target,
             "outcome_sequence": _recorded_outcome_sequence(study),
-            "finished_trials": _finished_trial_count(trials),
+            "finished_trials": len(_finished_trials(trials)),
             "measured_trials": _measured_trial_count(trials),
             "timeout_scope": "phase",
             "recovered_abort_sequence": None,
         },
     )
+
+
+@pytest.fixture(autouse=True, scope="session")
+def disable_mlflow_telemetry() -> Iterator[None]:
+    """Keep every MLflow process a test starts from sending usage telemetry.
+
+    Session scope covers the tracking servers that module fixtures start before any test's own
+    fixtures. Test servers, the PhaseSweep workers and command-line runs inherit the opt-out; a
+    trainer, which inherits no other ambient variable, gets it through
+    ``execution.passthrough_env`` as a user's trainer would.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("MLFLOW_DISABLE_TELEMETRY", "true")
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -595,6 +620,31 @@ def restored_signal_ownership() -> Iterator[None]:
         shutdown._scope_depth = prior_depth
         shutdown._owned_signals = prior_owned
         shutdown._servicing_signum = prior_servicing
+
+
+@contextlib.contextmanager
+def isolated_module_build(root: Path) -> Iterator[None]:
+    """Give a module-scoped fixture's build the isolation the autouse fixtures give each test.
+
+    A module-scoped fixture is set up before any function-scoped autouse
+    fixture of its first test, so the build would otherwise run against the
+    real homes, caches, lock directory, GPU inventory and signal state.
+
+    :param Path root: Directory receiving the build's homes, caches and lock directory.
+    :return Iterator[None]: Context in which the shared tree is built.
+    """
+    locks = root / "locks"
+    locks.mkdir(mode=0o700, parents=True)
+    locks.chmod(0o700)
+    with pytest.MonkeyPatch.context() as patch, restored_signal_ownership():
+        patch.delenv("PHASESWEEP_HOME", raising=False)
+        patch.setenv("XDG_STATE_HOME", str(root / "state-home"))
+        patch.setenv("XDG_CACHE_HOME", str(root / "cache-home"))
+        patch.setenv("PHASESWEEP_LOCK_DIR", str(locks))
+        patch.setenv("CUDA_VISIBLE_DEVICES", "")
+        patch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
+        patch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: False)
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -747,7 +797,7 @@ def make_experiment(
     trainer: Path | None = None,
     trial_command: str | None = None,
     override_format: str = "argparse",
-    trainer_config: dict[str, Any] | None = None,
+    trainer_config: JsonObject | None = None,
     metric: Metric | None = None,
     constraints: list[Constraint] | None = None,
     observe: list[Observation] | None = None,
@@ -755,7 +805,7 @@ def make_experiment(
     env: dict[str, str] | None = None,
     execution: ExecutionContext | None = None,
     provenance: dict[str, str] | None = None,
-    **phase_overrides: Any,
+    **phase_overrides: object,
 ) -> Experiment:
     """Build a minimal valid Experiment for testing.
 
@@ -793,7 +843,7 @@ def make_experiment(
             else _RUNNABLE_TRIAL_COMMAND.format(trainer=trainer)
         )
     if phases is None:
-        base: dict[str, Any] = dict(
+        base: dict[str, object] = dict(
             name="p",
             n_trials=2,
             search_space={"x": IntParam(type="int", low=0, high=10)},
@@ -803,9 +853,9 @@ def make_experiment(
             # Persistent storage rejects an unseeded stochastic sampler, so the
             # default unseeded tpe sampler cannot be the fixture default here.
             base["sampler"] = Sampler(type="random", seed=0)
-        phases = [Phase(**base)]  # type: ignore[arg-type]
+        phases = [Phase.model_validate(base)]
 
-    kwargs: dict[str, Any] = dict(
+    kwargs: dict[str, object] = dict(
         experiment=experiment,
         trial_command=trial_command,
         override_format=override_format,
@@ -830,7 +880,7 @@ def make_experiment(
     if execution is not None:
         kwargs["execution"] = execution
 
-    return Experiment(**kwargs)
+    return Experiment.model_validate(kwargs)
 
 
 def grid_experiment(name: str = "phasesweep_starter") -> Experiment:
@@ -850,6 +900,75 @@ def grid_experiment(name: str = "phasesweep_starter") -> Experiment:
             )
             for phase in ("depth", "learning_rate")
         ],
+    )
+
+
+def count_launches(path: Path) -> int:
+    """Count the trainer's launches so far.
+
+    :param Path path: The file the trainer appends one line to per launch.
+    :return int: The number of lines, or 0 before the first launch.
+    """
+    return len(path.read_text().splitlines()) if path.exists() else 0
+
+
+def json_key_metric(key: str, goal: str = "minimize") -> Metric:
+    """Read ``key`` from the trainer's ``r.json``.
+
+    :param str key: The JSON key that holds the objective.
+    :param str goal: The optimization direction, defaults to "minimize".
+    :return Metric: The metric.
+    """
+    return Metric(
+        name="loss", goal=goal, extractor=JsonExtractor(type="json", path="r.json", key=key)
+    )
+
+
+def three_cell_grid(*, child: bool = False) -> list[Phase]:
+    """A three-cell grid over x, and optionally a child that inherits it and searches y.
+
+    :param bool child: Whether to add the child phase "c", defaults to False.
+    :return list[Phase]: The phases.
+    """
+    phases = [
+        Phase(
+            name="p",
+            n_trials=3,
+            gpu_policy="none",
+            max_consecutive_failures=5,
+            sampler=Sampler(type="grid"),
+            search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 4])},
+        )
+    ]
+    if child:
+        phases.append(
+            Phase(
+                name="c",
+                inherits=["p"],
+                n_trials=2,
+                gpu_policy="none",
+                max_consecutive_failures=5,
+                sampler=Sampler(type="grid"),
+                search_space={"y": CategoricalParam(type="categorical", choices=[0, 1])},
+            )
+        )
+    return phases
+
+
+def reading_experiment(
+    tmp_path: Path, trainer: Path, metric: Metric, **extra: object
+) -> Experiment:
+    """The experiment under ``tmp_path`` with the given reading settings.
+
+    :param Path tmp_path: The persistent root.
+    :param Path trainer: The trainer script.
+    :param Metric metric: How the objective is read.
+    :param object extra: Further ``make_experiment`` fields; ``phases`` defaults to the grid.
+    :return Experiment: The experiment.
+    """
+    phases = extra.pop("phases", None) or three_cell_grid()
+    return make_experiment(
+        persistent=tmp_path, trainer=trainer, metric=metric, phases=phases, **extra
     )
 
 
@@ -897,6 +1016,11 @@ def assert_invalid_experiment_yaml(tmp_path: Path, body: str, match: str) -> Non
 def after_banner(console: str) -> str:
     """Return what a live ``phasesweep run`` printed after its banner, which ends at a blank line."""
     return console.split("\n\n", 2)[2]
+
+
+def cli_refusal_text(refusal: PhaseSweepError) -> str:
+    """Return a refusal as the CLI prints it redirected, without the ``phasesweep:`` label."""
+    return "\n".join(refusal_lines(refusal, None))
 
 
 def invoke_cli_boundary(argv: list[str], monkeypatch: pytest.MonkeyPatch) -> int:
@@ -1028,26 +1152,40 @@ def log_regex_provenance() -> JsonObject:
     }
 
 
-def single_trial_confound(trial_number: int) -> dict[str, Any]:
+def fresh_identity(
+    experiment: Experiment, phase: Phase, inherited: Mapping[str, object]
+) -> PhaseIdentityRecord:
+    """Return the identity a study with no trials is bound to under ``experiment``.
+
+    :param Experiment experiment: Current experiment config.
+    :param Phase phase: Phase whose identity is built.
+    :param Mapping[str, object] inherited: The parent layer.
+    :return PhaseIdentityRecord: The record.
+    """
+    record = _judge_record(None, (), "fresh", experiment, phase, inherited).record
+    assert record is not None
+    return record
+
+
+def single_trial_confound(trial_number: int) -> ConfoundBlock:
     """Return the confound block selection records for a one-trial population."""
     return {
         "schema_version": CONFOUND_SCHEMA_VERSION,
         "ranked_trials": [trial_number],
         "ranked_groups": None,
         "checks": {
-            "evaluation_point": {"verdict": "n/a", "reason": "only one trial was ranked"},
+            "evaluation_point": {"verdict": "n/a", "reason": "only one configuration was ranked"},
             "survivorship": {
                 "verdict": "ok",
                 "detail": {
                     "ranked": 1,
                     "infeasible": 0,
                     "failed": 0,
-                    "untried": 0,
                     "failed_trials": [],
                 },
             },
-            "tie": {"verdict": "n/a", "reason": "only one trial was ranked"},
-            "code_revision": {"verdict": "n/a", "reason": "only one trial was ranked"},
+            "tie": {"verdict": "n/a", "reason": "only one configuration was ranked"},
+            "code_revision": {"verdict": "n/a", "reason": "only one configuration was ranked"},
         },
     }
 
@@ -1116,7 +1254,7 @@ def use_guardian_timing(
         f"""
         import importlib.util
         spec = importlib.util.spec_from_file_location(
-            "phasesweep_guardian", {process._supervisor_script_path()!r}
+            "phasesweep_guardian", {process._SUPERVISOR_SCRIPT_PATH!r}
         )
         assert spec is not None and spec.loader is not None
         guardian = importlib.util.module_from_spec(spec)
@@ -1212,6 +1350,111 @@ def write_trial_zero_trainer(tmp_path: Path, *, otherwise: str) -> Path:
     )
 
 
+def offset_clock(monkeypatch: pytest.MonkeyPatch, *modules: ModuleType) -> dict[str, float]:
+    """Give ``modules`` one clock that runs ``offset["seconds"]`` ahead of the real one.
+
+    Raising the offset passes a deadline those modules check without waiting for it. Every
+    other module keeps the real clock.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores each module's ``time``.
+    :param ModuleType modules: Modules whose ``time.monotonic`` reads the shifted clock.
+    :return dict[str, float]: The offset, under ``"seconds"``, for the test to raise.
+    """
+    offset = {"seconds": 0.0}
+    real_monotonic = time.monotonic
+    clock = SimpleNamespace(
+        monotonic=lambda: real_monotonic() + offset["seconds"],
+        sleep=lambda _seconds: None,
+    )
+    for module in modules:
+        monkeypatch.setattr(module, "time", clock)
+    return offset
+
+
+def announce_start(started: Path) -> str:
+    """Return the trainer statement that tells :func:`cut_trial_at_phase_deadline` it runs.
+
+    :param Path started: File the trainer creates once its own code is running.
+    :return str: One Python statement, to put before the trainer's long wait.
+    """
+    return f"open({str(started)!r}, 'w').close()"
+
+
+#: Poll slice of the supervisor's waits while a cut trial runs, so they read the clock again.
+_CUT_POLL_MILLISECONDS = 20
+
+
+def cut_trial_at_phase_deadline(
+    monkeypatch: pytest.MonkeyPatch, *, trial_id: int, started: Path
+) -> list[ProcessResult]:
+    """Let the phase deadline fall while trial ``trial_id`` trains, without waiting out the budget.
+
+    While that one trial runs, the supervisor module's clock reads the real time until the
+    trainer creates ``started`` (see :func:`announce_start`), then reads its phase deadline. The
+    real supervisor then kills the real, running trainer through its phase/run deadline cap.
+    Its waits poll in ``_CUT_POLL_MILLISECONDS`` slices meanwhile, since one long poll would
+    not see the clock move. When the launch returns, the phase clock jumps past the phase
+    deadline, so the engine's own checks agree the budget is spent. A run deadline cuts the same
+    way, since the phase turns the remaining run time into its budget on the phase clock. Trials
+    before it keep the whole phase budget on the real clock. A later run in the test gets a
+    whole phase budget on the shifted phase clock, which the supervisor sees as hours away, so
+    its trainers end by themselves; a later run with ``timeout_seconds_per_run`` would instead
+    find its run deadline, set on the real clock, already past.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the phase module.
+    :param int trial_id: Optuna number of the trial the deadline cuts, once.
+    :param Path started: File the cut trial's trainer creates once it runs; must not exist yet.
+    :return list[ProcessResult]: Filled with the cut trial's supervised result, for
+        :func:`killed_while_training`.
+    """
+    import phasesweep.engine.phase as phase_mod
+    import phasesweep.runtime.process as process_mod
+
+    offset = offset_clock(monkeypatch, phase_mod)
+    real_launch_trial = phase_mod.launch_trial
+    cut: list[ProcessResult] = []
+
+    def launch(**kwargs: object) -> ExecutedTrial:
+        if kwargs["trial_id"] != trial_id or cut:
+            return real_launch_trial(**kwargs)
+        deadline = kwargs["wallclock_deadline"]
+        assert isinstance(deadline, float) and not started.exists()
+        real_monotonic = time.monotonic
+        jump: list[float] = []
+
+        def supervisor_now() -> float:
+            if not jump and started.exists():
+                jump.append(deadline - real_monotonic())
+            return real_monotonic() + (jump[0] if jump else 0.0)
+
+        with pytest.MonkeyPatch.context() as during_launch:
+            during_launch.setattr(
+                process_mod, "time", SimpleNamespace(monotonic=supervisor_now, sleep=time.sleep)
+            )
+            during_launch.setattr(process_mod, "_POLL_MAX_MILLISECONDS", _CUT_POLL_MILLISECONDS)
+            executed = real_launch_trial(**kwargs)
+        cut.append(executed.process)
+        offset["seconds"] = 10_000.0
+        return executed
+
+    monkeypatch.setattr(phase_mod, "launch_trial", launch)
+    return cut
+
+
+def killed_while_training(cut: list[ProcessResult]) -> bool:
+    """Whether the one cut trial's trainer ran and the phase/run deadline cap killed it.
+
+    The reason excludes the variant the supervisor gives when the deadline passed before the
+    trainer started.
+
+    :param list[ProcessResult] cut: What :func:`cut_trial_at_phase_deadline` recorded.
+    :return bool: True for exactly one capped kill of a running trainer.
+    """
+    return [(p.timed_out, p.timeout_capped_by_wallclock, p.failure_reason) for p in cut] == [
+        (True, True, "phase/run wallclock deadline exceeded")
+    ]
+
+
 def write_flag_gated_trainer(tmp_path: Path, flag: Path) -> Path:
     """Drop a trainer that exits 1 until ``flag`` exists, then logs ``x=0.5``."""
     return write_trainer(
@@ -1225,6 +1468,28 @@ def write_flag_gated_trainer(tmp_path: Path, flag: Path) -> Path:
     )
 
 
+def await_later_tick(directory: Path) -> None:
+    """Return once a new change is stamped later than every change under a directory.
+
+    A filesystem whose clock advances in ticks (one second on some) gives writes within one
+    tick the same time, so a test that orders writes by their stamps lets a tick pass between
+    them, as the hours between real attempts do. At least 5 ms pass on a fine-grained clock,
+    so a time between the two stamps survives rounding to a float of seconds.
+
+    :param Path directory: Directory holding the earlier writes; it briefly holds a probe file.
+    """
+    newest = max(path.lstat().st_ctime_ns for path in (directory, *directory.rglob("*")))
+    probe = directory / ".clock-probe"
+    deadline = time.monotonic() + 5
+    while True:
+        time.sleep(0.005)
+        probe.touch()
+        if probe.stat().st_ctime_ns > newest:
+            break
+        assert time.monotonic() < deadline, "the filesystem clock did not advance in 5 s"
+    probe.unlink()
+
+
 def make_trial_context(
     tmp_path: Path,
     *,
@@ -1232,9 +1497,22 @@ def make_trial_context(
     phase: str = "p",
     trial_id: int = 0,
     run_name: str | None = None,
+    wandb: WandbExtractor | WandbSummaryRequiredGate | None = None,
 ) -> TrialContext:
-    """Build a minimal extractor trial context for unit tests."""
+    """Build a minimal extractor trial context for unit tests.
+
+    A ``wandb`` consumer gets the query a phase with that one W&B consumer compiles.
+    """
+    query = None
+    if isinstance(wandb, WandbExtractor):
+        merged = (wandb.metric_key,) if wandb.merge_attempts else ()
+        query = WandbQuery(
+            wandb, (wandb.metric_key,), (), objective_key=wandb.metric_key, merged_keys=merged
+        )
+    elif wandb is not None:
+        query = WandbQuery(wandb, (), tuple(sorted(set(wandb.keys))))
     return TrialContext(
+        wandb_query=query,
         experiment=experiment,
         phase=phase,
         trial_id=trial_id,

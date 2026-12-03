@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import shutil
 import statistics
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
@@ -32,13 +33,18 @@ from phasesweep.engine.paths import (
     _generation_summary_path,
     _phase_dir,
 )
-from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.read import _winner_view, read_result, read_status, read_trial_tables
+from phasesweep.engine.publication import _resolve_publication_pointer, usable_publication
+from phasesweep.engine.read import _recorded_winner, read_result, read_status, read_trial_tables
 from phasesweep.engine.repeats import ReduceName, _validate_repeats_block, reduce_values, spread
-from phasesweep.engine.resume import _published_for_resume
+from phasesweep.engine.resume import _load_winner
 from phasesweep.runtime.json import JsonObject
-from tests.conftest import make_experiment, write_trainer
-from tests.ledger_fixtures import published_generation_id, reseal_winner, winner_payload
+from tests.conftest import isolated_module_build, make_experiment, write_trainer
+from tests.ledger_fixtures import (
+    published_generation_id,
+    readonly_tree,
+    reseal_winner,
+    winner_payload,
+)
 
 
 def _seed_trainer(tmp_path: Path) -> Path:
@@ -80,7 +86,7 @@ def test_seeded_random_repeats_share_draws_per_slot_across_batches_and_workers(
         search_space={"x": CategoricalParam(type="categorical", choices=list(range(1000)))}
     )
     assert phase.repeats is not None
-    space = sampler_search_space(phase)
+    space = sampler_search_space(phase.search_space, phase.repeats)
 
     def sampled(storage: Path, batches: list[int], n_jobs: int = 1) -> list[tuple[int, int]]:
         resolved = _resolve_storage(f"journal:///{storage}")
@@ -109,6 +115,7 @@ def test_seeded_random_repeats_share_draws_per_slot_across_batches_and_workers(
     assert expected == sampled(tmp_path / "parallel.journal", [6], n_jobs=3)
 
 
+@pytest.mark.integration
 def test_repeats_phase_runs_children_without_the_repeat_key(tmp_path: Path) -> None:
     experiment = make_experiment(
         persistent=tmp_path,
@@ -160,6 +167,7 @@ def test_repeats_phase_runs_children_without_the_repeat_key(tmp_path: Path) -> N
     assert read_status(experiment)["publication_integrity"] == "ok"
 
 
+@pytest.mark.integration
 def test_child_repeats_a_key_its_parent_searched(tmp_path: Path) -> None:
     """A repeat value replaces the inherited value of a key an ancestor sampled, and is not exported."""
     experiment = make_experiment(
@@ -236,21 +244,15 @@ def _repeats_publication(tmp_path: Path, **phase_overrides: object) -> tuple[Exp
 @pytest.fixture(scope="module")
 def readonly_repeats_publication(
     tmp_path_factory: pytest.TempPathFactory,
-) -> tuple[Experiment, str]:
+) -> Iterator[tuple[Experiment, str]]:
     """Publish one CPU-only repeat group tree for consumers that never mutate its files."""
     root = tmp_path_factory.mktemp("repeats-read")
-    locks = root / "locks"
-    locks.mkdir(mode=0o700)
-    locks.chmod(0o700)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.delenv("PHASESWEEP_HOME", raising=False)
-        patch.setenv("XDG_STATE_HOME", str(root / "state-home"))
-        patch.setenv("XDG_CACHE_HOME", str(root / "cache-home"))
-        patch.setenv("PHASESWEEP_LOCK_DIR", str(locks))
-        patch.setenv("CUDA_VISIBLE_DEVICES", "")
-        patch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([], {}))
-        patch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: False)
-        return _repeats_publication(root)
+    tree = root / "tree"
+    tree.mkdir()
+    with isolated_module_build(root / "env"):
+        published = _repeats_publication(tree)
+    with readonly_tree(tree):
+        yield published
 
 
 def _members(winner: JsonObject) -> list[JsonObject]:
@@ -262,6 +264,7 @@ def _members(winner: JsonObject) -> list[JsonObject]:
     return [m for m in members if isinstance(m, dict)]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("tamper", "reason"),
     [
@@ -388,6 +391,7 @@ _AXIS_MISMATCHES = [
 ]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(("tamper", "reason"), _AXIS_MISMATCHES)
 def test_manifest_binds_the_repeats_block_to_the_snapshot_axis(
     tmp_path: Path, tamper: str, reason: str
@@ -408,9 +412,10 @@ def test_manifest_binds_the_repeats_block_to_the_snapshot_axis(
     assert "winner for phase 'p' has no valid repeats block" in pointer.error
     assert reason in pointer.error
     assert read_status(experiment)["publication_integrity"] == "failed"
-    assert read_result(experiment, phase_names=["p"])[1] == []
+    assert read_result(experiment)[1] == []
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(("tamper", "reason"), _AXIS_MISMATCHES)
 def test_load_winner_binds_the_repeats_block_to_the_configured_axis(
     tmp_path: Path, tamper: str, reason: str
@@ -419,7 +424,7 @@ def test_load_winner_binds_the_repeats_block_to_the_configured_axis(
     experiment, generation_id = _repeats_publication(tmp_path, repeats=_SKEWED_REPEATS)
     winner = winner_payload(experiment, generation_id)
     aggregate = _forge_axis_mismatch(winner, tamper)
-    published = _published_for_resume(experiment)
+    published = usable_publication(experiment)
     confound = _validate_confound_block(
         winner["confound"], winner_trial=published.winners["p"].source.trial_number
     )
@@ -435,7 +440,7 @@ def test_load_winner_binds_the_repeats_block_to_the_configured_axis(
     forged = replace(published, winners={"p": forged_winner})
 
     with pytest.raises(WinnerIntegrityError) as raised:
-        artifact_io._load_winner(experiment, experiment.phases[0], {}, publication=forged)
+        _load_winner(experiment, experiment.phases[0], {}, publication=forged)
 
     assert "invalid or incomplete for skipped phase 'p'" in str(raised.value)
     assert reason in str(raised.value)
@@ -450,7 +455,7 @@ def test_winner_view_projects_the_repeats_summary(
     metrics = [member["metric"] for member in _members(winner)]
     assert all(isinstance(value, float) for value in metrics)
 
-    _, (view,) = read_result(experiment, phase_names=["p"])
+    _, (view,) = read_result(experiment)
     assert view is not None
     assert view.repeats is not None
     assert view.repeats["reduce"] == "mean"
@@ -460,7 +465,7 @@ def test_winner_view_projects_the_repeats_summary(
     assert view.params.keys() == {"x"}
 
     _members(winner)[1]["metric"] = 99.0
-    assert _winner_view(winner, "p", persistent=True) is None
+    assert _recorded_winner(winner, "p") is None
 
 
 def test_trial_tables_label_repeat_groups_and_star_every_winning_member(
@@ -468,7 +473,7 @@ def test_trial_tables_label_repeat_groups_and_star_every_winning_member(
 ) -> None:
     """A repeats phase's table groups trials as trials.csv does and stars the whole winning group."""
     experiment, _ = readonly_repeats_publication
-    _, (view,) = read_result(experiment, phase_names=["p"])
+    _, (view,) = read_result(experiment)
     assert view is not None and view.repeats is not None
 
     (table,) = read_trial_tables(experiment).phases
@@ -496,6 +501,7 @@ def test_trial_tables_label_repeat_groups_and_star_every_winning_member(
         ]
 
 
+@pytest.mark.integration
 def test_carried_repeat_winner_reads_without_older_publication(tmp_path: Path) -> None:
     """A carried repeat group's current result embeds every member's identity."""
     published, source_generation = _repeats_publication(tmp_path)
@@ -554,5 +560,51 @@ def test_seed_audit_runs_one_configuration_once_per_repeat_value(
     assert winner.confound is not None
     assert winner.confound["checks"]["tie"] == {
         "verdict": "n/a",
-        "reason": "only one repeat group was ranked",
+        "reason": "only one configuration was ranked",
     }
+
+
+@pytest.mark.integration
+def test_recovery_rebuilds_trials_csv_by_the_repeat_grouping_its_study_recorded(
+    tmp_path: Path,
+) -> None:
+    """A changed or renamed repeats phase still gets its recovered trials.csv, grouped as recorded.
+
+    The recorded slots of three label the six trials 2, 2, 2, 5, 5, 5. A config that changed
+    repeats.values to four seeds would slot them as 2, 2, 2, 3, 5, 5; a config that renamed the
+    phase supplies no grouping at all, and only the study the attempt registry settled names it.
+    """
+    trainer = _seed_trainer(tmp_path)
+    experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[_repeats_phase()])
+    run_experiment(experiment)
+    csv_path = _phase_dir(experiment, "p") / "trials.csv"
+    study = optuna.load_study(
+        study_name=next(
+            name
+            for name in optuna.get_all_study_names(_resolve_storage(experiment.resolved_storage))
+            if name.startswith("t::p::")
+        ),
+        storage=_resolve_storage(experiment.resolved_storage),
+    )
+    changed = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        phases=[_repeats_phase(n_trials=8, repeats=Repeats(key="seed", values=[0, 1, 2, 3]))],
+    )
+    renamed = make_experiment(
+        persistent=tmp_path, trainer=trainer, phases=[_repeats_phase(name="q")]
+    )
+
+    for config, studies, settled in ((changed, {"p": (study,)}, ()), (renamed, {}, (study,))):
+        csv_path.unlink()
+        artifact_io._refresh_recovered_trials_csv(studies, config, settled=settled)
+        with csv_path.open() as handle:
+            assert [row["repeat_group"] for row in csv.DictReader(handle)] == [
+                "2",
+                "2",
+                "2",
+                "5",
+                "5",
+                "5",
+            ]
+    assert not (_phase_dir(renamed, "q") / "trials.csv").exists()

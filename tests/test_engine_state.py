@@ -15,10 +15,13 @@ from phasesweep.engine.state import (
     RETURN_CODE_ATTR,
     TRIAL_STATE_NAMES,
     _completed_trainer_duration,
+    _parsed_trial_outcome,
     _stands_under_winner,
     _winning_trials,
 )
-from tests.conftest import make_experiment, new_phase_study, phase_trials
+from phasesweep.formats import TRIAL_OUTCOME_SCHEMA_VERSION
+from phasesweep.runtime.json import JsonValue, RecordFormatError, versioned_object
+from tests.conftest import make_experiment, new_phase_study, phase_trials, trial_outcome
 
 
 def test_trial_state_names_match_optuna_trial_state() -> None:
@@ -26,6 +29,55 @@ def test_trial_state_names_match_optuna_trial_state() -> None:
     optuna_names = {state.name for state in optuna.trial.TrialState}
     assert set(TRIAL_STATE_NAMES) == (optuna_names - {"PRUNED"}) | {"INFEASIBLE", "INTERRUPTED"}
     assert len(TRIAL_STATE_NAMES) == len(set(TRIAL_STATE_NAMES))
+
+
+def test_the_outcome_parser_rejects_an_unknown_label_and_another_schema_version() -> None:
+    """A label outside the outcome vocabulary, such as ``cancelled``, and any other schema version parse as nothing."""
+    assert _parsed_trial_outcome(trial_outcome(1, "cancelled")) is None
+    previous = trial_outcome(1, "interrupted")
+    previous["schema_version"] = TRIAL_OUTCOME_SCHEMA_VERSION - 1
+    assert _parsed_trial_outcome(previous) is None
+
+
+@pytest.mark.parametrize(
+    "version",
+    [True, float(TRIAL_OUTCOME_SCHEMA_VERSION), "x", None, TRIAL_OUTCOME_SCHEMA_VERSION + 1],
+)
+def test_the_outcome_parser_takes_only_an_integer_version(version: JsonValue) -> None:
+    """Only an integer is a version: a missing or non-integer one is damage, another integer another format."""
+    payload = trial_outcome(1, "interrupted")
+    assert _parsed_trial_outcome(payload) is not None
+    if version is None:
+        del payload["schema_version"]
+    else:
+        payload["schema_version"] = version
+    assert _parsed_trial_outcome(payload) is None
+    another_format = type(version) is int
+    with pytest.raises(
+        ValueError, match="uses format" if another_format else "is malformed"
+    ) as caught:
+        versioned_object(payload, record="the outcome", version=TRIAL_OUTCOME_SCHEMA_VERSION)
+    assert isinstance(caught.value, RecordFormatError) is another_format
+
+
+@pytest.mark.parametrize("metric", [None, True, "1", float("inf"), float("nan")])
+def test_outcome_parser_requires_a_finite_numeric_success_metric(metric: JsonValue) -> None:
+    """A successful outcome must carry a finite numeric measurement."""
+    payload = trial_outcome(1, "success", metric=metric)
+    assert _parsed_trial_outcome(payload) is None
+    del payload["metric"]
+    assert _parsed_trial_outcome(payload) is None
+
+
+def test_outcome_parser_accepts_a_measurement_only_on_a_success() -> None:
+    """A success records its measurement, zero included, whatever the bounds say; every other outcome records none."""
+    measured = _parsed_trial_outcome(trial_outcome(1, "success", metric=0.0))
+    assert measured is not None and measured.metric == 0.0
+    assert _parsed_trial_outcome({**trial_outcome(1, "success"), "metric": None}) is None
+    for outcome in ("failure", "fatal", "interrupted"):
+        parsed = _parsed_trial_outcome(trial_outcome(3, outcome))
+        assert parsed is not None and parsed.metric is None
+        assert _parsed_trial_outcome(trial_outcome(3, outcome, metric=1.0)) is None
 
 
 def test_terminal_trial_states_match_is_finished() -> None:

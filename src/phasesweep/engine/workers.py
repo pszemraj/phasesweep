@@ -33,11 +33,7 @@ class _WorkerTrials:
 
     @contextlib.contextmanager
     def track(self, trial_number: int) -> Iterator[None]:
-        """Count one objective as running for as long as the block runs.
-
-        An exception Optuna does not catch (a shutdown, the outcome-write
-        abort) leaves the trial ``RUNNING`` without a tell, so the trial is
-        marked abandoned: nothing will finish it in this process.
+        """Count one objective as running, and mark its trial abandoned if Optuna will not tell it.
 
         :param int trial_number: The trial the objective runs.
         :return Iterator[None]: Context for the objective's body.
@@ -70,12 +66,8 @@ class _WorkerTrials:
 def _await_worker_trials(workers: _WorkerTrials, study: optuna.Study) -> None:
     """Wait until no worker thread still owns a trial of ``study``, so reconciliation never reaps one.
 
-    Waits for every running objective to return, then for every ``RUNNING``
-    trial to be told, except those an objective abandoned. A trial still
-    ``RUNNING`` :data:`_WORKER_SETTLE_SECONDS` after the last objective
-    returned (its tell failed) is left to the reconciliation. The shutdown
-    handler killed every worker's trainer and no new one may start, so the
-    wait lasts as long as their in-flight bookkeeping; a second signal ends it.
+    A trial still ``RUNNING`` :data:`_WORKER_SETTLE_SECONDS` after the last objective returned is
+    left to reconciliation.
 
     :param _WorkerTrials workers: The phase's objective tracker.
     :param optuna.Study study: The phase study whose trials the workers run.

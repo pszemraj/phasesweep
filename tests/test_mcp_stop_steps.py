@@ -16,11 +16,9 @@ from phasesweep.mcp.errors import (
     McpToolError,
     RunCapacityUnknownError,
     RunNamespaceMismatchError,
-    check_catalog_command,
 )
-from phasesweep.mcp.failures import response_failure
-from phasesweep.mcp.runner import FailurePayload, _cleanup_uncertain_payload
-from phasesweep.mcp.runs import RunStore
+from phasesweep.mcp.failures import FailurePayload, cleanup_uncertain_payload, response_failure
+from phasesweep.mcp.runs import RunStore, UnreadableRecord
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import reaper
 from tests.mcp_helpers import (
@@ -66,7 +64,7 @@ def _launch_failure_record(
             run_id=RUN_ID,
             experiment_id=pending.experiment_id,
             config_sha256=pending.config_sha256,
-            config_dir=pending.config_dir,
+            config_path=pending.config_path,
         )
     )
     app._record_launch_failure(pending, cleanup_confirmed=False, error_class="RuntimeError")
@@ -98,9 +96,7 @@ def _runner_cleanup_unconfirmed(
 ) -> None:
     """The runner recorded that it could not confirm trial cleanup."""
     stage_dead_run(store, RUN_ID, config, "srv", cleanup_uncertain=False)
-    write_unsafe_cleanup_status(
-        store, RUN_ID, failure=_cleanup_uncertain_payload([], run_id=RUN_ID)
-    )
+    write_unsafe_cleanup_status(store, RUN_ID, failure=cleanup_uncertain_payload([], run_id=RUN_ID))
 
 
 def _upload_cleanup_unconfirmed(
@@ -181,7 +177,7 @@ def test_a_run_that_requires_recovery_names_the_operators_step(
         ExperimentBusyError("srv", RUN_ID, runner_observable=False),
         ConcurrencyLimitError(1, 1, [RUN_ID], recovery_required_run_ids=[RUN_ID]),
         ConcurrencyLimitError(1, 1, [RUN_ID], unobservable_run_ids=[RUN_ID]),
-        RunCapacityUnknownError({f"run:{RUN_ID}"}, [RUN_ID]),
+        RunCapacityUnknownError({UnreadableRecord(RUN_ID, RUN_ID)}, [RUN_ID]),
         RunNamespaceMismatchError(RUN_ID),
     ],
     ids=lambda refusal: type(refusal).__name__,
@@ -193,7 +189,7 @@ def test_every_refusal_that_names_recover_run_gives_the_whole_command(
     text = str(refusal)
 
     assert "phasesweep mcp recover-run --state-dir STATE_DIR --run-id " in text
-    assert "STATE_DIR is the catalog's `state_dir`" in text
+    assert "STATE_DIR is the MCP catalog's `state_dir`" in text
     assert BARE_RECOVER_RUN.search(text) is None
 
 
@@ -205,15 +201,6 @@ def test_a_blocker_in_another_namespace_ends_with_a_whole_recover_run_step() -> 
     assert " for it" not in text
 
 
-def test_the_operators_catalog_check_command_quotes_a_path_for_the_shell() -> None:
-    """A catalog path with a space is one word of the command the operator pastes."""
-    assert (
-        check_catalog_command("/etc/my catalog.yaml")
-        == "phasesweep mcp check --catalog '/etc/my catalog.yaml'"
-    )
-    assert check_catalog_command() == "phasesweep mcp check --catalog CATALOG"
-
-
 def test_a_recovered_cleanup_failure_without_a_snapshot_keeps_one_level_of_cause(
     tmp_path: Path,
 ) -> None:
@@ -221,7 +208,7 @@ def test_a_recovered_cleanup_failure_without_a_snapshot_keeps_one_level_of_cause
     config, app, _registry, store = side_effect_app(tmp_path)
     handle = stage_dead_run(store, RUN_ID, config, "srv", cleanup_uncertain=False)
     recorded = {
-        **_cleanup_uncertain_payload([], run_id=RUN_ID),
+        **cleanup_uncertain_payload([], run_id=RUN_ID),
         "cause": {
             "code": "storage_unavailable",
             "stage": "execution",

@@ -17,7 +17,6 @@ import pytest
 import yaml
 
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.artifacts import _write_trials_csv
@@ -26,7 +25,6 @@ from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR
 from phasesweep.engine.study_policy import (
-    _describe_environment_changes,
     _environment_cohort_remediation,
     _validate_environment_cohort,
 )
@@ -40,6 +38,7 @@ from phasesweep.evidence.models import WandbSummaryRequiredGate
 from phasesweep.tracking.models import MlflowSettings
 from tests.conftest import (
     addressed_phase_study,
+    cli_refusal_text,
     make_experiment,
     phase_study,
     stamped_environment_attrs,
@@ -119,6 +118,14 @@ def _refusal(study: optuna.Study, current: EnvironmentIdentity) -> str:
             "Compared with trial 0: PATH: the same entries in another order "
             '(recorded "/opt/first/bin:/usr/bin").',
             id="reordered-path",
+        ),
+        pytest.param(
+            {},
+            {"PATH": "/opt/new/bin:/usr/bin:/opt/first/bin"},
+            [],
+            "Compared with trial 0: PATH: only current: /opt/new/bin; shared entries in another "
+            'order (recorded "/opt/first/bin:/usr/bin").',
+            id="reordered-and-added-path",
         ),
         pytest.param(
             {},
@@ -337,7 +344,6 @@ def test_a_long_path_shows_only_the_entries_that_differ_in_both_printers(
     entries = "PATH: only recorded: /opt/a/bin; only current: /opt/b/bin"
     assert f"Compared with trial 0: {entries}." in message
     assert "/opt/tool-00/bin" not in message
-    assert _describe_environment_changes(recorded.tracked, current.tracked) == entries
 
 
 def test_the_remediation_names_the_variables_that_differ(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -627,7 +633,7 @@ def test_two_phases_refused_for_one_cohort_share_one_fix(
     refusal = caught.value
     assert str(refusal).count('TZ "Europe/Berlin" -> "Asia/Tokyo"') == 2
     assert refusal.remediation == _environment_cohort_remediation(["TZ"], [])
-    assert _operational_error_text(refusal).endswith(f"\nfix: {refusal.remediation}")
+    assert cli_refusal_text(refusal).endswith(f"\nfix: {refusal.remediation}")
 
 
 @pytest.mark.integration
@@ -644,7 +650,7 @@ def test_two_lowered_targets_carry_both_steps_in_a_run_and_a_dry_run(
     assert caught.value.remediation == (
         "Set phases[a].n_trials to at least 2. Set phases[b].n_trials to at least 2."
     )
-    assert _operational_error_text(caught.value).endswith(f"\nfix: {caught.value.remediation}")
+    assert cli_refusal_text(caught.value).endswith(f"\nfix: {caught.value.remediation}")
 
 
 @pytest.mark.integration

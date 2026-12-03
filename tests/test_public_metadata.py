@@ -77,6 +77,17 @@ def test_package_data_covers_shipped_resources() -> None:
             )
 
 
+def test_mcp_ssh_guide_checks_logind_user_overrides() -> None:
+    """The SSH logout-policy check shows both account overrides with the global setting."""
+    guide = (PYPROJECT_PATH.parent / "docs" / "mcp_setup.md").read_text(encoding="utf-8")
+    (command,) = re.findall(r"`(loginctl show-session [^`]+)`", guide)
+    assert {
+        "--property=KillUserProcesses",
+        "--property=KillOnlyUsers",
+        "--property=KillExcludeUsers",
+    } <= set(shlex.split(command))
+
+
 def test_readme_links_do_not_depend_on_a_checkout_path() -> None:
     """Packaged README links and images retain their targets when rendered on PyPI."""
     readme = PYPROJECT_PATH.parent / _pyproject()["project"]["readme"]
@@ -84,6 +95,14 @@ def test_readme_links_do_not_depend_on_a_checkout_path() -> None:
     assert targets
     for target in targets:
         assert target.startswith("#") or urlsplit(target).scheme, target
+
+
+def test_mcp_state_guide_distinguishes_marker_damage_from_a_format_change() -> None:
+    """The MCP guide gives the restore path for a damaged state marker."""
+    guide = (PYPROJECT_PATH.parent / "docs" / "mcp.md").read_text(encoding="utf-8")
+    state = guide.split("## Fresh MCP state\n", maxsplit=1)[1].partition("\n## ")[0]
+    assert re.search(r"\brestore\b[^.]*\bmarker\b[^.]*\bbackup\b", state, re.IGNORECASE)
+    assert "fresh path" in state
 
 
 def test_readme_shows_the_phase_diagram_directly_below_the_description() -> None:
@@ -96,6 +115,20 @@ def test_readme_shows_the_phase_diagram_directly_below_the_description() -> None
     assert re.fullmatch(
         r"!\[PhaseSweep phase DAG\]\([^)]+/docs/images/diagramA_dag\.png\)", blocks[2]
     )
+
+
+def test_mcp_reboot_guides_account_for_pending_result_snapshots() -> None:
+    """Both recovery guides direct operators to run status after a reboot."""
+    docs = PYPROJECT_PATH.parent / "docs"
+    runtime = (docs / "runtime.md").read_text(encoding="utf-8").splitlines()
+    mcp = (docs / "mcp.md").read_text(encoding="utf-8").splitlines()
+    guidance = (
+        next(line for line in runtime if line.startswith("After a killed runner or reboot")),
+        next(line for line in mcp if line.startswith("Nothing restarts a detached run.")),
+    )
+    for paragraph in guidance:
+        assert "`run.recovery_required`" in paragraph
+        assert "pending result snapshot" in paragraph
 
 
 @pytest.mark.integration
@@ -234,6 +267,20 @@ def test_root_facade_exports_definition_objects() -> None:
     }
     assert set(phasesweep.__all__) == expected.keys()
     assert all(getattr(phasesweep, name) is value for name, value in expected.items())
+    assert set(phasesweep.__all__) <= set(dir(phasesweep))
+
+
+def test_a_trainer_importing_report_objective_loads_neither_optuna_nor_pydantic() -> None:
+    """``from phasesweep import report_objective``, run once per trial, leaves the engine, Optuna and Pydantic unloaded."""
+    probe = (
+        "import sys\n"
+        "from phasesweep import report_objective\n"
+        "print(sorted(name for name in ('optuna', 'pydantic', 'phasesweep.engine') if name in sys.modules))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, check=True, timeout=30
+    )
+    assert result.stdout.strip() == "[]"
 
 
 def test_published_generation_metadata_never_exposes_configured_secrets(

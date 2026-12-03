@@ -11,7 +11,7 @@ from click.testing import CliRunner
 
 import phasesweep.cli as cli_module
 import phasesweep.engine.read as read_module
-from phasesweep import run_experiment
+from phasesweep import load_experiment, run_experiment
 from phasesweep.cli import cli
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.run_overrides import SET_SYNTAX, SetPathError, apply_set
@@ -158,7 +158,7 @@ def test_study_reads_name_the_missing_directory(
     assert "fix:" in message
     assert str(tmp_path / "absent" / "t") in message
     with pytest.raises(StudyStorageUnavailableError, match="No study directory at"):
-        experiment_status(cli_module._load_cli_config(path))
+        experiment_status(load_experiment(path))
 
 
 @requires_nonroot
@@ -336,7 +336,7 @@ def test_show_winners_distinguishes_appended_phases_from_historical_results(tmp_
     assert "appended phases have not run yet" in result.output
     assert "Historical experiment result" not in result.output
     assert "=== next === (no winner yet)" in result.output
-    producing = cli_module._load_cli_config(path)
+    producing = load_experiment(path)
     result_status, (winner,) = read_result(producing)
     assert result_status["published_config_matches_current"] is True
     assert winner.config_matches_current is True
@@ -370,7 +370,7 @@ def test_unpublished_winner_discloses_semantic_config_drift(tmp_path: Path) -> N
     assert inspected.exit_code == 0, inspected.output
     status = yaml.safe_load(inspected.output)
     assert status["phases"][0]["winner_config_matches_current"] is False
-    comparison = cli_module._load_cli_config(path)
+    comparison = load_experiment(path)
     result_status, (winner,) = read_result(
         comparison, generation_id=status["represented_generation_id"]
     )
@@ -538,6 +538,7 @@ def test_show_winners_reads_unpublished_phase_results(
     assert not missing_locks.exists()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("streak_abort", [False, True], ids=["no-feasible", "streak-abort"])
 def test_unpublished_status_prints_the_recorded_failure_remedy_once(
     tmp_path: Path, streak_abort: bool
@@ -649,10 +650,9 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
     if attribute == PHASE_DECISION_ATTR:
         record_accepted_partial_timeout(study, experiment.phases[0].n_trials)
         study.set_user_attr(attribute, {**study.user_attrs[attribute], "timeout_scope": []})
-        diagnostic = f"Study '{study.study_name}' has malformed '{attribute}' fields"
     else:
         study.set_user_attr(attribute, {"malformed": True})
-        diagnostic = f"'{attribute}' has malformed fields"
+    diagnostic = f"Study '{study.study_name}' has a malformed '{attribute}' record"
     expected = experiment_status(changed)
     ledger = Path(str(expected["ledger_path"]))
     original = ledger.read_bytes()
@@ -675,6 +675,7 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
     assert ledger.read_bytes() == original
 
 
+@pytest.mark.integration
 def test_in_memory_unpublished_status_describes_a_full_restart(tmp_path: Path) -> None:
     """An in-memory failure's status describes the full restart its rerun performs."""
     launches = tmp_path / "launches"
@@ -718,6 +719,7 @@ def test_in_memory_unpublished_status_describes_a_full_restart(tmp_path: Path) -
     # abort's own step leads with fixing its cause.
     assert f"# fix: {START_AGAIN_STEP}" in shown.output
     assert operator_step(aborted.value) == ABORT_START_AGAIN_STEP
+    assert ABORT_START_AGAIN_STEP.startswith("Fix the failure, then rerun the same config ")
     assert "resume and publish" not in shown.output
     assert "completed trials are kept" not in shown.output
     assert launches.read_text().splitlines() == ["a", "a", "b", "b"]
@@ -784,8 +786,10 @@ def _derived(path: Path, monkeypatch: pytest.MonkeyPatch, *settings: str) -> Exp
         from_phase: str | None,
         dry_run: bool,
         terminal_callback: Callable[[TerminalReport], None],
+        config_file: Path,
     ) -> dict[str, Winner]:
         assert dry_run
+        assert config_file == path
         assert from_phase is None
         received.append(experiment)
         return {}

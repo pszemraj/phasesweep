@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
 
 import optuna
 import pytest
@@ -28,11 +28,18 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.preview import _read_recorded_phases
 from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.read import experiment_status, read_result, read_status, read_trial_tables
+from phasesweep.engine.read import (
+    EngineStatus,
+    experiment_status,
+    read_result,
+    read_status,
+    read_trial_tables,
+)
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import DURATION_ATTR, TRIAL_OUTCOME_ATTR, observed_attr
 from phasesweep.errors import OperatorAction
 from phasesweep.evidence.models import JsonExtractor, LogRegexExtractor
+from phasesweep.runtime.json import JsonObject, json_object
 from tests.conftest import (
     make_experiment,
     mark_current_format,
@@ -167,20 +174,26 @@ def _journal_experiment(tmp_path: Path, *, published: bool) -> tuple[Experiment,
     return experiment, ledger, _experiment_dir(experiment)
 
 
-def _status_phases(experiment: Experiment, status: dict[str, Any]) -> list[dict[str, Any]]:
+def _status_phases(experiment: Experiment, status: EngineStatus) -> list[JsonObject]:
     """Return the first phase of every status surface a journal read feeds."""
     from phasesweep.mcp.redaction import status_payload
-    from phasesweep.mcp.snapshots import status_snapshot
+    from phasesweep.mcp.snapshots import run_result_snapshot
 
     mcp_status = status_payload(
         "exp",
-        status_snapshot(status),
+        run_result_snapshot(status, [], represented_config_fingerprint=None).status,
         {"run_id": "mcp-run"},
         tracking_delivery=None,
         result_source="current_shared_study",
         elapsed_seconds=None,
     )
-    return [payload["phases"][0] for payload in (status, experiment_status(experiment), mcp_status)]
+    payloads: tuple[Mapping[str, object], ...] = (status, experiment_status(experiment), mcp_status)
+    first_phases: list[JsonObject] = []
+    for payload in payloads:
+        phases = payload["phases"]
+        assert isinstance(phases, list)
+        first_phases.append(json_object(phases[0]))
+    return first_phases
 
 
 @pytest.mark.parametrize("published", [False, True], ids=["unpublished", "published"])
@@ -214,9 +227,7 @@ def test_journal_malformed_record_before_its_end_never_means_absent(
             assert not any(phase["trials"].values())
     assert status["phases"][0]["running_attempts"] is None
     with pytest.raises(StudyStorageUnavailableError):
-        engine_ledger.open_existing_studies(
-            engine_ledger.validate_ledger(experiment), experiment.phases[0].name
-        )
+        engine_ledger.open_existing_studies(engine_ledger.validate_ledger(experiment))
     with pytest.raises(ProcessCleanupUncertainError):
         run_experiment(experiment)
 
@@ -266,10 +277,8 @@ def test_journal_partial_final_record_reads_as_optuna_does_and_is_repaired_befor
             # Nothing before the bad line: Optuna reads no study at all.
             assert not any(phase["trials"].values())
             assert phase["published_study_unavailable"] is published
-    loaded = engine_ledger.open_existing_studies(
-        engine_ledger.validate_ledger(experiment), experiment.phases[0].name
-    )
-    assert bool(loaded) is keep_prefix
+    loaded = engine_ledger.open_existing_studies(engine_ledger.validate_ledger(experiment))
+    assert (experiment.phases[0].name in loaded) is keep_prefix
 
     if published and not keep_prefix:
         with pytest.raises(PublishedStudyMissingError):
@@ -376,19 +385,19 @@ def test_phase_reads_capture_trial_data_once_whatever_the_phase_count(
     mark_current_format(experiment, *studies)
     for study in studies:
         study.tell(study.ask(), 0.5)
-    real_capture = engine_ledger._capture_journal
+    real_capture = engine_ledger._read_journal
     captures: list[Path] = []
 
-    def counted_capture(path: Path) -> bytes | None:
+    def counted_capture(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
         captures.append(path)
         return real_capture(path)
 
-    monkeypatch.setattr(engine_ledger, "_capture_journal", counted_capture)
+    monkeypatch.setattr(engine_ledger, "_read_journal", counted_capture)
 
     if reader == "status":
         counts = [phase["trials"] for phase in read_status(experiment)["phases"]]
     else:
-        snapshots = _read_recorded_phases(experiment)
+        snapshots = _read_recorded_phases(experiment, active=False)
         assert snapshots is not None
         counts = []
         for records in snapshots.values():
@@ -434,7 +443,7 @@ def test_published_status_distinguishes_absent_history_from_read_failure(
     """The same status flags select the same remedy whatever damaged the ledger."""
     from phasesweep.errors import ProcessCleanupUncertainError
     from phasesweep.mcp.redaction import status_payload
-    from phasesweep.mcp.snapshots import capture_result_snapshot, status_snapshot
+    from phasesweep.mcp.snapshots import capture_result_snapshot, run_result_snapshot
 
     experiment = make_experiment(
         workdir=tmp_path / "runs",
@@ -472,7 +481,7 @@ def test_published_status_distinguishes_absent_history_from_read_failure(
     cli_status = experiment_status(experiment)
     mcp_status = status_payload(
         experiment_id="t",
-        status=status_snapshot(status),
+        status=run_result_snapshot(status, [], represented_config_fingerprint=None).status,
         run={"run_id": "mcp-run"},
         tracking_delivery=None,
         result_source="current_shared_study",
@@ -730,9 +739,7 @@ def test_published_result_is_not_reinterpreted_by_config_drift(tmp_path: Path) -
     assert status["published_config_matches_current"] is False
     assert status["phases"][0]["winner_present"] is True
 
-    result_status, winners = read_result(
-        drifted, phase_names=[phase.name for phase in drifted.phases]
-    )
+    result_status, winners = read_result(drifted)
     assert len(winners) == 1
     assert winners[0].config_matches_current is False
     assert result_status["published_config_matches_current"] is False
@@ -782,6 +789,21 @@ def test_config_agreement_uses_the_producing_phase_prefix(tmp_path: Path, change
     )
 
 
+def test_catalog_drift_leaves_advice_equal_to_the_frozen_snapshot(tmp_path: Path) -> None:
+    """A live read against an edited catalog advises from the run's own config, as frozen."""
+    from phasesweep.mcp.snapshots import capture_result_snapshot
+
+    published = _published(tmp_path)
+    drifted = _edited(published, fixed_overrides={"changed": True})
+
+    _status, (live,) = read_result(published, comparison_experiment=drifted)
+    (frozen,) = capture_result_snapshot(published)["winners"]
+
+    assert live.config_matches_current is False
+    assert live.edge_advisory_status == frozen["edge_advisory_status"] == "not_at_edge"
+    assert live.cost_advisory_status == frozen["cost_advisory_status"]
+
+
 def test_read_status_without_any_publication_uses_current_config(tmp_path: Path) -> None:
     """With nothing published there is no historical context to render."""
     status = read_status(_experiment(tmp_path))
@@ -809,20 +831,8 @@ def test_published_result_keeps_its_own_phase_plan_after_a_rename(tmp_path: Path
     assert status["phases"][0]["winner_present"] is False
 
     generation_id = status["represented_generation_id"]
-    # Progress readers explicitly select the phases configured today;
-    # result readers default to the historical generation's recorded plan.
-    assert (
-        read_result(
-            renamed,
-            generation_id=generation_id,
-            phase_names=[phase.name for phase in renamed.phases],
-        )[1]
-        == []
-    )
-
-    result_status, (winner,) = read_result(
-        renamed, generation_id=generation_id, phase_names=status["result_phase_plan"]
-    )
+    # Result readers follow the historical generation's recorded plan, not today's phases.
+    result_status, (winner,) = read_result(renamed, generation_id=generation_id)
     assert winner.phase == "p"
     assert (result_status["metric"]["name"], result_status["metric"]["goal"]) == (
         "objective",
@@ -852,7 +862,7 @@ def test_read_result_rejects_a_malformed_winner_source(
     winner["winner_source"][field] = value
     winner_path.write_text(yaml.safe_dump(winner, sort_keys=False))
 
-    assert read_result(experiment, generation_id=generation_id, phase_names=["p"])[1] == []
+    assert read_result(experiment, generation_id=generation_id)[1] == []
 
 
 @pytest.mark.parametrize(
@@ -882,7 +892,7 @@ def test_pinned_reads_treat_malformed_winner_as_absent(
         path.write_bytes(contents)
 
     if reader == "winner":
-        assert read_result(experiment, generation_id=generation_id, phase_names=["p"])[1] == []
+        assert read_result(experiment, generation_id=generation_id)[1] == []
     else:
         snapshot = capture_result_snapshot(experiment, generation_id=generation_id)
         assert snapshot["winners"] == []
@@ -943,10 +953,10 @@ def test_read_status_reuses_the_pointer_authenticated_summary(
     summary_path.write_bytes(summary_path.read_bytes() + b"\n# changed after resolution\n")
     monkeypatch.setattr(engine_read, "_resolve_publication_pointer", lambda _exp: publication)
 
-    def unexpected_reread(_path: Path | None):
+    def unexpected_reread(*_args: object, **_kwargs: object):
         raise AssertionError("authenticated summary was reopened")
 
-    monkeypatch.setattr(engine_read, "_read_summary_payload", unexpected_reread)
+    monkeypatch.setattr(engine_read, "_read_summary", unexpected_reread)
 
     status = read_status(experiment)
     assert status["publication_integrity"] == "ok"
@@ -996,39 +1006,6 @@ def test_read_status_addresses_child_from_the_validated_parent_winner(
     assert status["phases"][1]["phase"] == "child"
     assert status["phases"][1]["trials"] == {"COMPLETE": 1}
     assert _resolve_publication_pointer(experiment).state == "failed"
-
-
-@pytest.mark.parametrize("unsafe_name", ["../escape", "", "phases/p"])
-def test_read_result_refuses_phase_names_that_are_not_path_components(
-    tmp_path: Path, unsafe_name: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Explicit plans become path segments, so they are validated like config names.
-
-    Plans parsed off disk are filtered before they reach here, so this guards
-    the remaining way an unsafe name could arrive: a caller passing one.
-    """
-    exp = _experiment(tmp_path)
-
-    def unexpected_read(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("unsafe phase names must fail before storage reads")
-
-    monkeypatch.setattr(engine_read, "_read_status", unexpected_read)
-    with pytest.raises(ValueError, match="phase name"):
-        read_result(exp, phase_names=[unsafe_name])
-
-
-@pytest.mark.parametrize("phase_names", [[], ["missing"], ["p"], ["missing", "p", "p"]])
-def test_read_result_phase_filter_preserves_status_and_requested_order(
-    tmp_path: Path, phase_names: list[str]
-) -> None:
-    """A winner selection does not rewrite status; requested order is retained."""
-    experiment = _published(tmp_path)
-    expected_status, default_winners = read_result(experiment)
-    status, winners = read_result(experiment, phase_names=phase_names)
-
-    assert status == expected_status
-    assert [winner.phase for winner in default_winners] == ["p"]
-    assert [winner.phase for winner in winners] == [name for name in phase_names if name == "p"]
 
 
 def test_read_trial_tables_has_no_rows_without_a_persisted_study(tmp_path: Path) -> None:

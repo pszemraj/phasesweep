@@ -1,31 +1,16 @@
 """Whether a changed search-space key only gains values, so its study can continue in place.
 
-A phase's study keeps its finished trials when its new ``search_space`` holds every value its
-trials could have drawn and Optuna accepts the changed parameter. Values compare by their JSON
-text, so ``1`` and ``1.0``, or ``true`` and ``1``, are a removal plus an addition.
-
-- A grid gains values when its enumerated values are a superset of the recorded ones and the
-  axis stays an int or float axis (:func:`~phasesweep.engine.optuna._grid_axis_kind`): Optuna
-  fixes a categorical's choices for the life of a study, and its journal drops a param whose
-  choices changed when another process replays it.
-- Seeded random and TPE gain values when an int or float range keeps its type and ``log``,
-  reaches at least as low and as high, and keeps its drawable values. A singleton contributes
-  one point to the new lattice regardless of its old step. TPE re-encodes earlier trials with
-  the current distribution, so it continues soundly. Choices
-  under these samplers are categorical, so they cannot grow.
-- CMA-ES uses only the params whose distribution is the same in every trial, so a changed range
-  would be sampled at random for the rest of the study; it never grows in place.
+Values compare by their JSON text. A grid grows while its axis stays an int or float range, since
+Optuna fixes a categorical's choices; random and TPE grow a widened range that keeps its type,
+``log`` and drawable values; CMA-ES never grows, since it samples a changed range at random.
 """
 
 from __future__ import annotations
 
 import itertools
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-
-from pydantic import TypeAdapter
 
 from phasesweep.config.search import (
     CategoricalParam,
@@ -35,11 +20,10 @@ from phasesweep.config.search import (
     SearchParam,
     grid_search_space,
 )
+from phasesweep.engine.grid_order import _SEARCH_PARAM, _json_text
 from phasesweep.engine.optuna import _grid_axis_kind
 from phasesweep.engine.state import PhaseIdentityRecord
 from phasesweep.runtime.json import JsonObject
-
-_SEARCH_PARAM: TypeAdapter[SearchParam] = TypeAdapter(SearchParam)
 
 #: What a phase that retrains nothing and loads carries: an inheriting phase may not search a key
 #: the phase it inherits sampled, so it takes no ``inherits`` and sets the other values itself.
@@ -78,26 +62,6 @@ class _GrowthVerdict:
         return not self.dropped and self.refusal is None
 
 
-def _text(value: object) -> str:
-    """Render a value as the JSON text it compares by.
-
-    :param object value: A configured value.
-    :return str: Its compact JSON text.
-    """
-    return json.dumps(value, separators=(",", ":"))
-
-
-def _grid_kind(param: SearchParam) -> str:
-    """Return how a grid axis registers with Optuna.
-
-    :param SearchParam param: A grid axis.
-    :return str: ``int``, ``float`` or ``categorical``.
-    """
-    if isinstance(param, CategoricalParam):
-        return _grid_axis_kind(param.choices)
-    return param.type
-
-
 def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     """Judge a grid axis by its enumerated values.
 
@@ -105,12 +69,12 @@ def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     :param SearchParam new: The configured axis.
     :return _GrowthVerdict: The verdict.
     """
-    old_values = [_text(value) for value in grid_search_space({"axis": old})["axis"]]
-    new_values = [_text(value) for value in grid_search_space({"axis": new})["axis"]]
+    old_values = [_json_text(value) for value in grid_search_space({"axis": old})["axis"]]
+    new_values = [_json_text(value) for value in grid_search_space({"axis": new})["axis"]]
     dropped = tuple(value for value in old_values if value not in new_values)
     if dropped:
         return _GrowthVerdict(dropped=dropped)
-    if "categorical" in (_grid_kind(old), _grid_kind(new)):
+    if "categorical" in (_grid_axis_kind(old), _grid_axis_kind(new)):
         return _GrowthVerdict(
             refusal="holds choices that are not all ints or all floats, which Optuna fixes for "
             "the life of a study",
@@ -138,8 +102,8 @@ def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     :return _GrowthVerdict: The verdict.
     """
     if isinstance(old, CategoricalParam) and isinstance(new, CategoricalParam):
-        new_choices = [_text(choice) for choice in new.choices]
-        removed = tuple(text for c in old.choices if (text := _text(c)) not in new_choices)
+        new_choices = [_json_text(choice) for choice in new.choices]
+        removed = tuple(text for c in old.choices if (text := _json_text(c)) not in new_choices)
         if removed:
             return _GrowthVerdict(dropped=removed)
         return _GrowthVerdict(
@@ -151,24 +115,24 @@ def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
         return _GrowthVerdict(refusal="changes its type or log scale")
     dropped: list[str] = []
     if new.low > old.low:
-        dropped.append(f"low {_text(old.low)}")
+        dropped.append(f"low {_json_text(old.low)}")
     if new.high < old.high:
-        dropped.append(f"high {_text(old.high)}")
+        dropped.append(f"high {_json_text(old.high)}")
     if new.step is not None:
         aligned = _on_lattice(old.low, new.low, new.step)
         if old.low == old.high:
             if not dropped and not aligned:
-                dropped.append(_text(old.low))
+                dropped.append(_json_text(old.low))
         elif old.step is None:
             dropped.append("its continuous values")
         elif not aligned or not _on_lattice(old.step, 0, new.step):
-            dropped.append(f"step {_text(old.step)} lattice")
+            dropped.append(f"step {_json_text(old.step)} lattice")
     if dropped:
         return _GrowthVerdict(dropped=tuple(dropped))
-    step = "" if old.step == new.step else f" step {_text(old.step)} -> {_text(new.step)}"
+    step = "" if old.step == new.step else f" step {_json_text(old.step)} -> {_json_text(new.step)}"
     return _GrowthVerdict(
         gained=(
-            f"{_text(old.low)}..{_text(old.high)} -> {_text(new.low)}..{_text(new.high)}{step}",
+            f"{_json_text(old.low)}..{_json_text(old.high)} -> {_json_text(new.low)}..{_json_text(new.high)}{step}",
         )
     )
 
@@ -200,9 +164,6 @@ def _search_space_growth(
 def describe_gains(gained: Mapping[str, Sequence[str]], *, sampler: Sampler) -> str:
     """Name the values a grown search space adds, key by key, the same way on every surface.
 
-    A grid's added values read ``+value``; the other samplers gain a widened range, which
-    already reads ``old -> new``.
-
     :param Mapping[str, Sequence[str]] gained: Added values or widened ranges, by key.
     :param Sampler sampler: The sampler the growth was judged under.
     :return str: Such as ``lr +0.003, +0.01``, or ``wd 0..0.1 -> 0..0.3`` for a range.
@@ -214,15 +175,12 @@ def describe_gains(gained: Mapping[str, Sequence[str]], *, sampler: Sampler) -> 
 
 
 def recorded_growth(record: PhaseIdentityRecord) -> tuple[tuple[int, str], ...]:
-    """Name each growth a study's identity records, as the draw position it took effect at.
-
-    Each recorded search space after the first gained values over the one before it, judged under
-    the sampler the study recorded, so the text reads the same whatever the config says now.
+    """Name each growth a study's identity records, judged under its recorded sampler.
 
     :param PhaseIdentityRecord record: The study's identity record.
     :raises pydantic.ValidationError: The record holds an invalid sampler or search parameter.
     :return tuple[tuple[int, str], ...]: ``(first_position, gains)`` per growth, such as
-        ``(12, "lr +0.003, +0.01")``; a range reads ``wd 0..0.1 -> 0..0.3``.
+        ``(12, "lr +0.003, +0.01")``.
     """
     phase = record["payload"].get("phase")
     raw_sampler = phase.get("sampler") if isinstance(phase, dict) else None

@@ -10,8 +10,9 @@ import shutil
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from stat import S_ISREG
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Any, NoReturn, TypeGuard
+from typing import TYPE_CHECKING, NoReturn, TypeGuard
 
 import optuna
 
@@ -21,13 +22,12 @@ from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
 from phasesweep.engine.paths import _attempt_dir, _phase_dir
-from phasesweep.engine.repeats import evidence_members, repeat_axis
+from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     TRAINER_INPUT_ATTR,
-    TRAINER_INPUT_SCHEMA_VERSION,
     TRIAL_DIR_ATTR,
     Winner,
     _required_trial_dir,
@@ -44,19 +44,15 @@ from phasesweep.errors import (
     OTHER_FORMAT_STEP,
     OperatorAction,
     as_sentence,
-    format_mismatch,
     short_digest,
 )
 from phasesweep.evidence.baseline import read_evidence_baseline
 from phasesweep.evidence.evaluation import (
-    EVIDENCE_PROVENANCE_SCHEMA_VERSION,
     TrialPathError,
-    attempt_file,
     extractor_config_fingerprint,
-    json_float,
     resolve_evidence_file,
+    retained_evidence_digests,
     retained_evidence_dir,
-    retained_evidence_file,
     trial_file,
 )
 from phasesweep.evidence.mlflow import compile_query as compile_mlflow_query
@@ -64,16 +60,23 @@ from phasesweep.evidence.models import (
     EXTRACTOR_KINDS,
     JsonExtractor,
     WandbExtractor,
-    _validate_trial_file_path,
     _WandbSummarySource,
     is_captured_stream,
+    validate_trial_path,
 )
+from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION, TRAINER_INPUT_SCHEMA_VERSION
 from phasesweep.runtime.commands import TRAINER_INPUT_FILENAMES
 from phasesweep.runtime.files import (
     file_sha256,
     fsync_directory,
 )
-from phasesweep.runtime.json import finite_nonnegative
+from phasesweep.runtime.json import (
+    JsonObject,
+    RecordFormatError,
+    finite_nonnegative,
+    float_or_none,
+    versioned_object,
+)
 from phasesweep.runtime.process import (
     read_attempt_lifecycle,
 )
@@ -85,15 +88,8 @@ if TYPE_CHECKING:
 report = logging.getLogger(REPORT_LOGGER)
 
 
-# Audit artifacts every launched attempt writes into its own trial directory
-# before the trainer starts, so their absence is proof the directory is no
-# longer the one that attempt produced.
 def _selection_candidate_identity(trial: optuna.trial.FrozenTrial) -> tuple[str, str] | None:
-    """Return execution identity for COMPLETE, finite trials with nonempty ids.
-
-    Selection additionally applies the current metric and constraint bounds. Evidence
-    preflight excludes that mutable filter, preserving evidence for trials that may become
-    eligible after a bounds edit. Ineligible trials cannot affect winner selection.
+    """Return the attempt identity of a COMPLETE trial with a finite value, ignoring bounds.
 
     :param optuna.trial.FrozenTrial trial: Persisted trial to classify.
     :return tuple[str, str] | None: ``(generation_id, attempt_id)`` for a
@@ -112,11 +108,11 @@ def _selection_candidate_identity(trial: optuna.trial.FrozenTrial) -> tuple[str,
     return generation_id, attempt_id
 
 
-def _trial_objective_provenance(trial: optuna.trial.FrozenTrial) -> dict[str, Any]:
+def _trial_objective_provenance(trial: optuna.trial.FrozenTrial) -> JsonObject:
     """Decode a trial's frozen objective-evidence provenance record.
 
     :param optuna.trial.FrozenTrial trial: Trial whose provenance attr is read.
-    :return dict[str, Any]: The parsed record.
+    :return JsonObject: The parsed record.
     :raises TrialEvidenceMissingError: The record is absent, corrupt, or has an
         unsupported shape.
     """
@@ -125,16 +121,10 @@ def _trial_objective_provenance(trial: optuna.trial.FrozenTrial) -> dict[str, An
             f"Trial {trial.number} has no {OBJECTIVE_PROVENANCE_ATTR!r} evidence."
         )
     raw = trial.user_attrs[OBJECTIVE_PROVENANCE_ATTR]
-    if not isinstance(raw, str) or not raw:
-        raise TrialEvidenceMissingError(
-            f"Trial {trial.number} has malformed {OBJECTIVE_PROVENANCE_ATTR!r} evidence."
-        )
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise TrialEvidenceMissingError(
-            f"Trial {trial.number} has corrupt {OBJECTIVE_PROVENANCE_ATTR!r} JSON evidence."
-        ) from exc
+        parsed = json.loads(raw) if isinstance(raw, str) else None
+    except json.JSONDecodeError:
+        parsed = None
     if not isinstance(parsed, dict):
         raise TrialEvidenceMissingError(
             f"Trial {trial.number} has malformed {OBJECTIVE_PROVENANCE_ATTR!r} evidence."
@@ -159,7 +149,7 @@ def _file_evidence_fields(source: Mapping[str, object]) -> tuple[str, str, int]:
         or size < 0
     ):
         raise ValueError("missing file source path, size, or digest")
-    return _validate_trial_file_path(path), digest, size
+    return validate_trial_path(path), digest, size
 
 
 @dataclass(frozen=True)
@@ -189,9 +179,13 @@ def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, set[_Shar
                 provenance = _trial_objective_provenance(trial)
             except (TrialEvidenceMissingError, ValueError):
                 continue
-            sources = list(provenance.get("local_constraint_files", ()))
-            if provenance["source"]["kind"] == "file":
-                sources.append(provenance["source"])
+            files = provenance.get("local_constraint_files", [])
+            objective = provenance["source"]
+            # _trial_objective_provenance validated both shapes.
+            assert isinstance(files, list) and isinstance(objective, dict)
+            sources = [item for item in files if isinstance(item, dict)]
+            if objective["kind"] == "file":
+                sources.append(objective)
             for source in sources:
                 path, digest, size = _file_evidence_fields(source)
                 if not is_captured_stream(path):
@@ -203,10 +197,7 @@ def _shared_measurements(studies: Sequence[optuna.Study]) -> dict[str, set[_Shar
 def _preserve_shared_measurements(
     trial_dir: Path, measurements: Collection[_SharedMeasurement]
 ) -> None:
-    """Retain exact measured files before a later trainer writes in their directory.
-
-    A successful rename publishes only complete, digest-matching bytes. A file already changed
-    in the trainer directory cannot be saved as this attempt's evidence.
+    """Copy measured files that still match their digest into their attempts' retained evidence.
 
     :param Path trial_dir: Directory the trainer will reuse.
     :param Collection[_SharedMeasurement] measurements: Measurements at risk from writes here.
@@ -214,14 +205,16 @@ def _preserve_shared_measurements(
     """
     for measurement in measurements:
         attempt_dir = _attempt_dir(trial_dir.parent, measurement.attempt_id)
-        if (
-            retained_evidence_file(attempt_dir, measurement.path, digest=measurement.digest)
-            is not None
-        ):
-            continue
+        if measurement.digest in retained_evidence_digests(attempt_dir, measurement.path):
+            retained = retained_evidence_dir(attempt_dir, measurement.path) / measurement.digest
+            if file_sha256(retained) == measurement.digest:
+                continue
+            # A damaged copy is rebuilt below while the original still holds the measured
+            # bytes; with neither, no reader can use the measurement and nothing is lost.
         try:
             original = trial_file(trial_dir, attempt_dir, measurement.path)
-            if original.stat().st_size != measurement.size:
+            info = original.stat()
+            if not S_ISREG(info.st_mode) or info.st_size != measurement.size:
                 continue
             source = original.open("rb")
         except (FileNotFoundError, TrialPathError):
@@ -229,8 +222,10 @@ def _preserve_shared_measurements(
         staged = None
         with source:
             directory = retained_evidence_dir(attempt_dir, measurement.path)
-            destination = attempt_file(
-                attempt_dir, (directory / measurement.digest).relative_to(attempt_dir)
+            destination = trial_file(
+                attempt_dir,
+                attempt_dir,
+                (directory / measurement.digest).relative_to(attempt_dir),
             )
             directory.mkdir(parents=True, exist_ok=True)
             prefix = f".capture-{measurement.digest}-"
@@ -253,10 +248,10 @@ def _preserve_shared_measurements(
                     staged.unlink(missing_ok=True)
 
 
-def _validate_objective_provenance(provenance: Mapping[str, Any], *, subject: str) -> None:
+def _validate_objective_provenance(provenance: Mapping[str, object], *, subject: str) -> None:
     """Require a present objective record to retain its source binding.
 
-    :param Mapping[str, Any] provenance: Parsed trial or winner provenance.
+    :param Mapping[str, object] provenance: Parsed trial or winner provenance.
     :param str subject: Trial or winner label for the diagnostic.
     :raises TrialEvidenceMissingError: The record is incomplete or malformed.
     """
@@ -270,16 +265,21 @@ def _validate_objective_provenance(provenance: Mapping[str, Any], *, subject: st
             f"{subject} has malformed {OBJECTIVE_PROVENANCE_ATTR!r} evidence ({reason})."
         )
 
-    if provenance.get("schema_version") != EVIDENCE_PROVENANCE_SCHEMA_VERSION:
-        found = format_mismatch(
-            provenance.get("schema_version"), EVIDENCE_PROVENANCE_SCHEMA_VERSION
+    try:
+        versioned_object(
+            provenance,
+            record=f"{subject} has {OBJECTIVE_PROVENANCE_ATTR!r} evidence that",
+            version=EVIDENCE_PROVENANCE_SCHEMA_VERSION,
         )
+    except RecordFormatError as exc:
         raise TrialEvidenceMissingError(
-            f"{subject} has {OBJECTIVE_PROVENANCE_ATTR!r} evidence that {found}.",
+            f"{exc}.",
             action=OperatorAction.FRESH_NAMESPACE,
             # The evidence is a trial attribute, so it stays in an explicit ledger.
             remediation=OTHER_FORMAT_STEP,
-        )
+        ) from exc
+    except ValueError as exc:
+        fail(str(exc))
     extractor = provenance.get("extractor")
     if not isinstance(extractor, Mapping):
         fail("missing extractor identity")
@@ -332,15 +332,8 @@ def _validate_objective_provenance(provenance: Mapping[str, Any], *, subject: st
         ):
             fail("invalid remote summary subset")
         for key, value in values.items():
-            try:
-                valid = (
-                    isinstance(key, str)
-                    and bool(key)
-                    and math.isfinite(json_float(value, label=key))
-                )
-            except ValueError:
-                valid = False
-            if not valid:
+            number = float_or_none(value)
+            if not isinstance(key, str) or not key or number is None or not math.isfinite(number):
                 fail("invalid remote numeric evidence")
     if kind == "mlflow":
         if (
@@ -390,13 +383,13 @@ def _validate_objective_provenance(provenance: Mapping[str, Any], *, subject: st
             fail("envelope objective has no evaluation-axis position")
 
 
-def _valid_progress_record(record: object, *, nullable: bool) -> TypeGuard[Mapping[str, Any]]:
+def _valid_progress_record(record: object, *, nullable: bool) -> TypeGuard[Mapping[str, object]]:
     """Check a recorded evaluation-axis position: ``{axis, value}``.
 
     :param object record: Parsed ``source.evaluation.progress`` record.
     :param bool nullable: Whether ``value`` may be ``None``, meaning the
         source could not say where the objective was measured.
-    :return TypeGuard[Mapping[str, Any]]: Whether the record names an axis
+    :return TypeGuard[Mapping[str, object]]: Whether the record names an axis
         and a valid position.
     """
     if not isinstance(record, Mapping) or set(record) != {"axis", "value"}:
@@ -411,24 +404,18 @@ def _valid_progress_record(record: object, *, nullable: bool) -> TypeGuard[Mappi
 def _verify_objective_source_evidence(
     trial_dir: Path,
     attempt_dir: Path,
-    provenance: Mapping[str, Any] | None,
+    provenance: Mapping[str, object] | None,
     *,
     subject: str,
     verify_digest: bool,
 ) -> None:
-    """Verify the retained local source or the frozen remote capture.
+    """Verify an objective's recorded source file, or validate its remote capture offline.
 
-    Local records name a file found where extraction read it, through
-    :func:`phasesweep.evidence.evaluation.resolve_evidence_file`. Remote records are validated
-    without contacting the service again.
-
-    :param Path trial_dir: Structurally translated directory for the trial.
-    :param Path attempt_dir: The producing attempt's directory, holding its captured streams.
-    :param Mapping[str, Any] | None provenance: Parsed objective provenance.
-    :param str subject: Caller-built label naming the study, phase, and trial.
-    :param bool verify_digest: Also re-hash the source and compare it against
-        the recorded ``sha256``. Reserved for the winner (see
-        :func:`_verify_winner_evidence`).
+    :param Path trial_dir: The trial directory.
+    :param Path attempt_dir: The producing attempt's directory.
+    :param Mapping[str, object] | None provenance: Parsed objective provenance.
+    :param str subject: Trial label for a refusal.
+    :param bool verify_digest: Also hash the source file.
     :raises TrialEvidenceMissingError: The record is absent or malformed, or
         its file source is missing, unreadable, outside the attempt, or no longer the
         recorded bytes.
@@ -441,79 +428,102 @@ def _verify_objective_source_evidence(
     if source["kind"] in {"wandb", "mlflow"}:
         return
     # _validate_objective_provenance refused any path but a trial-relative one.
-    raw_path = str(source["path"])
+    path = str(source["path"])
+    _verify_recorded_file(
+        trial_dir,
+        attempt_dir,
+        path,
+        subject=subject,
+        what=f"its objective evidence in {path!r}",
+        size=int(source["size_bytes"]),
+        digest=str(source["sha256"]),
+        verify_digest=verify_digest,
+    )
+
+
+def _verify_recorded_file(
+    trial_dir: Path,
+    attempt_dir: Path,
+    relative: str,
+    *,
+    subject: str,
+    what: str,
+    size: int,
+    digest: str,
+    verify_digest: bool,
+) -> None:
+    """Refuse a recorded file that is gone, outside its directory, or no longer as recorded.
+
+    :param Path trial_dir: The trial directory.
+    :param Path attempt_dir: The producing attempt's directory.
+    :param str relative: The file's configured path.
+    :param str subject: Trial label for a refusal.
+    :param str what: What the record names, for a refusal.
+    :param int size: Recorded size in bytes.
+    :param str digest: Recorded SHA-256, which also selects a retained copy.
+    :param bool verify_digest: Also hash the file and compare it with ``digest``.
+    :raises TrialEvidenceMissingError: The file is missing, not regular, unreadable,
+        outside its directory, or of another size or digest.
+    """
     try:
-        source_path, _ = resolve_evidence_file(
-            trial_dir, attempt_dir, raw_path, digest=str(source["sha256"])
-        )
+        path, _ = resolve_evidence_file(trial_dir, attempt_dir, relative, digest=digest)
     except TrialPathError as exc:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded its objective evidence in {raw_path!r}, but {exc}"
-        ) from exc
+        raise TrialEvidenceMissingError(f"{subject} recorded {what}, but {exc}") from exc
     try:
-        stat_result = source_path.stat()
+        info = path.stat()
+        if not S_ISREG(info.st_mode):
+            raise TrialEvidenceMissingError(
+                f"{subject} recorded {what}, but {str(path)!r} is not a regular file."
+            )
+        if info.st_size != size:
+            raise TrialEvidenceMissingError(
+                f"{subject} recorded {what} as {size} bytes, but that file is now "
+                f"{info.st_size} bytes at {str(path)!r}."
+            )
+        actual_digest = file_sha256(path) if verify_digest else digest
     except OSError as exc:
         raise TrialEvidenceMissingError(
-            f"{subject} recorded its objective evidence in {raw_path!r}, which is missing or "
-            f"unreadable at {str(source_path)!r}."
+            f"{subject} recorded {what}, which is missing or unreadable at {str(path)!r}."
         ) from exc
-    recorded_size = int(source["size_bytes"])
-    if stat_result.st_size != recorded_size:
+    if actual_digest != digest:
         raise TrialEvidenceMissingError(
-            f"{subject} recorded its objective evidence in {raw_path!r} as "
-            f"{recorded_size} bytes, but that file is now {stat_result.st_size} bytes at "
-            f"{str(source_path)!r}."
-        )
-    if not verify_digest:
-        return
-    recorded_digest = str(source["sha256"])
-    try:
-        actual_digest = file_sha256(source_path)
-    except OSError as exc:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded its objective evidence in {raw_path!r}, which could not be "
-            f"read back for verification at {str(source_path)!r}."
-        ) from exc
-    if actual_digest != recorded_digest:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded its objective evidence in {raw_path!r} with sha256 "
-            f"{short_digest(recorded_digest)}, but that file now hashes to "
-            f"{short_digest(actual_digest)} at {str(source_path)!r}: its bytes have changed."
+            f"{subject} recorded {what} with sha256 {short_digest(digest)}, but that file now "
+            f"hashes to {short_digest(actual_digest)} at {str(path)!r}: its bytes have changed."
         )
 
 
 def _verify_trainer_input_evidence(
     trial_dir: Path,
-    record: Any,
+    attempt_dir: Path,
+    record: object,
     *,
     subject: str,
 ) -> None:
-    """Verify the generated input recorded by a trial, independently of current config.
+    """Verify the generated input a trial recorded, independently of the current config.
 
-    Require the versioned format/filename pair to identify a trial-relative file that
-    resolves inside the attempt directory.
-
-    :param Path trial_dir: Structurally translated trial evidence directory.
-    :param Any record: Raw ``TRAINER_INPUT_ATTR`` Optuna user attribute.
-    :param str subject: Caller-built trial label for diagnostics.
-    :raises TrialEvidenceMissingError: The record is absent or malformed, or
-        its exact file bytes are missing, outside the attempt, or changed.
+    :param Path trial_dir: The trial directory.
+    :param Path attempt_dir: The producing attempt's directory.
+    :param object record: Raw ``TRAINER_INPUT_ATTR`` Optuna user attribute.
+    :param str subject: Trial label for a refusal.
+    :raises TrialEvidenceMissingError: The record is absent or malformed, or the file is
+        missing, outside the trial, or changed.
     """
-    if not isinstance(record, Mapping):
-        raise TrialEvidenceMissingError(
-            f"{subject} has no valid {TRAINER_INPUT_ATTR!r} record, so its historical "
-            f"trainer input cannot be verified."
+    try:
+        record = versioned_object(
+            record,
+            record=f"its {TRAINER_INPUT_ATTR!r} record",
+            version=TRAINER_INPUT_SCHEMA_VERSION,
         )
+    except ValueError as exc:
+        raise TrialEvidenceMissingError(
+            f"{subject} cannot verify its historical trainer input: {exc}."
+        ) from exc
     input_format = record.get("format")
     filename = record.get("filename")
     expected_filename = (
         TRAINER_INPUT_FILENAMES.get(input_format) if isinstance(input_format, str) else None
     )
-    if (
-        record.get("schema_version") != TRAINER_INPUT_SCHEMA_VERSION
-        or expected_filename is None
-        or filename != expected_filename
-    ):
+    if expected_filename is None or filename != expected_filename:
         raise TrialEvidenceMissingError(
             f"{subject} has a malformed or unsupported {TRAINER_INPUT_ATTR!r} record "
             f"{dict(record)!r}, so its historical trainer input cannot be located safely."
@@ -530,42 +540,16 @@ def _verify_trainer_input_evidence(
             f"{subject} has an invalid size or content identity in its "
             f"{TRAINER_INPUT_ATTR!r} record."
         )
-
-    try:
-        input_path = attempt_file(trial_dir, filename)
-    except TrialPathError as exc:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded trainer input {filename!r}, but {exc}"
-        ) from exc
-    if not input_path.is_file():
-        raise TrialEvidenceMissingError(
-            f"{subject} is missing its recorded trainer input {filename!r} under "
-            f"{str(trial_dir)!r}."
-        )
-    try:
-        actual_size = input_path.stat().st_size
-    except OSError as exc:
-        raise TrialEvidenceMissingError(
-            f"{subject} cannot read its recorded trainer input {filename!r} at {str(input_path)!r}."
-        ) from exc
-    if actual_size != recorded_size:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded trainer input {filename!r} as {recorded_size} bytes, but "
-            f"that file is now {actual_size} bytes at {str(input_path)!r}."
-        )
-    try:
-        actual_digest = file_sha256(input_path)
-    except OSError as exc:
-        raise TrialEvidenceMissingError(
-            f"{subject} cannot content-verify its recorded trainer input {filename!r} at "
-            f"{str(input_path)!r}."
-        ) from exc
-    if actual_digest != recorded_digest:
-        raise TrialEvidenceMissingError(
-            f"{subject} recorded trainer input {filename!r} with sha256 "
-            f"{short_digest(recorded_digest)}, but that file now hashes to "
-            f"{short_digest(actual_digest)} at {str(input_path)!r}: its bytes have changed."
-        )
+    _verify_recorded_file(
+        trial_dir,
+        attempt_dir,
+        filename,
+        subject=subject,
+        what=f"trainer input {filename!r}",
+        size=recorded_size,
+        digest=recorded_digest,
+        verify_digest=True,
+    )
 
 
 class _EvidenceVerification:
@@ -629,31 +613,27 @@ def _verify_trial_evidence_dir(
     subject: str,
     generation_id: str,
     attempt_id: str,
-    provenance: Mapping[str, Any] | None,
-    trainer_input: Any,
+    provenance: Mapping[str, object] | None,
+    trainer_input: object,
     verify_objective_digest: bool,
     verification: _EvidenceVerification,
     metric_value: float,
-    constraints: Mapping[str, Any],
+    constraints: Mapping[str, object],
 ) -> None:
-    """Require a trial's translated directories and its recorded artifacts.
+    """Require a trial's directories, recorded artifacts and evidence to match its record.
 
-    The trainer input and objective source live in the trial directory; the lifecycle
-    record and audit artifacts in the attempt's directory beside it. MLflow metadata
-    stays in the producing generation's tracking directory. A lifecycle record must
-    belong to the attempt. Its state is not constrained: writing
-    ``exited`` is best-effort, so completed trials may retain ``launching``.
+    A lifecycle record's state is not checked: completed trials may still read ``launching``.
 
     :param Path trial_dir: Translated trial directory the attempt ran in.
     :param str subject: Caller-built label naming the study, phase, and trial.
     :param str generation_id: Producing generation that owns the attempt.
     :param str attempt_id: Attempt identity the lifecycle record must belong to.
-    :param Mapping[str, Any] | None provenance: Parsed objective provenance.
-    :param Any trainer_input: Versioned historical generated-input record.
+    :param Mapping[str, object] | None provenance: Parsed objective provenance.
+    :param object trainer_input: Versioned historical generated-input record.
     :param bool verify_objective_digest: Re-hash the objective source as well.
     :param _EvidenceVerification verification: Phase evidence bindings.
     :param float metric_value: Selected scalar recorded by the study or winner.
-    :param Mapping[str, Any] constraints: Saved constraint measurements.
+    :param Mapping[str, object] constraints: Saved constraint measurements.
     :raises TrialEvidenceMissingError: The directory, an audit artifact, the
         generated trainer input, or recorded objective source is missing,
         foreign, or altered.
@@ -683,7 +663,7 @@ def _verify_trial_evidence_dir(
             raise TrialEvidenceMissingError(
                 f"{subject} is missing its {filename!r} audit artifact under {str(directory)!r}."
             )
-    _verify_trainer_input_evidence(trial_dir, trainer_input, subject=subject)
+    _verify_trainer_input_evidence(trial_dir, attempt_dir, trainer_input, subject=subject)
     _verify_objective_source_evidence(
         trial_dir,
         attempt_dir,
@@ -693,6 +673,12 @@ def _verify_trial_evidence_dir(
     )
     assert provenance is not None
     recorded_extractor = provenance["extractor"]
+    source = provenance["source"]
+    capture = provenance.get("remote_capture")
+    # The two verifications above refused every other shape of these records.
+    assert isinstance(trainer_input, Mapping)
+    assert isinstance(recorded_extractor, Mapping) and isinstance(source, Mapping)
+    assert capture is None or isinstance(capture, Mapping)
     if recorded_extractor["kind"] != verification.extractor.type or recorded_extractor[
         "config_sha256"
     ] != extractor_config_fingerprint(verification.extractor):
@@ -701,7 +687,6 @@ def _verify_trial_evidence_dir(
             action=OperatorAction.FRESH_NAMESPACE,
             remediation=NEW_STUDY_STEP,
         )
-    capture = provenance.get("remote_capture")
     # A capture's identity is the attempt's own run, also when an earlier run supplied it.
     if capture is not None and capture.get("kind") == "wandb" and capture["run_id"] != attempt_id:
         raise TrialEvidenceMissingError(f"{subject} W&B capture belongs to another attempt.")
@@ -734,7 +719,9 @@ def _verify_trial_evidence_dir(
     elif verification.mlflow_query is not None:
         from phasesweep.evidence.mlflow import observation_id
         from phasesweep.evidence.models import MlflowExtractor
+        from phasesweep.tracking.records import validate_binding
         from phasesweep.tracking.session import (
+            BINDING_FILE,
             attempt_tracking_dir,
             read_attempt_binding,
             read_binding,
@@ -742,12 +729,27 @@ def _verify_trial_evidence_dir(
 
         tracking_dir = attempt_tracking_dir(trial_dir.parent.parent, generation_id, attempt_id)
         try:
-            binding = read_attempt_binding(
-                tracking_dir,
-                generation_id=generation_id,
-                attempt_id=attempt_id,
-                overrides_sha256=trainer_input["sha256"],
-            )
+            if (tracking_dir / BINDING_FILE).is_file():
+                binding = read_attempt_binding(
+                    tracking_dir,
+                    generation_id=generation_id,
+                    attempt_id=attempt_id,
+                    overrides_sha256=trainer_input["sha256"],
+                )
+            else:
+                # A trainer-owned rerun that bound no run is scored from one of its trial's
+                # earlier runs, which must still be the one that attempt bound.
+                if not isinstance(capture, Mapping):
+                    raise ValueError("it bound no run and has no MLflow capture")
+                binding = validate_binding(capture["binding"])
+                standing_in = attempt_tracking_dir(
+                    trial_dir.parent.parent, binding["generation_id"], binding["attempt_id"]
+                )
+                if (
+                    binding["overrides_sha256"] != trainer_input["sha256"]
+                    or read_binding(standing_in) != binding
+                ):
+                    raise ValueError("the earlier run it was scored from is not its trial's")
             if (
                 capture is None
                 or capture.get("kind") != "mlflow"
@@ -779,8 +781,8 @@ def _verify_trial_evidence_dir(
             identity = observation_id(spec)
             if (
                 capture["observations"][identity]["value"] != metric_value
-                or provenance["source"].get("selection") != identity
-                or provenance["source"].get("metric_key") != spec.metric_key
+                or source.get("selection") != identity
+                or source.get("metric_key") != spec.metric_key
             ):
                 raise ValueError("objective selection differs")
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -789,20 +791,18 @@ def _verify_trial_evidence_dir(
             ) from exc
     elif capture is not None:
         raise TrialEvidenceMissingError(f"{subject} has undeclared remote evidence.")
-    if isinstance(verification.extractor, WandbExtractor):
-        source = provenance["source"]
-        if (
-            capture is None
-            or source.get("metric_key") != verification.extractor.metric_key
-            or source["evaluation"]["progress"]["axis"] != verification.extractor.evaluation_axis
-            or capture["values"].get(verification.extractor.metric_key) != metric_value
-        ):
-            raise TrialEvidenceMissingError(
-                f"{subject} W&B evidence disagrees with its configured source or selected scalar."
-            )
+    if isinstance(verification.extractor, WandbExtractor) and (
+        capture is None
+        or source.get("metric_key") != verification.extractor.metric_key
+        or source["evaluation"]["progress"]["axis"] != verification.extractor.evaluation_axis
+        or capture["values"].get(verification.extractor.metric_key) != metric_value
+    ):
+        raise TrialEvidenceMissingError(
+            f"{subject} W&B evidence disagrees with its configured source or selected scalar."
+        )
     if isinstance(verification.extractor, JsonExtractor) and (
-        provenance["source"].get("path") != verification.extractor.path
-        or provenance["source"].get("key") != verification.extractor.key
+        source.get("path") != verification.extractor.path
+        or source.get("key") != verification.extractor.key
     ):
         raise TrialEvidenceMissingError(
             f"{subject} JSON evidence disagrees with its configured path/key."
@@ -830,14 +830,8 @@ def _selection_evidence(
 ) -> tuple[int, ...]:
     """Verify the evidence of every trial that could win a phase's selection.
 
-    Check selection eligibility through :func:`_selection_candidate_identity`. A candidate
-    whose whole trial directory is gone, by the rule a rerun uses to open a fresh one
-    (:func:`phasesweep.engine.trial_dirs._unavailable_trial_directory`), keeps its recorded
-    value and its place in the ranking: that value was verified when it was measured, and
-    deleting a finished trial's directory is how an operator frees disk. Only the trial the
-    ranking selects needs its directory, because a published winner names it and selection
-    digest-verifies it (:func:`_verify_winner_evidence`). Every other candidate's generated
-    input is content-verified and its objective source's existence and recorded size checked.
+    A candidate whose directory is gone keeps its recorded value and rank; only the trial
+    the ranking selects must still have its directory.
 
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Phase phase: The phase the study belongs to.
@@ -899,60 +893,35 @@ def _selection_evidence(
             subject=subject,
             verify_digest=False,
         )
-    if pruned:
-        _refuse_a_pruned_winner(experiment, phase, study, pruned)
-    return tuple(sorted(pruned))
-
-
-def _refuse_a_pruned_winner(
-    experiment: Experiment, phase: Phase, study: optuna.Study, pruned: Mapping[int, Path]
-) -> None:
-    """Refuse a phase whose ranking selects a trial whose directory is gone.
-
-    No mechanism measures one finished trial again, so the remedy is the directory itself, or
-    a renamed phase, whose new study trains every trial again while a child whose inherited
-    values it selects again keeps its own study.
-
-    :param Experiment experiment: Parsed experiment whose goal and bounds rank the trials.
-    :param Phase phase: The phase the study belongs to.
-    :param optuna.Study study: The phase study a run would select from.
-    :param Mapping[int, Path] pruned: Each candidate whose directory is gone, by trial number.
-    :raises TrialEvidenceMissingError: The selected trial, or a member of its group, is pruned.
-    """
+    if not pruned:
+        return ()
     from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
 
+    # Only the trial the ranking selects needs its directory.
     try:
-        selected = select_winner(
-            study,
-            experiment,
-            phase_name=phase.name,
-            repeats=repeat_axis(phase),
-            emit_advisories=False,
-        )
+        selected = select_winner(study, experiment, phase_name=phase.name, emit_advisories=False)
     except NoFeasibleTrialError:
-        return
+        return tuple(sorted(pruned))
     for member in evidence_members(selected):
-        trial_dir = pruned.get(member.trial_number)
-        if trial_dir is not None:
+        gone = pruned.get(member.trial_number)
+        if gone is not None:
             raise TrialEvidenceMissingError(
                 f"Study {study.study_name!r} phase {phase.name!r} would select trial "
-                f"{member.trial_number}, whose directory {str(trial_dir)!r} is gone; only a "
+                f"{member.trial_number}, whose directory {str(gone)!r} is gone; only a "
                 "winner needs its directory.",
                 remediation=(
-                    f"Restore {trial_dir}, or rename phase {phase.name!r} to retrain its trials "
+                    f"Restore {gone}, or rename phase {phase.name!r} to retrain its trials "
                     "in a new study (later phases keep theirs if it selects the same values)."
                 ),
             )
+    return tuple(sorted(pruned))
 
 
 def _validate_selection_evidence(
     experiment: Experiment,
     studies: Mapping[str, optuna.Study],
 ) -> None:
-    """Require on-disk evidence for the trials that could win, and note pruned ones.
-
-    Each phase's candidates are judged by :func:`_selection_evidence`. A phase with
-    candidates whose directory is gone logs one line naming them.
+    """Require on-disk evidence for the trials that could win, logging pruned ones per phase.
 
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Mapping[str, optuna.Study] studies: Phase studies a run would select from, keyed by
@@ -973,9 +942,6 @@ def _verify_winner_evidence(
     winner: SelectedTrial | Winner,
 ) -> None:
     """Digest-verify a selected or carried winner against each member's own evidence.
-
-    Carried winners use their recorded source phase without loading its study.
-    Scalar winners require only their source trial; repeat winners require every member.
 
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Phase phase: Phase whose winner is selected or carried into the publication.

@@ -21,8 +21,7 @@ from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
 from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.read import _trial_table, _winner_view, read_result
-from phasesweep.engine.repeats import repeat_axis
+from phasesweep.engine.read import _recorded_winner, _trial_table, read_result
 from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -182,7 +181,7 @@ def test_observe_failure_records_nothing_and_keeps_trial_complete(
     assert yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())[
         "observed"
     ] == {"mem": 3.0}
-    _, (published,) = read_result(experiment, phase_names=["p"])
+    _, (published,) = read_result(experiment)
     assert published is not None
     assert published.observed == {"mem": 3.0}
 
@@ -257,10 +256,10 @@ def test_winner_without_observations_publishes_an_empty_map(tmp_path: Path) -> N
         pytest.param(None, "observed must be a mapping", id="absent"),
         pytest.param([1.0], "observed must be a mapping", id="not-a-mapping"),
         pytest.param({"": 1.0}, "must be a nonempty string", id="blank-name"),
-        pytest.param({"peak": "7"}, "must be a number", id="not-a-number"),
-        pytest.param({"peak": True}, "must be a number", id="boolean"),
-        pytest.param({"peak": float("nan")}, "must be finite", id="not-finite"),
-        pytest.param({"peak": 10**400}, "must be finite", id="overflow"),
+        pytest.param({"peak": "7"}, "'peak' is not a finite number", id="not-a-number"),
+        pytest.param({"peak": True}, "'peak' is not a finite number", id="boolean"),
+        pytest.param({"peak": float("nan")}, "'peak' is not a finite number", id="not-finite"),
+        pytest.param({"peak": 10**400}, "'peak' is not a finite number", id="overflow"),
     ],
 )
 def test_manifest_rejects_a_malformed_observed_block(
@@ -287,20 +286,20 @@ def test_winner_view_projects_observed_values(tmp_path: Path) -> None:
     """The permissive reader carries observed values through and drops a malformed winner."""
     experiment, generation_id = golden_publication(tmp_path)
     winner = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
-    bare = _winner_view(winner, "p", persistent=True)
+    bare = _recorded_winner(winner, "p")
     assert bare is not None
     assert bare.observed == {}
 
     winner["observed"] = {"peak": 7.5}
-    reported = _winner_view(winner, "p", persistent=True)
+    reported = _recorded_winner(winner, "p")
     assert reported is not None
     assert reported.observed == {"peak": 7.5}
 
     for invalid in (float("inf"), 10**400):
         winner["observed"] = {"peak": invalid}
-        assert _winner_view(winner, "p", persistent=True) is None
+        assert _recorded_winner(winner, "p") is None
     del winner["observed"]
-    assert _winner_view(winner, "p", persistent=True) is None
+    assert _recorded_winner(winner, "p") is None
 
 
 def test_manifest_accepts_a_well_formed_observed_block(tmp_path: Path) -> None:
@@ -311,7 +310,7 @@ def test_manifest_accepts_a_well_formed_observed_block(tmp_path: Path) -> None:
     reseal_winner(experiment, generation_id, winner)
 
     assert _resolve_publication_pointer(experiment).state == "ok"
-    _, (view,) = read_result(experiment, phase_names=["p"])
+    _, (view,) = read_result(experiment)
     assert view is not None
     assert view.observed == {"peak": 7.5, "steps": 3.0}
 
@@ -354,6 +353,6 @@ def test_malformed_observed_value_names_the_trial_it_came_from(
     study.add_trials(trials)
 
     with pytest.raises(TrialEvidenceMissingError) as raised:
-        select_winner(study, experiment, phase_name="p", repeats=repeat_axis(experiment.phases[0]))
+        select_winner(study, experiment, phase_name="p")
 
     assert str(raised.value).startswith(f"{subject} has a malformed 'observed:' value")

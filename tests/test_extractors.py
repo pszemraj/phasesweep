@@ -13,8 +13,9 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
+from phasesweep.config.models import Phase
+from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.evaluation import (
-    EVIDENCE_PROVENANCE_SCHEMA_VERSION,
     DeadlineExceededError,
     EvidenceUnreadableError,
     ExtractorError,
@@ -35,7 +36,8 @@ from phasesweep.evidence.models import (
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
-from tests.conftest import make_trial_context
+from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
+from tests.conftest import make_experiment, make_trial_context
 from tests.tracking_helpers import ManualClock, attach_wandb_transport
 
 
@@ -56,16 +58,13 @@ def _wandb_poll(**kwargs):
 
 
 def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_path):
-    """A shared file, directory or digest from a later retry cannot pass an earlier gate."""
-    ctx = make_trial_context(tmp_path)
-    earlier = ctx.trial_dir / "earlier.txt"
-    earlier.write_bytes(b"checkpoint")
-    time.sleep(0.01)
-    with_later_contents = ctx.trial_dir / "checkpoints"
-    with_later_contents.mkdir()
-    file = with_later_contents / "new.pt"
-    file.write_bytes(b"checkpoint")
-    cutoff = (earlier.stat().st_ctime_ns + file.stat().st_ctime_ns) / 2e9
+    """A shared file, directory or digest a later retry changed cannot pass an earlier attempt's gate, judged against the stamps the retry's launch recorded, while an untouched one still passes."""
+    trial_dir, attempt_dir = tmp_path / "trial", tmp_path / "attempt"
+    (trial_dir / "checkpoints").mkdir(parents=True)
+    attempt_dir.mkdir()
+    (trial_dir / "earlier.txt").write_bytes(b"checkpoint")
+    (trial_dir / "checkpoints" / "old.pt").write_bytes(b"checkpoint")
+    ctx = replace(make_trial_context(tmp_path), trial_dir=trial_dir, attempt_dir=attempt_dir)
     gates = [
         RequiredFileGate(type="required_file", path="earlier.txt"),
         RequiredFileGate(type="required_file", path="checkpoints/new.pt"),
@@ -79,38 +78,49 @@ def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_pat
         ),
         ArtifactSizeGate(type="artifact_size", source="directory", path="checkpoints", min_bytes=1),
     ]
+    phase = Phase(name="p", n_trials=1, gpu_policy="none", gates=gates)
+    experiment = make_experiment(persistent=tmp_path, phases=[phase])
+    later = write_evidence_baseline(experiment, phase, trial_dir, attempt_dir, reused=True)
+    (trial_dir / "checkpoints" / "new.pt").write_bytes(b"checkpoint")
     assert all(gate.passed for gate in evaluate_gates(ctx, gates))
-    old, *new = evaluate_gates(replace(ctx, evidence_before=cutoff), gates)
+    old, *new = evaluate_gates(replace(ctx, next_launch=later), gates)
     assert old.passed
     assert all(not gate.passed and "another attempt reused" in gate.detail for gate in new), new
+    # A path the later launch's reading settings did not read has no stamp to attribute it by.
+    (trial_dir / "old.txt").write_bytes(b"checkpoint")
+    (unrecorded,) = evaluate_gates(
+        replace(ctx, next_launch=later), [RequiredFileGate(type="required_file", path="old.txt")]
+    )
+    assert not unrecorded.passed
+    assert "`old.txt` cannot be attributed" in unrecorded.detail
+    assert "reading settings that do not read it" in unrecorded.detail
+
+
+def test_json_required_refuses_booleans_and_names_the_accepted_types():
+    """A boolean never passes as a number, and the refusal names every accepted type."""
+    from phasesweep.runtime.json import json_list, json_map, json_required
+
+    assert json_required(None, str, type(None), label="finish") is None
+    assert json_required(3, int, float, label="timeout_at") == 3
+    with pytest.raises(ValueError, match=r"'finish' must be str or null, not int"):
+        json_required(1, str, type(None), label="finish")
+    with pytest.raises(ValueError, match=r"'timestamp' must be int, not bool"):
+        json_required(True, int, label="timestamp")
+    assert json_map({"a": 1, "b": 2.5}, int, float) == {"a": 1, "b": 2.5}
+    assert json_map({"a": True}, int, float) is None
+    assert json_list(["a", 1], str) is None
 
 
 def test_json_float_overflow_is_invalid_evidence(tmp_path):
-    from phasesweep.evidence.evaluation import json_float
+    from phasesweep.runtime.json import json_float
 
-    with pytest.raises(ValueError, match="finite scalar range"):
+    with pytest.raises(ValueError, match="not a number a float can hold"):
         json_float(10**400, label="objective")
     (tmp_path / "result.json").write_text(json.dumps({"x": 10**400}))
-    with pytest.raises(ExtractorError, match="finite scalar range"):
+    with pytest.raises(ExtractorError, match="not a number a float can hold"):
         run_extractor(
             make_trial_context(tmp_path), JsonExtractor(type="json", path="result.json", key="x")
         )
-
-
-@pytest.mark.parametrize("deadline", [None, 0.0])
-def test_unregistered_extractor_fails_before_deadline_or_provenance_changes(tmp_path, deadline):
-    class UnregisteredExtractor(JsonExtractor):
-        pass
-
-    provenance = {"retained": True}
-    with pytest.raises(ExtractorError, match="No extractor registered for UnregisteredExtractor"):
-        run_extractor(
-            make_trial_context(tmp_path),
-            UnregisteredExtractor(type="json", path="result.json", key="x"),
-            deadline=deadline,
-            provenance=provenance,
-        )
-    assert provenance == {"retained": True}
 
 
 @pytest.mark.parametrize("backend", ["wandb", "mlflow"])
@@ -229,7 +239,7 @@ def test_wandb_real_sdk_error_causes_are_preserved(tmp_path, monkeypatch, status
         )
         extractor = WandbExtractor(type="wandb", entity="e", project="p", metric_key="eval/loss")
         with pytest.raises(EvidenceUnreadableError, match=str(status)):
-            run_extractor(make_trial_context(tmp_path), extractor)
+            run_extractor(make_trial_context(tmp_path, wandb=extractor), extractor)
     else:
         assert _wandb_poll(required_keys=["eval/loss"])["values"] == {"eval/loss": 0.25}
         assert len(attempts) == 2
@@ -798,7 +808,7 @@ def test_wandb_worker_timeout_says_whether_the_run_answered(
     )
     deadline = time.monotonic() + _WORKER_POLL_BUDGET_SECONDS if phase else None
     with pytest.raises(ExtractorError) as refused:
-        run_extractor(make_trial_context(tmp_path), source, deadline=deadline)
+        run_extractor(make_trial_context(tmp_path, wandb=source), source, deadline=deadline)
     assert isinstance(refused.value, DeadlineExceededError) is phase
     assert isinstance(refused.value, EvidenceUnreadableError) is (
         answer == "connection" and not phase
@@ -836,7 +846,7 @@ def test_wandb_worker_polls_until_shortly_before_its_deadline(wandb_worker_sdk, 
         poll_seconds=0.2,
         timeout_seconds=10,
     )
-    assert run_extractor(make_trial_context(tmp_path), source) == 0.25
+    assert run_extractor(make_trial_context(tmp_path, wandb=source), source) == 0.25
 
 
 @pytest.mark.parametrize(
@@ -888,7 +898,6 @@ def test_a_definite_gate_failure_outranks_an_unreadable_one(tmp_path, monkeypatc
     from phasesweep.evidence.models import RequiredFileGate
     from phasesweep.evidence.wandb import WandbSetupError
     from phasesweep.runtime.process import ProcessResult
-    from tests.conftest import make_experiment
 
     def denied(**kwargs):
         raise WandbSetupError("attempt-test", "HTTPError (HTTP 401)")
@@ -907,7 +916,9 @@ def test_a_definite_gate_failure_outranks_an_unreadable_one(tmp_path, monkeypatc
         gates.append(RequiredFileGate(type="required_file", path="checkpoint.pt"))
     result = extract_trial_result(
         experiment=experiment,
-        executed=ExecutedTrial(make_trial_context(tmp_path), ProcessResult(0, False, -1, 1.0)),
+        executed=ExecutedTrial(
+            make_trial_context(tmp_path, wandb=gates[0]), ProcessResult(0, False, -1, 1.0)
+        ),
         gates=gates,
     )
     assert result.failure_reason is not None
@@ -922,7 +933,7 @@ def test_wandb_consumers_retry_uncached_failures(tmp_path, monkeypatch, failure_
     from phasesweep.errors import UnsafeProcessCleanupError
 
     extractor = WandbExtractor(type="wandb", entity="entity", project="project", metric_key="loss")
-    ctx = make_trial_context(tmp_path)
+    ctx = make_trial_context(tmp_path, wandb=extractor)
     failure = (
         DeadlineExceededError("capture deadline expired")
         if failure_kind == "deadline"
@@ -959,7 +970,7 @@ def test_wandb_consumers_retry_capture_cut_short_by_deadline(
     gate = WandbSummaryRequiredGate(
         type="wandb_summary_required", entity="entity", project="project", keys=["done"]
     )
-    ctx = make_trial_context(tmp_path)
+    ctx = make_trial_context(tmp_path, wandb=gate)
     clock = ManualClock()
     calls = 0
 
@@ -996,7 +1007,7 @@ def test_wandb_capture_stopped_by_the_source_timeout_is_an_ordinary_failure(
     gate = WandbSummaryRequiredGate(
         type="wandb_summary_required", entity="entity", project="project", keys=["done"]
     )
-    ctx = make_trial_context(tmp_path)
+    ctx = make_trial_context(tmp_path, wandb=gate)
     clock = ManualClock()
 
     def capture(**kwargs):
@@ -1028,14 +1039,10 @@ def test_wandb_gate_only_missing_key_fails_first_finished_capture(tmp_path, monk
         "phasesweep.evidence.evaluation.poll_wandb_summary",
         lambda attempt_dir, attempt_id, environment, **kwargs: _poll_wandb_summary(**kwargs),
     )
-    result = evaluate_gates(
-        make_trial_context(tmp_path),
-        [
-            WandbSummaryRequiredGate(
-                type="wandb_summary_required", entity="e", project="p", keys=["complete"]
-            )
-        ],
-    )[0]
+    gate = WandbSummaryRequiredGate(
+        type="wandb_summary_required", entity="e", project="p", keys=["complete"]
+    )
+    result = evaluate_gates(make_trial_context(tmp_path, wandb=gate), [gate])[0]
     assert not result.passed
     assert not result.deadline_exhausted
     assert len(calls) == 1
@@ -1146,6 +1153,7 @@ def test_wandb_worker_crash_preserves_private_stderr(wandb_worker_sdk, tmp_path)
     assert "worker-diagnostic-marker" not in str(exc_info.value)
 
 
+@pytest.mark.integration
 def test_wandb_missing_summary_key_reports_available_names_after_polling(
     wandb_worker_sdk, tmp_path
 ):
@@ -1173,7 +1181,7 @@ def test_wandb_missing_summary_key_reports_available_names_after_polling(
     )
 
     with pytest.raises(ExtractorError) as caught:
-        run_extractor(make_trial_context(tmp_path), extractor)
+        run_extractor(make_trial_context(tmp_path, wandb=extractor), extractor)
 
     message = str(caught.value)
     assert "eval_loss" in message
@@ -1207,7 +1215,7 @@ def test_wandb_finished_summary_can_gain_a_required_key(wandb_worker_sdk, tmp_pa
         timeout_seconds=_WORKER_POLL_BUDGET_SECONDS,
     )
 
-    assert run_extractor(make_trial_context(tmp_path), extractor) == 0.25
+    assert run_extractor(make_trial_context(tmp_path, wandb=extractor), extractor) == 0.25
 
 
 def _fake_wandb_clock(monkeypatch: pytest.MonkeyPatch) -> ManualClock:
@@ -1227,7 +1235,7 @@ def test_wandb_launch_failure_cannot_use_trainer_identity(tmp_path, monkeypatch,
     """Uncertain worker cleanup is never downgraded, even for the advisory position read."""
     from phasesweep.errors import UnsafeProcessCleanupError
     from phasesweep.evidence.wandb import locate_wandb_position, poll_wandb_summary
-    from phasesweep.runtime import process
+    from phasesweep.runtime import process, supervisor
 
     with (tmp_path / "trainer.log").open("w") as output:
         result = process.run_supervised(
@@ -1240,21 +1248,21 @@ def test_wandb_launch_failure_cannot_use_trainer_identity(tmp_path, monkeypatch,
             attempt_id="attempt",
         )
     assert result.cleanup_confirmed
-    original_abort = process._abort_launch
+    original_kill = process._kill_group
     aborted_groups: list[int] = []
 
     def fail_identity(path, identity):
         assert not path.exists()
         raise OSError("injected identity failure")
 
-    def uncertain_abort(proc, pgid):
-        assert original_abort(proc, pgid)
+    def uncertain_kill(proc, pgid=None):
+        assert original_kill(proc, pgid)
         assert isinstance(pgid, int)
         aborted_groups.append(pgid)
         return False
 
     monkeypatch.setattr(process, "_write_process_identity", fail_identity)
-    monkeypatch.setattr(process, "_abort_launch", uncertain_abort)
+    monkeypatch.setattr(process, "_kill_group", uncertain_kill)
     target = {
         "base_url": "https://example.test",
         "entity": "e",
@@ -1277,7 +1285,7 @@ def test_wandb_launch_failure_cannot_use_trainer_identity(tmp_path, monkeypatch,
     assert lifecycle.ended_by == "not_started"
     assert lifecycle.return_code is None
     assert aborted_groups
-    assert all(not process._process_group_alive(pgid) for pgid in aborted_groups)
+    assert all(not supervisor.group_alive(pgid) for pgid in aborted_groups)
 
 
 @pytest.mark.parametrize("stage", ["constructor", "lookup"])
@@ -1393,9 +1401,9 @@ def _assert_log_regex_provenance(
     [
         ("nope.json", "x", None, "not found"),
         ("result.json", "a.c", {"a": {"b": 1}}, "not found"),
-        ("result.json", "x", {"x": "abc"}, "not a JSON number"),
-        ("result.json", "x", {"x": "1.25"}, "not a JSON number"),
-        ("result.json", "x", {"x": True}, "not a JSON number"),
+        ("result.json", "x", {"x": "abc"}, r"\(str\) is not a number"),
+        ("result.json", "x", {"x": "1.25"}, r"\(str\) is not a number"),
+        ("result.json", "x", {"x": True}, r"\(bool\) is not a number"),
     ],
     ids=["missing_file", "missing_key", "non_numeric", "numeric_string", "boolean"],
 )
@@ -1895,7 +1903,7 @@ def test_wandb_missing_run_worker_names_target_and_init_overrides(
         poll_seconds=0.01,
         timeout_seconds=_WORKER_POLL_BUDGET_SECONDS,
     )
-    context = make_trial_context(tmp_path)
+    context = make_trial_context(tmp_path, wandb=source)
     with pytest.raises(ExtractorError) as refused:
         run_extractor(context, source)
     message = str(refused.value)

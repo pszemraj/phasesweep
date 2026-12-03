@@ -544,7 +544,7 @@ def test_reassert_leaves_a_sighup_ignored_at_first_ownership_alone(
     with caplog.at_level(logging.WARNING, logger="phasesweep"), signal_handler_scope():
         pass
     [warning] = caplog.records
-    assert "signal(s) SIGTERM were replaced" in warning.getMessage()
+    assert "for SIGTERM were replaced" in warning.getMessage()
     assert "SIGHUP" not in warning.getMessage()
     assert signal.getsignal(signal.SIGTERM) is runtime_shutdown._shutdown_handler
     assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
@@ -676,7 +676,6 @@ def test_public_run_experiment_enters_signal_handler_scope(
     assert installed["called"] is True
 
 
-@pytest.mark.integration
 def test_dry_run_does_not_enter_signal_handler_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -688,7 +687,6 @@ def test_dry_run_does_not_enter_signal_handler_scope(
     assert installed["called"] is False
 
 
-@pytest.mark.integration
 def test_defer_shutdown_signals_blocks_and_restores() -> None:
     """The context manager must add SIGTERM/SIGINT to the thread mask on entry
     and restore the original mask on exit."""
@@ -820,7 +818,6 @@ print("post-context", flush=True)
     assert proc.returncode == 128 + signal.SIGTERM
 
 
-@pytest.mark.integration
 def test_deferred_shutdown_services_at_outermost_window_exit() -> None:
     """A shutdown recorded mid-window fires only when the outermost window exits."""
     inner_exited = False
@@ -966,8 +963,8 @@ def test_the_handler_counts_registered_trainers_as_trials_and_names_workers(
     registered: dict[int, object] = {}
     for offset, label in enumerate(labels):
         guardian = SimpleNamespace(pid=4321 + offset)
-        pgid = runtime_shutdown._register(guardian, label=label, pgid=1234 + offset)
-        registered[pgid] = guardian
+        runtime_shutdown._register(guardian, label=label, pgid=1234 + offset)
+        registered[1234 + offset] = guardian
 
     with caplog.at_level(logging.INFO, logger=REPORT_LOGGER), pytest.raises(PhaseSweepShutdown):
         _shutdown_handler(signal.SIGINT, None)
@@ -1119,16 +1116,16 @@ def test_cleanup_takes_over_when_guardian_dies_in_final_confirmation(
     ]
     trainer = subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=True)
     guardian = subprocess.Popen(command, stdout=subprocess.PIPE, start_new_session=True)
-    real_probe = reaper._process_group_alive_with_members
+    real_probe = reaper._supervisor.group_alive
     killed_guardian = False
 
-    def probe(pgid: int, members: set[int] | None) -> bool:
+    def probe(pgid: int, members: list[int] | None = None) -> bool:
         nonlocal killed_guardian
         if pgid == trainer.pid and not killed_guardian:
             killed_guardian = True
             guardian.kill()
             deadline = time.monotonic() + 5
-            while reaper._process_group_alive(guardian.pid):
+            while real_probe(guardian.pid):
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
         return real_probe(pgid, members)
@@ -1137,7 +1134,7 @@ def test_cleanup_takes_over_when_guardian_dies_in_final_confirmation(
         for proc in (trainer, guardian):
             assert proc.stdout is not None and fd_ready(proc.stdout.fileno(), timeout=5)
             assert proc.stdout.readline() == b"ready\n"
-        monkeypatch.setattr(reaper, "_process_group_alive_with_members", probe)
+        monkeypatch.setattr(reaper._supervisor, "group_alive", probe)
         if guardian_wait_locked:
             guardian._waitpid_lock.acquire()
         try:
@@ -1149,7 +1146,7 @@ def test_cleanup_takes_over_when_guardian_dies_in_final_confirmation(
                 guardian._waitpid_lock.release()
         assert killed_guardian
         assert verdicts == {trainer.pid: True}
-        assert not real_probe(trainer.pid, None)
+        assert not real_probe(trainer.pid)
     finally:
         for proc in (trainer, guardian):
             if proc.poll() is None:

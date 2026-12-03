@@ -8,7 +8,7 @@ import logging
 import optuna
 import pytest
 
-from phasesweep.engine.repeats import RepeatAxis
+from phasesweep.config.search import Repeats, Sampler
 from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -31,6 +31,11 @@ def test_repeat_tie_warning_names_the_group_gap_and_pooled_threshold(
     Variances 0.005, 0.005 and 0.00005 pool to sd 0.0578792 on 3 df, a threshold of
     3.182446 * 0.0578792 = 0.184197 between two two-seed means.
     """
+    experiment = make_experiment(
+        n_trials=6,
+        repeats=Repeats(key="seed", values=[0, 1]),
+        sampler=Sampler(type="random", seed=0),
+    )
     study = optuna.create_study(direction="minimize")
     for x, metrics in [(1, [0.5, 0.6]), (other_x, [0.52, 0.62]), (3, [0.9, 0.91])]:
         for seed, value in enumerate(metrics):
@@ -55,12 +60,7 @@ def test_repeat_tie_warning_names_the_group_gap_and_pooled_threshold(
             )
 
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
-        winner = select_winner(
-            study,
-            make_experiment(n_trials=6),
-            phase_name="p",
-            repeats=RepeatAxis("seed", (0, 1), "mean", 2),
-        )
+        winner = select_winner(study, experiment, phase_name="p")
 
     messages = [record.getMessage() for record in caplog.records if "tie:" in record.message]
     assert winner.params == {"x": 1}
@@ -70,5 +70,5 @@ def test_repeat_tie_warning_names_the_group_gap_and_pooled_threshold(
     (message,) = messages
     assert message.endswith(
         "tie: 1 group is within noise of the winner, threshold 0.184197 (sd 0.0578792 pooled "
-        "over 3 groups, df 3): group 3 at gap 0.02"
+        "over 3 configurations, df 3): group 3 at gap 0.02"
     )

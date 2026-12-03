@@ -16,11 +16,12 @@ import optuna
 from phasesweep.config.models import Constraint, Experiment, Metric
 from phasesweep.engine.state import (
     EARLIER_ATTEMPT_RESULT_ATTR,
+    FAILURE_REASON_ATTR,
     TRIAL_OUTCOME_ATTR,
     _parsed_trial_outcome,
     constraint_attr,
 )
-from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.json import JsonObject, float_or_none
 
 
 def selection_bounds(metric: Metric, constraints: Iterable[Constraint]) -> JsonObject:
@@ -94,15 +95,12 @@ def recorded_constraints(
     :return dict[str, float]: Each configured constraint's recorded numeric value by name; a
         constraint without one, or with an integer no float can hold, is absent.
     """
-    values: dict[str, float] = {}
-    for constraint in experiment.constraints:
-        raw = trial.user_attrs.get(constraint_attr(constraint.name))
-        if isinstance(raw, int | float) and not isinstance(raw, bool):
-            try:
-                values[constraint.name] = float(raw)
-            except OverflowError:
-                continue
-    return values
+    return {
+        constraint.name: value
+        for constraint in experiment.constraints
+        if (value := float_or_none(trial.user_attrs.get(constraint_attr(constraint.name))))
+        is not None
+    }
 
 
 def trial_bound_violations(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> list[str]:
@@ -117,16 +115,19 @@ def trial_bound_violations(trial: optuna.trial.FrozenTrial, experiment: Experime
     return bound_violations(trial.value, recorded_constraints(trial, experiment), experiment)
 
 
-def trial_outcome_reason(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str | None:
-    """Give the recorded outcome cause or explain the measured result.
+def trial_reason(trial: optuna.trial.FrozenTrial, experiment: Experiment) -> str | None:
+    """Give a trial's recorded failure, else its outcome cause, else notes on its measured result.
 
-    For a measured trial, explain violations of the current bounds and whether an earlier
-    attempt wrote its result.
+    The failure comes first because stale recovery can record a generic cause over a specific one.
 
     :param optuna.trial.FrozenTrial trial: Trial to describe.
     :param Experiment experiment: Config supplying the current bounds.
-    :return str | None: The recorded cause, measurement notes, or ``None`` when neither applies.
+    :return str | None: The recorded failure, the recorded cause, measurement notes, or ``None``
+        when none applies.
     """
+    failure = trial.user_attrs.get(FAILURE_REASON_ATTR)
+    if isinstance(failure, str) and failure:
+        return failure
     outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
     if outcome is not None and outcome.cause is not None:
         return outcome.cause

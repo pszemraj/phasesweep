@@ -268,6 +268,27 @@ def test_a_recorded_refusal_and_its_fix_print_under_the_heading() -> None:
     ]
 
 
+def test_a_command_in_a_refusals_fix_prints_whole_as_on_stderr() -> None:
+    """A command the fix sets off on its own line is never wrapped, so it can be pasted."""
+    phase = _phase("search", n_trials=8, x=IntParam(type="int", low=0, high=9))
+    command = "  phasesweep run experiments/a-long-project-name/sweeps/sweep.yaml --set phases[search].n_trials=12"
+    refusal = PhaseAbortRefusedError(
+        "Phase 'search' previously aborted.", remediation=f"Raise n_trials and rerun:\n{command}"
+    )
+    rows = [_row(0, None, {"x": 0}, state="FAIL", duration=0.1)]
+    tables = _tables(
+        _table("search", rows, refusal=refusal), represented=None, published=None, winners={}
+    )
+
+    lines = _render(tables, phase, width=60).splitlines()
+
+    assert lines[4:7] == [
+        "  Phase 'search' previously aborted.",
+        "  fix: Raise n_trials and rerun:",
+        f"  {command}",
+    ]
+
+
 def test_each_search_space_growth_prints_under_the_heading_after_the_refusal() -> None:
     """A grown phase names each growth's first draw position and added values, after any refusal and its fix."""
     phase = _phase("search", n_trials=16, lr=CategoricalParam(type="categorical", choices=[0.001]))
@@ -571,6 +592,30 @@ def test_a_large_measured_value_prints_in_full_instead_of_exponent_form() -> Non
     ]
 
 
+def test_a_trial_time_reads_as_the_run_report_shows_it() -> None:
+    """Times under a minute keep tenths; longer ones read in minutes and hours, as run.log does."""
+    phase = _phase("p", x=IntParam(type="int", low=0, high=9))
+    tables = _tables(
+        _table(
+            "p",
+            [
+                _row(0, 0.1, {"x": 1}, duration=12.34),
+                _row(1, 0.2, {"x": 2}, duration=75.0),
+                _row(2, 0.3, {"x": 3}, duration=3725.0),
+                _row(3, None, {"x": 4}, state="FAIL", duration=None),
+            ],
+        ),
+        winners={},
+    )
+
+    assert [line.split()[-1] for line in _render(tables, phase).splitlines()[5:]] == [
+        "12.3s",
+        "1m15s",
+        "1h02m05s",
+        "-",
+    ]
+
+
 _REASON = (
     "trainer exited with code 3 after the evaluation step failed to produce a metric "
     "named 'eval_loss' in /data/runs/depth/trial_1/result.json"
@@ -656,12 +701,12 @@ def test_winners_from_different_generations_name_each_phases_own() -> None:
             "winners come from different generations; each phase names its own",
             "",
             "a: 1 of 1 trial, eval_loss (lower is better)",
-            f"  winner from generation {GENERATION} (published)",
+            f"  winner from published generation {GENERATION}",
             "          trial  eval_loss  x  state     time",
             "  winner      0        0.2  1  COMPLETE  0.5s",
             "",
             "b: 1 of 1 trial, eval_loss (lower is better)",
-            "  winner from generation 0123456789abcdef0123456789abcdef (unpublished)",
+            "  winner from unpublished generation 0123456789abcdef0123456789abcdef",
             "          trial  eval_loss  x  state     time",
             "  winner      0        0.3  2  COMPLETE  0.5s",
         ]

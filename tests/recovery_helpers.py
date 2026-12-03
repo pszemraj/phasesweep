@@ -14,13 +14,13 @@ from pathlib import Path
 from typing import NamedTuple
 
 import optuna
-from click.testing import CliRunner, Result
+from click.testing import CliRunner
 
-from phasesweep.cli import cli as cli_main
+from phasesweep.cli import main as cli_boundary
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.attempts import _register_active_attempt
-from phasesweep.engine.fingerprints import _fresh_identity, _stamp_identity
+from phasesweep.engine.fingerprints import _stamp_identity
 from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _trial_dir_for
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
@@ -33,11 +33,11 @@ from phasesweep.engine.state import (
     TRIAL_TARGET_ATTR,
 )
 from phasesweep.engine.trial import _environment_identity
+from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import _RecoveryNeeds
 from phasesweep.runtime.process import _write_process_identity, write_attempt_lifecycle
 from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
-    PROCESS_IDENTITY_SCHEMA_VERSION,
     StaleProcessIdentity,
     kill_stale_group,
     read_boot_id,
@@ -47,6 +47,7 @@ from tests.conftest import (
     FAKE_TRAIN_METRIC,
     console_script,
     copy_fake_train,
+    fresh_identity,
     make_experiment,
     new_phase_study,
     reaped_pid,
@@ -167,7 +168,7 @@ def stale_trial_rerun_config(tmp_path: Path, *, name: str = "t") -> tuple[Experi
         gpu_policy="none",
     )
     stale = fabricate_stale_trial(experiment, "p", attempt_id="killed-attempt")
-    _stamp_identity(stale.study, _fresh_identity(experiment, experiment.phases[0], {}))
+    _stamp_identity(stale.study, fresh_identity(experiment, experiment.phases[0], {}))
     write_attempt_lifecycle(stale.attempt_dir, attempt_id="killed-attempt", state="allocated")
     return experiment, write_experiment_config(tmp_path / "experiment.yaml", experiment)
 
@@ -226,6 +227,7 @@ def write_launched_stale_trial(
     assert isinstance(exp, Experiment)
     phase = exp.phases[0]
     study = new_phase_study(exp, phase.name)
+    stamp_artifact_root(study, exp)
     trial = study.ask()
     attempt_id = f"stale-attempt-{trial.number}"
     trial_dir, attempt_dir = make_stale_trial_dirs(exp, phase.name, trial.number, attempt_id)
@@ -262,10 +264,30 @@ def load_only_recovery_needs(*, ownership_storage_unavailable: bool = False) -> 
     )
 
 
-def recover_run_cli(state_dir: Path | str, run_id: str, *, confirm: bool = False) -> Result:
-    """Return the outcome of ``phasesweep mcp recover-run`` run in-process as the operator types it."""
+class CliOutcome(NamedTuple):
+    """An in-process command's exit status and output, interleaved and as stderr alone."""
+
+    exit_code: int
+    output: str
+    stderr: str
+
+
+def recover_run_cli(state_dir: Path | str, run_id: str, *, confirm: bool = False) -> CliOutcome:
+    """Run ``phasesweep mcp recover-run`` in-process through the console-script entry point."""
     argv = ["mcp", "recover-run", "--state-dir", str(state_dir), "--run-id", run_id]
-    return CliRunner().invoke(cli_main, [*argv, "--confirm"] if confirm else argv)
+    previous = sys.argv
+    sys.argv = ["phasesweep", *argv, *(["--confirm"] if confirm else [])]
+    code: object = 0
+    try:
+        with CliRunner().isolation() as (_stdout, stderr, output):
+            try:
+                cli_boundary()
+            except SystemExit as exc:
+                code = exc.code
+            texts = output.getvalue().decode(), stderr.getvalue().decode()
+    finally:
+        sys.argv = previous
+    return CliOutcome(code if isinstance(code, int) else 0 if code is None else 1, *texts)
 
 
 _RUNNER = (

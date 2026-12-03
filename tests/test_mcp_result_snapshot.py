@@ -10,6 +10,7 @@ import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import optuna
@@ -53,6 +54,7 @@ from phasesweep.mcp.snapshots import (
     capture_result_snapshot,
 )
 from phasesweep.mcp.tools import PhaseSweepMCP
+from phasesweep.runtime.json import JsonObject, json_object, json_path
 from tests.conftest import (
     addressed_phase_study,
     fail_pointer_commit,
@@ -94,16 +96,22 @@ def test_snapshot_requires_its_record_schema_version(tmp_path: Path) -> None:
         RunResultSnapshot.model_validate(payload)
 
 
+def _snapshot_phases(snapshot: Mapping[str, object]) -> list[JsonObject]:
+    """Return the ``status.phases`` records of a captured result snapshot."""
+    phases = json_path(snapshot, "status", "phases")
+    assert isinstance(phases, list)
+    return [json_object(phase) for phase in phases]
+
+
 def _frozen_result_payload(snapshot: RunResultSnapshot) -> dict[str, object]:
     """Render a validated frozen snapshot through the result boundary."""
     return winners_payload(
         "t",
+        snapshot.status,
         snapshot.winners,
-        metric=snapshot.status.metric,
-        declared_phases=snapshot.status.result_phase_plan,
         result_source="frozen_run_snapshot",
-        publication_integrity=snapshot.status.publication_integrity,
-        current_generation_id=snapshot.status.current_generation_id,
+        run_id=None,
+        visible_params="none",
     )
 
 
@@ -253,7 +261,7 @@ def test_terminal_snapshot_is_captured_before_experiment_lock_release(tmp_path: 
     )
     run_experiment(top_up)
 
-    captured_phase = captured["status"]["phases"][0]  # type: ignore[index]
+    captured_phase = _snapshot_phases(captured)[0]
     assert captured_phase["n_trials"] == 1
     assert captured_phase["trials"] == {"COMPLETE": 1}
     assert captured_phase["generation_trials"] == {"COMPLETE": 1}
@@ -306,10 +314,12 @@ def test_terminal_snapshot_reads_partial_winners_from_failed_generation(tmp_path
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(experiment, terminal_callback=capture_failed)
 
-    phases = captured["status"]["phases"]  # type: ignore[index]
+    phases = _snapshot_phases(captured)
     assert phases[0]["winner_present"] is True
     assert phases[1]["winner_present"] is False
-    (winner,) = captured["winners"]  # type: ignore[index]
+    winners = captured["winners"]
+    assert isinstance(winners, list)
+    (winner,) = [json_object(item) for item in winners]
     assert winner["phase"] == "a"
     assert winner["source"] == {
         "kind": "phase_trial",
@@ -404,7 +414,7 @@ def test_terminal_snapshot_freezes_unavailable_trial_data_flags(
     monkeypatch.setattr(optuna, "load_study", fail_redundant_read)
 
     if storage_kind == "corrupt-journal":
-        with pytest.raises(StudyStorageUnavailableError, match="could not be completely read"):
+        with pytest.raises(StudyStorageUnavailableError, match="holds a malformed record"):
             mcp_runner.capture_result_snapshot(experiment)
         assert not _experiment_dir(experiment).exists()
         return
@@ -1135,6 +1145,71 @@ def test_live_and_frozen_results_of_one_run_are_the_same_payload(tmp_path: Path)
     assert {key: value for key, value in live.items() if key != "result_source"} == {
         key: value for key, value in frozen.items() if key != "result_source"
     }
+
+
+@pytest.mark.integration
+def test_catalog_edit_leaves_a_live_read_describing_the_run_as_frozen(tmp_path: Path) -> None:
+    """After launch, adding a phase that inherits the winner's changes no remedy, live or frozen."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse
+        import sys
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--x', type=int)
+        args, _ = parser.parse_known_args()
+        if args.x == 3:
+            sys.exit(1)
+        print(f'x={args.x}')
+        """,
+    )
+    phase = Phase(
+        name="p",
+        n_trials=3,
+        gpu_policy="none",
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 3])},
+    )
+    launched = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+    config = write_experiment_config(tmp_path / "srv.yaml", launched)
+    catalog = write_srv_catalog(tmp_path, config, visible_params="all")
+    registry = Registry.load(catalog)
+    store = RunStore(registry.state_dir)
+    run_id = "srv-edited"
+    stage_live_run(store, run_id, config, "srv", visible_params_at_launch="all")
+    run_experiment(registry.get("srv").experiment, generation_id=run_id)
+    write_experiment_config(
+        config,
+        launched.model_copy(
+            update={
+                "phases": [
+                    phase,
+                    Phase(name="q", n_trials=1, inherits=["p"], sampler=SEEDED_RANDOM),
+                ]
+            }
+        ),
+    )
+    app = PhaseSweepMCP(Registry.load(catalog), store)
+    live = app.winners(run_id)
+    write_run_status(
+        store,
+        run_id,
+        returncode=0,
+        error_class=None,
+        result_snapshot_state="complete",
+        result_snapshot=capture_result_snapshot(
+            registry.get("srv").experiment, generation_id=run_id
+        ),
+    )
+    frozen = app.winners(run_id)
+
+    assert (live["result_source"], frozen["result_source"]) == (
+        "current_shared_study",
+        "frozen_run_snapshot",
+    )
+    (live_phase,), (frozen_phase,) = live["phases"], frozen["phases"]
+    assert frozen_phase["confound"]["survivorship"]["verdict"] == "heterogeneous"
+    assert live_phase["confound"] == frozen_phase["confound"]
 
 
 @pytest.mark.integration

@@ -501,8 +501,10 @@ def test_run_installs_signal_handlers_before_config_load(
         from_phase: str | None,
         dry_run: bool,
         terminal_callback: Callable[[TerminalReport], None],
+        config_file: Path,
     ) -> None:
         assert loaded is config
+        assert config_file == config_path
         assert from_phase is None
         assert dry_run is expected_dry_run
         events.append("run")
@@ -1327,7 +1329,7 @@ def test_status_refuses_an_unreadable_journal_storage_at_format_boundary(tmp_pat
 
     assert result.returncode == 1
     assert str(ledger) in result.stderr
-    assert "format boundary" in result.stderr
+    assert "holds a malformed record" in result.stderr
 
 
 def test_show_winners_renders_historical_annotations_on_config_drift(tmp_path: Path) -> None:
@@ -1596,8 +1598,9 @@ def test_cli_trial_cleanup_refusal_names_the_cli_recovery(
     assert exit_code == 1
     assert after_banner(captured.err).strip() == (
         "phasesweep: Trial 0 cleanup could not be confirmed.\n"
-        "fix: run `phasesweep run` again with the same config for a CLI run, or "
-        "`phasesweep mcp recover-run` for an MCP run."
+        "fix: run `phasesweep run` again with the same config for a CLI run, or for an MCP run "
+        "`phasesweep mcp recover-run --state-dir STATE_DIR --run-id RUN_ID` (STATE_DIR is the "
+        "MCP catalog's `state_dir`, RUN_ID the run's id)."
     )
     assert str(refusal) == "Trial 0 cleanup could not be confirmed."
 
@@ -1705,7 +1708,7 @@ def test_config_error_hints_stay_few_and_distinct(
     config_path.write_text(_example_config_text(model_level_only))
     assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
     err = capsys.readouterr().err
-    assert "is not a prior phase" in err
+    assert "is not an earlier phase" in err
     assert "see:" not in err
 
 
@@ -1747,7 +1750,7 @@ def test_cli_boundary_reports_expected_run_failure(
         ),
         (OperatorAction.RUN_RECOVER_RUN, "again with the same config for a CLI run"),
         (OperatorAction.FIX_CONFIG, "correct the experiment configuration"),
-        (OperatorAction.RETRY, "Retry once the reported blocker clears"),
+        (OperatorAction.RETRY, "retry once the reported blocker clears"),
         (OperatorAction.INSPECT_LOGS, "inspect the PhaseSweep run log"),
     ],
 )
@@ -1777,7 +1780,7 @@ def test_cli_boundary_renders_action_once(
     assert fix_line.startswith("fix: ")
     assert fix_line.count(remedy) == 1
     if action is OperatorAction.RUN_RECOVER_RUN:
-        assert "`phasesweep mcp recover-run` for an MCP run" in fix_line
+        assert "for an MCP run `phasesweep mcp recover-run --state-dir STATE_DIR" in fix_line
 
 
 @pytest.mark.parametrize(

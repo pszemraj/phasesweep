@@ -22,9 +22,10 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     _trial_attempt_dir,
 )
-from phasesweep.evidence.baseline import EVIDENCE_BASELINE_FILE, EVIDENCE_BASELINE_SCHEMA_VERSION
+from phasesweep.evidence.baseline import EVIDENCE_BASELINE_FILE
 from phasesweep.evidence.evaluation import locate_objective_position, run_extractor
 from phasesweep.evidence.models import WandbExtractor, WandbSummaryRequiredGate
+from phasesweep.formats import EVIDENCE_BASELINE_SCHEMA_VERSION
 from tests.conftest import (
     make_experiment,
     make_trial_context,
@@ -336,10 +337,10 @@ def test_nonfinite_first_measurement_replaces_the_earlier_suffix(
         evaluation_axis="eval/step",
     )
     assert capture["values"] == {key: 1.0}
-    with pytest.raises(ValueError, match="non-finite"):
+    with pytest.raises(ValueError, match="not a finite number"):
         _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
     retry.summary_metrics[key] = "invalid"
-    with pytest.raises(ValueError, match="not a JSON number"):
+    with pytest.raises(ValueError, match="not a finite number"):
         _poll(
             "opener",
             required=(key,),
@@ -840,7 +841,7 @@ def test_an_earlier_run_that_scored_the_objective_is_named_and_read_for_its_posi
     monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", locate)
     extractor = WandbExtractor(type="wandb", entity="e", project="new", metric_key="x")
     ctx = replace(
-        make_trial_context(tmp_path),
+        make_trial_context(tmp_path, wandb=extractor),
         attempt_dir=tmp_path / "attempts" / "attempt-test",
         earlier_attempts=(("generation-old", "earlier-attempt"),),
     )
@@ -1099,7 +1100,7 @@ def test_recovery_after_a_runner_kill_reads_the_reruns_own_run(
         assert set(tracker.lookups.read_text().splitlines()) == {f"e/p/{rerun_id}"}
     finally:
         if reader is not None:
-            reaper.cleanup_stale_trial_process(reader, grace_seconds=0.2)
+            reaper.cleanup_stale_trial_process(reader)
 
 
 @pytest.mark.integration
@@ -1177,4 +1178,4 @@ def test_recovery_stops_the_reader_of_a_killed_reread(
         assert (tmp_path / "launches").read_text().splitlines() == ["launch"]
     finally:
         if reader is not None and reaper.stale_trial_process_decision(reader).action != "gone":
-            reaper.cleanup_stale_trial_process(reader, grace_seconds=0.2)
+            reaper.cleanup_stale_trial_process(reader)

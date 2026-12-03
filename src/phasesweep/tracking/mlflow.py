@@ -1,4 +1,4 @@
-"""Supervised public-client operations for native MLflow tracking."""
+"""Run one PhaseSweep MLflow request: read the JSON request file, write the JSON response file."""
 
 from __future__ import annotations
 
@@ -15,14 +15,9 @@ from typing import TYPE_CHECKING, Protocol
 from phasesweep.runtime.files import private_atomic_write_text
 from phasesweep.runtime.json import (
     JsonObject,
-    JsonValue,
-    json_integer,
-    json_number,
-    json_number_map,
+    json_map,
     json_object,
-    json_optional_text,
-    json_text,
-    json_text_map,
+    json_required,
 )
 from phasesweep.runtime.remote_worker import report_reserve, run_worker
 from phasesweep.runtime.time import utc_now_iso
@@ -84,20 +79,11 @@ class OperationRejectedError(RuntimeError):
 
 
 class OperationUnavailableError(OperationRejectedError):
-    """The tracker gave no answer: it was unreachable, refused access, or lacked its SDK.
-
-    No request reached a server that acted on it, so it is a rejection to every caller;
-    an evidence read additionally learns nothing about its run.
-    """
+    """The tracker gave no answer: it was unreachable, refused access, or lacked its SDK."""
 
 
 class ObjectiveMissingError(ValueError):
-    """A finished bound run, managed or trainer-owned, lacks the configured objective metric.
-
-    The trainer logged the objective under another key, into another run, or not at all, and
-    the trial's earlier runs hold no point the objective selects. Only a managed run's reader
-    adds advice on logging into the supplied run.
-    """
+    """A finished run and its trial's earlier runs hold no point the objective selects."""
 
 
 class _SdkExperiment(Protocol):
@@ -385,7 +371,7 @@ def request_operation(
     try:
         if status == "ok":
             return json_object(response["result"])
-        message = json_text(response, "message")
+        message = json_required(response["message"], str, label="message")
     except (KeyError, ValueError) as exc:
         raise OperationOutcomeUnknownError(
             f"MLflow worker response is malformed ({_failure_cause(exc)}); "
@@ -462,10 +448,7 @@ def _resolve(client: _SdkClient, settings: MlflowTarget) -> str:
 def _without_sdk_replay() -> Iterator[None]:
     """Disable the SDK's HTTP retries for one non-idempotent request.
 
-    A timed-out POST can have succeeded, so the caller reconciles by identity
-    instead of replaying it. Idempotent reads keep SDK retries.
-    Databricks targets go through the Databricks SDK, whose own retry layer
-    this setting does not reach.
+    Databricks targets go through the Databricks SDK, whose own retries this does not reach.
 
     :return Iterator[None]: Scope in which the SDK sends each request once.
     """
@@ -548,9 +531,6 @@ def _creation_identity(client: _SdkClient, request: CreateRequest | FindRequest)
 def _create(client: _SdkClient, request: CreateRequest) -> RunBinding:
     """Find or create the run carrying an exact identity, without SDK creation retries.
 
-    Unconfirmed creation failures and failed verification of a newly created
-    run report an unknown outcome rather than replaying the request.
-
     :param _SdkClient client: Public MLflow client in the supervised worker.
     :param CreateRequest request: Trusted target and identity.
     :raises ValueError: The configured experiment or matching run contradicts the identity,
@@ -593,10 +573,7 @@ def _create(client: _SdkClient, request: CreateRequest) -> RunBinding:
 
 
 def _find(client: _SdkClient, request: FindRequest) -> FindResult:
-    """Poll for an identity's existing run without creating one.
-
-    Always search once, then poll until just before timeout_at to report absence
-    before the parent deadline stops the worker.
+    """Poll for an identity's existing run until just before ``timeout_at``, never creating one.
 
     :param _SdkClient client: Public MLflow client in the supervised worker.
     :param FindRequest request: Trusted target, identity, and polling bound.
@@ -618,6 +595,11 @@ def _find(client: _SdkClient, request: FindRequest) -> FindResult:
         time.sleep(min(request["settings"]["poll_seconds"], max(0, stop - time.monotonic())))
 
 
+#: How a capture error opens: for the attempt's own run, and for a rerun read from an earlier one.
+_RUN_FINISHED = "MLflow run finished"
+_NO_RUN_BOUND = "The rerun bound no MLflow run"
+
+
 def _finished_without(
     data: _SdkRunData,
     *,
@@ -625,6 +607,7 @@ def _finished_without(
     params: Iterable[str],
     tags: Iterable[str],
     earlier: tuple[Iterable[str], Iterable[str], Iterable[str]],
+    borrowed: bool = False,
 ) -> str | None:
     """Name the required metrics, params and tags a finished run lacks, and the keys it has.
 
@@ -634,6 +617,8 @@ def _finished_without(
     :param Iterable[str] tags: Required tag names.
     :param tuple[Iterable[str], Iterable[str], Iterable[str]] earlier: Metric, param and tag
         keys the trial's earlier runs logged, which count as present.
+    :param bool borrowed: Whether ``data`` is an earlier run standing in for a rerun that bound
+        none, defaults to False.
     :return str | None: The failure text, or ``None`` when the run has everything required.
     """
     lacking: list[str] = []
@@ -649,7 +634,17 @@ def _finished_without(
             available.append(f"{kind} keys: {sorted(present)!r}")
     if not lacking:
         return None
-    return f"MLflow run finished without {', '.join(lacking)}; available {'; '.join(available)}."
+    subject = f"{_NO_RUN_BOUND}, and its trial's earlier runs are" if borrowed else _RUN_FINISHED
+    return f"{subject} without {', '.join(lacking)}; available {'; '.join(available)}."
+
+
+def _trainer_metrics(data: _SdkRunData) -> list[str]:
+    """Name the metrics a run's trainer logged, leaving out the ``phasesweep.*`` ones delivered.
+
+    :param _SdkRunData data: Logged data of the run.
+    :return list[str]: The trainer's metric keys, sorted.
+    """
+    return sorted(key for key in data.metrics if not key.startswith("phasesweep."))
 
 
 def _metric_records(client: _SdkClient, run_id: str, key: str) -> list[Mapping[str, object]]:
@@ -675,35 +670,43 @@ def _metric_records(client: _SdkClient, run_id: str, key: str) -> list[Mapping[s
 
 
 def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
-    """Fetch finished evidence, sharing complete histories across selectors.
+    """Wait for the bound run to finish, then capture its evidence merged over earlier runs.
 
-    A managed run may carry the failed outcome PhaseSweep delivered after successful training.
-    Its history can still answer a corrected reader. Finished runs fail immediately when required evidence is missing.
-    Unfinished runs are polled until just before ``timeout_at``. Each metric's history is the bound
-    run's merged over the earlier runs of the trial's resumed attempts, whatever their
-    status, so a rerun whose trainer skipped finished training and logged nothing is read from
-    them. A gate's param or tag the bound run lacks can come from the newest earlier run that
-    logged it. A run that lacks the objective left nothing to score when its trainer logged
-    other metrics, since it then ran without reporting the objective, or when the merged
-    history holds no selected point either.
+    Each metric's history is the bound run's merged over the trial's earlier runs; a
+    trainer-owned rerun that bound no run is read from those runs alone, the newest one with
+    trainer metrics standing in as the bound run.
 
     :param _SdkClient client: Public MLflow client in the supervised worker.
-    :param CaptureRequest request: Trusted target, bound run, the trial's earlier runs
-        oldest first, and shared query.
-    :raises ObjectiveMissingError: The finished run omitted the objective and either logged
-        other trainer metrics or has no earlier observation the objective can select.
-    :raises ValueError: The run or an earlier run no longer matches its binding, the run ended
-        FAILED or KILLED independently of delivery, restarted during capture, or finished without a required metric,
-        param or tag (the message names it and the keys the run has) or without a metric's
-        history.
+    :param CaptureRequest request: Target, bound run or ``None``, earlier runs oldest first, and
+        query.
+    :raises ObjectiveMissingError: No run of the trial holds a point the objective selects, or
+        the run's trainer logged metrics but not the objective.
+    :raises ValueError: A run no longer matches its binding, ended FAILED or KILLED on its own,
+        restarted during capture, or lacks a required metric, param, tag or history.
     :raises TimeoutError: The run is still not finished when ``timeout_seconds`` runs out.
-    :return JsonObject: The capture with the ID of the run whose history supplied the objective.
-        The reader stores that ID in the objective's source.
+    :return JsonObject: The capture, plus ``objective_run_id`` naming the run whose history
+        supplied the objective.
     """
-    from phasesweep.evidence.mlflow import merge_histories, observation_id, select_observation
+    from phasesweep.evidence.history import merge_attempt_histories
+    from phasesweep.evidence.mlflow import history_position, observation_id, select_observation
     from phasesweep.evidence.models import MlflowExtractor, MlflowRequiredGate
 
-    binding, query = request["binding"], request["query"]
+    query, own, earlier = request["query"], request["binding"], request["earlier"]
+    if own is not None:
+        binding = own
+    else:
+        # A rerun that bound no run is read from its trial's runs alone, the newest one its
+        # trainer logged to standing in for its own; the capture names that run.
+        stand_in = next(
+            (
+                index
+                for index in reversed(range(len(earlier)))
+                if _trainer_metrics(client.get_run(earlier[index]["run_id"]).data)
+            ),
+            len(earlier) - 1,
+        )
+        binding = earlier[stand_in]
+        earlier = [*earlier[:stand_in], *earlier[stand_in + 1 :]]
     # Stop just before timeout_at, a shared monotonic instant, so the worker can report
     # the run's state; a nearer phase or run deadline still stops it first.
     reserve = report_reserve(request["settings"]["timeout_seconds"], _REPORT_SECONDS)
@@ -716,7 +719,9 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
             run = client.get_run(binding["run_id"])
             verify_remote(run, binding)
         status = run.info.status
-        if readable_run_state(status, binding["run_mode"], run.data.tags):
+        # A borrowed run is read whatever its status, as the trial's other earlier runs are.
+        borrowed = own is None
+        if readable_run_state(status, binding["run_mode"], run.data.tags, borrowed=borrowed):
             selections = {
                 identity: MlflowExtractor.model_validate(specification)
                 for identity, specification in query["selections"].items()
@@ -727,14 +732,16 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
             objective_key, objective_run = objective.metric_key, binding["run_id"]
             gate_params = {key for gate in gates for key in gate.params}
             gate_tags = {key for gate in gates for key in gate.tags}
-            earlier = request["earlier"]
             earlier_metrics: set[str] = set()
-            # A newer run's value wins; the bound run's own values win over every earlier one.
+            # The borrowed run contributes metadata in its actual position in the attempt order.
             params: dict[str, str] = {}
             tags: dict[str, str] = {}
-            for prior in earlier:
-                prior_run = client.get_run(prior["run_id"])
-                verify_remote(prior_run, prior)
+            for prior in request["earlier"]:
+                if prior == binding:
+                    prior_run = run
+                else:
+                    prior_run = client.get_run(prior["run_id"])
+                    verify_remote(prior_run, prior)
                 earlier_metrics.update(prior_run.data.metrics)
                 params.update((k, v) for k, v in prior_run.data.params.items() if k in gate_params)
                 tags.update((k, v) for k, v in prior_run.data.tags.items() if k in gate_tags)
@@ -744,19 +751,28 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                 params=gate_params,
                 tags=gate_tags,
                 earlier=(earlier_metrics, params, tags),
+                borrowed=borrowed,
             )
             if lacking is not None:
                 if objective_key not in earlier_metrics.union(run.data.metrics):
                     raise ObjectiveMissingError(lacking)
                 raise ValueError(lacking)
-            logged = sorted(key for key in run.data.metrics if not key.startswith("phasesweep."))
+            logged = _trainer_metrics(run.data)
             if objective_key not in run.data.metrics and logged:
                 # A trainer that logged metrics ran and did not report the objective, so an
                 # earlier run's point is not its result; only a run that logged nothing
-                # skipped finished training.
+                # skipped finished training. The stand-in of a rerun that bound no run is
+                # held to the same rule: an older run's objective is never reached past a
+                # newer run that trained, or a mid-training value would publish as the
+                # trial's final score (docs/invariants.md, invariant 39).
+                subject = (
+                    f"{_NO_RUN_BOUND}, and its trial's newest earlier run is"
+                    if borrowed
+                    else _RUN_FINISHED
+                )
                 raise ObjectiveMissingError(
-                    f"MLflow run finished without metric {objective_key!r} though its trainer "
-                    f"logged {', '.join(logged)}, so its trial's earlier runs do not score it."
+                    f"{subject} without metric {objective_key!r} though its trainer logged "
+                    f"{', '.join(logged)}, so its trial's earlier runs do not score it."
                 )
             observations: dict[str, Observation] = {}
             for key in keys:
@@ -767,8 +783,9 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                         raise ValueError(
                             f"MLflow run finished with metric {key!r} but no history for it."
                         )
-                records = merge_histories(
-                    [*(_metric_records(client, prior["run_id"], key) for prior in earlier), history]
+                attempts = [*(_metric_records(client, p["run_id"], key) for p in earlier), history]
+                records = merge_attempt_histories(
+                    [[(history_position(r)[0], r) for r in attempt] for attempt in attempts]
                 )
                 for identity, spec in selections.items():
                     if spec.metric_key != key:
@@ -785,10 +802,15 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                             spec.select != "step" or record.get("step") == spec.step
                             for record in records
                         )
-                        if not history and missing:
+                        if (borrowed or not history) and missing:
+                            rerun = (
+                                _NO_RUN_BOUND
+                                if borrowed
+                                else f"{_RUN_FINISHED} without metric {key!r}"
+                            )
                             raise ObjectiveMissingError(
-                                f"MLflow run finished without metric {key!r}, and its trial's "
-                                f"earlier runs lack the selected point: {exc}"
+                                f"{rerun}, and its trial's earlier runs lack the selected "
+                                f"point: {exc}"
                             ) from exc
                         raise
                     observations[identity] = point
@@ -800,14 +822,20 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                     )
             final = client.get_run(binding["run_id"])
             verify_remote(final, binding)
+            if borrowed and final.info.status != status:
+                # The stand-in changed under the read, so its history may have grown: the
+                # observations and the status must come from one reading of the run. A run's
+                # status changes a bounded number of times, and the worker's budget ends it.
+                continue
             if final.info.status != status or not readable_run_state(
-                status, binding["run_mode"], final.data.tags
+                status, binding["run_mode"], final.data.tags, borrowed=borrowed
             ):
                 raise ValueError("MLflow run restarted during evidence capture.")
-            params.update(final.data.params)
-            tags.update(final.data.tags)
+            if not borrowed:
+                params.update(final.data.params)
+                tags.update(final.data.tags)
             tag_keys = set(gate_tags)
-            if status != "FINISHED":
+            if status != "FINISHED" and binding["run_mode"] == "managed":
                 tag_keys.update((STATUS_BEFORE_DELIVERY, OUTCOME_TAG))
             capture: MlflowCapture = {
                 "kind": "mlflow",
@@ -831,17 +859,10 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
 
 
 def _publish(client: _SdkClient, request: PublishRequest) -> JsonObject:
-    """Upload a retained projection and apply its managed run's terminal outcome.
+    """Upload a saved projection to its run and apply a managed run's terminal status.
 
-    The retained outcome takes precedence over the status left by the trainer. An accepted
-    reading finishes a run PhaseSweep had delivered FAILED or KILLED. A run the trainer itself
-    ended unsuccessfully is never finished. An accepted reading drops earlier outcome tags
-    for either ownership mode. An attempt
-    record that does not name its run a winner drops the winner tag an earlier reading set.
-    Projection-specific artifact names keep winner uploads distinct from trial summaries.
-    Historical uploads preserve metric points and generation-specific winner tags. The shared
-    artifacts, tags and status belong to the newest reading, even when an older upload retries.
-    An upload shared by equivalent attempts takes the newest reading's winner verdict.
+    A historical upload sends only metric points and generation winner tags; a run the
+    trainer ended unsuccessfully is never finished.
 
     :param _SdkClient client: Public MLflow client in the supervised worker.
     :param PublishRequest request: Trusted target, bound run, and projection.
@@ -921,31 +942,18 @@ def _projection(value: object) -> Projection:
     :return Projection: The narrowed projection.
     """
     projection = json_object(value)
-    metrics = json_number_map(projection["metrics"])
-    params = json_text_map(projection["params"])
-    tags = json_text_map(projection["tags"])
+    metrics = json_map(projection["metrics"], int, float)
+    params = json_map(projection["params"], str)
+    tags = json_map(projection["tags"], str)
     if metrics is None or params is None or tags is None:
         raise ValueError("MLflow projection needs numeric metrics and string params and tags.")
     return {
-        "timestamp": json_integer(projection, "timestamp"),
+        "timestamp": json_required(projection["timestamp"], int, label="timestamp"),
         "metrics": metrics,
         "params": params,
         "tags": tags,
         "summary": json_object(projection["summary"]),
     }
-
-
-def _earlier_bindings(request: JsonObject) -> list[JsonValue]:
-    """Return a capture request's list of earlier run bindings, before each is validated.
-
-    :param JsonObject request: Trusted capture request.
-    :raises ValueError: The request carries no list of earlier bindings.
-    :return list[JsonValue]: The undecoded bindings, oldest first.
-    """
-    earlier = request["earlier"]
-    if not isinstance(earlier, list):
-        raise ValueError("MLflow capture request lacks its earlier run bindings.")
-    return earlier
 
 
 def _dispatch(request: JsonObject) -> JsonObject:
@@ -974,7 +982,7 @@ def _dispatch(request: JsonObject) -> JsonObject:
                 "action": "create",
                 "settings": settings,
                 "binding": validate_identity(request["binding"]),
-                "run_name": json_text(request, "run_name"),
+                "run_name": json_required(request["run_name"], str, label="run_name"),
             },
         )
         return json_object(created)
@@ -985,20 +993,25 @@ def _dispatch(request: JsonObject) -> JsonObject:
                 "action": "find",
                 "settings": settings,
                 "binding": validate_identity(request["binding"]),
-                "timeout_at": json_number(request, "timeout_at"),
+                "timeout_at": json_required(request["timeout_at"], int, float, label="timeout_at"),
             },
         )
         return json_object(found)
     if action == "capture":
+        earlier = request["earlier"]
+        if not isinstance(earlier, list):
+            raise ValueError("MLflow capture request lacks its earlier run bindings.")
         return _capture(
             client,
             {
                 "action": "capture",
                 "settings": settings,
-                "binding": validate_binding(request["binding"]),
-                "earlier": [validate_binding(item) for item in _earlier_bindings(request)],
+                "binding": (
+                    None if request["binding"] is None else validate_binding(request["binding"])
+                ),
+                "earlier": [validate_binding(item) for item in earlier],
                 "query": parse_query(request["query"]),
-                "timeout_at": json_number(request, "timeout_at"),
+                "timeout_at": json_required(request["timeout_at"], int, float, label="timeout_at"),
             },
         )
     if action == "publish":
@@ -1008,10 +1021,10 @@ def _dispatch(request: JsonObject) -> JsonObject:
             {
                 "action": "publish",
                 "settings": settings,
-                "name": json_text(request, "name"),
+                "name": json_required(request["name"], str, label="name"),
                 "binding": validate_binding(request["binding"]),
                 "projection": _projection(request["projection"]),
-                "finish": json_optional_text(request, "finish"),
+                "finish": json_required(request["finish"], str, type(None), label="finish"),
                 "historical": request.get("historical") is True,
                 "current_winner": current_winner if isinstance(current_winner, bool) else None,
             },
@@ -1027,11 +1040,7 @@ class _Arguments(argparse.Namespace):
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run an internal request without leaking SDK error details.
-
-    A missing SDK or dependency, a refused connection, a request with no response, and a
-    server error other than a verdict on the experiment, run or value report ``unavailable``;
-    other failures, a run that ended FAILED or KILLED and missing evidence report ``error``.
+    """Run one request and write its response without the SDK's error text, which may hold secrets.
 
     :param list[str] | None argv: Private request/response paths.
     :return int: Zero after a structured response, 130 on interruption.

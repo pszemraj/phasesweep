@@ -7,7 +7,6 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
-from phasesweep.evidence.history import merge_attempt_histories
 from phasesweep.evidence.models import (
     Gate,
     MlflowExtractor,
@@ -15,7 +14,8 @@ from phasesweep.evidence.models import (
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
-from phasesweep.runtime.json import dump_json, json_object, json_text_map
+from phasesweep.formats import MLFLOW_QUERY_REVISION
+from phasesweep.runtime.json import dump_json, json_float, json_map, json_object
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
@@ -81,7 +81,7 @@ def compile_query(experiment: Experiment, gates: list[Gate]) -> MlflowQuery | No
         for k in g.metrics
     )
     return {
-        "revision": 1,
+        "revision": MLFLOW_QUERY_REVISION,
         "objective": dump_json(objective),
         "constraints": constraints,
         "gates": [dump_json(g) for g in required],
@@ -89,31 +89,17 @@ def compile_query(experiment: Experiment, gates: list[Gate]) -> MlflowQuery | No
     }
 
 
-def merge_histories(
-    histories: Sequence[Sequence[Mapping[str, object]]],
-) -> list[Mapping[str, object]]:
-    """Merge one metric's histories from a trial's attempts into the trial's history.
+def history_position(record: Mapping[str, object]) -> tuple[int, int]:
+    """Return a metric record's step and timestamp.
 
-    The first step logged by a newer attempt replaces the earlier history from that step
-    onward, including steps the resumed trainer never reaches again.
-
-    :param Sequence[Sequence[Mapping[str, object]]] histories: Each attempt's records,
-        oldest attempt first.
-    :raises ValueError: A history record has no valid step.
-    :return list[Mapping[str, object]]: The merged records, for :func:`select_observation`.
+    :param Mapping[str, object] record: One MLflow metric record.
+    :raises ValueError: The step or timestamp is not a nonnegative integer.
+    :return tuple[int, int]: The step and the timestamp.
     """
-    positioned = []
-    for history in histories:
-        points = []
-        for record in history:
-            step = record.get("step")
-            if type(step) is not int or step < 0:
-                raise ValueError(
-                    "MLflow history requires nonnegative integer steps and timestamps."
-                )
-            points.append((step, record))
-        positioned.append(points)
-    return merge_attempt_histories(positioned)
+    step, timestamp = record.get("step"), record.get("timestamp")
+    if type(step) is not int or step < 0 or type(timestamp) is not int or timestamp < 0:
+        raise ValueError("MLflow history requires nonnegative integer steps and timestamps.")
+    return step, timestamp
 
 
 def select_observation(
@@ -130,15 +116,12 @@ def select_observation(
     for record in history:
         if any(record.get(k) is not None for k in ("model_id", "dataset_name", "dataset_digest")):
             raise ValueError("Model/dataset-scoped MLflow metrics are unsupported.")
-        step, timestamp, value = record.get("step"), record.get("timestamp"), record.get("value")
-        if type(step) is not int or step < 0 or type(timestamp) is not int or timestamp < 0:
-            raise ValueError("MLflow history requires nonnegative integer steps and timestamps.")
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            raise ValueError("MLflow metric values must be numbers, not booleans.")
+        step, timestamp = history_position(record)
+        number = json_float(record.get("value"), label=spec.metric_key)
         position = (step, timestamp)
-        if position in points and points[position]["value"] != value:
+        if position in points and points[position]["value"] != number:
             raise ValueError("MLflow history has conflicting values at the same step/timestamp.")
-        points[position] = {"value": float(value), "step": step, "timestamp": timestamp}
+        points[position] = {"value": number, "step": step, "timestamp": timestamp}
     candidates = list(points.values())
     if spec.select == "step":
         candidates = [p for p in candidates if p["step"] == spec.step]
@@ -177,14 +160,14 @@ def parse_query(value: object) -> MlflowQuery:
         wrong type.
     :return MlflowQuery: The narrowed query.
     """
-    if not isinstance(value, dict) or value.get("revision") != 1:
+    if not isinstance(value, dict) or value.get("revision") != MLFLOW_QUERY_REVISION:
         raise ValueError("Invalid MLflow query or selected observations.")
     query = json_object(value)
     gates = query["gates"]
     if not isinstance(gates, list):
         raise ValueError("Invalid MLflow query gates.")
     return {
-        "revision": 1,
+        "revision": MLFLOW_QUERY_REVISION,
         "objective": json_object(query["objective"]),
         "constraints": {k: json_object(v) for k, v in json_object(query["constraints"]).items()},
         "gates": [json_object(gate) for gate in gates],
@@ -203,10 +186,14 @@ def validate_capture(capture: Mapping[str, object]) -> MlflowCapture:
 
     binding = validate_binding(capture.get("binding"))
     status = capture.get("run_state")
-    tags = json_text_map(capture.get("tags"))
+    tags = json_map(capture.get("tags"), str)
     if tags is None:
         raise ValueError("Invalid MLflow metadata subset.")
-    if capture.get("kind") != "mlflow" or not readable_run_state(status, binding["run_mode"], tags):
+    # A trainer-owned rerun that bound no run is captured from its newest earlier run, which is
+    # read whatever its status; winner verification checks which run the capture names.
+    if capture.get("kind") != "mlflow" or not readable_run_state(
+        status, binding["run_mode"], tags, borrowed=True
+    ):
         raise ValueError("MLflow capture must name a finished run.")
     raw_earlier = capture.get("earlier_bindings")
     if not isinstance(raw_earlier, list):
@@ -231,7 +218,7 @@ def validate_capture(capture: Mapping[str, object]) -> MlflowCapture:
     retrieved_at = capture.get("retrieved_at")
     if not isinstance(retrieved_at, str) or not retrieved_at:
         raise ValueError("Missing MLflow retrieval timestamp.")
-    params = json_text_map(capture.get("params"))
+    params = json_map(capture.get("params"), str)
     if params is None:
         raise ValueError("Invalid MLflow metadata subset.")
     for gate in (MlflowRequiredGate.model_validate(g) for g in query["gates"]):

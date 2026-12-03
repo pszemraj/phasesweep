@@ -15,12 +15,14 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
+from phasesweep.engine import progress
 from phasesweep.engine.errors import StudyFingerprintMismatchError
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     DURATION_ATTR,
     FAILURE_REASON_ATTR,
+    RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
@@ -165,7 +167,21 @@ def test_trial_write_error_reports_cause_and_storage_specific_recovery(
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)
     command = ["run", str(config)]
     with monkeypatch.context() as writes:
-        patch_rejected_trial_user_attr(writes, key, "injected trial write fault")
+        real_set_user_attr = patch_rejected_trial_user_attr(
+            writes, key, "injected trial write fault"
+        )
+        if not persistent:
+            # A write to in-memory storage cannot keep failing, so the fault happens once and
+            # the reconciliation after the run settles the trial in the study the run holds,
+            # which trials.csv then shows.
+            rejecting = optuna.Trial.set_user_attr
+
+            def reject_once(trial: optuna.Trial, name: str, value: object) -> None:
+                if name == key:
+                    writes.setattr(optuna.Trial, "set_user_attr", real_set_user_attr)
+                rejecting(trial, name, value)
+
+            writes.setattr(optuna.Trial, "set_user_attr", reject_once)
         assert invoke_cli_boundary(command, writes) == 1
 
     for diagnostic in (
@@ -177,12 +193,17 @@ def test_trial_write_error_reports_cause_and_storage_specific_recovery(
             assert "the next run recovers it" in diagnostic
         else:
             assert "The trial result was lost" in diagnostic
-            # The trial's start line names RUNNING; nothing else may claim it is still running.
+            # The trial's start line names RUNNING, and the reconciliation that settles it names
+            # the state it left; nothing else may claim it is still running.
             assert all(
                 "RUNNING" not in line
                 for line in diagnostic.splitlines()
                 if "trial 0  RUNNING" not in line
+                and "Confirmed process cleanup for RUNNING trial 0" not in line
             )
+    if not persistent:
+        with (_phase_dir(experiment, "p") / "trials.csv").open(newline="") as handle:
+            assert [row["state"] for row in csv.DictReader(handle)] == ["FAIL"]
 
     if persistent:
         (original,) = phase_trials(experiment)
@@ -198,6 +219,7 @@ def test_trial_write_error_reports_cause_and_storage_specific_recovery(
         assert winner.value == pytest.approx(0.5)
 
 
+@pytest.mark.integration
 def test_run_log_records_one_line_per_finished_trial(tmp_path: Path) -> None:
     """A feasible, a failed and an infeasible trial each get one line with their numbers."""
     experiment = make_experiment(
@@ -277,6 +299,7 @@ def test_infeasible_reason_names_measured_value_and_violated_bound(
     assert str(limit) in cause
 
 
+@pytest.mark.integration
 def test_run_log_names_the_configuration_and_repeat_value_of_each_trial(tmp_path: Path) -> None:
     """A repeats phase identifies the configuration and seed every trial ran."""
     experiment = make_experiment(
@@ -342,6 +365,7 @@ def _stderr_cause_trainer(tmp_path: Path) -> Path:
     )
 
 
+@pytest.mark.integration
 def test_failed_trials_carry_their_stderr_cause_and_the_hint_only_for_the_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -499,7 +523,7 @@ def test_trial_lines_carry_their_own_completion_ordinal(
     caplog.set_level(logging.INFO)
 
     for number in numbers:
-        phase_ops._settle_finished_trial(run, run.study, run.study.trials[number])
+        phase_ops._after_trial(run, run.study, run.study.trials[number])
 
     ordinals = [
         _field(record.getMessage(), r"  (\d+/6)(?:  |$)")
@@ -631,3 +655,39 @@ def test_a_dry_run_opens_no_run_log_and_prints_no_start_line(
 
     assert not (_experiment_dir(experiment) / "run.log").exists()
     assert "Run started" not in capsys.readouterr().err
+
+
+def test_rerun_line_names_the_failure_reason_the_trial_table_shows(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stale recovery's generic cause never hides the specific failure the trial recorded."""
+    experiment = make_experiment()
+    study = optuna.create_study(study_name="rerun-reason")
+    specific = "non-zero exit code 3: CUDA out of memory"
+    study.add_trial(
+        optuna.trial.create_trial(
+            state=optuna.trial.TrialState.FAIL,
+            params={"x": 1},
+            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
+            user_attrs={
+                FAILURE_REASON_ATTR: specific,
+                TRIAL_OUTCOME_ATTR: trial_outcome(
+                    1,
+                    "interrupted",
+                    cause="stale RUNNING trial recovered after its orchestrator stopped",
+                ),
+            },
+        )
+    )
+    study.add_trial(
+        optuna.trial.create_trial(
+            state=optuna.trial.TrialState.WAITING, user_attrs={RERUN_OF_ATTR: 0}
+        )
+    )
+    caplog.set_level(logging.INFO)
+
+    progress._log_reruns(experiment, experiment.phases[0], study, [(0, 1)])
+
+    (line,) = (r.getMessage() for r in caplog.records if "RERUN of trial 0" in r.getMessage())
+    assert specific in line
+    assert "stale RUNNING" not in line

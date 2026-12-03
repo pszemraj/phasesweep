@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-from click.testing import Result
 
 from phasesweep.config.models import Experiment
 from phasesweep.engine.attempts import _cleanup_recovered_trial_numbers, _retire_active_attempt
@@ -36,7 +35,7 @@ from tests.mcp_helpers import (
     write_srv_catalog,
     write_unsafe_cleanup_status,
 )
-from tests.recovery_helpers import recover_run_cli
+from tests.recovery_helpers import CliOutcome, recover_run_cli
 from tests.tracking_helpers import (
     RunnerKilled,
     hang_uploads_until_killed,
@@ -90,7 +89,7 @@ class _RecoveredRun:
             )
         monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *a, **k: True)
 
-    def recover(self, *, confirm: bool = True) -> Result:
+    def recover(self, *, confirm: bool = True) -> CliOutcome:
         """Run recover-run on the run, confirmed unless ``confirm`` is False."""
         return recover_run_cli(self.state_dir, _RUN_ID, confirm=confirm)
 
@@ -231,7 +230,7 @@ def _recover_after_a_silent_preview(
     confirmed = run.recover()
 
     assert confirmed.exit_code == 0, confirmed.output
-    assert f"MLflow: delivered {delivered}; none stay pending." in confirmed.output
+    assert f"MLflow: delivered {delivered} left pending by earlier runs." in confirmed.output
     assert _PENDING_STEP not in confirmed.output
     assert not run.store.observe(run.handle).recovery_required
     delivery = run.app.status(_RUN_ID)["tracking_delivery"]
@@ -280,6 +279,24 @@ def test_recover_run_finishes_the_mlflow_run_of_each_trial_it_settles(
     publication.sync_tracking(run.experiment)
     assert (run.sent(), run.summaries()) == ([finish], [finish])
     assert journal.read_bytes() == before
+
+
+@pytest.mark.parametrize("in_flight", [True, False], ids=["in-flight", "between-trials"])
+def test_mcp_status_counts_a_killed_runs_unsaved_outcomes_until_recover_run_sends_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_flight: bool
+) -> None:
+    """A run killed outright saved no MLflow outcome, so its status counts its summary run pending.
+
+    Its failure remediation names recover-run, which saves and sends them, after which nothing
+    is pending.
+    """
+    run = _killed_run(tmp_path, monkeypatch, in_flight=in_flight)
+    status = run.app.status(_RUN_ID)
+    assert status["run"]["recovery_required"] is True
+    assert "recover-run" in status["run"]["failure"]["remediation"]
+    assert status["tracking_delivery"]["pending"] == 1
+    assert run.recover().exit_code == 0
+    assert run.app.status(_RUN_ID)["tracking_delivery"]["pending"] == 0
 
 
 @pytest.mark.integration
@@ -332,9 +349,11 @@ def test_recover_run_distinguishes_a_creation_miss_from_an_upload_failure(
     result = run.recover()
     assert result.exit_code == 0, result.output
     # The summary record went out; the attempt's creation, inside its window, stays unconfirmed.
+    output = " ".join(result.output.split())
+    assert "MLflow: delivered 1 record left pending by earlier runs." in output
     assert (
-        "MLflow: delivered 1 record; 1 unconfirmed run creation pending. Send it with "
-        "`phasesweep sync-tracking CONFIG`." in result.output
+        "warning: MLflow: 1 unconfirmed run creation pending; results are saved locally. Send "
+        "it with `phasesweep sync-tracking CONFIG`." in output
     )
     assert pending.is_file() and not bound.exists()
     assert not run.store.observe(run.handle).recovery_required
@@ -360,8 +379,9 @@ def test_recover_run_leaves_outcomes_pending_while_mlflow_is_down(
     assert requests == ["resolve"]
     assert run.sent() == []
     assert read_record(run.record)["state"] == "pending"
-    assert "MLflow: 2 records pending. Send them with `phasesweep sync-tracking CONFIG`." in (
-        confirmed.output
+    assert (
+        "warning: MLflow: 2 records pending; results are saved locally. Send them with "
+        "`phasesweep sync-tracking CONFIG`." in " ".join(confirmed.output.split())
     )
     assert not run.store.observe(run.handle).recovery_required
     delivery = run.app.status(_RUN_ID)["tracking_delivery"]
@@ -402,14 +422,13 @@ def test_recover_run_and_mcp_status_say_what_keeps_a_refused_record_pending(
     assert confirmed.exit_code == 0, confirmed.output
     assert (run.sent(), run.summaries()) == ([], ["KILLED"])
     assert read_record(run.record)["state"] == "pending"
-    (line,) = [
-        line for line in confirmed.output.splitlines() if line.startswith("MLflow: delivered")
-    ]
-    assert line.startswith(
-        "MLflow: delivered 1 record; 1 record pending. "
-        "Send it with `phasesweep sync-tracking CONFIG`."
+    output = " ".join(confirmed.output.split())
+    assert "MLflow: delivered 1 record left pending by earlier runs." in output
+    assert (
+        "warning: MLflow: 1 record pending; results are saved locally. Send it with "
+        "`phasesweep sync-tracking CONFIG`. MLflow refused 1 record; its cause is in its "
+        "warning above." in output
     )
-    assert "MLflow refused 1 record" in line
     # The refusal's warning is on recover-run's console, labelled and wrapped as a run's is.
     assert re.search(
         rf"\d\d:\d\d:\d\d warning: MLflow: attempt record attempt-{run.attempt} of generation "
@@ -494,23 +513,23 @@ def test_a_recover_run_killed_before_its_uploads_end_is_settled_by_one_more_pass
     """
     run = _killed_run(tmp_path, monkeypatch, **_STAGINGS[staging])
     run.uploads.clear()
-    deliver = publication._deliver
+    call = publication.call_tracking
 
     def dies(*args: object, **kwargs: object) -> None:
         raise RunnerKilled()
 
     def dies_before_summary(
-        experiment: Experiment, path: Path, environment: dict[str, str], **kwargs: object
-    ) -> None:
-        if path.stem == "generation":
+        experiment: Experiment, generation_id: str, action: Mapping[str, object], *args, **kwargs
+    ) -> JsonObject:
+        if action["action"] == "publish" and action["name"] == "generation":
             raise RunnerKilled()
-        deliver(experiment, path, environment, **kwargs)
+        return call(experiment, generation_id, action, *args, **kwargs)
 
     with monkeypatch.context() as patch:
         if killed_at == "after-cleanup-record":
             patch.setattr("phasesweep.mcp.recovery._finish_result_recovery", dies)
         elif killed_at == "between-uploads":
-            patch.setattr(publication, "_deliver", dies_before_summary)
+            patch.setattr(publication, "call_tracking", dies_before_summary)
         else:
             patch.setattr("phasesweep.mcp.recovery.write_status_file", dies)
         with pytest.raises(RunnerKilled):
@@ -754,7 +773,7 @@ def test_recover_run_cleans_worker_before_finalizing_pending_publication(
         _pid, wait_status = os.waitpid(child, 0)
     assert os.waitstatus_to_exitcode(wait_status) == crash_code
 
-    store = RunStore.open_existing(registry.state_dir)
+    store = RunStore(registry.state_dir, existing=True)
     handle = store.get(_SENDING_RUN_ID)
     assert handle is not None
     terminal = store.recorded_terminal_status(handle)

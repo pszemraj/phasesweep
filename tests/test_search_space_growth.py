@@ -158,7 +158,11 @@ def _stamped(phase: Phase, *, trials: int = 1) -> optuna.Study:
     :return optuna.Study: The study.
     """
     study = optuna.create_study(
-        sampler=_build_sampler(phase.sampler, sampler_search_space(phase), repeats=phase.repeats)
+        sampler=_build_sampler(
+            phase.sampler,
+            sampler_search_space(phase.search_space, phase.repeats),
+            repeats=phase.repeats,
+        )
     )
     _verify_fingerprint(study, make_experiment(phases=[phase]), phase, {})
     study.optimize(lambda trial: float(len(_suggest_all(trial, phase))), n_trials=trials)
@@ -563,7 +567,7 @@ def test_the_printed_route_loads_where_an_inheriting_phase_is_refused() -> None:
 
     make_experiment(phases=[parent, more])
 
-    with pytest.raises(ValueError, match="re-samples key"):
+    with pytest.raises(ValueError, match="re-samples lr"):
         make_experiment(phases=[parent, more.model_copy(update={"inherits": ["p"]})])
 
 
@@ -616,7 +620,9 @@ def test_partly_drawn_repeat_slot_keeps_its_range_after_growth() -> None:
     record = _recorded_identity(study)
     assert record is not None and record["search_spaces"][-1]["first_position"] == 3
 
-    study.sampler = _build_sampler(sampler, sampler_search_space(wide), repeats=repeats)
+    study.sampler = _build_sampler(
+        sampler, sampler_search_space(wide.search_space, wide.repeats), repeats=repeats
+    )
     study.optimize(lambda trial: float(len(_suggest_all(trial, wide))), n_trials=5)
 
     positions = _draw_positions(study.get_trials())

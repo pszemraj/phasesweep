@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import math
-import os
 import re
 import stat
 import time
@@ -14,15 +13,17 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Literal
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS, is_sha256_hex
 from phasesweep.errors import UnsafeProcessCleanupError
 from phasesweep.evidence.baseline import (
     EVIDENCE_BASELINE_FILE,
+    DirectoryStamp,
     EvidenceBaseline,
     FileStamp,
     read_evidence_baseline,
+    walk_directory,
 )
 from phasesweep.evidence.models import (
     ArtifactSizeGate,
@@ -40,7 +41,6 @@ from phasesweep.evidence.models import (
     WandbExtractor,
     WandbQuery,
     WandbSummaryRequiredGate,
-    _WandbSummarySource,
     is_captured_stream,
 )
 from phasesweep.evidence.wandb import (
@@ -55,36 +55,44 @@ from phasesweep.evidence.wandb import (
     locate_wandb_position,
     poll_wandb_summary,
 )
-from phasesweep.runtime.files import broken_symlink_detail, file_sha256, resolved_file_change_ns
+from phasesweep.formats import (
+    EVIDENCE_PROVENANCE_SCHEMA_VERSION,
+    LOG_REGEX_EVALUATION_REVISION,
+    OBJECTIVE_ENVELOPE_SCHEMA_VERSION,
+    RETAINED_EVIDENCE_SCHEMA_VERSION,
+)
+from phasesweep.runtime.files import broken_symlink_detail, file_sha256
 from phasesweep.runtime.json import (
     NonFiniteJsonConstantError,
     finite_nonnegative,
+    json_float,
+    json_object,
+    json_path,
+    json_required,
     strict_json_loads,
+    versioned_object,
 )
 from phasesweep.runtime.time import utc_now_iso
 
 if TYPE_CHECKING:
     from phasesweep.runtime.json import JsonObject, JsonValue
-    from phasesweep.tracking.records import MlflowCapture, MlflowQuery, MlflowTarget, RunBinding
+    from phasesweep.tracking.records import (
+        MlflowCapture,
+        MlflowQuery,
+        MlflowTarget,
+        RunBinding,
+        RunIdentity,
+    )
 
 log = logging.getLogger(__name__)
 
-# Objective-evidence provenance schema version.
-EVIDENCE_PROVENANCE_SCHEMA_VERSION = 9
-# Retained evidence is indexed by configured path and named by its recorded file digest.
-RETAINED_EVIDENCE_SCHEMA_VERSION = 1
-# Log-regex evaluation revision included in the extractor contract.
-LOG_REGEX_EVALUATION_REVISION = 3
-
 
 def extractor_config_fingerprint(cfg: ObjectiveExtractor) -> str:
-    """Hash the extractor configuration and applicable evaluation revision.
-
-    A tracker's read controls bound how long the read waits, not what it reads, so they stay out.
+    """Hash the extractor configuration, without its tracker read controls.
 
     :param ObjectiveExtractor cfg: Concrete extractor config to fingerprint.
-    :return str: Hex SHA-256 of the canonical configuration without its tracker read controls
-        and, for log-regex, its evaluation revision.
+    :return str: Hex SHA-256 of the canonical configuration, with the log-regex evaluation
+        revision for a log-regex extractor.
     """
     payload = cfg.model_dump(mode="json", exclude=set(TRACKER_READ_CONTROLS))
     if isinstance(cfg, LogRegexExtractor):
@@ -93,11 +101,11 @@ def extractor_config_fingerprint(cfg: ObjectiveExtractor) -> str:
     return hashlib.sha256(dumped.encode("utf-8")).hexdigest()
 
 
-def _file_digest(raw: bytes) -> dict[str, Any]:
+def _file_digest(raw: bytes) -> JsonObject:
     """Return the digest fields shared by every file-based evidence source.
 
     :param bytes raw: Exact evidence bytes as read for extraction.
-    :return dict[str, Any]: ``sha256`` and ``size_bytes`` of those bytes.
+    :return JsonObject: ``sha256`` and ``size_bytes`` of those bytes.
     """
     return {"sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)}
 
@@ -110,87 +118,53 @@ class StaleEvidenceError(OSError):
     """The evidence cannot be attributed to the current attempt."""
 
 
-def _link_refusal(owner: Path, relative: str | Path, *, directory: bool) -> str | None:
-    """Name a link in a configured path whose target is missing or not the kind required.
+def trial_file(
+    trial_dir: Path,
+    attempt_dir: Path,
+    relative: str | Path,
+    *,
+    check: Literal["contained", "links", "none"] = "contained",
+    directory: bool = False,
+) -> Path:
+    """Locate a configured path: a captured stream in the attempt directory, any other in the trial's.
 
-    :param Path owner: The directory the configured path is relative to.
-    :param str | Path relative: Configured path.
+    :param Path trial_dir: The trial directory the trainer writes into.
+    :param Path attempt_dir: The attempt's directory, holding its captured streams.
+    :param str | Path relative: Configured path, relative to its owning directory.
+    :param str check: ``contained`` refuses an unusable link or a path resolving outside its
+        directory, ``links`` only an unusable link, and ``none`` nothing.
     :param bool directory: The path must reach a directory rather than a regular file.
-    :return str | None: The diagnostic naming the link and its target, or ``None``.
+    :raises TrialPathError: The path fails ``check``; the message names the link or target.
+    :return Path: The owning directory joined with ``relative``.
     """
+    owner = attempt_dir if is_captured_stream(relative) else trial_dir
+    path = owner / relative
+    if check == "none":
+        return path
     detail = broken_symlink_detail(
         owner, relative, require_directory=directory, require_file=not directory
     )
-    return None if detail is None else f"Could not read `{relative}` because {detail}."
-
-
-def attempt_file(trial_dir: Path, relative: str | Path) -> Path:
-    """Return a trial-relative evidence path, refusing one the attempt may not be scored from.
-
-    PhaseSweep reads a trial's objective, constraints, observations, gate values and
-    digests only from files inside that trial's directory. Config load already refuses
-    absolute and ``..`` paths, so a link is the only way out, and several trials whose
-    links name one shared file would all be scored from whichever trainer wrote it last.
-    A link that stays inside the trial, such as ``latest -> checkpoint-500``, reads as
-    usual. A link whose target is missing or is not the kind of file required names the
-    link and its target. An ordinary missing file keeps the caller's own not-found handling.
-
-    :param Path trial_dir: The trial directory the file must resolve inside.
-    :param str | Path relative: Configured trial-relative path of a regular file.
-    :raises TrialPathError: A link is unusable or the path resolves outside ``trial_dir``.
-    :return Path: ``trial_dir / relative``, unchanged, for the caller to read.
-    """
-    path = trial_dir / relative
-    if refusal := _link_refusal(trial_dir, relative, directory=False):
-        raise TrialPathError(refusal)
+    if detail is not None:
+        raise TrialPathError(f"Could not read `{relative}` because {detail}.")
+    if check == "links":
+        return path
     try:
         resolved = path.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         if isinstance(exc, RuntimeError):
             raise TrialPathError(f"Could not resolve {path}: {exc}") from exc
         resolved = path.resolve()
-    if not resolved.is_relative_to(trial_dir.resolve()):
+    if not resolved.is_relative_to(owner.resolve()):
         if is_captured_stream(relative):
             raise TrialPathError(
                 f"Captured stream `{relative}` resolves to {resolved}, outside its attempt "
-                f"directory {trial_dir}. Restore the attempt's captured stream."
+                f"directory {owner}. Restore the attempt's captured stream."
             )
         raise TrialPathError(
-            f"`{relative}` in trial directory {trial_dir} resolves to {resolved}, outside the "
+            f"`{relative}` in trial directory {owner} resolves to {resolved}, outside the "
             "trial. Have the trainer write it under PHASESWEEP_TRIAL_DIR."
         )
     return path
-
-
-def trial_file(
-    trial_dir: Path,
-    attempt_dir: Path,
-    relative: str | Path,
-    *,
-    checked: bool = True,
-) -> Path:
-    """Return where a configured trial path is read from.
-
-    Every extractor, gate and verification of a configured path resolves it here, so they
-    agree on the file. A captured stream (:func:`is_captured_stream`) is the attempt's own,
-    kept in its attempt directory; any other path is a trainer file inside the trial
-    directory, as :func:`attempt_file` resolves and checks it.
-
-    :param Path trial_dir: The trial directory the trainer writes into.
-    :param Path attempt_dir: The attempt's directory, holding its captured streams.
-    :param str | Path relative: Configured trial-relative path.
-    :param bool checked: Check the path against the directory that owns it. ``False``
-        only locates it: for a gate that tests an artifact wherever its links lead, or to
-        name the file in a diagnostic.
-    :raises TrialPathError: A checked path contains an unusable link or resolves outside its
-        directory.
-    :return Path: The path to read.
-    """
-    if is_captured_stream(relative):
-        return attempt_file(attempt_dir, relative) if checked else attempt_dir / relative
-    if not checked:
-        return trial_dir / relative
-    return attempt_file(trial_dir, relative)
 
 
 def retained_evidence_dir(attempt_dir: Path, relative: str) -> Path:
@@ -204,38 +178,25 @@ def retained_evidence_dir(attempt_dir: Path, relative: str) -> Path:
     return attempt_dir / f"retained-evidence-v{RETAINED_EVIDENCE_SCHEMA_VERSION}" / path_key
 
 
-def retained_evidence_file(
-    attempt_dir: Path, relative: str, *, digest: str | None = None
-) -> Path | None:
-    """Find the retained score file for this attempt and path, if a rerun saved it.
+def retained_evidence_digests(attempt_dir: Path, relative: str) -> set[str]:
+    """List the digests of the copies this attempt retains of a configured file path.
 
     :param Path attempt_dir: Producing attempt's audit directory.
     :param str relative: Configured path, relative to the trial directory.
-    :param str | None digest: Expected digest for a frozen objective, or None while re-reading.
-    :raises TrialPathError: The retained file has no unambiguous, readable original contents.
-    :return Path | None: The retained file, or None if this attempt has no capture of that path.
+    :raises TrialPathError: A copy is an unusable link or resolves outside the attempt directory.
+    :return set[str]: Each retained copy's name, the digest of its original bytes; empty when
+        none is retained.
     """
     directory = retained_evidence_dir(attempt_dir, relative)
-    if digest is not None:
-        path = directory / digest
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            return None
-    else:
-        try:
-            paths = [entry for entry in directory.iterdir() if is_sha256_hex(entry.name)]
-        except FileNotFoundError:
-            return None
-        if not paths:
-            return None
-        if len(paths) != 1:
-            raise TrialPathError(f"Several retained files claim {relative!r} in {attempt_dir}.")
-        path = paths[0]
-    retained = attempt_file(attempt_dir, path.relative_to(attempt_dir))
-    if digest is None and file_sha256(retained) != retained.name:
-        raise TrialPathError(f"Retained evidence at {retained} no longer has its original bytes.")
-    return retained
+    try:
+        held = {entry.name for entry in directory.iterdir() if is_sha256_hex(entry.name)}
+    except FileNotFoundError:
+        return set()
+    for name in held:
+        retained = trial_file(attempt_dir, attempt_dir, (directory / name).relative_to(attempt_dir))
+        if not retained.is_file():
+            raise TrialPathError(f"Retained evidence at {retained} is not a regular file.")
+    return held
 
 
 def resolve_evidence_file(
@@ -246,93 +207,93 @@ def resolve_evidence_file(
     :param Path trial_dir: Directory containing trainer outputs.
     :param Path attempt_dir: Directory containing retained files and captured streams.
     :param str relative: Configured path of the measured file.
-    :param str | None digest: Expected digest when verifying a frozen measurement.
+    :param str | None digest: Recorded digest when verifying a frozen measurement; only the
+        copy with that digest is used.
     :raises TrialPathError: The retained copy or configured path cannot be used.
     :return tuple[Path, bool]: The path to read and whether it is a retained copy.
     """
-    retained = retained_evidence_file(attempt_dir, relative, digest=digest)
-    if retained is not None:
-        return retained, True
-    return trial_file(trial_dir, attempt_dir, relative), False
-
-
-def unusable_link(
-    trial_dir: Path, attempt_dir: Path, relative: str | Path, *, directory: bool = False
-) -> str | None:
-    """Name an unusable link for a gate that locates its path unchecked.
-
-    The same rule :func:`attempt_file` refuses with, applied in the directory
-    :func:`trial_file` locates the path in.
-
-    :param Path trial_dir: The trial directory the trainer writes into.
-    :param Path attempt_dir: The attempt's directory, holding its captured streams.
-    :param str | Path relative: Configured trial-relative path.
-    :param bool directory: The path must reach a directory rather than a regular file,
-        defaults to False.
-    :return str | None: The diagnostic naming the link and its target, or ``None``.
-    """
-    owner = attempt_dir if is_captured_stream(relative) else trial_dir
-    return _link_refusal(owner, relative, directory=directory)
+    held = retained_evidence_digests(attempt_dir, relative)
+    if digest is not None:
+        held &= {digest}
+    if not held:
+        return trial_file(trial_dir, attempt_dir, relative), False
+    if len(held) != 1:
+        raise TrialPathError(f"Several retained files claim {relative!r} in {attempt_dir}.")
+    name = held.pop()
+    copy = (retained_evidence_dir(attempt_dir, relative) / name).relative_to(attempt_dir)
+    retained = trial_file(attempt_dir, attempt_dir, copy)
+    if digest is None and file_sha256(retained) != name:
+        raise TrialPathError(f"Retained evidence at {retained} no longer has its original bytes.")
+    return retained, True
 
 
 def _require_before_next_launch(
-    trial_dir: Path, relative: str, target: Path, evidence_before: float | str | None
+    ctx: TrialContext, relative: str, target: Path, *, tree_sha256: str | None = None
 ) -> None:
-    """Refuse a shared artifact whose state cannot be attributed to the earlier attempt.
+    """Refuse a shared file or tree that the next launch in the directory did not stamp as it is now.
 
-    :param Path trial_dir: Directory shared by a trial's attempts.
-    :param str relative: Configured trial-relative artifact path.
+    Stamps decide rather than times, since a one-second filesystem clock can date a change
+    made just after that launch before it.
+
+    :param TrialContext ctx: Attempt being read, with the next launch's baseline.
+    :param str relative: Configured trial-relative path.
     :param Path target: Location already resolved by the evidence reader.
-    :param float | str | None evidence_before: Next launch time, an attribution failure, or None.
-    :raises StaleEvidenceError: The artifact can no longer be attributed to this attempt.
-    :raises OSError: The artifact or a link to it could not be inspected.
+    :param str | None tree_sha256: Digest of the tree a directory size gate measured, from
+        :func:`walk_directory`, defaults to None for a file.
+    :raises StaleEvidenceError: The path can no longer be attributed to this attempt.
+    :raises OSError: The file could not be inspected.
     """
-    if evidence_before is None or is_captured_stream(relative):
+    later = ctx.next_launch
+    if later is None or is_captured_stream(relative):
         return
-    if isinstance(evidence_before, str):
+    if isinstance(later, str):
+        raise StaleEvidenceError(f"`{target}` cannot be attributed to this attempt: {later}.")
+    if relative not in later.files:
         raise StaleEvidenceError(
-            f"`{target}` cannot be attributed to this attempt: {evidence_before}."
+            f"`{relative}` cannot be attributed to this attempt: the later attempt that reused "
+            "its directory launched with reading settings that do not read it, so nothing "
+            "records how this attempt left it."
         )
-    if resolved_file_change_ns(trial_dir, target) >= round(evidence_before * 1e9):
+    recorded = later.files[relative]
+    if recorded is None:
+        raise StaleEvidenceError(
+            f"`{relative}` cannot be attributed to this attempt: it could not be inspected when "
+            "a later attempt reused its directory."
+        )
+    trial_root = ctx.trial_dir.resolve()
+    resolved = target.resolve()
+    current = (
+        resolved.relative_to(trial_root).as_posix()
+        if resolved.is_relative_to(trial_root)
+        else resolved.as_posix()
+    )
+    if isinstance(recorded, FileStamp):
+        same = recorded.path == current and recorded.unchanged(target.stat())
+    elif isinstance(recorded, DirectoryStamp):
+        same = recorded.path == current and recorded.tree_sha256 == tree_sha256
+    else:
+        same = False
+    if not same:
         raise StaleEvidenceError(
             f"`{target}` changed after this attempt finished and another attempt reused its "
             "directory. The earlier value cannot be recovered from this path."
         )
 
 
-def _written_before_launch(
-    ctx: TrialContext,
-    relative: str,
-    target: Path,
-    *,
-    evidence_before: float | str | None = None,
-) -> bool:
+def _written_before_launch(ctx: TrialContext, relative: str, target: Path) -> bool:
     """Say whether a value file an attempt reads was written by an earlier attempt of its trial.
 
-    Only the trial's own attempts write in its directory, so a value file there is the trial's
-    result whichever of them wrote it; the answer only decides what the trial discloses, and
-    what a read that finds no value there implies.
-    A recorded file is this attempt's when its size or modification time changes, or when its
-    change time changes while its hard-link count stays the same. This compares the file to
-    its own earlier stamp and covers copies that preserve modification time.
-    A file at a target that held none at launch was created during the attempt. Any other
-    target, such as one reached through a retargeted link or one the baseline could not
-    inspect, is this attempt's when its modification time is after the baseline write, or its
-    change time is at or after that write. A write can share the baseline's clock tick. This
-    comparison assumes the trial and attempt directories share a clock.
+    A stamped file is compared with its stamp; any other target with the baseline file's
+    write time, which assumes the trial and attempt directories share a clock.
 
     :param TrialContext ctx: Attempt whose launch baseline identifies earlier writes.
     :param str relative: Configured trial-relative path.
     :param Path target: Current location of evidence after containment checks.
-    :param float | str | None evidence_before: Unix time the shared value file must predate,
-        or the reason it cannot be attributed to the attempt, defaults to None.
-    :raises StaleEvidenceError: The file changed after a later launch in its directory.
     :raises OSError: The current file or the baseline record could not be inspected.
     :return bool: Whether the file predates this attempt in a directory an earlier one used.
     """
     if is_captured_stream(relative):
         return False
-    _require_before_next_launch(ctx.trial_dir, relative, target, evidence_before)
     baseline = ctx.baseline
     if baseline is None or not baseline.reused:
         return False
@@ -348,6 +309,29 @@ def _written_before_launch(
     return not (info.st_mtime_ns > launch_stamp or info.st_ctime_ns >= launch_stamp)
 
 
+def _evidence_file(ctx: TrialContext, relative: str, *, stale_check: bool = True) -> Path:
+    """Locate a value file and note in ``ctx.earlier_files`` when an earlier attempt wrote it.
+
+    :param TrialContext ctx: Attempt being read, with its baseline and the next launch's.
+    :param str relative: Configured trial-relative path.
+    :param bool stale_check: Refuse a file a later launch in the directory may have changed.
+    :raises TrialPathError: The path has an unusable link or resolves outside its directory.
+    :raises StaleEvidenceError: The file changed after a later launch in its directory.
+    :raises FileNotFoundError: The path is not a regular file.
+    :raises OSError: The file could not be inspected.
+    :return Path: The retained copy or the file itself.
+    """
+    target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, relative)
+    if not target.is_file():
+        raise FileNotFoundError(target)
+    if not retained:
+        if stale_check:
+            _require_before_next_launch(ctx, relative, target)
+        if _written_before_launch(ctx, relative, target):
+            ctx.earlier_files.append(relative)
+    return target
+
+
 def load_json_value(
     ctx: TrialContext,
     relative_path: str,
@@ -357,7 +341,7 @@ def load_json_value(
 ) -> JsonValue:
     """Load a dotted JSON value and record whether an earlier attempt wrote the file.
 
-    :param TrialContext ctx: Attempt being read, including its baseline and next launch cutoff.
+    :param TrialContext ctx: Attempt being read, with its baseline and the next launch's.
     :param str relative_path: Configured trial-relative JSON file path.
     :param str key: Dot-separated key path to read from the JSON object.
     :param JsonObject | None digest: Optional sink for the digest and size of the bytes parsed.
@@ -372,14 +356,7 @@ def load_json_value(
         duplicate object keys, or a rejected JSON constant).
     :return JsonValue: The value at the requested key.
     """
-    target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, relative_path)
-    if not target.is_file():
-        raise FileNotFoundError(target)
-    if not retained and _written_before_launch(
-        ctx, relative_path, target, evidence_before=ctx.evidence_before
-    ):
-        ctx.earlier_files.append(relative_path)
-    raw = target.read_bytes()
+    raw = _evidence_file(ctx, relative_path).read_bytes()
     if digest is not None:
         digest.update(_file_digest(raw))
     cur = strict_json_loads(raw.decode("utf-8"))
@@ -451,22 +428,6 @@ def _json_noun(value: object) -> str:
     return "a list"
 
 
-def json_float(value: Any, *, label: str) -> float:
-    """Require a JSON number and convert it to float with a keyed error message.
-
-    :param Any value: JSON scalar value to coerce.
-    :param str label: Human-readable key or metric label for errors.
-    :raises ValueError: If ``value`` is not an integer or float, excluding booleans.
-    :return float: Coerced numeric value.
-    """
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"Value at {label!r} is not a JSON number: {value!r}")
-    try:
-        return float(value)
-    except OverflowError as exc:
-        raise ValueError(f"Value at {label!r} is outside the finite scalar range.") from exc
-
-
 class ExtractorError(RuntimeError):
     """An extraction failure that marks the trial failed."""
 
@@ -476,47 +437,25 @@ class DeadlineExceededError(ExtractorError):
 
 
 class EvidenceUnreadableError(ExtractorError):
-    """Raised when the tracker gave no answer about the trial's remote evidence.
-
-    An outage, rejected credentials, a missing SDK or a failed reader worker says nothing
-    about the trial, so its finished training waits for a later read instead of failing.
-    """
+    """The tracker gave no answer about the trial's evidence; the trial waits for a later read."""
 
 
 class NothingToScoreError(ExtractorError):
-    """Raised when an attempt in a directory an earlier attempt used left nothing to score there.
-
-    The trainer exited 0, but the value file is missing, or an earlier attempt of the trial
-    wrote it and it does not parse, or the attempt's own captured stream has no match, or at
-    the deadline its W&B run and its trial's earlier runs leave no result to score. Such an
-    attempt can never succeed in that directory, which says nothing about the
-    configuration, so it is owed a rerun in a fresh directory instead of failing.
-    """
-
-
-def _in_reused_directory(ctx: TrialContext) -> bool:
-    """Say whether an attempt ran in a directory an earlier attempt of its trial used.
-
-    :param TrialContext ctx: The attempt being read.
-    :return bool: Whether its baseline records a reused directory.
-    """
-    return ctx.baseline is not None and ctx.baseline.reused
+    """An attempt in a reused directory left nothing to score there; it is owed a fresh directory."""
 
 
 def _read_failure(ctx: TrialContext, relative: str, exc: BaseException) -> type[ExtractorError]:
     """Choose the extractor error for a value file that gave no value.
 
-    A missing file, or one an earlier attempt of the trial wrote that is not valid UTF-8 or
-    JSON, leaves nothing to score in a reused directory. A file that parses is evidence: a
-    missing key or a non-number in it fails the trial as in a fresh directory, where a
-    corrected reading setting can still re-read it, and so does a refused location.
+    In a reused directory a missing file, or an unparsed one an earlier attempt wrote, leaves
+    nothing to score; anything else fails the trial.
 
     :param TrialContext ctx: The attempt being read.
     :param str relative: Configured trial-relative path of the file.
     :param BaseException exc: Why the read gave no value.
     :return type[ExtractorError]: :class:`NothingToScoreError` or :class:`ExtractorError`.
     """
-    if not _in_reused_directory(ctx):
+    if not ctx.reused:
         return ExtractorError
     if isinstance(exc, FileNotFoundError):
         return NothingToScoreError
@@ -537,30 +476,6 @@ def _non_finite_text(constant: str) -> str:
     return f"holds {constant}, which is not a finite number; a diverged run writes it"
 
 
-def _gate_unavailable(
-    ctx: TrialContext, gate_type: str, path: str, key: str, exc: Exception
-) -> GateResult:
-    """Fail a JSON gate whose file could not be read or parsed.
-
-    :param TrialContext ctx: The attempt being read.
-    :param str gate_type: The gate's configured type.
-    :param str path: Trial-relative file the gate reads.
-    :param str key: Dotted key the gate reads.
-    :param Exception exc: Failure raised while reading it.
-    :return GateResult: The failed result, marked when the attempt left nothing to score.
-    """
-    if isinstance(exc, NonFiniteJsonConstantError):
-        detail = f"{path}:{key} unavailable: the file {_non_finite_text(exc.constant)}"
-    else:
-        detail = f"{path}:{key} unavailable: {exc}"
-    return GateResult(
-        gate_type,
-        False,
-        detail,
-        nothing_to_score=_read_failure(ctx, path, exc) is NothingToScoreError,
-    )
-
-
 @contextmanager
 def _trial_json_read_errors(
     ctx: TrialContext, relative: str, target: Path, *, noun: str, trainer_step: str
@@ -572,12 +487,9 @@ def _trial_json_read_errors(
     :param Path target: Trial-relative file being read.
     :param str noun: ``JSON`` or ``JSON envelope`` diagnostic label.
     :param str trainer_step: What the trainer must do for the file to exist, a clause without
-        a final period that follows a missing-file diagnostic in parentheses, since a trainer
-        that exits 0 without it fails here. The path ends the diagnostic's own words, so no
-        punctuation sticks to it when a reader copies it.
+        a final period, put in parentheses after a missing-file diagnostic.
     :raises ExtractorError: The file is missing, unreadable, malformed, or outside the
-        attempt; the last carries the refusal's own text as the trial's failure reason. It is
-        a :class:`NothingToScoreError` when :func:`_read_failure` says so.
+        attempt; a :class:`NothingToScoreError` when :func:`_read_failure` says so.
     :return Iterator[None]: Context covering the read and parse of the same bytes.
     """
     try:
@@ -621,7 +533,7 @@ class TrialContext:
     duration_seconds: float
     wandb_environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
     wandb_query: WandbQuery | None = None
-    wandb_capture: dict[str, Any] = field(default_factory=dict, compare=False)
+    wandb_capture: JsonObject = field(default_factory=dict, compare=False)
     # Holds at most one failed capture.
     wandb_capture_failure: list[ExtractorError] = field(default_factory=list, compare=False)
     mlflow_settings: MlflowTarget | None = None
@@ -633,8 +545,9 @@ class TrialContext:
     # Configured value paths read so far from a file an earlier attempt of the trial wrote, and
     # ``wandb:<run id>`` once an earlier attempt's W&B run scored the capture.
     earlier_files: list[str] = field(default_factory=list, compare=False)
-    # End of the attributable period for mutable evidence in a directory another attempt reused.
-    evidence_before: float | str | None = None
+    # The baseline of the first later launch in a directory another attempt reused, whose stamps
+    # say which shared files are still as this attempt left them, or why there is none to read.
+    next_launch: EvidenceBaseline | str | None = field(default=None, compare=False)
     managed_envelope_path: str | None = None
     # (generation ID, attempt ID) of the earlier attempts that trained in trial_dir, oldest
     # first, whose tracker histories are the start of this trial's.
@@ -650,24 +563,32 @@ class TrialContext:
         """
         return self.worker_process or (self.attempt_id, self.attempt_dir)
 
+    @property
+    def reused(self) -> bool:
+        """Say whether the attempt ran in a directory an earlier attempt of its trial used.
+
+        :return bool: Whether its baseline records a reused directory.
+        """
+        return self.baseline is not None and self.baseline.reused
+
 
 def _extract_json(
     ctx: TrialContext,
     cfg: JsonExtractor,
-    provenance: dict[str, Any] | None = None,
+    provenance: JsonObject | None = None,
 ) -> float:
     """Read a trial-relative JSON file and extract its numeric value.
 
     :param TrialContext ctx: Trial identity; the file is read from its ``trial_dir``, or its
         ``attempt_dir`` for a captured stream.
     :param JsonExtractor cfg: Relative file path and dotted numeric key.
-    :param dict | None provenance: Optional source-evidence sink.
+    :param JsonObject | None provenance: Optional source-evidence sink.
     :raises ExtractorError: The file or key is missing, the file resolves outside the attempt,
         JSON is invalid, or the value is nonnumeric.
     :return float: Configured numeric value.
     """
     digest: JsonObject = {}
-    target = trial_file(ctx.trial_dir, ctx.attempt_dir, cfg.path, checked=False)
+    target = trial_file(ctx.trial_dir, ctx.attempt_dir, cfg.path, check="none")
     try:
         with _trial_json_read_errors(
             ctx,
@@ -709,27 +630,20 @@ def _it_reports(value: object) -> str:
 def _extract_json_envelope(
     ctx: TrialContext,
     cfg: JsonEnvelopeExtractor,
-    provenance: dict[str, Any] | None = None,
+    provenance: JsonObject | None = None,
 ) -> float:
-    """Validate and extract an attempt-bound JSON result envelope.
-
-    The envelope names the attempt that wrote it: this one, or an earlier attempt that
-    trained in the trial's directory, whose envelope is the trial's result and is listed in
-    ``ctx.earlier_files``. A missing envelope in a reused directory leaves nothing to score,
-    and so does one that does not parse when its stamps show an earlier attempt wrote it
-    (:func:`_written_before_launch`), as for a JSON file.
+    """Validate and extract the result envelope of this attempt or an earlier one of its trial.
 
     :param TrialContext ctx: Current trial identity and resolved-overrides digest.
     :param JsonEnvelopeExtractor cfg: Expected objective and evaluation policy.
-    :param dict[str, Any] | None provenance: Optional sink that receives the
-        frozen evidence ``source`` payload — envelope digest plus the
-        validated evaluation metadata — on success.
-    :raises ExtractorError: If the envelope is missing, resolves outside the attempt
-        directory, is malformed, or belongs to an attempt that is not this trial's.
-    :return float: Validated objective value from the envelope.
+    :param JsonObject | None provenance: Optional sink for the envelope's digest and
+        validated evaluation metadata.
+    :raises ExtractorError: The envelope is missing, outside the attempt, malformed, or not
+        this trial's.
+    :return float: The objective value.
     """
     path = ctx.managed_envelope_path or cfg.path
-    target = trial_file(ctx.trial_dir, ctx.attempt_dir, path, checked=False)
+    target = trial_file(ctx.trial_dir, ctx.attempt_dir, path, check="none")
     with _trial_json_read_errors(
         ctx,
         path,
@@ -740,17 +654,19 @@ def _extract_json_envelope(
             f"0 only; it writes `{path}` under PHASESWEEP_TRIAL_DIR"
         ),
     ):
-        source, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, path)
-        # Bytes that do not parse name no attempt, so the file's stamps say whose they are.
-        if not retained and _written_before_launch(ctx, path, source):
-            ctx.earlier_files.append(path)
-        raw = source.read_bytes()
+        # The envelope names the attempt that wrote it, so a later launch's rewrite is refused
+        # by its identity rather than by the directory's stamps.
+        raw = _evidence_file(ctx, path, stale_check=False).read_bytes()
         data = strict_json_loads(raw.decode("utf-8"))
 
-    if not isinstance(data, dict):
-        raise ExtractorError(f"JSON envelope at {target} must be an object.")
-    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
-        raise ExtractorError(f"JSON envelope at {target} must use schema_version 1.")
+    try:
+        data = versioned_object(
+            data,
+            record=f"JSON envelope at {target}",
+            version=OBJECTIVE_ENVELOPE_SCHEMA_VERSION,
+        )
+    except ValueError as exc:
+        raise ExtractorError(f"{exc}.") from exc
     if data.get("status") != "complete":
         raise ExtractorError(f"JSON envelope at {target} must report status='complete'.")
     # An earlier attempt of the trial that trained in its directory wrote the trial's result.
@@ -826,8 +742,6 @@ def _extract_json_envelope(
         value = json_float(objective.get("value"), label="objective.value")
     except ValueError as exc:
         raise ExtractorError(str(exc)) from exc
-    if not math.isfinite(value):
-        raise ExtractorError(f"JSON envelope at {target} has a non-finite objective value.")
     if provenance is not None:
         provenance["source"] = {
             "kind": "file",
@@ -853,37 +767,31 @@ def _extract_json_envelope(
 def _extract_log_regex(
     ctx: TrialContext,
     cfg: LogRegexExtractor,
-    provenance: dict[str, Any] | None = None,
+    provenance: JsonObject | None = None,
 ) -> float:
-    """Select a numeric regex match and digest the complete log file.
+    """Select a numeric regex match from a log, digesting the whole file.
 
-    A trainer log kept across a trial's attempts is the trial's log, so every line counts,
-    whichever attempt wrote it. First selection
-    stops matching after its first numeric hit but continues reading for the digest.
-    Warn when a numeric result leaves unparseable captures behind.
-    Provenance includes the selected 1-based line and numeric match count.
-
-    :param TrialContext ctx: Trial identity; the log is read from its ``trial_dir``, or its
-        ``attempt_dir`` for a captured stream.
+    :param TrialContext ctx: The attempt being read.
     :param LogRegexExtractor cfg: Log path, named value group, and first/last/min/max selector.
-    :param dict | None provenance: Optional source-evidence sink.
-    :raises ExtractorError: The log is missing, outside the attempt, unreadable, changed after
-        a later launch, has no numeric match, has a non-finite match under ``min`` or ``max``,
-        or a line eligible for matching is invalid UTF-8; a :class:`NothingToScoreError` for a
-        missing log or a captured stream with no match in a reused directory.
+    :param JsonObject | None provenance: Optional sink for the digest, selected 1-based line
+        and numeric match count.
+    :raises ExtractorError: The log is missing, outside the attempt, unreadable, stale, has
+        no numeric match, has a non-finite match under ``min`` or ``max``, or a searched line
+        is invalid UTF-8; a :class:`NothingToScoreError` for a missing log or a captured
+        stream with no match in a reused directory.
     :return float: Selected match value.
     """
     try:
-        target, retained = resolve_evidence_file(ctx.trial_dir, ctx.attempt_dir, cfg.file)
-        if not target.is_file():
-            raise _read_failure(ctx, cfg.file, FileNotFoundError(target))(
-                f"Log file not found: {target} (the trainer must write `{cfg.file}` under "
-                "PHASESWEEP_TRIAL_DIR; `stdout.log` and `stderr.log` are written automatically)"
-            )
-    except TrialPathError as exc:
+        target = _evidence_file(ctx, cfg.file)
+    except (TrialPathError, StaleEvidenceError) as exc:
         raise ExtractorError(str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise _read_failure(ctx, cfg.file, exc)(
+            f"Log file not found: {exc.args[0]} (the trainer must write `{cfg.file}` under "
+            "PHASESWEEP_TRIAL_DIR; `stdout.log` and `stderr.log` are written automatically)"
+        ) from exc
     except OSError as exc:
-        raise ExtractorError(f"Could not inspect log file {cfg.file!r}: {exc}") from exc
+        raise ExtractorError(f"Could not read log file {cfg.file!r}: {exc}") from exc
 
     pattern = re.compile(cfg.pattern)
 
@@ -896,10 +804,6 @@ def _extract_log_regex(
     count = 0
     first_unparseable: str | None = None
     try:
-        if not retained and _written_before_launch(
-            ctx, cfg.file, target, evidence_before=ctx.evidence_before
-        ):
-            ctx.earlier_files.append(cfg.file)
         with target.open("r", encoding="utf-8", errors="surrogateescape", newline="") as fh:
             for line_no, raw_text in enumerate(fh, 1):
                 raw_line = raw_text.encode("utf-8", errors="surrogateescape")
@@ -946,8 +850,6 @@ def _extract_log_regex(
                         break
     except UnicodeError as exc:
         raise ExtractorError(f"Log file is not valid UTF-8 at {target}: {exc}") from exc
-    except StaleEvidenceError as exc:
-        raise ExtractorError(str(exc)) from exc
     except OSError as exc:
         raise ExtractorError(f"Could not read log file at {target}: {exc}") from exc
 
@@ -967,7 +869,7 @@ def _extract_log_regex(
     if result is None:
         # A resumed trainer that skips finished work prints nothing to its own stream. A
         # trainer log in the trial directory is the trial's, which a corrected pattern re-reads.
-        unscored = _in_reused_directory(ctx) and is_captured_stream(cfg.file)
+        unscored = ctx.reused and is_captured_stream(cfg.file)
         raise (NothingToScoreError if unscored else ExtractorError)(
             f"No matches for {cfg.pattern!r} in {target}"
         )
@@ -1016,17 +918,10 @@ def _earlier_wandb_runs(ctx: TrialContext) -> list[WandbRunAddress]:
     return runs
 
 
-def _capture_wandb(
-    ctx: TrialContext, cfg: _WandbSummarySource, *, deadline: float | None = None
-) -> dict[str, Any]:
+def _capture_wandb(ctx: TrialContext, *, deadline: float | None) -> JsonObject:
     """Share one W&B capture or capture failure between the attempt's consumers.
 
-    The attempt's own run is the capture's identity. A rerun's capture is assembled from that
-    run and the runs of its trial's earlier attempts (:func:`poll_wandb_summary`); one an
-    earlier run scored lists that run in ``ctx.earlier_files``.
-
-    :param TrialContext ctx: Trial identity and optional shared query/capture.
-    :param _WandbSummarySource cfg: Source for a one-off query if needed.
+    :param TrialContext ctx: Trial identity, the phase's W&B query and the shared capture.
     :param float | None deadline: Absolute monotonic deadline, also bounded by the source timeout.
     :raises DeadlineExceededError: The execution deadline prevents capture, or cut short the
         poll that a deadline verdict needs.
@@ -1038,21 +933,15 @@ def _capture_wandb(
         :class:`NothingToScoreError` when at the deadline a rerun's run and its trial's earlier
         runs leave no result to score.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
-    :return dict: Finished run identity, numeric values, present keys, and retrieval time.
+    :return JsonObject: Finished run identity, numeric values, present keys, and retrieval time.
     """
     if ctx.wandb_capture:
         return ctx.wandb_capture
     if ctx.wandb_capture_failure:
         raise ctx.wandb_capture_failure[0]
-    query = ctx.wandb_query or WandbQuery(
-        cfg,
-        (cfg.metric_key,) if isinstance(cfg, WandbExtractor) else (),
-        tuple(cfg.keys) if isinstance(cfg, WandbSummaryRequiredGate) else (),
-        objective_key=cfg.metric_key if isinstance(cfg, WandbExtractor) else None,
-        merged_keys=(cfg.metric_key,)
-        if isinstance(cfg, WandbExtractor) and cfg.merge_attempts
-        else (),
-    )
+    query = ctx.wandb_query
+    if query is None:
+        raise ExtractorError("W&B capture requires the phase's W&B query.")
     source = query.source
     run_id = ctx.attempt_id
     poll_deadline = time.monotonic() + source.timeout_seconds
@@ -1098,10 +987,8 @@ def _capture_wandb(
                 )
         except (WandbPollTimeout, WandbRunMissingError) as exc:
             unanswered = isinstance(exc, WandbPollTimeout) and not exc.reached
-            # The worker stops polling a reserve before its deadline so that its report arrives
-            # in time, so the clock is usually still short of that deadline here. A poll that
-            # ended before the evidence was complete while the execution deadline was the
-            # binding limit was cut short by it, whether or not the clock has passed it.
+            # The worker stops a reserve before its deadline, so the clock need not have passed
+            # it for a binding execution deadline to have cut the poll short.
             error: type[ExtractorError] = (
                 DeadlineExceededError
                 if capped
@@ -1179,29 +1066,24 @@ def _capture_wandb(
 def _extract_wandb(
     ctx: TrialContext,
     cfg: WandbExtractor,
-    provenance: dict[str, Any] | None = None,
+    provenance: JsonObject | None = None,
     *,
     deadline: float | None = None,
 ) -> float:
-    """Read one finite numeric key from the shared finished W&B capture.
-
-    Objective provenance includes the source and remote capture; its advisory
-    evaluation position remains unset until locate_objective_position runs.
+    """Read one numeric key from the shared finished W&B capture.
 
     :param TrialContext ctx: Attempt whose shared capture supplies the value.
     :param WandbExtractor cfg: Remote target and exact summary key.
-    :param dict | None provenance: Optional objective-evidence sink.
+    :param JsonObject | None provenance: Optional objective-evidence sink.
     :param float | None deadline: Absolute monotonic deadline for capture.
     :raises ExtractorError: Capture fails or the selected key is not finite numeric evidence.
     :return float: Selected metric value.
     """
-    capture = _capture_wandb(ctx, cfg, deadline=deadline)
+    capture = _capture_wandb(ctx, deadline=deadline)
     try:
-        value = json_float(capture["values"][cfg.metric_key], label=cfg.metric_key)
+        value = json_float(json_path(capture, "values", cfg.metric_key), label=cfg.metric_key)
     except (ValueError, KeyError) as exc:
         raise ExtractorError(f"W&B key {cfg.metric_key!r} has no valid numeric evidence.") from exc
-    if not math.isfinite(value):
-        raise ExtractorError(f"W&B key {cfg.metric_key!r} is non-finite.")
     if provenance is not None:
         # Only the objective records provenance; the run that supplied it is the attempt's own
         # unless an earlier attempt's run scored the capture.
@@ -1219,37 +1101,38 @@ def _extract_wandb(
 def locate_objective_position(
     ctx: TrialContext,
     cfg: ObjectiveExtractor,
-    provenance: dict[str, Any],
+    provenance: JsonObject,
     *,
     deadline: float | None = None,
 ) -> None:
-    """Add an advisory W&B evaluation position after the objective is accepted.
-
-    Failed or expired history reads leave the position unset and retain the
-    accepted objective. Only W&B needs this lookup: envelope and MLflow objectives
-    record their position at extraction, and json and log_regex record none.
+    """Add an accepted W&B objective's evaluation position, left unset when history gives none.
 
     :param TrialContext ctx: Accepted attempt.
     :param ObjectiveExtractor cfg: Objective extractor.
-    :param dict provenance: Objective evidence updated in place.
+    :param JsonObject provenance: Objective evidence updated in place.
     :param float | None deadline: Remaining absolute monotonic execution deadline.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
     """
     if not isinstance(cfg, WandbExtractor):
         return
-    progress = provenance["source"]["evaluation"]["progress"]
+    progress = json_path(provenance, "source", "evaluation", "progress")
     capture = provenance["remote_capture"]
     # The position is read in the run whose summary supplied the objective.
-    source_run = provenance["source"]["run_id"]
-    location = next(
+    source_run = json_path(provenance, "source", "run_id")
+    # _extract_wandb wrote these records when it accepted the objective.
+    if not isinstance(progress, dict) or not isinstance(capture, dict):
+        raise TypeError("W&B objective provenance has no progress record or capture")
+    if not isinstance(source_run, str):
+        raise TypeError("W&B objective provenance names no source run")
+    location: Mapping[str, object] = next(
         (run for run in _earlier_wandb_runs(ctx) if run["run_id"] == source_run),
         capture,
     )
     worker_id, worker_dir = ctx.process_slot
     progress["value"] = locate_wandb_position(
-        base_url=location["base_url"],
-        entity=location["entity"],
-        project=location["project"],
+        base_url=json_required(location["base_url"], str, label="base_url"),
+        entity=json_required(location["entity"], str, label="entity"),
+        project=json_required(location["project"], str, label="project"),
         run_id=source_run,
         attempt_id=worker_id,
         attempt_dir=worker_dir,
@@ -1257,19 +1140,22 @@ def locate_objective_position(
         timeout_seconds=cfg.timeout_seconds,
         metric_key=cfg.metric_key,
         axis=cfg.evaluation_axis,
-        value=capture["values"][cfg.metric_key],
+        value=json_required(
+            json_object(capture["values"])[cfg.metric_key], int, float, label=cfg.metric_key
+        ),
         environment=ctx.wandb_environment,
         deadline=deadline,
     )
 
 
-def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunBinding) -> list[RunBinding]:
+def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[RunBinding]:
     """Collect the bound runs of the earlier attempts that trained in the trial's directory.
 
     An earlier attempt that never bound a run logged nothing to merge.
 
     :param TrialContext ctx: Attempt naming its earlier attempts, oldest first.
-    :param RunBinding binding: This attempt's verified binding.
+    :param RunIdentity binding: This attempt's verified binding, or its launch identity when
+        its trainer bound no run.
     :raises ValueError: An earlier binding is unreadable or names another target or trial input.
     :return list[RunBinding]: The earlier bindings, oldest first.
     """
@@ -1297,29 +1183,27 @@ def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunBinding) -> list[Run
 
 
 def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCapture:
-    """Read each native history once, after verifying the exact bound run.
-
-    A resumed trial's histories include its earlier attempts' runs, so every selector reads
-    the trial's whole history.
+    """Read the trial's native MLflow histories once, after verifying the bound run.
 
     :param TrialContext ctx: Attempt and configured capture contract.
     :param float | None deadline: Existing execution deadline.
     :return MlflowCapture: Shared frozen evidence.
     :raises DeadlineExceededError: The execution deadline stopped the capture.
-    :raises EvidenceUnreadableError: MLflow gave no answer: it was unreachable, refused
-        access, lacked its SDK, timed out, or the reader's outcome is unknown.
-    :raises MlflowObjectiveMissingError: A finished managed first attempt lacks the objective metric.
-    :raises NothingToScoreError: A retry in a reused directory never bound a run, or it omitted
-        the objective and either logged other trainer metrics or has no earlier selected point.
+    :raises EvidenceUnreadableError: MLflow gave no answer.
+    :raises MlflowObjectiveMissingError: A finished managed first attempt lacks the objective.
+    :raises NothingToScoreError: A retry in a reused directory left no objective to select.
     :raises ExtractorError: Binding or remote evidence cannot be accepted.
     """
     from phasesweep.evidence.mlflow import validate_capture
     from phasesweep.tracking.mlflow import ObjectiveMissingError, request_operation
+    from phasesweep.tracking.records import validate_identity
     from phasesweep.tracking.session import (
         BINDING_FILE,
+        EXPECTED_BINDING_FILE,
         attempt_tracking_dir,
         gave_no_answer,
         read_attempt_binding,
+        read_record,
     )
 
     if ctx.mlflow_capture:
@@ -1330,24 +1214,29 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
         ctx.trial_dir.parent.parent, ctx.generation_id, ctx.attempt_id
     )
     # Managed runs are bound before launch, so only a trainer-owned run can be missing. A
-    # rerun in a reused directory that never opened a run skipped work, so it reruns afresh.
+    # rerun in a reused directory that never opened a run found its training finished, so
+    # its trial's earlier runs are read without one.
     unbound = not (tracking_dir / BINDING_FILE).is_file()
     never_bound = (
         "The trainer never bound its MLflow run; call "
         "phasesweep.tracking.bind_mlflow_run(run_id) inside its active run."
     )
-    if unbound and _in_reused_directory(ctx):
-        raise NothingToScoreError(never_bound)
+    binding: RunBinding | None = None
     try:
-        if unbound:
+        if unbound and not ctx.reused:
             raise ValueError(never_bound)
-        binding = read_attempt_binding(
-            tracking_dir,
-            generation_id=ctx.generation_id,
-            attempt_id=ctx.attempt_id,
-            overrides_sha256=ctx.overrides_sha256,
-        )
-        earlier = _earlier_mlflow_bindings(ctx, binding)
+        if unbound:
+            identity = validate_identity(read_record(tracking_dir / EXPECTED_BINDING_FILE))
+        else:
+            binding = identity = read_attempt_binding(
+                tracking_dir,
+                generation_id=ctx.generation_id,
+                attempt_id=ctx.attempt_id,
+                overrides_sha256=ctx.overrides_sha256,
+            )
+        earlier = _earlier_mlflow_bindings(ctx, identity)
+        if binding is None and not earlier:
+            raise ObjectiveMissingError(never_bound)
         stop = time.monotonic() + ctx.mlflow_settings["timeout_seconds"]
         worker_id, worker_dir = ctx.process_slot
         retrieved = request_operation(
@@ -1364,18 +1253,18 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
             environment=ctx.mlflow_environment or {},
             deadline=min(stop, deadline) if deadline is not None else stop,
         )
-        source_run = retrieved.pop("objective_run_id", binding["run_id"])
+        source_run = retrieved.pop("objective_run_id", None)
         if not isinstance(source_run, str):
             raise ValueError("MLflow capture names no run for its objective.")
         capture = validate_capture(retrieved)
     except ObjectiveMissingError as exc:
         # A retry with no usable objective gets a fresh directory on its next launch.
-        if _in_reused_directory(ctx):
+        if ctx.reused:
             raise NothingToScoreError(str(exc)) from exc
-        if binding["run_mode"] != "managed":
+        if identity["run_mode"] != "managed":
             raise ExtractorError(str(exc)) from exc
         raise MlflowObjectiveMissingError(str(exc)) from exc
-    except (OSError, ValueError, RuntimeError) as exc:  # every NO_ANSWER error included
+    except (OSError, ValueError, RuntimeError) as exc:  # every gave_no_answer error included
         if isinstance(exc, UnsafeProcessCleanupError):
             raise
         if not gave_no_answer(exc):
@@ -1385,7 +1274,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
         raise EvidenceUnreadableError(str(exc)) from exc
     # The objective's selected point in an earlier attempt's run discloses the trial's result
     # the way an earlier attempt's value file does; delivery still goes to the bound run.
-    if source_run != binding["run_id"]:
+    if binding is None or source_run != binding["run_id"]:
         ctx.earlier_files.append(f"mlflow:{source_run}")
     ctx.mlflow_capture.update(retrieved)
     return capture
@@ -1432,29 +1321,18 @@ def run_extractor(
     cfg: ObjectiveExtractor,
     *,
     deadline: float | None = None,
-    provenance: dict[str, Any] | None = None,
+    provenance: JsonObject | None = None,
 ) -> float:
-    """Extract a trial value and optionally retain its exact source evidence.
-
-    An expired deadline prevents even local reads; remote polling also receives
-    the remaining execution deadline.
+    """Extract a trial value and optionally record its source evidence.
 
     :param TrialContext ctx: Trial identity, outputs, and shared remote captures.
     :param ObjectiveExtractor cfg: Configured extractor.
-    :param float | None deadline: Absolute monotonic phase/run deadline.
-    :param dict | None provenance: Optional sink for the evidence schema,
-        extractor kind/fingerprint, file digest or remote capture, and capture timestamp.
-    :raises ExtractorError: The kind is unregistered or extraction fails.
-    :return float: Extracted numeric value.
+    :param float | None deadline: Absolute monotonic phase/run deadline; once past, nothing
+        is read.
+    :param JsonObject | None provenance: Optional sink for the provenance record.
+    :raises ExtractorError: Extraction failed.
+    :return float: Extracted numeric value, possibly non-finite.
     """
-    if type(cfg) not in (
-        JsonExtractor,
-        JsonEnvelopeExtractor,
-        LogRegexExtractor,
-        WandbExtractor,
-        MlflowExtractor,
-    ):
-        raise ExtractorError(f"No extractor registered for {type(cfg).__name__}.")
     if provenance is not None:
         provenance.clear()
         provenance.update(
@@ -1499,207 +1377,138 @@ class GateResult:
     nothing_to_score: bool = False
 
 
-def _missing_file(ctx: TrialContext, gate: Gate, detail: str) -> GateResult:
-    """Fail a gate whose file is missing, marked when a reused directory leaves nothing to score.
+def _bounds_result(
+    gate_type: str, label: str, value: float, low: float | None, high: float | None
+) -> GateResult:
+    """Pass a measured value that lies within optional bounds.
+
+    :param str gate_type: The gate's configured type.
+    :param str label: What was measured, for the detail.
+    :param float value: The measurement.
+    :param float | None low: Inclusive lower bound.
+    :param float | None high: Inclusive upper bound.
+    :return GateResult: The result.
+    """
+    if low is not None and value < low:
+        return GateResult(gate_type, False, f"{label} {value} < min {low}")
+    if high is not None and value > high:
+        return GateResult(gate_type, False, f"{label} {value} > max {high}")
+    return GateResult(gate_type, True, f"{label} {value} within bounds")
+
+
+def _file_gate(
+    ctx: TrialContext, gate: RequiredFileGate | Sha256Gate | ArtifactSizeGate
+) -> GateResult:
+    """Check the presence, digest or size of a file or directory the trainer left.
+
+    Presence and size gates follow links out of the trial; a digest gate reads only a file
+    inside it.
 
     :param TrialContext ctx: The attempt being read.
-    :param Gate gate: The gate.
-    :param str detail: What is missing.
-    :return GateResult: The failed result.
+    :param RequiredFileGate | Sha256Gate | ArtifactSizeGate gate: A gate that reads no value.
+    :return GateResult: The result.
     """
-    return GateResult(gate.type, False, detail, nothing_to_score=_in_reused_directory(ctx))
-
-
-def _required_file(ctx: TrialContext, gate: RequiredFileGate) -> GateResult:
-    """Check that a required trial-relative file exists.
-
-    :param TrialContext ctx: Trial context containing the trial directory.
-    :param RequiredFileGate gate: Gate config naming the required file path.
-    :return GateResult: Pass/fail result and human-readable detail.
-    """
-    path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path, checked=False)
-    if path.is_file():
-        try:
-            _require_before_next_launch(ctx.trial_dir, gate.path, path, ctx.evidence_before)
-        except (OSError, StaleEvidenceError) as exc:
-            return GateResult(gate.type, False, str(exc))
-        return GateResult(gate.type, True, f"{gate.path} exists")
-    refusal = unusable_link(ctx.trial_dir, ctx.attempt_dir, gate.path)
-    if refusal is not None:
-        return GateResult(gate.type, False, refusal)
-    return _missing_file(ctx, gate, f"{gate.path} is missing")
-
-
-def _json_equals(ctx: TrialContext, gate: JsonEqualsGate) -> GateResult:
-    """Check that a JSON value exactly equals the expected scalar.
-
-    :param TrialContext ctx: Trial context containing the trial directory.
-    :param JsonEqualsGate gate: Gate config naming the JSON path, key, and value.
-    :return GateResult: Pass/fail result and human-readable detail.
-    """
+    directory = isinstance(gate, ArtifactSizeGate) and gate.source == "directory"
+    kind = "directory" if directory else "file"
     try:
-        actual = load_json_value(ctx, gate.path, gate.key)
-    except Exception as exc:
-        return _gate_unavailable(ctx, gate.type, gate.path, gate.key, exc)
-    if type(actual) is type(gate.value) and actual == gate.value:
-        return GateResult(gate.type, True, f"{gate.key} == {gate.value!r}")
-    return GateResult(
-        gate.type,
-        False,
-        f"{gate.key} was {actual!r} ({type(actual).__name__}), "
-        f"expected {gate.value!r} ({type(gate.value).__name__})",
+        path = trial_file(
+            ctx.trial_dir,
+            ctx.attempt_dir,
+            gate.path,
+            check="contained" if isinstance(gate, Sha256Gate) else "links",
+            directory=directory,
+        )
+        info = path.stat(follow_symlinks=not directory)
+        if not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
+            return GateResult(gate.type, False, f"{gate.path} is not a {kind}")
+        walk = walk_directory(path) if directory else None
+        _require_before_next_launch(
+            ctx, gate.path, path, tree_sha256=None if walk is None else walk.sha256
+        )
+        digest = file_sha256(path) if isinstance(gate, Sha256Gate) else None
+    except (TrialPathError, StaleEvidenceError) as exc:
+        return GateResult(gate.type, False, str(exc))
+    except FileNotFoundError:
+        return GateResult(gate.type, False, f"{gate.path} is missing", nothing_to_score=ctx.reused)
+    except OSError as exc:
+        return GateResult(gate.type, False, f"could not read {gate.path}: {exc}")
+    if isinstance(gate, RequiredFileGate):
+        return GateResult(gate.type, True, f"{gate.path} exists")
+    if isinstance(gate, Sha256Gate):
+        if digest == gate.sha256:
+            return GateResult(gate.type, True, f"{gate.path} sha256 matched")
+        return GateResult(gate.type, False, f"{gate.path} sha256 {digest} != {gate.sha256}")
+    size = info.st_size if walk is None else walk.size
+    return _bounds_result(
+        gate.type, f"{gate.path} {kind} size", size, gate.min_bytes, gate.max_bytes
     )
 
 
-def _json_scalar_bound(ctx: TrialContext, gate: JsonScalarBoundGate) -> GateResult:
-    """Check that a JSON scalar is finite and within configured bounds.
-
-    :param TrialContext ctx: Trial context containing the trial directory.
-    :param JsonScalarBoundGate gate: Gate config naming the JSON scalar and bounds.
-    :return GateResult: Pass/fail result and human-readable detail.
-    """
-    try:
-        raw_value = load_json_value(ctx, gate.path, gate.key)
-    except Exception as exc:
-        return _gate_unavailable(ctx, gate.type, gate.path, gate.key, exc)
-    try:
-        value = json_float(raw_value, label=gate.key)
-    except ValueError as exc:
-        return GateResult(gate.type, False, f"{gate.path}:{gate.key} unavailable: {exc}")
-    if not math.isfinite(value):
-        return GateResult(gate.type, False, f"{gate.key} was non-finite: {value!r}")
-    if gate.min is not None and value < gate.min:
-        return GateResult(gate.type, False, f"{gate.key}={value:g} < min {gate.min:g}")
-    if gate.max is not None and value > gate.max:
-        return GateResult(gate.type, False, f"{gate.key}={value:g} > max {gate.max:g}")
-    return GateResult(gate.type, True, f"{gate.key}={value:g} within bounds")
-
-
-def _artifact_size(ctx: TrialContext, gate: ArtifactSizeGate) -> GateResult:
-    """Check that an artifact byte size falls within configured bounds.
-
-    :param TrialContext ctx: Trial context containing the trial directory.
-    :param ArtifactSizeGate gate: Gate config for file, directory, or JSON byte size.
-    :return GateResult: Pass/fail result and human-readable detail.
-    """
-    path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path, checked=False)
-    if gate.source != "json" and (
-        refusal := unusable_link(
-            ctx.trial_dir, ctx.attempt_dir, gate.path, directory=gate.source == "directory"
-        )
-    ):
-        return GateResult(gate.type, False, refusal)
-    if gate.source == "file":
-        try:
-            if not path.is_file():
-                if not path.exists():
-                    return _missing_file(ctx, gate, f"{gate.path} is not a file")
-                return GateResult(gate.type, False, f"{gate.path} is not a file")
-            _require_before_next_launch(ctx.trial_dir, gate.path, path, ctx.evidence_before)
-            size = path.stat().st_size
-        except StaleEvidenceError as exc:
-            return GateResult(gate.type, False, str(exc))
-        except OSError as exc:
-            return GateResult(gate.type, False, f"could not inspect {gate.path}: {exc}")
-        label = f"{gate.path} file size"
-    elif gate.source == "directory":
-        try:
-            root = path.stat(follow_symlinks=False)
-        except FileNotFoundError as exc:
-            return _missing_file(ctx, gate, f"could not inspect {gate.path}: {path}: {exc}")
-        except OSError as exc:
-            return GateResult(gate.type, False, f"could not inspect {gate.path}: {path}: {exc}")
-        if not stat.S_ISDIR(root.st_mode):
-            return GateResult(gate.type, False, f"{gate.path} is not a directory")
-        directories = [path]
-        size = 0
-        while directories:
-            directory = directories.pop()
-            try:
-                _require_before_next_launch(
-                    ctx.trial_dir, gate.path, directory, ctx.evidence_before
-                )
-                with os.scandir(directory) as entries:
-                    for entry in entries:
-                        entry_path = Path(entry.path)
-                        try:
-                            if entry.is_dir(follow_symlinks=False):
-                                directories.append(entry_path)
-                            # Count file-symlink targets without traversing directory symlinks.
-                            elif entry.is_file():
-                                _require_before_next_launch(
-                                    ctx.trial_dir, gate.path, entry_path, ctx.evidence_before
-                                )
-                                size += entry_path.stat().st_size
-                        except OSError as exc:
-                            return GateResult(
-                                gate.type,
-                                False,
-                                f"could not inspect {gate.path}: {entry_path}: {exc}",
-                            )
-            except StaleEvidenceError as exc:
-                return GateResult(gate.type, False, str(exc))
-            except OSError as exc:
-                return GateResult(
-                    gate.type,
-                    False,
-                    f"could not inspect {gate.path}: {directory}: {exc}",
-                )
-        label = f"{gate.path} directory size"
-    else:
-        assert gate.key is not None
-        try:
-            raw_size = load_json_value(ctx, gate.path, gate.key)
-        except Exception as exc:
-            return _gate_unavailable(ctx, gate.type, gate.path, gate.key, exc)
-        if not isinstance(raw_size, int) or isinstance(raw_size, bool):
-            return GateResult(gate.type, False, f"{gate.key} was not an integer byte count")
-        if raw_size < 0:
-            return GateResult(gate.type, False, f"{gate.key} was negative: {raw_size}")
-        size = raw_size
-        label = f"{gate.path}:{gate.key}"
-    if gate.min_bytes is not None and size < gate.min_bytes:
-        return GateResult(gate.type, False, f"{label} {size} < {gate.min_bytes}")
-    if gate.max_bytes is not None and size > gate.max_bytes:
-        return GateResult(gate.type, False, f"{label} {size} > {gate.max_bytes}")
-    return GateResult(gate.type, True, f"{label} {size} within bounds")
-
-
-def _sha256(ctx: TrialContext, gate: Sha256Gate) -> GateResult:
-    """Check that a file's SHA-256 digest matches the expected value.
-
-    :param TrialContext ctx: Trial context containing the trial directory.
-    :param Sha256Gate gate: Gate config naming the file and expected digest.
-    :return GateResult: Pass/fail result and human-readable detail.
-    """
-    try:
-        path = trial_file(ctx.trial_dir, ctx.attempt_dir, gate.path)
-        if not path.is_file():
-            return _missing_file(ctx, gate, f"{gate.path} is missing")
-        _require_before_next_launch(ctx.trial_dir, gate.path, path, ctx.evidence_before)
-        digest = file_sha256(path)
-    except (TrialPathError, StaleEvidenceError) as exc:
-        return GateResult(gate.type, False, str(exc))
-    except OSError as exc:
-        return GateResult(gate.type, False, f"could not read {gate.path}: {exc}")
-    if digest == gate.sha256:
-        return GateResult(gate.type, True, f"{gate.path} sha256 matched")
-    return GateResult(gate.type, False, f"{gate.path} sha256 {digest} != {gate.sha256}")
-
-
-def _mlflow_required(
-    ctx: TrialContext, gate: MlflowRequiredGate, *, deadline: float | None = None
+def _json_gate(
+    ctx: TrialContext, gate: JsonEqualsGate | JsonScalarBoundGate | ArtifactSizeGate
 ) -> GateResult:
-    """Check presence from the same verified native metric capture.
+    """Check a value read from a JSON file: equality, numeric bounds or a byte count's bounds.
 
-    :param TrialContext ctx: Bound attempt.
-    :param MlflowRequiredGate gate: Required namespaces.
-    :param float | None deadline: Existing execution deadline.
-    :return GateResult: Presence result; a failed capture fails the gate, marked as the
-        deadline or an unreadable tracker when either caused it.
+    :param TrialContext ctx: The attempt being read.
+    :param JsonEqualsGate | JsonScalarBoundGate | ArtifactSizeGate gate: A gate on a JSON key.
+    :return GateResult: The result.
+    """
+    key = gate.key
+    assert key is not None  # ArtifactSizeGate requires a key with source=json
+    try:
+        value = load_json_value(ctx, gate.path, key)
+    except Exception as exc:
+        detail = (
+            f"the file {_non_finite_text(exc.constant)}"
+            if isinstance(exc, NonFiniteJsonConstantError)
+            else str(exc)
+        )
+        return GateResult(
+            gate.type,
+            False,
+            f"{gate.path}:{key} unavailable: {detail}",
+            nothing_to_score=_read_failure(ctx, gate.path, exc) is NothingToScoreError,
+        )
+    if isinstance(gate, JsonEqualsGate):
+        if type(value) is type(gate.value) and value == gate.value:
+            return GateResult(gate.type, True, f"{key} == {gate.value!r}")
+        return GateResult(
+            gate.type,
+            False,
+            f"{key} was {value!r} ({type(value).__name__}), "
+            f"expected {gate.value!r} ({type(gate.value).__name__})",
+        )
+    if isinstance(gate, ArtifactSizeGate):
+        if type(value) is not int or value < 0:
+            return GateResult(gate.type, False, f"{key} was not a non-negative integer: {value!r}")
+        return _bounds_result(
+            gate.type, f"{gate.path}:{key}", value, gate.min_bytes, gate.max_bytes
+        )
+    try:
+        number = json_float(value, label=key)
+    except ValueError as exc:
+        return GateResult(gate.type, False, f"{gate.path}:{key} unavailable: {exc}")
+    if not math.isfinite(number):
+        return GateResult(gate.type, False, f"{key} was non-finite: {number!r}")
+    return _bounds_result(gate.type, key, number, gate.min, gate.max)
+
+
+def _tracker_gate(
+    ctx: TrialContext, gate: WandbSummaryRequiredGate | MlflowRequiredGate, deadline: float | None
+) -> GateResult:
+    """Check that the attempt's tracker capture holds what the gate requires.
+
+    :param TrialContext ctx: The attempt being read.
+    :param WandbSummaryRequiredGate | MlflowRequiredGate gate: A gate on the tracker run.
+    :param float | None deadline: Absolute ``time.monotonic()`` deadline for the capture.
+    :return GateResult: The result; a failed capture fails the gate, marked by its cause.
     """
     try:
-        _capture_mlflow(ctx, deadline=deadline)
+        if isinstance(gate, MlflowRequiredGate):
+            # The capture refuses a run that lacks a required metric, param or tag.
+            _capture_mlflow(ctx, deadline=deadline)
+            return GateResult(gate.type, True, "MLflow metrics, parameters, and tags are present")
+        present = _capture_wandb(ctx, deadline=deadline)["present_keys"]
     except ExtractorError as exc:
         return GateResult(
             gate.type,
@@ -1709,35 +1518,9 @@ def _mlflow_required(
             evidence_unreadable=isinstance(exc, EvidenceUnreadableError),
             nothing_to_score=isinstance(exc, NothingToScoreError),
         )
-    return GateResult(gate.type, True, "MLflow metrics, parameters, and tags are present")
-
-
-def _wandb_summary_required(
-    ctx: TrialContext, gate: WandbSummaryRequiredGate, *, deadline: float | None = None
-) -> GateResult:
-    """Check key presence in the same capture used by objectives and constraints.
-
-    :param TrialContext ctx: Trial context whose shared W&B capture is inspected.
-    :param WandbSummaryRequiredGate gate: Gate config naming the required summary keys.
-    :param float | None deadline: Optional absolute ``time.monotonic()`` phase/run
-        deadline for obtaining the capture.
-    :return GateResult: Pass/fail result and human-readable detail; a failed capture
-        fails the gate, marked ``deadline_exhausted`` when the deadline expired and
-        ``evidence_unreadable`` when W&B gave no answer.
-    """
-    try:
-        capture = _capture_wandb(ctx, gate, deadline=deadline)
-    except DeadlineExceededError as exc:
-        return GateResult(gate.type, False, str(exc), deadline_exhausted=True)
-    except ExtractorError as exc:
-        return GateResult(
-            gate.type,
-            False,
-            str(exc),
-            evidence_unreadable=isinstance(exc, EvidenceUnreadableError),
-            nothing_to_score=isinstance(exc, NothingToScoreError),
-        )
-    missing = sorted(set(gate.keys) - set(capture["present_keys"]))
+    if not isinstance(present, list):
+        raise TypeError("W&B capture lists no present keys")
+    missing = sorted(set(gate.keys) - set(present))
     return GateResult(
         gate.type,
         not missing,
@@ -1751,28 +1534,16 @@ def evaluate_gates(
     *,
     deadline: float | None = None,
 ) -> list[GateResult]:
-    """Evaluate all gates against a completed trial context.
+    """Evaluate gates in order against a finished attempt.
 
-    :param TrialContext ctx: Trial context containing outputs and run metadata.
-    :param list[Gate] gates: Gate configs to evaluate in order.
-    :param float | None deadline: Optional absolute ``time.monotonic()``
-        phase/run deadline. An expired deadline fails remaining gates
-        immediately.
-    :return list[GateResult]: One result for each gate in ``gates``.
+    :param TrialContext ctx: The attempt being read.
+    :param list[Gate] gates: Gate configs.
+    :param float | None deadline: Absolute ``time.monotonic()`` deadline; once past, each
+        remaining gate fails without running.
+    :return list[GateResult]: One result for each gate.
     """
     results: list[GateResult] = []
     for gate in gates:
-        if type(gate) not in (
-            RequiredFileGate,
-            JsonEqualsGate,
-            JsonScalarBoundGate,
-            ArtifactSizeGate,
-            Sha256Gate,
-            WandbSummaryRequiredGate,
-            MlflowRequiredGate,
-        ):
-            results.append(GateResult(type(gate).__name__, False, f"unknown gate: {gate!r}"))
-            continue
         if deadline is not None and not (deadline > time.monotonic()):
             results.append(
                 GateResult(
@@ -1782,20 +1553,12 @@ def evaluate_gates(
                     deadline_exhausted=True,
                 )
             )
-            continue
-        if isinstance(gate, RequiredFileGate):
-            result = _required_file(ctx, gate)
-        elif isinstance(gate, JsonEqualsGate):
-            result = _json_equals(ctx, gate)
-        elif isinstance(gate, JsonScalarBoundGate):
-            result = _json_scalar_bound(ctx, gate)
-        elif isinstance(gate, ArtifactSizeGate):
-            result = _artifact_size(ctx, gate)
-        elif isinstance(gate, Sha256Gate):
-            result = _sha256(ctx, gate)
-        elif isinstance(gate, WandbSummaryRequiredGate):
-            result = _wandb_summary_required(ctx, gate, deadline=deadline)
+        elif isinstance(gate, RequiredFileGate | Sha256Gate) or (
+            isinstance(gate, ArtifactSizeGate) and gate.source != "json"
+        ):
+            results.append(_file_gate(ctx, gate))
+        elif isinstance(gate, WandbSummaryRequiredGate | MlflowRequiredGate):
+            results.append(_tracker_gate(ctx, gate, deadline))
         else:
-            result = _mlflow_required(ctx, gate, deadline=deadline)
-        results.append(result)
+            results.append(_json_gate(ctx, gate))
     return results

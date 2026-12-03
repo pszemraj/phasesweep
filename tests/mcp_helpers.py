@@ -15,7 +15,7 @@ import typing
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Required, TypedDict, Unpack
+from typing import Required, TypedDict, Unpack
 
 import pytest
 import yaml
@@ -29,7 +29,7 @@ from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.registry import Registry, VisibleParamsPolicy
 from phasesweep.mcp.runs import RunHandle, RunLaunchState, RunStore, write_status_file
-from phasesweep.mcp.tools import PhaseSweepMCP, _runner_protocol_argv
+from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.files import open_private_text, private_atomic_write_text
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.time import utc_now_iso
@@ -65,7 +65,7 @@ def fail_prepared_snapshot_reads(monkeypatch: pytest.MonkeyPatch, generation_id:
                 raise OSError("journal storage is locked")
 
             with monkeypatch.context() as capture_patch:
-                capture_patch.setattr(engine_ledger, "_journal_snapshot_storage", locked_read)
+                capture_patch.setattr(engine_ledger, "_journal_snapshot", locked_read)
                 return original_stats(ledger, published_trials, study_names)
 
         return original_stats(ledger, published_trials, study_names)
@@ -229,16 +229,48 @@ def call_mcp_tool(
     return result
 
 
-def wait_for_mcp_running_trial(app: PhaseSweepMCP, run_id: str, *, timeout: float) -> str:
+def _wait_for_mcp_run(
+    app: PhaseSweepMCP, run_id: str, *, timeout: float, until_running_trial: bool
+) -> str:
+    """Poll ``status`` every 0.2 s until the run is terminal, or, if asked, until a trial runs.
+
+    :param PhaseSweepMCP app: Server the run belongs to.
+    :param str run_id: Run to watch.
+    :param float timeout: Seconds to poll before giving up.
+    :param bool until_running_trial: Also stop once the first phase has a running trial.
+    :return str: The terminal state, ``"running"`` for a running trial, or ``"timeout"``.
+    """
     deadline = time.time() + timeout
     while time.time() < deadline:
         status = app.status(run_id=run_id)
         if status["run"]["state"] in {"succeeded", "failed", "cancelled"}:
             return status["run"]["state"]
-        if status["phases"][0]["trials"]["RUNNING"] >= 1:
+        if until_running_trial and status["phases"][0]["trials"]["RUNNING"] >= 1:
             return "running"
         time.sleep(0.2)
     return "timeout"
+
+
+def wait_for_mcp_running_trial(app: PhaseSweepMCP, run_id: str, *, timeout: float) -> str:
+    """Wait until the run's first phase has a running trial, or the run ends.
+
+    :param PhaseSweepMCP app: Server the run belongs to.
+    :param str run_id: Run to watch.
+    :param float timeout: Seconds to poll before giving up.
+    :return str: ``"running"``, the terminal state, or ``"timeout"``.
+    """
+    return _wait_for_mcp_run(app, run_id, timeout=timeout, until_running_trial=True)
+
+
+def wait_for_mcp_terminal(app: PhaseSweepMCP, run_id: str, *, timeout: float) -> str:
+    """Wait on the run's observable state until it ends, so a following ``await_run`` reads a terminal run at once instead of sleeping out its recheck interval.
+
+    :param PhaseSweepMCP app: Server the run belongs to.
+    :param str run_id: Run to watch.
+    :param float timeout: Seconds to poll before giving up.
+    :return str: The terminal state, or ``"timeout"``.
+    """
+    return _wait_for_mcp_run(app, run_id, timeout=timeout, until_running_trial=False)
 
 
 def cancel_mcp_run_quietly(app: PhaseSweepMCP, run_id: str) -> None:
@@ -246,11 +278,11 @@ def cancel_mcp_run_quietly(app: PhaseSweepMCP, run_id: str) -> None:
         app.cancel(run_id)
 
 
-def assert_no_sensitive(payload: Any, sensitive: Iterable[str]) -> None:
+def assert_no_sensitive(payload: object, sensitive: Iterable[str]) -> None:
     """Raise ``AssertionError`` if any string leaf contains a sensitive value."""
     needles = [s for s in sensitive if s]
 
-    def walk(node: Any) -> None:
+    def walk(node: object) -> None:
         if isinstance(node, str):
             for needle in needles:
                 assert needle not in node, f"sensitive value leaked into payload: {needle!r}"
@@ -270,7 +302,7 @@ def make_run_handle(
     run_id: str,
     experiment_id: str = "exp",
     config_sha256: str = "0" * 64,
-    config_dir: str = "/",
+    config_path: str = "/exp.yaml",
     pid: int | None = None,
     starttime: int | None = None,
     launch_state: RunLaunchState = "spawned",
@@ -285,7 +317,8 @@ def make_run_handle(
     :param str run_id: Run identifier.
     :param str experiment_id: Catalog experiment identifier.
     :param str config_sha256: Configuration digest the handle pins.
-    :param str config_dir: Absolute directory the snapshot's relative paths resolve against.
+    :param str config_path: Absolute cataloged config file, whose directory the snapshot's
+        relative paths resolve against.
     :param int | None pid: Runner PID, or this process when ``None``.
     :param int | None starttime: Runner start time, or the one read from ``/proc`` when ``None``.
     :param RunLaunchState launch_state: ``launching`` records no process identity at all.
@@ -316,7 +349,7 @@ def make_run_handle(
         run_id=run_id,
         experiment_id=experiment_id,
         config_sha256=config_sha256,
-        config_dir=config_dir,
+        config_path=config_path,
         pid=process_id,
         pgid=process_group_id,
         pid_starttime=process_starttime,
@@ -357,7 +390,7 @@ class DeadRunOptions(StagedRunOptions, total=False):
     """Arguments of :func:`make_run_handle` other than ``pid`` and ``starttime``."""
 
     config_sha256: str
-    config_dir: str
+    config_path: str
 
 
 def make_dead_run_handle(**kwargs: Unpack[DeadRunOptions]) -> RunHandle:
@@ -389,7 +422,9 @@ def live_runs(store: RunStore) -> list[RunHandle]:
     :param RunStore store: Store whose handles are scanned.
     :return list[RunHandle]: All handles whose derived state is currently ``running``.
     """
-    return [handle for handle in store.list_handles() if store.observe(handle).state == "running"]
+    return [
+        handle for handle in store.launch_inventory()[0] if store.observe(handle).state == "running"
+    ]
 
 
 def claim_runner_handle(
@@ -397,14 +432,14 @@ def claim_runner_handle(
     *,
     run_id: str,
     config_sha256: str,
-    config_dir: Path,
+    config_path: Path,
     started_at: str,
     experiment_id: str = "srv",
     visible_params_at_launch: VisibleParamsPolicy = "none",
 ) -> None:
     """Create the launch reservation a real MCP server owns before spawning.
 
-    ``config_dir`` is the cataloged config's directory, which the runner
+    ``config_path`` is the cataloged config file, whose directory the runner
     resolves the snapshot's relative paths against.
     """
     store.create(
@@ -412,7 +447,7 @@ def claim_runner_handle(
             run_id=run_id,
             experiment_id=experiment_id,
             config_sha256=config_sha256,
-            config_dir=str(config_dir),
+            config_path=str(config_path),
             started_at=started_at,
             launch_state="launching",
             visible_params_at_launch=visible_params_at_launch,
@@ -439,34 +474,14 @@ def runner_main(argv: list[str], *, cwd: Path | None = None) -> int:
             os.chdir(original)
 
 
-def runner_argv(
-    store: RunStore,
-    *,
-    run_id: str,
-    config: Path,
-    config_sha256: str,
-    experiment_id: str,
-    started_at: str,
-) -> list[str]:
-    """Build the detached-runner arguments shared by MCP tests.
+def runner_argv(store: RunStore, run_id: str) -> list[str]:
+    """Build the detached-runner arguments that name a claimed run, as the server passes them.
 
-    :param RunStore store: Run store supplying status and state paths.
+    :param RunStore store: Run store holding the claimed handle and its config snapshot.
     :param str run_id: Claimed run identifier.
-    :param Path config: Snapshotted experiment configuration.
-    :param str config_sha256: Expected configuration digest.
-    :param str experiment_id: Catalog experiment identifier.
-    :param str started_at: Claimed launch timestamp.
-    :return list[str]: Runner arguments without the Python module prefix or cwd.
+    :return list[str]: Runner arguments without the interpreter, launch pipes or cwd.
     """
-    return _runner_protocol_argv(
-        run_id=run_id,
-        config_snapshot_path=config,
-        config_sha256=config_sha256,
-        status_path=store.status_path(run_id),
-        state_dir=store.log_path(run_id).parent.parent,
-        experiment_id=experiment_id,
-        started_at=started_at,
-    )
+    return ["--run-id", run_id, "--state-dir", str(store.log_path(run_id).parent.parent)]
 
 
 def run_claimed_runner(
@@ -481,10 +496,11 @@ def run_claimed_runner(
 ) -> int:
     """Claim a launch reservation for ``config`` and run the detached runner on it in-process.
 
-    :param RunStore store: Run store receiving the reservation and the terminal status.
+    :param RunStore store: Run store receiving the reservation, config snapshot and terminal
+        status.
     :param str run_id: Run identifier to claim.
-    :param Path config: Configuration the runner loads as its snapshot; its
-        directory is the recorded config directory.
+    :param Path config: Configuration copied to the run's snapshot; its directory is the
+        recorded config directory.
     :param str experiment_id: Catalog experiment identifier.
     :param str | None config_sha256: Digest the runner must see, or the digest of ``config`` when ``None``.
     :param str | None started_at: Claimed launch timestamp, or the current time when ``None``.
@@ -499,21 +515,12 @@ def run_claimed_runner(
         store,
         run_id=run_id,
         config_sha256=config_sha256,
-        config_dir=config.resolve().parent,
+        config_path=config.resolve(),
         started_at=started_at,
         experiment_id=experiment_id,
     )
-    return runner_main(
-        runner_argv(
-            store,
-            run_id=run_id,
-            config=config,
-            config_sha256=config_sha256,
-            experiment_id=experiment_id,
-            started_at=started_at,
-        ),
-        cwd=cwd,
-    )
+    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+    return runner_main(runner_argv(store, run_id), cwd=cwd)
 
 
 def write_run_status(store: RunStore, run_id: str, **payload: object) -> None:
@@ -574,7 +581,7 @@ def _stage_run(
     snapshot = config.read_bytes()
     handle = new_handle(
         config_sha256=hashlib.sha256(snapshot).hexdigest(),
-        config_dir=str(config.resolve().parent),
+        config_path=str(config.resolve()),
         **handle_kwargs,
     )
     store.create(handle)
@@ -658,8 +665,16 @@ def write_unsafe_cleanup_status(store: RunStore, run_id: str, **extra: object) -
     )
 
 
-def patch_popen_capture(monkeypatch: Any) -> dict[str, Any]:
-    captured: dict[str, Any] = {}
+class PopenCapture(TypedDict, total=False):
+    """The runner spawn ``patch_popen_capture`` records: argv, working directory and environment."""
+
+    cmd: list[str]
+    cwd: str
+    env: dict[str, str]
+
+
+def patch_popen_capture(monkeypatch: pytest.MonkeyPatch) -> PopenCapture:
+    captured: PopenCapture = {}
 
     class DummyProc:
         pid = os.getppid()
@@ -703,9 +718,12 @@ def patch_popen_capture(monkeypatch: Any) -> dict[str, Any]:
                 os.close(ack_reader)
 
         threading.Thread(target=consume_ack, daemon=True).start()
+        cwd = kwargs.get("cwd")
+        env = kwargs.get("env")
+        assert isinstance(cwd, str) and isinstance(env, dict)
         captured["cmd"] = cmd
-        captured["cwd"] = kwargs.get("cwd")
-        captured["env"] = kwargs.get("env")
+        captured["cwd"] = cwd
+        captured["env"] = env
         return DummyProc()
 
     monkeypatch.setattr("phasesweep.mcp.tools.subprocess.Popen", fake_popen)

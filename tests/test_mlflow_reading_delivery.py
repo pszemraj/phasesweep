@@ -85,6 +85,7 @@ def _silent_tracker(outage: pytest.MonkeyPatch) -> None:
     outage.setattr(worker, "request_operation", silent)
 
 
+@pytest.mark.integration
 def test_a_run_ends_on_the_newest_of_two_pending_readings(tmp_path, monkeypatch):
     """Two readings queued in one outage are sent oldest first, whatever their generation IDs."""
     config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
@@ -104,6 +105,7 @@ def test_a_run_ends_on_the_newest_of_two_pending_readings(tmp_path, monkeypatch)
     assert f"phasesweep.winner_generation.{newer}" in winners[-1]["projection"]["tags"]
 
 
+@pytest.mark.integration
 def test_scoped_sync_delivers_an_equivalent_older_pending_attempt(tmp_path, monkeypatch):
     """The newest scope, in its sync and its MCP status, includes the pending upload it shares."""
     config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
@@ -141,6 +143,7 @@ def test_scoped_sync_delivers_an_equivalent_older_pending_attempt(tmp_path, monk
     assert sum(request["name"] == name for request in uploads) == attempts_sent
 
 
+@pytest.mark.integration
 def test_rebuilding_an_older_generations_records_keeps_the_newer_reading(tmp_path, monkeypatch):
     """Records rebuilt for a generation that has none left take its lifecycle record's time.
 
@@ -172,6 +175,7 @@ def test_rebuilding_an_older_generations_records_keeps_the_newer_reading(tmp_pat
     assert _run_shows(uploads, attempt) == ("FINISHED", 3.0, 3.0)
 
 
+@pytest.mark.integration
 def test_a_rebuilt_reading_keeps_the_bounds_its_generation_published_under(tmp_path, monkeypatch):
     """A sync under a tightened bound rebuilds an older reading's attempt feasible as published."""
     config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
@@ -190,6 +194,7 @@ def test_a_rebuilt_reading_keeps_the_bounds_its_generation_published_under(tmp_p
     assert rebuilt["projection"]["metrics"]["phasesweep.feasible"] == 1.0
 
 
+@pytest.mark.integration
 def test_a_rebuilt_unpublished_attempt_keeps_the_bounds_its_generation_ran_under(
     tmp_path, monkeypatch
 ):
@@ -216,6 +221,7 @@ def test_a_rebuilt_unpublished_attempt_keeps_the_bounds_its_generation_ran_under
     assert {(m["phasesweep.objective"], m["phasesweep.feasible"]) for m in metrics} == {(1.0, 1.0)}
 
 
+@pytest.mark.integration
 def test_rebuilding_a_past_reading_excludes_trials_added_later(tmp_path, monkeypatch):
     """An older reading rebuilds its own failed and measured attempts after its study grows."""
     config, _uploads = remote_mlflow_example(tmp_path, monkeypatch)
@@ -255,6 +261,7 @@ def test_rebuilding_a_past_reading_excludes_trials_added_later(tmp_path, monkeyp
         assert record["binding"] == retained[name]["binding"]
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "newest_first, same_values",
     [(False, False), (True, False), (True, True)],
@@ -346,6 +353,7 @@ def test_the_winner_tag_moves_with_the_newest_reading(
     assert tags[later][f"phasesweep.winner_generation.{reports[1].generation_id}"] == "depth"
 
 
+@pytest.mark.integration
 def test_a_generation_that_launched_nothing_delivers_its_reading(tmp_path, monkeypatch):
     """A reread sends its objective, its winner tag and its own summary run without a launch."""
     config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
@@ -364,6 +372,25 @@ def test_a_generation_that_launched_nothing_delivers_its_reading(tmp_path, monke
     assert publication.delivery_counts(experiment).pending == 0
 
 
+@pytest.mark.integration
+def test_a_pass_that_creates_a_rereads_summary_run_resolves_the_target_once(tmp_path, monkeypatch):
+    """The closeout of a run that launched nothing resolves the target once, for its summary-run creation too."""
+    config, _uploads, _attempt = _reread_setup(tmp_path, monkeypatch)
+    respond = session.request_operation
+    actions: list[object] = []
+
+    def counted(request: JsonObject, **kwargs: object) -> JsonObject:
+        actions.append(request["action"])
+        return respond(request, **kwargs)
+
+    monkeypatch.setattr(session, "request_operation", counted)
+    monkeypatch.setattr(worker, "request_operation", counted)
+    run_experiment(Experiment.model_validate(config))
+    assert actions.count("resolve") == 1
+    assert actions.count("create") == 1
+
+
+@pytest.mark.integration
 def test_an_outage_leaves_a_rereads_summary_run_for_sync_tracking(tmp_path, monkeypatch):
     """A silent tracker at the closeout keeps the reread published; sync-tracking creates its summary run."""
     config, uploads, attempt = _reread_setup(tmp_path, monkeypatch)
@@ -394,6 +421,7 @@ def test_an_outage_leaves_a_rereads_summary_run_for_sync_tracking(tmp_path, monk
     assert names[-1] == "generation"
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("scoped", [False, True], ids=["experiment", "generation"])
 def test_sync_discovers_a_superseded_publication_with_no_tracking_directory(
     tmp_path, monkeypatch, scoped
@@ -434,6 +462,7 @@ def test_sync_discovers_a_superseded_publication_with_no_tracking_directory(
     assert session.read_record(delivery / "winner-depth.json")["state"] == "delivered"
 
 
+@pytest.mark.integration
 def test_an_older_distinct_reading_lost_to_a_kill_reaches_the_runs_metric_history(
     tmp_path, monkeypatch
 ):

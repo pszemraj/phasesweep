@@ -21,25 +21,30 @@ from phasesweep import experiment_status, run_experiment
 from phasesweep.cli import cli
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
+from phasesweep.engine.ledger import claim_ledger, validate_ledger
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_dir,
     _generation_path,
     _generation_winner_path,
+    _last_successful_generation_path,
 )
 from phasesweep.engine.read import read_status, read_trial_tables
 from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import JsonExtractor, LogRegexExtractor
 from phasesweep.runtime.json import JsonValue
+from phasesweep.tracking.session import tracking_root
 from tests.conftest import (
     invoke_cli_boundary,
     make_experiment,
     new_phase_study,
+    requires_nonroot,
     write_experiment_config,
     write_trainer,
 )
 from tests.ledger_fixtures import materialize, published_generation_id
+from tests.tracking_helpers import native_experiment
 
 EXPERIMENT_STATUS_KEYS = [
     "kind",
@@ -173,6 +178,7 @@ def test_inspection_uses_one_current_pointer_capture(
     assert pinned["represented_generation_id"] == generation
 
 
+@pytest.mark.integration
 def test_status_counts_a_child_in_the_study_its_parents_latest_winner_addresses(
     tmp_path: Path,
 ) -> None:
@@ -397,6 +403,7 @@ def test_status_combines_a_replayed_parent_with_a_parent_still_training(tmp_path
     assert run_experiment(current)["child"].attempt_id == original.attempt_id
 
 
+@pytest.mark.integration
 def test_reordered_parents_keep_the_published_result_matching_the_config(tmp_path: Path) -> None:
     """Reordering a child's ``inherits`` changes no value it receives, so ``status``, ``status --trials`` and a rerun all treat the published generation as the current config's result, and nothing launches."""
     calls = tmp_path / "calls.log"
@@ -448,6 +455,7 @@ def test_reordered_parents_keep_the_published_result_matching_the_config(tmp_pat
     assert calls.read_text() == launched
 
 
+@pytest.mark.integration
 def test_status_names_an_active_run_instead_of_a_command_that_would_start_another(
     tmp_path: Path,
 ) -> None:
@@ -487,6 +495,7 @@ def test_status_names_an_active_run_instead_of_a_command_that_would_start_anothe
         assert "fix:" not in live.output
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("child_needs_reread", [False, True])
 def test_a_child_behind_a_refused_parent_is_given_the_parents_fix(
     tmp_path: Path, child_needs_reread: bool
@@ -728,6 +737,30 @@ def test_status_keeps_running_trials_visible_when_lock_probe_fails(
     assert not missing_locks.exists()
 
 
+@requires_nonroot
+def test_trial_status_prints_tables_when_tracking_advice_cannot_read_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unreadable pointer can block MLflow advice while trial tables remain readable."""
+    experiment = native_experiment(tmp_path)
+    claim_ledger(validate_ledger(experiment))
+    config = write_experiment_config(tmp_path / "config.yaml", experiment)
+    (tracking_root(experiment) / "unbound").mkdir(parents=True)
+    pointer = _last_successful_generation_path(experiment)
+    pointer.touch()
+    pointer.chmod(0o000)
+    try:
+        assert invoke_cli_boundary(["status", str(config), "--trials"], monkeypatch) == 1
+    finally:
+        pointer.chmod(0o600)
+
+    captured = capsys.readouterr()
+    assert "depth: no trial ledger" in captured.out
+    assert "rate: no trial ledger" in captured.out
+    assert "publication that cannot be validated" in captured.err
+    assert "last-success pointer is not readable as this user" in captured.err
+
+
 def test_in_memory_status_names_no_ledger(tmp_path: Path) -> None:
     """``storage: null`` has no ledger file, so ``ledger_path`` is null."""
     experiment = make_experiment(workdir=tmp_path / "runs", trial_command="echo x=0.5 {overrides}")
@@ -780,6 +813,7 @@ def test_in_memory_trial_table_keeps_parent_forecast(tmp_path: Path) -> None:
     assert notice in " ".join(table.output.split())
 
 
+@pytest.mark.integration
 def test_trial_table_prints_float_params_of_10000_or_more_in_full(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

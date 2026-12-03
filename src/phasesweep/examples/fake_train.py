@@ -1,14 +1,7 @@
-"""Toy training script used by phasesweep examples and tests.
+"""Toy training script behind the ``phasesweep-fake-train`` console script that the packaged templates and examples run.
 
-Installing phasesweep provides it as the ``phasesweep-fake-train`` console script, the command
-the packaged templates and examples run.
-
-The loss is a deterministic formula of the model, optimizer and regularization values. An
-optional integer ``seed`` (a top-level ``seed`` in the config YAML, or a ``seed=N`` /
-``--seed=N`` token) adds a Gaussian term of scale ``SEED_NOISE_SCALE``, drawn deterministically
-from that seed and the trial's hyperparameters, so one seed gives different configurations
-different noise: neighboring learning rates scatter around the trend, and repeats over seeds
-spread, the way a noisy objective does. Without a seed there is no noise.
+The loss is a deterministic formula of the hyperparameters. An optional integer ``seed`` (top-level ``seed`` in the config YAML, or a ``seed=N`` / ``--seed=N`` token) adds Gaussian noise of scale ``SEED_NOISE_SCALE``, drawn from that seed and the trial's hyperparameters.
+One seed gives different configurations different noise, so neighboring learning rates scatter around the trend as in a noisy objective; without a seed there is none.
 """
 
 from __future__ import annotations
@@ -18,24 +11,23 @@ import math
 import random
 import time
 from pathlib import Path
-from typing import Any
 
 import yaml
 
 from phasesweep import report_objective
-from phasesweep.runtime.json import JsonObject, JsonValue
+from phasesweep.runtime.json import JsonValue
 
 #: Standard deviation of the loss noise a ``seed`` adds, comparable to the loss gap between
 #: neighboring learning rates.
 SEED_NOISE_SCALE = 0.02
 
 
-def _parse_kv(tokens: list[str]) -> dict[str, Any]:
+def _parse_kv(tokens: list[str]) -> dict[str, int | float]:
     """Parse the toy trainer's supported argparse/Hydra override tokens.
 
     :param list[str] tokens: Remaining ``key=value`` or ``--key=value`` tokens.
     :raises ValueError: A token or key is unsupported by this trainer.
-    :return dict[str, Any]: Parsed numeric values keyed by trainer config path.
+    :return dict[str, int | float]: Parsed numeric values keyed by trainer config path.
     """
     integer_keys = {"n_layers", "model.n_layers", "seed"}
     float_keys = {
@@ -46,7 +38,7 @@ def _parse_kv(tokens: list[str]) -> dict[str, Any]:
         "dropout",
         "model.dropout",
     }
-    overrides: dict[str, Any] = {}
+    overrides: dict[str, int | float] = {}
     for raw_token in tokens:
         token = raw_token[2:] if raw_token.startswith("--") else raw_token
         if "=" not in token:
@@ -64,45 +56,29 @@ def _parse_kv(tokens: list[str]) -> dict[str, Any]:
     return overrides
 
 
-def _load_config(path: Path) -> dict[str, Any]:
-    """Load the complete YAML config supplied by PhaseSweep.
+def _setting(
+    config: JsonValue, overrides: dict[str, int | float], key: str, default: float
+) -> float:
+    """Read one setting: a dotted or short override, then the config file, then the default.
 
-    :param Path path: Generated per-trial trainer config path.
-    :raises ValueError: The YAML root is not a mapping.
-    :return dict[str, Any]: Parsed trainer configuration.
+    :param JsonValue config: Parsed trainer config YAML, empty without ``--config``.
+    :param dict[str, int | float] overrides: Parsed command-line overrides.
+    :param str key: Dotted config path, such as ``optimizer.lr``; its last segment is the short name.
+    :param float default: Value when neither an override nor the config sets it.
+    :raises ValueError: The config holds a non-numeric value at ``key``.
+    :return float: The setting.
     """
-    loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(loaded, dict):
-        raise ValueError(f"Trainer config {path} must contain a mapping at its top level.")
-    return loaded
-
-
-def _get(config: JsonObject, path: str, default: JsonValue) -> JsonValue:
-    """Read one dotted path from a nested trainer config.
-
-    :param JsonObject config: Parsed trainer configuration.
-    :param str path: Dotted mapping path.
-    :param JsonValue default: Value returned when the path is absent.
-    :return JsonValue: Resolved value or ``default``.
-    """
-    current: JsonValue = config
-    for part in path.split("."):
-        if not isinstance(current, dict) or part not in current:
+    for name in (key, key.rsplit(".", 1)[-1]):
+        if name in overrides:
+            return float(overrides[name])
+    value = config
+    for part in key.split("."):
+        if not isinstance(value, dict) or part not in value:
             return default
-        current = current[part]
-    return current
-
-
-def _scalar(value: JsonValue) -> str | int | float:
-    """Require a config value that a numeric constructor accepts.
-
-    :param JsonValue value: Value read from the trainer config.
-    :raises ValueError: The value is null, a list, or a mapping.
-    :return str | int | float: The value, unchanged.
-    """
-    if value is None or isinstance(value, (list, dict)):
-        raise ValueError(f"Trainer config value {value!r} must be a number.")
-    return value
+        value = value[part]
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"Trainer config value {key}={value!r} must be a number.")
+    return float(value)
 
 
 def main() -> None:
@@ -125,11 +101,14 @@ def main() -> None:
     )
     args, remaining = p.parse_known_args()
 
-    config: dict[str, Any] = {}
+    config: JsonValue = {}
     if args.config_path is not None:
-        config = _load_config(Path(args.config_path))
+        loaded: object = yaml.safe_load(Path(args.config_path).read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"Trainer config {args.config_path} must hold a mapping.")
+        config = loaded
 
-    overrides: dict[str, Any] = {
+    overrides: dict[str, int | float] = {
         "n_layers": args.n_layers,
         "lr": args.lr,
         "weight_decay": args.weight_decay,
@@ -137,34 +116,16 @@ def main() -> None:
     }
     overrides = {k: v for k, v in overrides.items() if v is not None}
     overrides.update(_parse_kv(remaining))
-    sleep_seconds = float(
-        args.sleep if args.sleep is not None else _scalar(_get(config, "runtime.sleep", 0.0))
-    )
+    if args.sleep is not None:
+        overrides["runtime.sleep"] = args.sleep
+    sleep_seconds = _setting(config, overrides, "runtime.sleep", 0.0)
     if sleep_seconds > 0:
         time.sleep(sleep_seconds)
 
-    n_layers = int(
-        overrides.get(
-            "model.n_layers",
-            overrides.get("n_layers", _scalar(_get(config, "model.n_layers", 8))),
-        )
-    )
-    lr = float(
-        overrides.get(
-            "optimizer.lr", overrides.get("lr", _scalar(_get(config, "optimizer.lr", 3e-4)))
-        )
-    )
-    weight_decay = float(
-        overrides.get(
-            "optimizer.weight_decay",
-            overrides.get("weight_decay", _scalar(_get(config, "optimizer.weight_decay", 0.05))),
-        )
-    )
-    dropout = float(
-        overrides.get(
-            "model.dropout", overrides.get("dropout", _scalar(_get(config, "model.dropout", 0.1)))
-        )
-    )
+    n_layers = int(_setting(config, overrides, "model.n_layers", 8))
+    lr = _setting(config, overrides, "optimizer.lr", 3e-4)
+    weight_decay = _setting(config, overrides, "optimizer.weight_decay", 0.05)
+    dropout = _setting(config, overrides, "model.dropout", 0.1)
 
     loss = (
         0.05 * (n_layers - 8) ** 2
@@ -173,9 +134,9 @@ def main() -> None:
         + 1.5 * (dropout - 0.10) ** 2
         + 0.30
     )
-    seed = overrides.get("seed", _get(config, "seed", None))
-    if seed is not None:
-        noise = random.Random(f"{int(seed)}/{n_layers}/{lr!r}/{weight_decay!r}/{dropout!r}")
+    if "seed" in overrides or (isinstance(config, dict) and config.get("seed") is not None):
+        seed = int(_setting(config, overrides, "seed", 0))
+        noise = random.Random(f"{seed}/{n_layers}/{lr!r}/{weight_decay!r}/{dropout!r}")
         loss += noise.gauss(0.0, SEED_NOISE_SCALE)
 
     param_bytes = n_layers * 1_100_000

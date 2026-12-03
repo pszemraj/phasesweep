@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,7 +20,13 @@ from phasesweep.tracking.mlflow import (
     OperationUnavailableError,
 )
 from phasesweep.tracking.records import TrackingAction
-from tests.tracking_helpers import native_experiment
+from tests.tracking_helpers import (
+    ManualClock,
+    attempt_identity,
+    mlflow_binder,
+    mlflow_binding,
+    native_experiment,
+)
 
 
 @pytest.mark.parametrize(
@@ -100,3 +109,79 @@ def test_a_target_that_gives_no_answer_gets_the_retry_step(
     # A refusal MLflow answered has no step of its own; no answer gets the server step.
     expected = session.NO_ANSWER_STEP if action is OperatorAction.RETRY else None
     assert refused.value.remediation == expected
+
+
+@pytest.mark.parametrize(("failure", "spent"), [("timeout", 30.0), ("unknown", 10.0)])
+def test_creation_and_its_search_share_one_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, spent: float
+) -> None:
+    """An unconfirmed creation and the search for its run finish within one ``timeout_seconds``.
+
+    A creation that used the whole budget leaves the intent for the next call or ``sync-tracking``
+    without a search; one that failed early searches only for the time left.
+    """
+    clock = ManualClock()
+    clock.now = 1000.0
+    monkeypatch.setattr(session, "time", SimpleNamespace(monotonic=clock.monotonic, time=time.time))
+    experiment = native_experiment(tmp_path)
+    assert experiment.mlflow is not None
+    experiment = experiment.model_copy(
+        update={"mlflow": experiment.mlflow.model_copy(update={"timeout_seconds": 30})}
+    )
+    bind, path = mlflow_binder(tmp_path, "attempt", experiment=experiment)
+    sent: list[tuple[str, float]] = []
+
+    def request_operation(request: TrackingAction, *, deadline: float, **_: object) -> JsonObject:
+        sent.append((request["action"], deadline))
+        if request["action"] == "create":
+            clock.now += spent
+            if failure == "timeout":
+                raise TimeoutError("MLflow operation exceeded its deadline.")
+            raise OperationOutcomeUnknownError("response lost")
+        assert request["action"] == "find" and request["timeout_at"] == deadline
+        clock.now = deadline
+        return {"found": False}
+
+    monkeypatch.setattr(session, "request_operation", request_operation)
+    with pytest.raises(RuntimeError, match="is unresolved"):
+        bind()
+    assert clock.now == 1030.0
+    expected = [("create", 1030.0)] + ([("find", 1030.0)] if failure == "unknown" else [])
+    assert sent == expected
+    assert path.with_name(f"{path.stem}.pending.json").exists()
+
+
+@pytest.mark.parametrize("slot", ["attempt", "generation"])
+def test_expired_creation_with_no_run_is_retired_and_created_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slot: str
+) -> None:
+    """A bind over an expired intent whose run never appeared retires it and creates one run."""
+    experiment = native_experiment(tmp_path)
+    assert experiment.mlflow is not None
+    bind, path = mlflow_binder(tmp_path, slot, experiment=experiment)
+    pending = path.with_name(f"{path.stem}.pending.json")
+    session.write_record(
+        pending, {"schema_version": 1, "identity": attempt_identity(), "run_name": "r"}
+    )
+    expired = time.time() - experiment.mlflow.timeout_seconds - 1
+    os.utime(pending, (expired, expired))
+    binding = mlflow_binding()
+    sent: list[str] = []
+    polls_until: list[float] = []
+
+    def request_operation(request: TrackingAction, **_: object) -> JsonObject:
+        sent.append(request["action"])
+        if request["action"] == "find":
+            polls_until.append(request["timeout_at"])
+            return {"found": False}
+        return binding
+
+    monkeypatch.setattr(session, "request_operation", request_operation)
+    assert bind() == binding
+    assert sent == ["find", "create"]
+    # The search for an expired request does not poll, so the create keeps the whole budget.
+    assert polls_until[0] <= time.monotonic()
+    assert session.read_record(path) == binding
+    assert not pending.exists()
+    assert bind() == binding
+    assert sent == ["find", "create"]

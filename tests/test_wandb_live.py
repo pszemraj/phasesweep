@@ -78,7 +78,7 @@ def _grid_phase(name: str, key: str, choices: list[float], **kwargs: object) -> 
     :param object kwargs: Extra phase fields, such as ``inherits``.
     :return Phase: The phase.
     """
-    return Phase(  # type: ignore[arg-type]
+    return Phase(
         name=name,
         n_trials=2,
         gpu_policy="none",
@@ -156,10 +156,7 @@ def test_wandb_only_sweep_publishes_and_replays_without_remote_reads(tmp_path: P
             else:
                 assert receipt["learning_rate"] == trial.params["learning_rate"]
     assert len({attempt for ids in attempts.values() for attempt in ids}) == 4
-    assert (
-        len(read_result(experiment, phase_names=[phase.name for phase in experiment.phases])[1])
-        == 2
-    )
+    assert len(read_result(experiment)[1]) == 2
 
     # A no-op replay needs no SDK, contacts no W&B server, and launches no trainer.
     with (

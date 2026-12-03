@@ -23,18 +23,15 @@ import pytest
 
 import phasesweep
 import phasesweep.engine.ledger as engine_ledger
-from phasesweep.cli import _operational_error_text
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine import fingerprints, guards, study_policy, trial
 from phasesweep.engine.artifact_roots import _write_artifact_root_binding
-from phasesweep.engine.artifacts import _load_winner
 from phasesweep.engine.attempts import (
-    ATTEMPT_REGISTRY_SCHEMA_VERSION,
     _preflight_active_attempts,
     _PreflightCleanupReport,
 )
-from phasesweep.engine.cleanup import _reap_stale_trials, _recover_cleanup_uncertain_trials
+from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     IncompleteJournalRecordError,
@@ -53,7 +50,8 @@ from phasesweep.engine.paths import (
     _attempts_dir,
 )
 from phasesweep.engine.phase import _finish_phase
-from phasesweep.engine.resume import _published_for_resume
+from phasesweep.engine.publication import usable_publication
+from phasesweep.engine.resume import _load_winner
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.selection import (
     NoFeasibleTrialError,
@@ -67,7 +65,6 @@ from phasesweep.engine.state import (
     CLEANUP_CONFIRMED_ATTR,
     GENERATION_ID_ATTR,
     STUDY_SCHEMA_ATTR,
-    STUDY_SCHEMA_VERSION,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
@@ -77,7 +74,6 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import _abort_record, _failure_policy_abort_record
 from phasesweep.engine.trial import EnvironmentIdentity
 from phasesweep.errors import (
-    ACCEPT_INCOMPLETE_STEP,
     OTHER_FORMAT_STEP,
     ForeignPidNamespaceError,
     OperatorAction,
@@ -87,7 +83,12 @@ from phasesweep.errors import (
 from phasesweep.evidence.evaluation import EvidenceUnreadableError
 from phasesweep.evidence.models import LogRegexExtractor, WandbSummaryRequiredGate
 from phasesweep.evidence.wandb import require_wandb_sdk
-from phasesweep.mcp import runner as mcp_runner
+from phasesweep.formats import (
+    ATTEMPT_REGISTRY_SCHEMA_VERSION,
+    PROCESS_IDENTITY_SCHEMA_VERSION,
+    STUDY_SCHEMA_VERSION,
+)
+from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime import files as runtime_files
 from phasesweep.runtime.files import (
     UnsafeLockPathError,
@@ -97,17 +98,16 @@ from phasesweep.runtime.files import (
 )
 from phasesweep.runtime.process import write_attempt_lifecycle
 from phasesweep.runtime.reaper import (
-    PROCESS_IDENTITY_SCHEMA_VERSION,
     StaleProcessIdentity,
     cleanup_stale_trial_process,
 )
 from phasesweep.tracking.mlflow import require_mlflow_sdk
 from tests.conftest import (
+    cli_refusal_text,
     make_experiment,
     patch_published_trial_read_failure,
     phase_study,
     reaped_pid,
-    record_accepted_partial_timeout,
     requires_nonroot,
     trial_outcome,
     write_trainer,
@@ -218,6 +218,15 @@ def test_rewrap_preserves_inbound_action_and_explicit_action_replaces():
     assert foreign.action is RunRecoveryError.default_action
 
 
+def test_an_uncounted_delivery_names_its_cause_without_a_doubled_period():
+    """Every surface that cannot count pending MLflow records words it once, the cause's period dropped."""
+    from phasesweep.errors import uncounted_records
+
+    clause = uncounted_records(OSError("record unreadable."))
+
+    assert clause == "pending records could not be counted (record unreadable)"
+
+
 def test_no_feasible_subclasses_rewrap_with_the_donated_action():
     inbound = PhaseTrialsFailedError("x", action=OperatorAction.FIX_CONFIG)
 
@@ -239,7 +248,10 @@ _UNMARKED_STUDY_DIAGNOSTIC_MARKERS = {
 @pytest.mark.parametrize(
     ("label", "call"),
     [
-        ("study schema", lambda: study_policy._validate_study_schema(_populated_study())),
+        (
+            "study schema",
+            lambda: study_policy._validate_study_schema(_populated_study()),
+        ),
         (
             "environment cohort",
             lambda: study_policy._validate_environment_cohort(
@@ -292,7 +304,7 @@ def test_collected_refusals_carry_the_remediation_they_share():
 
     assert aggregate.remediation == step
     assert aggregate.action is OperatorAction.FIX_CONFIG
-    assert _operational_error_text(aggregate).endswith(f"\nfix: {step}")
+    assert cli_refusal_text(aggregate).endswith(f"\nfix: {step}")
 
 
 def test_collected_refusals_list_each_distinct_remediation_once_in_order():
@@ -324,7 +336,7 @@ def test_collected_refusals_without_any_remediation_keep_the_action_step():
     aggregate = _collected(TrialTargetRefusedError("phase a"), TrialTargetRefusedError("phase b"))
 
     assert aggregate.remediation is None
-    assert _operational_error_text(aggregate).endswith(
+    assert cli_refusal_text(aggregate).endswith(
         "\nfix: correct the experiment configuration or the environment it runs in."
     )
 
@@ -347,7 +359,7 @@ def test_trainer_environment_config_refusal_routes_to_fix_config(monkeypatch):
     assert str(excinfo.value) == (
         "W&B evidence requires online logging; remove offline/disabled W&B settings."
     )
-    failure = mcp_runner._terminal_failure_payload(
+    failure = mcp_failures.terminal_failure_payload(
         excinfo.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
     assert (failure["code"], failure["stage"], failure["actor"]) == (
@@ -471,7 +483,9 @@ def _reap_unreadable_study(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> o
     """Reap stale trials from a study whose trial list cannot be read."""
     study = optuna.create_study(study_name="t::p")
     monkeypatch.setattr(optuna.Study, "get_trials", raiser(_storage_gone()))
-    return _reap_stale_trials(study, make_experiment(workdir=tmp_path / "runs"), "p", confirm=True)
+    return _recover_study_trials(
+        study, make_experiment(workdir=tmp_path / "runs"), "p", confirm=True
+    )
 
 
 def _scan_registry(
@@ -506,7 +520,7 @@ def _refuse_mixed_types_same_remedy(study: optuna.Study) -> None:
 def _preflight(
     studies: Callable[[], Mapping[str, optuna.Study]],
     *,
-    schema_check: Callable[[optuna.Study], None] | None = None,
+    schema_check: Callable[..., None] | None = None,
     after_claim: Callable[[Experiment], None] | None = None,
 ) -> Trigger:
     """Run preflight over two phases whose claimed studies are ``studies()``."""
@@ -523,7 +537,7 @@ def _preflight(
         if after_claim is not None:
             after_claim(experiment)
         if schema_check is not None:
-            monkeypatch.setattr(guards, "_initialize_study_schema", schema_check)
+            monkeypatch.setattr(guards, "_validate_study_schema", schema_check)
         return guards._preflight_existing_studies(
             replace(
                 claimed,
@@ -537,6 +551,20 @@ def _preflight(
 def _two_unmarked_studies() -> dict[str, optuna.Study]:
     """Return two populated studies with no PhaseSweep schema stamp."""
     return {"a": _populated_study("t::a"), "b": _populated_study("t::b")}
+
+
+def test_preflight_leaves_an_empty_unstamped_study_unstamped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The preflight only checks a study's schema; the phase that opens the study stamps it."""
+    empty = {
+        "a": optuna.create_study(study_name="t::a"),
+        "b": optuna.create_study(study_name="t::b"),
+    }
+
+    _preflight(lambda: empty)(tmp_path, monkeypatch)
+
+    assert all(STUDY_SCHEMA_ATTR not in study.user_attrs for study in empty.values())
 
 
 def _refuse_schema_differently(study: optuna.Study) -> None:
@@ -562,7 +590,7 @@ def _preflight_shared_registry_and_lost_ledger(
     """Preflight a shared registry and a phase whose stale-trial reap loses its ledger."""
     monkeypatch.setattr(
         guards,
-        "_reap_stale_trials",
+        "_recover_study_trials",
         raiser(StudyStorageUnavailableError("t::a could not be marked FAIL.")),
     )
     trigger = _preflight(lambda: {"a": _populated_study("t::a")}, after_claim=_share_registry)
@@ -577,7 +605,7 @@ WRAP_CASES = (
         trigger=_claim_while(engine_ledger, "open_existing_studies", _ledger_busy),
         raised=StudyStorageUnavailableError,
         action=OperatorAction.RETRY,
-        message="Could not inspect persistent study storage for phase 'p'.",
+        message="Could not inspect persistent study storage.",
     ),
     RoutingCase(
         id="published_check_preserves_override",
@@ -625,7 +653,7 @@ WRAP_CASES = (
         trigger=_validate_damaged("current-journal", garbage),
         raised=StudyStorageUnavailableError,
         action=OperatorAction.RESTORE_LEDGER,
-        message="could not be completely read while checking for the PhaseSweep format boundary.",
+        message="holds a malformed record that other records follow.",
     ),
     RoutingCase(
         # recover-run reaps through the same read, so the ledger comes back first.
@@ -633,7 +661,7 @@ WRAP_CASES = (
         trigger=_reap_unreadable_study,
         raised=ProcessCleanupUncertainError,
         action=OperatorAction.RESTORE_LEDGER,
-        message="Could not inspect study 't::p' for stale RUNNING trials.",
+        message="Could not inspect study 't::p' for stale trials.",
     ),
     RoutingCase(
         id="preflight_same_type_aggregate",
@@ -743,7 +771,7 @@ def _inspect_uncertain(*kept: str) -> Trigger:
         uncertain.set_user_attr(CLEANUP_CONFIRMED_ATTR, False)
         study.tell(uncertain, state=optuna.trial.TrialState.FAIL)
         experiment = make_experiment(workdir=tmp_path / "runs")
-        return _recover_cleanup_uncertain_trials(study, experiment, "p", confirm=False)
+        return _recover_study_trials(study, experiment, "p", confirm=False)
 
     return trigger
 
@@ -783,7 +811,7 @@ def _lock_dir_override_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 def _lock_file_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
     """Take a lock file the OS refuses to open."""
     monkeypatch.setattr(
-        runtime_files, "_open_lock_file", raiser(PermissionError(13, "Permission denied"))
+        runtime_files, "_open_lock_dir", raiser(PermissionError(13, "Permission denied"))
     )
     return runtime_files.try_lock_file(tmp_path / "blocked.lock")
 
@@ -813,6 +841,13 @@ def _field_dropped(entry: Path) -> None:
     entry.write_text(json.dumps(payload))
 
 
+def _version_dropped(entry: Path) -> None:
+    """Drop a registry entry's schema version, which only damage or a hand edit removes."""
+    payload = json.loads(entry.read_text())
+    del payload["schema_version"]
+    entry.write_text(json.dumps(payload))
+
+
 def _previous_format(entry: Path) -> None:
     """Stamp a registry entry with the previous registry format."""
     payload = json.loads(entry.read_text())
@@ -825,11 +860,10 @@ def _entry_garbled(entry: Path) -> None:
     entry.write_text("{not json\n")
 
 
-def _locator_cleared(entry: Path) -> None:
-    """Leave a journal identity without the locator recovery requires."""
+def _locator_not_a_journal(entry: Path) -> None:
+    """Point the storage locator recovery opens at something that is not a journal file."""
     payload = json.loads(entry.read_text())
-    payload["storage_identity"] = "journal:////missing.journal"
-    payload["storage_locator"] = None
+    payload["storage_locator"] = "sqlite:///study.db"
     entry.write_text(json.dumps(payload))
 
 
@@ -847,12 +881,18 @@ def _tracking_kind_malformed(entry: Path) -> None:
 
 @pytest.mark.parametrize(
     "damage",
-    [_entry_garbled, _previous_format, _field_dropped, _locator_cleared, _tracking_kind_malformed],
+    [
+        _entry_garbled,
+        _previous_format,
+        _field_dropped,
+        _locator_not_a_journal,
+        _tracking_kind_malformed,
+    ],
     ids=[
         "unreadable",
         "other-format",
         "partial-schema",
-        "identity-without-locator",
+        "locator-not-a-journal",
         "malformed-tracking",
     ],
 )
@@ -879,17 +919,17 @@ def test_unusable_attempt_entry_gets_the_process_check_and_the_deletion(
     ) in error.remediation
     assert error.remediation.endswith("delete the entry file.")
     assert error.remediation not in str(error)
-    assert _operational_error_text(error).endswith(f"\nfix: {error.remediation}")
+    assert cli_refusal_text(error).endswith(f"\nfix: {error.remediation}")
 
 
 def _fd_listing_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make listing a directory by descriptor fail, as the private registry scan lists it."""
     real_listdir = os.listdir
 
-    def listdir(path: object = ".") -> list[str]:
+    def listdir(path: str | Path | int = ".") -> list[str]:
         if isinstance(path, int):
             raise OSError(errno.EIO, "Input/output error")
-        return real_listdir(path)  # type: ignore[call-overload]
+        return real_listdir(path)
 
     monkeypatch.setattr(os, "listdir", listdir)
 
@@ -900,7 +940,9 @@ def _reap_running_trial(tmp_path: Path, **attrs: object) -> object:
     running = study.ask()
     for key, value in attrs.items():
         running.set_user_attr(key, value)
-    return _reap_stale_trials(study, make_experiment(workdir=tmp_path / "runs"), "p", confirm=True)
+    return _recover_study_trials(
+        study, make_experiment(workdir=tmp_path / "runs"), "p", confirm=True
+    )
 
 
 def _reap_trial_with_invalid_trial_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
@@ -1133,18 +1175,6 @@ def _resume_with_streak_at_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     return run_experiment(experiment.model_copy(update={"phases": [phase]}))
 
 
-def _replay_partial_decision_without_opt_in(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> object:
-    """Re-run a phase whose accepted partial-timeout decision this config does not accept."""
-    experiment = materialize("current-journal", tmp_path, mode="tree").experiment
-    study = phase_study(experiment)
-    target = len(study.get_trials(deepcopy=False)) + 1
-    record_accepted_partial_timeout(study, target)
-    phase = experiment.phases[0].model_copy(update={"n_trials": target})
-    return run_experiment(experiment.model_copy(update={"phases": [phase]}))
-
-
 def _resume_over_incomplete_winner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> object:
     """Skip a phase whose published winner is a partial result this config does not accept."""
     experiment = materialize("current-journal", tmp_path, mode="tree").experiment
@@ -1153,7 +1183,7 @@ def _resume_over_incomplete_winner(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         experiment,
         experiment.phases[0],
         {},
-        publication=_published_for_resume(experiment),
+        publication=usable_publication(experiment),
     )
 
 
@@ -1294,14 +1324,21 @@ ORIGIN_CASES = (
         trigger=_scan_registry(damage=_entry_garbled),
         raised=ProcessCleanupUncertainError,
         action=OperatorAction.RESTORE_TREE,
-        message="is unreadable or malformed:",
+        message="cannot be read:",
     ),
     RoutingCase(
         id="registry_entry_partial_schema",
         trigger=_scan_registry(damage=_field_dropped),
         raised=ProcessCleanupUncertainError,
         action=OperatorAction.RESTORE_TREE,
-        message="has an unsupported or partial schema.",
+        message="is malformed.",
+    ),
+    RoutingCase(
+        id="registry_entry_unversioned",
+        trigger=_scan_registry(damage=_version_dropped),
+        raised=ProcessCleanupUncertainError,
+        action=OperatorAction.RESTORE_TREE,
+        message="the entry is malformed: it has no schema_version.",
     ),
     RoutingCase(
         id="registry_entry_other_format",
@@ -1314,11 +1351,11 @@ ORIGIN_CASES = (
         ),
     ),
     RoutingCase(
-        id="registry_identity_without_locator",
-        trigger=_scan_registry(damage=_locator_cleared),
+        id="registry_locator_not_a_journal",
+        trigger=_scan_registry(damage=_locator_not_a_journal),
         raised=ProcessCleanupUncertainError,
         action=OperatorAction.RESTORE_TREE,
-        message="has an unsupported or partial schema.",
+        message="is malformed.",
     ),
     RoutingCase(
         id="registry_entry_attempt_dir_missing",
@@ -1436,14 +1473,10 @@ ORIGIN_CASES = (
         trigger=_resume_over_incomplete_winner,
         raised=WinnerIntegrityError,
         action=OperatorAction.FIX_CONFIG,
-        message=ACCEPT_INCOMPLETE_STEP,
-    ),
-    RoutingCase(
-        id="partial_decision_without_opt_in",
-        trigger=_replay_partial_decision_without_opt_in,
-        raised=WinnerIntegrityError,
-        action=OperatorAction.FIX_CONFIG,
-        message=ACCEPT_INCOMPLETE_STEP,
+        message=(
+            "to finish its interrupted trials, or set allow_incomplete_on_timeout: true to use "
+            "the incomplete result."
+        ),
     ),
     RoutingCase(
         id="ledger_directory_path_unusable",
@@ -1529,7 +1562,7 @@ def test_runner_payload_follows_the_routed_steps() -> None:
     errors += [case.raised("boom", action=case.action) for case in CASES]
     assert_runner_payload_follows_routing(errors)
     for primary, recorded, routed in _UNCONFIRMED_CLEANUPS:
-        failure = mcp_runner._terminal_failure_payload(
+        failure = mcp_failures.terminal_failure_payload(
             primary,
             run_id="r0",
             stage="execution",
@@ -1541,7 +1574,7 @@ def test_runner_payload_follows_the_routed_steps() -> None:
         assert "action" not in failure
         assert_payload_follows(failure, routed)
     # A ledger failure with a shared-registry cleanup error composes both repairs, word for word.
-    composed = mcp_runner._terminal_failure_payload(
+    composed = mcp_failures.terminal_failure_payload(
         _LEDGER_LOST,
         run_id="r0",
         stage="execution",
@@ -1551,7 +1584,7 @@ def test_runner_payload_follows_the_routed_steps() -> None:
     assert composed["remediation"] == (
         "Ask the operator to restore or repair the storage ledger and access to it, and restore "
         "the files and permissions identified in the error, then run `phasesweep mcp "
-        "recover-run --state-dir STATE_DIR --run-id r0` on the server host (STATE_DIR is the "
-        "catalog's `state_dir`), then repeat it with `--confirm` before another launch. "
+        "recover-run --state-dir STATE_DIR --run-id r0` (STATE_DIR is the MCP catalog's "
+        "`state_dir`) on the server host, then repeat it with `--confirm` before another launch. "
         "Details: `logs/r0.log` under the catalog's `state_dir`."
     )

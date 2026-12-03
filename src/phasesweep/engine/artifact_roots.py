@@ -7,14 +7,13 @@ import json
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 import optuna
 
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
-    ArtifactRootSchemaMismatchError,
     PublishedStudyMissingError,
     StudyStorageUnavailableError,
 )
@@ -27,23 +26,22 @@ from phasesweep.engine.paths import (
     _artifact_root_identity,
     _experiment_dir,
 )
-from phasesweep.engine.publication import (
-    _resolve_publication_pointer,
-    raise_for_unusable_publication,
-)
+from phasesweep.engine.publication import usable_publication
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
 from phasesweep.errors import (
     FRESH_STUDY,
     OTHER_FORMAT_STEP,
     OperatorAction,
-    format_mismatch,
     restore_or_new_study,
 )
-from phasesweep.runtime.files import (
-    atomic_write_text,
-    canonical_storage_identity,
+from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION
+from phasesweep.runtime.files import atomic_write_text, storage_locator
+from phasesweep.runtime.json import (
+    JsonObject,
+    RecordFormatError,
+    strict_json_loads,
+    versioned_object,
 )
-from phasesweep.runtime.json import strict_json_loads
 from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
@@ -54,45 +52,30 @@ log = logging.getLogger(__name__)
 BindingState = Literal["bound", "unbound"]
 
 
-ARTIFACT_ROOT_BINDING_SCHEMA_VERSION = 35
-
-
-def _artifact_root_storage_key(experiment: Experiment) -> str | None:
-    """Hash the canonical local ledger identity, or return None for in-memory storage.
-
-    :param Experiment experiment: Experiment whose persistent ledger is identified.
-    :return str | None: Full SHA-256 hex digest of the canonical persistent
-        storage identity, or ``None`` for in-memory execution.
-    """
-    storage_identity = canonical_storage_identity(experiment.resolved_storage)
-    if storage_identity is None:
-        return None
-    return hashlib.sha256(storage_identity.encode("utf-8")).hexdigest()
-
-
-def _artifact_root_binding_payload(experiment: Experiment) -> dict[str, Any]:
-    """Build the format and ownership record for one artifact root.
+def _artifact_root_binding_payload(experiment: Experiment) -> JsonObject:
+    """Build the ownership record an artifact root holds for this config.
 
     :param Experiment experiment: Experiment whose artifact root is bound.
-    :return dict[str, Any]: Versioned experiment, root, and optional storage identity record.
+    :return JsonObject: The record; ``storage_key`` is the SHA-256 of the ledger's storage
+        locator, or ``None`` for in-memory storage.
     """
+    locator = storage_locator(experiment.resolved_storage)
     return {
         "schema_version": ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
         "experiment": experiment.experiment,
         "artifact_root": _artifact_root_identity(experiment),
-        "storage_key": _artifact_root_storage_key(experiment),
+        "storage_key": None
+        if locator is None
+        else hashlib.sha256(locator.encode("utf-8")).hexdigest(),
     }
 
 
 def _root_durable_state_entry(experiment: Experiment) -> str | None:
-    """Return the first known PhaseSweep state entry in an unbound root.
-
-    Unrelated operator files do not establish ownership or require a format refusal.
+    """Return the first PhaseSweep state entry in an unbound root, ignoring operator files.
 
     :param Experiment experiment: Experiment whose artifact root is inspected.
     :raises ArtifactRootConflictError: The artifact root cannot be enumerated.
-    :return str | None: Known durable entry name, or ``None`` when no known
-        PhaseSweep state entry is present.
+    :return str | None: The entry name, or ``None``.
     """
     root = _experiment_dir(experiment)
     if not root.is_dir():
@@ -138,10 +121,7 @@ _MOVED_TREE_STEP = f"Use the tree at the recorded path, or {FRESH_STUDY}."
 def _binding_mismatch(
     path: Path, raw: object, expected: Mapping[str, object], experiment: Experiment
 ) -> ArtifactRootConflictError:
-    """Name which recorded field of an artifact root's binding differs from this config's.
-
-    A tree moved or copied to another path differs in its root, which also changes the
-    ledger identity under ``storage: auto``, so the root is reported first and alone.
+    """Name which recorded field of an artifact root's binding differs, the root first and alone.
 
     :param Path path: Binding file that was read.
     :param object raw: The parsed binding.
@@ -213,20 +193,20 @@ def _artifact_path_mode(path: Path) -> int:
 def _check_artifact_root_binding(experiment: Experiment) -> BindingState:
     """Classify a tree's experiment and ledger ownership without reading the ledger.
 
-    The tree-to-ledger record complements each study's tree binding. Refuse foreign
-    ownership and unmarked PhaseSweep state; do not write or scan storage here.
-
     :param Experiment experiment: Config whose root and storage must agree.
-    :return BindingState: ``"bound"`` when the tree already records exactly
-        this experiment and ledger; ``"unbound"`` when it records nothing yet.
-    :raises ArtifactRootConflictError: The binding cannot be validated as the
-        current user, is malformed or names another owner, or the root holds
-        unmarked PhaseSweep state.
+    :return BindingState: ``"bound"`` when the tree records exactly this experiment and ledger,
+        ``"unbound"`` when it records nothing yet.
+    :raises ArtifactRootConflictError: The binding is unreadable, malformed or names another
+        owner, or the root holds unmarked PhaseSweep state.
     """
     path = _artifact_root_binding_path(experiment)
     expected = _artifact_root_binding_payload(experiment)
     try:
-        raw = strict_json_loads(path.read_text(encoding="utf-8"))
+        raw = versioned_object(
+            strict_json_loads(path.read_text(encoding="utf-8")),
+            record=f"Artifact root {expected['artifact_root']!r}",
+            version=ARTIFACT_ROOT_BINDING_SCHEMA_VERSION,
+        )
     except FileNotFoundError:
         durable_entry = _root_durable_state_entry(experiment)
         if durable_entry is not None:
@@ -237,17 +217,13 @@ def _check_artifact_root_binding(experiment: Experiment) -> BindingState:
         return "unbound"
     except PermissionError as exc:
         raise _artifact_access_refusal(exc, path) from exc
+    except RecordFormatError as exc:
+        raise ArtifactRootConflictError(f"{exc}.", remediation=OTHER_FORMAT_STEP) from exc
     except (OSError, ValueError) as exc:
         raise ArtifactRootConflictError(
             f"Artifact-root binding {path} is unreadable or malformed: {exc}.",
             action=OperatorAction.RESTORE_TREE,
         ) from exc
-    if isinstance(raw, dict) and raw.get("schema_version") != ARTIFACT_ROOT_BINDING_SCHEMA_VERSION:
-        raise ArtifactRootSchemaMismatchError(
-            f"Artifact root {expected['artifact_root']!r} "
-            f"{format_mismatch(raw.get('schema_version'), ARTIFACT_ROOT_BINDING_SCHEMA_VERSION)}.",
-            remediation=OTHER_FORMAT_STEP,
-        )
     if raw != expected:
         raise _binding_mismatch(path, raw, expected, experiment)
     return "bound"
@@ -276,7 +252,7 @@ def _write_artifact_root_binding(experiment: Experiment) -> None:
 def _claim_study_artifact_root(study: optuna.Study, offered: str) -> None:
     """Record the artifact root an already-checked study is allowed to claim.
 
-    :param optuna.Study study: Phase study that :func:`_artifact_root_claim_needed`
+    :param optuna.Study study: Phase study that :func:`_check_study_artifact_root`
         just reported as claimable.
     :param str offered: Resolved artifact root this config publishes into.
     """
@@ -284,19 +260,15 @@ def _claim_study_artifact_root(study: optuna.Study, offered: str) -> None:
     log.info("Bound study %s to artifact root %s", study.study_name, offered)
 
 
-def _artifact_root_claim_needed(study: optuna.Study, experiment: Experiment) -> bool:
-    """Check whether an empty study may claim the offered root, without writing.
+def _check_study_artifact_root(study: optuna.Study, experiment: Experiment) -> bool:
+    """Refuse a study bound to another artifact root, or holding trials but recording none.
 
-    Multi-phase callers inspect every declared study before claiming any.
-
-    :param optuna.Study study: Phase study whose recorded binding is inspected.
-    :param Experiment experiment: Parsed experiment supplying the artifact root.
-    :return bool: ``True`` when the study records no binding and holds no
-        trials, so claiming the offered root is safe; ``False`` when it already
-        records exactly that root.
-    :raises ArtifactRootConflictError: The study is already bound to a different
-        artifact root, carries a binding that is not a string, or holds trials
-        without recording any root.
+    :param optuna.Study study: Phase study whose recorded root is checked.
+    :param Experiment experiment: Config supplying the artifact root.
+    :return bool: ``True`` when the study records no root yet and holds no trials, so it may
+        claim this config's root; ``False`` when it records exactly that root.
+    :raises ArtifactRootConflictError: The study records another root, or holds trials but
+        records no root.
     """
     if ARTIFACT_ROOT_ATTR not in study.user_attrs:
         trial_count = len(study.get_trials(deepcopy=False))
@@ -306,27 +278,10 @@ def _artifact_root_claim_needed(study: optuna.Study, experiment: Experiment) -> 
                 "artifact root, which is unsupported PhaseSweep state.",
             )
         return True
-    _check_study_artifact_root(study, experiment)
-    return False
-
-
-def _check_study_artifact_root(study: optuna.Study, experiment: Experiment) -> None:
-    """Refuse an existing study bound to another root, without claiming it.
-
-    An unbound study passes; claimability is checked separately. Recovery callers
-    apply this ownership check before using a live study.
-
-    :param optuna.Study study: Phase study whose recorded binding is inspected.
-    :param Experiment experiment: Parsed experiment supplying the artifact root.
-    :raises ArtifactRootConflictError: The study is bound to a different
-        artifact root, or carries a binding that is not a string.
-    """
-    if ARTIFACT_ROOT_ATTR not in study.user_attrs:
-        return
     offered = _artifact_root_identity(experiment)
     bound = study.user_attrs[ARTIFACT_ROOT_ATTR]
     if bound == offered:
-        return
+        return False
     raise ArtifactRootConflictError(
         f"Study {study.study_name!r} publishes into artifact root {bound!r}, but this "
         f"config offers {offered!r}.",
@@ -337,55 +292,23 @@ def _check_study_artifact_root(study: optuna.Study, experiment: Experiment) -> N
     )
 
 
-def _bind_study_artifact_root(study: optuna.Study, experiment: Experiment) -> None:
-    """Claim, or re-confirm, the one artifact root a single phase study publishes into.
-
-    The shared :func:`_artifact_root_claim_needed` check permits first contact
-    only for an empty study.
-
-    :param optuna.Study study: Phase study to bind.
-    :param Experiment experiment: Parsed experiment supplying the artifact root.
-    :raises ArtifactRootConflictError: The study is already bound to a different
-        artifact root, or carries a binding that is not a string.
-    """
-    # Only a persistent ledger records the artifact root that owns it across invocations.
-    if not experiment.persistent:
-        return
-    if not _artifact_root_claim_needed(study, experiment):
-        return
-    _claim_study_artifact_root(study, _artifact_root_identity(experiment))
-
-
 def _check_published_phase_studies(
     experiment: Experiment,
     loaded: Mapping[str, Sequence[optuna.Study]],
     *,
     from_phase: str | None = None,
 ) -> None:
-    """Refuse an unusable publication, then require published history for phases that would execute.
-
-    The refusal applies to every storage backend, so a launch never publishes past
-    a publication that needs operator attention. Only persistent storage carries
-    published trials to require; an in-memory ledger starts empty on every launch.
-
-    The winner records the study that selected it. A sibling study can contain the same
-    attempt identity after re-reading its results.
+    """Refuse an unusable publication, then require the published history of phases that would run.
 
     :param Experiment experiment: Experiment whose current publication is checked.
-    :param Mapping[str, Sequence[optuna.Study]] loaded: Already-inspected persistent studies,
-        every study of each phase.
+    :param Mapping[str, Sequence[optuna.Study]] loaded: Every persistent study of each phase.
     :param str | None from_phase: Resume point; earlier phases only load winners.
-    :raises PublishedStudyMissingError: A reached published trial is absent,
-        replaced, or its recorded history boundary is missing.
+    :raises PublishedStudyMissingError: A reached published trial or its history is missing.
     :raises PublicationAccessError: The last publication cannot be read.
     :raises PublicationIntegrityError: The last publication no longer validates.
     :raises StudyStorageUnavailableError: A published study's trials cannot be read.
     """
-    publication = _resolve_publication_pointer(experiment)
-    raise_for_unusable_publication(
-        experiment.experiment, publication.state, publication.error, _experiment_dir(experiment)
-    )
-    validated = publication.validated
+    validated = usable_publication(experiment)
     if not experiment.persistent or validated is None:
         return
     published_trials = _published_phase_trial_refs(validated.summary, winners=validated.winners)
@@ -405,6 +328,6 @@ def _check_published_phase_studies(
         if missing is None:
             continue
         raise PublishedStudyMissingError(
-            f"Published generation {publication.generation_id!r} records a selected trial for "
+            f"Published generation {validated.generation_id!r} records a selected trial for "
             f"phase {phase_name!r}, but its persistent study {missing}."
         )

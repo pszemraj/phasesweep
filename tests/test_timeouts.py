@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import signal
 import time
+import types
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,20 +13,19 @@ import pytest
 from pydantic import ValidationError
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import _operational_error_text
-from phasesweep.config.models import Experiment, Metric, Phase
+from phasesweep.config.models import Experiment, Metric, Phase, _wandb_query
 from phasesweep.config.search import IntParam, Repeats, Sampler
-from phasesweep.engine.artifacts import _load_winner
 from phasesweep.engine.errors import WinnerIntegrityError, phase_timeout
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _last_successful_generation_path
+from phasesweep.engine.publication import usable_publication
 from phasesweep.engine.read import read_status
-from phasesweep.engine.resume import _published_for_resume
+from phasesweep.engine.resume import _load_winner
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import PHASE_DECISION_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
-from phasesweep.errors import ACCEPT_INCOMPLETE_STEP, PhaseSweepError
+from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import ObjectiveExtractor
 from phasesweep.runtime.json import JsonObject
@@ -33,9 +33,14 @@ from phasesweep.runtime.process import ProcessResult
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
     addressed_phase_study,
+    announce_start,
     bounded_metric,
+    cli_refusal_text,
+    cut_trial_at_phase_deadline,
+    killed_while_training,
     make_experiment,
     make_trial_context,
+    offset_clock,
     phase_study,
     phase_trials,
     study_name,
@@ -79,6 +84,41 @@ def _sleeping_score_experiment(
         allow_incomplete_on_timeout=allow_incomplete_on_timeout,
         sampler=Sampler(type="random", seed=0),
     ).model_copy(update={"timeout_seconds_per_run": timeout_seconds_per_run})
+
+
+def _evidence_read_outlasts_the_deadline(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
+    """Make the first evidence read outlast the phase deadline, without waiting it out.
+
+    Before the read starts, the clock of the phase loop, the trial's extraction and the
+    evidence reader jumps past every deadline, as a read that slow would leave it; the real
+    reader's own deadline check then refuses it. The trainer before it ran on the real clock,
+    and a later run in the test gets a whole budget on the shifted one.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture that restores the patched modules.
+    :return list[float | None]: Filled with the deadline the slowed read was given.
+    """
+    import phasesweep.engine.phase as phase_mod
+    import phasesweep.engine.trial as trial_mod
+    import phasesweep.evidence.evaluation as evaluation_mod
+
+    offset = offset_clock(monkeypatch, phase_mod, trial_mod, evaluation_mod)
+    real_extractor = trial_mod.run_extractor
+    read_under: list[float | None] = []
+
+    def slow_once(
+        ctx: TrialContext,
+        cfg: ObjectiveExtractor,
+        *,
+        deadline: float | None = None,
+        provenance: JsonObject | None = None,
+    ) -> float:
+        if not read_under:
+            read_under.append(deadline)
+            offset["seconds"] = 10_000.0
+        return real_extractor(ctx, cfg, deadline=deadline, provenance=provenance)
+
+    monkeypatch.setattr(trial_mod, "run_extractor", slow_once)
+    return read_under
 
 
 def _executed_trial(tmp_path: Path, process: ProcessResult) -> ExecutedTrial:
@@ -185,22 +225,32 @@ def test_phase_timeout_preempts_active_trial(tmp_path: Path) -> None:
 
 
 @pytest.mark.integration
-def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(tmp_path: Path) -> None:
+def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An opted-in timeout publishes an incomplete winner; resume without the opt-in refuses it."""
-    # Two-sided timing margin: one 1s trial must finish well within the 6s
-    # budget even on a loaded host, while all ten (>= 10s of sleeping alone)
-    # can never finish inside it.
-    exp = _sleeping_score_experiment(
-        tmp_path,
-        experiment="phase_timeout_allowed",
-        n_trials=10,
-        timeout_seconds_per_phase=6.0,
-        allow_incomplete_on_timeout=True,
-        sleep_seconds=1.0,
+    started = tmp_path / "started"
+    trainer = write_trial_zero_trainer(
+        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
     )
+
+    def experiment(*, allow_incomplete_on_timeout: bool) -> Experiment:
+        return make_experiment(
+            experiment="phase_timeout_allowed",
+            workdir=tmp_path / "runs",
+            trainer=trainer,
+            n_trials=10,
+            timeout_seconds_per_phase=6.0,
+            allow_incomplete_on_timeout=allow_incomplete_on_timeout,
+            sampler=Sampler(type="random", seed=0),
+        )
+
+    exp = experiment(allow_incomplete_on_timeout=True)
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
 
     winners = run_experiment(exp)
 
+    assert killed_while_training(cut)
     completion = winners["p"].completion
     assert completion["requested_trials"] == 10
     assert 1 <= completion["measured_trials"] < completion["requested_trials"]
@@ -210,13 +260,7 @@ def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(tmp_pat
     assert completion["reason"] == "timeout"
     assert completion["timeout_scope"] == "phase"
 
-    current = _sleeping_score_experiment(
-        tmp_path,
-        experiment="phase_timeout_allowed",
-        n_trials=10,
-        timeout_seconds_per_phase=6.0,
-        sleep_seconds=1.0,
-    )
+    current = experiment(allow_incomplete_on_timeout=False)
     with pytest.raises(
         WinnerIntegrityError, match="records an incomplete result for skipped phase"
     ) as refused:
@@ -224,57 +268,87 @@ def test_incomplete_timeout_winner_is_accepted_only_under_current_opt_in(tmp_pat
             current,
             current.phases[0],
             {},
-            publication=_published_for_resume(current),
+            publication=usable_publication(current),
         )
-    assert refused.value.remediation == ACCEPT_INCOMPLETE_STEP
+    assert refused.value.remediation == (
+        "Run from `p` (`--from-phase p`) to run it again in full, or set "
+        "allow_incomplete_on_timeout: true to use the incomplete result."
+    )
 
 
 @pytest.mark.integration
-def test_rerun_replays_an_accepted_partial_result_only_under_current_opt_in(
-    tmp_path: Path,
+def test_dropping_the_opt_in_continues_a_grid_partial_result_at_its_retry_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A rerun without the opt-in refuses the accepted partial decision it would replay.
+    """A full grid cannot raise ``n_trials``, so a run at the same target without the opt-in
+    reruns the interrupted cell in its own directory, keeps the finished one, and finishes.
 
-    The opt-in is outside the phase fingerprint, so this is the only check
-    between it and a republished incomplete result. The refusal launches no
-    work and leaves the decision and the publication as they were.
+    The accepted partial decision no longer governs once that run launches, so the opt-in
+    restored later replays the complete winner instead of the stale boundary.
     """
-    trainer = write_trial_zero_trainer(tmp_path, otherwise="time.sleep(30.0)")
+    calls = tmp_path / "calls.log"
+    release = tmp_path / "release"
+    started = tmp_path / "started"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json, os, time
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        args, _ = ap.parse_known_args()
+        opener = os.environ["PHASESWEEP_TRIAL_ID"]
+        with open({str(calls)!r}, "a") as log:
+            log.write(opener + " " + os.environ["PHASESWEEP_TRIAL_DIR"] + "\\n")
+        if opener != "0" and not Path({str(release)!r}).exists():
+            {announce_start(started)}
+            time.sleep(30.0)
+        Path(args.out).write_text(json.dumps({{"x": 1.0}}))
+        print("x=1.0")
+        """,
+    )
     exp = make_experiment(
         persistent=tmp_path,
         trainer=trainer,
-        n_trials=5,
+        n_trials=2,
         gpu_policy="none",
+        sampler=Sampler(type="grid", seed=0),
+        search_space={"x": IntParam(type="int", low=0, high=1)},
         timeout_seconds_per_phase=4.0,
         allow_incomplete_on_timeout=True,
     )
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
     assert run_experiment(exp)["p"].completion["incomplete"] is True
-
-    def load() -> optuna.Study:
-        return phase_study(exp)
-
-    trials_before = len(load().trials)
-    decision_before = load().user_attrs[PHASE_DECISION_ATTR]
-    published_before = _last_successful_generation_path(exp).read_text()
+    assert killed_while_training(cut)
+    assert phase_trials(exp)[1].user_attrs[TRIAL_OUTCOME_ATTR]["outcome"] == "interrupted"
+    release.touch()
     strict = exp.model_copy(
         update={"phases": [exp.phases[0].model_copy(update={"allow_incomplete_on_timeout": False})]}
     )
-    with pytest.raises(WinnerIntegrityError, match="accepted an incomplete result at") as refused:
-        run_experiment(strict)
-    assert refused.value.remediation == ACCEPT_INCOMPLETE_STEP
-    assert len(load().trials) == trials_before
-    assert load().user_attrs[PHASE_DECISION_ATTR] == decision_before
-    assert _last_successful_generation_path(exp).read_text() == published_before
+
+    completion = run_experiment(strict)["p"].completion
+
+    assert (completion["incomplete"], completion["finished_trials"]) == (False, 2)
+    first, interrupted, resumed = calls.read_text().splitlines()
+    assert first.startswith("0 ") and interrupted.startswith("1 ")
+    assert resumed == interrupted
+    assert phase_study(exp).user_attrs[PHASE_DECISION_ATTR] is None
+    assert run_experiment(exp)["p"].completion["incomplete"] is False
+    assert len(calls.read_text().splitlines()) == 3
 
 
 @pytest.mark.parametrize("allow_incomplete_on_timeout", [False, True])
 @pytest.mark.integration
 def test_timeout_that_interrupts_the_last_trial_leaves_the_phase_incomplete(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     allow_incomplete_on_timeout: bool,
 ) -> None:
     """A trial the phase deadline cancels is interrupted, not finished, so the phase is short of its target."""
-    trainer = write_trial_zero_trainer(tmp_path, otherwise="time.sleep(30.0)")
+    started = tmp_path / "started"
+    trainer = write_trial_zero_trainer(
+        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
+    )
     exp = make_experiment(
         experiment="phase_timeout_all_terminal",
         workdir=tmp_path / "runs",
@@ -284,12 +358,15 @@ def test_timeout_that_interrupts_the_last_trial_leaves_the_phase_incomplete(
         allow_incomplete_on_timeout=allow_incomplete_on_timeout,
         sampler=Sampler(type="random", seed=0),
     )
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
 
     if not allow_incomplete_on_timeout:
         with pytest.raises(TimeoutError, match=r"after 1/2 finished trials \(1 completed\)\."):
             run_experiment(exp)
+        assert killed_while_training(cut)
         return
     completion = run_experiment(exp)["p"].completion
+    assert killed_while_training(cut)
     assert completion["requested_trials"] == 2
     assert completion["measured_trials"] == 1
     assert completion["finished_trials"] == 1
@@ -298,10 +375,13 @@ def test_timeout_that_interrupts_the_last_trial_leaves_the_phase_incomplete(
 
 @pytest.mark.integration
 def test_timeout_message_counts_an_out_of_bounds_trial_as_finished_not_completed(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The finished trial read x=1.0 above metric.max, so `status` lists it INFEASIBLE, not completed."""
-    trainer = write_trial_zero_trainer(tmp_path, otherwise="time.sleep(30.0)")
+    started = tmp_path / "started"
+    trainer = write_trial_zero_trainer(
+        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
+    )
     exp = make_experiment(
         experiment="phase_timeout_infeasible",
         workdir=tmp_path / "runs",
@@ -311,14 +391,21 @@ def test_timeout_message_counts_an_out_of_bounds_trial_as_finished_not_completed
         timeout_seconds_per_phase=8.0,
         sampler=Sampler(type="random", seed=0),
     )
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
 
     with pytest.raises(TimeoutError, match=r"after 1/2 finished trials \(0 completed\)\."):
         run_experiment(exp)
+    assert killed_while_training(cut)
 
 
 @pytest.mark.integration
-def test_timeout_winner_is_not_masked_by_consecutive_failure_abort(tmp_path: Path) -> None:
-    trainer = write_trial_zero_trainer(tmp_path, otherwise="time.sleep(30.0)")
+def test_timeout_winner_is_not_masked_by_consecutive_failure_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = tmp_path / "started"
+    trainer = write_trial_zero_trainer(
+        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
+    )
     exp = make_experiment(
         experiment="phase_timeout_allowed_abort_counter",
         workdir=tmp_path / "runs",
@@ -330,9 +417,11 @@ def test_timeout_winner_is_not_masked_by_consecutive_failure_abort(tmp_path: Pat
         allow_incomplete_on_timeout=True,
         sampler=Sampler(type="random", seed=7),
     )
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
 
     winners = run_experiment(exp)
 
+    assert killed_while_training(cut)
     assert winners["p"].trial_number == 0
     completion = winners["p"].completion
     assert completion["requested_trials"] == 3
@@ -371,8 +460,6 @@ def test_scheduler_deadline_decides_partial_winner_versus_failure_abort(
     successful trial. With budget left, nothing is relabelled: the streak abort
     stands and the phase fails.
     """
-    import types
-
     import phasesweep.engine.phase as phase_mod
 
     trainer = write_trial_zero_trainer(tmp_path, otherwise="sys.exit(1)")
@@ -408,16 +495,7 @@ def test_scheduler_deadline_decides_partial_winner_versus_failure_abort(
     # Only the phase module's clock is virtualised: the real clock still bounds
     # Optuna's own timeout, GPU leases, and extraction, so no other code path
     # can attribute a deadline here.
-    offset = {"seconds": 0.0}
-    real_monotonic = time.monotonic
-    monkeypatch.setattr(
-        phase_mod,
-        "time",
-        types.SimpleNamespace(
-            monotonic=lambda: real_monotonic() + offset["seconds"],
-            sleep=lambda _seconds: None,
-        ),
-    )
+    offset = offset_clock(monkeypatch, phase_mod)
     real_launch_trial = phase_mod.launch_trial
     launched_trials: list[int] = []
 
@@ -488,8 +566,6 @@ def test_group_completed_after_partial_timeout_publishes_from_completing_generat
     enlarged rerun runs trial 5 in a new generation, and that group wins. Its
     winner cites trial 5 while retaining every member's execution identity.
     """
-    import types
-
     import phasesweep.engine.phase as phase_mod
 
     trainer = write_trainer(
@@ -512,16 +588,7 @@ def test_group_completed_after_partial_timeout_publishes_from_completing_generat
     )
     exp = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
 
-    offset = {"seconds": 0.0}
-    real_monotonic = time.monotonic
-    monkeypatch.setattr(
-        phase_mod,
-        "time",
-        types.SimpleNamespace(
-            monotonic=lambda: real_monotonic() + offset["seconds"],
-            sleep=lambda _seconds: None,
-        ),
-    )
+    offset = offset_clock(monkeypatch, phase_mod)
     real_after_trial = phase_mod._after_trial
 
     def deadline_between_trials_four_and_five(
@@ -563,8 +630,6 @@ def test_refused_partial_timeout_consumes_simultaneous_failure_abort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Raising the timeout must remain a valid retry after timeout wins a race."""
-    import types
-
     import phasesweep.engine.phase as phase_mod
 
     trainer = write_trial_zero_trainer(tmp_path, otherwise="sys.exit(1)")
@@ -581,16 +646,7 @@ def test_refused_partial_timeout_consumes_simultaneous_failure_abort(
         sampler=Sampler(type="random", seed=7),
     )
 
-    offset = {"seconds": 0.0}
-    real_monotonic = time.monotonic
-    monkeypatch.setattr(
-        phase_mod,
-        "time",
-        types.SimpleNamespace(
-            monotonic=lambda: real_monotonic() + offset["seconds"],
-            sleep=lambda _seconds: None,
-        ),
-    )
+    offset = offset_clock(monkeypatch, phase_mod)
     real_launch_trial = phase_mod.launch_trial
 
     def launch_and_expire(**kwargs: object) -> object:
@@ -817,6 +873,9 @@ def test_slow_wandb_position_read_never_costs_an_accepted_trial(
     executed = _executed_trial(
         tmp_path, ProcessResult(return_code=0, timed_out=False, pid=123, duration_seconds=0.1)
     )
+    executed = replace(
+        executed, ctx=replace(executed.ctx, wandb_query=_wandb_query(experiment, []))
+    )
 
     result = extract_trial_result(experiment=experiment, executed=executed, deadline=150.0)
 
@@ -873,8 +932,6 @@ def test_elapsed_phase_clock_does_not_relabel_completed_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A terminal ordinary failure stays NoFeasible after the phase clock advances."""
-    import types
-
     import phasesweep.engine.phase as phase_mod
 
     real_now = time.monotonic()
@@ -934,7 +991,7 @@ def test_slow_extraction_cannot_publish_complete_past_phase_timeout(
 ) -> None:
     """A quick trainer with slow extraction times out and publishes nothing.
 
-    The trainer finishes inside the 0.5s budget but extraction takes 3s. The
+    The trainer finishes inside the phase budget but its evidence read outlasts it. The
     run must report a timeout rather than publish a complete winner, and must
     return within 20s of starting.
     """
@@ -943,18 +1000,9 @@ def test_slow_extraction_cannot_publish_complete_past_phase_timeout(
         workdir=tmp_path / "runs",
         trainer=trainer,
         n_trials=1,
-        timeout_seconds_per_phase=0.5,
+        timeout_seconds_per_phase=60.0,
     )
-
-    import phasesweep.engine.trial as trial_mod
-
-    real_extractor = trial_mod.run_extractor
-
-    def slow_extractor(*args, **kwargs):
-        time.sleep(3.0)
-        return real_extractor(*args, **kwargs)
-
-    monkeypatch.setattr("phasesweep.engine.trial.run_extractor", slow_extractor)
+    read_under = _evidence_read_outlasts_the_deadline(monkeypatch)
 
     started = time.monotonic()
     with pytest.raises(TimeoutError):
@@ -962,6 +1010,7 @@ def test_slow_extraction_cannot_publish_complete_past_phase_timeout(
     elapsed = time.monotonic() - started
 
     assert elapsed < 20.0
+    assert len(read_under) == 1 and read_under[0] is not None
     assert not _last_successful_generation_path(exp).exists()
 
 
@@ -981,29 +1030,11 @@ def test_a_deadline_during_a_finished_trainers_evidence_read_keeps_its_training(
             search_space={"x": IntParam(type="int", low=0, high=10)},
         )
 
-    import phasesweep.engine.trial as trial_mod
-
-    real_extractor = trial_mod.run_extractor
-    slowed: list[None] = []
-
-    def slow_once(
-        ctx: TrialContext,
-        cfg: ObjectiveExtractor,
-        *,
-        deadline: float | None = None,
-        provenance: JsonObject | None = None,
-    ) -> float:
-        if not slowed:
-            slowed.append(None)
-            assert deadline is not None
-            # Outlast the phase deadline from wherever the trainer's exit left it.
-            time.sleep(max(0.0, deadline - time.monotonic()) + 0.3)
-        return real_extractor(ctx, cfg, deadline=deadline, provenance=provenance)
-
-    monkeypatch.setattr("phasesweep.engine.trial.run_extractor", slow_once)
+    read_under = _evidence_read_outlasts_the_deadline(monkeypatch)
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(3.0)])
     with pytest.raises(TimeoutError, match="while reading the evidence of trial 0, which finished"):
         run_experiment(short)
+    assert len(read_under) == 1 and read_under[0] is not None
     assert len(calls.read_text().splitlines()) == 1
 
     roomy = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(60.0)])
@@ -1020,7 +1051,7 @@ def test_timeout_remedy_matches_storage_and_budget(
 ) -> None:
     """A deadline names its budget and promises resume only when results persist."""
     from phasesweep.engine.errors import phase_timeout
-    from phasesweep.mcp.runner import _terminal_failure_payload
+    from phasesweep.mcp.failures import terminal_failure_payload
 
     experiment = make_experiment(persistent=tmp_path if persistent else None)
     assert experiment.persistent is persistent
@@ -1031,7 +1062,7 @@ def test_timeout_remedy_matches_storage_and_budget(
     assert f"Raise {key}" in remedy
     assert ("completed trials are kept" in remedy) is persistent
     assert ("storage: null keeps no completed trials" in remedy) is not persistent
-    failure = _terminal_failure_payload(
+    failure = terminal_failure_payload(
         error, run_id="r0", stage="execution", cleanup_confirmed=True
     )
     assert failure["code"] == "timeout"
@@ -1043,16 +1074,19 @@ def test_a_per_trial_timeout_abort_advises_the_raised_timeout_that_continues_the
     tmp_path: Path,
 ) -> None:
     """The supervisor's recorded timeout leads the abort advice, and following it continues the study with its trials kept."""
+    release = tmp_path / "release"
     trainer = write_trainer(
         tmp_path,
-        """
+        f"""
         import argparse, json, time
+        from pathlib import Path
         ap = argparse.ArgumentParser()
         ap.add_argument("--out", required=True)
         args, _ = ap.parse_known_args()
-        time.sleep(1.5)
+        if not Path({str(release)!r}).exists():
+            time.sleep(30.0)
         with open(args.out, "w") as f:
-            json.dump({"x": 1.0}, f)
+            json.dump({{"x": 1.0}}, f)
         print("x=1.0")
         """,
     )
@@ -1070,13 +1104,15 @@ def test_a_per_trial_timeout_abort_advises_the_raised_timeout_that_continues_the
     short = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(2, 0.5)])
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(short)
-    message = _operational_error_text(aborted.value)
+    message = cli_refusal_text(aborted.value)
     assert (
         "Raise phases[p].timeout_seconds_per_trial for the timed-out trials and fix any other "
-        "cause, then raise phases[p].n_trials"
+        "failure, then raise phases[p].n_trials"
     ) in message
     assert "new `name`" not in message
 
+    # The trainer now fits the raised timeout.
+    release.touch()
     raised = make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase(4, 5.0)])
     run_experiment(raised)
     assert [trial.state.name for trial in phase_trials(raised, "p")] == [

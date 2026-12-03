@@ -110,6 +110,22 @@ def attempt_identity(generation_id="a" * 32, attempt_id="b" * 32):
     return {k: v for k, v in binding.items() if k != "run_id"}
 
 
+def resolve_creations(experiment, scope, *, tally=None):
+    """Run one creation-search pass over ``scope`` as sync-tracking does; return its local errors."""
+    errors = []
+    session.resolve_pending_creations(
+        experiment,
+        {},
+        scope,
+        skip=None,
+        worker_generation=None,
+        errors=errors,
+        tally=session.DeliveryTally() if tally is None else tally,
+        deadline=None,
+    )
+    return errors
+
+
 def native_experiment(tmp_path, *, storage=None):
     """Build the complete native example in an isolated artifact namespace, in memory unless ``storage`` names a ledger."""
     config = yaml.safe_load(
@@ -494,10 +510,15 @@ def killed_sweep(
             patch.setattr(phase_module, "_record_outcome", lambda *args, **kwargs: None)
         else:
             patch.setattr(generation_module, "_publish_generation", dies_unpublished)
-        patch.setattr(guards_module, "_reconcile_existing_studies", lambda *args, **kwargs: None)
+        preflight = guards_module._preflight_existing_studies
         patch.setattr(
-            generation_module, "_persist_failed_state_unless_recorded", lambda *args: None
+            guards_module,
+            "_preflight_existing_studies",
+            lambda *args, after_run=False, **kwargs: (
+                None if after_run else preflight(*args, **kwargs)
+            ),
         )
+        patch.setattr(generation_module.InvocationGeneration, "record_failure", lambda *args: None)
         patch.setattr(publication, "deliver_closeout", lambda *args, **kwargs: None)
         with pytest.raises(RunnerKilled):
             run_experiment(experiment, generation_id=generation_id)
@@ -510,6 +531,21 @@ def killed_sweep(
     state = TrialState.RUNNING if in_flight else TrialState.COMPLETE
     assert [trial.state for trial in trials] == [state] * n_jobs
     return experiment, uploads, [trial.user_attrs[ATTEMPT_ID_ATTR] for trial in trials]
+
+
+def _sent(uploads, attempts):
+    """Return the finish status of each upload to one of ``attempts``, in upload order."""
+    names = {f"attempt-{attempt}" for attempt in attempts}
+    return [request["finish"] for request in uploads if request["name"] in names]
+
+
+def _summaries(uploads):
+    """Return the generation and finish status of each summary-run upload, in upload order."""
+    return [
+        (request["projection"]["summary"]["generation_id"], request["finish"])
+        for request in uploads
+        if request["name"] == "generation"
+    ]
 
 
 def wandb_run(

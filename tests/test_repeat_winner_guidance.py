@@ -101,6 +101,7 @@ def _assert_repeat_summary(saved: bytes, output: str) -> None:
     ) in output.splitlines()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("reducer", ["mean", "median"])
 def test_show_winners_explains_repeat_metric_and_checkpoint_choice(
     tmp_path: Path, reducer: ReduceName
@@ -123,6 +124,7 @@ def test_show_winners_explains_repeat_metric_and_checkpoint_choice(
     _assert_full_record(experiment, "scalar", contents["scalar"], scalar)
 
 
+@pytest.mark.integration
 def test_show_winners_uses_published_repeat_metadata_after_config_drift(tmp_path: Path) -> None:
     experiment, config_path, contents = _publish_winners(tmp_path, "median")
     changed = experiment.model_dump(mode="json")

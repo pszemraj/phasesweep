@@ -17,11 +17,7 @@ from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.locking import _run_lock_paths
 from phasesweep.engine.read import read_status
 from phasesweep.engine.run import run_experiment
-from phasesweep.runtime.files import (
-    canonical_storage_identity,
-    file_url_path,
-    storage_recovery_locator,
-)
+from phasesweep.runtime.files import file_url_path, local_storage_url, storage_locator
 from tests.conftest import make_experiment, study_name
 from tests.experiments import json_metric, phase_payload, write_experiment
 
@@ -97,9 +93,9 @@ def test_auto_storage_preserves_paths_across_run_resume_and_recovery(
     assert database.is_file()
     assert (root / exp.experiment / ".gitignore").read_text() == "*\n"
     assert not (tmp_path / "runs ").exists()
-    locator = storage_recovery_locator(exp.resolved_storage)
+    locator = storage_locator(exp.resolved_storage)
     monkeypatch.chdir(tmp_path)
-    assert canonical_storage_identity(locator) == canonical_storage_identity(exp.resolved_storage)
+    assert storage_locator(locator) == locator
     stored = optuna.load_study(study_name=study_name(exp), storage=_resolve_storage(locator))
     assert len(stored.trials) == 2
     topup = exp.model_copy(update={"phases": [exp.phases[0].model_copy(update={"n_trials": 3})]})
@@ -199,23 +195,15 @@ def test_malformed_journal_storage_is_refused_at_config_load(
         load_experiment(path)
 
 
-def test_canonical_storage_identity_resolves_paths(tmp_path: Path) -> None:
-    """File-based backends resolve to absolute paths so equivalent URL spellings
-    (relative paths, ``..`` segments) produce one stable lock identity. None
-    in returns None out (in-memory has no shared backend to collide on).
+def test_storage_locator_resolves_paths(tmp_path: Path) -> None:
+    """Equivalent spellings (``..`` segments) share one locator; in-memory storage has none."""
+    locator = storage_locator(f"journal:///{tmp_path}/sub/../study.journal")
 
-    """
-    # Journal path with `..` must be resolved away.
-    journal_id = canonical_storage_identity(f"journal:///{tmp_path}/sub/../study.journal")
-    assert journal_id is not None
-    assert ".." not in journal_id
-    assert str(tmp_path / "study.journal") in journal_id
-
-    # None → None (in-memory study).
-    assert canonical_storage_identity(None) is None
+    assert locator == local_storage_url(tmp_path / "study.journal")
+    assert storage_locator(None) is None
 
 
-def test_storage_recovery_locator_freezes_relative_file_paths(
+def test_storage_locator_freezes_relative_file_paths(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -226,7 +214,7 @@ def test_storage_recovery_locator_freezes_relative_file_paths(
     recovery_cwd.mkdir()
     monkeypatch.chdir(registration_cwd)
 
-    locator = storage_recovery_locator("journal:///studies.journal")
+    locator = storage_locator("journal:///studies.journal")
 
     monkeypatch.chdir(recovery_cwd)
     assert locator is not None
@@ -265,11 +253,11 @@ def test_absolute_file_storage_identity_is_not_cwd_relative(
     url = f"journal:///{path}"
 
     monkeypatch.chdir(cwd_a)
-    identity_a = canonical_storage_identity(url)
+    identity_a = storage_locator(url)
 
     monkeypatch.chdir(cwd_b)
-    identity_b = canonical_storage_identity(url)
+    identity_b = storage_locator(url)
 
-    expected = "journal:///" + str(path.resolve())
+    expected = local_storage_url(path)
     assert identity_a == expected
     assert identity_b == expected

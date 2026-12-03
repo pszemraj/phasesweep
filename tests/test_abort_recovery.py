@@ -6,7 +6,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import optuna
 import pytest
@@ -14,7 +13,7 @@ import yaml
 from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import _operational_error_text, cli
+from phasesweep.cli import cli
 from phasesweep.config.models import Experiment
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import StudySchemaMismatchError, TrialTargetRefusedError
@@ -24,6 +23,7 @@ from phasesweep.engine.preview import _read_recorded_phases
 from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
+    GENERATION_ID_ATTR,
     PHASE_RECOVERY_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
@@ -37,10 +37,12 @@ from phasesweep.engine.study_policy import (
 )
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
-from phasesweep.mcp import runner as mcp_runner
+from phasesweep.evidence.baseline import write_evidence_baseline
+from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
+    cli_refusal_text,
     invoke_cli_boundary,
     make_experiment,
     phase_study,
@@ -162,7 +164,7 @@ def test_cli_abort_advice_is_logged_once_per_invocation(
         ]
         assert len(fixes) == 1
         advice = fixes[0]
-        assert advice == "Fix the cause, then raise phases[p].n_trials above 1 and rerun."
+        assert advice == "Fix the failure, then raise phases[p].n_trials above 1 and rerun."
         assert (output.err + output.out + caplog.text).count(advice) == 1
         assert run_log.read_text(encoding="utf-8").count(advice) == invocation + 1
     assert len(phase_study(experiment).trials) == 1
@@ -184,9 +186,12 @@ def test_evidence_pending_preview_routes_to_resume(
         return_code=0,
         duration_seconds=1.0,
     )
+    experiment = make_experiment(persistent=tmp_path)
+    write_evidence_baseline(experiment, experiment.phases[0], directory, attempt_dir)
     study = optuna.create_study()
     running = study.ask()
     running.set_user_attr(ATTEMPT_ID_ATTR, "attempt")
+    running.set_user_attr(GENERATION_ID_ATTR, "generation")
     running.set_user_attr(TRIAL_DIR_ATTR, str(directory))
     monkeypatch.setattr(
         "phasesweep.engine.preview.read_every_phase_study", lambda *_: {"p": [study]}
@@ -194,7 +199,7 @@ def test_evidence_pending_preview_routes_to_resume(
     with pytest.raises(
         PhaseSweepError, match="completed trainer evidence awaiting recovery"
     ) as caught:
-        _read_recorded_phases(make_experiment(persistent=tmp_path))
+        _read_recorded_phases(experiment, active=False)
 
     error = caught.value
     assert error.action is OperatorAction.RUN_RECOVER_RUN
@@ -203,9 +208,9 @@ def test_evidence_pending_preview_routes_to_resume(
         "Run `phasesweep run` with the same config, without --dry-run, to recover the pending "
         "trial of `p`."
     )
-    assert "correct the experiment configuration" not in _operational_error_text(error)
-    assert _operational_error_text(error).count(advice) == 1
-    failure = mcp_runner._terminal_failure_payload(
+    assert "correct the experiment configuration" not in cli_refusal_text(error)
+    assert cli_refusal_text(error).count(advice) == 1
+    failure = mcp_failures.terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
     assert failure["remediation"].startswith(f"Ask the operator: {advice} ")
@@ -487,6 +492,7 @@ def _with_limit(experiment: Experiment, limit: int) -> Experiment:
     return experiment.model_copy(update={"phases": [phase]})
 
 
+@pytest.mark.integration
 def test_raised_failure_limit_retires_a_streak_abort_while_trials_remain(tmp_path: Path) -> None:
     """A limit above the recorded streak recovers the abort and runs the trials the target left, though the fix line offers the raised target."""
     flag = tmp_path / "resume_enabled"
@@ -501,7 +507,7 @@ def test_raised_failure_limit_retires_a_streak_abort_while_trials_remain(tmp_pat
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(initial)
     assert [trial.state.name for trial in phase_study(initial).trials] == ["FAIL", "FAIL"]
-    message = _operational_error_text(aborted.value)
+    message = cli_refusal_text(aborted.value)
     assert "phases[p].n_trials above 4" in message
     assert "max_consecutive_failures above" not in message
 
@@ -539,11 +545,11 @@ def test_raised_failure_limit_leaves_an_abort_with_no_trials_left(tmp_path: Path
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(initial)
 
-    refusals = [_operational_error_text(aborted.value)]
+    refusals = [cli_refusal_text(aborted.value)]
     for dry_run in (True, False):
         with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
             run_experiment(_with_limit(initial, 5), dry_run=dry_run)
-        refusals.append(_operational_error_text(refused.value))
+        refusals.append(cli_refusal_text(refused.value))
     for message in refusals:
         assert "phases[p].n_trials above 2" in message
         assert "max_consecutive_failures above" not in message
@@ -585,7 +591,7 @@ def test_status_prints_the_refusal_the_next_run_prints(tmp_path: Path, kind: str
         experiment = experiment.model_copy(update={"phases": [phase]})
     with pytest.raises(PhaseAbortRefusedError) as refused:
         run_experiment(experiment)
-    expected = _operational_error_text(refused.value).splitlines()
+    expected = cli_refusal_text(refused.value).splitlines()
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
 
     shown = CliRunner().invoke(cli, ["status", str(config)])
@@ -662,7 +668,7 @@ def test_aborted_phase_headline_states_the_recorded_cause_of_a_fatal_abort(
     with pytest.raises(NoFeasibleTrialError) as aborted:
         phase_module._finish_phase(run, phase_fingerprint="unused")
 
-    message = _operational_error_text(aborted.value)
+    message = cli_refusal_text(aborted.value)
     assert "Phase 'p' aborted: RuntimeError: simulated objective defect" in message
     assert "consecutive" not in message
     assert "phases[p].n_trials above 3" in message
@@ -685,12 +691,13 @@ def test_fatal_abort_of_a_grid_advises_the_retry_target_without_a_failure_count(
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
         run_experiment(experiment)
 
-    message = _operational_error_text(refused.value)
+    message = cli_refusal_text(refused.value)
     assert "phases[p].n_trials from 3 to 4" in message
     assert "retry its 1 failed cell and run its 2 remaining cells" in message
     assert "failure count" not in message
 
 
+@pytest.mark.integration
 def test_raised_failure_limit_does_not_retire_a_fatal_abort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -704,7 +711,7 @@ def test_raised_failure_limit_does_not_retire_a_fatal_abort(
     for dry_run in (True, False):
         with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
             run_experiment(roomy, dry_run=dry_run)
-        refusals.append(_operational_error_text(refused.value))
+        refusals.append(cli_refusal_text(refused.value))
     for message in refusals:
         assert "simulated objective defect" in message
         assert "phases[p].n_trials above 3" in message
@@ -768,8 +775,12 @@ def test_interrupted_recovery_keeps_the_raised_target_authorization(
 
     real_after_trial = phase_module._after_trial
 
-    def stop_after_first_outcome(*args: Any, **kwargs: Any) -> None:
-        real_after_trial(*args, **kwargs)
+    def stop_after_first_outcome(
+        run: phase_module._PhaseExecution,
+        study: optuna.Study,
+        trial: optuna.trial.FrozenTrial,
+    ) -> None:
+        real_after_trial(run, study, trial)
         raise RuntimeError("simulated orchestrator stop")
 
     with monkeypatch.context() as ctx:
@@ -779,7 +790,7 @@ def test_interrupted_recovery_keeps_the_raised_target_authorization(
 
     real_set_user_attr = optuna.Study.set_user_attr
 
-    def fail_write(study: optuna.Study, key: str, value: Any) -> None:
+    def fail_write(study: optuna.Study, key: str, value: object) -> None:
         if key == failing_attr:
             raise RuntimeError("simulated storage failure")
         real_set_user_attr(study, key, value)

@@ -120,17 +120,11 @@ def test_evaluation_axis_defaults_and_misplacements_are_rejected():
     for axis in ("eval/loss.min", "eval/loss"):
         with pytest.raises(ValueError, match="names the metric's own series"):
             wandb.model_validate({**wandb.model_dump(), "evaluation_axis": axis})
-    for extractor, message in (
-        (
-            envelope.model_copy(update={"evaluation_axis": "tokens"}),
-            "only the metric extractor's evaluation_point",
-        ),
-        (
-            wandb.model_copy(update={"evaluation_axis": "eval/step"}),
-            "Configure the trainer progress axis on the W&B objective",
-        ),
+    for extractor in (
+        envelope.model_copy(update={"evaluation_axis": "tokens"}),
+        wandb.model_copy(update={"evaluation_axis": "eval/step"}),
     ):
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match="applies only to metric.extractor; remove it"):
             Constraint.model_validate(
                 {"name": "memory", "extractor": extractor.model_dump(), "max": 5}
             )
@@ -464,7 +458,7 @@ def test_resampling_a_parent_fixed_key_is_valid() -> None:
         ]
     )
 
-    assert experiment.sampled_locked_keys("child") == frozenset()
+    assert "lr" in experiment.phases[1].search_space
 
 
 @pytest.mark.parametrize(
@@ -476,7 +470,7 @@ def test_resampling_a_parent_fixed_key_is_valid() -> None:
                 Phase(name="right", n_trials=1, fixed_overrides={"lr": 2e-4}),
                 Phase(name="join", n_trials=1, inherits=["left", "right"]),
             ],
-            "inherits conflicting key",
+            "with different origins",
             id="unresolved-origins",
         ),
         pytest.param(
@@ -493,26 +487,25 @@ def test_resampling_a_parent_fixed_key_is_valid() -> None:
                     search_space={"lr": {"type": "float", "low": 1e-5, "high": 1e-3}},
                 ),
             ],
-            "re-samples key",
+            "re-samples lr",
             id="inherited-resampling",
-        ),
-        pytest.param(
-            [
-                Phase(
-                    name="invalid",
-                    n_trials=1,
-                    fixed_overrides={"lr": 1e-4},
-                    search_space={"lr": {"type": "float", "low": 1e-5, "high": 1e-3}},
-                )
-            ],
-            "both fixed_overrides and search_space",
-            id="local-fixed-sampled",
         ),
     ],
 )
 def test_phase_composition_rejects_invalid_origins(phases: list[Phase], match: str) -> None:
     with pytest.raises(ValidationError, match=match):
         make_experiment(phases=phases)
+
+
+def test_phase_refuses_a_key_both_fixed_and_sampled() -> None:
+    """A key set by two of a phase's fields is refused when the phase is built."""
+    with pytest.raises(ValidationError, match="'lr' is in both fixed_overrides and search_space"):
+        Phase(
+            name="invalid",
+            n_trials=1,
+            fixed_overrides={"lr": 1e-4},
+            search_space={"lr": {"type": "float", "low": 1e-5, "high": 1e-3}},
+        )
 
 
 _LOSS_METRIC = {
@@ -538,12 +531,12 @@ _BYTES_EXTRACTOR = {"type": "json", "path": "r.json", "key": "bytes"}
                     Phase(name="b", n_trials=1),
                 ]
             },
-            "inherits from 'b'",
+            r"phases\[a\].inherits names 'b', which is not an earlier phase",
             id="inherit-must-reference-prior-phase",
         ),
         pytest.param(
             {"constraints": [{"name": "bytes", "extractor": _BYTES_EXTRACTOR}]},
-            "must define at least one",
+            "neither min nor max is set; set at least one",
             id="constraint-requires-bound",
         ),
         pytest.param(
@@ -556,7 +549,7 @@ _BYTES_EXTRACTOR = {"type": "json", "path": "r.json", "key": "bytes"}
         ),
         pytest.param(
             {"metric": {**_LOSS_METRIC, "name": "goal"}},
-            "reserved for winner direction metadata",
+            "name 'goal' is reserved for the winner's direction",
             id="metric-name-goal-is-reserved",
         ),
     ],
@@ -580,7 +573,7 @@ def test_phase_names_reject_casefold_equivalent_spellings() -> None:
 
     with pytest.raises(
         ValidationError,
-        match=r"Phase names 'Foo' and 'foo' must be unique case-insensitively",
+        match=r"phases 'Foo' and 'foo' have the same name ignoring case; rename one",
     ):
         make_experiment(trial_command="echo", phases=phases)
 
@@ -597,7 +590,9 @@ def test_phase_names_preserve_authored_case_for_inherit_selectors() -> None:
     assert experiment.phases[1].inherits == ["Foo"]
 
     phases[1] = Phase(name="next", n_trials=1, inherits=["foo"])
-    with pytest.raises(ValidationError, match="inherits from 'foo', which is not a prior phase"):
+    with pytest.raises(
+        ValidationError, match="inherits names 'foo', which is not an earlier phase"
+    ):
         make_experiment(trial_command="echo", phases=phases)
 
 
@@ -616,35 +611,14 @@ def test_phase_names_preserve_authored_case_for_inherit_selectors() -> None:
             "requires a named",
             id="metric_regex_lacks_the_value_group",
         ),
-        pytest.param(
-            ("phases", 0, "name"),
-            "attempts",
-            "reserved for the runtime recovery registry",
-            id="reserved_attempts",
-        ),
-        pytest.param(
-            ("phases", 0, "name"),
-            "Attempts",
-            "reserved for the runtime recovery registry",
-            id="reserved_attempts_cased",
-        ),
-        pytest.param(
-            ("phases", 0, "name"),
-            "generations",
-            "reserved for immutable generation records",
-            id="reserved_generations",
-        ),
-        pytest.param(
-            ("phases", 0, "name"),
-            "Generations",
-            "reserved for immutable generation records",
-            id="reserved_generations_cased",
-        ),
-        pytest.param(
-            ("phases", 0, "name"),
-            "tracking",
-            "reserved for MLflow tracking records",
-            id="reserved_tracking",
+        *(
+            pytest.param(
+                ("phases", 0, "name"),
+                name,
+                f"phase name '{name}' is reserved for PhaseSweep's records",
+                id=f"reserved_{name}",
+            )
+            for name in ("attempts", "Attempts", "generations", "Generations", "tracking")
         ),
     ],
 )
@@ -678,7 +652,7 @@ def test_config_rejects_invalid_content_before_creating_workdir(
     ],
 )
 def test_provenance_requires_nonempty_keys_and_values(provenance: dict[str, str]) -> None:
-    with pytest.raises(ValidationError, match="provenance keys and values must be nonempty"):
+    with pytest.raises(ValidationError, match="have a blank key or value"):
         make_experiment(experiment="invalid_provenance", provenance=provenance)
 
 
@@ -686,11 +660,11 @@ def test_provenance_requires_nonempty_keys_and_values(provenance: dict[str, str]
     ("build", "message"),
     [
         pytest.param(
-            lambda: make_experiment(workdir=""), "workdir must be a nonempty path", id="workdir"
+            lambda: make_experiment(workdir=""), "workdir\n.*must be a nonempty path", id="workdir"
         ),
         pytest.param(
             lambda: ExecutionContext(cwd=""),
-            "execution.cwd must be a nonempty path",
+            "cwd\n.*must be a nonempty path",
             id="execution_cwd",
         ),
     ],
@@ -704,10 +678,10 @@ def test_empty_path_strings_are_rejected(build: Callable[[], object], message: s
 @pytest.mark.parametrize(
     ("env", "message"),
     [
-        pytest.param({"A=B": "x"}, "env names must be nonempty", id="name_with_equals"),
-        pytest.param({"": "x"}, "env names must be nonempty", id="empty_name"),
-        pytest.param({"A\x00B": "x"}, "env names must be nonempty", id="nul_in_name"),
-        pytest.param({"A": "x\x00y"}, r"env values cannot contain NUL.*\['A'\]", id="nul_in_value"),
+        pytest.param({"A=B": "x"}, "are not environment variable names", id="name_with_equals"),
+        pytest.param({"": "x"}, "are not environment variable names", id="empty_name"),
+        pytest.param({"A\x00B": "x"}, "are not environment variable names", id="nul_in_name"),
+        pytest.param({"A": "x\x00y"}, r"values of \['A'\] contain NUL", id="nul_in_value"),
     ],
 )
 def test_env_rejects_names_and_values_the_launch_cannot_pass(
@@ -741,7 +715,7 @@ def test_env_rejects_per_attempt_variables(name: str) -> None:
     assert name in message
     assert "PhaseSweep sets" in message
     assert "every attempt" in message
-    assert "Remove" in message
+    assert "remove them" in message
 
 
 def test_env_allows_other_phasesweep_variables() -> None:
@@ -767,7 +741,7 @@ def test_env_reports_all_reserved_variables_together() -> None:
         pytest.param(
             "inherit_env",
             ["WANDB_API_KEY", "WANDB_API_KEY"],
-            "must be unique",
+            r"repeats \['WANDB_API_KEY'\]; list each name once",
             id="inherit_duplicate",
         ),
         pytest.param("inherit_env", ["A=B"], "no '=' or NUL", id="inherit_equals"),
@@ -784,7 +758,7 @@ def test_env_reports_all_reserved_variables_together() -> None:
         pytest.param(
             "passthrough_env",
             ["HF_TOKEN", "HF_TOKEN"],
-            "must be unique",
+            r"repeats \['HF_TOKEN'\]; list each name once",
             id="passthrough_duplicate",
         ),
     ],
@@ -809,7 +783,7 @@ def test_execution_accepts_named_inherit_list() -> None:
 
 
 def test_execution_rejects_ambiguous_environment_classification() -> None:
-    with pytest.raises(ValidationError, match="must not overlap"):
+    with pytest.raises(ValidationError, match=r"both list \['HF_TOKEN'\]; keep each name in one"):
         ExecutionContext(inherit_env=["HF_TOKEN"], passthrough_env=["HF_TOKEN"])
 
 
@@ -825,7 +799,7 @@ def test_tmpdir_is_builtin_passthrough_and_a_written_list_adds_to_it() -> None:
 @pytest.mark.parametrize("passthrough", [[], ["TMPDIR"], ["HF_TOKEN"]])
 def test_inherit_env_naming_tmpdir_is_refused(passthrough: list[str]) -> None:
     """``TMPDIR`` is always inherited and never digested, so an ``inherit_env`` list may not name it."""
-    with pytest.raises(ValidationError, match=r"inherit_env must not name \['TMPDIR'\].*remove it"):
+    with pytest.raises(ValidationError, match=r"inherit_env lists \['TMPDIR'\].*remove it"):
         ExecutionContext(inherit_env=["TMPDIR", "HF_HOME"], passthrough_env=passthrough)
 
 
@@ -1046,10 +1020,10 @@ def _sampler_policy_experiment(
 @pytest.mark.parametrize(
     ("sampler", "message"),
     [
-        pytest.param(None, "requires an explicit sampler.seed", id="default_tpe_unseeded"),
-        pytest.param({"type": "tpe"}, "requires an explicit sampler.seed", id="tpe_unseeded"),
-        pytest.param({"type": "cmaes"}, "requires an explicit sampler.seed", id="cmaes_unseeded"),
-        pytest.param({"type": "random"}, "requires an explicit sampler.seed", id="random_unseeded"),
+        pytest.param(None, "sampler.type tpe needs on persistent", id="default_tpe_unseeded"),
+        pytest.param({"type": "tpe"}, "sampler.type tpe needs on persistent", id="tpe_unseeded"),
+        pytest.param({"type": "cmaes"}, "type cmaes needs on persistent", id="cmaes_unseeded"),
+        pytest.param({"type": "random"}, "type random needs on persistent", id="random_unseeded"),
     ],
 )
 def test_persistent_storage_rejects_unseeded_samplers(
@@ -1063,7 +1037,7 @@ def test_persistent_storage_rejects_unseeded_samplers(
     storage = f"journal:///{tmp_path}/phases.journal"
     with pytest.raises(ValueError, match=message) as excinfo:
         _sampler_policy_experiment(storage=storage, sampler=sampler)
-    assert "'lr'" in str(excinfo.value)
+    assert "phases[lr].sampler.seed is unset" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
@@ -1144,7 +1118,7 @@ def test_in_memory_fixed_configuration_refuses_identical_trials(
     with pytest.raises(ValidationError) as excinfo:
         make_experiment(phases=[phase])
     assert (
-        "Phase 'x': n_trials=3 with an empty search_space would run 3 identical trials. Use "
+        "phases[x].n_trials=3 with an empty search_space would run 3 identical trials. Use "
         "n_trials: 1."
     ) in str(excinfo.value)
 
@@ -1197,14 +1171,14 @@ def test_metric_bounds_are_optional_finite_and_ordered() -> None:
     assert (metric(max=2).min, metric(max=2).max) == (None, 2.0)
     assert (metric(min=0.5, max=0.5).min, metric(min=0.5, max=0.5).max) == (0.5, 0.5)
 
-    with pytest.raises(ValidationError, match=r"min \(3.0\) > max \(2.0\)"):
+    with pytest.raises(ValidationError, match=r"min \(3.0\) exceeds max \(2.0\); swap them"):
         metric(min=3, max=2)
     for bad in (float("nan"), float("inf"), float("-inf")):
-        with pytest.raises(ValidationError, match="must be finite"):
+        with pytest.raises(ValidationError, match="Input should be a finite number"):
             metric(min=bad)
-        with pytest.raises(ValidationError, match="must be finite"):
+        with pytest.raises(ValidationError, match="Input should be a finite number"):
             metric(max=bad)
-    with pytest.raises(ValidationError, match="must be numbers, not booleans"):
+    with pytest.raises(ValidationError, match="must be a number, not the boolean true"):
         metric(max=True)
 
     plain = str(experiment_contract_lines(make_experiment(metric=unbounded))[0])
@@ -1253,7 +1227,7 @@ def test_observe_names_are_distinct_from_metric_and_constraints() -> None:
 def test_observe_refuses_remote_extractors(extractor: JsonObject, tmp_path: Path) -> None:
     """Remote readers require every key, so an observation may only read local files."""
     reason = (
-        r"Observation 'peak' cannot use a \w+ extractor; write the value with "
+        r"an observation cannot use a \w+ extractor; write the value with "
         r"report_objective\(\.\.\., extra=\.\.\.\) and read it with a local json extractor"
     )
     with pytest.raises(ValidationError, match=reason):
@@ -1296,7 +1270,7 @@ def test_observe_rejects_evaluation_axis() -> None:
     assert Observation.model_validate({"name": "peak", "extractor": envelope}).name == "peak"
     with pytest.raises(
         ValidationError,
-        match="Observation 'peak' sets evaluation_axis, which only the metric extractor's",
+        match="evaluation_axis='tokens' applies only to metric.extractor",
     ):
         Observation.model_validate(
             {"name": "peak", "extractor": {**envelope, "evaluation_axis": "tokens"}}
@@ -1322,17 +1296,17 @@ def _repeats_phase(name: str = "p", **fields: JsonValue) -> Phase:
 @pytest.mark.parametrize(
     ("sampler", "spelled"),
     [
-        ({"type": "tpe", "seed": 0}, "sampler.type='tpe'"),
-        ({"type": "cmaes", "seed": 0}, "sampler.type='cmaes'"),
-        ({"type": "random"}, "sampler.type='random' without a seed"),
+        ({"type": "tpe", "seed": 0}, "tpe"),
+        ({"type": "cmaes", "seed": 0}, "cmaes"),
+        ({"type": "random"}, "random without a seed"),
     ],
 )
 def test_repeats_requires_grid_or_seeded_random(sampler: JsonObject, spelled: str) -> None:
     numeric: JsonObject = {"lr": {"type": "float", "low": 0.1, "high": 0.2}}
     with pytest.raises(
         ValidationError,
-        match=f"Phase 'p': repeats needs sampler.type grid, or sampler.type random with a "
-        f"seed; this phase uses {spelled}\\.",
+        match=rf"phases\[p\].repeats needs sampler.type grid, or random with a seed; this "
+        rf"phase uses {spelled}\.",
     ):
         make_experiment(phases=[_repeats_phase(sampler=sampler, search_space=numeric)])
 
@@ -1355,7 +1329,7 @@ def test_repeats_requires_grid_or_seeded_random(sampler: JsonObject, spelled: st
                     search_space={"data.shard": {"type": "int", "low": 0, "high": 1}},
                 )
             ],
-            "repeats.key 'data.shard' is also a search_space key",
+            "key 'data.shard' is in both search_space and repeats.key; keep it in one",
             id="searched",
         ),
         pytest.param(
@@ -1365,7 +1339,7 @@ def test_repeats_requires_grid_or_seeded_random(sampler: JsonObject, spelled: st
                     fixed_overrides={"data.shard": 4},
                 )
             ],
-            "repeats.key 'data.shard' is also a fixed_overrides key",
+            "key 'data.shard' is in both fixed_overrides and repeats.key; keep it in one",
             id="fixed",
         ),
         pytest.param(
@@ -1375,7 +1349,7 @@ def test_repeats_requires_grid_or_seeded_random(sampler: JsonObject, spelled: st
                     fixed_overrides={"data.shard": 4},
                 )
             ],
-            "dotted-key namespace collision",
+            "keys that are dotted prefixes of each other",
             id="local-prefix",
         ),
         pytest.param(
@@ -1385,12 +1359,12 @@ def test_repeats_requires_grid_or_seeded_random(sampler: JsonObject, spelled: st
                     "child", inherits=["base"], repeats={"key": "optim", "values": [0, 1, 2]}
                 ),
             ],
-            "dotted-key namespace collision",
+            "keys that are dotted prefixes of each other",
             id="inherited-prefix",
         ),
         pytest.param(
             lambda: [_repeats_phase(repeats={"key": "data..shard", "values": [0, 1]})],
-            "phase 'p' repeats.key: override key 'data..shard' has an empty dotted segment",
+            "repeats.key key 'data..shard' must be dotted segments",
             id="syntax",
         ),
     ],
@@ -1406,9 +1380,9 @@ def test_repeats_key_is_free_of_search_space_fixed_overrides_and_prefixes(
     ("values", "match"),
     [
         ([0], "at least 2 items"),
-        ([1, 1.0], "repeats.values must remain distinguishable"),
-        ([0, False], "repeats.values must remain distinguishable"),
-        ([0.0, float("nan")], "repeats.values must be finite floats"),
+        ([1, 1.0], "repeats.values\n.*are equal under Python equality"),
+        ([0, False], "repeats.values\n.*are equal under Python equality"),
+        ([0.0, float("nan")], "repeats.values\n.*element 1 is nan; use a finite float"),
         ([[0], [1]], "repeats.values"),
         ([{"a": 1}, {"a": 2}], "repeats.values"),
     ],
@@ -1431,32 +1405,31 @@ def test_repeats_values_follow_categorical_choice_rules(values: JsonValue, match
     [
         pytest.param(
             {"sampler": {"type": "grid"}, "n_trials": 3},
-            r"grid sampler has 6 combinations \(2 configurations x 3 repeats\) but n_trials=3\. "
-            r"Grid phases run the full matrix by default; a grid with repeats always runs the "
-            r"full matrix, so set n_trials: 6\.",
+            r"phases\[p\]\.n_trials=3 is below the grid size 6 \(2 configurations x 3 repeats\); "
+            r"a grid with repeats runs every cell, so set n_trials: 6\.",
             id="grid-short",
         ),
         pytest.param(
             {"sampler": {"type": "grid"}, "n_trials": 9},
-            r"n_trials=9 exceeds the grid cardinality 6 \(2 configurations x 3 repeats\)\. "
+            r"n_trials=9 exceeds the grid size 6 \(2 configurations x 3 repeats\)\. "
             r"Set phases\[[^\]]+\]\.n_trials to at most 6\.",
             id="grid-over",
         ),
         pytest.param(
             {"n_trials": 7},
-            "seeded random with repeats runs each configuration 3 times, once per "
-            "repeats.values entry, so n_trials must be a multiple of 3; got 7.",
+            r"phases\[p\]\.n_trials=7 must be a multiple of the 3 repeats.values, because "
+            r"seeded random runs each configuration once per value\.",
             id="random-multiple",
         ),
         pytest.param(
             {"sampler": {"type": "grid"}, "search_space": {}, "n_trials": 6},
-            r"repeats over an empty search_space runs one configuration once per repeat value, "
-            r"so n_trials must be 3 \(the number of repeats.values\), not 6\.",
+            r"phases\[p\]\.n_trials=6 must equal the 3 repeats.values, because an empty "
+            r"search_space runs one configuration once per repeat value\.",
             id="empty-space",
         ),
         pytest.param(
             {"sampler": {"type": "grid"}, "n_trials": 3, "allow_partial_grid": True},
-            "allow_partial_grid cannot be combined with repeats",
+            "allow_partial_grid and repeats cannot be combined",
             id="partial-grid",
         ),
     ],
@@ -1473,7 +1446,7 @@ def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:
         Phase(name="a", n_trials=1, fixed_overrides={"data.shard": 1}),
         Phase(name="b", n_trials=1, fixed_overrides={"data.shard": 2}),
     ]
-    with pytest.raises(ValidationError, match="inherits conflicting key"):
+    with pytest.raises(ValidationError, match="with different origins"):
         make_experiment(phases=[*parents, Phase(name="c", n_trials=1, inherits=["a", "b"])])
     repeats: JsonObject = {"key": "data.shard", "values": [0, 1, 2]}
     child = _repeats_phase("c", inherits=["a", "b"], repeats=repeats)
@@ -1481,7 +1454,7 @@ def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:
     grandchild = Phase(name="d", n_trials=1, inherits=["c"], fixed_overrides={"data": "full"})
     experiment = make_experiment(phases=[*parents, child, grandchild])
     assert [phase.name for phase in experiment.phases] == ["a", "b", "c", "d"]
-    with pytest.raises(ValidationError, match="dotted-key namespace collision"):
+    with pytest.raises(ValidationError, match="keys that are dotted prefixes of each other"):
         make_experiment(
             phases=[*parents, grandchild.model_copy(update={"inherits": ["a"]})],
         )
@@ -1492,8 +1465,8 @@ def test_seed_search_keys_say_how_to_fix_the_seed(key: str) -> None:
     with pytest.raises(ValidationError) as excinfo:
         Phase(name="p", n_trials=2, search_space={key: {"type": "int", "low": 0, "high": 9}})
     assert (
-        f"Phase 'p': seed keys cannot be searched: ['{key}']. "
-        "Fix the seed in fixed_overrides or trainer_config."
+        f"search_space key '{key}' is a seed, and a searched seed lets noise win; "
+        "fix it in fixed_overrides or trainer_config, or use repeats."
     ) in str(excinfo.value)
     assert Phase(
         name="p", n_trials=2, search_space={"seedling": {"type": "int", "low": 0, "high": 9}}

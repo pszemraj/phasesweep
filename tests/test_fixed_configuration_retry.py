@@ -17,12 +17,11 @@ import pytest
 from click.testing import CliRunner
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import _operational_error_text
 from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Experiment, Metric, Phase
-from phasesweep.config.search import IntParam, Sampler, fixed_configuration_target_refusal
+from phasesweep.config.search import IntParam, Sampler, trial_target_refusal
 from phasesweep.engine.errors import TrialTargetRefusedError
-from phasesweep.engine.fingerprints import _fresh_identity, _stamp_identity
+from phasesweep.engine.fingerprints import _stamp_identity
 from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.selection import (
     NoFeasibleTrialError,
@@ -35,10 +34,12 @@ from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR, TRIAL_TARGET_
 from phasesweep.engine.study_policy import _validate_trial_target
 from phasesweep.errors import REJUDGE_BOUNDS_STEP
 from phasesweep.evidence.models import LogRegexExtractor
-from phasesweep.mcp import runner as mcp_runner
+from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     assert_advises_target,
+    cli_refusal_text,
+    fresh_identity,
     invoke_cli_boundary,
     make_experiment,
     phase_trials,
@@ -48,7 +49,7 @@ from tests.experiments import write_experiment
 from tests.ledger_fixtures import published_survivorship
 from tests.recovery_helpers import fabricate_stale_trial
 
-_FRESH_THREE = "Phase 'p': n_trials=3 with an empty search_space would run 3 identical trials."
+_FRESH_THREE = "phases[p].n_trials=3 with an empty search_space would run 3 identical trials."
 _FRESH_THREE_REMEDY = "Use n_trials: 1."
 _WARNING = (
     "phase 'p' is a fixed configuration: n_trials above 1 only retries failed attempts, and a "
@@ -122,7 +123,7 @@ def test_failed_fixed_configuration_is_retried_by_raising_n_trials(
     with pytest.raises(TrialTargetRefusedError) as refused:
         run_experiment(attempt(3))
     assert str(refused.value) == (
-        "Phase 'p' is a fixed configuration with 1 failed attempt and no completed one; "
+        "phases[p] is a fixed configuration with 1 failed attempt and no completed one; "
         "raising n_trials retries it one attempt at a time."
     )
     assert refused.value.remediation == "Use n_trials at most 2, not 3."
@@ -139,7 +140,7 @@ def test_failed_fixed_configuration_is_retried_by_raising_n_trials(
     with pytest.raises(TrialTargetRefusedError) as repeated:
         run_experiment(attempt(3))
     assert str(repeated.value) == (
-        "Phase 'p' is a fixed configuration that already has a COMPLETE or INFEASIBLE trial; "
+        "phases[p] is a fixed configuration that already has a COMPLETE or INFEASIBLE trial; "
         "n_trials=3 would run the same configuration again."
     )
     assert repeated.value.remediation == "Keep n_trials at 2."
@@ -150,6 +151,7 @@ def test_failed_fixed_configuration_is_retried_by_raising_n_trials(
     assert _call_count(calls) == 2
 
 
+@pytest.mark.integration
 def test_fixed_configuration_retry_counts_every_failed_attempt(tmp_path: Path) -> None:
     """After F failures the target may reach F + 1, and a retry that fails again counts too."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=2)
@@ -170,7 +172,7 @@ def test_fixed_configuration_retry_counts_every_failed_attempt(tmp_path: Path) -
     # The retry measured the one configuration, so its failed attempts hid nothing from ranking.
     assert published_survivorship(_fixed(tmp_path, trainer, 3)) == {
         "verdict": "ok",
-        "detail": {"ranked": 1, "infeasible": 0, "failed": 0, "untried": 0, "failed_trials": []},
+        "detail": {"ranked": 1, "infeasible": 0, "failed": 0, "failed_trials": []},
     }
 
 
@@ -181,21 +183,22 @@ def _assert_advises_next_target(message: str, from_target: int) -> None:
     assert "max_consecutive_failures above" not in message
 
 
+@pytest.mark.integration
 def test_aborted_fixed_configuration_names_the_next_target(tmp_path: Path) -> None:
     """Each abort and the rerun refusing it quote the one-more-attempt target."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=2)
 
     with pytest.raises(NoFeasibleTrialError) as aborted:
         run_experiment(_fixed(tmp_path, trainer, 1, max_consecutive_failures=1))
-    _assert_advises_next_target(_operational_error_text(aborted.value), 1)
+    _assert_advises_next_target(cli_refusal_text(aborted.value), 1)
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
         run_experiment(_fixed(tmp_path, trainer, 1, max_consecutive_failures=1))
-    _assert_advises_next_target(_operational_error_text(refused.value), 1)
+    _assert_advises_next_target(cli_refusal_text(refused.value), 1)
 
     # The retry fails again, so the next abort names the next target.
     with pytest.raises(NoFeasibleTrialError) as aborted_again:
         run_experiment(_fixed(tmp_path, trainer, 2, max_consecutive_failures=1))
-    _assert_advises_next_target(_operational_error_text(aborted_again.value), 2)
+    _assert_advises_next_target(cli_refusal_text(aborted_again.value), 2)
     assert _call_count(calls) == 2
 
     assert (
@@ -235,7 +238,7 @@ def test_measured_infeasible_fixed_configuration_says_nothing_can_continue(tmp_p
         run_experiment(experiment)
     with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
         run_experiment(experiment)
-    for message in (_operational_error_text(aborted.value), _operational_error_text(refused.value)):
+    for message in (cli_refusal_text(aborted.value), cli_refusal_text(refused.value)):
         assert "Its configuration was measured and is not feasible" in message
         assert "phases[p]" not in message
         assert REJUDGE_BOUNDS_STEP in message
@@ -244,7 +247,7 @@ def test_measured_infeasible_fixed_configuration_says_nothing_can_continue(tmp_p
 
 def _failure_code(error: BaseException) -> object:
     """Return the failure code the MCP runner records for ``error``."""
-    return mcp_runner._terminal_failure_payload(
+    return mcp_failures.terminal_failure_payload(
         error, run_id="r0", stage="execution", cleanup_confirmed=True
     )["code"]
 
@@ -315,7 +318,7 @@ def test_stale_recovered_fixed_configuration_attempt_reruns_at_the_same_target(
     study, _trial_dir, _number, attempt_dir = fabricate_stale_trial(
         exp, "p", attempt_id="killed-attempt"
     )
-    _stamp_identity(study, _fresh_identity(exp, exp.phases[0], {}))
+    _stamp_identity(study, fresh_identity(exp, exp.phases[0], {}))
     write_attempt_lifecycle(attempt_dir, attempt_id="killed-attempt", state="allocated")
 
     assert run_experiment(exp)["p"].metric == 1.0
@@ -354,7 +357,7 @@ def test_fresh_persistent_fixed_configuration_refuses_a_larger_target_before_any
     assert _call_count(calls) == 0
 
     # The MCP runner calls run_experiment, so this is the failure it records for a launch.
-    failure = mcp_runner._terminal_failure_payload(
+    failure = mcp_failures.terminal_failure_payload(
         launched.value, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
     assert failure["code"] == "trial_target_refused"
@@ -476,7 +479,7 @@ def test_fixed_configuration_target_rule(
 ) -> None:
     """The whole rule in one table: F failures allow F + 1, and a COMPLETE trial closes it."""
     phase = Phase(name="p", n_trials=n_trials, fixed_overrides={"x": 1})
-    message = fixed_configuration_target_refusal(phase, finished=finished, measured=measured)
+    message = trial_target_refusal(phase, finished=finished, measured=measured, accepted=0)
     if refusal is None:
         assert message is None
     else:

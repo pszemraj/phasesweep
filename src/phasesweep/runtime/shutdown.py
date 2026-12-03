@@ -1,9 +1,6 @@
 """Shutdown-signal handling and the live-child registry it drains.
 
-SIGTERM, SIGINT and SIGHUP terminate registered process groups and raise
-``PhaseSweepShutdown`` with cleanup evidence; a SIGHUP ignored when ownership is first
-taken, as under ``nohup``, stays ignored. Scopes control handler ownership and defer or
-absorb signals during critical sections.
+A SIGHUP ignored when ownership is first taken, as under ``nohup``, stays ignored.
 """
 
 from __future__ import annotations
@@ -30,8 +27,10 @@ console = logging.getLogger(REPORT_LOGGER)
 #: What the interrupt line calls a registered trainer; every other label names a worker.
 TRAINER_LABEL = "trial"
 
-#: The one requirement both refusals to own shutdown signals off the main thread state.
-_INSTALL_FROM_MAIN_THREAD = "install_signal_handlers() must be called from the main thread"
+_INSTALL_FROM_MAIN_THREAD = (
+    "Shutdown signals can be owned only from the main thread; "
+    "call install_signal_handlers() there at process start."
+)
 
 
 @dataclass(frozen=True)
@@ -66,14 +65,9 @@ _SignalHandler = Callable[[int, FrameType | None], object] | int | signal.Handle
 def _owned_shutdown_signals(*, taking_ownership: bool = False) -> tuple[int, ...]:
     """Return the shutdown signals phasesweep owns in this process.
 
-    The first ownership fixes the set for the life of the process. A SIGHUP ignored at
-    that moment is left out: ``nohup`` starts a program that way so it outlives a closed
-    terminal, and a program leaves an inherited ignored SIGHUP alone. PhaseSweep then never
-    installs, unblocks, masks, drains, reinstalls or restores it. SIGTERM and SIGINT are
-    always owned. Before the first ownership, the set follows the current disposition.
+    The first ownership fixes the set; a SIGHUP ignored then (``nohup``) is left out for good.
 
-    :param bool taking_ownership: The caller is about to install shutdown handlers, which
-        fixes the set unless an earlier ownership already did.
+    :param bool taking_ownership: The caller is about to install handlers, fixing the set.
     :return tuple[int, ...]: The owned signals, in ``_SHUTDOWN_SIGNALS`` order.
     """
     global _owned_signals
@@ -108,10 +102,8 @@ class PhaseSweepShutdown(SystemExit):
     def __init__(self, signum: int, report: ShutdownCleanupReport) -> None:
         """Create a POSIX-style signaled exit with structured cleanup evidence.
 
-        :param int signum: Shutdown signal that triggered the exit; the exit code is
-            ``128 + signum`` per the POSIX signaled-exit convention.
-        :param ShutdownCleanupReport report: Cleanup evidence captured by the shutdown handler
-            for the child process groups it terminated.
+        :param int signum: Shutdown signal that triggered the exit; the code is ``128 + signum``.
+        :param ShutdownCleanupReport report: Cleanup evidence for the groups it terminated.
         """
         super().__init__(128 + signum)
         self.signum = signum
@@ -123,12 +115,10 @@ class PhaseSweepShutdown(SystemExit):
 def shutdown_raised_over(exc: BaseException) -> PhaseSweepShutdown | None:
     """Return the shutdown ``exc`` is, or was raised while handling or from.
 
-    The handler raises in the main thread at whatever bytecode is running, so a library's
-    cleanup code can raise over it; the run is still stopping.
+    The handler raises at whatever bytecode runs, so a library's cleanup can raise over it.
 
     :param BaseException exc: An exception leaving the code a shutdown may interrupt.
-    :return PhaseSweepShutdown | None: The first shutdown in its cause and context chains,
-        or ``None`` when they hold none.
+    :return PhaseSweepShutdown | None: The first shutdown in its cause and context chains.
     """
     pending: list[BaseException] = [exc]
     seen: set[int] = set()
@@ -175,18 +165,9 @@ def interruption_cause(signum: int) -> str:
     """Return the cause text recorded for a trial the orchestrator's shutdown signal stopped.
 
     :param int signum: The shutdown signal being serviced.
-    :return str: The trial outcome cause for that signal, such as ``orchestrator interrupted by SIGINT``.
+    :return str: The cause, such as ``orchestrator interrupted by SIGINT``.
     """
     return f"orchestrator interrupted by {signal_name(signum)}"
-
-
-def launch_refusal_text(signum: int) -> str:
-    """Return the message of a trainer launch that a shutdown being serviced refused.
-
-    :param int signum: The shutdown signal being serviced.
-    :return str: The refusal message, ending in the interruption cause for that signal.
-    """
-    return f"trainer launch refused: {interruption_cause(signum)}"
 
 
 class ShutdownLaunchRefusedError(RuntimeError):
@@ -197,7 +178,7 @@ class ShutdownLaunchRefusedError(RuntimeError):
 
         :param int signum: The shutdown signal being serviced.
         """
-        super().__init__(launch_refusal_text(signum))
+        super().__init__(f"trainer launch refused: {interruption_cause(signum)}")
         self.signum = signum
 
 
@@ -212,8 +193,7 @@ def servicing_shutdown_signal() -> int | None:
 def register_shutdown_waker(waker: Callable[[], None]) -> None:
     """Have the shutdown handler call ``waker`` once a shutdown is being serviced.
 
-    A waker runs in the main thread inside the signal handler, so it must only
-    notify waiting threads: no blocking, no I/O.
+    A waker runs inside the signal handler, so it must only notify threads: no blocking, no I/O.
 
     :param Callable[[], None] waker: Callable that wakes threads blocked in a wait.
     """
@@ -224,9 +204,8 @@ def _interrupt_text(signum: int, running: Sequence[str]) -> str:
     """Say in plain words that a shutdown signal arrived and what it stops.
 
     :param int signum: Shutdown signal number.
-    :param Sequence[str] running: The label of each process group the signal will stop, in
-        registration order; :data:`TRAINER_LABEL` marks a trainer.
-    :return str: For example ``Interrupted (SIGINT): stopping 2 trials and waiting for them to exit.``
+    :param Sequence[str] running: Label of each group the signal will stop, in registration order.
+    :return str: The line, such as ``Interrupted (SIGINT): stopping 2 trials and waiting ...``.
     """
     name = signal_name(signum)
     counts = Counter(running)
@@ -247,16 +226,12 @@ def _interrupt_text(signum: int, running: Sequence[str]) -> str:
 def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
     """Terminate all tracked process groups, then exit.
 
-    One guardian snapshot under the launch lock requests cancellation; each guardian
-    records its intent and owns trainer termination while this handler confirms cleanup.
-    Never call ``proc.wait()`` here: its interrupted waitpid lock is non-reentrant.
-    A main-thread critical section records the signal for its exit checkpoint;
-    a concurrent handler invocation returns without interrupting cleanup.
+    Never call ``proc.wait()`` here: its interrupted waitpid lock is non-reentrant. A critical
+    section records the signal for its exit checkpoint; a concurrent invocation just returns.
 
     :param int signum: Shutdown signal number.
     :param FrameType | None _frame: Unused frame required by the signal handler protocol.
-    :raises PhaseSweepShutdown: Exit code ``128 + signum``, unless deferred or cleanup is
-        already running.
+    :raises PhaseSweepShutdown: when not deferred and cleanup is not already running.
     """
     global _deferred_shutdown_signum, _servicing_signum
 
@@ -270,7 +245,7 @@ def _shutdown_handler(signum: int, _frame: FrameType | None) -> None:
             # Avoid reacquiring locks held by the interrupted critical section.
             _deferred_shutdown_signum = signum
             return
-        # Any recorded-but-unserviced signal is superseded by this invocation.
+        # This invocation supersedes every recorded-but-unserviced signal.
         _deferred_shutdown_signum = None
         _servicing_signum = signum
         for waker in _shutdown_wakers:
@@ -340,45 +315,25 @@ _scope_depth = 0
 
 
 def install_signal_handlers() -> None:
-    """Take process-lifetime ownership of the shutdown signals.
+    """Take process-lifetime ownership of the shutdown signals, reinstalling replaced handlers.
 
-    Those are SIGTERM, SIGINT and SIGHUP, less a SIGHUP ignored when ownership is first
-    taken (:func:`_owned_shutdown_signals`). Main-thread only. Reinstall missing handlers
-    before unblocking shutdown signals on each call. An open temporary scope hands its
-    installation over and skips restoration; later scopes leave process-lifetime ownership
-    intact.
-
-    :raises SignalOwnershipUnavailableError: Called outside the main thread.
+    :raises SignalOwnershipUnavailableError: when called outside the main thread.
     """
     global _process_lifetime_owner
     if threading.current_thread() is not threading.main_thread():
-        raise SignalOwnershipUnavailableError(f"{_INSTALL_FROM_MAIN_THREAD}.")
+        raise SignalOwnershipUnavailableError(_INSTALL_FROM_MAIN_THREAD)
     owned = _owned_shutdown_signals(taking_ownership=True)
-    if not all(signal.getsignal(sig) is _shutdown_handler for sig in owned):
-        for sig in owned:
-            signal.signal(sig, _shutdown_handler)
+    stale = [sig for sig in owned if signal.getsignal(sig) is not _shutdown_handler]
+    if stale and _process_lifetime_owner:
+        log.warning(
+            "Shutdown handler(s) for %s were replaced after phasesweep installed its own; "
+            "reinstalling them for child cleanup.",
+            ", ".join(signal_name(sig) for sig in stale),
+        )
+    for sig in stale:
+        signal.signal(sig, _shutdown_handler)
     _process_lifetime_owner = True
     _unblock_shutdown_signals()
-
-
-def _reassert_process_lifetime_handlers() -> None:
-    """Repair replaced handlers when process-lifetime ownership is active.
-
-    Only the main thread can repair them; worker calls leave repair to its next scope.
-    """
-    if threading.current_thread() is not threading.main_thread():
-        return
-    stale = [
-        sig for sig in _owned_shutdown_signals() if signal.getsignal(sig) is not _shutdown_handler
-    ]
-    if not stale:
-        return
-    log.warning(
-        "Shutdown handler(s) for signal(s) %s were replaced after phasesweep "
-        "took process-lifetime ownership; reinstalling them for child cleanup.",
-        ", ".join(signal_name(sig) for sig in stale),
-    )
-    install_signal_handlers()
 
 
 def _restore_host_signal_state(
@@ -387,16 +342,11 @@ def _restore_host_signal_state(
 ) -> Exception | None:
     """Restore the embedding process's shutdown handlers and signal mask.
 
-    Block signals, restore handlers, then restore the mask. Continue past individual
-    handler failures so the remaining handlers are still restored.
+    Block signals, restore handlers, then restore the mask, continuing past a failed handler.
 
-    :param dict[int, _SignalHandler] prior_handlers: Handlers of the owned signals,
-        captured before the scope installed its own, keyed by signal number. A ``None``
-        value means the signal had a C-level default that Python cannot reinstall.
-    :param Collection[int] prior_mask: Thread signal mask captured before the
-        scope unblocked shutdown signals.
-    :return Exception | None: The first restoration failure, or ``None`` when
-        every handler was restored.
+    :param dict[int, _SignalHandler] prior_handlers: Handlers captured before the scope.
+    :param Collection[int] prior_mask: Thread signal mask captured before the scope.
+    :return Exception | None: The first restoration failure, or ``None``.
     """
     signal.pthread_sigmask(signal.SIG_BLOCK, _owned_shutdown_signals())
     restoration_error: Exception | None = None
@@ -424,13 +374,9 @@ def _restore_host_signal_state(
 def signal_handler_scope() -> Iterator[None]:
     """Temporarily own shutdown signals for one outermost main-thread run.
 
-    Nested calls share ownership. Process-lifetime ownership skips installation and
-    restoration, including when claimed inside the scope. Worker calls require that
-    ownership. Restoration reports its first error only when the body did not fail.
+    Nested calls share ownership; process-lifetime ownership skips installation and restoration.
 
-    :raises SignalOwnershipUnavailableError: Called from a non-main thread when no
-        :func:`install_signal_handlers` call owns the shutdown signals for the process
-        lifetime; a scope open on the main thread does not count.
+    :raises SignalOwnershipUnavailableError: when off the main thread without lifetime ownership.
     :return Iterator[None]: Context for the run whose children require shutdown cleanup.
     """
     global _scope_depth, _servicing_signum
@@ -438,16 +384,15 @@ def signal_handler_scope() -> Iterator[None]:
     if _scope_depth == 0:
         # A new outermost run starts with no shutdown under way.
         _servicing_signum = None
+    on_main_thread = threading.current_thread() is threading.main_thread()
     if _process_lifetime_owner:
-        _reassert_process_lifetime_handlers()
+        if on_main_thread:
+            install_signal_handlers()
         yield
         return
 
-    if threading.current_thread() is not threading.main_thread():
-        raise SignalOwnershipUnavailableError(
-            "Shutdown-signal handlers are not installed on this process and this is not the "
-            f"main thread; {_INSTALL_FROM_MAIN_THREAD} at process start."
-        )
+    if not on_main_thread:
+        raise SignalOwnershipUnavailableError(_INSTALL_FROM_MAIN_THREAD)
 
     if _scope_depth > 0:
         _scope_depth += 1
@@ -486,9 +431,7 @@ def signal_handler_scope() -> Iterator[None]:
 def defer_shutdown_signals() -> Iterator[None]:
     """Defer shutdown handling until the outermost critical section exits.
 
-    Kernel masking blocks this thread's signals; Python-level main-thread deferral
-    also covers signals delivered to other threads. Worker launchers instead make
-    the handler wait on the launch lock.
+    Kernel masking covers this thread; main-thread deferral also covers signals sent to others.
 
     :return Iterator[None]: Context for the critical section.
     """
@@ -511,11 +454,7 @@ def defer_shutdown_signals() -> Iterator[None]:
 def service_pending_shutdown() -> None:
     """Deliver a deferred shutdown signal before starting new work.
 
-    Does nothing when no signal is pending.
-
-    :raises PhaseSweepShutdown: Via ``_shutdown_handler``, carrying the cleanup evidence for
-        the recorded signal, unless a main-thread critical section is still open (the signal
-        is recorded again) or another handler is already running (the call returns).
+    :raises PhaseSweepShutdown: when a signal is pending and no critical section is open.
     """
     global _deferred_shutdown_signum
     signum = _deferred_shutdown_signum
@@ -535,14 +474,9 @@ class AbsorbedShutdown:
 def absorb_shutdown_signals() -> Iterator[AbsorbedShutdown]:
     """Complete a one-way commit before servicing shutdown.
 
-    Signals arriving inside the window are reported on the yielded object and
-    retained for a later shutdown checkpoint. Signals arriving before entry raise
-    normally. Kernel-queued signals are drained while blocked where timed waits
-    exist, or delivered into main-thread deferral before restoring the original mask.
+    Signals arriving inside the window are retained for a later shutdown checkpoint.
 
-    :return Iterator[AbsorbedShutdown]: Window outcome whose ``signum`` is the absorbed
-        shutdown signal, or ``None`` when no shutdown arrived during the window; it is set on
-        window exit.
+    :return Iterator[AbsorbedShutdown]: Outcome whose ``signum`` is set on window exit.
     """
     global _main_thread_defer_depth
     global _deferred_shutdown_signum
@@ -585,27 +519,21 @@ def absorb_shutdown_signals() -> Iterator[AbsorbedShutdown]:
             absorbed.signum = drained
 
 
-def _register(proc: subprocess.Popen[bytes], *, label: str, pgid: int) -> int:
-    """Add a freshly-launched subprocess to the global child registry.
+def _register(proc: subprocess.Popen[bytes], *, label: str, pgid: int) -> None:
+    """Add a launched guardian's trainer group to the registry the shutdown handler stops.
 
-    :param subprocess.Popen[bytes] proc: Newly launched guardian.
-    :param str label: What the interrupt line calls this group, counted with others of its
-        label: :data:`TRAINER_LABEL` for a trainer, a noun such as ``MLflow request`` for a worker.
-    :param int pgid: The child process group ``proc`` guards, which is not ``proc``'s own.
-    :return int: Registered process-group ID for removal and signal targeting.
+    :param subprocess.Popen[bytes] proc: The guardian.
+    :param str label: What the interrupt line calls the group, such as ``MLflow request``.
+    :param int pgid: The trainer group ``proc`` guards.
     """
     with _lock:
         _active_children[pgid] = _RegisteredGroup(proc, label)
-    return pgid
 
 
 def _unregister(pgid: int) -> None:
-    """Remove a finished process group from the global child registry.
+    """Remove a process group from the registry; an unregistered group is ignored.
 
-    Defer shutdown while holding ``_lock`` to prevent handler re-entry deadlock.
-
-    :param int pgid: The process-group ID returned by :func:`_register`. A pgid not currently
-        registered is silently ignored.
+    :param int pgid: The registered process group.
     """
     with defer_shutdown_signals(), _lock:
         _active_children.pop(pgid, None)

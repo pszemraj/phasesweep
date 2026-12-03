@@ -349,7 +349,7 @@ def test_lock_file_os_failure_is_actionable(
     def refuse(path: Path) -> None:
         raise denied
 
-    monkeypatch.setattr(runtime_files, "_open_lock_file", refuse)
+    monkeypatch.setattr(runtime_files, "_open_lock_dir", refuse)
 
     with pytest.raises(runtime_files.UnsafeLockPathError) as caught:
         runtime_files.try_lock_file(lock_path)
@@ -461,6 +461,27 @@ def test_a_lock_directory_under_a_symlinked_parent_names_the_parent_once(
         f"Lock directory {override} (PHASESWEEP_LOCK_DIR): "
         f"Private path component {tmp_path / 'linked'} is a symlink."
     )
+
+
+def test_opening_a_lock_file_refuses_its_directory_as_the_lock_dir_check_does(
+    tmp_path: Path,
+) -> None:
+    """A missing or symlinked lock directory gets the same refusal from a lock-file open."""
+    missing = tmp_path / "missing locks"
+    with pytest.raises(runtime_files.UnsafeLockPathError) as caught:
+        runtime_files.open_lock_file(missing / "run.lock")
+    assert str(caught.value) == f"Lock directory {missing} does not exist."
+    assert caught.value.remediation == f"Create it with `mkdir -p -m 700 '{missing}'`."
+    assert caught.value.action.value == "provision_lock_dir"
+    assert not missing.exists()
+
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    (tmp_path / "linked").symlink_to(real, target_is_directory=True)
+    with pytest.raises(runtime_files.UnsafeLockPathError) as linked:
+        runtime_files.open_lock_file(tmp_path / "linked" / "run.lock")
+    assert str(linked.value) == f"Lock directory {tmp_path / 'linked'} is a symlink."
+    assert linked.value.action.value == "provision_lock_dir"
 
 
 def test_lock_open_rejects_symlink_before_gpu_diagnostics_write(
@@ -849,7 +870,7 @@ def test_private_atomic_write_directory_fsync_failure_policy(
         runtime_files.private_atomic_write_text(path, "committed")
 
     assert path.read_text() == "committed"
-    assert ("Directory fsync failed after a private atomic write" in caplog.text) is not strict
+    assert ("Directory fsync failed after an atomic write" in caplog.text) is not strict
 
 
 def test_directory_fsync_failure_policy_closes_descriptor(
@@ -947,10 +968,12 @@ def test_open_directory_fd_defers_midwalk_shutdown_and_leaks_no_descriptor(
     real_open = os.open
     fired = False
 
-    def open_then_sigterm(*args: object, **kwargs: object) -> int:
+    def open_then_sigterm(
+        path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
         nonlocal fired
-        fd = real_open(*args, **kwargs)  # type: ignore[arg-type]
-        if not fired and kwargs.get("dir_fd") is not None:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if not fired and dir_fd is not None:
             fired = True
             os.kill(os.getpid(), signal.SIGTERM)
         return fd

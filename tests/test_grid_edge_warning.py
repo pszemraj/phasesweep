@@ -44,7 +44,8 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
 )
 from phasesweep.evidence.models import JsonEnvelopeExtractor, LogRegexExtractor
-from phasesweep.mcp.snapshots import RESULT_SNAPSHOT_SCHEMA_VERSION, capture_result_snapshot
+from phasesweep.formats import RESULT_SNAPSHOT_SCHEMA_VERSION
+from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.terminal import significant
 from tests.conftest import (
@@ -127,7 +128,7 @@ def _edge_warnings(
             )
         )
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
-        select_winner(study, experiment, phase_name="p", repeats=repeat_axis(phase))
+        select_winner(study, experiment, phase_name="p")
     return [record.getMessage() for record in caplog.records if "no trial ran" in record.message]
 
 
@@ -554,6 +555,20 @@ def test_cost_advisory_uses_the_pooled_standard_error_and_keeps_the_winner(
         )
 
 
+@pytest.mark.parametrize("choice", [True, "8", 10**400], ids=["boolean", "text", "overflow"])
+def test_cost_key_refuses_a_choice_the_advisory_cannot_compare(choice: object) -> None:
+    """Every choice of a categorical cost_key must be a number a float can hold."""
+    with pytest.raises(ValueError, match="must name a numeric search_space parameter"):
+        Phase(
+            name="epochs",
+            n_trials=4,
+            repeats=Repeats(key="seed", values=[1, 2]),
+            cost_key="epochs",
+            sampler=Sampler(type="grid"),
+            search_space={"epochs": CategoricalParam(type="categorical", choices=[8, choice])},
+        )
+
+
 @pytest.mark.parametrize("maximize", [False, True])
 def test_cost_advisory_breaks_cost_ties_by_objective_then_trial_order(maximize: bool) -> None:
     """Equally cheap alternatives prefer better objectives before their trial numbers."""
@@ -732,7 +747,7 @@ def test_repeat_advisories_keep_the_selected_population_after_failed_top_up(tmp_
         for trial in trials[6:]
         if trial.state == optuna.trial.TrialState.COMPLETE
     ] == [1, 1, 1]
-    axis = repeat_axis(phase)
+    axis = repeat_axis(phase.repeats, phase.sampler.type)
     assert axis is not None
     live_groups = _rank_groups(trials, extended, axis).groups
     represented = next(group for group in live_groups if dict(group.params) == {"width": 3})
@@ -857,7 +872,7 @@ def test_overlap_warning_keeps_threshold_with_groups_and_leaves_the_remedy_to_sh
     )
     assert re.search(
         r"tie: 1 group is within noise of the winner, threshold 0\.0453392 \(sd 0\.02 pooled "
-        r"over 2 groups, df 4\): group \d+ at gap 0\.03$",
+        r"over 2 configurations, df 4\): group \d+ at gap 0\.03$",
         warning,
     )
     assert "report progress=" not in warning

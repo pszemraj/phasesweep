@@ -59,17 +59,12 @@ class _Segment:
 
 
 def apply_set(payload: JsonObject, setting: str) -> CreatedKey | None:
-    """Assign one ``KEY=VALUE`` setting into ``payload`` in place.
-
-    Mapping keys the path names that the payload lacks are created, so optional
-    blocks can be filled in; the first one created is returned so a later validation
-    error there can name this setting. List positions are never created.
+    """Assign one ``KEY=VALUE`` setting into ``payload`` in place, creating absent mapping keys but never list positions.
 
     :param JsonObject payload: Raw config mapping to edit.
     :param str setting: ``KEY=VALUE`` with a YAML ``VALUE``.
-    :raises SetPathError: The key is malformed or does not address the payload, or the
-        value is not valid YAML.
-    :return CreatedKey | None: The mapping key this assignment created, if any.
+    :raises SetPathError: The key is malformed or does not address the payload, or the value is not valid YAML.
+    :return CreatedKey | None: The first mapping key this assignment created, so a later validation error there can name the setting.
     """
     segments, raw = _parse_key(setting)
     try:
@@ -111,10 +106,10 @@ def apply_set(payload: JsonObject, setting: str) -> CreatedKey | None:
                 location.append(position)
                 container = container[position]
         else:
+            kind = "null" if container is None else type(container).__name__
             raise _path_error(
                 setting,
-                f"segment {segment.text!r} cannot descend into the {_kind(container)} value "
-                f"at {prefix!r}",
+                f"segment {segment.text!r} cannot descend into the {kind} value at {prefix!r}",
             )
         before = segment.end
     return created
@@ -141,10 +136,7 @@ def created_key_notes(exc: ValidationError, created: Sequence[CreatedKey]) -> li
 
 
 def _at_or_below(loc: Location, location: Location) -> bool:
-    """Report whether an error ``loc`` is the given position or lies beneath it.
-
-    Pydantic inserts union tags (such as ``int`` for a search-space entry) into a
-    ``loc``; text elements that do not match are skipped once the path has started.
+    """Report whether an error ``loc`` is the given position or lies beneath it, skipping pydantic union tags once the path has started.
 
     :param Location loc: Validation error location, including any union tags.
     :param Location location: Created config key's location without union tags.
@@ -283,14 +275,10 @@ def _path_error(setting: str, problem: str) -> SetPathError:
 
 
 def _shown(setting: str) -> str:
-    """Quote an assignment's key for a message, shortening a long one.
-
-    The value is never shown: like the config itself, it can hold a credential. The key
-    ends at the first ``=`` outside ``[...]``, or at the first ``=`` when a ``[`` never
-    closes.
+    """Quote an assignment's key for a message, shortening a long one and never showing the value, which can hold a credential.
 
     :param str setting: Assignment whose key should be displayed.
-    :return str: Repr-quoted key truncated to the display limit, excluding its value.
+    :return str: Repr-quoted key truncated to the display limit, ending at the first ``=`` outside ``[...]`` (the first ``=`` when a ``[`` never closes).
     """
     key = setting.partition("=")[0]
     pos, inside = 0, False
@@ -307,12 +295,3 @@ def _shown(setting: str) -> str:
     if len(key) > _SHOWN_LIMIT:
         key = f"{key[:_SHOWN_LIMIT]}..."
     return repr(key)
-
-
-def _kind(value: JsonValue) -> str:
-    """Name a scalar's type for a path error message.
-
-    :param JsonValue value: Value that cannot be traversed as a mapping or list.
-    :return str: The Python type name, or 'null' for None.
-    """
-    return "null" if value is None else type(value).__name__

@@ -19,8 +19,15 @@ from threading import Event, Thread
 import pytest
 
 import phasesweep.mcp.runs as mcp_runs
+from phasesweep.formats import CLEANUP_UNCERTAINTY_SCHEMA_VERSION, MCP_STATE_FORMAT_VERSION
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
-from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus, write_status_file
+from phasesweep.mcp.runs import (
+    RunHandle,
+    RunStore,
+    TerminalStatus,
+    UnreadableRecord,
+    write_status_file,
+)
 from phasesweep.runtime.files import UnsafePrivatePathError, private_atomic_write_text
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from tests.conftest import (
@@ -179,29 +186,29 @@ def test_failed_pre_spawn_cleanup_retains_recoverable_lease(
     """A transient rollback failure retains the proof needed for retry cleanup."""
     store = RunStore(tmp_path / "state")
     handle = make_run_handle(run_id="exp-cleanup", launch_state="launching")
-    real_unlink = mcp_runs._strict_unlink
+    real_unlink = mcp_runs.unlink_durably
     real_create = store.create
     failed = False
 
     def fail_handle_create(_handle: object) -> None:
         raise OSError("injected handle create failure")
 
-    def fail_snapshot_cleanup(path: Path) -> None:
+    def fail_snapshot_cleanup(path: Path, *, require_private_dir: bool) -> None:
         nonlocal failed
         if path == store.config_snapshot_path(handle.run_id) and not failed:
             failed = True
             raise OSError("injected pre-spawn cleanup failure")
-        real_unlink(path)
+        real_unlink(path, require_private_dir=require_private_dir)
 
     monkeypatch.setattr(store, "create", fail_handle_create)
-    monkeypatch.setattr(mcp_runs, "_strict_unlink", fail_snapshot_cleanup)
+    monkeypatch.setattr(mcp_runs, "unlink_durably", fail_snapshot_cleanup)
     with pytest.raises(OSError, match="handle create"):
         store.prepare_launch(handle, b"experiment: exp\n")
 
     assert failed
     assert store.launch_lease_path(handle.run_id).is_file()
     monkeypatch.setattr(store, "create", real_create)
-    monkeypatch.setattr(mcp_runs, "_strict_unlink", real_unlink)
+    monkeypatch.setattr(mcp_runs, "unlink_durably", real_unlink)
     assert store.is_pre_spawn_orphan(handle.run_id)
     store.clear_pre_spawn_orphan(handle.run_id)
     assert store.launch_inventory() == ([], set())
@@ -280,7 +287,7 @@ def test_free_launch_lease_cannot_override_missing_handle_with_runner_log(
     preparation = store.prepare_launch(handle, b"experiment: exp\n")
     preparation.close()
     handle_path = tmp_path / "state" / "runs" / f"{handle.run_id}.json"
-    mcp_runs._strict_unlink(handle_path)
+    handle_path.unlink()
     store.log_path(handle.run_id).write_text("runner may still be active\n")
 
     assert not store.is_pre_spawn_orphan(handle.run_id)
@@ -444,11 +451,11 @@ def test_mcp_state_files_are_private_under_permissive_umask(tmp_path: Path) -> N
     assert file_mode(tmp_path / "state" / "logs" / "exp-1.cleanup_uncertain.json") == 0o600
 
 
-def test_open_existing_is_observational_and_requires_run_store_layout(tmp_path: Path) -> None:
+def test_existing_store_is_observational_and_requires_run_store_layout(tmp_path: Path) -> None:
     missing = tmp_path / "mistyped-state"
 
     with pytest.raises(ValueError, match="expected directories are missing"):
-        RunStore.open_existing(missing)
+        RunStore(missing, existing=True)
 
     assert not missing.exists()
 
@@ -458,21 +465,21 @@ def test_open_existing_is_observational_and_requires_run_store_layout(tmp_path: 
         path: file_mode(path) for path in (state_dir, state_dir / "runs", state_dir / "logs")
     }
 
-    RunStore.open_existing(state_dir)
+    RunStore(state_dir, existing=True)
 
     assert {
         path: file_mode(path) for path in (state_dir, state_dir / "runs", state_dir / "logs")
     } == before_modes
 
 
-def test_open_existing_blames_privacy_only_on_a_complete_layout(tmp_path: Path) -> None:
+def test_existing_store_blames_privacy_only_on_a_complete_layout(tmp_path: Path) -> None:
     """A shared directory without the layout is a wrong path, not damaged state."""
     project = tmp_path / "project"
     project.mkdir()
     project.chmod(0o755)
 
     with pytest.raises(ValueError, match="expected directories are missing") as missing:
-        RunStore.open_existing(project)
+        RunStore(project, existing=True)
     assert not isinstance(missing.value, UnsafePrivatePathError)
     assert file_mode(project) == 0o755
 
@@ -481,7 +488,7 @@ def test_open_existing_blames_privacy_only_on_a_complete_layout(tmp_path: Path) 
     (state_dir / "runs").chmod(0o755)
 
     with pytest.raises(UnsafePrivatePathError, match="must be owned by uid"):
-        RunStore.open_existing(state_dir)
+        RunStore(state_dir, existing=True)
     assert file_mode(state_dir / "runs") == 0o755
 
 
@@ -494,7 +501,7 @@ def test_run_store_marks_fresh_scaffolded_state(tmp_path: Path) -> None:
     RunStore(state_dir)
 
     marker = state_dir / ".phasesweep-format.json"
-    assert json.loads(marker.read_text()) == {"schema_version": mcp_runs.MCP_STATE_FORMAT_VERSION}
+    assert json.loads(marker.read_text()) == {"schema_version": MCP_STATE_FORMAT_VERSION}
     assert file_mode(marker) == 0o600
     assert (state_dir / "origin").read_text() == "catalog.yaml\n"
     assert (state_dir / "runs").is_dir()
@@ -504,21 +511,24 @@ def test_run_store_marks_fresh_scaffolded_state(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("marker_text", "match"),
     [
-        ("not json\n", "format marker is unreadable or malformed"),
+        ("not json\n", "format marker .* is malformed"),
         (
-            json.dumps({"schema_version": mcp_runs.MCP_STATE_FORMAT_VERSION, "unexpected": True}),
-            "format marker is unreadable or malformed",
+            json.dumps({"schema_version": MCP_STATE_FORMAT_VERSION, "unexpected": True}),
+            "format marker .* is malformed",
         ),
         (
             '{"schema_version": 0}\n',
-            f"format marker declares format 0; this PhaseSweep reads format "
-            f"{mcp_runs.MCP_STATE_FORMAT_VERSION}",
+            f"format marker uses format 0; this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
         ),
         (
-            json.dumps({"schema_version": mcp_runs.MCP_STATE_FORMAT_VERSION - 1}),
-            f"format marker declares format {mcp_runs.MCP_STATE_FORMAT_VERSION - 1}; "
-            f"this PhaseSweep reads format {mcp_runs.MCP_STATE_FORMAT_VERSION}",
+            json.dumps({"schema_version": MCP_STATE_FORMAT_VERSION - 1}),
+            f"format marker uses format {MCP_STATE_FORMAT_VERSION - 1}; "
+            f"this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
         ),
+        # A missing or non-integer version is damage to restore, never another format.
+        ('{"schema_version": true}\n', "format marker .* is malformed"),
+        ('{"schema_version": "x"}\n', "format marker .* is malformed"),
+        ("{}\n", "format marker .* is malformed"),
     ],
 )
 def test_run_store_rejects_invalid_format_marker_without_mutation(
@@ -532,8 +542,12 @@ def test_run_store_rejects_invalid_format_marker_without_mutation(
     private_atomic_write_text(marker, marker_text)
     before = tree_snapshot(state_dir)
 
-    with pytest.raises(ValueError, match=match):
+    # A malformed marker is damage to restore; another format is a format refusal.
+    with pytest.raises((UnsafePrivatePathError, ValueError), match=match) as caught:
         RunStore(state_dir)
+    damaged = "is malformed" in match
+    assert isinstance(caught.value, UnsafePrivatePathError) is damaged
+    assert isinstance(caught.value, mcp_runs.UnsupportedStateFormatError) is not damaged
 
     assert tree_snapshot(state_dir) == before
 
@@ -561,7 +575,12 @@ def test_run_store_refuses_unmarked_durable_state_before_initialization(
     before = tree_snapshot(state_dir)
     initialized: list[Path] = []
 
-    def fail_if_initialized(path: Path) -> None:
+    real_ensure_private_dir = mcp_runs.ensure_private_dir
+
+    def fail_if_initialized(path: Path, *, create: bool = True) -> None:
+        if not create:
+            real_ensure_private_dir(path, create=False)
+            return
         initialized.append(path)
         raise AssertionError("unmarked durable state must not be initialized")
 
@@ -574,17 +593,29 @@ def test_run_store_refuses_unmarked_durable_state_before_initialization(
     assert tree_snapshot(state_dir) == before
 
 
-def test_open_existing_requires_supported_format_marker_without_mutation(tmp_path: Path) -> None:
+def test_existing_store_requires_supported_format_marker_without_mutation(tmp_path: Path) -> None:
     """Without a marker or run handles, the path names some other directory."""
     state_dir = tmp_path / "state"
     RunStore(state_dir)
     (state_dir / ".phasesweep-format.json").unlink()
     before = tree_snapshot(state_dir)
 
-    with pytest.raises(ValueError, match="no format marker and no run handles") as wrong:
-        RunStore.open_existing(state_dir)
+    with pytest.raises(ValueError, match="no format marker and no run data") as wrong:
+        RunStore(state_dir, existing=True)
     assert not isinstance(wrong.value, mcp_runs.UnsupportedStateFormatError)
     assert tree_snapshot(state_dir) == before
+
+
+def test_existing_store_refuses_unmarked_log_data_as_the_server_does(tmp_path: Path) -> None:
+    """Run data in ``logs/`` without a marker is unmarked state, not some other directory."""
+    state_dir = tmp_path / "state"
+    store = RunStore(state_dir)
+    private_atomic_write_text(store.log_path("exp-1"), "runner output\n")
+    (state_dir / ".phasesweep-format.json").unlink()
+
+    for open_store in (lambda: RunStore(state_dir), lambda: RunStore(state_dir, existing=True)):
+        with pytest.raises(mcp_runs.UnsupportedStateFormatError, match="has no format marker"):
+            open_store()
 
 
 def _logs_deleted(tmp_path: Path) -> Path:
@@ -656,9 +687,7 @@ def _under_unsearchable_dir(tmp_path: Path) -> Path:
         (_marker_text("not json\n"), "is malformed"),
         (
             _marker_text(
-                json.dumps(
-                    {"schema_version": mcp_runs.MCP_STATE_FORMAT_VERSION, "unexpected": True}
-                )
+                json.dumps({"schema_version": MCP_STATE_FORMAT_VERSION, "unexpected": True})
             ),
             "is malformed",
         ),
@@ -667,17 +696,17 @@ def _under_unsearchable_dir(tmp_path: Path) -> Path:
         (_symlink_to_state_dir, "is a symlink"),
         (
             _marker_text('{"schema_version": 0}\n'),
-            f"declares format 0; this PhaseSweep reads format {mcp_runs.MCP_STATE_FORMAT_VERSION}",
+            f"uses format 0; this PhaseSweep reads format {MCP_STATE_FORMAT_VERSION}",
         ),
         # No marker and no run handles: the path names some other directory,
         # whatever its layout or permissions, and no chmod turns it into state.
         (
             lambda tmp_path: _shared_project_dir(tmp_path, 0o755),
-            "no format marker and no run handles",
+            "no format marker and no run data",
         ),
         (
             lambda tmp_path: _shared_project_dir(tmp_path, 0o700),
-            "no format marker and no run handles",
+            "no format marker and no run data",
         ),
         (_regular_file, "expected directories are missing"),
         # A walk that fails above state_dir never reached a state directory.
@@ -737,13 +766,13 @@ def test_get_rejects_unsafe_run_id(tmp_path: Path, unsafe: str) -> None:
     assert store.get(unsafe) is None
 
 
-def test_list_handles_skips_malformed(tmp_path: Path) -> None:
+def test_launch_inventory_skips_malformed_handles(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "state")
     store.create(make_run_handle(run_id="exp-1"))
     store.create(make_run_handle(run_id="exp-2"))
     # A torn/partial handle file must not crash a read.
     private_atomic_write_text(tmp_path / "state" / "runs" / "broken.json", "{not valid json")
-    assert {h.run_id for h in store.list_handles()} == {"exp-1", "exp-2"}
+    assert {h.run_id for h in store.launch_inventory()[0]} == {"exp-1", "exp-2"}
 
 
 def test_launch_inventory_reports_malformed_and_orphaned_run_authority(tmp_path: Path) -> None:
@@ -762,12 +791,15 @@ def test_launch_inventory_reports_malformed_and_orphaned_run_authority(tmp_path:
 
     assert [handle.run_id for handle in handles] == ["exp-valid"]
     assert unreadable_records == {
-        "run:broken",
-        "run:exp-dangling",
-        "run:exp-directory",
-        "run:exp-heartbeat",
-        "run:exp-orphan",
-        "run:exp-transition",
+        UnreadableRecord(run_id, run_id)
+        for run_id in (
+            "broken",
+            "exp-dangling",
+            "exp-directory",
+            "exp-heartbeat",
+            "exp-orphan",
+            "exp-transition",
+        )
     }
 
 
@@ -783,7 +815,7 @@ def test_dangling_handle_still_reserves_launch_authority(tmp_path: Path) -> None
     handle_path.symlink_to("missing-handle.json")
 
     assert store.get("dangling") is None
-    assert store.launch_inventory() == ([], {"run:dangling"})
+    assert store.launch_inventory() == ([], {UnreadableRecord("dangling", "dangling")})
 
 
 @pytest.mark.parametrize(
@@ -833,14 +865,17 @@ def test_run_state_json_live_symlinks_are_rejected(tmp_path: Path, record_kind: 
 
     if record_kind == "handle":
         assert store.get(handle.run_id) is None
-        assert store.launch_inventory() == ([], {f"run:{handle.run_id}"})
+        assert store.launch_inventory() == (
+            [],
+            {UnreadableRecord(handle.run_id, handle.run_id)},
+        )
     elif record_kind == "status":
         assert store.recorded_terminal_status(handle) is None
         assert store.observe(handle).state == "running"
     elif record_kind == "cleanup_uncertain":
         assert not store.cleanup_uncertain(handle)
     else:
-        assert not store._cleanup_recovered(handle)
+        assert not store.cleanup_recovery(handle)
 
 
 @pytest.mark.parametrize(
@@ -893,7 +928,7 @@ def test_loaded_handle_shape_is_validated(tmp_path: Path, field: str, value: obj
     )
 
     assert store.get("exp-1") is None
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
 
 @pytest.mark.parametrize(
@@ -918,7 +953,7 @@ def test_launching_handle_cannot_have_process_identity(
     )
 
     assert store.get("exp-1") is None
-    assert store.list_handles() == []
+    assert store.launch_inventory()[0] == []
 
 
 def test_latest_run_for_computes_newest_with_stable_tiebreaker(tmp_path: Path) -> None:
@@ -1165,6 +1200,51 @@ def test_dead_runner_without_status_stays_live_until_recovery_evidence(tmp_path:
     assert store.observe(handle).state == "failed"
 
 
+@pytest.mark.parametrize(
+    ("confirmed", "accepted"), [(True, True), (1, False), (1.0, False), (False, False)]
+)
+def test_cleanup_recovery_record_counts_only_a_json_true_confirmation(
+    tmp_path: Path, confirmed: object, accepted: bool
+) -> None:
+    """A recovery record releases a dead run only when ``cleanup_confirmed`` is JSON ``true``."""
+    store = RunStore(tmp_path / "state")
+    handle = make_dead_run_handle(run_id="exp-1")
+    store.create(handle)
+    private_atomic_write_text(
+        store.cleanup_recovery_path("exp-1"),
+        json.dumps(
+            {
+                "run_id": "exp-1",
+                "config_sha256": handle.config_sha256,
+                "cleanup_confirmed": confirmed,
+                "reaped_attempt_ids": [],
+                "reaped_attempt_locations": {},
+            }
+        ),
+    )
+
+    assert (store.cleanup_recovery(handle) is not None) is accepted
+    assert store.observe(handle).state == ("failed" if accepted else "running")
+
+
+@pytest.mark.parametrize("version", [True, float(CLEANUP_UNCERTAINTY_SCHEMA_VERSION)])
+def test_cleanup_marker_refuses_a_schema_version_that_only_equals_the_integer(
+    tmp_path: Path, version: object
+) -> None:
+    """A marker whose ``schema_version`` is ``true`` or a float is not a current marker."""
+    store = RunStore(tmp_path / "state")
+    handle = make_dead_run_handle(run_id="exp-1")
+    store.create(handle)
+    store.mark_cleanup_uncertain(handle)
+    assert store.cleanup_uncertain(handle)
+    marker = store.cleanup_uncertain_path("exp-1")
+    payload = json.loads(marker.read_text())
+    payload["schema_version"] = version
+    private_atomic_write_text(marker, json.dumps(payload))
+
+    assert not store.cleanup_uncertain(handle)
+
+
 def test_clear_cleanup_uncertain_uses_durable_idempotent_unlink(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1173,14 +1253,14 @@ def test_clear_cleanup_uncertain_uses_durable_idempotent_unlink(
     handle = make_dead_run_handle(run_id="exp-1")
     store.mark_cleanup_uncertain(handle)
     marker = store.cleanup_uncertain_path(handle.run_id)
-    real_unlink = mcp_runs._strict_unlink
+    real_unlink = mcp_runs.unlink_durably
     unlinked: list[Path] = []
 
-    def track_unlink(path: Path) -> None:
+    def track_unlink(path: Path, *, require_private_dir: bool) -> None:
         unlinked.append(path)
-        real_unlink(path)
+        real_unlink(path, require_private_dir=require_private_dir)
 
-    monkeypatch.setattr(mcp_runs, "_strict_unlink", track_unlink)
+    monkeypatch.setattr(mcp_runs, "unlink_durably", track_unlink)
 
     store.clear_cleanup_uncertain(handle)
     store.clear_cleanup_uncertain(handle)
@@ -1224,7 +1304,7 @@ def test_dead_runner_state_does_not_wait_for_confirmed_recovery(tmp_path: Path) 
             pytest.param(
                 {
                     **{
-                        "schema_version": mcp_runs.CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
+                        "schema_version": CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
                         "run_id": "exp-1",
                         "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                         "cleanup_confirmed": False,
@@ -1274,6 +1354,35 @@ def test_cleanup_uncertain_marker_shape_is_validated(tmp_path: Path, payload: ob
     assert not store.cleanup_uncertain(handle)
     assert observation.recovery_required
     assert tree_snapshot(tmp_path / "state") == before
+
+
+def test_pending_handle_takes_its_cleanup_markers_identity_even_without_a_pid(
+    tmp_path: Path,
+) -> None:
+    """A launching handle's valid marker supplies the runner identity, whatever it records."""
+    store = RunStore(tmp_path / "state")
+    pending = make_run_handle(run_id="exp-1", config_sha256="a" * 64, launch_state="launching")
+    store.create(pending)
+    earlier_boot = "00000000-0000-4000-8000-000000000001"
+    private_atomic_write_text(
+        store.cleanup_uncertain_path("exp-1"),
+        json.dumps(
+            {
+                "schema_version": CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
+                "run_id": "exp-1",
+                "config_sha256": "a" * 64,
+                "pid": None,
+                "pgid": None,
+                "pid_starttime": None,
+                "boot_id": earlier_boot,
+                "pid_namespace": None,
+                "cleanup_confirmed": False,
+                "failure": None,
+            }
+        ),
+    )
+
+    assert store.cleanup_identity(pending).boot_id == earlier_boot
 
 
 def test_cleanup_uncertain_marker_preserves_spawned_identity_for_pending_handle(
@@ -1356,7 +1465,7 @@ def test_cleanup_marker_cannot_override_live_spawned_identity(tmp_path: Path) ->
         store.cleanup_uncertain_path(handle.run_id),
         json.dumps(
             {
-                "schema_version": mcp_runs.CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
+                "schema_version": CLEANUP_UNCERTAINTY_SCHEMA_VERSION,
                 "run_id": handle.run_id,
                 "config_sha256": handle.config_sha256,
                 "pid": handle.pid,
@@ -1590,7 +1699,7 @@ def test_cleanup_recovery_rejects_records_that_cannot_release_the_reservation(
         ),
     )
 
-    assert not store._cleanup_recovered(handle)
+    assert not store.cleanup_recovery(handle)
     observation = store.observe(handle)
     assert observation.state == "running"
     assert observation.recovery_required

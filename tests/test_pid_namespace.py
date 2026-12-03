@@ -29,6 +29,7 @@ from phasesweep.errors import (
     PhaseSweepError,
     operator_step,
 )
+from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.mcp.audit import AuditLogger
 from phasesweep.mcp.errors import CatalogError, ExperimentBusyError, RunNamespaceMismatchError
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
@@ -37,15 +38,11 @@ from phasesweep.mcp.runs import RunHandle, RunStore
 from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime import process as runtime_process
-from phasesweep.runtime.process import (
-    _trial_process_identity,
-    _write_process_identity,
-    run_supervised,
-)
+from phasesweep.runtime.darwin import ProcessInfo
+from phasesweep.runtime.process import _write_process_identity, run_supervised
 from phasesweep.runtime.reaper import (
     INITIAL_PID_NAMESPACE_LINK,
     PROCESS_IDENTITY_FILE,
-    PROCESS_IDENTITY_SCHEMA_VERSION,
     StaleProcessIdentity,
     cleanup_stale_trial_process,
     foreign_pid_namespace_reason,
@@ -187,10 +184,12 @@ def test_read_pid_namespace_refuses_procfs_of_another_namespace(
 ) -> None:
     """A procfs whose ``self`` is not this PID cannot answer for this namespace's numbers."""
     proc = tmp_path / "proc"
-    _write_process(proc, 1, nspid=None, namespace=None, starttime=100)
     _write_process(proc, os.getpid(), nspid=None, namespace=RECORDED)
     monkeypatch.setattr(reaper, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(reaper, "_PROC", proc)
+    monkeypatch.setattr(
+        reaper, "process_info", lambda pid: ProcessInfo(100, 1, "S") if pid == 1 else None
+    )
 
     (proc / "self").symlink_to(str(os.getpid() + 1))
     assert read_pid_namespace() is None
@@ -209,6 +208,7 @@ def test_read_pid_namespace_needs_its_pid_1_start_time(
     monkeypatch.setattr(reaper, "sys", SimpleNamespace(platform="linux"))
     (proc / "self").symlink_to(str(os.getpid()))
     monkeypatch.setattr(reaper, "_PROC", proc)
+    monkeypatch.setattr(reaper, "process_info", lambda _pid: None)
 
     assert read_pid_namespace() is None
 
@@ -415,19 +415,22 @@ def test_trial_process_identity_records_the_launching_namespace(tmp_path: Path) 
     if namespace is None:
         pytest.skip("/proc is not this process's own procfs")
 
-    identity = _trial_process_identity(
-        attempt_id="ns-attempt",
-        pid=os.getpid(),
-        pgid=os.getpid(),
-        pid_namespace=namespace,
-        guardian_pid=os.getppid(),
-    )
-    _write_process_identity(tmp_path / PROCESS_IDENTITY_FILE, identity)
+    with (tmp_path / "out.log").open("w") as out:
+        result = run_supervised(
+            "true",
+            env={},
+            stdout=out,
+            stderr=out,
+            timeout=None,
+            attempt_dir=tmp_path,
+            attempt_id="ns-attempt",
+        )
 
+    identity = read_stale_process_identity(tmp_path, expected_attempt_id="ns-attempt")
     assert identity.pid_namespace == namespace
-    assert identity.guardian_pid == os.getppid()
+    assert identity.pgid == identity.pid == result.pid
+    assert identity.guardian_pid not in {result.pid, os.getpid()}
     assert json.loads((tmp_path / PROCESS_IDENTITY_FILE).read_text())["pid_namespace"] == namespace
-    assert read_stale_process_identity(tmp_path, expected_attempt_id="ns-attempt") == identity
 
 
 def test_trial_launch_refuses_an_unreadable_pid_namespace_before_anything_exists(
@@ -569,7 +572,7 @@ def test_a_live_guardian_without_its_birth_identity_blocks_group_fallback(
     identity = replace(_identity(pid_namespace=RECORDED), guardian_pid=65, guardian_starttime=None)
     monkeypatch.setattr(reaper, "read_boot_id", lambda: identity.boot_id)
     monkeypatch.setattr(reaper, "read_pid_namespace", lambda: RECORDED)
-    monkeypatch.setattr(reaper, "_process_stat", lambda _: None)
+    monkeypatch.setattr(reaper, "process_info", lambda _: None)
     monkeypatch.setattr(reaper, "is_pid_alive", lambda _: True)
     monkeypatch.setattr(
         reaper,
@@ -578,7 +581,7 @@ def test_a_live_guardian_without_its_birth_identity_blocks_group_fallback(
     )
     monkeypatch.setattr(
         reaper,
-        "_terminate_process_group",
+        "_terminate_process_groups",
         lambda *_args, **_kwargs: pytest.fail("guardian may own more than the trainer group"),
     )
 
@@ -594,9 +597,11 @@ def test_cleanup_stale_trial_process_signals_only_within_the_same_namespace(
     monkeypatch.setattr(reaper, "is_pid_alive", lambda pid: pid == 4242)
     monkeypatch.setattr(reaper, "read_proc_starttime", lambda _: 111)
     monkeypatch.setattr(reaper.os, "getpgid", lambda _: 4242)
-    monkeypatch.setattr(reaper, "_process_group_alive", lambda _: True)
+    monkeypatch.setattr(reaper._supervisor, "group_alive", lambda _: True)
     monkeypatch.setattr(
-        reaper, "_terminate_process_group", lambda pgid, **_: signalled.append(pgid) or True
+        reaper,
+        "_terminate_process_groups",
+        lambda pgids, **_: {pgid: signalled.append(pgid) or True for pgid in pgids},
     )
 
     assert cleanup_stale_trial_process(_identity(pid_namespace=RECORDED)) is True
@@ -1052,7 +1057,7 @@ def test_runner_heartbeat_starts_before_launch_ready_and_refreshes_until_exit(
         store,
         run_id=run_id,
         config_sha256="a" * 64,
-        config_dir=tmp_path,
+        config_path=tmp_path / "exp.yaml",
         started_at=started_at,
         experiment_id="cancel_me",
     )
@@ -1084,7 +1089,7 @@ def test_runner_heartbeat_starts_before_launch_ready_and_refreshes_until_exit(
 
     monkeypatch.setattr(mcp_runner, "_persist_spawned_handle", persist_identity)
     monkeypatch.setattr(mcp_runner, "_complete_launch_handshake", report_ready)
-    monkeypatch.setattr(mcp_runner, "load_experiment_snapshot", await_refresh)
+    monkeypatch.setattr(RunStore, "load_config_snapshot", await_refresh)
     ready_read, ready_write = os.pipe()
     ack_read, ack_write = os.pipe()
     assert os.write(ack_write, b"A") == 1
@@ -1094,14 +1099,7 @@ def test_runner_heartbeat_starts_before_launch_ready_and_refreshes_until_exit(
         with pytest.raises(RuntimeError, match="stop once the heartbeat has refreshed"):
             runner_main(
                 [
-                    *runner_argv(
-                        store,
-                        run_id=run_id,
-                        config=tmp_path / "unread.yaml",
-                        config_sha256="a" * 64,
-                        experiment_id="cancel_me",
-                        started_at=started_at,
-                    ),
+                    *runner_argv(store, run_id),
                     "--launch-ready-fd",
                     str(ready_write),
                     "--launch-ack-fd",
@@ -1245,7 +1243,7 @@ def test_spawn_refuses_unreadable_pid_namespace_before_popen(
     with pytest.raises(RuntimeError, match="PID namespace"):
         app.launch("srv")
 
-    assert [h for h in store.list_handles() if h.launch_state == "spawned"] == []
+    assert [h for h in store.launch_inventory()[0] if h.launch_state == "spawned"] == []
 
 
 def test_runner_receipt_from_another_namespace_is_refused(
@@ -1273,20 +1271,13 @@ def test_runner_refuses_to_persist_a_receipt_without_a_pid_namespace(
         store,
         run_id="srv-no-namespace",
         config_sha256="0" * 64,
-        config_dir=tmp_path,
+        config_path=tmp_path / "exp.yaml",
         started_at=utc_now_iso(),
     )
     monkeypatch.setattr(mcp_runner, "read_pid_namespace", lambda: None)
 
     with pytest.raises(RuntimeError, match="PID namespace"):
-        mcp_runner._persist_spawned_handle(
-            state_dir=registry.state_dir,
-            run_id="srv-no-namespace",
-            experiment_id="srv",
-            config_sha256="0" * 64,
-            started_at=utc_now_iso(),
-            allow_cancel=False,
-        )
+        mcp_runner._persist_spawned_handle(store=store, run_id="srv-no-namespace")
 
     pending = store.get("srv-no-namespace")
     assert pending is not None

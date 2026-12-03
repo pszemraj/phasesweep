@@ -1,10 +1,4 @@
-"""FastMCP adapter: the only module that imports the MCP SDK.
-
-PhaseSweepMCP (in :mod:`phasesweep.mcp.tools`) holds all logic and is SDK-free.
-build_server wraps each method as a FastMCP tool and adds get_guide; _safe_tool
-guarantees tool errors are redacted. serve() loads the catalog, builds the
-store, and serves over stdio; call() runs one tool through the same server.
-"""
+"""FastMCP adapter over :class:`phasesweep.mcp.tools.PhaseSweepMCP`: the only module that imports the MCP SDK."""
 
 from __future__ import annotations
 
@@ -17,28 +11,28 @@ import json
 import logging
 import sys
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Annotated, Any, Literal, NoReturn, TypeVar
+from typing import Annotated, Literal, ParamSpec
 
 from pydantic import BaseModel, ConfigDict, Field
 
 if typing.TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
-    from mcp.types import ToolAnnotations
 
-from phasesweep import __version__
+from phasesweep._metadata import __version__
 from phasesweep.config.common import SAFE_NAME_PATTERN
 from phasesweep.engine.artifacts import LOG_FORMAT
 from phasesweep.engine.read import CostAdvisoryStatus, EdgeAdvisoryStatus
 from phasesweep.engine.read import ResultContext as ResultContextLiteral
 from phasesweep.engine.state import TrialStateName, WinnerSourceKind
+from phasesweep.errors import with_fix
 from phasesweep.mcp import MCP_EXTRA_INSTALL_COMMAND, agent_prompt_text
 from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger, AuditTransport
 from phasesweep.mcp.errors import CatalogError, McpToolError
+from phasesweep.mcp.failures import FailurePayload
 from phasesweep.mcp.redaction import ResultSource
 from phasesweep.mcp.registry import Registry
-from phasesweep.mcp.runner import FailurePayload
 from phasesweep.mcp.runs import RunState, RunStore
 from phasesweep.mcp.snapshots import (
     ConfoundSummary,
@@ -64,7 +58,6 @@ from phasesweep.mcp.tools import (
     AWAIT_MAX_TIMEOUT_SECONDS,
     AWAIT_MIN_TIMEOUT_SECONDS,
     DEFAULT_LIST_LIMIT,
-    MAX_LIST_LIMIT,
     PhaseSweepMCP,
 )
 from phasesweep.runtime.json import JsonObject, json_object
@@ -85,73 +78,6 @@ SERVER_INSTRUCTIONS = (
     f"Call {TOOL_GET_GUIDE} before any other PhaseSweep tool."
 )
 
-DESCRIPTION_GET_GUIDE = (
-    "Return the PhaseSweep guide: who owns the catalog and configs, the call loop, when to stop, "
-    "what to report with a winner, and where per-trial data lives. Call it once, before any "
-    "other PhaseSweep tool."
-)
-DESCRIPTION_LIST_EXPERIMENTS = (
-    "List the operator-approved experiments and their permitted actions. Call it after get_guide "
-    "to discover experiments; follow next_cursor until null, then call inspect_experiment. "
-    "Read-only: use only ids returned by this catalog."
-)
-DESCRIPTION_EXPLAIN_CONFIG = (
-    "Explain the experiment configuration schema: the type, default and rules of one config key "
-    "and every key below it, with the section rules and shared-block descriptions that govern "
-    "them, or the top-level keys and the general notes on the config file, paths, YAML "
-    "typing and the study fingerprint when key is omitted. Call only when the user "
-    "asks for config-authoring help, narrowing with a key such as phases[].sampler; when "
-    "found=false, retry with one of closest. Read-only: it describes the schema, not any "
-    "catalog experiment, and needs no experiment id."
-)
-DESCRIPTION_INSPECT_EXPERIMENT = (
-    "Inspect one approved experiment's metric, permissions, phases, trial targets, samplers, "
-    "inheritance, and search-space keys. Call after list_experiments, before launch_run or "
-    "advising on the experiment. Read-only: the server rereads an edited catalog or config "
-    "before each call, so this describes what launch_run would start now."
-)
-DESCRIPTION_GET_LATEST_RUN = (
-    "Return the most recently launched run for one experiment. Call only to recover a lost "
-    "run_id; then use run.run_id with await_run, get_run_status, or get_run_results. "
-    "Read-only: when found is false, stop; it never authorizes launching a replacement."
-)
-DESCRIPTION_LAUNCH_RUN = (
-    "Launch one approved experiment as a detached run and return its run_id. Call only after "
-    "inspection and explicit user authorization for that experiment, and keep the returned "
-    "run_id for every later call. Never launch a replacement run on your own. "
-    "Never retry permission refusals. Retry a config-changed refusal once; report an "
-    "invalid-catalog or changed-state_dir refusal to the operator and wait for the fix. For "
-    "capacity refusals, await healthy named blockers; report blockers requiring recovery to the "
-    "operator before retrying."
-)
-DESCRIPTION_GET_RUN_STATUS = (
-    "Read process state and per-phase progress for exactly one run_id. Use as a single status "
-    "check when await_run is unsuitable, never in a polling loop. State is run.state; stop if "
-    "run.recovery_required is true. Read-only: reuse the run_id returned by launch_run or "
-    "get_latest_run."
-)
-DESCRIPTION_GET_RUN_RESULTS = (
-    "Return terminal per-phase winners, completeness, metrics, gates, and "
-    "policy-filtered sampled parameters. Call after a run becomes terminal; this ends the normal "
-    "workflow. Say when a winner comes from an earlier generation (winner_generation "
-    "prior_generation), when its labels are historical (published_config_matches_current "
-    "false), and that a confound check reading n/a was not run. Read-only."
-)
-DESCRIPTION_CANCEL_RUN = (
-    "Request bounded cancellation of one launched run. Call only when the user explicitly asks; "
-    "next read get_run_results if cancellation finishes cleanly. Never cancel automatically, and "
-    "stop for operator recovery when recovery_required is true."
-)
-DESCRIPTION_AWAIT_RUN = (
-    "Wait up to timeout_seconds for a launched run to change, become terminal, or require "
-    "recovery. Call after launch_run and repeat with the same run_id while run.state is "
-    "running, including after reason phase_completed and after a client disconnect; omit "
-    f"timeout_seconds for a client-safe {AWAIT_DEFAULT_TIMEOUT_SECONDS}-second wait, and request "
-    "longer waits only when the client permits them. Stop immediately if run.recovery_required is true. When "
-    "run.runner_observable is false, monitor durable progress and notify the operator if it "
-    "stops. Call get_run_results when terminal. Read-only."
-)
-
 ExperimentId = Annotated[
     str,
     Field(
@@ -161,7 +87,10 @@ ExperimentId = Annotated[
 ]
 RunId = Annotated[
     str,
-    Field(description=f"MCP run id returned by {TOOL_LAUNCH_RUN}.", pattern=SAFE_NAME_JSON_PATTERN),
+    Field(
+        description=f"MCP run id returned by {TOOL_LAUNCH_RUN} or {TOOL_GET_LATEST_RUN}.",
+        pattern=SAFE_NAME_JSON_PATTERN,
+    ),
 ]
 PhaseName = Annotated[
     str,
@@ -208,6 +137,41 @@ PublishedConfigMatchesCurrent = Annotated[
         )
     ),
 ]
+ResultSourceField = Annotated[
+    ResultSource,
+    Field(
+        description=(
+            "Where these facts came from: current_shared_study is the live shared study while "
+            "the run runs; frozen_run_snapshot is the run's immutable terminal snapshot; "
+            "terminal_snapshot_unavailable is a placeholder whose counts and winners are unknown."
+        )
+    ),
+]
+RepresentedGenerationId = Annotated[
+    str | None,
+    Field(
+        description=(
+            "Generation supplying this payload's winners and summary: the queried run's own "
+            "generation, named by its run ID, or the published generation a run that launched "
+            "nothing replayed. Null for a run refused before it wrote a generation, and for an "
+            "unavailable placeholder."
+        )
+    ),
+]
+RunWroteGeneration = Annotated[
+    bool | None,
+    Field(
+        description=(
+            "Whether the queried run has written its own generation, which it does when it "
+            "launches a trial or publishes. False for a run that replayed the published winners "
+            "or was refused before its first trial; null for an unavailable placeholder."
+        )
+    ),
+]
+_FAILURE_DESCRIPTION = (
+    "What failed, who acts on it and the next step; null when nothing needs action."
+)
+Failure = Annotated[FailurePayload | None, Field(description=_FAILURE_DESCRIPTION)]
 MaybePhaseName = Annotated[
     str | None,
     Field(
@@ -221,9 +185,9 @@ MaybePhaseName = Annotated[
 ListLimit = Annotated[
     int,
     Field(
-        description="Maximum catalog entries to return. Use the next_cursor value to fetch more.",
+        description="Maximum catalog entries to return.",
         ge=1,
-        le=MAX_LIST_LIMIT,
+        le=100,
     ),
 ]
 MaybeCursor = Annotated[
@@ -245,11 +209,7 @@ ConfigKey = Annotated[
 AwaitTimeoutSeconds = Annotated[
     int,
     Field(
-        description=(
-            "Seconds to block waiting for the run to change before returning its current status. "
-            f"At most {AWAIT_MAX_TIMEOUT_SECONDS}; to keep waiting longer, call await_run again "
-            "with the same run_id."
-        ),
+        description="Seconds to wait for the run to change before returning its current status.",
         ge=AWAIT_MIN_TIMEOUT_SECONDS,
         le=AWAIT_MAX_TIMEOUT_SECONDS,
     ),
@@ -414,13 +374,7 @@ class RunPayload(_ToolPayload):
             "cancellation are unavailable."
         )
     )
-    failure: FailurePayload | None = Field(
-        default=None,
-        description=(
-            "Safe actionable failure category and next action; null when no actionable "
-            "failure is attached."
-        ),
-    )
+    failure: Failure = None
 
 
 class GetLatestRunResult(_ToolPayload):
@@ -545,12 +499,7 @@ class GetRunStatusResult(_ToolPayload):
 
     experiment_id: ExperimentId
     catalog_status: CatalogStatusPayload
-    result_source: ResultSource = Field(
-        description=(
-            "Result source: mutable shared study, immutable terminal snapshot, or unavailable "
-            "terminal-snapshot placeholder with untrusted counts."
-        )
-    )
+    result_source: ResultSourceField
     current_generation_id: str | None = Field(
         description=(
             "Current pointer at the live read or frozen snapshot capture, according to "
@@ -563,27 +512,14 @@ class GetRunStatusResult(_ToolPayload):
             "according to result_source; null before the first success."
         )
     )
-    represented_generation_id: str | None = Field(
-        description=(
-            "Generation supplying this payload's winners and summary: the queried run's own "
-            "generation, named by its run ID, or the published generation a run that launched "
-            "nothing replayed. Null for a run refused before it wrote a generation, and for an "
-            "unavailable placeholder."
-        )
-    )
+    represented_generation_id: RepresentedGenerationId
     is_published: bool = Field(
         description=(
             "True iff the non-null represented_generation_id equals published_generation_id; "
             "a run can still expose its own winners when this is false."
         )
     )
-    run_wrote_generation: bool | None = Field(
-        description=(
-            "Whether the queried run has written its own generation, which it does when it "
-            "launches a trial or publishes. False for a run that replayed the published "
-            "winners or was refused before its first trial; null for an unavailable placeholder."
-        )
-    )
+    run_wrote_generation: RunWroteGeneration
     publication_integrity: PublicationIntegrity
     result_context: ResultContext
     published_config_matches_current: PublishedConfigMatchesCurrent
@@ -659,7 +595,7 @@ class WinnerPhasePayload(_ToolPayload):
             "over every member of the winning group, not any single trial's value."
         )
     )
-    params: dict[str, Any] = Field(
+    params: dict[str, object] = Field(
         description=(
             "Sampled winning hyperparameters only; fixed/inherited overrides are omitted. "
             "Values may be redacted by catalog visible_params policy."
@@ -724,36 +660,17 @@ class WinnerPhasePayload(_ToolPayload):
 class GetRunResultsResult(_ToolPayload):
     """Structured output for get_run_results.
 
-    Every result-scoped field describes the represented generation under the
-    config that produced it: ``metric``, ``declared_phase_count``,
-    ``missing_phases``, and ``all_phases_have_winners`` are measured against
-    the historical phase plan, not the current one. ``result_context`` and
-    ``published_config_matches_current`` disclose which config that was.
+    metric, declared_phase_count, missing_phases and all_phases_have_winners follow the
+    phase plan of the config that produced the result, which result_context and
+    published_config_matches_current identify.
     """
 
     experiment_id: ExperimentId
     catalog_status: CatalogStatusPayload
     run_id: RunId
-    result_source: ResultSource = Field(
-        description=(
-            "Where the result facts came from: the mutable shared study for a live/current "
-            "read, an immutable terminal run snapshot, or an unavailable terminal-snapshot "
-            "placeholder whose counts are explicitly untrusted."
-        )
-    )
-    represented_generation_id: str | None = Field(
-        description=(
-            "Generation whose winners and completeness this payload represents. This is the "
-            "in-flight run generation during a live run; null when there is no represented "
-            "generation."
-        )
-    )
-    run_wrote_generation: bool | None = Field(
-        description=(
-            "Whether this run wrote its own generation. When false, the run launched no trials "
-            "and its winners are an earlier generation's; null for an unavailable placeholder."
-        )
-    )
+    result_source: ResultSourceField
+    represented_generation_id: RepresentedGenerationId
+    run_wrote_generation: RunWroteGeneration
     publication_integrity: PublicationIntegrity
     result_context: ResultContext
     published_config_matches_current: PublishedConfigMatchesCurrent
@@ -767,7 +684,7 @@ class GetRunResultsResult(_ToolPayload):
     )
     all_phases_have_winners: bool
     phases: list[WinnerPhasePayload]
-    failure: FailurePayload | None = None
+    failure: Failure = None
 
 
 class LaunchRunResult(_ToolPayload):
@@ -792,398 +709,334 @@ class CancelRunResult(_ToolPayload):
     recovery_required: bool = Field(
         description="Whether successful cancellation still needs operator result repair."
     )
-    failure: FailurePayload | None = Field(
+    failure: Failure = Field(
         default=None,
-        description="The operator's recovery step when recovery_required is true; otherwise null.",
+        description=f"{_FAILURE_DESCRIPTION} Set only when recovery_required is true.",
     )
 
 
-F = TypeVar("F", bound=Callable[..., Any])
+P = ParamSpec("P")
 
 
-def _raise_safe_tool_error(tool_name: str, exc: Exception) -> NoReturn:
-    """Translate one implementation exception into an agent-safe tool error.
+def _safe_tool(
+    fn: Callable[P, object], name: str
+) -> Callable[P, Coroutine[object, object, object]]:
+    """Wrap a sync or async tool so that every failure it raises is a redacted ``ValueError``.
 
-    :param str tool_name: Tool function used in the generic error message.
-    :param Exception exc: Exception raised by the implementation.
-    :raises ValueError: Always, with either a domain message or generic text.
+    :param Callable[P, object] fn: Tool implementation.
+    :param str name: Tool name the generic error names.
+    :return Callable[P, Coroutine[object, object, object]]: Async tool with ``fn``'s signature.
     """
-    if isinstance(exc, McpToolError):
-        # Immediate invocation failures use MCP's isError text channel. Durable
-        # run failures are separate successful status reads with FailurePayload;
-        # FastMCP 1.27 does not attach structured content to raised tool errors.
-        raise ValueError(str(exc)) from None
-    log.exception("unhandled error in tool %s", tool_name, exc_info=exc)
-    raise ValueError(
-        f"internal server error in {tool_name}; report it to the operator "
-        "and do not retry immediately"
-    ) from None
-
-
-def _safe_tool(fn: F) -> F:
-    """Wrap tools with redacted ``ValueError`` failures while preserving their signatures.
-
-    Known tool failures retain their safe messages. Unexpected exceptions are logged and
-    replaced with a generic error; FastMCP returns either as ``isError`` text.
-
-    :param F fn: Tool implementation to wrap.
-    :return F: Wrapped function that raises only safe tool errors.
-    """
-    if inspect.iscoroutinefunction(fn):
-
-        @functools.wraps(fn)
-        async def async_wrapper(*args: object, **kwargs: object) -> object:
-            """Invoke an async tool and redact any exception.
-
-            :param object args: Positional arguments passed through to the wrapped tool.
-            :param object kwargs: Keyword arguments passed through to the wrapped tool.
-            :return object: Awaited tool result.
-            """
-            try:
-                return await fn(*args, **kwargs)
-            except Exception as exc:
-                _raise_safe_tool_error(fn.__name__, exc)
-
-        return async_wrapper  # type: ignore[return-value]
 
     @functools.wraps(fn)
-    def sync_wrapper(*args: object, **kwargs: object) -> object:
-        """Invoke a synchronous tool and redact any exception.
+    async def safe(*args: P.args, **kwargs: P.kwargs) -> object:
+        """Run the tool and redact any exception.
 
-        :param object args: Positional arguments passed through to the wrapped tool.
-        :param object kwargs: Keyword arguments passed through to the wrapped tool.
-        :return object: Wrapped tool result.
+        :param P.args args: Positional tool arguments.
+        :param P.kwargs kwargs: Keyword tool arguments.
+        :raises ValueError: The tool failed, with its own message or a generic one.
+        :return object: The tool result.
         """
         try:
-            return fn(*args, **kwargs)
+            result = fn(*args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
+        except McpToolError as exc:
+            # FastMCP returns the text as an isError result; it attaches no structured content.
+            raise ValueError(str(exc)) from None
         except Exception as exc:
-            _raise_safe_tool_error(fn.__name__, exc)
+            log.exception("unhandled error in tool %s", name, exc_info=exc)
+            raise ValueError(
+                f"internal server error in {name}; report it to the operator "
+                "and do not retry immediately"
+            ) from None
 
-    return sync_wrapper  # type: ignore[return-value]
-
-
-def _tool_annotations(
-    title: str,
-    *,
-    read_only: bool = True,
-    destructive: bool = False,
-    idempotent: bool = True,
-    open_world: bool = False,
-) -> ToolAnnotations:
-    """Return MCP annotations for one tool's side-effect contract.
-
-    :param str title: Human-readable tool title.
-    :param bool read_only: Whether the tool leaves server state unchanged.
-    :param bool destructive: Whether the tool can perform destructive side effects.
-    :param bool idempotent: Whether repeated calls have the same side effects.
-    :param bool open_world: Whether the tool interacts beyond the local server boundary.
-    :return ToolAnnotations: MCP tool annotations.
-    """
-    from mcp.types import ToolAnnotations
-
-    return ToolAnnotations(
-        title=title,
-        readOnlyHint=read_only,
-        destructiveHint=destructive,
-        idempotentHint=idempotent,
-        openWorldHint=open_world,
-    )
-
-
-def _strict_tool_inputs(mcp: Any) -> None:
-    """Make FastMCP's generated argument models reject undeclared keys.
-
-    Uses pinned SDK metadata; startup verification rejects incompatible schemas.
-    """
-    for tool in mcp._tool_manager.list_tools():
-        arg_model = tool.fn_metadata.arg_model
-        arg_model.model_config["extra"] = "forbid"
-        arg_model.model_rebuild(force=True)
-        tool.parameters = arg_model.model_json_schema(by_alias=True)
-
-    _verify_strict_tool_inputs(mcp)
-
-
-def _verify_strict_tool_inputs(mcp: Any) -> None:
-    """Fail startup if FastMCP internals did not keep the strict schemas.
-
-    :param Any mcp: Configured FastMCP server whose registered tools are inspected.
-    :raises RuntimeError: If any tool still accepts undeclared input keys or a
-        required run-scoped read tool is unregistered.
-    """
-    for tool in mcp._tool_manager.list_tools():
-        if tool.parameters.get("additionalProperties") is not False:
-            raise RuntimeError(f"MCP tool {tool.name!r} accepts undeclared input keys")
-    for tool_name in (TOOL_GET_RUN_STATUS, TOOL_GET_RUN_RESULTS):
-        tool = mcp._tool_manager.get_tool(tool_name)
-        if tool is None:
-            raise RuntimeError(f"MCP tool {tool_name!r} was not registered")
-        if tool.parameters.get("required") != ["run_id"]:
-            raise RuntimeError(f"MCP tool {tool_name!r} must require run_id")
+    # FastMCP titles a tool's input schema after the function name, so it must be the tool's.
+    safe.__name__ = safe.__qualname__ = name
+    return safe
 
 
 def build_server(app: PhaseSweepMCP) -> FastMCP:
-    """Construct the FastMCP server.
-
-    The SDK is imported lazily so non-server code paths do not
-    require the ``mcp`` package.
+    """Construct the FastMCP server; the SDK is imported here so other code runs without it.
 
     :param PhaseSweepMCP app: SDK-free tool implementation to expose.
     :return FastMCP: Configured FastMCP server.
     """
     from mcp.server.fastmcp import FastMCP
+    from mcp.types import ToolAnnotations
 
     mcp = FastMCP("phasesweep", instructions=SERVER_INSTRUCTIONS)
     mcp._mcp_server.version = __version__
 
-    def get_guide() -> str:
-        """Return the packaged agent guide.
+    def tool(
+        name: str,
+        title: str,
+        description: str,
+        *,
+        read_only: bool = True,
+        idempotent: bool = True,
+        open_world: bool = False,
+        structured_output: bool = True,
+    ) -> Callable[[Callable[..., object]], Callable[..., object]]:
+        """Return a decorator that registers a function as a redacted tool.
 
-        :return str: The guide text.
+        :param str name: Tool name.
+        :param str title: Human-readable title.
+        :param str description: The description the model reads.
+        :param bool read_only: Whether the tool leaves state unchanged; one that does not is
+            destructive.
+        :param bool idempotent: Whether repeating a call has no further effect.
+        :param bool open_world: Whether the tool's effects reach beyond this server.
+        :param bool structured_output: Whether the tool returns a described object, not text.
+        :return Callable[[Callable[..., object]], Callable[..., object]]: The decorator.
         """
-        return agent_prompt_text()
+        register = mcp.tool(
+            name=name,
+            description=description,
+            annotations=ToolAnnotations(
+                title=title,
+                readOnlyHint=read_only,
+                destructiveHint=not read_only,
+                idempotentHint=idempotent,
+                openWorldHint=open_world,
+            ),
+            structured_output=structured_output,
+        )
+        return lambda fn: register(_safe_tool(fn, name))
 
     # The guide is prose for a model to read, so it is the one tool served as plain text:
     # clients hand a structured result to the model as JSON, which escapes every newline.
-    mcp.tool(
-        name=TOOL_GET_GUIDE,
-        description=DESCRIPTION_GET_GUIDE,
-        annotations=_tool_annotations("Get Guide"),
+    guide = tool(
+        TOOL_GET_GUIDE,
+        "Get Guide",
+        "Return the PhaseSweep guide: who owns the catalog and configs, the call loop, when to "
+        "stop, what to report with a winner, and where per-trial data lives. Call it once, "
+        "before any other PhaseSweep tool.",
         structured_output=False,
-    )(_safe_tool(get_guide))
+    )(agent_prompt_text)
+    mcp.prompt(
+        name=PROMPT_RUN_AND_MONITOR,
+        title="Run and Monitor Sweep",
+        description="Safe workflow for launching, monitoring, and summarizing a phasesweep run.",
+    )(guide)
 
+    @tool(
+        TOOL_LIST_EXPERIMENTS,
+        "List Experiments",
+        "List the operator-approved experiments and their permitted actions. Call it after "
+        "get_guide to discover experiments; follow next_cursor until null, then call "
+        "inspect_experiment. Read-only: use only ids returned by this catalog.",
+    )
     async def list_experiments(
-        limit: ListLimit = DEFAULT_LIST_LIMIT,
-        cursor: MaybeCursor = None,
+        limit: ListLimit = DEFAULT_LIST_LIMIT, cursor: MaybeCursor = None
     ) -> ListExperimentsResult:
-        """Validate the paginated catalog result.
-
-        The call may reread an edited catalog, so it runs off the event-loop thread.
+        """List one catalog page; it may reread an edited catalog, so it runs on a worker thread.
 
         :param ListLimit limit: Maximum catalog entries to return.
-        :param MaybeCursor cursor: Optional pagination cursor from a prior result.
-        :return ListExperimentsResult: Structured catalog listing.
+        :param MaybeCursor cursor: Pagination cursor from a prior result.
+        :return ListExperimentsResult: The catalog page.
         """
         return ListExperimentsResult.model_validate(
             await asyncio.to_thread(app.list_experiments, limit=limit, cursor=cursor)
         )
 
+    @tool(
+        TOOL_EXPLAIN_CONFIG,
+        "Explain Config",
+        "Explain the experiment configuration schema: the type, default and rules of one config "
+        "key and every key below it, with the section rules and shared-block descriptions that "
+        "govern them, or the top-level keys and the general notes on the config file, paths, "
+        "YAML typing and the study fingerprint when key is omitted. Call only when the user "
+        "asks for config-authoring help, narrowing with a key such as phases[].sampler; when "
+        "found=false, retry with one of closest. Read-only: it describes the schema, not any "
+        "catalog experiment, and needs no experiment id.",
+    )
     def explain_config(key: ConfigKey = None) -> ExplainConfigResult:
-        """Validate the configuration-reference result.
+        """Describe one config key, or the top-level keys.
 
+        :param ConfigKey key: Config key to explain.
         :return ExplainConfigResult: Matching reference entries, or the closest documented keys.
         """
         return ExplainConfigResult.model_validate(app.explain_config(key))
 
+    @tool(
+        TOOL_INSPECT_EXPERIMENT,
+        "Inspect Experiment",
+        "Inspect one approved experiment's metric, permissions, phases, trial targets, "
+        "samplers, inheritance, and search-space keys. Call after list_experiments, before "
+        "launch_run or advising on the experiment. Read-only: the server rereads an edited "
+        "catalog or config before each call, so this describes what launch_run would start now.",
+    )
     async def inspect_experiment(experiment_id: ExperimentId) -> InspectExperimentResult:
-        """Validate the experiment inspection result.
+        """Inspect one experiment.
 
-        :return InspectExperimentResult: Structured inspection payload.
+        :param ExperimentId experiment_id: Catalog experiment id.
+        :return InspectExperimentResult: The experiment's phase structure.
         """
         return InspectExperimentResult.model_validate(
             await asyncio.to_thread(app.validate, experiment_id)
         )
 
+    @tool(
+        TOOL_GET_LATEST_RUN,
+        "Get Latest Run",
+        "Return the most recently launched run for one experiment. Call only to recover a lost "
+        "run_id; then use run.run_id with await_run, get_run_status, or get_run_results. "
+        "Read-only: when found is false, stop; it never authorizes launching a replacement.",
+    )
     async def get_latest_run(experiment_id: ExperimentId) -> GetLatestRunResult:
-        """Validate the latest-run result.
+        """Return an experiment's newest run.
 
-        :return GetLatestRunResult: One computed run handle or ``found=false``.
+        :param ExperimentId experiment_id: Catalog experiment id.
+        :return GetLatestRunResult: The run, or ``found=false``.
         """
         return GetLatestRunResult.model_validate(
             await asyncio.to_thread(app.latest_run, experiment_id)
         )
 
+    @tool(
+        TOOL_GET_RUN_STATUS,
+        "Get Run Status",
+        "Read process state and per-phase progress for exactly one run_id. Use as a single "
+        "status check when await_run is unsuitable, never in a polling loop. State is "
+        "run.state; stop if run.recovery_required is true. Read-only.",
+    )
     async def get_run_status(run_id: RunId) -> GetRunStatusResult:
-        """Validate the run-status result.
+        """Read one run's status.
 
-        :return GetRunStatusResult: Structured status payload.
+        :param RunId run_id: Run id.
+        :return GetRunStatusResult: The run's status.
         """
         return GetRunStatusResult.model_validate(await asyncio.to_thread(app.status, run_id))
 
+    @tool(
+        TOOL_AWAIT_RUN,
+        "Await Run",
+        "Wait up to timeout_seconds for a launched run to change, become terminal, or require "
+        "recovery. Call after launch_run and repeat with the same run_id while run.state is "
+        "running, including after reason phase_completed and after a client disconnect; omit "
+        f"timeout_seconds for a client-safe {AWAIT_DEFAULT_TIMEOUT_SECONDS}-second wait, and "
+        "request longer waits only when the client permits them. Stop immediately if "
+        "run.recovery_required is true. When run.runner_observable is false, monitor durable "
+        "progress and notify the operator if it stops. Call get_run_results when terminal. "
+        "Read-only.",
+    )
     async def await_run(
-        run_id: RunId,
-        timeout_seconds: AwaitTimeoutSeconds = AWAIT_DEFAULT_TIMEOUT_SECONDS,
+        run_id: RunId, timeout_seconds: AwaitTimeoutSeconds = AWAIT_DEFAULT_TIMEOUT_SECONDS
     ) -> AwaitRunResult:
-        """Wait for a run update and validate the result.
+        """Wait for one run to change.
 
-        :param RunId run_id: Detached run id to wait on.
-        :param AwaitTimeoutSeconds timeout_seconds: Seconds to wait before returning current
-            status.
-        :return AwaitRunResult: Structured status payload plus changed and reason.
+        :param RunId run_id: Run id.
+        :param AwaitTimeoutSeconds timeout_seconds: Longest wait.
+        :return AwaitRunResult: The run's status, whether it changed, and why the wait ended.
         """
-        result = AwaitRunResult.model_validate(
+        return AwaitRunResult.model_validate(
             await app.await_run(run_id, timeout_seconds=timeout_seconds)
         )
-        return result
 
+    @tool(
+        TOOL_GET_RUN_RESULTS,
+        "Get Run Results",
+        "Return terminal per-phase winners, completeness, metrics, gates, and policy-filtered "
+        "sampled parameters. Call after a run becomes terminal; this ends the normal workflow. "
+        "Say when a winner comes from an earlier generation (winner_generation "
+        "prior_generation), when its labels are historical (published_config_matches_current "
+        "false), and that a confound check reading n/a was not run. Read-only.",
+    )
     async def get_run_results(run_id: RunId) -> GetRunResultsResult:
-        """Validate the run-results payload.
+        """Read one run's winners.
 
-        :return GetRunResultsResult: Structured results payload.
+        :param RunId run_id: Run id.
+        :return GetRunResultsResult: The run's winners.
         """
         return GetRunResultsResult.model_validate(await asyncio.to_thread(app.winners, run_id))
 
+    @tool(
+        TOOL_LAUNCH_RUN,
+        "Launch Run",
+        "Launch one approved experiment as a detached run and return its run_id. Call only "
+        "after inspection and explicit user authorization for that experiment, and keep the "
+        "returned run_id for every later call. Never launch a replacement run on your own. "
+        "Never retry permission refusals. Retry a config-changed refusal once; report an "
+        "invalid-catalog or changed-state_dir refusal to the operator and wait for the fix. "
+        "For capacity refusals, await healthy named blockers; report blockers requiring "
+        "recovery to the operator before retrying.",
+        read_only=False,
+        idempotent=False,
+        open_world=True,
+    )
     async def launch_run(
-        experiment_id: ExperimentId,
-        from_phase: MaybePhaseName = None,
+        experiment_id: ExperimentId, from_phase: MaybePhaseName = None
     ) -> LaunchRunResult:
-        """Launch a detached run and validate the result.
+        """Launch one experiment as a detached run.
 
-        :param ExperimentId experiment_id: Catalog experiment id to launch.
-        :param MaybePhaseName from_phase: Optional phase to resume from.
-        :return LaunchRunResult: Structured launch result.
+        :param ExperimentId experiment_id: Catalog experiment id.
+        :param MaybePhaseName from_phase: Phase to resume from.
+        :return LaunchRunResult: The new run.
         """
         return LaunchRunResult.model_validate(
             await asyncio.to_thread(app.launch, experiment_id, from_phase=from_phase)
         )
 
+    @tool(
+        TOOL_CANCEL_RUN,
+        "Cancel Run",
+        "Request bounded cancellation of one launched run. Call only when the user explicitly "
+        "asks; next read get_run_results if cancellation finishes cleanly. Never cancel "
+        "automatically, and stop for operator recovery when recovery_required is true.",
+        read_only=False,
+    )
     async def cancel_run(run_id: RunId) -> CancelRunResult:
-        """Cancel a run and validate the result.
+        """Cancel one run on a worker thread, since it can wait out the runner's stop grace.
 
-        :return CancelRunResult: Structured cancellation result.
+        :param RunId run_id: Run id.
+        :return CancelRunResult: The run's state after cancellation.
         """
-        # MCP 1.27 invokes synchronous tool functions on the event-loop
-        # thread. Cancellation may spend its whole RUNNER_STOP_GRACE_SECONDS waiting
-        # for a process group, so isolate it from concurrent await/status calls.
         return CancelRunResult.model_validate(await asyncio.to_thread(app.cancel, run_id))
 
-    registrations: tuple[tuple[Callable[..., object], str, str, ToolAnnotations], ...] = (
-        (
-            list_experiments,
-            TOOL_LIST_EXPERIMENTS,
-            DESCRIPTION_LIST_EXPERIMENTS,
-            _tool_annotations("List Experiments"),
-        ),
-        (
-            explain_config,
-            TOOL_EXPLAIN_CONFIG,
-            DESCRIPTION_EXPLAIN_CONFIG,
-            _tool_annotations("Explain Config"),
-        ),
-        (
-            inspect_experiment,
-            TOOL_INSPECT_EXPERIMENT,
-            DESCRIPTION_INSPECT_EXPERIMENT,
-            _tool_annotations("Inspect Experiment"),
-        ),
-        (
-            get_latest_run,
-            TOOL_GET_LATEST_RUN,
-            DESCRIPTION_GET_LATEST_RUN,
-            _tool_annotations("Get Latest Run"),
-        ),
-        (
-            get_run_status,
-            TOOL_GET_RUN_STATUS,
-            DESCRIPTION_GET_RUN_STATUS,
-            _tool_annotations("Get Run Status"),
-        ),
-        (await_run, TOOL_AWAIT_RUN, DESCRIPTION_AWAIT_RUN, _tool_annotations("Await Run")),
-        (
-            get_run_results,
-            TOOL_GET_RUN_RESULTS,
-            DESCRIPTION_GET_RUN_RESULTS,
-            _tool_annotations("Get Run Results"),
-        ),
-        (
-            launch_run,
-            TOOL_LAUNCH_RUN,
-            DESCRIPTION_LAUNCH_RUN,
-            _tool_annotations(
-                "Launch Run", read_only=False, destructive=True, idempotent=False, open_world=True
-            ),
-        ),
-        (
-            cancel_run,
-            TOOL_CANCEL_RUN,
-            DESCRIPTION_CANCEL_RUN,
-            _tool_annotations("Cancel Run", read_only=False, destructive=True),
-        ),
-    )
-    for adapter, name, description, tool_annotations in registrations:
-        mcp.tool(
-            name=name,
-            description=description,
-            annotations=tool_annotations,
-            structured_output=True,
-        )(_safe_tool(adapter))
-
-    @mcp.resource(
-        CATALOG_RESOURCE_URI,
-        name="phasesweep_catalog",
-        title="PhaseSweep Catalog",
-        description="Read-only first page of the human-curated experiment catalog.",
-        mime_type="application/json",
-    )
-    @_safe_tool
     async def catalog_resource() -> str:
-        """Return the first catalog page for clients that attach MCP resources.
+        """Return the first catalog page as compact JSON.
 
-        :return str: Compact JSON catalog page.
+        :return str: The catalog page.
         """
         result = ListExperimentsResult.model_validate(
             await asyncio.to_thread(app.list_experiments, limit=DEFAULT_LIST_LIMIT, cursor=None)
         )
         return result.model_dump_json(exclude_none=True)
 
-    @mcp.prompt(
-        name=PROMPT_RUN_AND_MONITOR,
-        title="Run and Monitor Sweep",
-        description="Safe workflow for launching, monitoring, and summarizing a phasesweep run.",
-    )
-    def run_and_monitor_prompt() -> str:
-        """Return the packaged agent guide.
+    mcp.resource(
+        CATALOG_RESOURCE_URI,
+        name="phasesweep_catalog",
+        title="PhaseSweep Catalog",
+        description="Read-only first page of the human-curated experiment catalog.",
+        mime_type="application/json",
+    )(_safe_tool(catalog_resource, "phasesweep_catalog"))
 
-        :return str: Prompt text.
-        """
-        return agent_prompt_text()
-
-    _strict_tool_inputs(mcp)
+    # FastMCP's generated argument models accept undeclared keys; forbid them and republish.
+    for registered in mcp._tool_manager.list_tools():
+        arg_model = registered.fn_metadata.arg_model
+        arg_model.model_config["extra"] = "forbid"
+        arg_model.model_rebuild(force=True)
+        registered.parameters = arg_model.model_json_schema(by_alias=True)
     return mcp
 
 
-def _open_app(registry: Registry, transport: AuditTransport) -> PhaseSweepMCP:
-    """Build the tool implementation with an audit log that records its transport.
+def _open_app(catalog: Path, transport: AuditTransport) -> PhaseSweepMCP | None:
+    """Configure stderr logging, load the catalog and build the tools over its run store.
 
-    :param Registry registry: Validated catalog registry.
-    :param AuditTransport transport: How calls reach the tools: ``stdio`` when served,
-        ``cli`` for ``phasesweep mcp call``.
-    :return PhaseSweepMCP: Tool implementation over the catalog's run store and audit log.
-    """
-    audit = AuditLogger(registry.state_dir / AUDIT_LOG_NAME, transport=transport)
-    return PhaseSweepMCP(registry, RunStore(registry.state_dir), audit=audit)
+    Entries that fail to load are reported on stderr and leave launches refused; a
+    catalog-level failure or a missing ``mcp`` package stops startup.
 
-
-def _report_startup_failure(error: str, suggestion: str | None) -> None:
-    """Print one catalog failure for the operator, with its fix when there is one.
-
-    :param str error: Failure description; may reference paths.
-    :param str | None suggestion: Concrete fix, printed on its own ``fix:`` line.
-    """
-    print(f"phasesweep mcp: {error}", file=sys.stderr)
-    if suggestion:
-        print(f"fix: {suggestion}", file=sys.stderr)
-
-
-def _load_server_registry(catalog: Path, *, log_level: int) -> Registry | None:
-    """Configure stderr logging and load a catalog when MCP support is installed.
-
-    An entry that fails to load does not stop startup: it is reported on stderr and the
-    server serves the entries that load, with launches refused until the catalog fully
-    validates. Each served entry's trainer directory is logged at info level, so ``serve``
-    shows it and ``call`` stays quiet. A catalog-level failure stops startup.
-
-    :param Path catalog: Operator-authored catalog file.
-    :param int log_level: Logging level for the selected server transport.
-    :return Registry | None: Loaded registry, or None after reporting a startup failure.
+    :param Path catalog: Catalog file.
+    :param AuditTransport transport: ``stdio`` when served, which also logs served entries
+        at info; ``cli`` for ``phasesweep mcp call``, which logs warnings only.
+    :return PhaseSweepMCP | None: The tools, or ``None`` after reporting a startup failure.
     """
     logging.basicConfig(
-        level=log_level,
+        level=logging.INFO if transport == "stdio" else logging.WARNING,
         stream=sys.stderr,
         format=LOG_FORMAT,
         datefmt="%H:%M:%S",
     )
-
     if importlib.util.find_spec("mcp") is None:
         print(
             f"phasesweep mcp: MCP support is not installed; install with "
@@ -1191,53 +1044,50 @@ def _load_server_registry(catalog: Path, *, log_level: int) -> Registry | None:
             file=sys.stderr,
         )
         return None
-
+    registry: Registry | None
     try:
         registry = Registry.load(catalog, collect_errors=True)
+        failures = [(failure.error or "", failure.suggestion) for failure in registry.failures]
     except CatalogError as exc:
-        _report_startup_failure(str(exc), exc.suggestion)
+        registry, failures = None, [(str(exc), exc.suggestion)]
+    for error, suggestion in failures:
+        print(f"phasesweep mcp: {with_fix(error, suggestion)}", file=sys.stderr)
+    if registry is None:
         return None
-    for failure in registry.failures:
-        _report_startup_failure(failure.error or "", failure.suggestion)
     for experiment in registry:
         log.info(
             "serving experiment %s: trainer cwd %s",
             experiment.id,
             experiment.experiment.execution.resolved_cwd(),
         )
-    return registry
+    audit = AuditLogger(registry.state_dir / AUDIT_LOG_NAME, transport=transport)
+    return PhaseSweepMCP(registry, RunStore(registry.state_dir), audit=audit)
 
 
 def serve(catalog: Path) -> int:
-    """Load the catalog, build the run store, and serve the tools over stdio.
+    """Load the catalog and serve the tools over stdio.
 
-    The tools reread the catalog when it or a listed config changes; the run store
-    stays on the ``state_dir`` loaded here.
-
-    :param Path catalog: Operator-authored catalog file.
-    :return int: Process exit code, where 2 means a startup prerequisite or
-        catalog-level validation failed before the server could run.
+    :param Path catalog: Catalog file.
+    :return int: Exit code; 2 when startup failed before the server could run.
     """
-    registry = _load_server_registry(catalog, log_level=logging.INFO)
-    if registry is None:
+    app = _open_app(catalog, "stdio")
+    if app is None:
         return 2
-
-    build_server(_open_app(registry, "stdio")).run(transport="stdio")
+    build_server(app).run(transport="stdio")
     return 0
 
 
 def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
-    """Dispatch and print one tool through FastMCP with CLI transport audit records.
+    """Run one tool through the FastMCP server and print its result.
 
-    :param Path catalog: Operator-authored catalog file.
-    :param str tool: Registered tool name, such as ``list_experiments``.
-    :param JsonObject arguments: Tool arguments, validated by the tool's own schema.
-    :return int: Process exit code: 0 after the result is printed on stdout (JSON, or
-        the text of ``get_guide``), 1 after a tool error is printed on stderr, and 2 when
-        a startup prerequisite or the catalog as a whole failed before the tool could run.
+    :param Path catalog: Catalog file.
+    :param str tool: Registered tool name.
+    :param JsonObject arguments: Tool arguments, validated by the tool's schema.
+    :return int: Exit code: 0 with the result on stdout, 1 with a tool error on stderr, 2
+        when startup failed.
     """
-    registry = _load_server_registry(catalog, log_level=logging.WARNING)
-    if registry is None:
+    app = _open_app(catalog, "cli")
+    if app is None:
         return 2
 
     if tool == TOOL_LAUNCH_RUN and not in_initial_pid_namespace():
@@ -1251,7 +1101,7 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
     from mcp.server.fastmcp.exceptions import ToolError
     from mcp.types import TextContent
 
-    server = build_server(_open_app(registry, "cli"))
+    server = build_server(app)
     try:
         result = asyncio.run(server.call_tool(tool, arguments))
     except ToolError as exc:
@@ -1269,16 +1119,12 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Serve through the installed ``phasesweep-mcp`` entry point.
+    """Serve the catalog given on the ``phasesweep-mcp`` command line.
 
-    :param list[str] | None argv: Optional argument vector; defaults to ``sys.argv`` when omitted.
-    :return int: Process exit code.
+    :param list[str] | None argv: Arguments, defaults to ``sys.argv``.
+    :return int: Exit code.
     """
     parser = argparse.ArgumentParser(prog="phasesweep mcp")
     parser.add_argument("--catalog", required=True, type=Path)
     args = parser.parse_args(argv)
     return serve(args.catalog)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

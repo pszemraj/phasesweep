@@ -25,8 +25,7 @@ def parse_utc_iso(value: object) -> datetime | None:
     """Parse a timezone-aware ISO-8601 timestamp, tolerating malformed values.
 
     :param object value: Raw timestamp from persisted state.
-    :return datetime | None: Parsed timestamp, or ``None`` for non-string,
-        malformed, or timezone-naive values.
+    :return datetime | None: Parsed timestamp, or ``None`` if not a timezone-aware string.
     """
     if not isinstance(value, str):
         return None
