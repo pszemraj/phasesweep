@@ -135,16 +135,23 @@ def test_from_phase_after_a_changed_parent_names_the_step_its_storage_allows(
         )
 
 
-@pytest.mark.parametrize("training_changed", [False, True])
-def test_from_phase_names_the_skipped_phase_to_reread(
-    tmp_path: Path, training_changed: bool
-) -> None:
-    """Changing the reader alone points to the skipped phase that must re-read its trials."""
+@pytest.mark.parametrize("changed_setting", ["goal", "goal-and-training", "constraint", "gate"])
+def test_from_phase_names_the_skipped_phase_to_reread(tmp_path: Path, changed_setting: str) -> None:
+    """Changing a reading setting points to the skipped phase that must re-read its trials."""
     original = _chained_experiment(tmp_path / "runs")
     previous = run_experiment(original)
-    changed = original.model_copy(
-        update={"metric": original.metric.model_copy(update={"goal": "maximize"})}
-    )
+    if changed_setting == "constraint":
+        constraint = Constraint(name="x", max=1, extractor=original.metric.extractor)
+        changed = original.model_copy(update={"constraints": [constraint]})
+    elif changed_setting == "gate":
+        gate = RequiredFileGate(type="required_file", path="done")
+        parent = original.phases[0].model_copy(update={"gates": [gate]})
+        changed = original.model_copy(update={"phases": [parent, original.phases[1]]})
+    else:
+        changed = original.model_copy(
+            update={"metric": original.metric.model_copy(update={"goal": "maximize"})}
+        )
+    training_changed = changed_setting == "goal-and-training"
     if training_changed:
         parent = changed.phases[0].model_copy(update={"fixed_overrides": {"width": 64}})
         changed = changed.model_copy(update={"phases": [parent, changed.phases[1]]})
@@ -162,34 +169,11 @@ def test_from_phase_names_the_skipped_phase_to_reread(
             )
             assert "Run with `--from-phase parent` to re-read the phase's kept trials." in message
 
-    if not training_changed:
+    if changed_setting == "goal":
         replayed = run_experiment(changed, from_phase="parent")
         assert {name: winner.source for name, winner in replayed.items()} == {
             name: winner.source for name, winner in previous.items()
         }
-
-
-@pytest.mark.parametrize("changed_setting", ["constraint", "gate"])
-def test_from_phase_restores_every_reading_setting_before_naming_a_reread(
-    tmp_path: Path, changed_setting: str
-) -> None:
-    """A constraint or a gate is part of the published reading, not a change to training."""
-    original = _chained_experiment(tmp_path / "runs")
-    run_experiment(original)
-    if changed_setting == "constraint":
-        constraint = Constraint(name="x", max=1, extractor=original.metric.extractor)
-        changed = original.model_copy(update={"constraints": [constraint]})
-    else:
-        gate = RequiredFileGate(type="required_file", path="done")
-        parent = original.phases[0].model_copy(update={"gates": [gate]})
-        changed = original.model_copy(update={"phases": [parent, original.phases[1]]})
-
-    for dry_run in (True, False):
-        with pytest.raises(StudyFingerprintMismatchError) as refused:
-            run_experiment(changed, from_phase="child", dry_run=dry_run)
-        message = cli_refusal_text(refused.value)
-        assert "Skipped phase 'parent' was selected under different reading settings." in message
-        assert "Run with `--from-phase parent` to re-read the phase's kept trials." in message
 
 
 def test_from_phase_names_the_phase_a_published_generation_lacks(tmp_path: Path) -> None:
