@@ -8,6 +8,7 @@ import importlib
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -1439,19 +1440,6 @@ def test_worker_names_the_failure_cause(tmp_path, monkeypatch, action, error, st
     assert "private" not in reported["message"]
 
 
-def test_worker_crash_names_its_preserved_diagnostic(tmp_path, monkeypatch):
-    from phasesweep.runtime.process import ProcessResult
-    from phasesweep.tracking import mlflow as worker
-
-    diagnostic = tmp_path / "mlflow-worker.stderr.log"
-    crashed = ProcessResult(return_code=1, timed_out=False, pid=0, duration_seconds=0)
-    monkeypatch.setattr(worker, "run_worker", lambda *args, **kwargs: (crashed, {}, diagnostic))
-    with pytest.raises(OperationOutcomeUnknownError, match=f"exit 1.*{diagnostic}"):
-        worker.request_operation(
-            {}, operation_id="op", directory=tmp_path, environment={}, deadline=0.0
-        )
-
-
 @pytest.mark.parametrize(
     "return_code,timed_out,response,expected",
     [
@@ -1522,12 +1510,13 @@ def test_worker_outcomes_reach_the_controller_as_distinct_exceptions(
 
     result = ProcessResult(return_code=return_code, timed_out=timed_out, pid=0, duration_seconds=0)
     seen = []
+    diagnostic = tmp_path / "mlflow-worker.stderr.log" if return_code else None
 
     def run_worker(*args, **kwargs):
         seen.append(kwargs["statuses"])
         if isinstance(response, Exception):
             raise response
-        return result, response, None
+        return result, response, diagnostic
 
     monkeypatch.setattr(worker, "run_worker", run_worker)
     call = {"operation_id": "op", "directory": tmp_path, "environment": {}, "deadline": 0.0}
@@ -1538,6 +1527,8 @@ def test_worker_outcomes_reach_the_controller_as_distinct_exceptions(
             worker.request_operation({}, **call)
         # Each outcome is exactly its class, so a definite rejection is never the unknown subclass.
         assert type(caught.value) is expected
+        if diagnostic is not None:
+            assert re.search(f"exit {return_code}.*{re.escape(str(diagnostic))}", str(caught.value))
         if isinstance(response, Exception):
             # A response that cannot be read keeps its cause; uncertain cleanup passes through as is.
             assert (
