@@ -571,44 +571,6 @@ def test_validate_labels_boolean_repeat_values_as_repeats(tmp_path: Path) -> Non
     assert "--seed (phase 'p' search_space)" not in result.output
 
 
-def test_show_winners_renders_comment_before_winner(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """``show-winners`` prints phase comments before results and for phases without a winner."""
-
-    def make_cfg(workdir: Path) -> Path:
-        cfg = tmp_path / "exp.yaml"
-        experiment = make_experiment(
-            workdir=workdir,
-            trial_command="echo x=0.5 {overrides}",
-            name="depth",
-            comment="settle the depth before anything else.",
-            n_trials=1,
-            sampler=Sampler(type="random", seed=0),
-        )
-        write_experiment_config(cfg, experiment)
-        return cfg
-
-    # With a winner: comment must come BEFORE the winner block.
-    config_with = make_cfg(tmp_path / "wd")
-    run_experiment(load_experiment(config_with))
-    result_with = invoke_cli(["show-winners", str(config_with)])
-    comment_line = "# settle the depth before anything else."
-    metric_line = "trial_number: 0"
-    assert comment_line in result_with.output
-    assert metric_line in result_with.output
-    assert result_with.output.index(comment_line) < result_with.output.index(metric_line)
-
-    # A missing study directory is a path error.
-    assert (
-        invoke_cli_boundary(["show-winners", str(make_cfg(tmp_path / "empty_wd"))], monkeypatch)
-        == 1
-    )
-    assert "No study directory at" in capsys.readouterr().err
-
-
 def test_show_winners_rejects_a_foreign_storage_ledger(tmp_path: Path) -> None:
     """Winner-only CLI reads enforce the artifact tree's reverse ownership."""
     owner_config = materialize("current-journal", tmp_path, mode="tree").config_path
@@ -880,7 +842,9 @@ def test_status_refuses_an_unreadable_journal_storage_at_format_boundary(tmp_pat
     assert "holds a malformed record" in result.stderr
 
 
-def test_show_winners_renders_historical_annotations_on_config_drift(tmp_path: Path) -> None:
+def test_show_winners_renders_historical_annotations_on_config_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """A published result keeps its own comments and is labeled historical on drift.
 
     The experiment CLI must not decorate a historical winner with the
@@ -907,7 +871,12 @@ def test_show_winners_renders_historical_annotations_on_config_drift(tmp_path: P
         write_experiment_config(config_path, experiment)
 
     write_config("original hypothesis", "x")
+    assert invoke_cli_boundary(["show-winners", str(config_path)], monkeypatch) == 1
+    assert "No study directory at" in capsys.readouterr().err
+
     run_experiment(load_experiment(config_path))
+    output = invoke_cli(["show-winners", str(config_path)]).output
+    assert output.index("# original hypothesis") < output.index("trial_number: 0")
 
     # Semantic drift (metric rename) plus a new comment on the same phase.
     write_config("new hypothesis", "y")
