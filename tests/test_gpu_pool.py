@@ -193,21 +193,38 @@ def test_single_job_autodetects_and_leases_visible_gpu(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("pool_kwargs", "visible"),
+    ("n_jobs", "configured", "ambient", "allow_no_gpu", "visible"),
     [
-        pytest.param({"n_jobs": 1}, None, id="single-job-no-gpus"),
-        pytest.param({"n_jobs": 4, "cuda_visible_devices": "-1"}, "-1", id="explicit-cpu"),
+        pytest.param(1, None, None, False, None, id="single-job-no-gpus"),
+        pytest.param(4, "-1", None, False, "-1", id="explicit-cpu"),
+        pytest.param(4, "-1", None, True, "-1", id="parallel-sentinel"),
+        pytest.param(4, "-1,", None, True, "-1,", id="parallel-sentinel-comma"),
+        pytest.param(1, None, "-1", False, "-1", id="ambient-disabled"),
     ],
 )
-def test_cpu_work_needs_no_gpu_detection_opt_in(monkeypatch, pool_kwargs, visible) -> None:
-    """Single-job CPU work and explicitly disabled CUDA need no no-GPU opt-in."""
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    pool = GpuPool.create(**pool_kwargs)
+def test_cpu_work_needs_no_gpu_detection_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    n_jobs: int,
+    configured: str | None,
+    ambient: str | None,
+    allow_no_gpu: bool,
+    visible: str | None,
+) -> None:
+    """CPU pools preserve configured and ambient CUDA disable values in trainer assignments."""
+    if ambient is None:
+        monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    else:
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ambient)
+        monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
+    with caplog.at_level(logging.INFO, logger="phasesweep.runtime.gpu"):
+        pool = GpuPool.create(n_jobs, allow_no_gpu=allow_no_gpu, cuda_visible_devices=configured)
+
     with pool.acquire() as gid:
-        if visible is None:
-            assert gid.visible_devices is None
-        else:
-            assert gid.visible_devices == visible
+        assert gid.visible_devices == visible
+    if ambient is not None:
+        assert any("exposes no devices" in record.message for record in caplog.records)
+        assert not any("nvidia-smi detected no GPUs" in record.message for record in caplog.records)
 
 
 @pytest.mark.parametrize(("ambient", "visible"), [("0,1", ""), (None, None)])
@@ -269,21 +286,6 @@ def test_mig_cuda_visible_devices_get_safe_lock_names(monkeypatch, tmp_path):
         assert len(locks) == 1
         assert "/" not in locks[0].name
         assert locks[0].name.startswith("gpu_MIG-GPU-deadbeef_3_0_")
-
-
-def test_cuda_visible_devices_minus_one_is_no_visible_gpu(monkeypatch, caplog):
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
-    monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", lambda: True)
-
-    with caplog.at_level(logging.INFO, logger="phasesweep.runtime.gpu"):
-        pool = GpuPool.create(n_jobs=1)
-
-    with pool.acquire() as gid:
-        # The sentinel is pinned, not dropped: a narrowed inherit_env contract
-        # must not silently re-expose every host GPU to the trainer.
-        assert gid.visible_devices == "-1"
-    assert any("exposes no devices" in record.message for record in caplog.records)
-    assert not any("nvidia-smi detected no GPUs" in record.message for record in caplog.records)
 
 
 def test_configured_cuda_visibility_overrides_ambient_for_pool(monkeypatch) -> None:
@@ -728,20 +730,6 @@ def test_unresolvable_opaque_token_fails_closed_when_explicit(monkeypatch, caplo
 
     with pytest.raises(RuntimeError, match="not a numeric index"):
         GpuPool.create(n_jobs=1, explicit_devices=["bogus"])
-
-
-@pytest.mark.parametrize("sentinel", ["-1", "-1,"])
-def test_configured_disable_sentinel_is_pinned_for_parallel_cpu_sweeps(
-    monkeypatch: pytest.MonkeyPatch,
-    sentinel: str,
-) -> None:
-    """The opted-in parallel CPU path pins a configured disable the same way."""
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-
-    pool = GpuPool.create(n_jobs=4, allow_no_gpu=True, cuda_visible_devices=sentinel)
-
-    with pool.acquire() as gid:
-        assert gid.visible_devices == sentinel
 
 
 @pytest.mark.parametrize(
