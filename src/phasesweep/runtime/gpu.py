@@ -297,8 +297,8 @@ def _bind_lock_identities(
         elif prefix == "MIG-":
             uuid = _match_inventory_token(token, mig_uuids, "MIG")
             devices.append(GpuDevice(visible_token=uuid, lock_token=uuid))
-        elif (uuid := uuid_map.get(token)) is not None:
-            devices.append(GpuDevice(visible_token=token, lock_token=uuid))
+        elif (indexed_uuid := uuid_map.get(token)) is not None:
+            devices.append(GpuDevice(visible_token=token, lock_token=indexed_uuid))
         else:
             raise GpuConfigurationError(
                 f"Configured CUDA device index {token} is not in the nvidia-smi inventory "
@@ -474,7 +474,7 @@ class GpuPool:
                 user_cvd, "does not name a device or a supported disable sentinel"
             )
             user_cvd = ""
-        devices: list[GpuDevice] = []
+        devices = []
         if visible_tokens:
             try:
                 devices = _dedupe_by_lock_identity(

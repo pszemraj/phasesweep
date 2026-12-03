@@ -691,10 +691,10 @@ def main(argv: list[str] | None = None) -> int:
         # Every write end is gone once the root is reaped, so the read cannot block; a
         # child killed while awaiting its payload wrote nothing and reads as not started.
         try:
-            started = os.read(exec_read, 2) == _PAYLOAD_BYTE
+            payload_started = os.read(exec_read, 2) == _PAYLOAD_BYTE
         except OSError:
-            started = True
-        if not started:
+            payload_started = True
+        if not payload_started:
             ended_by = ENDED_BY_NOT_STARTED
         elif ended_by is None:
             ended_by = ENDED_BY_TRAINER
