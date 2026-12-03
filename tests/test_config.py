@@ -313,6 +313,30 @@ def test_resampling_a_parent_fixed_key_is_valid() -> None:
             "re-samples lr",
             id="inherited-resampling",
         ),
+        pytest.param(
+            [
+                Phase(
+                    name="arch",
+                    n_trials=1,
+                    search_space={"n_layers": {"type": "categorical", "choices": [4, 8]}},
+                ),
+                Phase(
+                    name="lr",
+                    inherits=["arch"],
+                    n_trials=1,
+                    search_space={"lr": {"type": "float", "low": 1e-5, "high": 1e-3, "log": True}},
+                ),
+                Phase(
+                    name="reg",
+                    inherits=["lr"],
+                    n_trials=1,
+                    search_space={"n_layers": {"type": "categorical", "choices": [12, 16]}},
+                ),
+            ],
+            r"phases\[reg\]\.search_space re-samples n_layers from 'arch', which an inherited "
+            r"phase already sampled; remove the key from search_space or drop the inherit\.",
+            id="transitive-resampling",
+        ),
     ],
 )
 def test_phase_composition_rejects_invalid_origins(phases: list[Phase], match: str) -> None:

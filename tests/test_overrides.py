@@ -13,7 +13,7 @@ from pydantic import ValidationError
 
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, Sampler
+from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.runtime.commands import (
     TRAINER_INPUT_FILENAMES,
     compose_trainer_input,
@@ -645,40 +645,6 @@ def test_effective_overrides_include_fixed(tmp_path, override_format):
     consumed = [json.loads(path.read_text())["config"] for path in result_paths]
     assert {values["lr"] for values in consumed} == {1e-5, 0.0003}
     assert {values["n_layers"] for values in consumed} == {8}
-
-
-def test_transitive_inherited_search_key_cannot_be_resampled() -> None:
-    """A grandchild may not re-sample a key locked two levels up."""
-    with pytest.raises(
-        ValidationError,
-        match=(
-            r"phases\[reg\]\.search_space re-samples n_layers from 'arch', which an inherited "
-            r"phase already sampled; remove the key from search_space or drop the inherit\."
-        ),
-    ):
-        make_experiment(
-            phases=[
-                Phase(
-                    name="arch",
-                    n_trials=1,
-                    search_space={"n_layers": CategoricalParam(type="categorical", choices=[4, 8])},
-                ),
-                Phase(
-                    name="lr",
-                    inherits=["arch"],
-                    n_trials=1,
-                    search_space={"lr": FloatParam(type="float", low=1e-5, high=1e-3, log=True)},
-                ),
-                Phase(
-                    name="reg",
-                    inherits=["lr"],
-                    n_trials=1,
-                    search_space={
-                        "n_layers": CategoricalParam(type="categorical", choices=[12, 16])
-                    },
-                ),
-            ]
-        )
 
 
 def test_runtime_allows_resampling_a_key_the_parent_only_fixed() -> None:
