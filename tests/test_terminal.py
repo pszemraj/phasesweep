@@ -79,24 +79,18 @@ def test_terminal_width_reads_the_size_of_the_stream_itself() -> None:
         os.close(master)
 
 
-def test_wrap_collapses_newlines_and_keeps_a_word_longer_than_the_width_whole() -> None:
-    """Newlines become spaces, and a path wider than the line gets a line of its own, uncut."""
-    long_word = "/data/" + "x" * 50
-    lines = wrap(f"saved to\n{long_word} done", 30, indent="# ", subsequent_indent="# ")
-
-    assert lines == ["# saved to", f"# {long_word}", "# done"]
-
-
 def test_wrap_never_cuts_a_word_at_a_hyphen_or_a_slash() -> None:
-    """A hyphenated name or a path that does not fit the line moves down whole."""
+    """Wrapping collapses newlines and gives long names and paths their own line."""
     name = "trial_00003__generation_88e54b25a7bb4d6c__attempt_dc15a62b79fb4dc1-and-more"
-    lines = wrap(f"reason: JSON file not found: {name} (the trainer writes it)", 40)
-
-    assert lines == [
+    assert wrap(f"reason: JSON file not found: {name} (the trainer writes it)", 40) == [
         "reason: JSON file not found:",
         name,
         "(the trainer writes it)",
     ]
+
+    path = "/data/" + "x" * 50
+    lines = wrap(f"saved to\n{path} done", 30, indent="# ", subsequent_indent="# ")
+    assert lines == ["# saved to", f"# {path}", "# done"]
 
 
 def test_fit_lines_indents_the_label_and_every_later_line_alike() -> None:
