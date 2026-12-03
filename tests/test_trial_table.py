@@ -358,8 +358,11 @@ def test_storage_null_names_the_last_runs_csv_when_one_exists(
     ]
 
 
-def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
-    """A repeats phase marks each member row, then prints groups with the same columns and sort."""
+def test_repeat_groups_mark_every_member_of_the_winning_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repeats phase marks every winning member and lists its directory before the groups."""
+    monkeypatch.chdir(tmp_path)
     phase = Phase(
         name="r",
         n_trials=6,
@@ -368,7 +371,14 @@ def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
         repeats=Repeats(key="seed", values=[0, 1, 2]),
     )
     members = [
-        _row(trial, value, {"x": x, "seed": seed}, repeat_group=group, winner=x == 3)
+        _row(
+            trial,
+            value,
+            {"x": x, "seed": seed},
+            repeat_group=group,
+            winner=x == 3,
+            trial_dir=str(tmp_path / f"runs/r/trial_{trial:05d}"),
+        )
         for trial, (x, seed, value, group) in enumerate(
             [(3, 0, 0.5, 2), (3, 1, 0.7, 2), (3, 2, 0.9, 2), (1, 0, 1.0, 5), (1, 1, 2.0, 5)]
         )
@@ -386,6 +396,12 @@ def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
         ),
     )  # fmt: skip
     tables = _tables(_table("r", members, groups=groups))
+    directories = [
+        "  winner trial 0 directory: runs/r/trial_00000",
+        "  winner trial 1 directory: runs/r/trial_00001",
+        "  winner trial 2 directory: runs/r/trial_00002",
+        "",
+    ]
 
     assert _render(tables, phase, width=60) == "\n".join(
         [
@@ -399,7 +415,7 @@ def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
             "  winner      0        0.5  3     0      2  COMPLETE  0.5s",
             "  winner      1        0.7  3     1      2  COMPLETE  0.5s",
             "  winner      2        0.9  3     2      2  COMPLETE  0.5s",
-            "",
+            *directories,
             "Repeat groups (statistics include infeasible measured",
             "members):",
             "Group numbers can change as members arrive.",
@@ -411,6 +427,11 @@ def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
             "                0.8               3",
         ]
     )
+    wide = _render(tables, phase, width=80).splitlines()
+    start = wide.index(directories[0])
+    end = start + len(directories)
+    assert wide[start:end] == directories
+    assert wide[end].startswith("Repeat groups")
 
 
 def test_rows_with_different_key_sets_show_a_dash_and_sort_by_value() -> None:
@@ -720,51 +741,6 @@ def test_the_winning_trials_directory_prints_under_its_table(
         styled = _render(tables, phase, width=width, color=True)
         assert ANSI.sub("", styled) == rendered
         assert styled.splitlines()[-1] == f"  winner trial 1 directory: \x1b[2m{SHORT_DIR}\x1b[0m"
-
-
-@pytest.mark.parametrize("width", [80, 60])
-def test_a_repeats_winner_names_each_winning_trials_directory_before_the_groups(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int
-) -> None:
-    """Every member of the winning group gets a line, in trial order, above the group table."""
-    monkeypatch.chdir(tmp_path)
-    phase = Phase(
-        name="r",
-        n_trials=4,
-        sampler=Sampler(type="random", seed=0),
-        search_space={"x": IntParam(type="int", low=0, high=10)},
-        repeats=Repeats(key="seed", values=[0, 1]),
-    )
-    rows = [
-        _row(
-            number,
-            value,
-            {"x": x, "seed": seed},
-            repeat_group=group,
-            winner=x == 3,
-            trial_dir=str(tmp_path / f"runs/r/trial_{number:05d}"),
-        )
-        for number, (x, seed, value, group) in enumerate(
-            [(3, 0, 0.5, 1), (3, 1, 0.7, 1), (1, 0, 1.0, 3), (1, 1, 2.0, 3)]
-        )
-    ]
-    groups = (
-        RepeatGroupView(
-            group=1, params={"x": 3}, n=2, expected=2, reduce="mean", aggregate=0.6, mean=0.6,
-            sd=0.1, min=0.5, max=0.7, eligible=True, winner=True, observed={}, observed_n={},
-        ),
-    )  # fmt: skip
-    tables = _tables(_table("r", rows, groups=groups))
-
-    lines = _render(tables, phase, width=width).splitlines()
-
-    start = lines.index("  winner trial 0 directory: runs/r/trial_00000")
-    assert lines[start : start + 3] == [
-        "  winner trial 0 directory: runs/r/trial_00000",
-        "  winner trial 1 directory: runs/r/trial_00001",
-        "",
-    ]
-    assert lines[start + 3].startswith("Repeat groups")
 
 
 @pytest.mark.integration
