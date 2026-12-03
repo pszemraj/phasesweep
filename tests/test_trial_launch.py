@@ -866,24 +866,21 @@ def test_stderr_quote_is_one_capped_printable_line(
     assert quoted is not None and len(quoted) <= 200 and quoted.isprintable()
 
 
+@pytest.mark.parametrize("configured", [False, True], ids=["unset", "configured"])
 def test_launch_trial_execution_cwd_resolved_and_forwarded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: bool
 ) -> None:
+    """The supervisor receives a resolved trainer directory only when one is configured."""
     trainer_cwd = tmp_path / "trainer_home"
     trainer_cwd.mkdir()
     env = _capture_launch_env(
         tmp_path,
         monkeypatch,
-        execution=ExecutionContext(cwd=str(trainer_cwd)),
+        execution=ExecutionContext(cwd=str(trainer_cwd)) if configured else None,
     )
-    assert env["run_supervised_cwd"] == str(trainer_cwd.resolve())
-
-
-def test_launch_trial_default_leaves_cwd_unbound(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    env = _capture_launch_env(tmp_path, monkeypatch)
-    assert "run_supervised_cwd" not in env
+    assert ("run_supervised_cwd" in env) is configured
+    if configured:
+        assert env["run_supervised_cwd"] == str(trainer_cwd.resolve())
 
 
 def test_launch_trial_missing_execution_cwd_fails_loudly(
