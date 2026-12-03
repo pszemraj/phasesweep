@@ -40,24 +40,21 @@ def test_the_outcome_parser_rejects_an_unknown_label_and_another_schema_version(
     assert _parsed_trial_outcome(previous) is None
 
 
-@pytest.mark.parametrize("metric", [None, True, "1", float("inf"), float("nan")])
+@pytest.mark.parametrize("metric", [None, True, "1", float("inf"), float("nan"), 0.0])
 def test_outcome_parser_requires_a_finite_numeric_success_metric(metric: JsonValue) -> None:
-    """A successful outcome must carry a finite numeric measurement."""
+    """Success requires a finite number, including zero, and other outcomes carry no measurement."""
     payload = trial_outcome(1, "success", metric=metric)
-    assert _parsed_trial_outcome(payload) is None
+    measured = _parsed_trial_outcome(payload)
+    if metric == 0.0:
+        assert measured is not None and measured.metric == 0.0
+        for outcome in ("failure", "fatal", "interrupted"):
+            parsed = _parsed_trial_outcome(trial_outcome(3, outcome))
+            assert parsed is not None and parsed.metric is None
+            assert _parsed_trial_outcome(trial_outcome(3, outcome, metric=1.0)) is None
+    else:
+        assert measured is None
     del payload["metric"]
     assert _parsed_trial_outcome(payload) is None
-
-
-def test_outcome_parser_accepts_a_measurement_only_on_a_success() -> None:
-    """A success records its measurement, zero included, whatever the bounds say; every other outcome records none."""
-    measured = _parsed_trial_outcome(trial_outcome(1, "success", metric=0.0))
-    assert measured is not None and measured.metric == 0.0
-    assert _parsed_trial_outcome({**trial_outcome(1, "success"), "metric": None}) is None
-    for outcome in ("failure", "fatal", "interrupted"):
-        parsed = _parsed_trial_outcome(trial_outcome(3, outcome))
-        assert parsed is not None and parsed.metric is None
-        assert _parsed_trial_outcome(trial_outcome(3, outcome, metric=1.0)) is None
 
 
 def test_terminal_trial_states_match_is_finished() -> None:
