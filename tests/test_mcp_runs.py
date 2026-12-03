@@ -1037,24 +1037,6 @@ def test_cleanup_recovery_record_counts_only_a_json_true_confirmation(
     assert store.observe(handle).state == ("failed" if accepted else "running")
 
 
-@pytest.mark.parametrize("version", [True, float(CLEANUP_UNCERTAINTY_SCHEMA_VERSION)])
-def test_cleanup_marker_refuses_a_schema_version_that_only_equals_the_integer(
-    tmp_path: Path, version: object
-) -> None:
-    """A marker whose ``schema_version`` is ``true`` or a float is not a current marker."""
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-1")
-    store.create(handle)
-    store.mark_cleanup_uncertain(handle)
-    assert store.cleanup_uncertain(handle)
-    marker = store.cleanup_uncertain_path("exp-1")
-    payload = json.loads(marker.read_text())
-    payload["schema_version"] = version
-    private_atomic_write_text(marker, json.dumps(payload))
-
-    assert not store.cleanup_uncertain(handle)
-
-
 @pytest.mark.parametrize(
     "payload",
     [
@@ -1082,6 +1064,11 @@ def test_cleanup_marker_refuses_a_schema_version_that_only_equals_the_integer(
                     },
                 ),
                 ("cleanup-confirmed", {"cleanup_confirmed": True}),
+                ("schema-version-boolean", {"schema_version": True}),
+                (
+                    "schema-version-float",
+                    {"schema_version": float(CLEANUP_UNCERTAINTY_SCHEMA_VERSION)},
+                ),
                 ("pid-type", {"pid": "123"}),
                 ("pgid-zero", {"pgid": 0}),
                 ("starttime-boolean", {"pid_starttime": True}),
@@ -1105,6 +1092,8 @@ def test_cleanup_uncertain_marker_shape_is_validated(tmp_path: Path, payload: ob
     store = RunStore(tmp_path / "state")
     handle = make_dead_run_handle(run_id="exp-1", config_sha256="a" * 64)
     store.create(handle)
+    store.mark_cleanup_uncertain(handle)
+    assert store.cleanup_uncertain(handle)
     private_atomic_write_text(store.cleanup_uncertain_path("exp-1"), json.dumps(payload))
     before = tree_snapshot(tmp_path / "state")
 
