@@ -57,15 +57,13 @@ def validate_trial_path(value: str, *, allow_root: bool = False) -> str:
     return normalized
 
 
-def _validate_json_key(value: str | None) -> str | None:
+def _validate_json_key(value: str) -> str:
     """Require dotted JSON keys with non-empty segments.
 
-    :param str | None value: Candidate dotted JSON key, or ``None``.
+    :param str value: Candidate dotted JSON key.
     :raises ValueError: If ``value`` has empty key segments.
-    :return str | None: Validated JSON key, or ``None``.
+    :return str: Validated JSON key.
     """
-    if value is None:
-        return None
     if not value or any(not part for part in value.split(".")):
         raise ValueError(f"JSON key must be a non-empty dotted path; got {value!r}.")
     return value

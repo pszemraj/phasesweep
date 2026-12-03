@@ -1224,7 +1224,6 @@ def _locate_wandb_position(
     interval = min(poll_seconds, _HISTORY_RETRY_SECONDS)
     run: _Run | None = None
     while True:
-        read: _HistoryRead = "retry"
         try:
             if run is None:
                 api = Api(
