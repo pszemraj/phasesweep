@@ -8,7 +8,7 @@ import statistics
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypedDict, get_args
+from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict, get_args
 
 from optuna.trial import TrialState
 
@@ -24,6 +24,8 @@ if TYPE_CHECKING:
     from optuna.trial import FrozenTrial
 
     from phasesweep.config.search import Repeats
+    from phasesweep.engine.selection import SelectedTrial
+    from phasesweep.engine.state import Winner
 
 ReduceName = Literal["mean", "median"]
 """How a group's member metrics combine into the value that ranks it."""
@@ -209,55 +211,6 @@ class EvidenceMember:
     objective_provenance: Mapping[str, object]
     trainer_input: Mapping[str, object]
     constraints: Mapping[str, float]
-
-
-class EvidenceSource(Protocol):
-    """A selected trial or winner whose evidence members can be enumerated."""
-
-    @property
-    def trial_number(self) -> int:
-        """Trial number of the scalar source trial."""
-        ...
-
-    @property
-    def generation_id(self) -> str | None:
-        """Generation that ran the scalar source trial."""
-        ...
-
-    @property
-    def attempt_id(self) -> str | None:
-        """Attempt that ran the scalar source trial."""
-        ...
-
-    @property
-    def trial_dir(self) -> str | None:
-        """Name of the trial directory the scalar source trial ran in."""
-        ...
-
-    @property
-    def metric(self) -> float:
-        """Published metric value."""
-        ...
-
-    @property
-    def objective_provenance(self) -> Mapping[str, object] | None:
-        """Frozen objective provenance of the scalar source trial."""
-        ...
-
-    @property
-    def trainer_input(self) -> Mapping[str, object] | None:
-        """Generated-input identity of the scalar source trial."""
-        ...
-
-    @property
-    def constraints(self) -> Mapping[str, float]:
-        """Constraint readings of the scalar source trial."""
-        ...
-
-    @property
-    def repeats(self) -> RepeatsRecord | None:
-        """The ``repeats`` block, or ``None`` for a phase without repeats."""
-        ...
 
 
 def recorded_repeat_axis(record: PhaseIdentityRecord) -> RepeatAxis | None:
@@ -660,10 +613,10 @@ def _check_repeats_axis(record: RepeatsRecord | None, configured: Repeats | None
         raise ValueError("repeats member values are not the configured repeats.values")
 
 
-def evidence_members(source: EvidenceSource) -> list[EvidenceMember]:
+def evidence_members(source: SelectedTrial | Winner) -> list[EvidenceMember]:
     """List the trials whose evidence backs a winner's published result.
 
-    :param EvidenceSource source: A selected trial or a winner.
+    :param SelectedTrial | Winner source: A selected trial or a winner.
     :raises ValueError: A winner without repeats lacks execution identity or provenance.
     :return list[EvidenceMember]: The members, in ascending trial-number order.
     """
