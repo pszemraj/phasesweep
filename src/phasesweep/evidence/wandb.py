@@ -410,7 +410,7 @@ def locate_wandb_position(
 
 
 def _history_position(
-    run: _LoadableRun,
+    run: _Run,
     *,
     metric_key: str,
     axis: str,
@@ -423,7 +423,7 @@ def _history_position(
     final row holds; an aggregate such as ``loss.min`` that no row carries takes its series'
     final position. W&B's index lists aggregate keys no row carries, so rows decide.
 
-    :param _LoadableRun run: Finished public-API run.
+    :param _Run run: Finished public-API run.
     :param str metric_key: Configured objective summary key.
     :param str axis: History key marking where the metric was measured.
     :param float value: Captured objective value.
@@ -503,8 +503,8 @@ def _history_position(
     return "settled", position
 
 
-class _HistoryReader(Protocol):
-    """The public-API run's two history reads."""
+class _Run(Protocol):
+    """The public-API run fields, history reads and refresh operation."""
 
     def history(
         self, *, keys: list[str], samples: int, pandas: bool
@@ -518,9 +518,23 @@ class _HistoryReader(Protocol):
         """Return every row logging every key in ``keys``, in pages."""
         ...
 
+    @property
+    def state(self) -> str:
+        """Return the run's state, such as ``running`` or ``finished``."""
+        ...
+
+    @property
+    def summary_metrics(self) -> Mapping[str, object]:
+        """Return the run's decoded summary."""
+        ...
+
+    def load(self, force: bool = False) -> object:
+        """Fetch the run's attributes from the service again."""
+        ...
+
 
 def _read_series(
-    run: _HistoryReader,
+    run: _Run,
     keys: list[str],
     *,
     last_step: int | float,
@@ -531,7 +545,7 @@ def _read_series(
     Below the server's sample cap a sampled read returns every row; longer histories, and an
     empty sampled read, which W&B can serve before scanned rows, are scanned in pages.
 
-    :param _HistoryReader run: Finished public-API run.
+    :param _Run run: Finished public-API run.
     :param list[str] keys: History keys to read, metric series first.
     :param int | float last_step: The summary's ``_step``, the last row's step.
     :param float deadline: ``time.monotonic()`` time at which the read gives up.
@@ -554,28 +568,6 @@ def _read_series(
         if series in row:
             rows.append(row)
     return rows
-
-
-class _Run(_HistoryReader, Protocol):
-    """The public-API run fields the summary reader uses."""
-
-    @property
-    def state(self) -> str:
-        """Return the run's state, such as ``running`` or ``finished``."""
-        ...
-
-    @property
-    def summary_metrics(self) -> Mapping[str, object]:
-        """Return the run's decoded summary."""
-        ...
-
-
-class _LoadableRun(_Run, Protocol):
-    """A public-API run that can fetch its state, summary and history index again."""
-
-    def load(self, force: bool = False) -> object:
-        """Fetch the run's attributes from the service again."""
-        ...
 
 
 class _Api(Protocol):
@@ -1230,7 +1222,7 @@ def _locate_wandb_position(
     from wandb.apis.public import Api
 
     interval = min(poll_seconds, _HISTORY_RETRY_SECONDS)
-    run: _LoadableRun | None = None
+    run: _Run | None = None
     while True:
         read: _HistoryRead = "retry"
         try:
