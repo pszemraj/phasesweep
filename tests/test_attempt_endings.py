@@ -585,6 +585,46 @@ def test_a_crash_whose_runner_was_killed_is_recovered_as_a_failure_that_trips_th
     assert _record_reruns(phase_study(experiment), None) == []
 
 
+@pytest.mark.integration
+def test_status_keeps_a_recorded_abort_while_another_trial_is_still_running(
+    tmp_path: Path,
+) -> None:
+    """An abort a finished trial already recorded is reported by status although a parallel trial of its killed run is still RUNNING, and the rerun refuses with it."""
+    started = tmp_path / "slow-started"
+    experiment = _exec_trainer(
+        tmp_path,
+        f"""
+        import os, time
+        from pathlib import Path
+        started = Path({str(started)!r})
+        if os.environ["PHASESWEEP_TRIAL_ID"] == "1":
+            started.touch()
+            time.sleep(30)
+        while not started.exists():
+            time.sleep(0.01)
+        raise SystemExit(1)
+        """,
+        gpu_policy="none",
+        allow_no_gpu_isolation=True,
+        n_jobs=2,
+        n_trials=3,
+        max_consecutive_failures=1,
+    )
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    with runner_once(config, started):
+        deadline = time.monotonic() + 15
+        while not any(trial.state.name == "FAIL" for trial in phase_trials(experiment)):
+            assert time.monotonic() < deadline, "the failing trial never settled"
+            time.sleep(0.05)
+    failed, stale = phase_trials(experiment)
+    assert failed.user_attrs[TRIAL_OUTCOME_ATTR]["abort"] and stale.state.name == "RUNNING"
+
+    idle = inspect_status(experiment, validate_ledger(experiment))
+    assert "previously aborted" in str(idle.refusals["p"])
+    with pytest.raises(PhaseSweepError, match="previously aborted"):
+        run_experiment(experiment)
+
+
 def test_a_reboot_leaves_its_launching_attempt_interrupted(tmp_path: Path) -> None:
     """An attempt a reboot cut off, still ``launching`` with an identity from another boot, reruns as interrupted, and the live process that now holds its pid and start time is left alone."""
     experiment = make_experiment(persistent=tmp_path, n_trials=1)

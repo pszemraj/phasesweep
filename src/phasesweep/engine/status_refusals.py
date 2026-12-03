@@ -92,17 +92,19 @@ def _study_diagnostics(
             return None, ()
         projected = study_named(recovery.studies, study.study_name)
         assert projected is not None
-        study = projected
+        recorded, study = study, projected
         _validate_recorded_adoption_target(experiment, phase, study, recovery.studies)
         policy = _load_phase_policy_state(study, experiment)
-        # An abort that follows only from how a RUNNING trial would settle is not recorded yet:
-        # status already says to rerun to settle the trial, and that run reports the abort
-        # beside the trial's failure reason.
-        forecast = bool(recovery.running.get(study.study_name))
-        if not forecast and not _at_accepted_partial_target(
-            _load_accepted_partial_decision(study), phase
-        ):
+        if not _at_accepted_partial_target(_load_accepted_partial_decision(study), phase):
             refusal = _phase_refusal(experiment, phase, study, policy)
+            if refusal is not None and recovery.running.get(study.study_name):
+                # An abort that follows only from how a RUNNING trial would settle is not
+                # recorded yet: status already says to rerun to settle the trial, and that run
+                # reports the abort beside the trial's failure reason. One a finished trial
+                # already recorded stands.
+                refusal = _phase_refusal(
+                    experiment, phase, recorded, _load_phase_policy_state(recorded, experiment)
+                )
             if refusal is not None:
                 return refusal, ()
         return None, _selection_evidence(experiment, phase, study)
