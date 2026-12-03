@@ -29,7 +29,7 @@ from phasesweep.engine.state import TrialStateName, WinnerSourceKind
 from phasesweep.errors import with_fix
 from phasesweep.mcp import MCP_EXTRA_INSTALL_COMMAND, agent_prompt_text
 from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger, AuditTransport
-from phasesweep.mcp.errors import CatalogError, McpToolError
+from phasesweep.mcp.errors import CatalogError, CatalogReloadRefusal, McpToolError
 from phasesweep.mcp.failures import FailurePayload
 from phasesweep.mcp.redaction import ResultSource
 from phasesweep.mcp.registry import Registry
@@ -39,6 +39,7 @@ from phasesweep.mcp.snapshots import (
     McpPublicationState,
     MetricSnapshot,
     RepeatsSpread,
+    RereadPendingSnapshot,
     TieGroupSnapshot,
 )
 from phasesweep.mcp.tool_names import (
@@ -246,7 +247,7 @@ class CatalogStatusPayload(_ToolPayload):
     """Freshness of the catalog used to answer a read."""
 
     stale: bool
-    reload_refusal: Literal["invalid", "state_dir_changed"] | None
+    reload_refusal: CatalogReloadRefusal | None
     remediation: str | None
 
 
@@ -386,18 +387,6 @@ class GetLatestRunResult(_ToolPayload):
     run: RunPayload | None
 
 
-class RereadPendingPayload(_ToolPayload):
-    """Finished trials the next run can reuse under the current reading settings."""
-
-    statement: str = Field(
-        description="Which settings changed and when the next run can reuse the trials."
-    )
-    finished_trials: int = Field(
-        ge=0,
-        description="Finished trials whose outcomes can be carried or whose evidence can be read again.",
-    )
-
-
 class PhaseStatusPayload(_ToolPayload):
     """Per-phase status without filesystem paths."""
 
@@ -474,7 +463,7 @@ class PhaseStatusPayload(_ToolPayload):
             "fields are then null."
         )
     )
-    reread_pending: RereadPendingPayload | None = Field(
+    reread_pending: RereadPendingSnapshot | None = Field(
         default=None,
         description=(
             "Set when a reading setting (metric extractor or goal, constraints, gates) changed "

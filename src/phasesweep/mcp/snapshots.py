@@ -82,10 +82,14 @@ class RunningAttemptSnapshot(_SnapshotModel):
 
 
 class RereadPendingSnapshot(_SnapshotModel):
-    """A phase whose counts wait for the next run to re-read kept evidence."""
+    """Finished trials the next run can reuse under the current reading settings."""
 
-    statement: str
-    finished_trials: NonNegativeInt
+    statement: str = Field(
+        description="Which settings changed and when the next run can reuse the trials."
+    )
+    finished_trials: NonNegativeInt = Field(
+        description="Finished trials whose outcomes can be carried or whose evidence can be read again.",
+    )
 
 
 class PhaseStatusSnapshot(_SnapshotModel):
