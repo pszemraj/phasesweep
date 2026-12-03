@@ -929,12 +929,14 @@ def test_status_and_show_winners_report_a_corrupt_publication_and_exit_nonzero(
 
 
 @requires_nonroot
+@pytest.mark.parametrize("filename", ["config.snapshot.yaml", "reproducibility.json"])
 def test_status_reports_an_unreadable_snapshot_as_permission_denied(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    filename: str,
 ) -> None:
-    """A snapshot this user may not read reports permission, not corruption.
+    """An unreadable provenance file reports permission denied.
 
     ``config.snapshot.yaml`` is owner-only, so a second operator inspecting a
     healthy tree must not be told the publication no longer validates and to
@@ -946,7 +948,7 @@ def test_status_reports_an_unreadable_snapshot_as_permission_denied(
     config_path, experiment = materialized.config_path, materialized.experiment
     generation_id = published_generation_id(experiment)
     assert generation_id is not None
-    snapshot = _generation_dir(_experiment_dir(experiment), generation_id) / "config.snapshot.yaml"
+    snapshot = _generation_dir(_experiment_dir(experiment), generation_id) / filename
     original_mode = stat.S_IMODE(snapshot.stat().st_mode)
     snapshot.chmod(0o000)
     try:
@@ -960,9 +962,12 @@ def test_status_reports_an_unreadable_snapshot_as_permission_denied(
     payload = yaml.safe_load(captured.out)
     assert payload["publication_integrity"] == "permission_denied"
     assert "permission denied" in payload["publication_error"]
+    assert "not readable as this user" in payload["publication_error"]
+    assert payload["published_generation_id"] is None
     assert "missing or unreadable" not in payload["publication_error"]
     assert "permission denied" in captured.err
     assert "Re-read it as the publishing user" in captured.err
+    assert published_generation_id(experiment) == generation_id
 
 
 @pytest.mark.parametrize(

@@ -1425,32 +1425,6 @@ def test_read_side_rejects_generation_with_tampered_provenance_file(
     assert read_result(experiment)[1] == []
 
 
-@requires_nonroot
-@pytest.mark.parametrize("filename", [_CONFIG_SNAPSHOT_NAME, _REPRODUCIBILITY_NAME])
-def test_unreadable_provenance_file_reports_permission_denied_not_corruption(
-    tmp_path: Path,
-    filename: str,
-) -> None:
-    """A provenance file this user may not read reports ``permission_denied`` and names the publishing user."""
-    experiment, generation_id = golden_publication(tmp_path)
-
-    target = _generation_dir(_experiment_dir(experiment), generation_id) / filename
-    original_mode = stat.S_IMODE(target.stat().st_mode)
-    target.chmod(0o000)
-    try:
-        status = read_status(experiment)
-        assert status["publication_integrity"] == "permission_denied"
-        assert "permission denied" in status["publication_error"]
-        assert "not readable as this user" in status["publication_error"]
-        assert "missing or unreadable" not in status["publication_error"]
-        assert status["published_generation_id"] is None
-    finally:
-        target.chmod(original_mode)
-
-    # Restoring the mode restores the publication: nothing was ever corrupt.
-    assert published_generation_id(experiment) == generation_id
-
-
 def test_partially_dropped_provenance_record_is_current_format_tampering(tmp_path: Path) -> None:
     """Half a provenance record is a current-format tamper, not valid state.
 
