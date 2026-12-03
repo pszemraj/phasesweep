@@ -191,11 +191,11 @@ def test_macos_system_temp_aliases_share_physical_host_locks(monkeypatch, alias)
 
         (physical / "linked").symlink_to(physical, target_is_directory=True)
         monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(aliased / "linked"))
-        with pytest.raises(runtime_files.UnsafeLockPathError, match="unsafe path component"):
+        with pytest.raises(runtime_files.UnsafeLockPathError, match="is a symlink"):
             runtime_files.lock_dir()
         monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(aliased))
         monkeypatch.setattr(runtime_files, "sys", SimpleNamespace(platform="linux"))
-        with pytest.raises(runtime_files.UnsafeLockPathError, match="unsafe path component"):
+        with pytest.raises(runtime_files.UnsafeLockPathError, match="is a symlink"):
             runtime_files.lock_dir()
 
 
