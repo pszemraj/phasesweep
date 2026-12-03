@@ -1011,30 +1011,46 @@ def test_dead_runner_without_status_stays_live_until_recovery_evidence(tmp_path:
 
 
 @pytest.mark.parametrize(
-    ("confirmed", "accepted"), [(True, True), (1, False), (1.0, False), (False, False)]
+    ("record_fields", "include_reaped", "accepted"),
+    [
+        pytest.param({}, True, True, id="json-true"),
+        pytest.param({"cleanup_confirmed": 1}, True, False, id="confirmation-int"),
+        pytest.param({"cleanup_confirmed": 1.0}, True, False, id="confirmation-float"),
+        pytest.param({"cleanup_confirmed": False}, True, False, id="confirmation-false"),
+        pytest.param({"config_sha256": "b" * 64}, False, False, id="hash_of_another_config"),
+        pytest.param({}, False, False, id="missing_reaped_fields"),
+        pytest.param(
+            {"reaped_attempt_ids": "not-a-list"}, False, False, id="reaped_ids_not_a_list"
+        ),
+        pytest.param({"reaped_attempt_ids": [""]}, False, False, id="reaped_ids_blank_entry"),
+        pytest.param({"reaped_attempt_ids": [1]}, False, False, id="reaped_ids_non_string_entry"),
+        pytest.param({"reaped_attempt_ids": {}}, False, False, id="reaped_ids_mapping"),
+    ],
 )
 def test_cleanup_recovery_record_counts_only_a_json_true_confirmation(
-    tmp_path: Path, confirmed: object, accepted: bool
+    tmp_path: Path, record_fields: dict[str, object], include_reaped: bool, accepted: bool
 ) -> None:
-    """A recovery record releases a dead run only when ``cleanup_confirmed`` is JSON ``true``."""
+    """A matching recovery record needs a JSON true confirmation and valid reaped details."""
     store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-1")
+    handle = make_dead_run_handle(run_id="exp-1", config_sha256="a" * 64)
     store.create(handle)
-    private_atomic_write_text(
-        store.cleanup_recovery_path("exp-1"),
-        json.dumps(
-            {
-                "run_id": "exp-1",
-                "config_sha256": handle.config_sha256,
-                "cleanup_confirmed": confirmed,
-                "reaped_attempt_ids": [],
-                "reaped_attempt_locations": {},
-            }
-        ),
-    )
+    record: dict[str, object] = {
+        "run_id": handle.run_id,
+        "config_sha256": handle.config_sha256,
+        "cleanup_confirmed": True,
+    }
+    if include_reaped:
+        record.update(reaped_attempt_ids=[], reaped_attempt_locations={})
+    else:
+        write_unsafe_cleanup_status(store, handle.run_id)
+    record.update(record_fields)
+    private_atomic_write_text(store.cleanup_recovery_path(handle.run_id), json.dumps(record))
 
     assert (store.cleanup_recovery(handle) is not None) is accepted
-    assert store.observe(handle).state == ("failed" if accepted else "running")
+    observation = store.observe(handle)
+    assert observation.state == ("failed" if accepted else "running")
+    if not include_reaped:
+        assert observation.recovery_required
 
 
 @pytest.mark.parametrize(
@@ -1224,48 +1240,6 @@ def test_confirmed_terminal_status_supersedes_stale_cleanup_marker(tmp_path: Pat
     assert not observation.cleanup_recovery_required
     assert not observation.recovery_required
     assert tree_snapshot(tmp_path / "state") == before
-
-
-@pytest.mark.parametrize(
-    "record_fields",
-    [
-        pytest.param({"config_sha256": "b" * 64}, id="hash_of_another_config"),
-        pytest.param({}, id="missing_reaped_fields"),
-        pytest.param({"reaped_attempt_ids": "not-a-list"}, id="reaped_ids_not_a_list"),
-        pytest.param({"reaped_attempt_ids": [""]}, id="reaped_ids_blank_entry"),
-        pytest.param({"reaped_attempt_ids": [1]}, id="reaped_ids_non_string_entry"),
-        pytest.param({"reaped_attempt_ids": {}}, id="reaped_ids_mapping"),
-    ],
-)
-def test_cleanup_recovery_rejects_records_that_cannot_release_the_reservation(
-    tmp_path: Path,
-    record_fields: dict[str, object],
-) -> None:
-    """A recovery record for another config, missing a reaped field, or malformed is refused.
-
-    ``record_fields`` overrides a record that is otherwise valid for the handle
-    but carries no reaped details.
-    """
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="exp-1", config_sha256="a" * 64)
-    store.create(handle)
-    write_unsafe_cleanup_status(store, handle.run_id)
-    private_atomic_write_text(
-        store.cleanup_recovery_path(handle.run_id),
-        json.dumps(
-            {
-                "run_id": handle.run_id,
-                "config_sha256": handle.config_sha256,
-                "cleanup_confirmed": True,
-                **record_fields,
-            }
-        ),
-    )
-
-    assert not store.cleanup_recovery(handle)
-    observation = store.observe(handle)
-    assert observation.state == "running"
-    assert observation.recovery_required
 
 
 def test_cleanup_recovered_attempt_evidence_uses_one_authorized_snapshot(
