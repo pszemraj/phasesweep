@@ -97,14 +97,19 @@ def _study_diagnostics(
         policy = _load_phase_policy_state(study, experiment)
         if not _at_accepted_partial_target(_load_accepted_partial_decision(study), phase):
             refusal = _phase_refusal(experiment, phase, study, policy)
-            if refusal is not None and recovery.running.get(study.study_name):
+            if (
+                refusal is not None
+                and recovery.running.get(study.study_name)
+                and _phase_refusal(
+                    experiment, phase, recorded, _load_phase_policy_state(recorded, experiment)
+                )
+                is None
+            ):
                 # An abort that follows only from how a RUNNING trial would settle is not
                 # recorded yet: status already says to rerun to settle the trial, and that run
                 # reports the abort beside the trial's failure reason. One a finished trial
-                # already recorded stands.
-                refusal = _phase_refusal(
-                    experiment, phase, recorded, _load_phase_policy_state(recorded, experiment)
-                )
+                # already recorded is shown with the step the settled study will need.
+                refusal = None
             if refusal is not None:
                 return refusal, ()
         return None, _selection_evidence(experiment, phase, study)
