@@ -1,11 +1,11 @@
 # Golden ledger fixture
 
-The `current-journal` fixture contains on-disk output produced through PhaseSweep's public API:
+The `current-journal` fixture contains on-disk output produced through PhaseSweep's public API. It is tracked as one deterministic zip, `current-journal.zip`, because its generated data is not reviewed line by line. The archive's members are:
 
 ```text
-current-journal/manifest.json          inventory record: backend, modes, expected verdicts, provenance
-current-journal/ledger/study.journal   journal ledger
-current-journal/artifact_root/t/...    the artifact tree that claimed that ledger
+manifest.json          inventory record: backend, modes, expected verdicts, provenance
+ledger/study.journal   journal ledger
+artifact_root/t/...    the artifact tree that claimed that ledger
 ```
 
 Use `golden_publication` from [`ledger_fixtures.py`](../../ledger_fixtures.py) for a temporary copy of the published tree and its generation ID. The [read-path matrix](../../test_ledger_read_paths.py) uses `materialize` from the same module to configure each mode, relocate bindings in `tree` mode, and snapshot bytes before the read.
@@ -28,11 +28,10 @@ The fixture is regenerated, never hand-edited. From the repository root:
 python -m tests.fixtures.make_ledger_fixtures
 ```
 
-`--out DIR` writes the fixture to another directory, `--notes TEXT` replaces its manifest notes, and `-v` raises log verbosity. Generation fails if the produced bytes disagree with the expected read verdicts. The first change on a branch to a persisted record sets its own schema and its enclosing stamp to one above `main`'s, all in [`src/phasesweep/formats.py`](../../../src/phasesweep/formats.py): `STUDY_SCHEMA_VERSION` for ledger records or `ARTIFACT_ROOT_BINDING_SCHEMA_VERSION` for artifact-root records. Then set `TARGET_STUDY_SCHEMA_VERSION` and `TARGET_BINDING_SCHEMA_VERSION` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py) to the matching source constants, and update the `Binding schema` column above. Later changes to a record's layout on the same branch keep those numbers; regenerate the fixture each time.
+`--out DIR` names the directory that receives `current-journal.zip`, `--notes TEXT` replaces its manifest notes, and `-v` raises log verbosity. Generation fails if the produced bytes disagree with the expected read verdicts. The first change on a branch to a persisted record sets its own schema and its enclosing stamp to one above `main`'s, all in [`src/phasesweep/formats.py`](../../../src/phasesweep/formats.py): `STUDY_SCHEMA_VERSION` for ledger records or `ARTIFACT_ROOT_BINDING_SCHEMA_VERSION` for artifact-root records. Then set `TARGET_STUDY_SCHEMA_VERSION` and `TARGET_BINDING_SCHEMA_VERSION` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py) to the matching source constants, and update the `Binding schema` column above. Later changes to a record's layout on the same branch keep those numbers; regenerate the fixture each time.
 
-The generator keeps the fixture tracked and independent of the generating host:
+The generator keeps the fixture independent of the generating host:
 
-- `artifact_root/t/.gitignore` contains `!*`, allowing the generated tree to be tracked.
 - `execution.inherit_env: none` uses the pinned `FIXTURE_ENVIRONMENT` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py): `PATH=/usr/bin:/bin`, `HOME=/home/phasesweep`, `USER=LOGNAME=phasesweep`, `LANG=C.UTF-8`, `TZ=UTC`, and `LC_ALL` unset. These values are stored in the ledger under the [trainer contract](../../../docs/config.md#trainer-contract). The trainer uses the shell's `printf` builtin.
 - `execution.cwd: /` keeps the experiment fingerprints independent of the generating checkout and invocation directory.
 

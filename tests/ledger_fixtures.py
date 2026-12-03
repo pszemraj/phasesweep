@@ -1,6 +1,6 @@
 """Discover, materialize, and police the golden ledger fixtures.
 
-The fixtures under ``tests/fixtures/ledgers`` are real on-disk PhaseSweep
+The fixture archives under ``tests/fixtures/ledgers`` contain real on-disk PhaseSweep
 output, so a test that reads one has to answer two questions before it can
 assert anything: where does the copy live, and what did it look like before the
 read? :func:`materialize` answers both, and :func:`forbid_file_backed_storage`
@@ -14,13 +14,13 @@ import contextlib
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import stat
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn, ParamSpec, Protocol
+from zipfile import ZipFile
 
 import pytest
 import yaml
@@ -141,7 +141,7 @@ def readonly_tree(root: Path) -> Iterator[None]:
 
 @dataclass(frozen=True)
 class LedgerFixture:
-    """One committed golden ledger fixture and its manifest."""
+    """One committed golden ledger archive and its manifest."""
 
     name: str
     path: Path
@@ -199,20 +199,17 @@ def discover_ledger_fixtures() -> list[LedgerFixture]:
     """Load every committed golden ledger fixture, in name order.
 
     :return list[LedgerFixture]: Fixtures with their parsed manifests.
-    :raises FileNotFoundError: A fixture directory carries no manifest.
+    :raises KeyError: A fixture archive carries no manifest.
     """
     fixtures: list[LedgerFixture] = []
-    for path in sorted(LEDGER_FIXTURE_ROOT.iterdir()):
-        if not path.is_dir():
-            continue
-        manifest_path = path / "manifest.json"
-        if not manifest_path.is_file():
-            raise FileNotFoundError(f"{path} has no manifest.json; regenerate the fixtures")
+    for path in sorted(LEDGER_FIXTURE_ROOT.glob("*.zip")):
+        with ZipFile(path) as archive:
+            manifest = json_object(json.loads(archive.read("manifest.json")))
         fixtures.append(
             LedgerFixture(
-                name=path.name,
+                name=path.stem,
                 path=path,
-                manifest=json_object(json.loads(manifest_path.read_text(encoding="utf-8"))),
+                manifest=manifest,
             )
         )
     return fixtures
@@ -221,7 +218,7 @@ def discover_ledger_fixtures() -> list[LedgerFixture]:
 def fixture_by_name(name: str) -> LedgerFixture:
     """Return one committed fixture by name.
 
-    :param str name: Fixture directory name.
+    :param str name: Fixture archive stem.
     :return LedgerFixture: The matching fixture.
     :raises KeyError: No committed fixture carries that name.
     """
@@ -232,22 +229,15 @@ def fixture_by_name(name: str) -> LedgerFixture:
 
 
 def copy_fixture(name: str, dest: Path) -> Path:
-    """Copy one committed fixture tree to a writable location.
+    """Extract one committed fixture archive to a writable location.
 
-    The MCP run store is a private namespace whose permissions git cannot
-    carry, so it is restored here rather than left at the checkout's umask.
-
-    :param str name: Fixture directory name.
+    :param str name: Fixture archive stem.
     :param Path dest: Destination directory, which must not already exist.
-    :return Path: The copied fixture root.
+    :return Path: The extracted fixture root.
     """
-    shutil.copytree(fixture_by_name(name).path, dest)
-    mcp_state = dest / "mcp_state"
-    if mcp_state.is_dir():
-        mcp_state.chmod(0o700)
-        for child in mcp_state.rglob("*"):
-            if child.is_dir():
-                child.chmod(0o700)
+    dest.mkdir(parents=True)
+    with ZipFile(fixture_by_name(name).path) as archive:
+        archive.extractall(dest)
     return dest
 
 
@@ -338,17 +328,17 @@ def _rebind_studies(experiment: Experiment, ledger: Path) -> None:
 
 
 def materialize(name: str, tmp_path: Path, *, mode: str) -> Materialized:
-    """Copy one fixture into ``tmp_path`` and build the config that reads it.
+    """Extract one fixture into ``tmp_path`` and build the config that reads it.
 
-    ``tree`` mode copies the whole fixture, so the read sees the ledger *and*
-    the artifact root that claimed it. ``ledger-only`` copies just the ledger
+    ``tree`` mode extracts the whole fixture, so the read sees the ledger *and*
+    the artifact root that claimed it. ``ledger-only`` extracts just the ledger
     and points the experiment at a workdir that does not exist, which is the
     case a binding cannot answer and the ledger format scan must.
 
     The config file and any MCP state a caller needs live beside ``root``, not
     inside it, so ``root`` holds fixture bytes and nothing else.
 
-    :param str name: Fixture directory name.
+    :param str name: Fixture archive stem.
     :param Path tmp_path: Per-test temporary directory.
     :param str mode: ``"tree"`` or ``"ledger-only"``.
     :return Materialized: Copied tree, its experiment, and its byte snapshot.
@@ -363,7 +353,10 @@ def materialize(name: str, tmp_path: Path, *, mode: str) -> Materialized:
         workdir = root / "artifact_root"
     else:
         root.mkdir()
-        shutil.copytree(fixture.path / "ledger", root / "ledger")
+        with ZipFile(fixture.path) as archive:
+            archive.extractall(
+                root, members=(name for name in archive.namelist() if name.startswith("ledger/"))
+            )
         # Never created: a read path that materializes it has written.
         workdir = root / "unvisited_workdir"
     experiment = write_fixture_config(

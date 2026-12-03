@@ -5,8 +5,8 @@ never constructs file-backed storage, invariant 6 ("Read paths construct and
 write nothing"); and it validates the artifact-root binding and then the
 ledger format *before* any bind, claim, or open, leaving the bytes untouched
 when it refuses, invariant 2 ("Validation writes nothing"). The golden
-fixture under ``tests/fixtures/ledgers`` is real PhaseSweep output for these
-checks to run against, rather than bytes a test invented.
+fixture archive under ``tests/fixtures/ledgers`` holds real PhaseSweep output
+that tests extract for these checks, rather than bytes a test invented.
 
 ``mcp-recover-inspect`` is held to the weaker half on purpose: recovery
 preflight legitimately needs live ``Study`` objects, so it is not under the
@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import TYPE_CHECKING
+from zipfile import ZipFile
 
 import pytest
 import yaml
@@ -36,6 +37,7 @@ from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.runs import RunStore
 from phasesweep.mcp.snapshots import capture_result_snapshot
 from tests.conftest import invoke_cli_boundary
+from tests.fixtures.make_ledger_fixtures import pack_fixture
 from tests.ledger_fixtures import (
     LEDGER_MODES,
     Materialized,
@@ -288,12 +290,12 @@ def test_current_fixture_carries_this_release_format(tmp_path: Path) -> None:
 
     assert stamps == [STUDY_SCHEMA_VERSION], (
         f"{fixture_name} stamps {stamps}, not the current study schema "
-        f"{STUDY_SCHEMA_VERSION}; regenerate tests/fixtures/ledgers"
+        f"{STUDY_SCHEMA_VERSION}; regenerate tests/fixtures/ledgers/{fixture_name}.zip"
     )
     assert fixture.manifest["binding_schema_version"] == ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, (
         f"{fixture_name} records binding schema "
         f"{fixture.manifest['binding_schema_version']}, not the current "
-        f"{ARTIFACT_ROOT_BINDING_SCHEMA_VERSION}; regenerate tests/fixtures/ledgers"
+        f"{ARTIFACT_ROOT_BINDING_SCHEMA_VERSION}; regenerate tests/fixtures/ledgers/{fixture_name}.zip"
     )
 
 
@@ -326,6 +328,24 @@ def test_fixture_fingerprints_do_not_depend_on_the_working_directory(
     summary = yaml.safe_load((generation / "summary.yaml").read_text())
     assert winner["phase_fingerprint"] == _phase_fingerprint(experiment, phase, {})
     assert summary["config_fingerprint"] == _experiment_semantic_fingerprint(experiment)
+
+
+def test_fixture_archive_is_deterministic_and_contains_sorted_files(tmp_path: Path) -> None:
+    """Packing identical fixture bytes yields identical archives with sorted file members only."""
+    root = tmp_path / "tree"
+    (root / "a").mkdir(parents=True)
+    members = ("z.txt", "a/inner.txt", "a.txt")
+    for name in members:
+        (root / name).write_text(name, encoding="utf-8")
+    first, second = tmp_path / "first.zip", tmp_path / "second.zip"
+
+    pack_fixture(root, first)
+    pack_fixture(root, second)
+
+    assert first.read_bytes() == second.read_bytes()
+    with ZipFile(first) as archive:
+        assert archive.namelist() == sorted(members)
+        assert all(not member.is_dir() for member in archive.infolist())
 
 
 def test_required_ledger_fixtures_are_present() -> None:
