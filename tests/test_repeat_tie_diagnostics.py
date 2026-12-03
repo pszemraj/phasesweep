@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 
 import optuna
@@ -10,15 +9,7 @@ import pytest
 
 from phasesweep.config.search import Repeats, Sampler
 from phasesweep.engine.selection import select_winner
-from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
-    GENERATION_ID_ATTR,
-    OBJECTIVE_PROVENANCE_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
-    TRAINER_INPUT_ATTR,
-    TRIAL_DIR_ATTR,
-)
-from tests.conftest import add_synthetic_trial, log_regex_provenance, make_experiment
+from tests.conftest import add_synthetic_trial, make_experiment
 
 
 @pytest.mark.parametrize("other_x", [1, 2])
@@ -48,14 +39,9 @@ def test_repeat_tie_warning_names_the_group_gap_and_pooled_threshold(
                     "x": optuna.distributions.IntDistribution(0, 10),
                     "seed": optuna.distributions.IntDistribution(0, 1),
                 },
-                user_attrs={
-                    GENERATION_ID_ATTR: "generation-a",
-                    ATTEMPT_ID_ATTR: f"attempt-{number}",
-                    TRIAL_DIR_ATTR: f"/runs/p/trial_{number:05d}__attempt-{number}",
-                    OBJECTIVE_PROVENANCE_ATTR: json.dumps(log_regex_provenance()),
-                    TRAINER_ENV_DIGEST_ATTR: "a" * 64,
-                    TRAINER_INPUT_ATTR: {"schema_version": 1},
-                },
+                allocated=True,
+                generation_id="generation-a",
+                trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
             )
 
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):

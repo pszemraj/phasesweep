@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 from pathlib import Path
@@ -33,12 +32,6 @@ from phasesweep.engine.selection import (
     select_winner,
 )
 from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
-    GENERATION_ID_ATTR,
-    OBJECTIVE_PROVENANCE_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
-    TRAINER_INPUT_ATTR,
-    TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
 from phasesweep.evidence.models import JsonEnvelopeExtractor, LogRegexExtractor
@@ -50,7 +43,6 @@ from tests.conftest import (
     add_synthetic_trial,
     bounded_metric,
     invoke_cli,
-    log_regex_provenance,
     make_experiment,
     phase_study,
     phase_trials,
@@ -102,14 +94,6 @@ def _edge_warnings(
             name: optuna.distributions.CategoricalDistribution([value])
             for name, value in params.items()
         }
-        attrs: dict[str, JsonValue] = {
-            GENERATION_ID_ATTR: "generation-a",
-            ATTEMPT_ID_ATTR: f"attempt-{number}",
-            TRIAL_DIR_ATTR: f"/runs/p/trial_{number:05d}__attempt-{number}",
-            OBJECTIVE_PROVENANCE_ATTR: json.dumps(log_regex_provenance()),
-            TRAINER_ENV_DIGEST_ATTR: "a" * 64,
-            TRAINER_INPUT_ATTR: {"schema_version": 1},
-        }
         if isinstance(outcome, float) or outcome == "infeasible":
             value = outcome if isinstance(outcome, float) else 9.0
             add_synthetic_trial(
@@ -117,7 +101,9 @@ def _edge_warnings(
                 value=value,
                 params=params,
                 distributions=distributions,
-                user_attrs=attrs,
+                allocated=True,
+                generation_id="generation-a",
+                trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
             )
             continue
         failure = {TRIAL_OUTCOME_ATTR: trial_outcome(number + 1, "interrupted")}
