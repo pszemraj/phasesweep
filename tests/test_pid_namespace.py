@@ -298,11 +298,16 @@ def test_absence_proof_finds_a_recorded_process_or_surviving_group(
     assert str(pid) in blocker
 
 
-def test_a_readable_link_to_another_namespace_rules_a_candidate_out(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("nspid", "namespace"),
+    [pytest.param([7], INITIAL_READER, id="host"), pytest.param([502, 7], OTHER, id="other")],
+)
+def test_a_process_in_another_namespace_is_not_a_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nspid: list[int], namespace: str
 ) -> None:
+    """A readable namespace different from the recorded namespace excludes the process."""
     proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, 502, nspid=[502, 7], namespace=OTHER)
+    _write_process(proc, nspid[0], nspid=nspid, namespace=namespace)
 
     assert recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,)) is None
 
@@ -344,15 +349,6 @@ def test_a_group_match_at_an_outer_level_blocks_despite_a_readable_link(
 
     assert blocker is not None
     assert "505" in blocker
-
-
-def test_a_host_process_is_never_a_candidate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, 7, nspid=[7], namespace=INITIAL_READER)
-
-    assert recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,)) is None
 
 
 def test_absence_proof_ignores_a_process_that_exits_during_the_scan(
