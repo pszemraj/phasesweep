@@ -463,6 +463,20 @@ def test_trial_command_requires_live_override_placeholder(
             "echo {trail_dir} {overrides}", "unknown placeholder", id="unknown_placeholder"
         ),
         pytest.param("echo {trial_dir", "unbalanced braces", id="unbalanced_brace"),
+        *(
+            (
+                f"echo {formatted} {{overrides}}",
+                r"(?s)\A(?!.*unbalanced braces).*placeholders take no format spec or conversion.*"
+                + ".*".join(map(re.escape, formatted.split())),
+            )
+            for formatted in (
+                "{trial_id:05d}",
+                "{phase!r}",
+                "{trial_dir:{phase}}",
+                "{trial_dir:>10}",
+                "{trial_id:05d} {phase!r}",
+            )
+        ),
         pytest.param(
             "echo {trial_dir.foo} {overrides}",
             r"unknown placeholder\(s\) \{trial_dir\.foo\}",
@@ -483,25 +497,6 @@ def test_trial_command_requires_live_override_placeholder(
 def test_trial_command_malformed_template_rejected(template: str, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         make_experiment(trial_command=template, n_trials=1)
-
-
-@pytest.mark.parametrize(
-    "placeholder", ["{trial_id:05d}", "{phase!r}", "{trial_dir:{phase}}", "{trial_dir:>10}"]
-)
-def test_trial_command_rejects_format_specs_and_conversions(placeholder: str) -> None:
-    with pytest.raises(ValueError) as caught:
-        make_experiment(trial_command=f"echo {placeholder} {{overrides}}", n_trials=1)
-    message = str(caught.value)
-    assert "placeholders take no format spec or conversion" in message
-    assert placeholder in message
-    assert "unbalanced braces" not in message
-
-
-def test_trial_command_reports_all_formatted_placeholders() -> None:
-    with pytest.raises(ValueError) as caught:
-        make_experiment(trial_command="echo {trial_id:05d} {phase!r} {overrides}")
-    assert "{trial_id:05d}" in str(caught.value)
-    assert "{phase!r}" in str(caught.value)
 
 
 def test_invalid_trainer_config_is_not_misreported_as_a_command_template_error() -> None:
