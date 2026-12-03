@@ -293,54 +293,43 @@ def test_a_tree_at_another_path_is_refused_as_created_elsewhere(tmp_path: Path) 
     assert caught.value.remediation == f"Use the tree at the recorded path, or {FRESH_STUDY}."
 
 
-def test_a_binding_for_another_experiment_names_both_experiments(tmp_path: Path) -> None:
-    """The experiment the tree was created for is shown beside the configured one."""
-    experiment, _ = _bound_tree(tmp_path, experiment="renamed")
-
+@pytest.mark.parametrize(
+    ("recorded", "message", "absent", "fields"),
+    [
+        (
+            {"experiment": "renamed"},
+            "was created for experiment 'renamed', not {experiment}.",
+            "storage",
+            "`experiment`",
+        ),
+        (
+            {"storage_key": "0" * 64},
+            "was created with a different storage ledger than this config names.",
+            "experiment",
+            "`storage`",
+        ),
+        (
+            {"experiment": "renamed", "storage_key": None},
+            "was created for experiment 'renamed', not {experiment}, and with a different storage ledger than this config names.",
+            None,
+            "`experiment` and `storage`",
+        ),
+    ],
+    ids=["experiment", "ledger", "experiment-and-ledger"],
+)
+def test_a_binding_for_another_experiment_or_ledger_names_the_mismatch(
+    tmp_path: Path, recorded: dict[str, object], message: str, absent: str | None, fields: str
+) -> None:
+    """The refusal identifies each changed owner and the corresponding fix."""
+    experiment, _ = _bound_tree(tmp_path, **recorded)
     with pytest.raises(ArtifactRootConflictError) as caught:
         _check_artifact_root_binding(experiment)
-
-    assert f"was created for experiment 'renamed', not {experiment.experiment!r}." in str(
-        caught.value
-    )
-    assert "storage" not in str(caught.value)
+    assert message.format(experiment=repr(experiment.experiment)) in str(caught.value)
+    assert absent is None or absent not in str(caught.value)
     assert caught.value.remediation is not None
-    assert caught.value.remediation == (
-        f"Restore the `experiment` this tree was created with, or {FRESH_STUDY}."
-    )
-
-
-def test_a_binding_for_another_ledger_names_the_storage(tmp_path: Path) -> None:
-    """A changed ``storage`` is the cause named, not a ledger-or-experiment guess."""
-    experiment, _ = _bound_tree(tmp_path, storage_key="0" * 64)
-
-    with pytest.raises(ArtifactRootConflictError) as caught:
-        _check_artifact_root_binding(experiment)
-
-    assert "was created with a different storage ledger than this config names." in str(
-        caught.value
-    )
-    assert "experiment" not in str(caught.value)
-    assert caught.value.remediation is not None
-    assert caught.value.remediation == (
-        f"Restore the `storage` this tree was created with, or {FRESH_STUDY}."
-    )
-
-
-def test_a_binding_for_another_experiment_and_ledger_names_both(tmp_path: Path) -> None:
-    """Both differing fields are named, in one sentence."""
-    experiment, _ = _bound_tree(tmp_path, experiment="renamed", storage_key=None)
-
-    with pytest.raises(ArtifactRootConflictError) as caught:
-        _check_artifact_root_binding(experiment)
-
     assert (
-        f"was created for experiment 'renamed', not {experiment.experiment!r}, and with a "
-        "different storage ledger than this config names."
-    ) in str(caught.value)
-    assert caught.value.remediation is not None
-    assert caught.value.remediation.startswith(
-        "Restore the `experiment` and `storage` this tree was created with"
+        caught.value.remediation
+        == f"Restore the {fields} this tree was created with, or {FRESH_STUDY}."
     )
 
 
