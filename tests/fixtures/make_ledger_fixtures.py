@@ -466,13 +466,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     """Generate the golden ledger fixture.
 
-    :param list[str] | None argv: Arguments after the program name.
     :return int: ``0`` on success, ``1`` on a generation failure, ``2`` on bad input.
     """
-    args = parse_args(argv)
+    args = parse_args(None)
     logging.basicConfig(
         level=max(logging.WARNING - 10 * args.verbose, logging.DEBUG),
         stream=sys.stderr,

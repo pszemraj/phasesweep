@@ -126,7 +126,6 @@ def fabricate_stale_trial(
     phase_name: str,
     *,
     attempt_id: str,
-    generation_id: str = "old-generation",
     persist_attempt_id: bool = True,
     persist_generation_id: bool = True,
     study: optuna.Study | None = None,
@@ -143,7 +142,7 @@ def fabricate_stale_trial(
     trial.set_user_attr(TRAINER_ENV_ATTR, dict(identity.tracked))
     trial_dir, attempt_dir = make_stale_trial_dirs(experiment, phase_name, trial.number, attempt_id)
     if persist_generation_id:
-        trial.set_user_attr(GENERATION_ID_ATTR, generation_id)
+        trial.set_user_attr(GENERATION_ID_ATTR, "old-generation")
     if persist_attempt_id:
         trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
     trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))

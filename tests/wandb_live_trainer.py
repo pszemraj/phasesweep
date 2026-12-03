@@ -94,7 +94,7 @@ def _resumable(interrupt_marker: Path) -> None:
                 time.sleep(600)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     """Train with full-batch SGD for 20 steps, logging held-out loss every 5.
 
     Eval metrics use their own ``eval/step`` x-axis and a ``min`` summary, so
@@ -102,7 +102,6 @@ def main(argv: list[str] | None = None) -> int:
     each evaluation ran at. With ``--interrupt_marker`` the trainer logs the resumable
     curve instead.
 
-    :param list[str] | None argv: Command-line arguments.
     :return int: Process exit code.
     """
     parser = argparse.ArgumentParser(description=__doc__)
@@ -110,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--weight_decay", type=float, default=0.0)
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--interrupt_marker", type=Path, default=None)
-    args = parser.parse_args(argv)
+    args = parser.parse_args()
     parameters = {"learning_rate": args.learning_rate, "weight_decay": args.weight_decay}
     args.receipt.write_text(json.dumps(parameters) + "\n", encoding="utf-8")
     if args.interrupt_marker is not None:

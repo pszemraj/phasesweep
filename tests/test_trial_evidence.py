@@ -386,15 +386,13 @@ def _sole_trial_dir(experiment: Experiment) -> Path:
     return directories[0]
 
 
-def _captured_stdout(experiment: Experiment, number: int = 0, phase_name: str = "p") -> Path:
+def _captured_stdout(experiment: Experiment) -> Path:
     """Return the captured stdout of one trial, kept in its attempt directory.
 
     :param Experiment experiment: Experiment whose ledger is read.
-    :param int number: Trial number within the phase.
-    :param str phase_name: Phase holding the trial.
     :return Path: The ``stdout.log`` of the trial's attempt.
     """
-    attempt_dir = _trial_attempt_dir(phase_trials(experiment, phase_name)[number])
+    attempt_dir = _trial_attempt_dir(phase_trials(experiment, "p")[0])
     assert attempt_dir is not None
     return attempt_dir / "stdout.log"
 

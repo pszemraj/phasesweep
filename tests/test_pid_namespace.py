@@ -89,7 +89,6 @@ def _write_process(
     namespace: str | None,
     nspgid: list[int] | None = None,
     nssid: list[int] | None = None,
-    starttime: int = 5,
 ) -> None:
     """Add one fake ``/proc/<pid>`` entry with a stat record and optional nesting lines and namespace link.
 
@@ -108,7 +107,7 @@ def _write_process(
         ):
             lines.append(f"{key}:\t" + "\t".join(str(value) for value in values))
     (entry / "status").write_text("\n".join(lines) + "\n")
-    (entry / "stat").write_text(f"{pid} (fake) S 0 {pid} {pid} " + "0 " * 15 + f"{starttime}\n")
+    (entry / "stat").write_text(f"{pid} (fake) S 0 {pid} {pid} " + "0 " * 15 + "5\n")
     if namespace is not None:
         (entry / "ns" / "pid").symlink_to(_link(namespace))
 

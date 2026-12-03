@@ -117,13 +117,12 @@ def _tables(
     represented: str | None = GENERATION,
     published: str | None = GENERATION,
     winners: dict[str, tuple[str, bool]] | None = None,
-    name: str = "phasesweep_starter",
 ) -> TrialTables:
     """Wrap tables with the publication facts the header reads."""
     if winners is None:
         winners = {t.phase: (GENERATION, True) for t in tables if any(r["winner"] for r in t.rows)}
     return TrialTables(
-        experiment=name,
+        experiment="phasesweep_starter",
         published_generation_id=published,
         publication_integrity="ok",
         publication_error=None,

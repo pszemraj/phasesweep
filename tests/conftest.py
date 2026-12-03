@@ -1115,7 +1115,6 @@ def cli_refusal_text(refusal: PhaseSweepError) -> str:
 def invoke_cli(
     argv: list[str],
     *,
-    expected_exit_code: int = 0,
     runner: CliRunner | None = None,
     terminal_width: int | None = None,
     env: Mapping[str, str | None] | None = None,
@@ -1123,14 +1122,13 @@ def invoke_cli(
     """Invoke the Click CLI and include its output when the exit status differs.
 
     :param list[str] argv: CLI arguments without the program name.
-    :param int expected_exit_code: Expected command exit status.
     :param CliRunner | None runner: Existing runner, including its isolated filesystem.
     :param int | None terminal_width: Width used to render command output.
     :param Mapping[str, str | None] | None env: Environment overrides for the invocation.
     :return Result: Captured output, exception and exit status.
     """
     result = (runner or CliRunner()).invoke(cli, argv, terminal_width=terminal_width, env=env)
-    assert result.exit_code == expected_exit_code, result.output
+    assert result.exit_code == 0, result.output
     return result
 
 
@@ -1156,11 +1154,6 @@ class TerminalOutput:
     """What a pseudo-terminal's reader collected, complete once the ``terminal_stream`` block exits."""
 
     text: str = ""
-
-    @property
-    def lines(self) -> list[str]:
-        """Return the output split at line ends."""
-        return self.text.split("\n")
 
 
 @contextlib.contextmanager
@@ -1315,14 +1308,13 @@ def write_trainer(path: Path, body: str) -> Path:
     return path
 
 
-def assert_descendant_dies(pid: int, *, deadline_seconds: float = 5.0, on_timeout_msg: str) -> None:
+def assert_descendant_dies(pid: int, *, on_timeout_msg: str) -> None:
     """Poll until ``pid`` is gone; if it outlives the deadline, SIGKILL it and fail.
 
     :param int pid: Descendant PID expected to be reaped by supervisor cleanup.
-    :param float deadline_seconds: How long to poll before giving up.
     :param str on_timeout_msg: ``pytest.fail`` message used if still alive at the deadline.
     """
-    deadline = time.monotonic() + deadline_seconds
+    deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         try:
             os.kill(pid, 0)

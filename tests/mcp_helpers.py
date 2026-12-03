@@ -112,9 +112,6 @@ def write_mcp_config_catalog(
     configs: Mapping[str, str],
     *,
     allow: Mapping[str, bool] | None = None,
-    cwd: Mapping[str, Path] | None = None,
-    visible_params: Mapping[str, object] | None = None,
-    max_concurrent_runs: int | None = None,
     filename: str = "catalog.yaml",
 ) -> Path:
     entries = {}
@@ -126,9 +123,6 @@ def write_mcp_config_catalog(
         tmp_path,
         entries,
         allow=allow,
-        cwd=cwd,
-        visible_params=visible_params,
-        max_concurrent_runs=max_concurrent_runs,
         filename=filename,
     )
 
@@ -639,16 +633,14 @@ def stage_live_run(
     )
 
 
-def stage_launching_run(
-    store: RunStore, run_id: str, config: Path, experiment_id: str = "srv"
-) -> RunHandle:
+def stage_launching_run(store: RunStore, run_id: str, config: Path) -> RunHandle:
     """Persist the launch handle and config snapshot a server saves before it spawns the runner."""
     return _stage_run(
         store,
         config,
         make_run_handle,
         run_id=run_id,
-        experiment_id=experiment_id,
+        experiment_id="srv",
         launch_state="launching",
     )
 
