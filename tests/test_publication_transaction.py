@@ -1047,38 +1047,36 @@ def test_summary_semantics_are_pointer_anchored_and_cross_checked(
     assert semantic_error in pointer.error
 
 
-def test_publication_pointer_reports_absent_before_anything_publishes(tmp_path: Path) -> None:
-    """A tree that never published is healthy, not corrupt."""
-    experiment = _stored_experiment(tmp_path)
+@pytest.mark.parametrize(
+    "namespace", ["intact-current", "intact-orphaned", "dangling-generations", "never-published"]
+)
+def test_deleted_pointer_with_an_intact_namespace_reports_absent(
+    tmp_path: Path, namespace: str
+) -> None:
+    """The pointer alone decides publication, even when generation files remain."""
+    if namespace == "never-published":
+        experiment = _stored_experiment(tmp_path)
+    else:
+        experiment, generation_id = golden_publication(tmp_path)
+        assert read_result(experiment)[1] != []
+        _last_successful_generation_path(experiment).unlink()
+        if namespace != "intact-current":
+            _generation_path(experiment).unlink()
+        if namespace == "dangling-generations":
+            generations = _generations_dir(_experiment_dir(experiment))
+            generations.rename(generations.with_name("saved-generations"))
+            generations.symlink_to("missing-generations", target_is_directory=True)
+            assert generations.is_symlink() and not generations.exists()
+        else:
+            assert _generation_summary_path(experiment, generation_id).is_file()
 
     assert _resolve_publication_pointer(experiment) == PublicationPointer(
         state="absent", generation_id=None, error=None
     )
-
     status = read_status(experiment)
     assert status["publication_integrity"] == "absent"
     assert "publication_error" not in status
     assert status["published_generation_id"] is None
-    assert status["is_published"] is False
-
-
-@pytest.mark.parametrize("delete_current_pointer", [False, True])
-def test_deleted_pointer_with_an_intact_namespace_reports_absent(
-    tmp_path: Path, delete_current_pointer: bool
-) -> None:
-    """The pointer is the publication authority; an orphaned namespace is not one."""
-    experiment, generation_id = golden_publication(tmp_path)
-
-    _last_successful_generation_path(experiment).unlink()
-    if delete_current_pointer:
-        _generation_path(experiment).unlink()
-    assert _generation_summary_path(experiment, generation_id).is_file()
-
-    assert _resolve_publication_pointer(experiment) == PublicationPointer(
-        state="absent", generation_id=None, error=None
-    )
-    status = read_status(experiment)
-    assert status["publication_integrity"] == "absent"
     assert status["is_published"] is False
     assert status["phases"][0]["winner_present"] is False
     assert read_result(experiment)[1] == []
@@ -1229,24 +1227,6 @@ def test_unusable_publication_is_refused_for_resume_never_read_as_absent(
         usable_publication(experiment)
     with pytest.raises(PublicationIntegrityError):
         run_experiment(_with_later_phase(experiment), from_phase="q", dry_run=True)
-
-
-def test_dangling_generation_root_does_not_enable_projected_winner(tmp_path: Path) -> None:
-    experiment, _ = golden_publication(tmp_path)
-    assert read_result(experiment)[1] != []
-    _last_successful_generation_path(experiment).unlink()
-    _generation_path(experiment).unlink()
-    generations = _generations_dir(_experiment_dir(experiment))
-    generations.rename(generations.with_name("saved-generations"))
-    generations.symlink_to("missing-generations", target_is_directory=True)
-    assert generations.is_symlink() and not generations.exists()
-
-    status = read_status(experiment)
-
-    assert status["publication_integrity"] == "absent"
-    assert status["is_published"] is False
-    assert status["phases"][0]["winner_present"] is False
-    assert read_result(experiment)[1] == []
 
 
 # --------------------------------------------------------------------------
