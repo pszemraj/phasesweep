@@ -253,12 +253,19 @@ def test_base_value_pinned_under_env_is_shown_like_an_ambient_one() -> None:
     assert 'Compared with trial 0: TZ "Europe/Berlin" -> "Asia/Tokyo".' in message
 
 
-def test_a_trial_that_recorded_no_mapping_gets_the_generic_sentence(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "extra", [{}, {TRAINER_ENV_ATTR: ["TZ", "UTC"]}], ids=["missing", "malformed"]
+)
+def test_unusable_mapping_gets_the_generic_sentence(
+    monkeypatch: pytest.MonkeyPatch, extra: dict[str, object]
 ) -> None:
-    """An allocation that died after its digest and before its mapping landed has nothing to compare."""
+    """A missing or malformed recorded mapping gives no values to compare."""
     experiment = make_experiment()
-    study = study_with_stamped_environment(_identity(experiment), mapping=False)
+    identity = _identity(experiment)
+    study = optuna.create_study(study_name="t::p")
+    attrs = stamped_environment_attrs(identity, mapping=False)
+    attrs.update(extra)
+    add_synthetic_trial(study, value=1.0, user_attrs=attrs)
     monkeypatch.setenv("TZ", "Asia/Tokyo")
 
     refusal = _refused(study, _identity(experiment))
@@ -271,20 +278,6 @@ def test_a_trial_that_recorded_no_mapping_gets_the_generic_sentence(
         "`experiment` name"
     )
     assert "`TZ`" not in refusal.remediation
-
-
-def test_a_malformed_mapping_gets_the_generic_sentence(monkeypatch: pytest.MonkeyPatch) -> None:
-    experiment = make_experiment()
-    identity = _identity(experiment)
-    study = optuna.create_study(study_name="t::p")
-    add_synthetic_trial(
-        study,
-        value=1.0,
-        user_attrs={TRAINER_ENV_DIGEST_ATTR: identity.digest, TRAINER_ENV_ATTR: ["TZ", "UTC"]},
-    )
-    monkeypatch.setenv("TZ", "Asia/Tokyo")
-
-    assert _NOT_RECORDED in _refusal(study, _identity(experiment))
 
 
 def test_the_latest_trial_that_recorded_a_mapping_is_the_comparison(
