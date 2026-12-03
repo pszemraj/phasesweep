@@ -1113,7 +1113,7 @@ class Experiment(_Frozen):
         :return Experiment: Self, unchanged.
         """
         fmt = self.override_format
-        if fmt in ("yaml_file", "json_file"):
+        if fmt == "yaml_file" or fmt == "json_file":
             # A yaml_file base is checked as composed per phase, so an override may replace a bad leaf.
             if fmt == "json_file":
                 _validate_file_config_value(self.trainer_config, position="trainer_config")
