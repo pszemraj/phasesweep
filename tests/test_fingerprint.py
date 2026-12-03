@@ -727,8 +727,7 @@ def test_unbound_known_phasesweep_state_names_the_blocking_entry(
     assert not _artifact_root_binding_path(experiment).exists()
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("relative", [True, False], ids=["different-cwd", "different-ledger"])
+@pytest.mark.parametrize("relative", [pytest.param(True, marks=pytest.mark.integration), False])
 def test_relative_storage_identity_is_bound_to_the_invocation_cwd(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
