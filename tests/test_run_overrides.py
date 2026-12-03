@@ -448,6 +448,7 @@ def test_unpublished_snapshot_damage_uses_the_artifact_error_route(
     ("assignment", "message"),
     [
         ("phases.0.n_trials=zero", "n_trials"),
+        ("phases[0].n_trials=zero", "n_trials"),
         ("phases.9.n_trials=1", "phases.9"),
         ("unknown=1", "Extra inputs are not permitted"),
         ("nonsense", "KEY=VALUE"),
@@ -461,11 +462,15 @@ def test_run_override_errors_refuse_before_launch(
     message: str,
 ) -> None:
     """Malformed or invalid overrides remain ordinary configuration errors."""
-    path = write_experiment(tmp_path / "sweep.yaml", workdir="original")
-    result = invoke_cli_boundary(["run", str(path), "--dry-run", "--set", assignment], monkeypatch)
-
-    assert result == 2
-    assert message in capsys.readouterr().err
+    path = (
+        _two_phase_config(tmp_path)
+        if assignment == "phases[0].n_trials=zero"
+        else write_experiment(tmp_path / "sweep.yaml", workdir="original")
+    )
+    stderr = _refused(path, monkeypatch, capsys, assignment)
+    assert message in stderr
+    if message == "n_trials":
+        assert "created" not in stderr
     assert not (tmp_path / "original").exists()
 
 
@@ -920,16 +925,6 @@ def test_set_diagnostics_name_the_key_but_never_the_value(
 
     assert repr(key) in message
     assert "123456789" not in message
-
-
-def test_set_does_not_blame_an_override_for_an_error_elsewhere(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A rejected value at an existing key carries no creation note."""
-    message = _refused(_two_phase_config(tmp_path), monkeypatch, capsys, "phases[0].n_trials=zero")
-
-    assert "n_trials" in message
-    assert "created" not in message
 
 
 @pytest.mark.parametrize(
