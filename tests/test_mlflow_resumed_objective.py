@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,7 +20,13 @@ from phasesweep.evidence.mlflow import observation_id
 from phasesweep.evidence.models import MlflowExtractor, MlflowRequiredGate
 from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking import session
-from tests.tracking_helpers import bind_mlflow_attempt, mlflow_run, run_mlflow_worker_in_process
+from phasesweep.tracking.mlflow import _capture
+from tests.tracking_helpers import (
+    bind_mlflow_attempt,
+    mlflow_binding,
+    mlflow_run,
+    run_mlflow_worker_in_process,
+)
 
 _OBJECTIVE = MlflowExtractor(type="mlflow", metric_key="eval/loss", select="step", step=100)
 
@@ -324,6 +331,40 @@ def test_a_trainer_owned_rerun_is_scored_from_an_earlier_run_its_trainer_never_e
     capture = provenance["remote_capture"]
     assert isinstance(capture, dict)
     assert capture["binding"]["run_id"] == ("native-id" if bound else "stopped")
+
+
+def test_a_stand_in_that_logs_and_finishes_during_capture_is_read_again() -> None:
+    """When the run standing in for an unbound rerun logs a point and finishes while its history is read, the capture reads it again, so the frozen observation and the status come from one reading."""
+    binding = {**mlflow_binding(), "run_mode": "trainer"}
+    run = mlflow_run(binding, status="RUNNING", metrics={"loss": 0.5})
+    spec = MlflowExtractor(type="mlflow", metric_key="loss", select="last")
+    points = [SimpleNamespace(value=0.5, step=1, timestamp=1)]
+
+    def history(_run_id: str, metric: str) -> list[SimpleNamespace]:
+        served = list(points)
+        if len(points) == 1:
+            points.append(SimpleNamespace(value=0.25, step=2, timestamp=2))
+            run.info.status = "FINISHED"
+            run.data.metrics[metric] = 0.25
+        return served
+
+    capture = _capture(
+        SimpleNamespace(get_run=lambda _run_id: run, get_metric_history=history),
+        {
+            "binding": None,
+            "earlier": [binding],
+            "query": {
+                "gates": [],
+                "selections": {observation_id(spec): spec.model_dump()},
+                "objective": spec.model_dump(),
+            },
+            "settings": {"timeout_seconds": 10},
+            "timeout_at": time.monotonic() + 10,
+        },
+    )
+
+    assert capture["run_state"] == "FINISHED"
+    assert capture["observations"][observation_id(spec)]["value"] == 0.25
 
 
 def test_an_unbound_rerun_reads_an_earlier_run_that_finishes_during_capture(

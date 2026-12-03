@@ -822,22 +822,25 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                     )
             final = client.get_run(binding["run_id"])
             verify_remote(final, binding)
-            final_status = final.info.status
-            if (not borrowed and final_status != status) or not readable_run_state(
-                final_status, binding["run_mode"], final.data.tags, borrowed=borrowed
+            if borrowed and final.info.status != status and time.monotonic() < stop:
+                # The stand-in changed under the read, so its history may have grown: the
+                # observations and the status must come from one reading of the run.
+                continue
+            if final.info.status != status or not readable_run_state(
+                status, binding["run_mode"], final.data.tags, borrowed=borrowed
             ):
                 raise ValueError("MLflow run restarted during evidence capture.")
             if not borrowed:
                 params.update(final.data.params)
                 tags.update(final.data.tags)
             tag_keys = set(gate_tags)
-            if final_status != "FINISHED" and binding["run_mode"] == "managed":
+            if status != "FINISHED" and binding["run_mode"] == "managed":
                 tag_keys.update((STATUS_BEFORE_DELIVERY, OUTCOME_TAG))
             capture: MlflowCapture = {
                 "kind": "mlflow",
                 "binding": binding,
                 "earlier_bindings": earlier,
-                "run_state": final_status,
+                "run_state": status,
                 "query": query,
                 "observations": observations,
                 "retrieved_at": utc_now_iso(),
