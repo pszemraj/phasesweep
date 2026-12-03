@@ -27,7 +27,6 @@ from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
 )
 from phasesweep.engine.trial import _environment_identity
-from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.terminal import display_path
 from tests.conftest import (
@@ -51,30 +50,6 @@ def _trial_lines(experiment_log: Path, phase: str) -> list[str]:
     """Return every ``run.log`` line the phase logged for a finished trial, in order."""
     finished = re.compile(rf" {re.escape(phase)}  trial \d+  (?!RUNNING)[A-Z]+  ")
     return [line for line in experiment_log.read_text().splitlines() if finished.search(line)]
-
-
-def test_run_log_records_each_trial_as_it_starts(tmp_path: Path) -> None:
-    """Each trial's start line precedes its finished line and names its configuration."""
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=_x_trainer(tmp_path),
-        name="p",
-        n_trials=2,
-        sampler=Sampler(type="grid"),
-        search_space={"x": CategoricalParam(type="categorical", choices=[1, 4])},
-    )
-
-    run_experiment(experiment)
-
-    lines = (_experiment_dir(experiment) / "run.log").read_text().splitlines()
-    trials = [match[1] for line in lines if (match := re.search(r" p  (trial \d+  .*)$", line))]
-    assert [line.split("  ")[:2] for line in trials] == [
-        ["trial 0", "RUNNING"],
-        ["trial 0", "COMPLETE"],
-        ["trial 1", "RUNNING"],
-        ["trial 1", "COMPLETE"],
-    ]
-    assert re.fullmatch(r"trial 0  RUNNING  x=[14]", trials[0])
 
 
 def _field(line: str, pattern: str) -> str:
@@ -235,21 +210,47 @@ def test_trial_write_error_reports_cause_and_storage_specific_recovery(
 
 
 @pytest.mark.integration
-def test_run_log_records_one_line_per_finished_trial(tmp_path: Path) -> None:
-    """A feasible, a failed and an infeasible trial each get one line with their numbers."""
+@pytest.mark.parametrize("source", ["metric", "constraint"])
+@pytest.mark.parametrize(("bound", "value"), [("max", 52.5), ("min", 10.5)])
+def test_run_log_records_one_line_per_finished_trial(
+    tmp_path: Path, source: str, bound: str, value: float
+) -> None:
+    """Log each trial's start and finish, with its measured reason if infeasible."""
+    metric = bounded_metric(**({bound: 50} if source == "metric" else {}))
+    constraints = (
+        [Constraint(name="memory", extractor=metric.extractor, **{bound: 50})]
+        if source == "constraint"
+        else []
+    )
     experiment = make_experiment(
         persistent=tmp_path,
         trainer=_x_trainer(tmp_path),
-        metric=bounded_metric(max=50),
+        metric=metric,
+        constraints=constraints,
         name="p",
         n_trials=4,
         sampler=Sampler(type="grid"),
-        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 5, 4])},
+        search_space={
+            "x": CategoricalParam(type="categorical", choices=[1, 2, 5, 4 if bound == "max" else 6])
+        },
     )
 
     run_experiment(experiment)
 
-    lines = _trial_lines(_experiment_dir(experiment) / "run.log", "p")
+    log = _experiment_dir(experiment) / "run.log"
+    lines = _trial_lines(log, "p")
+    trials = [
+        match[1]
+        for line in log.read_text().splitlines()
+        if (match := re.search(r" p  (trial \d+  .*)$", line))
+    ]
+    expected = []
+    for line in lines:
+        trial, state = _field(line, r" (trial \d+  [A-Z]+)  ").split("  ")
+        expected.extend([[trial, "RUNNING"], [trial, state]])
+    assert [trial.split("  ")[:2] for trial in trials] == expected
+    study = phase_study(experiment)
+    assert trials[0] == f"trial 0  RUNNING  x={study.trials[0].params['x']}"
     assert [_field(line, r"trial (\d+)") for line in lines] == ["0", "1", "2", "3"]
     assert [_field(line, r"  (\d+)/4(?:  |$)") for line in lines] == ["1", "2", "3", "4"]
     by_state = {_field(line, r"  (COMPLETE|FAIL|INFEASIBLE)  "): line for line in lines}
@@ -259,8 +260,16 @@ def test_run_log_records_one_line_per_finished_trial(tmp_path: Path) -> None:
     assert re.search(r"  FAIL  \d+\.\ds  ", failed), "a failed trial reports no objective"
     assert failed.endswith("  reason: non-zero exit code 3; stderr: second line")
     infeasible = by_state["INFEASIBLE"]
-    assert "  INFEASIBLE  objective 52.5  " in infeasible
-    assert "reason: outside the metric bounds or constraints" in infeasible
+    assert f"  INFEASIBLE  objective {value}  " in infeasible
+    (rejected,) = [trial for trial in study.trials if trial.value == value]
+    assert rejected.state == optuna.trial.TrialState.COMPLETE
+    assert "cause" not in rejected.user_attrs[TRIAL_OUTCOME_ATTR]
+    cause = infeasible.split("  reason: ", 1)[1]
+    assert cause.startswith("outside the metric bounds or constraints: ")
+    assert (metric.name if source == "metric" else "memory") in cause
+    assert str(value) in cause
+    assert bound in cause
+    assert "50" in cause
     feasible = [line for line in lines if "  COMPLETE  " in line]
     assert len(feasible) == 2
     assert all(re.search(r"  COMPLETE  objective \d", line) for line in feasible)
@@ -268,50 +277,6 @@ def test_run_log_records_one_line_per_finished_trial(tmp_path: Path) -> None:
     assert all("outcome=" not in line for line in lines)
     assert all(re.search(r"  \d+\.\ds  ", line) for line in lines)
     assert all("repeat " not in line for line in lines)
-
-
-@pytest.mark.parametrize("source", ["metric", "constraint"])
-@pytest.mark.parametrize(("bound", "limit", "value"), [("max", 50, 52.5), ("min", 50, 10.5)])
-def test_infeasible_reason_names_measured_value_and_violated_bound(
-    tmp_path: Path, source: str, bound: str, limit: int, value: float
-) -> None:
-    metric = bounded_metric(**({bound: limit} if source == "metric" else {}))
-    constraint_name = "memory"
-    constraints = (
-        []
-        if source == "metric"
-        else [
-            Constraint(
-                name=constraint_name,
-                extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.]+)"),
-                **{bound: limit},
-            )
-        ]
-    )
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=_x_trainer(tmp_path),
-        metric=metric,
-        constraints=constraints,
-        n_trials=2,
-        sampler=Sampler(type="grid"),
-        search_space={"x": CategoricalParam(type="categorical", choices=[1, 5])},
-    )
-
-    run_experiment(experiment)
-
-    study = phase_study(experiment)
-    rejected = next(trial for trial in study.trials if trial.value == value)
-    assert rejected.state == optuna.trial.TrialState.COMPLETE
-    # The outcome records the measurement; the reason is the bounds' verdict on it.
-    assert "cause" not in rejected.user_attrs[TRIAL_OUTCOME_ATTR]
-    lines = _trial_lines(_experiment_dir(experiment) / "run.log", "p")
-    (cause,) = [line.split("  reason: ", 1)[1] for line in lines if "  reason: " in line]
-    assert cause.startswith("outside the metric bounds or constraints: ")
-    assert (metric.name if source == "metric" else constraint_name) in cause
-    assert str(value) in cause
-    assert bound in cause
-    assert str(limit) in cause
 
 
 @pytest.mark.integration
