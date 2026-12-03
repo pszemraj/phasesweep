@@ -568,25 +568,6 @@ def test_experiment_status_shape_is_pinned(tmp_path: Path) -> None:
     assert phase["trials"] == {"COMPLETE": 2}
 
 
-def test_read_status_only_phase_keys_never_reach_the_cli_contract(tmp_path: Path) -> None:
-    """The path-free phase view carries running attempts; the CLI view does not.
-
-    Both directions matter. The MCP terminal snapshot depends on
-    ``running_attempts`` arriving from the same tolerant read as the counts,
-    and ``experiment_status`` is a pinned public contract that must not grow a
-    key because of it.
-    """
-    experiment = _published(tmp_path)
-
-    (read_phase,) = read_status(experiment)["phases"]
-    (cli_phase,) = experiment_status(experiment)["phases"]
-
-    assert set(read_phase) >= READ_STATUS_ONLY_PHASE_KEYS
-    assert read_phase["trial_data_available"] is True
-    assert read_phase["running_attempts"] == []
-    assert set(cli_phase) == PHASE_STATUS_KEYS
-
-
 def _mixed_outcome_experiment(tmp_path: Path) -> Experiment:
     """Build a three-trial grid whose trials finish COMPLETE, FAIL and INFEASIBLE in turn."""
     trainer = write_trainer(

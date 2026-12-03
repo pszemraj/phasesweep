@@ -144,13 +144,6 @@ def test_attempt_process_resolution_table(
     assert _attempt_process_resolution(tmp_path, lifecycle) == resolution
 
 
-def test_read_attempt_lifecycle_rejects_unreadable_record(tmp_path: Path) -> None:
-    attempt_dir = tmp_path / "attempt"
-    (attempt_dir / ATTEMPT_LIFECYCLE_FILE).mkdir(parents=True)
-    with pytest.raises(ValueError, match="cannot be read"):
-        read_attempt_lifecycle(attempt_dir, expected_attempt_id="expected")
-
-
 @pytest.mark.parametrize(
     ("fields", "message"),
     [

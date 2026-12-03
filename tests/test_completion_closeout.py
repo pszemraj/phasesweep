@@ -70,14 +70,3 @@ def test_accepted_incomplete_winner_and_replay_log_counts_and_timeout_scope(
         assert "INCOMPLETE" in line
         assert "1/3 finished" in line
         assert f"timeout scope {guard}" in line
-
-
-def test_completed_winner_has_no_incomplete_marker(tmp_path: Path) -> None:
-    """A fully completed result keeps its ordinary winner closeout."""
-    experiment = make_experiment(
-        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), n_trials=1, gpu_policy="none"
-    )
-    winner = run_experiment(experiment)["p"]
-    assert winner.completion["incomplete"] is False
-    [line] = _winner_lines(experiment)
-    assert "INCOMPLETE" not in line

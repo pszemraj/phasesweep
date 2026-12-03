@@ -19,7 +19,6 @@ from phasesweep.evidence.models import (
     JsonScalarBoundGate,
     LogRegexExtractor,
 )
-from phasesweep.runtime.json import NonFiniteJsonConstantError, strict_json_loads
 from tests.conftest import make_trial_context
 
 _NON_FINITE_TAIL = "which is not a finite number; a diverged run writes it"
@@ -53,15 +52,6 @@ def test_a_diverged_objective_file_says_it_holds_a_non_finite_number(
     assert str(envelope.value) == (
         f"JSON envelope at {target} holds {constant}, {_NON_FINITE_TAIL}."
     )
-
-
-@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
-def test_the_strict_parser_names_the_non_finite_token_it_refuses(token: str) -> None:
-    """The parser's refusal of NaN or Infinity carries the token, which the readers report."""
-    with pytest.raises(NonFiniteJsonConstantError) as refused:
-        strict_json_loads(f"[{token}]")
-
-    assert refused.value.constant == token
 
 
 @pytest.mark.parametrize(

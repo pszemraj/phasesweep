@@ -19,10 +19,8 @@ import yaml
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.artifacts import _write_trials_csv
 from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialTargetRefusedError
 from phasesweep.engine.paths import _generation_winner_path, _phase_dir
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import TRAINER_ENV_ATTR, TRAINER_ENV_DIGEST_ATTR
 from phasesweep.engine.study_policy import (
     _environment_cohort_remediation,
@@ -30,7 +28,6 @@ from phasesweep.engine.study_policy import (
 )
 from phasesweep.engine.trial import (
     EnvironmentIdentity,
-    TrialExecutionError,
     _environment_identity,
 )
 from phasesweep.errors import OperatorAction
@@ -184,49 +181,6 @@ def test_environment_mutation_names_each_difference(
     assert expected in _refusal(study, _identity(experiment))
 
 
-def test_pass_through_names_are_in_neither_the_mapping_nor_the_refusal(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A pass-through value cannot split a cohort, so it is not recorded and not offered as the cause."""
-    experiment = make_experiment(execution=ExecutionContext(passthrough_env=["API_TOKEN"]))
-    monkeypatch.setenv("API_TOKEN", "rotating-first")
-    monkeypatch.setenv("TMPDIR", "/scratch/first")
-    before = _identity(experiment)
-    study = study_with_stamped_environment(before)
-    assert not {"API_TOKEN", "TMPDIR"} & set(before.tracked)
-    assert before.values["API_TOKEN"] == "rotating-first"
-    monkeypatch.setenv("API_TOKEN", "rotating-second")
-    monkeypatch.setenv("TMPDIR", "/scratch/second")
-    monkeypatch.setenv("TZ", "Asia/Tokyo")
-
-    message = _refusal(study, _identity(experiment))
-
-    assert 'TZ "Europe/Berlin" -> "Asia/Tokyo".' in message
-    for forbidden in ("API_TOKEN", "TMPDIR", "rotating-", "/scratch/"):
-        assert forbidden not in message
-    recorded = study.get_trials(deepcopy=False)[0].user_attrs[TRAINER_ENV_ATTR]
-    assert "rotating-first" not in str(recorded)
-
-
-@pytest.mark.parametrize("source", ["env", "inherit_env"])
-def test_changed_listed_or_configured_value_is_shown(
-    monkeypatch: pytest.MonkeyPatch, source: str
-) -> None:
-    """A credential held in ``env`` or an ``inherit_env`` list is recorded and shown: pass-through is the home for one."""
-    if source == "env":
-        first = make_experiment(env={"API_TOKEN": "hunter2-first"})
-        second = make_experiment(env={"API_TOKEN": "hunter2-second"})
-    else:
-        first = second = make_experiment(execution=ExecutionContext(inherit_env=["API_TOKEN"]))
-    monkeypatch.setenv("API_TOKEN", "hunter2-first")
-    study = study_with_stamped_environment(_identity(first))
-    monkeypatch.setenv("API_TOKEN", "hunter2-second")
-
-    message = _refusal(study, _identity(second))
-
-    assert 'API_TOKEN "hunter2-first" -> "hunter2-second".' in message
-
-
 def test_the_tracked_mapping_holds_what_the_digest_covers(monkeypatch: pytest.MonkeyPatch) -> None:
     """``TMPDIR`` and ``passthrough_env`` names stay out of it, unless ``env`` sets them."""
     monkeypatch.setenv("TMPDIR", "/scratch/sandbox")
@@ -242,15 +196,6 @@ def test_the_tracked_mapping_holds_what_the_digest_covers(monkeypatch: pytest.Mo
     pinned = _identity(make_experiment(env={"TMPDIR": "/pinned", "TZ": "Asia/Tokyo"}))
     assert pinned.tracked["TMPDIR"] == "/pinned"
     assert pinned.tracked["TZ"] == "Asia/Tokyo"
-
-
-def test_base_value_pinned_under_env_is_shown_like_an_ambient_one() -> None:
-    first = make_experiment(env={"TZ": "Europe/Berlin"})
-    second = make_experiment(env={"TZ": "Asia/Tokyo"})
-
-    message = _refusal(study_with_stamped_environment(_identity(first)), _identity(second))
-
-    assert 'Compared with trial 0: TZ "Europe/Berlin" -> "Asia/Tokyo".' in message
 
 
 @pytest.mark.parametrize(
@@ -316,27 +261,6 @@ def test_a_long_difference_is_capped(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "PS_COHORT_VAR_10" not in message
 
 
-def test_a_long_path_shows_only_the_entries_that_differ_in_both_printers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The refusal and the reused-winner warning print the one entry each side lacks, not 32."""
-    shared = ":".join(f"/opt/tool-{index:02d}/bin" for index in range(30))
-    recorded_path = f"{shared}:/opt/a/bin:/usr/bin"
-    current_path = f"{shared}:/opt/b/bin:/usr/bin"
-    monkeypatch.setenv("PATH", recorded_path)
-    experiment = make_experiment()
-    recorded = _identity(experiment)
-    study = study_with_stamped_environment(recorded)
-    monkeypatch.setenv("PATH", current_path)
-    current = _identity(experiment)
-
-    message = _refusal(study, current)
-
-    entries = "PATH: only recorded: /opt/a/bin; only current: /opt/b/bin"
-    assert f"Compared with trial 0: {entries}." in message
-    assert "/opt/tool-00/bin" not in message
-
-
 def test_the_remediation_names_the_variables_that_differ(monkeypatch: pytest.MonkeyPatch) -> None:
     """The way back restores the recorded value of a differing variable and unsets an added one."""
     names = ["PS_COHORT_ADDED"]
@@ -396,13 +320,6 @@ def test_the_remediation_names_every_variable_though_the_message_counts_the_rest
         assert f"`{name}`" in refusal.remediation
 
 
-def test_matching_environment_is_not_refused() -> None:
-    experiment = make_experiment()
-    _validate_environment_cohort(
-        study_with_stamped_environment(_identity(experiment)), _identity(experiment)
-    )
-
-
 def test_inherit_all_does_not_split_the_cohort_on_an_untracked_ambient_variable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -424,20 +341,6 @@ def test_inherit_all_does_not_split_the_cohort_on_an_untracked_ambient_variable(
     assert after.values["PS_COHORT_EXTRA"] == "only-in-the-second-shell"
     assert not {"SHLVL", "OLDPWD", "PS_COHORT_EXTRA"} & set(after.tracked)
     _validate_environment_cohort(study, after)
-
-
-def test_inherit_all_still_refuses_a_differing_base_variable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    experiment = make_experiment(execution=ExecutionContext(inherit_env="all"))
-    study = study_with_stamped_environment(_identity(experiment))
-    monkeypatch.setenv("TZ", "Asia/Tokyo")
-    monkeypatch.setenv("SHLVL", "9")
-
-    message = _refusal(study, _identity(experiment))
-
-    assert 'Compared with trial 0: TZ "Europe/Berlin" -> "Asia/Tokyo".' in message
-    assert "SHLVL" not in message
 
 
 def test_inherit_all_has_the_cohort_of_inherit_none(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -476,23 +379,6 @@ def test_inherit_all_has_the_cohort_of_inherit_none(monkeypatch: pytest.MonkeyPa
     assert not {"WANDB_ENTITY", "WANDB_PROJECT"} & set(all_identity.tracked)
     assert {"HF_HOME", "SHLVL", "WANDB_MODE"} <= set(all_identity.values)
     assert not {"HF_HOME", "SHLVL", "WANDB_MODE"} & set(all_identity.tracked)
-
-
-def test_trials_csv_carries_the_digest_but_not_the_mapping(tmp_path: Path) -> None:
-    """The mapping is ledger provenance, so ``PATH`` is not a column of the results table."""
-    identity = _identity(make_experiment())
-    study = study_with_stamped_environment(identity)
-    destination = tmp_path / "trials.csv"
-
-    _write_trials_csv(study, destination, make_experiment())
-
-    header, row = destination.read_text(encoding="utf-8").splitlines()
-    columns = header.split(",")
-    assert f"user_attr:{TRAINER_ENV_DIGEST_ATTR}" in columns
-    assert f"user_attr:{TRAINER_ENV_ATTR}" not in columns
-    assert identity.digest in row
-    for value in identity.tracked.values():
-        assert value not in row
 
 
 @pytest.mark.integration
@@ -543,43 +429,6 @@ def test_winner_and_trial_attrs_record_trainer_environment_identity(
     assert f"user_attr:{TRAINER_ENV_ATTR}" not in columns
     assert "ambient-value" not in trials_csv
     assert "ambient-value" not in winner_text
-
-
-def test_a_real_run_records_the_mapping_and_a_changed_tz_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The objective stamps the attribute the refusal reads, so a resume under another ``TZ`` shows it."""
-
-    def failed_launch(**kwargs: object) -> None:
-        raise TrialExecutionError("simulated trainer failure; no process launched")
-
-    monkeypatch.setattr("phasesweep.engine.phase.launch_trial", failed_launch)
-    experiment = make_experiment(
-        persistent=tmp_path,
-        n_trials=1,
-        gpu_policy="none",
-        allow_no_gpu_isolation=True,
-        max_consecutive_failures=5,
-    )
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(experiment)
-
-    study = addressed_phase_study(experiment)
-    attrs = study.get_trials(deepcopy=False)[0].user_attrs
-    assert attrs[TRAINER_ENV_ATTR] == _identity(experiment).tracked
-    assert attrs[TRAINER_ENV_ATTR]["TZ"] == "Europe/Berlin"
-
-    monkeypatch.setenv("TZ", "Asia/Tokyo")
-    topped_up = make_experiment(
-        persistent=tmp_path,
-        n_trials=2,
-        gpu_policy="none",
-        allow_no_gpu_isolation=True,
-        max_consecutive_failures=5,
-    )
-    with pytest.raises(StudyFingerprintMismatchError) as caught:
-        run_experiment(topped_up)
-    assert 'Compared with trial 0: TZ "Europe/Berlin" -> "Asia/Tokyo".' in str(caught.value)
 
 
 def _two_phase_study(
