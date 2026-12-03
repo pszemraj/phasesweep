@@ -318,26 +318,20 @@ def test_init_prints_next_commands_with_the_expanded_path(
     assert "~" not in result.output
 
 
-def test_init_refuses_to_replace_existing_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize("broken_symlink", [False, True], ids=["regular-file", "broken-symlink"])
+def test_init_refuses_to_replace_existing_file(tmp_path: Path, broken_symlink: bool) -> None:
+    """Init refuses an existing file or a dangling symlink and leaves it in place."""
     output = tmp_path / "starter.yaml"
-    output.write_text("keep me\n")
+    if broken_symlink:
+        output.symlink_to(tmp_path / "missing-target.yaml")
+    else:
+        output.write_text("keep me\n")
 
     result = CliRunner().invoke(cli_main, ["init", "-o", str(output)])
 
     assert result.exit_code == 2
     assert "refusing to overwrite" in result.output
-    assert output.read_text() == "keep me\n"
-
-
-def test_init_refuses_broken_symlink(tmp_path: Path) -> None:
-    output = tmp_path / "starter.yaml"
-    output.symlink_to(tmp_path / "missing-target.yaml")
-
-    result = CliRunner().invoke(cli_main, ["init", "-o", str(output)])
-
-    assert result.exit_code == 2
-    assert "refusing to overwrite" in result.output
-    assert output.is_symlink()
+    assert output.is_symlink() if broken_symlink else output.read_text() == "keep me\n"
 
 
 @pytest.mark.parametrize(
