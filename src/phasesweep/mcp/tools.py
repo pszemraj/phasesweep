@@ -40,6 +40,7 @@ from phasesweep.engine.read import read_result
 from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart
 from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger
 from phasesweep.mcp.errors import (
+    CHECK_CATALOG_COMMAND,
     CatalogEntryInvalidError,
     CatalogError,
     CatalogReloadRefusal,
@@ -63,7 +64,6 @@ from phasesweep.mcp.errors import (
     StateDirChangedError,
     UnknownExperimentError,
     UnknownRunError,
-    UnreadableRunRecordError,
     live_runner_step,
     recover_run_step,
     relaunch_step,
@@ -616,13 +616,16 @@ class PhaseSweepMCP:
 
         :param str run_id: Run id.
         :raises UnknownRunError: The run has no records.
-        :raises UnreadableRunRecordError: Records exist but no handle can be read.
+        :raises McpToolError: Records exist but no handle can be read.
         :return RunHandle: The handle.
         """
         handle = self._runs.get(run_id)
         if handle is None:
             if self._runs.has_run_records(run_id):
-                raise UnreadableRunRecordError(run_id)
+                raise McpToolError(
+                    f"MCP state has an unreadable or orphaned record for run {run_id!r}. "
+                    f"Ask the operator to run {CHECK_CATALOG_COMMAND} and resolve it."
+                )
             raise UnknownRunError(run_id)
         return handle
 
@@ -631,7 +634,7 @@ class PhaseSweepMCP:
 
         :param str run_id: Run id.
         :raises UnknownRunError: The run has no records.
-        :raises UnreadableRunRecordError: The run has no readable handle.
+        :raises McpToolError: The run has no readable handle.
         :raises RunSnapshotUnavailableError: The read needs the run's config snapshot and it
             is unusable.
         :raises RunPersistentStateUnavailableError: The live study read failed.
@@ -978,7 +981,7 @@ class PhaseSweepMCP:
 
         :param str run_id: Run id.
         :raises UnknownRunError: The run has no records.
-        :raises UnreadableRunRecordError: Records exist but no handle can be read.
+        :raises McpToolError: Records exist but no handle can be read.
         :raises PermissionDeniedError: Cancel was not allowed at launch or is not allowed now.
         :raises RunLaunchUnsettledError: The launch has no process identity yet.
         :raises RunNamespaceMismatchError: The runner is in another PID namespace.
