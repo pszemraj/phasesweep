@@ -180,7 +180,10 @@ def test_validate_and_dry_run_explain_scoring_without_sdk(
         experiment = make_experiment(workdir=tmp_path / "runs", n_trials=1, metric=metric)
     config = tmp_path / "experiment.yaml"
     write_experiment_config(config, experiment)
-    result = invoke_cli(["validate", str(config)])
+    with monkeypatch.context() as env:
+        if extractor["type"] == "wandb":
+            env.setenv("WANDB_MODE", "offline")
+        result = invoke_cli(["validate", str(config)])
     assert "goal=minimize" in result.output
     assert all(detail in result.output for detail in details)
     with caplog.at_level(logging.INFO):
@@ -188,32 +191,6 @@ def test_validate_and_dry_run_explain_scoring_without_sdk(
     assert "goal=minimize" in caplog.text
     assert all(detail in caplog.text for detail in details)
     assert not (tmp_path / "runs").exists()
-
-
-def test_validate_does_not_preflight_ambient_wandb_environment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Validation remains useful from a shell reserved for offline W&B work."""
-    from phasesweep.config.models import Metric
-    from phasesweep.evidence.models import WandbExtractor
-
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        metric=Metric(
-            name="loss",
-            goal="minimize",
-            extractor=WandbExtractor(
-                type="wandb", entity="entity", project="project", metric_key="eval/loss"
-            ),
-        ),
-    )
-    config_path = tmp_path / "experiment.yaml"
-    write_experiment_config(config_path, experiment)
-    monkeypatch.setenv("WANDB_MODE", "offline")
-
-    result = invoke_cli(["validate", str(config_path)])
-
-    assert "goal=minimize" in result.output
 
 
 _BASE_ENV_NAMES_WITHOUT_TMPDIR = "PATH, HOME, LANG, LC_ALL, USER, LOGNAME, TZ"
