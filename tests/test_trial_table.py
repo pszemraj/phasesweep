@@ -604,21 +604,14 @@ def _failed_trial_lines(reason: str, width: int) -> list[str]:
 def test_a_failure_reason_wraps_under_its_row_with_a_hanging_indent(
     width: int, expected: list[str]
 ) -> None:
-    """The whole reason prints under its row, wrapped to the width with a hanging indent."""
+    """A reason wraps under its row at either width and keeps overlong paths intact."""
     lines = _failed_trial_lines(_REASON, width)
 
     assert lines == expected
     assert all(len(line) <= width for line in lines)
 
-
-@pytest.mark.parametrize("width", [80, 60])
-def test_a_path_longer_than_the_line_goes_whole_on_a_line_of_its_own(width: int) -> None:
-    """A word wider than the room is never cut, so the reason's path can be copied from one line."""
     path = "/data/" + "/".join(f"directory_{index}" for index in range(8)) + "/result.json"
-
-    lines = _failed_trial_lines(f"could not read {path} before it exits", width)
-
-    assert lines == [
+    assert _failed_trial_lines(f"could not read {path} before it exits", width) == [
         "          reason: could not read",
         f"                  {path}",
         "                  before it exits",
