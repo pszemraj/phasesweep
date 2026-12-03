@@ -199,6 +199,12 @@ def test_validate_rejects_invalid_grid_configs() -> None:
             "rounding the grid points to 12 decimal places breaks",
         ),
         (
+            "collapsed_rounding",
+            {"x": {"type": "float", "low": 0.0, "high": 1.0e-12, "step": 1.0e-13}},
+            11,
+            "rounding the grid points to 12 decimal places breaks",
+        ),
+        (
             "partial_matrix",
             {"x": {"type": "categorical", "choices": [1, 2, 3]}},
             2,
@@ -408,18 +414,6 @@ def test_categorical_config_error_uses_only_the_selected_union_branch() -> None:
     assert len(errors) == 1
     assert errors[0]["loc"][-2:] == ("categorical", "choices")
     assert "are equal under Python equality" in errors[0]["msg"]
-
-
-def test_grid_float_rejects_post_canonicalization_collapse() -> None:
-    """Sub-1e-12 steps collapse onto the same rounded value, so cardinality would lie."""
-    with pytest.raises(
-        ValidationError, match="rounding the grid points to 12 decimal places breaks"
-    ):
-        make_experiment(
-            n_trials=11,
-            sampler=Sampler(type="grid"),
-            search_space={"x": FloatParam(type="float", low=0.0, high=1.0e-12, step=1.0e-13)},
-        )
 
 
 def test_find_prefix_collisions() -> None:
