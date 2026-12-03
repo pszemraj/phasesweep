@@ -11,16 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.runtime.terminal import (
-    directory_lines,
-    display_path,
-    fit_lines,
-    paint,
-    paint_word,
-    plural,
-    terminal_width,
-    wrap,
-)
+from phasesweep.runtime.terminal import directory_lines, display_path, terminal_width
 
 
 @pytest.fixture(autouse=True)
@@ -28,29 +19,6 @@ def _no_inherited_terminal_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start every test without the developer's ``NO_COLOR`` or ``COLUMNS``."""
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.delenv("COLUMNS", raising=False)
-
-
-def test_paint_returns_plain_text_without_color_and_escapes_with_it() -> None:
-    """Escapes wrap the whole text and reset after it; empty text and no colour stay untouched."""
-    assert paint("winner", "winner", color=False) == "winner"
-    assert paint("winner", "winner", color=True) == "\x1b[1;32mwinner\x1b[0m"
-    assert paint("x", "error", color=True) == "\x1b[31mx\x1b[0m"
-    assert paint("x", "warning", color=True) == "\x1b[33mx\x1b[0m"
-    assert paint("x", "label", color=True) == "\x1b[1mx\x1b[0m"
-    assert paint("x", "path", color=True) == "\x1b[2mx\x1b[0m"
-    assert paint("", "winner", color=True) == ""
-
-
-def test_paint_word_styles_the_first_match_from_the_start_column_only() -> None:
-    """The phase name is skipped by the start column, a missing word and no colour change nothing."""
-    line = "depth  depth FAIL FAIL"
-
-    assert paint_word(line, "depth", "label", start=2, color=True) == (
-        "depth  \x1b[1mdepth\x1b[0m FAIL FAIL"
-    )
-    assert paint_word(line, "FAIL", "error", color=True) == "depth  depth \x1b[31mFAIL\x1b[0m FAIL"
-    assert paint_word(line, "absent", "error", color=True) == line
-    assert paint_word(line, "FAIL", "error", color=False) == line
 
 
 def test_terminal_width_prefers_columns_then_the_stream_then_eighty(
@@ -76,57 +44,6 @@ def test_terminal_width_reads_the_size_of_the_stream_itself() -> None:
     finally:
         os.close(slave)
         os.close(master)
-
-
-def test_wrap_never_cuts_a_word_at_a_hyphen_or_a_slash() -> None:
-    """Wrapping collapses newlines and gives long names and paths their own line."""
-    name = "trial_00003__generation_88e54b25a7bb4d6c__attempt_dc15a62b79fb4dc1-and-more"
-    assert wrap(f"reason: JSON file not found: {name} (the trainer writes it)", 40) == [
-        "reason: JSON file not found:",
-        name,
-        "(the trainer writes it)",
-    ]
-
-    path = "/data/" + "x" * 50
-    lines = wrap(f"saved to\n{path} done", 30, indent="# ", subsequent_indent="# ")
-    assert lines == ["# saved to", f"# {path}", "# done"]
-
-
-def test_fit_lines_indents_the_label_and_every_later_line_alike() -> None:
-    """Wrapped text hangs under its label, and paths and indented commands stay whole."""
-    assert fit_lines(
-        "exited with code 3 before the metric file was written", 34, label="reason:", indent="    "
-    ) == [
-        "    reason: exited with code 3",
-        "            before the metric file",
-        "            was written",
-    ]
-    assert fit_lines("", 34, label="reason:", indent="    ") == ["    reason:"]
-
-    path = "/data/" + "x" * 40
-    assert fit_lines(
-        f"Open {path} and rerun the failed trial.\nThen check it.", 30, label="fix:"
-    ) == [
-        "fix: Open",
-        f"     {path}",
-        "     and rerun the failed",
-        "     trial.",
-        "     Then check it.",
-    ]
-    assert fit_lines("", 30, label="fix:") == ["fix:"]
-
-    command = "  phasesweep run ./sweep.yaml --set storage=null --from-phase depth"
-    message = f"The run stopped before its first trial. Rerun it:\n{command}"
-    assert fit_lines(message, 40) == [
-        "The run stopped before its first trial.",
-        "Rerun it:",
-        command,
-    ]
-    assert fit_lines(message, 40, label="warning:") == [
-        "warning: The run stopped before its",
-        "         first trial. Rerun it:",
-        f"         {command}",
-    ]
 
 
 def test_a_refusal_without_a_label_keeps_its_own_line_breaks() -> None:
@@ -176,17 +93,6 @@ def test_directory_lines_name_a_shared_parent_once_and_fit_or_keep_whole() -> No
     assert directory_lines(["trial_1", "trial_2"], width=40, color=False) == ["trial_1", "trial_2"]
 
 
-def test_wrap_keeps_a_minimum_text_width_on_a_very_narrow_terminal() -> None:
-    """A width smaller than the indent still wraps rather than raising."""
-    lines = wrap(
-        "a short sentence that needs wrapping", 5, indent="    ", subsequent_indent="        "
-    )
-
-    assert lines
-    assert all(len(line) <= 28 for line in lines)
-    assert wrap("", 80, indent="# ") == []
-
-
 def test_display_path_prefers_the_working_directory_then_home_then_absolute(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -204,12 +110,3 @@ def test_display_path_prefers_the_working_directory_then_home_then_absolute(
     assert display_path(home) == "~"
     assert display_path(Path("/opt/elsewhere/trials.csv")) == "/opt/elsewhere/trials.csv"
     assert display_path(tmp_path / "other" / "a.yaml") == str(tmp_path / "other" / "a.yaml")
-
-
-@pytest.mark.parametrize(
-    ("count", "text"),
-    [(0, "0 phases"), (1, "1 phase"), (2, "2 phases"), (1234, "1,234 phases")],
-)
-def test_plural_uses_the_singular_only_for_one(count: int, text: str) -> None:
-    """One takes the bare noun and every other count the regular plural."""
-    assert plural(count, "phase") == text

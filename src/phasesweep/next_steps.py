@@ -23,7 +23,7 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.run import TerminalReport
 from phasesweep.errors import PhaseSweepError, operator_step, uncounted_records, with_fix
-from phasesweep.run_report import Summary, nothing_to_run, summary
+from phasesweep.run_report import summary
 from phasesweep.runtime.terminal import (
     command_line,
     display_path,
@@ -120,8 +120,10 @@ def output_stamps(config: Experiment) -> dict[Path, OutputStamp | None]:
     """
     # Stamps, not the start time: one-second timestamps date a file written in the run's first
     # second before its start. The generation summary needs none: a non-replayed run writes it.
-    paths = [_trials_csv_path(config, phase.name) for phase in config.phases]
-    return {path: _output_stamp(path) for path in paths}
+    return {
+        path: _output_stamp(path)
+        for path in (_trials_csv_path(config, phase.name) for phase in config.phases)
+    }
 
 
 def closing_block(
@@ -133,7 +135,9 @@ def closing_block(
     config_path: Path,
     settings: tuple[str, ...],
     from_phase: str | None,
-) -> Summary:
+    width: int,
+    color: bool,
+) -> list[str]:
     """Build what a successful run closes with: its summary, or that it had nothing to run.
 
     :param Experiment config: The config that ran.
@@ -144,38 +148,37 @@ def closing_block(
     :param Path config_path: The config path as typed.
     :param tuple[str, ...] settings: The ``--set`` assignments as typed.
     :param str | None from_phase: The ``--from-phase`` value, if given.
-    :return Summary: The block to print.
+    :param int width: Columns available to the summary.
+    :param bool color: Whether to style the closing lines.
+    :return list[str]: The summary lines.
     """
     next_command = config_command("status", config_path, settings, "--trials")
-    if outcome.replayed_generation_id is not None:
-        return nothing_to_run(
-            elapsed=elapsed,
-            counts=outcome.phase_counts,
-            generation_id=outcome.replayed_generation_id,
-            next_command=next_command,
-        )
-    root = _experiment_dir(config)
-    candidates = [
-        _generation_summary_path(config, outcome.generation_id),
-        *(_trials_csv_path(config, phase.name) for phase in config.phases),
-    ]
-    written = [
-        path.relative_to(root).as_posix()
-        for path in candidates
-        if path.is_relative_to(root)
-        and (stamp := _output_stamp(path)) is not None
-        and stamp != before.get(path)
-    ]
+    written_root = ""
+    written: list[str] = []
+    if outcome.replayed_generation_id is None:
+        root = _experiment_dir(config)
+        written_root = display_path(root)
+        candidates = [_generation_summary_path(config, outcome.generation_id), *before]
+        written = [
+            path.relative_to(root).as_posix()
+            for path in candidates
+            if path.is_relative_to(root)
+            and (stamp := _output_stamp(path)) is not None
+            and stamp != before.get(path)
+        ]
     return summary(
         config,
         elapsed=elapsed,
         counts=outcome.phase_counts,
         winners=outcome.winners or {},
         from_phase=from_phase,
-        written_root=display_path(root),
+        written_root=written_root,
         written=written,
         next_command=next_command,
         show_winners_command=config_command("show-winners", config_path, settings),
+        width=width,
+        color=color,
+        replayed_generation_id=outcome.replayed_generation_id,
         launch_free_generation_id=(
             outcome.generation_id if outcome.published_without_launch else None
         ),

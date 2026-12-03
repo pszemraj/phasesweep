@@ -320,8 +320,8 @@ def _phase_lines(
     table: TrialTable,
     phase: Phase,
     experiment: Experiment,
-    tables: TrialTables,
     *,
+    winner_generation: str | None,
     csv_root: Path | None,
     width: int,
     color: bool,
@@ -332,7 +332,7 @@ def _phase_lines(
     :param TrialTable table: The phase's trials.
     :param Phase phase: The configured phase.
     :param Experiment experiment: The experiment, for the configured metric's name and goal.
-    :param TrialTables tables: All tables, for the winner generation of each phase.
+    :param str | None winner_generation: A winner's source label when phases have different sources.
     :param Path | None csv_root: Artifact directory of an experiment that keeps no ledger.
     :param int width: Terminal width the prose wraps to.
     :param bool color: Whether to style the winner rows.
@@ -376,9 +376,8 @@ def _phase_lines(
     if table.pruned:
         notes.append(pruned_trials_note(table.pruned))
     notes.extend(table.checkpoint_warnings)
-    source = tables.winner_generations.get(table.phase)
-    if len(set(tables.winner_generations.values())) > 1 and source is not None:
-        notes.append(f"winner from {_generation_text(tables, *source)}")
+    if winner_generation is not None:
+        notes.append(f"winner from {winner_generation}")
     for note in notes:
         lines.extend(wrap(note, width, indent=INDENT, subsequent_indent=INDENT))
     if table.rows:
@@ -412,7 +411,8 @@ def render_trial_tables(
     """
     sources = set(tables.winner_generations.values())
     represented = tables.represented_generation_id or tables.published_generation_id
-    if len(sources) > 1:
+    mixed_sources = len(sources) > 1
+    if mixed_sources:
         generation = "winners come from different generations; each phase names its own"
     elif sources:
         generation = _generation_text(tables, *next(iter(sources)))
@@ -424,13 +424,14 @@ def render_trial_tables(
     phases = {phase.name: phase for phase in experiment.phases}
     lines = [tables.experiment, *wrap(generation, width)]
     for table in tables.phases:
+        source = tables.winner_generations.get(table.phase) if mixed_sources else None
         lines.append("")
         lines.extend(
             _phase_lines(
                 table,
                 phases[table.phase],
                 experiment,
-                tables,
+                winner_generation=None if source is None else _generation_text(tables, *source),
                 csv_root=csv_root,
                 width=width,
                 color=color,

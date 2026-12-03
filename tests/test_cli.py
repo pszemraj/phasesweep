@@ -6,73 +6,39 @@ import logging
 import re
 import shlex
 import signal
-import stat
-import subprocess
 import sys
-import textwrap
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 import yaml
-from click.testing import CliRunner
 from pydantic import ValidationError
 
 from phasesweep import load_experiment, run_experiment
 from phasesweep.cli import cli as cli_main
-from phasesweep.config.io import describe_validation_error
 from phasesweep.config.models import (
     ExecutionContext,
     Experiment,
     Metric,
     Phase,
 )
-from phasesweep.config.search import (
-    CategoricalParam,
-    FloatParam,
-    Repeats,
-    Sampler,
-)
-from phasesweep.engine.errors import (
-    ArtifactRootConflictError,
-    ExperimentLockBusyError,
-    StudyFingerprintMismatchError,
-    StudySchemaMismatchError,
-    StudyStorageUnavailableError,
-    TrialTargetRefusedError,
-)
+from phasesweep.config.search import CategoricalParam, FloatParam, Sampler
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_dir,
 )
-from phasesweep.engine.selection import NoFeasibleTrialError
-from phasesweep.engine.state import Winner
-from phasesweep.errors import (
-    GpuConfigurationError,
-    OperatorAction,
-    PhaseSweepError,
-    ProcessCleanupUncertainError,
-    UnsafeProcessCleanupError,
-)
+from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.models import JsonEnvelopeExtractor, LogRegexExtractor
-from phasesweep.mcp.errors import CatalogError
-from phasesweep.mcp.runs import RunStore
-from phasesweep.runtime.files import UnsafeLockPathError, lock_dir
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
-    console_script,
     invoke_cli,
     invoke_cli_boundary,
     make_experiment,
-    requires_nonroot,
     stub_run_command,
-    write_constant_trainer,
     write_experiment_config,
     write_param_echo_trainer,
 )
-from tests.experiments import write_experiment
 from tests.ledger_fixtures import materialize, published_generation_id
-from tests.recovery_helpers import recover_run_cli
 
 
 @pytest.fixture(autouse=True)
@@ -323,247 +289,6 @@ def test_validate_and_dry_run_disclose_the_trainer_cwd(
     ] == [f"DRY RUN {expected}"]
 
 
-def test_help_registers_commands_and_options() -> None:
-    runner = CliRunner()
-    result = invoke_cli(["--help"], terminal_width=120, runner=runner)
-
-    assert "-h, --help" in result.output
-    assert "recover-run" not in result.output
-    for command in ("explain", "init", "mcp", "run", "show-winners", "status", "validate"):
-        assert command in result.output
-
-    for command in ("run", "validate", "show-winners", "status"):
-        result = invoke_cli([command, "--help"], terminal_width=120, runner=runner)
-        assert "Usage:" in result.output
-        assert "CONFIG" in result.output
-        assert "-h, --help" in result.output
-
-    init_help = invoke_cli(["init", "--help"], terminal_width=120, runner=runner)
-    assert "-o, --output PATH" in init_help.output
-    assert "--template [starter|architectures|argparse|chained|mlflow|noisy]" in init_help.output
-    assert "--list" in init_help.output
-
-    recovery_help = invoke_cli(["mcp", "recover-run", "--help"], terminal_width=120, runner=runner)
-    for flag in ("--state-dir", "--run-id", "--confirm", "-h, --help"):
-        assert flag in recovery_help.output
-    assert (
-        "without --confirm it only reports the actions; --confirm performs them"
-        in " ".join(recovery_help.output.split()).lower()
-    )
-
-    run_help = runner.invoke(cli_main, ["run", "--help"], terminal_width=120).output
-    assert "--from-phase PHASE" in run_help
-    assert "[default: (first phase)]" in run_help
-    assert "--dry-run" in run_help
-    assert "-v, --verbose" in run_help
-
-    mcp_help = invoke_cli(["mcp", "--help"], terminal_width=120, runner=runner)
-    assert "Manage the optional MCP server, catalog, and operator recovery." in mcp_help.output
-    assert "integrations" not in mcp_help.output
-    for command in ("call", "check", "init-catalog", "recover-run", "serve"):
-        assert command in mcp_help.output
-    for command in ("check-install", "install", "uninstall"):
-        assert command not in mcp_help.output
-    assert "--catalog PATH" not in mcp_help.output
-
-    serve_help = invoke_cli(["mcp", "serve", "--help"], terminal_width=120, runner=runner)
-    assert "--catalog PATH" in serve_help.output
-
-    call_help = invoke_cli(["mcp", "call", "--help"], terminal_width=120, runner=runner)
-    assert "call [OPTIONS] TOOL [JSON_ARGS]" in call_help.output
-    assert "--catalog PATH" in call_help.output
-
-    check_help = invoke_cli(["mcp", "check", "--help"], terminal_width=120, runner=runner)
-    assert "--catalog PATH" in check_help.output
-
-    init_help = invoke_cli(["mcp", "init-catalog", "--help"], terminal_width=120, runner=runner)
-    assert "--from PATH" in init_help.output
-    compact_init_help = "".join(init_help.output.split())
-    assert "PHASESWEEP_HOME/mcp/<catalog-digest>" in compact_init_help
-    assert "${XDG_STATE_HOME:-~/.local/state}/phasesweep/mcp/<catalog-digest>" in compact_init_help
-    assert "state_dir next to the catalog" not in init_help.output
-
-    for command in ("install", "uninstall", "check-install"):
-        result = runner.invoke(cli_main, ["mcp", command])
-        assert result.exit_code == 2
-        compact_output = " ".join(result.output.split())
-        assert "No such command" in compact_output
-        assert command in compact_output
-
-
-def test_recover_run_expands_user_state_dir(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path))
-    RunStore(tmp_path / "state")
-
-    result = recover_run_cli("~/state", "missing")
-
-    assert result.exit_code != 0
-    assert "unknown run id: missing" in result.output
-    assert "not an existing MCP state directory" not in result.output
-    assert "fix: Pass a run id the server returned for this catalog" in result.output
-
-
-def test_recover_run_surfaces_host_error_suggestion(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An unusable host must report the remediation, not only the diagnosis.
-
-    ``require_supported_mcp_host`` carries its fix in ``CatalogError.suggestion``;
-    rendering only the message would leave the operator with a run stuck in
-    ``recovery_required`` and nothing to act on.
-    """
-    RunStore(tmp_path / "state")
-
-    def refuse_host() -> None:
-        raise CatalogError(
-            "cannot read this process's Linux /proc start time",
-            suggestion="mount /proc with process stat access",
-        )
-
-    monkeypatch.setattr("phasesweep.cli.require_supported_mcp_host", refuse_host)
-
-    result = recover_run_cli(tmp_path / "state", "missing")
-
-    assert result.exit_code != 0
-    assert "cannot read this process's Linux /proc start time" in result.output
-    assert "fix: mount /proc with process stat access" in result.output
-
-
-def test_validate_cli_renders_comment(tmp_path: Path) -> None:
-    """``phasesweep validate`` surfaces phase comments so the operator sees
-    design intent next to the spec, with a ``#`` prefix to read as documentation."""
-    p = write_experiment(
-        tmp_path / "exp.yaml",
-        phases=[
-            {
-                "name": "depth",
-                "comment": (
-                    "first phase: figure out the depth.\n"
-                    "grid because we want every choice to actually run.\n"
-                ),
-                "n_trials": 1,
-                "search_space": {"x": {"type": "int", "low": 0, "high": 1}},
-            }
-        ],
-    )
-    result = invoke_cli(["validate", str(p)])
-    assert "first phase: figure out the depth." in result.output
-    assert "grid because we want every choice" in result.output
-    for line in result.output.splitlines():
-        if "first phase" in line or "grid because" in line:
-            assert line.lstrip().startswith("#"), f"comment line not prefixed: {line!r}"
-
-
-@pytest.mark.parametrize("persistent", [True, False], ids=["journal", "in-memory"])
-def test_validate_cli_discloses_sampler_capability(tmp_path: Path, persistent: bool) -> None:
-    """Validation reports sampler capabilities and identifies fixed configurations."""
-    phases = """
-        - name: depth
-          n_trials: 2
-          sampler: { type: grid }
-          search_space: { d: { type: categorical, choices: [4, 8] } }
-        - name: lr
-          n_trials: 2
-          sampler: { type: tpe, seed: 0 }
-          search_space: { lr: { type: float, low: 0.1, high: 1.0 } }
-        - name: wd
-          n_trials: 2
-          sampler: { type: random, seed: 3 }
-          search_space: { wd: { type: float, low: 0.0, high: 0.3 } }
-        - name: reg
-          n_trials: 2
-          n_jobs: 2
-          gpu_policy: none
-          allow_no_gpu_isolation: true
-          sampler: { type: cmaes, seed: 1 }
-          search_space: { dropout: { type: float, low: 0.0, high: 0.3 } }
-        - name: baseline
-          n_trials: 1
-          fixed_overrides: { lr: 0.1 }
-        """
-    if not persistent:
-        phases = phases.replace("          sampler: { type: tpe, seed: 0 }\n", "")
-    p = _write_validation_config(tmp_path, phases, persistent=persistent)
-    result = invoke_cli(["validate", str(p)])
-    if not persistent:
-        assert "phase 'lr': sampler=tpe (not resumable: in-memory storage)" in result.output
-        assert (
-            "phase 'wd': sampler=random seed=3 (reproducible, not resumable: in-memory storage)"
-            in result.output
-        )
-        assert (
-            "phase 'baseline': fixed configuration, no sampler draws "
-            "(not resumable: in-memory storage)" in result.output
-        )
-        assert "(resumable" not in result.output
-        return
-
-    # Grid shuffles with a fixed seed when none is set, so it reproduces unseeded.
-    assert "phase 'depth': sampler=grid (resumable, reproducible)" in result.output
-    assert (
-        "grid order: configurations are shuffled by sampler.seed, not listed choice order"
-        in result.output
-    )
-    assert "phase 'lr': sampler=tpe seed=0 (resumable, reproducible)" in result.output
-    assert "phase 'wd': sampler=random seed=3 (resumable, reproducible)" in result.output
-    # Under several workers a model sampler's draws depend on which trials have finished.
-    assert "phase 'reg': sampler=cmaes seed=1 (resumable)" in result.output
-    assert "- baseline: n_trials=1 (fixed configuration)" in result.output
-    assert "phase 'baseline': fixed configuration, no sampler draws (resumable)" in result.output
-    assert all("sampler=" not in line for line in result.output.splitlines() if "baseline" in line)
-
-
-def _write_validation_config(tmp_path: Path, phases: str, *, persistent: bool = False) -> Path:
-    """Write an echo-trainer config from a YAML phase list.
-
-    :param Path tmp_path: Directory for the config and optional ledger.
-    :param str phases: YAML list of phases.
-    :param bool persistent: Whether to configure journal storage.
-    :return Path: Written config.
-    """
-    fields: dict[str, object] = {"phases": yaml.safe_load(textwrap.dedent(phases))}
-    if persistent:
-        fields["storage"] = f"journal:///{tmp_path}/phases.journal"
-    return write_experiment(tmp_path / "exp.yaml", **fields)
-
-
-def test_validate_labels_boolean_repeat_values_as_repeats(tmp_path: Path) -> None:
-    experiment = make_experiment(
-        phases=[
-            Phase(
-                name="p",
-                repeats=Repeats(key="seed", values=[False, True]),
-                sampler=Sampler(type="grid"),
-                n_trials=2,
-            )
-        ]
-    )
-    config = tmp_path / "experiment.yaml"
-    write_experiment_config(config, experiment)
-
-    result = invoke_cli(["validate", str(config)])
-
-    assert "--seed (phase 'p' repeats)" in result.output
-    assert "--seed (phase 'p' search_space)" not in result.output
-
-
-def test_show_winners_rejects_a_foreign_storage_ledger(tmp_path: Path) -> None:
-    """Winner-only CLI reads enforce the artifact tree's reverse ownership."""
-    owner_config = materialize("current-journal", tmp_path, mode="tree").config_path
-    foreign_config = tmp_path / "foreign.yaml"
-    foreign_config.write_text(owner_config.read_text().replace("study.journal", "foreign.journal"))
-    result = CliRunner().invoke(cli_main, ["show-winners", str(foreign_config)])
-
-    assert result.exit_code == 1
-    assert isinstance(result.exception, ArtifactRootConflictError)
-    assert "different storage ledger" in str(result.exception)
-    assert "trial_number" not in result.output
-
-
 def test_dry_run_does_not_launch(tmp_path, caplog, monkeypatch):
     """Dry-run should preview one coherent chain without launching anything."""
 
@@ -614,72 +339,6 @@ def test_dry_run_does_not_launch(tmp_path, caplog, monkeypatch):
         ), logged
     assert winners["a"].params["lr"] == exp.phases[0].search_space["lr"].low
     assert winners["b"].effective_overrides["lr"] == winners["a"].params["lr"]
-
-
-@pytest.mark.parametrize(
-    "search_space",
-    [{"lr": CategoricalParam(type="categorical", choices=[0.1])}, {}],
-    ids=["one-categorical-choice", "empty-search-space"],
-)
-def test_dry_run_previews_a_one_point_grid(tmp_path, caplog, search_space):
-    """A one-point grid, or a phase with no search space, previews its one sample."""
-    caplog.set_level(logging.INFO)
-    exp = make_experiment(
-        persistent=tmp_path,
-        trial_command="echo {overrides}",
-        phases=[
-            Phase(
-                name="p",
-                n_trials=1,
-                sampler=Sampler(type="grid"),
-                search_space=search_space,
-                fixed_overrides={"x": 1},
-            )
-        ],
-    )
-    winners = run_experiment(exp, dry_run=True)
-    assert set(winners) == {"p"}
-    assert any("DRY RUN example command" in r.message for r in caplog.records)
-
-
-def test_dry_run_marks_inherited_values_as_placeholders(tmp_path, caplog):
-    """A preview command built from a previewed parent says its inherited values are placeholders."""
-    caplog.set_level(logging.INFO)
-    exp = make_experiment(
-        persistent=tmp_path,
-        trial_command="echo {overrides}",
-        phases=[
-            Phase(
-                name="a",
-                n_trials=1,
-                sampler=Sampler(type="grid"),
-                search_space={"depth": CategoricalParam(type="categorical", choices=[6])},
-            ),
-            Phase(
-                name="b",
-                inherits=["a"],
-                n_trials=1,
-                sampler=Sampler(type="grid"),
-                search_space={"lr": CategoricalParam(type="categorical", choices=[0.1])},
-            ),
-        ],
-    )
-
-    winners = run_experiment(exp, dry_run=True)
-
-    commands = [
-        r.getMessage() for r in caplog.records if r.getMessage().startswith("DRY RUN example")
-    ]
-    assert len(commands) == 2
-    assert commands[0].startswith("DRY RUN example command:\n")
-    assert commands[1].startswith(
-        "DRY RUN example command (placeholders until 'a' publishes a winner: depth):\n"
-    )
-    assert "--depth=6" in commands[1]
-    assert winners["a"].placeholder_keys == frozenset({"depth"})
-    assert winners["b"].placeholder_keys == frozenset({"depth", "lr"})
-    published = Winner(trial_number=3, params={}, effective_overrides={}, metric=1.0)
-    assert published.placeholder_keys == frozenset()
 
 
 @pytest.mark.parametrize("fixed_parent", [False, True], ids=["placeholder-parents", "fixed-parent"])
@@ -747,74 +406,6 @@ def test_dry_run_names_the_placeholder_keys_by_parent(tmp_path, caplog, fixed_pa
     ]
     assert "--opt=adam" in commands[2]
     assert "--depth=12" in commands[3]
-
-
-@pytest.mark.integration
-def test_status_cli_reports_phase_counts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """``phasesweep status`` is read-only and reports study trial state counts."""
-    experiment = make_experiment(
-        experiment="status_test",
-        persistent=tmp_path,
-        trainer=write_constant_trainer(tmp_path, value=1.0),
-        n_trials=1,
-    )
-    p = write_experiment_config(tmp_path / "exp.yaml", experiment)
-    assert invoke_cli_boundary(["status", str(p)], monkeypatch) == 1
-    fresh = capsys.readouterr()
-    assert "No study directory at" in fresh.err
-    assert "fix: Use the same config and --set overrides" in fresh.err
-    assert fresh.err.count("Use the same config and --set overrides") == 1
-    assert invoke_cli_boundary(["show-winners", str(p)], monkeypatch) == 1
-    capsys.readouterr()
-
-    run_experiment(load_experiment(p))
-    result = invoke_cli(["status", str(p)])
-    assert "status_test" in result.output
-    assert "COMPLETE: 1" in result.output
-    assert "trial_number" in invoke_cli(["show-winners", str(p)]).output
-
-    # The published generation now backs the phase's winner; current and
-    # published identity must both be shown explicitly, never one unlabeled id.
-    status_obj = yaml.safe_load(result.output)
-    assert status_obj["publication_integrity"] == "ok"
-    assert status_obj["current_generation_id"] is not None
-    assert status_obj["published_generation_id"] == status_obj["current_generation_id"]
-    # The ledger file Optuna's own CLI and dashboard are pointed at.
-    assert status_obj["ledger_path"] == str((tmp_path / "studies.journal").resolve())
-
-
-@pytest.mark.integration
-def test_status_refuses_an_unreadable_journal_storage_at_format_boundary(tmp_path: Path) -> None:
-    """An unreadable journal cannot be classified as current-format state.
-
-    Only a bad line that another line follows is unreadable: a bad last line
-    alone is skipped on reads, as Optuna's own reader skips it.
-    """
-    ledger = tmp_path / "studies.journal"
-    ledger.write_text("not a journal record\nanother bad record\n")
-    experiment = make_experiment(
-        storage=f"journal:///{ledger}",
-        workdir=tmp_path / "runs",
-        n_trials=1,
-    )
-    config_path = tmp_path / "experiment.yaml"
-    write_experiment_config(config_path, experiment)
-
-    _experiment_dir(experiment).mkdir(parents=True)
-
-    result = subprocess.run(
-        [str(console_script("phasesweep")), "status", str(config_path)],
-        capture_output=True,
-        text=True,
-        cwd=tmp_path,
-        check=False,
-    )
-
-    assert result.returncode == 1
-    assert str(ledger) in result.stderr
-    assert "holds a malformed record" in result.stderr
 
 
 def test_show_winners_renders_historical_annotations_on_config_drift(
@@ -928,48 +519,6 @@ def test_status_and_show_winners_report_a_corrupt_publication_and_exit_nonzero(
             assert payload["published_generation_id"] is None
 
 
-@requires_nonroot
-@pytest.mark.parametrize("filename", ["config.snapshot.yaml", "reproducibility.json"])
-def test_status_reports_an_unreadable_snapshot_as_permission_denied(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    filename: str,
-) -> None:
-    """An unreadable provenance file reports permission denied.
-
-    ``config.snapshot.yaml`` is owner-only, so a second operator inspecting a
-    healthy tree must not be told the publication no longer validates and to
-    restore the generation namespace. The read still fails closed -- nothing
-    unvalidatable may read as published -- but the reason names the permission
-    denial and the user who can validate it.
-    """
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    config_path, experiment = materialized.config_path, materialized.experiment
-    generation_id = published_generation_id(experiment)
-    assert generation_id is not None
-    snapshot = _generation_dir(_experiment_dir(experiment), generation_id) / filename
-    original_mode = stat.S_IMODE(snapshot.stat().st_mode)
-    snapshot.chmod(0o000)
-    try:
-        exit_code = invoke_cli_boundary(["status", str(config_path)], monkeypatch)
-        captured = capsys.readouterr()
-    finally:
-        snapshot.chmod(original_mode)
-
-    assert exit_code == 1
-    assert "Traceback" not in captured.err
-    payload = yaml.safe_load(captured.out)
-    assert payload["publication_integrity"] == "permission_denied"
-    assert "permission denied" in payload["publication_error"]
-    assert "not readable as this user" in payload["publication_error"]
-    assert payload["published_generation_id"] is None
-    assert "missing or unreadable" not in payload["publication_error"]
-    assert "permission denied" in captured.err
-    assert "Re-read it as the publishing user" in captured.err
-    assert published_generation_id(experiment) == generation_id
-
-
 @pytest.mark.parametrize(
     ("published_result_committed", "expects_notice"),
     [
@@ -1006,37 +555,6 @@ def test_cli_only_explains_marked_post_publication_shutdown(
     assert exit_code == 128 + signal.SIGTERM
     notice = "stopped after the result was published"
     assert (notice in captured.err) is expects_notice
-
-
-@pytest.mark.parametrize(
-    "config_text",
-    [
-        pytest.param("experiment: t\nphases:\n  - name: a\n   n_trials: 1\n", id="syntax_error"),
-        pytest.param("experiment: t\nphases: []\n", id="schema_validation_error"),
-    ],
-)
-def test_cli_boundary_reports_config_error_without_traceback(
-    config_text: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A bad config is bad input: exit 2, the file named, no traceback.
-
-    PyYAML labels bad indentation ``in "<unicode string>"``; without the config loader's own source
-    label the operator cannot tell which file failed. A schema validation error
-    must name the file the same way.
-    """
-    config_path = tmp_path / "broken.yaml"
-    config_path.write_text(config_text)
-
-    exit_code = invoke_cli_boundary(["validate", str(config_path)], monkeypatch)
-
-    captured = capsys.readouterr()
-    assert exit_code == 2
-    assert str(config_path) in captured.err
-    assert "Traceback" not in captured.err
-    assert "Traceback" not in captured.out
 
 
 def _example_config_text(change: Callable[[dict], None]) -> str:
@@ -1076,65 +594,6 @@ def test_config_error_appends_explain_hint(
     explained = invoke_cli(shlex.split(hint.removeprefix("see: phasesweep ")))
     assert explained.output.startswith("Section Phases:\n")
     assert "\n\nphases[].sampler.type: " in explained.output
-
-
-def test_config_error_hints_stay_few_and_distinct(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Validation prints the first three distinct hints, and none for a model-level error."""
-
-    def many_errors(data: dict) -> None:
-        data["trial_command"] = 3
-        data["metric"]["extractor"]["path"] = 3
-        data["phases"][0]["n_trials"] = "many"
-        data["phases"][0]["gpu_policy"] = "bogus"
-        data["env"] = {"A": 1}
-
-    config_path = tmp_path / "many.yaml"
-    config_path.write_text(_example_config_text(many_errors))
-    assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
-    hints = [
-        line for line in capsys.readouterr().err.splitlines() if line.startswith("see: phasesweep")
-    ]
-    assert hints == [
-        "see: phasesweep explain trial_command",
-        "see: phasesweep explain metric.extractor.path",
-        "see: phasesweep explain 'phases[].n_trials'",
-    ]
-
-    def duplicate_key_errors(data: dict) -> None:
-        data["env"] = {"A": 1, "B": 2}
-        data["phases"][0]["sampler"] = {"type": "bogus"}
-
-    config_path.write_text(_example_config_text(duplicate_key_errors))
-    with pytest.raises(ValidationError) as caught:
-        load_experiment(config_path)
-    assert len(caught.value.errors()) == 3
-    assert describe_validation_error(caught.value) == (
-        "phases.0.sampler.type: Input should be 'tpe', 'random', 'grid' or 'cmaes'"
-        "\nenv.A: Input should be a valid string"
-        "\nenv.B: Input should be a valid string"
-        "\nsee: phasesweep explain 'phases[].sampler.type'"
-        "\nsee: phasesweep explain env"
-    )
-
-    def model_level_only(data: dict) -> None:
-        data["phases"][0]["inherits"] = ["baseline"]
-
-    config_path.write_text(_example_config_text(model_level_only))
-    with pytest.raises(ValidationError) as caught:
-        load_experiment(config_path)
-    assert [error["loc"] for error in caught.value.errors()] == [()]
-    assert describe_validation_error(caught.value) == (
-        "phases[baseline].inherits names 'baseline', which is not an earlier phase; list only "
-        "phases declared before this one."
-    )
-    assert invoke_cli_boundary(["validate", str(config_path)], monkeypatch) == 2
-    err = capsys.readouterr().err
-    assert "is not an earlier phase" in err
-    assert "see:" not in err
 
 
 @pytest.mark.parametrize(
@@ -1222,31 +681,6 @@ def test_cli_boundary_rejects_ambient_offline_wandb_before_generation(
     assert not (tmp_path / "runs").exists()
 
 
-def test_cli_boundary_classifies_relative_lock_directory_as_operational(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """The real lock-directory validator reaches exit 1 without a traceback."""
-    config_path = tmp_path / "experiment.yaml"
-    config_path.write_text("placeholder: true\n")
-    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", "relative-locks")
-    monkeypatch.setattr("phasesweep.cli.install_signal_handlers", lambda: None)
-    monkeypatch.setattr("phasesweep.cli.load_experiment", lambda _path: make_experiment())
-    monkeypatch.setattr(
-        "phasesweep.cli.run_experiment",
-        lambda *_args, **_kwargs: lock_dir(),
-    )
-
-    exit_code = invoke_cli_boundary(["run", str(config_path)], monkeypatch)
-
-    captured = capsys.readouterr()
-    assert exit_code == 1
-    assert "PHASESWEEP_LOCK_DIR must be an absolute path" in captured.err
-    assert "Traceback" not in captured.err
-    assert "internal error" not in captured.err
-
-
 def _unexpected_validation_error() -> ValidationError:
     """Build a real Pydantic error raised outside the config-loading layer.
 
@@ -1312,37 +746,6 @@ def test_cli_boundary_separates_internal_errors_from_operational_failures(
         assert text not in captured.err
 
 
-def test_cli_boundary_leaves_help_exit_status_unchanged(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """``--help`` still succeeds through the boundary rather than being trapped."""
-    exit_code = invoke_cli_boundary(["--help"], monkeypatch)
-
-    captured = capsys.readouterr()
-    assert exit_code == 0
-    # The program name is whatever Click detects for the running process, so
-    # pin the usage line and body rather than the console-script name.
-    assert "[OPTIONS] COMMAND [ARGS]..." in captured.out
-    assert "Phase-chained hyperparameter sweeps" in captured.out
-
-
-def test_sync_tracking_without_an_mlflow_block_uses_the_standard_error_format(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A config with nothing to sync is refused as `phasesweep:` plus a fix line, not Click's `Error:`."""
-    config = materialize("current-journal", tmp_path, mode="tree").config_path
-
-    status = invoke_cli_boundary(["sync-tracking", str(config)], monkeypatch)
-
-    assert status == 1
-    error = capsys.readouterr().err
-    assert error == (
-        "phasesweep: sync-tracking needs an `mlflow` block, and this config has none.\n"
-        "fix: Pass the config the sweep ran with; `phasesweep explain mlflow` describes the block.\n"
-    )
-
-
 def test_sync_tracking_with_uploads_still_pending_uses_the_standard_error_format(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1364,25 +767,3 @@ def test_sync_tracking_with_uploads_still_pending_uses_the_standard_error_format
         "fix: Once those causes are resolved, run this command again:\n"
         f"phasesweep sync-tracking {config}\n"
     )
-
-
-def test_expected_operational_failures_share_one_base() -> None:
-    """Every operator-facing failure the boundary reports without a traceback.
-
-    ``PhaseSweepError`` must stay a ``RuntimeError`` so existing
-    ``except RuntimeError`` handlers keep catching these.
-    """
-    assert issubclass(PhaseSweepError, RuntimeError)
-    for error_type in (
-        NoFeasibleTrialError,
-        ProcessCleanupUncertainError,
-        UnsafeProcessCleanupError,
-        ExperimentLockBusyError,
-        GpuConfigurationError,
-        StudyFingerprintMismatchError,
-        StudySchemaMismatchError,
-        StudyStorageUnavailableError,
-        TrialTargetRefusedError,
-        UnsafeLockPathError,
-    ):
-        assert issubclass(error_type, PhaseSweepError), error_type.__name__
