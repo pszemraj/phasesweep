@@ -327,25 +327,20 @@ def test_grown_numeric_choices_survive_replay_by_another_worker(tmp_path: Path) 
     assert {type(t.params["lr"]) for t in replayed} == {float}
 
 
-def test_int_to_float_choice_is_a_removal() -> None:
-    """Rewriting int choices as floats drops the ints, whose JSON text differs, and refuses naming them."""
-    study = _stamped(_phase([4, 8]))
-    changed = _phase([4.0, 8.0, 12.0])
-    error = fingerprint_refusal(study, make_experiment(phases=[changed]))
-
-    assert "search_space 'lr' dropped 4, 8;" in str(error)
-    assert error.remediation == f"Put back lr 4, 8, or {_RENAME}."
-
-
-def test_respelling_one_value_refuses_naming_both_spellings() -> None:
-    """Respelling `8` as `8.0` changes the digest although Python equates them, so the refusal names the two spellings and offers restoring one."""
-    study = _stamped(_phase([4, 8, 12]))
-    changed = _phase([4, 8.0, 12])
-    error = fingerprint_refusal(study, make_experiment(phases=[changed]))
-
-    assert "[4,8,12] -> [4,8.0,12]" in str(error)
-    assert "fingerprint" not in str(error)
-    assert error.remediation == f"Put back lr 8, or {_RENAME}."
+@pytest.mark.parametrize("one_choice", [False, True], ids=["several-choices", "one-choice"])
+def test_int_to_float_choice_is_a_removal(one_choice: bool) -> None:
+    """Respelling ints as floats drops the ints, whose JSON text differs."""
+    original, replacement = ([4, 8, 12], [4, 8.0, 12]) if one_choice else ([4, 8], [4.0, 8.0, 12.0])
+    error = fingerprint_refusal(
+        _stamped(_phase(original)), make_experiment(phases=[_phase(replacement)])
+    )
+    if one_choice:
+        assert "[4,8,12] -> [4,8.0,12]" in str(error)
+        assert "fingerprint" not in str(error)
+        assert error.remediation == f"Put back lr 8, or {_RENAME}."
+    else:
+        assert "search_space 'lr' dropped 4, 8;" in str(error)
+        assert error.remediation == f"Put back lr 4, 8, or {_RENAME}."
 
 
 def test_reverting_unused_growth_preserves_override_types() -> None:
