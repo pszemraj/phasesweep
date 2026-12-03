@@ -89,6 +89,7 @@ from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lif
 from phasesweep.runtime.reaper import read_boot_id
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownLaunchRefusedError
 from tests.conftest import (
+    add_synthetic_trial,
     fresh_identity,
     invoke_cli_boundary,
     make_experiment,
@@ -144,12 +145,11 @@ def _finished(study: optuna.Study, sequence: int, outcome: str) -> None:
     state = (
         optuna.trial.TrialState.COMPLETE if outcome == "success" else optuna.trial.TrialState.FAIL
     )
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=state,
-            value=0.0 if outcome == "success" else None,
-            user_attrs={TRIAL_OUTCOME_ATTR: trial_outcome(sequence, outcome)},
-        )
+    add_synthetic_trial(
+        study,
+        state=state,
+        value=0.0 if outcome == "success" else None,
+        user_attrs={TRIAL_OUTCOME_ATTR: trial_outcome(sequence, outcome)},
     )
 
 

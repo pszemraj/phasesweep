@@ -13,29 +13,14 @@ from phasesweep.config.search import CategoricalParam, FloatParam, Repeats, Samp
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
 from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
     GATES_ATTR,
-    GENERATION_ID_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     RERUN_OF_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
-    TRAINER_INPUT_ATTR,
-    TRIAL_DIR_ATTR,
-    TRIAL_OUTCOME_ATTR,
-    constraint_attr,
 )
 from phasesweep.evidence.models import JsonExtractor
 from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 from phasesweep.runtime.terminal import display_path
-from tests.conftest import log_regex_provenance, make_experiment, no_winner_remedy, trial_outcome
-
-# Allocation writes both attrs on every trial before its trainer runs.
-_ALLOCATION_ATTRS = {TRAINER_ENV_DIGEST_ATTR: "a" * 64, TRAINER_INPUT_ATTR: {"schema_version": 1}}
-
-
-def _objective_provenance_json() -> str:
-    """Return a structurally valid current-format local objective record."""
-    return json.dumps(log_regex_provenance())
+from tests.conftest import add_synthetic_trial, make_experiment, no_winner_remedy
 
 
 def _make_exp(constraints=None, *, goal: str = "minimize"):
@@ -52,45 +37,12 @@ def _make_study():
     return optuna.create_study(direction="minimize", sampler=optuna.samplers.RandomSampler(seed=0))
 
 
-def _add_trial(
-    study,
-    value,
-    *,
-    constraint_vals=None,
-    params=None,
-    extra_user_attrs=None,
-):
-    distributions: dict = {}
-    pvals: dict = {}
-    for k, v in (params or {}).items():
-        distributions[k] = optuna.distributions.IntDistribution(low=int(v), high=int(v))
-        pvals[k] = int(v)
-    user_attrs = {
-        GENERATION_ID_ATTR: "generation-test",
-        ATTEMPT_ID_ATTR: f"attempt-{len(study.trials)}",
-        TRIAL_DIR_ATTR: f"/runs/p/trial-{len(study.trials)}",
-        OBJECTIVE_PROVENANCE_ATTR: _objective_provenance_json(),
-        **_ALLOCATION_ATTRS,
-    }
-    user_attrs.update(extra_user_attrs or {})
-    for cn, cv in (constraint_vals or {}).items():
-        user_attrs[constraint_attr(cn)] = cv
-    trial = optuna.trial.create_trial(
-        params=pvals,
-        distributions=distributions,
-        value=value,
-        user_attrs=user_attrs,
-        state=optuna.trial.TrialState.COMPLETE,
-    )
-    study.add_trial(trial)
-
-
 def test_argmin_over_feasible():
     exp = _make_exp()
     study = _make_study()
-    _add_trial(study, 0.5, params={"x": 1})
-    _add_trial(study, 0.1, params={"x": 2})
-    _add_trial(study, 0.3, params={"x": 3})
+    add_synthetic_trial(study, 0.5, allocated=True, params={"x": 1})
+    add_synthetic_trial(study, 0.1, allocated=True, params={"x": 2})
+    add_synthetic_trial(study, 0.3, allocated=True, params={"x": 3})
 
     w = select_winner(study, exp)
     assert w.metric == pytest.approx(0.1)
@@ -109,9 +61,11 @@ def test_excludes_infeasible():
     )
     study = _make_study()
     # Best metric but violates constraint
-    _add_trial(study, 0.05, constraint_vals={"bytes": 200}, params={"x": 1})
-    _add_trial(study, 0.20, constraint_vals={"bytes": 50}, params={"x": 2})
-    _add_trial(study, 0.30, constraint_vals={"bytes": 75}, params={"x": 3})
+    add_synthetic_trial(
+        study, 0.05, allocated=True, constraint_vals={"bytes": 200}, params={"x": 1}
+    )
+    add_synthetic_trial(study, 0.20, allocated=True, constraint_vals={"bytes": 50}, params={"x": 2})
+    add_synthetic_trial(study, 0.30, allocated=True, constraint_vals={"bytes": 75}, params={"x": 3})
 
     w = select_winner(study, exp)
     assert w.metric == pytest.approx(0.20)
@@ -121,7 +75,7 @@ def test_excludes_infeasible():
 def test_no_feasible_raises():
     exp = _with_bounds(_make_exp(), max=0.05)
     study = _make_study()
-    _add_trial(study, 0.1, params={"x": 1})
+    add_synthetic_trial(study, 0.1, allocated=True, params={"x": 1})
     with pytest.raises(NoFeasibleTrialError):
         select_winner(study, exp)
 
@@ -139,7 +93,7 @@ def test_corrupt_winner_evidence_attrs_fail_closed(attr: str, value: str) -> Non
     """Present-but-corrupt evidence is refused."""
     exp = _make_exp()
     study = _make_study()
-    _add_trial(study, 0.1, extra_user_attrs={attr: value})
+    add_synthetic_trial(study, 0.1, allocated=True, user_attrs={attr: value})
 
     with pytest.raises(TrialEvidenceMissingError, match="(corrupt|malformed)"):
         select_winner(study, exp)
@@ -150,7 +104,7 @@ def test_unparseable_and_misshapen_gates_get_one_refusal(value: str) -> None:
     """Gates that do not parse and gates without a boolean ``passed`` are refused in one wording."""
     exp = _make_exp()
     study = _make_study()
-    _add_trial(study, 0.1, extra_user_attrs={GATES_ATTR: value})
+    add_synthetic_trial(study, 0.1, allocated=True, user_attrs={GATES_ATTR: value})
 
     with pytest.raises(TrialEvidenceMissingError) as refused:
         select_winner(study, exp)
@@ -178,8 +132,8 @@ def test_metric_ordering_preserves_representable_differences(
     """
     exp = _make_exp(goal=goal)
     study = _make_study()
-    _add_trial(study, first_metric, params={"x": 1})
-    _add_trial(study, second_metric, params={"x": 2})
+    add_synthetic_trial(study, first_metric, allocated=True, params={"x": 1})
+    add_synthetic_trial(study, second_metric, allocated=True, params={"x": 2})
 
     winner = select_winner(study, exp)
 
@@ -190,9 +144,9 @@ def test_metric_ordering_preserves_representable_differences(
 def test_exact_tie_is_anchored_to_optimum_not_iteration_order():
     exp = _make_exp()
     study = _make_study()
-    _add_trial(study, 1.0, params={"x": 0})
-    _add_trial(study, 0.0, params={"x": 1})
-    _add_trial(study, 0.0, params={"x": 2})
+    add_synthetic_trial(study, 1.0, allocated=True, params={"x": 0})
+    add_synthetic_trial(study, 0.0, allocated=True, params={"x": 1})
+    add_synthetic_trial(study, 0.0, allocated=True, params={"x": 2})
     trials = list(reversed(study.get_trials(deepcopy=False)))
 
     reordered = Mock(spec=["study_name", "get_trials"], study_name="t::p")
@@ -203,28 +157,13 @@ def test_exact_tie_is_anchored_to_optimum_not_iteration_order():
     assert w.params == {"x": 1}
 
 
-def _add_interrupted(study, params: dict[str, int]) -> None:
-    """Add a FAIL trial that recorded its params before an interruption stopped it."""
-    study.add_trial(
-        optuna.trial.create_trial(
-            params=params,
-            distributions={
-                name: optuna.distributions.IntDistribution(low=value, high=value)
-                for name, value in params.items()
-            },
-            user_attrs={TRIAL_OUTCOME_ATTR: trial_outcome(len(study.trials) + 1, "interrupted")},
-            state=optuna.trial.TrialState.FAIL,
-        )
-    )
-
-
 def test_exact_tie_goes_to_the_lowest_draw_position_not_the_lowest_trial_number() -> None:
     """A rerun keeps its source's draw position, so it wins a tie its source would have won."""
     study = _make_study()
-    _add_trial(study, 1.0, params={"x": 0})
-    _add_interrupted(study, {"x": 1})
-    _add_trial(study, 0.0, params={"x": 2})
-    _add_trial(study, 0.0, params={"x": 1}, extra_user_attrs={RERUN_OF_ATTR: 1})
+    add_synthetic_trial(study, 1.0, allocated=True, params={"x": 0})
+    add_synthetic_trial(study, params={"x": 1}, outcome="interrupted")
+    add_synthetic_trial(study, 0.0, allocated=True, params={"x": 2})
+    add_synthetic_trial(study, 0.0, allocated=True, params={"x": 1}, user_attrs={RERUN_OF_ATTR: 1})
 
     winner = select_winner(study, _make_exp())
 
@@ -239,8 +178,8 @@ def test_exact_tie_goes_to_the_lowest_draw_position_not_the_lowest_trial_number(
 def test_rejects_nonfinite_constraint_values(invalid: float | int) -> None:
     """A nonfinite or unrepresentable stored constraint makes a trial ineligible."""
     study = _make_study()
-    _add_trial(study, 0.5, constraint_vals={"size": 100.0})
-    _add_trial(study, 0.1, constraint_vals={"size": invalid})
+    add_synthetic_trial(study, 0.5, allocated=True, constraint_vals={"size": 100.0})
+    add_synthetic_trial(study, 0.1, allocated=True, constraint_vals={"size": invalid})
 
     exp = _make_exp(
         [
@@ -266,10 +205,10 @@ def test_metric_bounds_are_rechecked_at_selection() -> None:
     """A stored value outside today's bounds cannot win, as if the bounds were set or tightened later."""
     exp = _with_bounds(_make_exp(), min=0.2, max=2.0)
     study = _make_study()
-    _add_trial(study, 0.1, params={"x": 1})
-    _add_trial(study, 3.0, params={"x": 2})
-    _add_trial(study, 0.5, params={"x": 3})
-    _add_trial(study, 2.0, params={"x": 4})
+    add_synthetic_trial(study, 0.1, allocated=True, params={"x": 1})
+    add_synthetic_trial(study, 3.0, allocated=True, params={"x": 2})
+    add_synthetic_trial(study, 0.5, allocated=True, params={"x": 3})
+    add_synthetic_trial(study, 2.0, allocated=True, params={"x": 4})
 
     winner = select_winner(study, exp)
 
@@ -282,12 +221,10 @@ def test_metric_bounds_are_rechecked_at_selection() -> None:
 def test_metric_bounds_no_feasible_message_names_bound_and_best_value() -> None:
     """When the bounds leave nothing, the error names them and the best value seen."""
     study = _make_study()
-    _add_trial(study, 5.0, params={"x": 1})
-    _add_trial(study, 3.5, params={"x": 2})
-    _add_trial(study, 7.0, params={"x": 3})
-    study.add_trial(
-        optuna.trial.create_trial(state=optuna.trial.TrialState.FAIL, user_attrs={"x": 1})
-    )
+    add_synthetic_trial(study, 5.0, allocated=True, params={"x": 1})
+    add_synthetic_trial(study, 3.5, allocated=True, params={"x": 2})
+    add_synthetic_trial(study, 7.0, allocated=True, params={"x": 3})
+    add_synthetic_trial(study, user_attrs={"x": 1})
 
     with pytest.raises(NoFeasibleTrialError) as excinfo:
         select_winner(study, _with_bounds(_make_exp(), max=2.0))
@@ -301,7 +238,9 @@ def test_metric_bounds_no_feasible_message_names_bound_and_best_value() -> None:
 
     unbounded_study = _make_study()
     # Only a constraint rules this trial out, so the metric has no bounds to name.
-    _add_trial(unbounded_study, 0.1, constraint_vals={"bytes": 200}, params={"x": 1})
+    add_synthetic_trial(
+        unbounded_study, 0.1, allocated=True, constraint_vals={"bytes": 200}, params={"x": 1}
+    )
     constrained = _make_exp(
         [
             Constraint(
@@ -319,7 +258,7 @@ def test_metric_bounds_no_feasible_message_names_bound_and_best_value() -> None:
 def test_metric_bounds_note_without_a_completed_value() -> None:
     """Bounds are still named when no trial recorded a finite value to compare."""
     study = _make_study()
-    study.add_trial(optuna.trial.create_trial(state=optuna.trial.TrialState.FAIL))
+    add_synthetic_trial(study)
 
     with pytest.raises(NoFeasibleTrialError, match=r"metric\.min=1\.0, metric\.max=2\.0.*finite"):
         select_winner(study, _with_bounds(_make_exp(), min=1.0, max=2.0))
@@ -340,24 +279,15 @@ def _repeats(exp: Experiment, reduce: str = "mean", *, sampler: str = "tpe") -> 
     return exp.model_copy(update={"phases": [phase]})
 
 
-def _add_group(study, x: int, values: list[float], **kwargs) -> None:
-    """Add one configuration's trials, one per seed in order."""
+def _add_group(study: optuna.Study, x: int, values: list[float]) -> None:
+    """Add one configuration's trials, one per seed in order.
+
+    :param optuna.Study study: Study receiving the group.
+    :param int x: Configuration's sampled parameter value.
+    :param list[float] values: Objective values in seed order.
+    """
     for seed, value in enumerate(values):
-        _add_trial(study, value, params={"x": x, "seed": seed}, **kwargs)
-
-
-def _add_failed(study, x: int, seed: int) -> None:
-    """Add a FAIL trial that recorded its params before failing."""
-    study.add_trial(
-        optuna.trial.create_trial(
-            params={"x": x, "seed": seed},
-            distributions={
-                "x": optuna.distributions.IntDistribution(low=x, high=x),
-                "seed": optuna.distributions.IntDistribution(low=seed, high=seed),
-            },
-            state=optuna.trial.TrialState.FAIL,
-        )
-    )
+        add_synthetic_trial(study, value, allocated=True, params={"x": x, "seed": seed})
 
 
 @pytest.mark.parametrize(("reduce", "winner_x"), [("mean", 2), ("median", 1)])
@@ -382,13 +312,13 @@ def test_repeats_rank_complete_groups_by_reducer(reduce: str, winner_x: int) -> 
 def test_repeats_group_with_failed_or_infeasible_member_cannot_rank(member: str) -> None:
     """A configuration whose best members look unbeatable still loses without all of them."""
     study = _make_study()
-    _add_trial(study, 0.01, params={"x": 1, "seed": 0})
-    _add_trial(study, 0.01, params={"x": 1, "seed": 1})
+    add_synthetic_trial(study, 0.01, allocated=True, params={"x": 1, "seed": 0})
+    add_synthetic_trial(study, 0.01, allocated=True, params={"x": 1, "seed": 1})
     if member == "failed":
-        _add_failed(study, 1, 2)
+        add_synthetic_trial(study, params={"x": 1, "seed": 2})
     elif member == "infeasible":
         # Outside the metric.max below.
-        _add_trial(study, 9.0, params={"x": 1, "seed": 2})
+        add_synthetic_trial(study, 9.0, allocated=True, params={"x": 1, "seed": 2})
     _add_group(study, 2, [0.5, 0.5, 0.5])
 
     winner = select_winner(study, _repeats(_with_bounds(_make_exp(), max=5.0)), phase_name="p")
@@ -427,11 +357,11 @@ def test_repeats_collapsed_member_outside_metric_bounds_excludes_its_configurati
 
 def test_repeats_without_complete_group_names_incomplete_groups() -> None:
     study = _make_study()
-    _add_trial(study, 0.1, params={"x": 1, "seed": 0})
-    _add_trial(study, 0.1, params={"x": 1, "seed": 1})
-    _add_trial(study, 0.0, params={"x": 2, "seed": 0})
-    _add_trial(study, 0.2, params={"x": 2, "seed": 1})
-    _add_trial(study, 0.2, params={"x": 2, "seed": 2})
+    add_synthetic_trial(study, 0.1, allocated=True, params={"x": 1, "seed": 0})
+    add_synthetic_trial(study, 0.1, allocated=True, params={"x": 1, "seed": 1})
+    add_synthetic_trial(study, 0.0, allocated=True, params={"x": 2, "seed": 0})
+    add_synthetic_trial(study, 0.2, allocated=True, params={"x": 2, "seed": 1})
+    add_synthetic_trial(study, 0.2, allocated=True, params={"x": 2, "seed": 2})
 
     with pytest.raises(NoFeasibleTrialError) as excinfo:
         select_winner(study, _repeats(_with_bounds(_make_exp(), min=0.01)), phase_name="p")
@@ -447,8 +377,8 @@ def test_repeats_tie_goes_to_lowest_group_and_highest_member_names_it() -> None:
     """Exact aggregate ties go to the group whose first member ran first."""
     study = _make_study()
     for x, seed, value in [(1, 0, 0.2), (2, 0, 0.3), (1, 1, 0.4), (2, 1, 0.3), (2, 2, 0.3)]:
-        _add_trial(study, value, params={"x": x, "seed": seed})
-    _add_trial(study, 0.3, params={"x": 1, "seed": 2})
+        add_synthetic_trial(study, value, allocated=True, params={"x": x, "seed": seed})
+    add_synthetic_trial(study, 0.3, allocated=True, params={"x": 1, "seed": 2})
 
     winner = select_winner(study, _repeats(_make_exp()), phase_name="p")
 
@@ -469,11 +399,13 @@ def test_repeats_tie_goes_to_lowest_group_and_highest_member_names_it() -> None:
 def test_repeats_tie_goes_to_the_group_with_the_lowest_member_draw_position() -> None:
     """A group completed by a rerun of the first trial wins a tie against a group numbered earlier."""
     study = _make_study()
-    _add_interrupted(study, {"x": 2, "seed": 0})
+    add_synthetic_trial(study, params={"x": 2, "seed": 0}, outcome="interrupted")
     _add_group(study, 1, [0.3, 0.3, 0.3])
-    _add_trial(study, 0.3, params={"x": 2, "seed": 1})
-    _add_trial(study, 0.3, params={"x": 2, "seed": 2})
-    _add_trial(study, 0.3, params={"x": 2, "seed": 0}, extra_user_attrs={RERUN_OF_ATTR: 0})
+    add_synthetic_trial(study, 0.3, allocated=True, params={"x": 2, "seed": 1})
+    add_synthetic_trial(study, 0.3, allocated=True, params={"x": 2, "seed": 2})
+    add_synthetic_trial(
+        study, 0.3, allocated=True, params={"x": 2, "seed": 0}, user_attrs={RERUN_OF_ATTR: 0}
+    )
 
     winner = select_winner(study, _repeats(_make_exp()), phase_name="p")
 
@@ -535,8 +467,8 @@ def test_crashed_trials_remedy_names_the_next_attempt_budget(
 
     experiment = make_experiment(persistent=tmp_path if persistent else None, n_trials=2)
     study = optuna.create_study()
-    study.add_trial(optuna.trial.create_trial(state=optuna.trial.TrialState.FAIL))
-    study.add_trial(optuna.trial.create_trial(state=optuna.trial.TrialState.FAIL))
+    add_synthetic_trial(study)
+    add_synthetic_trial(study)
     with pytest.raises(NoFeasibleTrialError) as refused:
         select_winner(study, experiment, phase_name="p")
     remedy = refused.value.remediation
@@ -677,7 +609,7 @@ def test_incomplete_repeats_remedy_uses_judged_feasibility(
         experiment = _with_bounds(experiment, max=0.1)
     study = _make_study()
     _add_group(study, 1, [0.5, 0.6])
-    _add_failed(study, 1, 2)
+    add_synthetic_trial(study, params={"x": 1, "seed": 2})
 
     with pytest.raises(NoFeasibleTrialError) as refused:
         select_winner(study, _repeats(experiment), phase_name="p")

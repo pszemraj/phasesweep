@@ -11,24 +11,24 @@ import pytest
 from phasesweep.config.models import Constraint, Experiment, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.read import read_trial_tables
-from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
-    GENERATION_ID_ATTR,
-    RERUN_OF_ATTR,
-    TRIAL_OUTCOME_ATTR,
-    constraint_attr,
-)
+from phasesweep.engine.state import RERUN_OF_ATTR
 from phasesweep.evidence.models import JsonExtractor
-from phasesweep.runtime.json import JsonObject
 from phasesweep.trial_table import render_trial_tables
-from tests.conftest import make_experiment, new_phase_study, trial_outcome
+from tests.conftest import add_synthetic_trial, make_experiment, new_phase_study
+
+_REPEAT_DISTRIBUTIONS = {
+    "x": optuna.distributions.IntDistribution(0, 10),
+    "seed": optuna.distributions.IntDistribution(0, 2),
+}
 
 
 def _experiment(tmp_path: Path, *, repeats: Repeats, n_trials: int) -> Experiment:
     """Build a persistent random phase whose configuration slots can repeat.
 
-    Its ``memory`` constraint allows at most 1.0, so a member :func:`_add_trial` records as
-    infeasible measures 2.0 there.
+    :param Path tmp_path: Experiment's persistent root.
+    :param Repeats repeats: Grouping and aggregation settings.
+    :param int n_trials: Phase's configured trial target.
+    :return Experiment: Random phase with a memory limit of 1.0 per trial.
     """
     return make_experiment(
         persistent=tmp_path,
@@ -51,43 +51,6 @@ def _experiment(tmp_path: Path, *, repeats: Repeats, n_trials: int) -> Experimen
     )
 
 
-def _add_trial(
-    study: optuna.Study,
-    *,
-    x: int,
-    seed: int,
-    value: float | None,
-    feasible: bool = True,
-    attrs: JsonObject | None = None,
-) -> None:
-    """Record one measured or failed member with the outcome record every finished trial carries."""
-    number = len(study.trials)
-    study.add_trial(
-        optuna.trial.create_trial(
-            params={"x": x, "seed": seed},
-            distributions={
-                "x": optuna.distributions.IntDistribution(0, 10),
-                "seed": optuna.distributions.IntDistribution(0, 2),
-            },
-            value=value,
-            state=(
-                optuna.trial.TrialState.COMPLETE
-                if value is not None
-                else optuna.trial.TrialState.FAIL
-            ),
-            user_attrs={
-                constraint_attr("memory"): 0.5 if feasible else 2.0,
-                GENERATION_ID_ATTR: "generation-a",
-                ATTEMPT_ID_ATTR: f"attempt-{number}",
-                TRIAL_OUTCOME_ATTR: trial_outcome(
-                    number + 1, "success" if value is not None else "failure"
-                ),
-                **(attrs or {}),
-            },
-        )
-    )
-
-
 @pytest.mark.parametrize("reduce", ["mean", "median"])
 def test_repeat_summary_includes_losing_infeasible_and_partial_groups(
     tmp_path: Path, reduce: str
@@ -99,12 +62,28 @@ def test_repeat_summary_includes_losing_infeasible_and_partial_groups(
         n_trials=9,
     )
     study = new_phase_study(experiment, "p")
-    for seed, value in enumerate([1.0, 2.0, 6.0]):
-        _add_trial(study, x=1, seed=seed, value=value)
-    for seed, value in enumerate([3.0, 4.0, 5.0]):
-        _add_trial(study, x=2, seed=seed, value=value, feasible=seed != 2)
-    _add_trial(study, x=3, seed=0, value=7.0)
-    _add_trial(study, x=3, seed=1, value=None)
+    for number, (x, seed, value, memory) in enumerate(
+        [
+            (1, 0, 1.0, 0.5),
+            (1, 1, 2.0, 0.5),
+            (1, 2, 6.0, 0.5),
+            (2, 0, 3.0, 0.5),
+            (2, 1, 4.0, 0.5),
+            (2, 2, 5.0, 2.0),
+            (3, 0, 7.0, 0.5),
+            (3, 1, None, 0.5),
+        ]
+    ):
+        add_synthetic_trial(
+            study,
+            value,
+            params={"x": x, "seed": seed},
+            distributions=_REPEAT_DISTRIBUTIONS,
+            constraint_vals={"memory": memory},
+            generation_id="generation-a",
+            attempt_id=f"attempt-{number}",
+            outcome="success" if value is not None else "failure",
+        )
 
     tables = read_trial_tables(experiment)
     (table,) = tables.phases
@@ -135,7 +114,16 @@ def test_repeat_table_explains_group_numbers_while_members_arrive(tmp_path: Path
     study = new_phase_study(experiment, "p")
 
     for seed in [0, 1]:
-        _add_trial(study, x=1, seed=seed, value=1.0 + seed)
+        add_synthetic_trial(
+            study,
+            1.0 + seed,
+            params={"x": 1, "seed": seed},
+            distributions=_REPEAT_DISTRIBUTIONS,
+            constraint_vals={"memory": 0.5},
+            generation_id="generation-a",
+            attempt_id=f"attempt-{seed}",
+            outcome="success",
+        )
         tables = read_trial_tables(experiment)
         (table,) = tables.phases
         (group,) = table.groups
@@ -154,17 +142,26 @@ def test_repeat_summary_counts_a_rerun_once_and_keeps_random_slots_distinct(
     """A replacement completes its original slot; equal later draws stay separate."""
     experiment = _experiment(tmp_path, repeats=Repeats(key="seed", values=[0, 1]), n_trials=4)
     study = new_phase_study(experiment, "p")
-    _add_trial(
-        study,
-        x=1,
-        seed=0,
-        value=None,
-        attrs={TRIAL_OUTCOME_ATTR: trial_outcome(1, outcome)},
-    )
-    _add_trial(study, x=1, seed=1, value=2.0)
-    _add_trial(study, x=1, seed=0, value=4.0, attrs={RERUN_OF_ATTR: 0})
-    _add_trial(study, x=1, seed=0, value=6.0)
-    _add_trial(study, x=1, seed=1, value=8.0)
+    for number, (seed, value, attrs) in enumerate(
+        [
+            (0, None, {}),
+            (1, 2.0, {}),
+            (0, 4.0, {RERUN_OF_ATTR: 0}),
+            (0, 6.0, {}),
+            (1, 8.0, {}),
+        ]
+    ):
+        add_synthetic_trial(
+            study,
+            value,
+            params={"x": 1, "seed": seed},
+            distributions=_REPEAT_DISTRIBUTIONS,
+            constraint_vals={"memory": 0.5},
+            generation_id="generation-a",
+            attempt_id=f"attempt-{number}",
+            outcome=outcome if value is None else "success",
+            user_attrs=attrs,
+        )
 
     (table,) = read_trial_tables(experiment).phases
 
@@ -178,12 +175,14 @@ def test_repeat_summary_keeps_an_interrupted_group_without_measurements(tmp_path
     """An interrupted-only group stays visible with no statistical estimate."""
     experiment = _experiment(tmp_path, repeats=Repeats(key="seed", values=[0, 1]), n_trials=2)
     study = new_phase_study(experiment, "p")
-    _add_trial(
+    add_synthetic_trial(
         study,
-        x=1,
-        seed=0,
-        value=None,
-        attrs={TRIAL_OUTCOME_ATTR: trial_outcome(1, "interrupted")},
+        params={"x": 1, "seed": 0},
+        distributions=_REPEAT_DISTRIBUTIONS,
+        constraint_vals={"memory": 0.5},
+        generation_id="generation-a",
+        attempt_id="attempt-0",
+        outcome="interrupted",
     )
 
     (table,) = read_trial_tables(experiment).phases
@@ -198,9 +197,24 @@ def test_repeat_observed_means_report_their_own_contributor_counts(tmp_path: Pat
     """Each observed mean names how many completed members actually recorded it."""
     experiment = _experiment(tmp_path, repeats=Repeats(key="seed", values=[0, 1, 2]), n_trials=3)
     study = new_phase_study(experiment, "p")
-    _add_trial(study, x=1, seed=0, value=0.4, attrs={"observed:heldout": 0.6})
-    _add_trial(study, x=1, seed=1, value=0.5, attrs={"observed:heldout": 0.8, "observed:cost": 2.0})
-    _add_trial(study, x=1, seed=2, value=0.6)
+    for seed, (value, attrs) in enumerate(
+        [
+            (0.4, {"observed:heldout": 0.6}),
+            (0.5, {"observed:heldout": 0.8, "observed:cost": 2.0}),
+            (0.6, {}),
+        ]
+    ):
+        add_synthetic_trial(
+            study,
+            value,
+            params={"x": 1, "seed": seed},
+            distributions=_REPEAT_DISTRIBUTIONS,
+            constraint_vals={"memory": 0.5},
+            generation_id="generation-a",
+            attempt_id=f"attempt-{seed}",
+            outcome="success",
+            user_attrs=attrs,
+        )
 
     tables = read_trial_tables(experiment)
     (table,) = tables.phases

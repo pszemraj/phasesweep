@@ -67,6 +67,7 @@ from phasesweep.evidence.models import (
 from phasesweep.evidence.wandb import WandbRunMissingError
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
+    add_synthetic_trial,
     addressed_phase_study,
     announce_start,
     cut_trial_at_phase_deadline,
@@ -1657,15 +1658,14 @@ def test_projected_adoption_stops_at_an_abort_awaiting_cleanup_recovery(tmp_path
         trial_target=2,
         cause="trial cleanup could not be confirmed",
     )
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=optuna.trial.TrialState.FAIL,
-            user_attrs={
-                TRAINER_ENV_DIGEST_ATTR: kept.user_attrs[TRAINER_ENV_DIGEST_ATTR],
-                TRIAL_OUTCOME_ATTR: outcome,
-                CLEANUP_CONFIRMED_ATTR: False,
-            },
-        )
+    add_synthetic_trial(
+        study,
+        state=optuna.trial.TrialState.FAIL,
+        user_attrs={
+            TRAINER_ENV_DIGEST_ATTR: kept.user_attrs[TRAINER_ENV_DIGEST_ATTR],
+            TRIAL_OUTCOME_ATTR: outcome,
+            CLEANUP_CONFIRMED_ATTR: False,
+        },
     )
     study.set_user_attr(TRIAL_TARGET_ATTR, 2)
     storage = _resolve_storage(target.resolved_storage)

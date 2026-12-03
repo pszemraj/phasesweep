@@ -46,13 +46,8 @@ from phasesweep.engine.repeats import (
 )
 from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
-    GENERATION_ID_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     RERUN_OF_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
-    TRAINER_INPUT_ATTR,
-    TRIAL_DIR_ATTR,
     Winner,
 )
 from phasesweep.evidence.models import MlflowExtractor
@@ -60,6 +55,7 @@ from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
+    add_synthetic_trial,
     log_regex_provenance,
     make_experiment,
     phase_study,
@@ -180,14 +176,13 @@ def _trials(
         if seed:
             params["seed"] = seed[0]
             distributions["seed"] = optuna.distributions.CategoricalDistribution([0, 1, 2])
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=state,
-                value=value,
-                params=params,
-                distributions=distributions,
-                user_attrs={GENERATION_ID_ATTR: "generation"},
-            )
+        add_synthetic_trial(
+            study,
+            value,
+            state=state,
+            params=params,
+            distributions=distributions,
+            generation_id="generation",
         )
     return study.get_trials(deepcopy=False)
 
@@ -217,14 +212,12 @@ def _generation_trials(*generations: str) -> list[optuna.trial.FrozenTrial]:
     """Build one COMPLETE trial per entry, each ran in the named generation."""
     study = optuna.create_study()
     for number, generation in enumerate(generations):
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=_COMPLETE,
-                value=0.5 - number / 100,
-                params={"x": number},
-                distributions={"x": optuna.distributions.IntDistribution(0, 100)},
-                user_attrs={GENERATION_ID_ATTR: generation},
-            )
+        add_synthetic_trial(
+            study,
+            0.5 - number / 100,
+            params={"x": number},
+            distributions={"x": optuna.distributions.IntDistribution(0, 100)},
+            generation_id=generation,
         )
     return study.get_trials(deepcopy=False)
 
@@ -534,14 +527,14 @@ def test_mlflow_best_value_objective_leaves_evaluation_point_unchecked(select: s
     )
     study = optuna.create_study(direction="minimize")
     for number, (value, step) in enumerate([(0.2, 1000), (0.3, 400)]):
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=_COMPLETE,
-                value=value,
-                params={"x": number},
-                distributions={"x": optuna.distributions.IntDistribution(0, 10)},
-                user_attrs=_candidate_attrs(number, _envelope(step=step)),
-            )
+        add_synthetic_trial(
+            study,
+            value,
+            params={"x": number},
+            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
+            allocated=True,
+            trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
+            provenance=_envelope(step=step),
         )
 
     check = select_winner(study, experiment, phase_name="p").confound["checks"]["evaluation_point"]
@@ -1015,9 +1008,7 @@ def test_survivorship_leaves_out_the_failed_attempts_of_a_fixed_configuration_on
     """A fixed configuration samples no params, and its retry carries no link to the failure."""
     study = optuna.create_study()
     for state in (_FAIL, _FAIL, _COMPLETE):
-        study.add_trial(
-            optuna.trial.create_trial(state=state, value=None if state == _FAIL else 0.5)
-        )
+        add_synthetic_trial(study, None if state == _FAIL else 0.5)
     trials = study.get_trials(deepcopy=False)
 
     assert _assess(trials, trials[2:])["checks"]["survivorship"] == {
@@ -1039,14 +1030,12 @@ def test_survivorship_discounts_a_failure_only_when_its_retry_chain_completed() 
         (_FAIL, 2, 1),
         (_COMPLETE, 1, 3),
     ]:
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=state,
-                value=None if state == _FAIL else 0.5,
-                params={"x": x},
-                distributions={"x": optuna.distributions.IntDistribution(0, 100)},
-                user_attrs={} if rerun_of is None else {RERUN_OF_ATTR: rerun_of},
-            )
+        add_synthetic_trial(
+            study,
+            None if state == _FAIL else 0.5,
+            params={"x": x},
+            distributions={"x": optuna.distributions.IntDistribution(0, 100)},
+            user_attrs={} if rerun_of is None else {RERUN_OF_ATTR: rerun_of},
         )
     trials = study.get_trials(deepcopy=False)
     block = _assess(trials, trials[5:])
@@ -1444,18 +1433,6 @@ def test_confound_block_never_moves_a_downstream_fingerprint() -> None:
     assert len(fingerprints) == 1
 
 
-def _candidate_attrs(number: int, provenance: JsonObject) -> JsonObject:
-    """Return the user attrs a selection candidate carries."""
-    return {
-        GENERATION_ID_ATTR: "generation-test",
-        ATTEMPT_ID_ATTR: f"attempt-{number}",
-        TRIAL_DIR_ATTR: f"/runs/p/trial_{number:05d}__attempt-{number}",
-        OBJECTIVE_PROVENANCE_ATTR: json.dumps(provenance),
-        TRAINER_ENV_DIGEST_ATTR: "a" * 64,
-        TRAINER_INPUT_ATTR: {"schema_version": 1},
-    }
-
-
 def _seeded_phase(*, n_trials: int) -> Phase:
     """Return phase ``p`` sampling the ``x`` the hand-built trials record."""
     return Phase(
@@ -1472,22 +1449,20 @@ def test_selection_records_the_block_and_logs_each_flagged_check(
     experiment = make_experiment(phases=[_seeded_phase(n_trials=3)])
     study = optuna.create_study(direction="minimize")
     for number, (value, step) in enumerate([(0.2, 1000), (0.3, 400)]):
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=_COMPLETE,
-                value=value,
-                params={"x": number},
-                distributions={"x": optuna.distributions.IntDistribution(0, 10)},
-                user_attrs=_candidate_attrs(number, _envelope(step=step)),
-            )
+        add_synthetic_trial(
+            study,
+            value,
+            params={"x": number},
+            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
+            allocated=True,
+            trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
+            provenance=_envelope(step=step),
         )
     for x in (5, 6):
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=_FAIL,
-                params={"x": x},
-                distributions={"x": optuna.distributions.IntDistribution(0, 10)},
-            )
+        add_synthetic_trial(
+            study,
+            params={"x": x},
+            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
         )
 
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
@@ -1526,14 +1501,14 @@ def test_selection_retains_unchecked_verdict_without_repeating_reader_disclosure
     experiment = make_experiment(phases=[_seeded_phase(n_trials=count)])
     study = optuna.create_study(direction="minimize")
     for number in range(count):
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=_COMPLETE,
-                value=0.2 + number * 0.1,
-                params={"x": number},
-                distributions={"x": optuna.distributions.IntDistribution(0, 10)},
-                user_attrs=_candidate_attrs(number, record),
-            )
+        add_synthetic_trial(
+            study,
+            0.2 + number * 0.1,
+            params={"x": number},
+            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
+            allocated=True,
+            trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
+            provenance=record,
         )
 
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
@@ -1560,17 +1535,15 @@ def test_unreadable_loser_provenance_leaves_selection_to_the_winner() -> None:
     experiment = make_experiment(phases=[_seeded_phase(n_trials=2)])
     study = optuna.create_study(direction="minimize")
     for number, value in enumerate([0.2, 0.9]):
-        attrs = _candidate_attrs(number, _envelope())
-        if number == 1:
-            attrs[OBJECTIVE_PROVENANCE_ATTR] = "{not json"
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=_COMPLETE,
-                value=value,
-                params={"x": number},
-                distributions={"x": optuna.distributions.IntDistribution(0, 10)},
-                user_attrs=attrs,
-            )
+        add_synthetic_trial(
+            study,
+            value,
+            params={"x": number},
+            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
+            allocated=True,
+            trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
+            provenance=_envelope(),
+            user_attrs={OBJECTIVE_PROVENANCE_ATTR: "{not json"} if number == 1 else None,
         )
 
     selected = select_winner(study, experiment, phase_name="p")

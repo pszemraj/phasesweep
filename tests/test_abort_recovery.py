@@ -42,6 +42,7 @@ from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
+    add_synthetic_trial,
     cli_refusal_text,
     invoke_cli_boundary,
     make_experiment,
@@ -291,16 +292,15 @@ def test_abort_recovery_target_with_no_remaining_slots_is_schema_mismatch(
     )
     cohort_digest = study.trials[0].user_attrs[TRAINER_ENV_DIGEST_ATTR]
     for sequence in (3, 4):
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=optuna.trial.TrialState.FAIL,
-                user_attrs={
-                    TRAINER_ENV_DIGEST_ATTR: cohort_digest,
-                    TRIAL_OUTCOME_ATTR: trial_outcome(
-                        sequence, "failure", cause="simulated external terminal row"
-                    ),
-                },
-            )
+        add_synthetic_trial(
+            study,
+            state=optuna.trial.TrialState.FAIL,
+            user_attrs={
+                TRAINER_ENV_DIGEST_ATTR: cohort_digest,
+                TRIAL_OUTCOME_ATTR: trial_outcome(
+                    sequence, "failure", cause="simulated external terminal row"
+                ),
+            },
         )
     study.set_user_attr(TRIAL_TARGET_ATTR, 4)
 

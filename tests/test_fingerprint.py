@@ -77,6 +77,7 @@ from phasesweep.runtime.files import (
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     FAKE_TRAIN_METRIC,
+    add_synthetic_trial,
     addressed_phase_study,
     copy_fake_train,
     drop_artifact_root_binding,
@@ -1085,7 +1086,7 @@ def _unbound_two_phase_studies(
     )
     arch.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
     for _ in range(arch_trials):
-        arch.add_trial(optuna.trial.create_trial(value=0.5, state=optuna.trial.TrialState.COMPLETE))
+        add_synthetic_trial(arch, value=0.5, state=optuna.trial.TrialState.COMPLETE)
     lr = optuna.create_study(
         study_name=study_name(experiment, "lr", {"depth": 1}),
         storage=resolved,

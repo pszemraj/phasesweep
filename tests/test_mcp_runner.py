@@ -84,6 +84,7 @@ from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupRepor
 from phasesweep.runtime.supervisor import group_alive
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import (
+    add_synthetic_trial,
     console_script,
     lose_record_writes,
     make_experiment,
@@ -731,12 +732,7 @@ def test_aggregated_schema_preflight_preserves_actionable_failure_category(
         )
         # Two populated, unmarked studies model an unsupported local ledger.
         study.set_user_attr(ARTIFACT_ROOT_ATTR, str(_experiment_dir(experiment)))
-        study.add_trial(
-            optuna.trial.create_trial(
-                value=0.5,
-                state=optuna.trial.TrialState.COMPLETE,
-            )
-        )
+        add_synthetic_trial(study, value=0.5, state=optuna.trial.TrialState.COMPLETE)
 
     store = RunStore(tmp_path / "state")
     run_id = "srv-schema-mismatch"

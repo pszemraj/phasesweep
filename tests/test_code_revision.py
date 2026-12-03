@@ -51,6 +51,7 @@ from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.formats import REPRODUCIBILITY_SCHEMA_VERSION
 from phasesweep.mcp.runs import RunStore
 from tests.conftest import (
+    add_synthetic_trial,
     invoke_cli_boundary,
     make_experiment,
     phase_trials,
@@ -481,44 +482,41 @@ def test_ranked_revision_sources_read_every_generation_in_the_rerun_chain(tmp_pa
     directory = str(tmp_path / "trial_00000__opener")
     failed = optuna.trial.TrialState.FAIL
     study = optuna.create_study()
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=failed,
-            user_attrs={
-                GENERATION_ID_ATTR: "opener",
-                ATTEMPT_ID_ATTR: "opener",
-                TRIAL_DIR_ATTR: directory,
-            },
-        )
+    add_synthetic_trial(
+        study,
+        state=failed,
+        user_attrs={
+            GENERATION_ID_ATTR: "opener",
+            ATTEMPT_ID_ATTR: "opener",
+            TRIAL_DIR_ATTR: directory,
+        },
     )
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=failed, user_attrs={GENERATION_ID_ATTR: "no-directory", RERUN_OF_ATTR: 0}
-        )
+    add_synthetic_trial(
+        study,
+        state=failed,
+        user_attrs={GENERATION_ID_ATTR: "no-directory", RERUN_OF_ATTR: 0},
     )
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=failed,
-            user_attrs={
-                GENERATION_ID_ATTR: "rerun",
-                ATTEMPT_ID_ATTR: "rerun",
-                RERUN_OF_ATTR: 1,
-                TRIAL_DIR_ATTR: directory,
-            },
-        )
+    add_synthetic_trial(
+        study,
+        state=failed,
+        user_attrs={
+            GENERATION_ID_ATTR: "rerun",
+            ATTEMPT_ID_ATTR: "rerun",
+            RERUN_OF_ATTR: 1,
+            TRIAL_DIR_ATTR: directory,
+        },
     )
-    study.add_trial(
-        optuna.trial.create_trial(
-            value=0.5,
-            user_attrs={
-                GENERATION_ID_ATTR: "final",
-                ATTEMPT_ID_ATTR: "final",
-                RERUN_OF_ATTR: 2,
-                TRIAL_DIR_ATTR: directory,
-            },
-        )
+    add_synthetic_trial(
+        study,
+        value=0.5,
+        user_attrs={
+            GENERATION_ID_ATTR: "final",
+            ATTEMPT_ID_ATTR: "final",
+            RERUN_OF_ATTR: 2,
+            TRIAL_DIR_ATTR: directory,
+        },
     )
-    study.add_trial(optuna.trial.create_trial(value=0.6))
+    add_synthetic_trial(study, value=0.6)
     trials = study.get_trials(deepcopy=False)
 
     assert _ranked_revision_sources(study, trials, trials[3:]) == {3: ["opener", "rerun"]}

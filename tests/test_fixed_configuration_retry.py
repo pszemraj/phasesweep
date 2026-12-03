@@ -37,6 +37,7 @@ from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import failures as mcp_failures
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
+    add_synthetic_trial,
     assert_advises_target,
     cli_refusal_text,
     fresh_identity,
@@ -491,7 +492,7 @@ def test_a_phase_that_draws_is_not_limited_to_retries() -> None:
     """Only a fixed configuration is held to one attempt per failure; sampling phases take any target."""
     study = optuna.create_study()
     study.set_user_attr(TRIAL_TARGET_ATTR, 1)
-    study.add_trial(optuna.trial.create_trial(value=1.0))
+    add_synthetic_trial(study, value=1.0)
     drawing = Phase(
         name="p",
         n_trials=9,

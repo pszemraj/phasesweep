@@ -49,6 +49,7 @@ from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.terminal import significant
 from tests.conftest import (
+    add_synthetic_trial,
     bounded_metric,
     log_regex_provenance,
     make_experiment,
@@ -112,20 +113,21 @@ def _edge_warnings(
         }
         if isinstance(outcome, float) or outcome == "infeasible":
             value = outcome if isinstance(outcome, float) else 9.0
-            study.add_trial(
-                optuna.trial.create_trial(
-                    value=value, params=params, distributions=distributions, user_attrs=attrs
-                )
+            add_synthetic_trial(
+                study,
+                value=value,
+                params=params,
+                distributions=distributions,
+                user_attrs=attrs,
             )
             continue
         failure = {TRIAL_OUTCOME_ATTR: trial_outcome(number + 1, "interrupted")}
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=optuna.trial.TrialState.FAIL,
-                params=params,
-                distributions=distributions,
-                user_attrs=failure if outcome == "interrupted" else {},
-            )
+        add_synthetic_trial(
+            study,
+            state=optuna.trial.TrialState.FAIL,
+            params=params,
+            distributions=distributions,
+            user_attrs=failure if outcome == "interrupted" else {},
         )
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
         select_winner(study, experiment, phase_name="p")
@@ -496,12 +498,11 @@ def test_edge_advisory_is_recomputed_at_read_over_the_trials_selection_saw(
     payload = yaml.safe_load(shown.output.split("=== p ===", 1)[1])
     assert (payload["edge_advisory"], payload["edge_advisory_status"]) == (expected, "available")
 
-    phase_study(experiment).add_trial(
-        optuna.trial.create_trial(
-            state=optuna.trial.TrialState.FAIL,
-            params={"x": 1},
-            distributions={"x": optuna.distributions.CategoricalDistribution([1])},
-        )
+    add_synthetic_trial(
+        phase_study(experiment),
+        state=optuna.trial.TrialState.FAIL,
+        params={"x": 1},
+        distributions={"x": optuna.distributions.CategoricalDistribution([1])},
     )
     _, later = read_result(experiment)
     assert (later[0].edge_advisory, later[0].edge_advisory_status) == (expected, "available")

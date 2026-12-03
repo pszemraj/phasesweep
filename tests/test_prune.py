@@ -46,6 +46,7 @@ from phasesweep.evidence.models import (
 from phasesweep.prune_report import _size_text
 from phasesweep.runtime.files import file_sha256
 from tests.conftest import (
+    add_synthetic_trial,
     addressed_phase_study,
     announce_start,
     cut_trial_at_phase_deadline,
@@ -203,14 +204,13 @@ def _added(
         path.mkdir(exist_ok=True)
         (path / "ckpt.bin").write_bytes(b"w" * 8192)
         attrs[TRIAL_DIR_ATTR] = str(path)
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=state,
-            value=value,
-            params=template.params,
-            distributions=template.distributions,
-            user_attrs=attrs,
-        )
+    add_synthetic_trial(
+        study,
+        state=state,
+        value=value,
+        params=template.params,
+        distributions=template.distributions,
+        user_attrs=attrs,
     )
     return study.get_trials(deepcopy=False)[-1]
 

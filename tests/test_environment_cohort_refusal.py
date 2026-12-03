@@ -37,6 +37,7 @@ from phasesweep.errors import OperatorAction
 from phasesweep.evidence.models import WandbSummaryRequiredGate
 from phasesweep.tracking.models import MlflowSettings
 from tests.conftest import (
+    add_synthetic_trial,
     addressed_phase_study,
     cli_refusal_text,
     make_experiment,
@@ -276,11 +277,10 @@ def test_a_malformed_mapping_gets_the_generic_sentence(monkeypatch: pytest.Monke
     experiment = make_experiment()
     identity = _identity(experiment)
     study = optuna.create_study(study_name="t::p")
-    study.add_trial(
-        optuna.trial.create_trial(
-            value=1.0,
-            user_attrs={TRAINER_ENV_DIGEST_ATTR: identity.digest, TRAINER_ENV_ATTR: ["TZ", "UTC"]},
-        )
+    add_synthetic_trial(
+        study,
+        value=1.0,
+        user_attrs={TRAINER_ENV_DIGEST_ATTR: identity.digest, TRAINER_ENV_ATTR: ["TZ", "UTC"]},
     )
     monkeypatch.setenv("TZ", "Asia/Tokyo")
 
@@ -295,13 +295,11 @@ def test_the_latest_trial_that_recorded_a_mapping_is_the_comparison(
     monkeypatch.setenv("TZ", "Asia/Tokyo")
     second = _identity(experiment)
     study = study_with_stamped_environment(first)
-    study.add_trial(
-        optuna.trial.create_trial(value=1.0, user_attrs=stamped_environment_attrs(second))
-    )
-    study.add_trial(
-        optuna.trial.create_trial(
-            value=1.0, user_attrs=stamped_environment_attrs(second, mapping=False)
-        )
+    add_synthetic_trial(study, value=1.0, user_attrs=stamped_environment_attrs(second))
+    add_synthetic_trial(
+        study,
+        value=1.0,
+        user_attrs=stamped_environment_attrs(second, mapping=False),
     )
     monkeypatch.setenv("PATH", "/opt/second/bin:/usr/bin")
 

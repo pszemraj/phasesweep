@@ -54,14 +54,21 @@ from phasesweep.engine.paths import _last_successful_generation_path, _run_log_p
 from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
+    ATTEMPT_ID_ATTR,
     FAILURE_REASON_ATTR,
+    GENERATION_ID_ATTR,
+    OBJECTIVE_PROVENANCE_ATTR,
     PHASE_DECISION_ATTR,
     STUDY_SCHEMA_ATTR,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
+    TRAINER_INPUT_ATTR,
+    TRIAL_DIR_ATTR,
+    TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
     PhaseIdentityRecord,
     _finished_trials,
+    constraint_attr,
 )
 from phasesweep.engine.study_policy import _recorded_outcome_sequence
 from phasesweep.engine.trial import EnvironmentIdentity, ExecutedTrial
@@ -372,6 +379,87 @@ def stamped_environment_attrs(
     return attrs
 
 
+def add_synthetic_trial(
+    study: optuna.Study,
+    value: float | None = None,
+    *,
+    params: Mapping[str, int | float | str | bool | None] | None = None,
+    distributions: Mapping[str, optuna.distributions.BaseDistribution] | None = None,
+    state: optuna.trial.TrialState | None = None,
+    constraint_vals: Mapping[str, float] | None = None,
+    allocated: bool = False,
+    generation_id: str | None = None,
+    attempt_id: str | None = None,
+    trial_dir: str | None = None,
+    provenance: JsonObject | None = None,
+    outcome: str | None = None,
+    user_attrs: Mapping[str, object] | None = None,
+) -> None:
+    """Add a synthetic trial, preserving absent attributes unless requested.
+
+    :param optuna.Study study: Study receiving the next numbered trial.
+    :param float | None value: Objective value; absence defaults the state to FAIL.
+    :param Mapping[str, int | float | str | bool | None] | None params: Trial parameters; integers use singleton distributions when none are supplied.
+    :param Mapping[str, optuna.distributions.BaseDistribution] | None distributions: Explicit parameter distributions.
+    :param optuna.trial.TrialState | None state: State overriding the value-based default.
+    :param Mapping[str, float] | None constraint_vals: Measured constraint values, which determine feasibility.
+    :param bool allocated: Stamp a phase-p allocation with numbered attempt and directory, local provenance and trainer input attributes.
+    :param str | None generation_id: Recorded generation overriding the allocation default.
+    :param str | None attempt_id: Recorded attempt overriding the allocation default.
+    :param str | None trial_dir: Recorded training directory overriding the allocation default.
+    :param JsonObject | None provenance: Objective provenance serialized as the engine records it.
+    :param str | None outcome: Outcome label recorded at the next completion sequence.
+    :param Mapping[str, object] | None user_attrs: Extra attributes overriding the generated attributes.
+    """
+    number = len(study.get_trials(deepcopy=False)) if allocated or outcome is not None else 0
+    attrs: dict[str, object] = {}
+    if allocated:
+        attrs.update(
+            {
+                GENERATION_ID_ATTR: "generation-test",
+                ATTEMPT_ID_ATTR: f"attempt-{number}",
+                TRIAL_DIR_ATTR: f"/runs/p/trial-{number}",
+                OBJECTIVE_PROVENANCE_ATTR: json.dumps(log_regex_provenance()),
+                TRAINER_ENV_DIGEST_ATTR: "a" * 64,
+                TRAINER_INPUT_ATTR: {"schema_version": 1},
+            }
+        )
+    for key, attr in (
+        (GENERATION_ID_ATTR, generation_id),
+        (ATTEMPT_ID_ATTR, attempt_id),
+        (TRIAL_DIR_ATTR, trial_dir),
+    ):
+        if attr is not None:
+            attrs[key] = attr
+    if provenance is not None:
+        attrs[OBJECTIVE_PROVENANCE_ATTR] = json.dumps(provenance)
+    if outcome is not None:
+        attrs[TRIAL_OUTCOME_ATTR] = trial_outcome(number + 1, outcome)
+    attrs.update(user_attrs or {})
+    attrs.update(
+        {constraint_attr(name): measured for name, measured in (constraint_vals or {}).items()}
+    )
+    trial_params = dict(params or {})
+    trial_distributions = dict(distributions or {})
+    if distributions is None:
+        for name, parameter in trial_params.items():
+            assert isinstance(parameter, int)
+            trial_distributions[name] = optuna.distributions.IntDistribution(parameter, parameter)
+    study.add_trial(
+        optuna.trial.create_trial(
+            value=value,
+            state=state
+            if state is not None
+            else (
+                optuna.trial.TrialState.FAIL if value is None else optuna.trial.TrialState.COMPLETE
+            ),
+            params=trial_params,
+            distributions=trial_distributions,
+            user_attrs=attrs,
+        )
+    )
+
+
 def study_with_stamped_environment(
     identity: EnvironmentIdentity, *, mapping: bool = True
 ) -> optuna.Study:
@@ -382,10 +470,8 @@ def study_with_stamped_environment(
     :return optuna.Study: The study with its one completed trial.
     """
     study = optuna.create_study(study_name="t::p")
-    study.add_trial(
-        optuna.trial.create_trial(
-            value=1.0, user_attrs=stamped_environment_attrs(identity, mapping=mapping)
-        )
+    add_synthetic_trial(
+        study, value=1.0, user_attrs=stamped_environment_attrs(identity, mapping=mapping)
     )
     return study
 

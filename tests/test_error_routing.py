@@ -103,6 +103,7 @@ from phasesweep.runtime.reaper import (
 )
 from phasesweep.tracking.mlflow import require_mlflow_sdk
 from tests.conftest import (
+    add_synthetic_trial,
     cli_refusal_text,
     make_experiment,
     patch_published_trial_read_failure,
@@ -160,7 +161,7 @@ def _operator_error_classes() -> list[type[PhaseSweepError]]:
 def _populated_study(name: str = "routing") -> optuna.Study:
     """Return an in-memory study holding one finished trial and no PhaseSweep attrs."""
     study = optuna.create_study(study_name=name)
-    study.add_trial(optuna.trial.create_trial(value=1.0, params={}, distributions={}))
+    add_synthetic_trial(study, value=1.0, params={}, distributions={})
     return study
 
 
@@ -994,11 +995,10 @@ def _append_failure_outcomes(
                 completion_sequence=sequence,
                 trial_target=abort_for.n_trials,
             )
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=optuna.trial.TrialState.FAIL,
-                user_attrs={TRAINER_ENV_DIGEST_ATTR: digest, TRIAL_OUTCOME_ATTR: outcome},
-            )
+        add_synthetic_trial(
+            study,
+            state=optuna.trial.TrialState.FAIL,
+            user_attrs={TRAINER_ENV_DIGEST_ATTR: digest, TRIAL_OUTCOME_ATTR: outcome},
         )
 
 
@@ -1035,15 +1035,14 @@ def _record_fatal_abort(
         trial_target=phase.n_trials,
         cause=cause,
     )
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=optuna.trial.TrialState.FAIL,
-            user_attrs={
-                TRAINER_ENV_DIGEST_ATTR: trials[0].user_attrs[TRAINER_ENV_DIGEST_ATTR],
-                TRIAL_OUTCOME_ATTR: outcome,
-                **attrs,
-            },
-        )
+    add_synthetic_trial(
+        study,
+        state=optuna.trial.TrialState.FAIL,
+        user_attrs={
+            TRAINER_ENV_DIGEST_ATTR: trials[0].user_attrs[TRAINER_ENV_DIGEST_ATTR],
+            TRIAL_OUTCOME_ATTR: outcome,
+            **attrs,
+        },
     )
     study.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)
     return experiment, phase

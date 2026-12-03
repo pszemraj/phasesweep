@@ -56,6 +56,7 @@ from phasesweep.mcp.snapshots import (
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.json import JsonObject, json_object, json_path
 from tests.conftest import (
+    add_synthetic_trial,
     addressed_phase_study,
     fail_pointer_commit,
     make_experiment,
@@ -966,7 +967,7 @@ def test_pending_snapshot_uses_actual_recovered_state_without_changing_frozen_co
         with pytest.raises(mcp_recovery.RunRecoveryError, match="failed to finalize"):
             mcp_recovery.recover_run(registry.state_dir, run_id, confirm=True, emit=lambda _: None)
     # A later measured trial must not replace the captured counts on retry.
-    study.add_trial(optuna.trial.create_trial(value=2.0))
+    add_synthetic_trial(study, value=2.0)
     mcp_recovery.recover_run(registry.state_dir, run_id, confirm=True, emit=lambda _: None)
     status = json.loads(store.status_path(run_id).read_text())
     recovered = status["result_snapshot"]["status"]["phases"][0]

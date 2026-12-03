@@ -61,6 +61,7 @@ from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
 from phasesweep.runtime.terminal import plural
 from tests.conftest import (
+    add_synthetic_trial,
     addressed_phase_study,
     bounded_metric,
     fresh_identity,
@@ -185,7 +186,7 @@ def _record(
                 sequence, outcome, metric=1.0 if outcome == "success" else None
             )
         value = 1.0 if state == _STATE.COMPLETE else None
-        study.add_trial(optuna.trial.create_trial(state=state, value=value, user_attrs=attrs))
+        add_synthetic_trial(study, state=state, value=value, user_attrs=attrs)
 
 
 def _terminal_trials(experiment: Experiment, phase: str) -> int:
@@ -1002,15 +1003,14 @@ def _add_pending_evidence(experiment: Experiment, phase: str, directory: Path) -
         duration_seconds=1.0,
     )
     write_evidence_baseline(experiment, experiment.phase(phase), directory, attempt_dir)
-    phase_study(experiment, phase).add_trial(
-        optuna.trial.create_trial(
-            state=_STATE.RUNNING,
-            user_attrs={
-                ATTEMPT_ID_ATTR: "pending",
-                GENERATION_ID_ATTR: "pending-generation",
-                TRIAL_DIR_ATTR: str(directory),
-            },
-        )
+    add_synthetic_trial(
+        phase_study(experiment, phase),
+        state=_STATE.RUNNING,
+        user_attrs={
+            ATTEMPT_ID_ATTR: "pending",
+            GENERATION_ID_ATTR: "pending-generation",
+            TRIAL_DIR_ATTR: str(directory),
+        },
     )
 
 

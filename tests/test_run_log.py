@@ -31,6 +31,7 @@ from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.terminal import display_path
 from tests.conftest import (
+    add_synthetic_trial,
     bounded_metric,
     console_script,
     invoke_cli_boundary,
@@ -664,26 +665,21 @@ def test_rerun_line_names_the_failure_reason_the_trial_table_shows(
     experiment = make_experiment()
     study = optuna.create_study(study_name="rerun-reason")
     specific = "non-zero exit code 3: CUDA out of memory"
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=optuna.trial.TrialState.FAIL,
-            params={"x": 1},
-            distributions={"x": optuna.distributions.IntDistribution(0, 10)},
-            user_attrs={
-                FAILURE_REASON_ATTR: specific,
-                TRIAL_OUTCOME_ATTR: trial_outcome(
-                    1,
-                    "interrupted",
-                    cause="stale RUNNING trial recovered after its orchestrator stopped",
-                ),
-            },
-        )
+    add_synthetic_trial(
+        study,
+        state=optuna.trial.TrialState.FAIL,
+        params={"x": 1},
+        distributions={"x": optuna.distributions.IntDistribution(0, 10)},
+        user_attrs={
+            FAILURE_REASON_ATTR: specific,
+            TRIAL_OUTCOME_ATTR: trial_outcome(
+                1,
+                "interrupted",
+                cause="stale RUNNING trial recovered after its orchestrator stopped",
+            ),
+        },
     )
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=optuna.trial.TrialState.WAITING, user_attrs={RERUN_OF_ATTR: 0}
-        )
-    )
+    add_synthetic_trial(study, state=optuna.trial.TrialState.WAITING, user_attrs={RERUN_OF_ATTR: 0})
     caplog.set_level(logging.INFO)
 
     progress._log_reruns(experiment, experiment.phases[0], study, [(0, 1)])

@@ -14,7 +14,7 @@ from phasesweep.engine.confound import _assess_population, _confound_summary
 from phasesweep.engine.state import GENERATION_ID_ATTR
 from phasesweep.evidence.evaluation import run_extractor
 from phasesweep.evidence.models import JsonEnvelopeExtractor
-from tests.conftest import make_trial_context
+from tests.conftest import add_synthetic_trial, make_trial_context
 
 
 def _documented_recipe() -> tuple[JsonEnvelopeExtractor, str]:
@@ -107,15 +107,12 @@ def test_training_length_recipe_preserves_evaluation_and_mcp_verdicts(
         measured = run_extractor(make_trial_context(trial_dir), extractor, provenance=record)
         assert measured == value
         provenance[number] = record
-        study.add_trial(
-            optuna.trial.create_trial(
-                value=measured,
-                params={"max_steps": planned_steps},
-                distributions={
-                    "max_steps": optuna.distributions.CategoricalDistribution([100, 200])
-                },
-                user_attrs={GENERATION_ID_ATTR: "generation"},
-            )
+        add_synthetic_trial(
+            study,
+            value=measured,
+            params={"max_steps": planned_steps},
+            distributions={"max_steps": optuna.distributions.CategoricalDistribution([100, 200])},
+            user_attrs={GENERATION_ID_ATTR: "generation"},
         )
     trials = study.get_trials(deepcopy=False)
     block = _assess_population(

@@ -21,7 +21,13 @@ from phasesweep.engine.state import (
 )
 from phasesweep.formats import TRIAL_OUTCOME_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonValue, RecordFormatError, versioned_object
-from tests.conftest import make_experiment, new_phase_study, phase_trials, trial_outcome
+from tests.conftest import (
+    add_synthetic_trial,
+    make_experiment,
+    new_phase_study,
+    phase_trials,
+    trial_outcome,
+)
 
 
 def test_trial_state_names_match_optuna_trial_state() -> None:
@@ -116,12 +122,11 @@ def _winning_study(attempts: list[str]) -> list[optuna.trial.FrozenTrial]:
     """Record one completed trial per attempt id, numbered in order, and read them back."""
     study = optuna.create_study()
     for attempt in attempts:
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=optuna.trial.TrialState.COMPLETE,
-                value=0.0,
-                user_attrs={ATTEMPT_ID_ATTR: attempt},
-            )
+        add_synthetic_trial(
+            study,
+            state=optuna.trial.TrialState.COMPLETE,
+            value=0.0,
+            user_attrs={ATTEMPT_ID_ATTR: attempt},
         )
     return study.get_trials()
 

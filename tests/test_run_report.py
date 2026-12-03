@@ -57,6 +57,7 @@ from phasesweep.tracking.models import MlflowSettings
 from phasesweep.tracking.session import SYNC_TRACKING_STEP, count_text
 from tests.conftest import (
     FAKE_TRAIN_METRIC,
+    add_synthetic_trial,
     grid_experiment,
     invoke_cli_boundary,
     make_experiment,
@@ -1608,14 +1609,13 @@ def test_phase_counts_keep_an_interrupted_trial_out_of_the_counted_and_earlier_t
         persistent=tmp_path, trainer=write_constant_trainer(tmp_path), n_trials=2, gpu_policy="none"
     )
     winner = run_experiment(experiment)["p"]
-    phase_study(experiment).add_trial(
-        optuna.trial.create_trial(
-            state=optuna.trial.TrialState.FAIL,
-            user_attrs={
-                GENERATION_ID_ATTR: "an-earlier-generation",
-                TRIAL_OUTCOME_ATTR: trial_outcome(9, "interrupted", cause="interrupted by SIGINT"),
-            },
-        )
+    add_synthetic_trial(
+        phase_study(experiment),
+        state=optuna.trial.TrialState.FAIL,
+        user_attrs={
+            GENERATION_ID_ATTR: "an-earlier-generation",
+            TRIAL_OUTCOME_ATTR: trial_outcome(9, "interrupted", cause="interrupted by SIGINT"),
+        },
     )
 
     counts = _phase_counts(
@@ -1642,20 +1642,18 @@ def test_phase_counts_name_no_interrupted_trial_that_a_rerun_replaced(
     )
     winner = run_experiment(experiment)["p"]
     study = phase_study(experiment)
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=optuna.trial.TrialState.FAIL,
-            user_attrs={
-                TRIAL_OUTCOME_ATTR: trial_outcome(9, "interrupted", cause="interrupted by SIGINT")
-            },
-        )
+    add_synthetic_trial(
+        study,
+        state=optuna.trial.TrialState.FAIL,
+        user_attrs={
+            TRIAL_OUTCOME_ATTR: trial_outcome(9, "interrupted", cause="interrupted by SIGINT")
+        },
     )
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=optuna.trial.TrialState.COMPLETE,
-            value=0.5,
-            user_attrs={RERUN_OF_ATTR: 2, TRIAL_OUTCOME_ATTR: trial_outcome(10, "success")},
-        )
+    add_synthetic_trial(
+        study,
+        state=optuna.trial.TrialState.COMPLETE,
+        value=0.5,
+        user_attrs={RERUN_OF_ATTR: 2, TRIAL_OUTCOME_ATTR: trial_outcome(10, "success")},
     )
 
     counts = _phase_counts(

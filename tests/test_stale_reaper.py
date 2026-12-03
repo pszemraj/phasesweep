@@ -77,6 +77,7 @@ from phasesweep.runtime.reaper import (
 )
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
+    add_synthetic_trial,
     addressed_phase_study,
     cli_refusal_text,
     fresh_identity,
@@ -356,7 +357,7 @@ def test_current_schema_rejects_terminal_trial_without_policy_outcome(
     study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
     study.set_user_attr(TRIAL_TARGET_ATTR, experiment.phases[0].n_trials)
     stamp_artifact_root(study, experiment)
-    study.add_trial(optuna.trial.create_trial(value=0.25, state=optuna.trial.TrialState.COMPLETE))
+    add_synthetic_trial(study, value=0.25, state=optuna.trial.TrialState.COMPLETE)
 
     with pytest.raises(
         RuntimeError,
@@ -1498,9 +1499,7 @@ def test_registry_refuses_a_foreign_ledger_holding_unsupported_state(tmp_path: P
     stale.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
     stale_trial = stale.ask()
     foreign_unmarked_study = optuna.create_study(study_name="legacy::p", storage=foreign_storage)
-    foreign_unmarked_study.add_trial(
-        optuna.trial.create_trial(value=0.5, state=optuna.trial.TrialState.COMPLETE)
-    )
+    add_synthetic_trial(foreign_unmarked_study, value=0.5, state=optuna.trial.TrialState.COMPLETE)
     attempt_dir = tmp_path / "foreign-attempt"
     attempt_dir.mkdir()
     write_attempt_lifecycle(attempt_dir, attempt_id="foreign-attempt", state="allocated")

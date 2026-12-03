@@ -26,6 +26,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.mcp.snapshots import RunResultSnapshot, capture_result_snapshot
 from tests.conftest import (
+    add_synthetic_trial,
     addressed_phase_study,
     invoke_cli_boundary,
     new_phase_study,
@@ -95,11 +96,10 @@ def test_recovery_counts_a_settled_pending_rerun_in_the_frozen_status(
     assert isinstance(experiment, Experiment)
     study = new_phase_study(experiment, "p")
     stamp_artifact_root(study, experiment)
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=optuna.trial.TrialState.FAIL,
-            user_attrs={TRIAL_OUTCOME_ATTR: trial_outcome(1, "interrupted")},
-        )
+    add_synthetic_trial(
+        study,
+        state=optuna.trial.TrialState.FAIL,
+        user_attrs={TRIAL_OUTCOME_ATTR: trial_outcome(1, "interrupted")},
     )
     rerun = study.ask()
     attempt_id = "pending-rerun"

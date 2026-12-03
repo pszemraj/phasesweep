@@ -66,6 +66,7 @@ from phasesweep.runtime.json import JsonValue
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_handler_scope
 from tests.conftest import (
     JOURNAL_CREATE_STUDY,
+    add_synthetic_trial,
     cli_refusal_text,
     invoke_cli_boundary,
     make_experiment,
@@ -590,14 +591,12 @@ def _bound_tree_with_foreign_study(tmp_path: Path, *, foreign: bool = True) -> E
     study = optuna.create_study(
         study_name=study_name(experiment), storage=_resolve_storage(storage)
     )
-    study.add_trial(optuna.trial.create_trial(value=0.5, state=optuna.trial.TrialState.COMPLETE))
+    add_synthetic_trial(study, value=0.5, state=optuna.trial.TrialState.COMPLETE)
     study.set_user_attr(ARTIFACT_ROOT_ATTR, str(_experiment_dir(experiment).resolve()))
     mark_current_format(experiment, study)
     if foreign:
         other = optuna.create_study(study_name="legacy::p", storage=_resolve_storage(storage))
-        other.add_trial(
-            optuna.trial.create_trial(value=0.5, state=optuna.trial.TrialState.COMPLETE)
-        )
+        add_synthetic_trial(other, value=0.5, state=optuna.trial.TrialState.COMPLETE)
     return experiment
 
 
