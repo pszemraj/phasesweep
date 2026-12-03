@@ -1178,7 +1178,17 @@ def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:
         )
 
 
-@pytest.mark.parametrize("key", ["seed", "trainer.seed"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "seed",
+        "trainer.seed",
+        "data_seed",
+        "random_state",
+        "trainer.data_seed",
+        "model.random_state",
+    ],
+)
 def test_seed_search_keys_say_how_to_fix_the_seed(key: str) -> None:
     with pytest.raises(ValidationError) as excinfo:
         Phase(name="p", n_trials=2, search_space={key: {"type": "int", "low": 0, "high": 9}})
