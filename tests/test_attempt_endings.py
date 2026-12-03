@@ -134,52 +134,6 @@ def test_each_ending_leaves_its_own_record(
     assert (lifecycle.ended_by, lifecycle.return_code) == (ending, return_code)
 
 
-@pytest.mark.parametrize(
-    ("body", "state", "cause"),
-    [
-        pytest.param(
-            """
-            import os, signal, sys, time
-            open(sys.argv[-1], "w").close()
-            os.kill(os.getppid(), signal.SIGTERM)
-            time.sleep(30)
-            """,
-            "INTERRUPTED",
-            "orchestrator interrupted by SIGINT",
-            id="cancelled-by-its-guardian",
-        ),
-        pytest.param(
-            """
-            import os, signal, sys
-            open(sys.argv[-1], "w").close()
-            os.kill(os.getpid(), signal.SIGKILL)
-            """,
-            "FAIL",
-            "killed by signal 9 (SIGKILL); the kernel's out-of-memory killer is a common sender",
-            id="killed-by-another-sender",
-        ),
-    ],
-)
-def test_a_shutdown_interrupts_only_a_trainer_phasesweep_stopped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str, state: str, cause: str
-) -> None:
-    """While a shutdown is serviced, a guardian cancellation is an interruption and a kill nobody in PhaseSweep sent is a failure."""
-    started = tmp_path / "started"
-    experiment = _exec_trainer(tmp_path, body, n_trials=1, max_consecutive_failures=5)
-    experiment = experiment.model_copy(
-        update={"trial_command": f"{experiment.trial_command} {started}"}
-    )
-    monkeypatch.setattr(
-        phase_module,
-        "servicing_shutdown_signal",
-        lambda: signal.SIGINT if started.exists() else None,
-    )
-    with pytest.raises((RuntimeError, NoFeasibleTrialError)):
-        run_experiment(experiment)
-    (trial,) = phase_trials(experiment)
-    assert _outcome(trial) == (state, cause)
-
-
 _FINISHED = """
 import sys
 open(sys.argv[-1], "w").close()
@@ -274,6 +228,15 @@ def test_a_shutdown_after_the_trainer_exits_settles_the_trial_as_recovery_would(
     with pytest.raises((PhaseSweepShutdown, RuntimeError, PhaseSweepError)):
         run_experiment(experiment)
     assert verdicts == [(verdict, verdict)]
+
+    if body in (_CANCELLED, _KILLED):
+        (trial,) = phase_trials(experiment)
+        cause = (
+            "orchestrator interrupted by SIGINT"
+            if body == _CANCELLED
+            else "killed by signal 9 (SIGKILL); the kernel's out-of-memory killer is a common sender"
+        )
+        assert _outcome(trial) == (verdict, cause)
 
     if damaged == ATTEMPT_LIFECYCLE_FILE:
         with pytest.raises(ProcessCleanupUncertainError, match="Attempt lifecycle record"):
