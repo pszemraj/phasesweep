@@ -1006,12 +1006,7 @@ class RunStore:
                 state = "cancelled"
             else:
                 state = "failed"
-        elif (
-            handle.pid is None
-            or launch_outcome_unknown
-            or runner_alive
-            or view.visibility == "unobservable"
-        ):
+        elif launch_outcome_unknown or runner_alive:
             state = "running"
         else:
             state = "failed" if gone or cleanup_recovered else "running"

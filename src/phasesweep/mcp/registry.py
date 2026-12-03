@@ -141,12 +141,9 @@ class _Entry(_CatalogModel):
 
         :param VisibleParamsPolicy value: Policy string or parameter-name allowlist.
         :return VisibleParamsPolicy: A valid policy string or deduplicated, stripped allowlist.
-        :raises ValueError: If a string policy is neither ``'none'`` nor ``'all'``,
-            or an allowlist contains a blank key.
+        :raises ValueError: An allowlist contains a blank key.
         """
         if isinstance(value, str):
-            if value not in {"none", "all"}:
-                raise ValueError("visible_params must be 'none', 'all', or a list of keys")
             return value
         normalized = [key.strip() for key in value]
         bad = [key for key in normalized if not key]
