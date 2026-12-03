@@ -910,33 +910,42 @@ def test_status_and_show_winners_report_a_corrupt_publication_and_exit_nonzero(
     config_path = materialized.config_path
     generation_id = published_generation_id(materialized.experiment)
     assert generation_id is not None
+    heading = "p: 2 of 2 trials, objective (lower is better)"
+    commands = [["status", str(config_path)], ["show-winners", str(config_path)]]
+    if artifact == "phases/p/winner.yaml":
+        monkeypatch.setenv("COLUMNS", "80")
+        commands.append(["status", str(config_path), "--trials"])
+        assert invoke_cli_boundary(commands[-1], monkeypatch) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert lines[:2] == ["t", f"published generation {generation_id}"]
+        header, *rows = lines[lines.index(heading) + 1 :]
+        assert header.split() == ["trial", "objective", "a", "state", "time"]
+        assert [row.split()[:3] for row in rows[:2]] == [["winner", "0", "0.5"], ["1", "0.5", "10"]]
+        assert rows[2] == "  winner trial 0 directory:"
+        assert re.fullmatch(r"trial_00000__[0-9a-f]{32}", Path(rows[3].strip()).name)
+        assert invoke_cli_boundary(commands[0], monkeypatch) == 0
+        assert yaml.safe_load(capsys.readouterr().out)["kind"] == "experiment"
+
     tampered = _generation_dir(_experiment_dir(materialized.experiment), generation_id) / artifact
     tampered.write_bytes(tampered.read_bytes() + appended)
-
-    exit_code = invoke_cli_boundary(["status", str(config_path)], monkeypatch)
-
-    captured = capsys.readouterr()
-    assert exit_code == 1
-    assert "Traceback" not in captured.err
-    # The payload still prints in full, on stdout, before the boundary reports.
-    payload = yaml.safe_load(captured.out)
-    assert payload["publication_integrity"] == "failed"
-    assert "does not match its recorded hash" in payload["publication_error"]
-    assert payload["published_generation_id"] is None
-    # The diagnostic names the failure and forbids the wrong move explicitly.
-    assert generation_id in captured.err
-    assert "does not match its recorded hash" in captured.err
-    assert "Inspect or restore the generation namespace under" in captured.err
-
-    exit_code = invoke_cli_boundary(["show-winners", str(config_path)], monkeypatch)
-
-    captured = capsys.readouterr()
-    assert exit_code == 1
-    assert "Traceback" not in captured.err
-    assert "no winner yet" not in captured.out
-    assert generation_id in captured.err
-    assert "does not match its recorded hash" in captured.err
-    assert "Inspect or restore the generation namespace under" in captured.err
+    for command in commands:
+        assert invoke_cli_boundary(command, monkeypatch) == 1
+        captured = capsys.readouterr()
+        assert "Traceback" not in captured.err
+        assert generation_id in captured.err
+        assert "does not match its recorded hash" in captured.err
+        assert "Inspect or restore the generation namespace under" in captured.err
+        if command[0] == "show-winners":
+            assert "no winner yet" not in captured.out
+        elif "--trials" in command:
+            assert "no generation is published, so no winner is marked" in captured.out
+            assert heading in captured.out
+            assert not any(line.lstrip().startswith("winner") for line in captured.out.splitlines())
+        else:
+            payload = yaml.safe_load(captured.out)
+            assert payload["publication_integrity"] == "failed"
+            assert "does not match its recorded hash" in payload["publication_error"]
+            assert payload["published_generation_id"] is None
 
 
 @requires_nonroot
@@ -974,53 +983,6 @@ def test_status_reports_an_unreadable_snapshot_as_permission_denied(
     assert "missing or unreadable" not in payload["publication_error"]
     assert "permission denied" in captured.err
     assert "Re-read it as the publishing user" in captured.err
-
-
-def test_status_trials_renders_rows_per_phase_and_keeps_publication_exit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """``status --trials`` prints a table per phase, leaves plain status as YAML, and exits alike."""
-    monkeypatch.setenv("COLUMNS", "80")
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    config_path = materialized.config_path
-    generation_id = published_generation_id(materialized.experiment)
-    assert generation_id is not None
-    heading = "p: 2 of 2 trials, objective (lower is better)"
-
-    assert invoke_cli_boundary(["status", str(config_path), "--trials"], monkeypatch) == 0
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[:2] == ["t", f"published generation {generation_id}"]
-    header, *rows = lines[lines.index(heading) + 1 :]
-    assert header.split() == ["trial", "objective", "a", "state", "time"]
-    # The fixture's two trials tie on the metric, and the tie goes to the lower draw position.
-    assert [row.split()[:3] for row in rows[:2]] == [["winner", "0", "0.5"], ["1", "0.5", "10"]]
-    # The winner's trial directory is too wide to share a line with its label.
-    assert rows[2] == "  winner trial 0 directory:"
-    assert re.fullmatch(r"trial_00000__[0-9a-f]{32}", Path(rows[3].strip()).name)
-
-    assert invoke_cli_boundary(["status", str(config_path)], monkeypatch) == 0
-    assert yaml.safe_load(capsys.readouterr().out)["kind"] == "experiment"
-
-    tampered = (
-        _generation_dir(_experiment_dir(materialized.experiment), generation_id)
-        / "phases/p/winner.yaml"
-    )
-    tampered.write_bytes(tampered.read_bytes() + b"\n# edited after publication\n")
-
-    exit_code = invoke_cli_boundary(["status", str(config_path), "--trials"], monkeypatch)
-
-    captured = capsys.readouterr()
-    assert exit_code == 1
-    assert "Traceback" not in captured.err
-    # The tables still print, with no winner marked, before the boundary reports.
-    assert "no generation is published, so no winner is marked" in captured.out
-    assert heading in captured.out
-    assert not any(line.lstrip().startswith("winner") for line in captured.out.splitlines())
-    assert generation_id in captured.err
-    assert "does not match its recorded hash" in captured.err
-    assert "Inspect or restore the generation namespace under" in captured.err
 
 
 @pytest.mark.parametrize(
