@@ -26,11 +26,17 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.read import experiment_status, read_result
 from phasesweep.engine.run import TerminalReport
-from phasesweep.engine.selection import NoFeasibleTrialError
-from phasesweep.engine.state import PHASE_DECISION_ATTR, PHASE_RECOVERY_ATTR, Winner
+from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
+from phasesweep.engine.state import (
+    PHASE_DECISION_ATTR,
+    PHASE_RECOVERY_ATTR,
+    TRIAL_TARGET_ATTR,
+    Winner,
+)
 from phasesweep.errors import ABORT_START_AGAIN_STEP, START_AGAIN_STEP, operator_step
 from phasesweep.runtime.files import file_sha256
 from tests.conftest import (
+    cli_refusal_text,
     invoke_cli,
     invoke_cli_boundary,
     make_experiment,
@@ -520,11 +526,12 @@ def test_show_winners_reads_unpublished_phase_results(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("streak_abort", [False, True], ids=["no-feasible", "streak-abort"])
+@pytest.mark.parametrize("failure", ["no-feasible", "streak-abort", "lowered-limit"])
 def test_unpublished_status_prints_the_recorded_failure_remedy_once(
-    tmp_path: Path, streak_abort: bool
+    tmp_path: Path, failure: str
 ) -> None:
     """Several retained winners share the failing phase's actual remedy in status."""
+    streak_abort = failure == "streak-abort"
     trainer = write_trainer(
         tmp_path / "trainer.py",
         "import os, sys\nprint('x=0.5')\nsys.exit(os.environ['PHASESWEEP_PHASE'] == 'c')",
@@ -547,7 +554,24 @@ def test_unpublished_status_prints_the_recorded_failure_remedy_once(
     config = write_experiment_config(tmp_path / "config.yaml", experiment)
     with pytest.raises(NoFeasibleTrialError) as refused:
         run_experiment(experiment)
+    if failure == "lowered-limit":
+        phase_study(experiment, "c").set_user_attr(TRIAL_TARGET_ATTR, 3)
+        phase = experiment.phases[-1].model_copy(
+            update={"n_trials": 3, "max_consecutive_failures": 2}
+        )
+        experiment = experiment.model_copy(update={"phases": [*experiment.phases[:-1], phase]})
+        write_experiment_config(config, experiment)
     shown = invoke_cli(["status", str(config)])
+    if failure != "no-feasible":
+        with pytest.raises(PhaseAbortRefusedError) as next_run:
+            run_experiment(experiment)
+        expected = cli_refusal_text(next_run.value).splitlines()
+        comments = [line for line in shown.output.splitlines() if line.startswith("# ")]
+        assert comments == [f"# {line}" for line in expected]
+        table = invoke_cli(["status", str(config), "--trials"], env={"COLUMNS": "500"})
+        assert "\n".join(f"  {line}" for line in expected) in table.output
+        if failure == "lowered-limit":
+            return
     # A recorded abort is a refusal, which status prints in place of the retained-winner comment.
     assert shown.output.count("Winner retained but not published") == (0 if streak_abort else 1)
     assert ("# Phase 'c' previously aborted at its accepted n_trials=2" in shown.output) is (
