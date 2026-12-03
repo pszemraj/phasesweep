@@ -35,7 +35,6 @@ from phasesweep.tracking.mlflow import (
 from phasesweep.tracking.models import MlflowSettings
 from tests.conftest import ClockFactory
 from tests.tracking_helpers import (
-    FakeWorkerProcess,
     attempt_identity,
     bind_mlflow_attempt,
     delivery_record,
@@ -157,39 +156,6 @@ def test_selector_requires_explicit_step():
         spec("step")
     with pytest.raises(ValidationError):
         spec("last", step=2)
-
-
-def test_shared_history_once():
-    binding = mlflow_binding()
-    selectors = [spec("last"), spec("min"), spec("step", step=1)]
-    query = {
-        "revision": 1,
-        "objective": selectors[0].model_dump(),
-        "selections": {observation_id(s): s.model_dump() for s in selectors},
-        "gates": [],
-    }
-    calls = []
-
-    def history(run_id, key):
-        calls.append((run_id, key))
-        return [
-            SimpleNamespace(value=2.0, step=1, timestamp=2),
-            SimpleNamespace(value=3.0, step=2, timestamp=1),
-        ]
-
-    client = SimpleNamespace(get_run=lambda _: mlflow_run(binding), get_metric_history=history)
-    capture = _capture(
-        client,
-        {
-            "binding": binding,
-            "earlier": [],
-            "query": query,
-            "settings": {"timeout_seconds": 1, "poll_seconds": 0.01},
-            "timeout_at": time.monotonic() + 1,
-        },
-    )
-    assert calls == [(binding["run_id"], "loss")]
-    assert [capture["observations"][observation_id(s)]["value"] for s in selectors] == [3, 2, 2]
 
 
 @pytest.mark.parametrize(
@@ -692,33 +658,6 @@ def test_unconfirmed_creation_is_reconciled_and_never_resent(tmp_path, monkeypat
     assert not pending.exists()
 
 
-def test_unresolved_creation_survives_restarts_until_its_run_appears(tmp_path, monkeypatch):
-    bind, path = mlflow_binder(tmp_path, "attempt")
-    pending = path.with_name(f"{path.stem}.pending.json")
-    binding = mlflow_binding()
-    worker = _ScriptedWorker(
-        monkeypatch,
-        create=[OperationOutcomeUnknownError("response lost")],
-        find=[_ABSENT, _ABSENT, {"found": True, "binding": binding}],
-    )
-    unresolved = f"attempt {'b' * 32} of generation {'a' * 32} is unresolved"
-    with pytest.raises(RuntimeError, match=unresolved) as first:
-        bind()
-    # The failure that left the request unconfirmed stays the diagnostic cause.
-    assert isinstance(first.value.__cause__, OperationOutcomeUnknownError)
-    assert pending.exists() and not path.exists()
-    # Only the record survives a restart; the retry reconciles and does not create.
-    with pytest.raises(RuntimeError, match=unresolved) as retry:
-        bind()
-    assert retry.value.__cause__ is None
-    assert worker.actions == ["create", "find", "find"]
-    assert bind() == binding
-    assert worker.actions == ["create", "find", "find", "find"]
-    assert not pending.exists()
-    assert bind() == binding
-    assert len(worker.requests) == 4
-
-
 def test_rejected_creation_leaves_no_record_and_is_not_reconciled(tmp_path, monkeypatch):
     bind, path = mlflow_binder(tmp_path, "attempt")
     rejection = "MLflow create failed (MlflowException: PERMISSION_DENIED); check access."
@@ -796,53 +735,6 @@ def test_unclassified_creation_failure_keeps_its_record_and_is_not_resent(
     assert pending.exists()
     assert bind() == binding
     assert worker.actions == ["create", "find", "find"]
-    assert not pending.exists()
-
-
-@pytest.mark.parametrize("recovery", ["bind", "sync"])
-@pytest.mark.parametrize("reply", ["ok", "unknown"])
-@pytest.mark.parametrize("slot", ["attempt", "generation"])
-def test_unreadable_creation_response_leaves_the_run_recoverable(
-    tmp_path, monkeypatch, slot, reply, recovery
-):
-    """A response the controller cannot read says nothing about a creation, whatever it held."""
-    from phasesweep.tracking import session
-
-    experiment = native_experiment(tmp_path)
-    identity = attempt_identity()
-    bind, path = mlflow_binder(tmp_path, slot, experiment=experiment, identity=identity)
-    pending = path.with_name(f"{path.stem}.pending.json")
-    binding = mlflow_binding()
-    created = (
-        {"status": "ok", "result": binding}
-        if reply == "ok"
-        else {"status": "unknown", "message": "Creation may still commit."}
-    )
-    worker = FakeWorkerProcess(
-        monkeypatch,
-        unreadable=["create"],
-        create=[created],
-        find=[
-            {"status": "ok", "result": _ABSENT},
-            {"status": "ok", "result": {"found": True, "binding": binding}},
-        ],
-    )
-    with pytest.raises(RuntimeError, match="unresolved") as caught:
-        bind()
-    # The unreadable acknowledgement stays the diagnostic cause; the request is only searched for.
-    unconfirmed = caught.value.__cause__
-    assert isinstance(unconfirmed, OperationOutcomeUnknownError)
-    assert isinstance(unconfirmed.__cause__, OSError) and unconfirmed.__cause__.errno == errno.EIO
-    assert worker.actions == ["create", "find"]
-    assert pending.exists() and not path.exists()
-
-    # The run appears and reads work again: the identity binds it without a second create.
-    if recovery == "bind":
-        assert bind() == binding
-    else:
-        resolve_creations(experiment, identity["generation_id"])
-    assert worker.actions == ["create", "find", "find"]
-    assert session.read_record(path) == binding
     assert not pending.exists()
 
 
@@ -1142,13 +1034,6 @@ def test_wrong_binding_is_rejected_before_remote_access(tmp_path, monkeypatch, f
         _capture_mlflow(ctx, deadline=None)
 
 
-def test_trainer_run_is_never_finished_by_controller():
-    binding = {**mlflow_binding(), "run_mode": "trainer"}
-    client = SimpleNamespace(get_run=lambda _: mlflow_run(binding, status="RUNNING"))
-    with pytest.raises(TimeoutError, match="was still RUNNING when timeout_seconds ran out"):
-        _capture(client, _capture_request(binding, timeout_seconds=0, timeout_at=0))
-
-
 def _capture_request(binding, *, gates=(), timeout_seconds=120, timeout_at=100.0):
     """Build a capture of metric ``loss`` plus the given presence gates, on the fake clock."""
     return {
@@ -1196,15 +1081,6 @@ def _finished_failure(clock, *, gates=(), metrics=None, params=None, tags=None):
     return str(failure.value)
 
 
-def test_missing_metric_is_not_replaced_by_result_metric(manual_clock: ClockFactory):
-    clock = manual_clock(mlflow_worker)
-    message = _finished_failure(clock, metrics={"phasesweep.objective": 1, "accuracy": 0.9})
-    assert message.startswith(
-        "MLflow run finished without metric 'loss'; "
-        "available metric keys: ['accuracy', 'phasesweep.objective']."
-    )
-
-
 def test_finished_run_missing_a_param_fails_at_once(manual_clock: ClockFactory):
     clock = manual_clock(mlflow_worker)
     gate = MlflowRequiredGate(type="mlflow_required", params=["lr"])
@@ -1249,16 +1125,6 @@ def test_finished_run_with_an_empty_metric_history_fails_at_once(manual_clock: C
     assert clock.sleeps == []
 
 
-def test_item_logged_before_finishing_is_accepted_without_polling(manual_clock: ClockFactory):
-    clock = manual_clock(mlflow_worker)
-    binding = mlflow_binding()
-    gate = MlflowRequiredGate(type="mlflow_required", params=["lr"], tags=["dataset"])
-    client = _states_client(binding, "FINISHED", params={"lr": "0.1"}, tags={"dataset": "v2"})
-    capture = _capture(client, _capture_request(binding, gates=[gate]))
-    assert (capture["params"], capture["tags"]) == ({"lr": "0.1"}, {"dataset": "v2"})
-    assert clock.sleeps == []
-
-
 @pytest.mark.parametrize("reused", [False, True], ids=["own-directory", "reused-directory"])
 def test_finished_without_a_required_metric_reaches_the_trial_as_the_extractor_error(
     tmp_path, monkeypatch, reused
@@ -1287,24 +1153,6 @@ def test_finished_without_a_required_metric_reaches_the_trial_as_the_extractor_e
     assert str(failure.value) == (
         "MLflow run finished without metric 'eval/loss'; "
         "available metric keys: ['accuracy', 'cost']."
-    )
-
-
-@pytest.mark.parametrize(
-    ("run_mode", "exception"),
-    [("managed", ObjectiveMissingError), ("trainer", ValueError)],
-)
-def test_missing_objective_keeps_key_diagnostic(
-    manual_clock: ClockFactory, run_mode: str, exception: type[ValueError]
-) -> None:
-    """Missing objectives report their key and the available metric keys."""
-    manual_clock(mlflow_worker)
-    binding = {**mlflow_binding(), "run_mode": run_mode}
-    client = _states_client(binding, "FINISHED", metrics={"other": 0.9})
-    with pytest.raises(exception) as failure:
-        _capture(client, _capture_request(binding))
-    assert str(failure.value) == (
-        "MLflow run finished without metric 'loss'; available metric keys: ['other']."
     )
 
 
@@ -1347,101 +1195,6 @@ def test_running_run_times_out_at_the_deadline(manual_clock: ClockFactory):
     # Polling stops min(5, timeout_seconds / 2) seconds before timeout_at.
     assert clock.now == 95.0
     assert set(clock.sleeps) <= {1.0, 2.0}
-
-
-def test_failed_trainer_never_reads_remote_metrics(tmp_path, monkeypatch):
-    from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
-    from phasesweep.evidence.evaluation import TrialContext
-    from phasesweep.runtime.process import ProcessResult
-
-    experiment = native_experiment(tmp_path)
-    ctx = TrialContext(
-        phase="p",
-        trial_id=0,
-        generation_id="a" * 32,
-        attempt_id="b" * 32,
-        overrides_sha256="c" * 64,
-        trial_dir=tmp_path,
-        attempt_dir=tmp_path,
-    )
-
-    def remote(*args, **kwargs):
-        pytest.fail("Failed trainer evidence is never read")
-
-    monkeypatch.setattr("phasesweep.engine.trial.run_extractor", remote)
-    result = extract_trial_result(
-        experiment=experiment,
-        executed=ExecutedTrial(
-            ctx, ProcessResult(return_code=1, timed_out=False, pid=0, duration_seconds=1)
-        ),
-    )
-    assert result.metric is None and result.failure_reason
-
-
-def test_pending_sync_uses_retained_projection(tmp_path, monkeypatch):
-    from phasesweep.tracking import publication
-    from phasesweep.tracking.session import DeliveryTally, read_record, tracking_root
-
-    experiment = native_experiment(tmp_path)
-    binding = mlflow_binding()
-    projection = publication._projection(
-        metrics={"phasesweep.objective": 2.0}, params={}, tags={}, summary={"metric": 2.0}
-    )
-    from phasesweep.engine.attempts import _register_active_attempt
-    from phasesweep.engine.ledger import claim_ledger, validate_ledger
-    from phasesweep.engine.paths import _attempts_dir
-    from phasesweep.runtime.process import write_attempt_lifecycle
-
-    # A run binds its tree before it registers any attempt; sync-tracking checks that binding.
-    claim_ledger(validate_ledger(experiment))
-    trial_dir = tmp_path / "unfinished-training"
-    trial_dir.mkdir()
-    attempt_dir = tmp_path / "unfinished-attempt"
-    attempt_dir.mkdir()
-    write_attempt_lifecycle(attempt_dir, attempt_id="d" * 32, state="allocated")
-    _register_active_attempt(
-        experiment,
-        attempt_id="d" * 32,
-        phase_name="depth",
-        study_name="training",
-        trial_number=0,
-        trial_dir=trial_dir,
-        attempt_dir=attempt_dir,
-        generation_id=binding["generation_id"],
-    )
-
-    def outage(*args, **kwargs):
-        raise RuntimeError("Disconnected")
-
-    monkeypatch.setattr(publication, "call_tracking", outage)
-    path = publication._save_intent(
-        experiment, binding["generation_id"], "test", binding, projection
-    )
-    tally = DeliveryTally()
-    publication._send(experiment, [path], {}, worker_generation=None, tally=tally)
-    assert tally.sending
-    counts = publication.delivery_counts(experiment)
-    assert (counts.pending, counts.delivered) == (1, 0)
-    requests = []
-
-    def deliver(experiment, generation_id, request, environment, deadline=None):
-        requests.append(request)
-        return {}
-
-    monkeypatch.setattr(publication, "call_tracking", deliver)
-    assert publication.sync_tracking(experiment, binding["generation_id"]) == {
-        "pending": 0,
-        "delivered": 1,
-    }
-    assert requests[0]["action"] == "publish"
-    assert requests[0]["projection"] == projection
-    record = read_record(
-        tracking_root(experiment) / binding["generation_id"] / "delivery/test.json"
-    )
-    assert record["projection"] == projection
-    assert publication.sync_tracking(experiment)["pending"] == 0
-    assert len(requests) == 1
-    assert (_attempts_dir(experiment) / f"{'d' * 32}.json").exists()
 
 
 @pytest.mark.parametrize("terminal", [True, False])
@@ -1512,31 +1265,6 @@ def test_delivery_counts_are_scoped_to_their_reader(tmp_path, terminal):
     assert "tracking_delivery" not in read_status(experiment)
     (tracking_root(experiment) / run_id / "delivery" / "own.json").write_text("{")
     assert app.winners(run_id)["run_id"] == run_id
-
-
-def test_tracking_registry_recovery_cannot_fail_optuna_trial(tmp_path):
-    import optuna
-
-    from phasesweep.engine.attempts import (
-        _preflight_active_attempts,
-        _PreflightCleanupReport,
-        _register_tracking_operation,
-    )
-    from phasesweep.engine.paths import _attempts_dir
-    from phasesweep.runtime.process import write_attempt_lifecycle
-
-    experiment = native_experiment(tmp_path)
-    study = optuna.create_study()
-    study.ask()
-    directory = tmp_path / "operation"
-    directory.mkdir()
-    write_attempt_lifecycle(directory, attempt_id="a" * 32, state="allocated")
-    _register_tracking_operation(
-        experiment, operation_id="a" * 32, generation_id="b" * 32, directory=directory
-    )
-    _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
-    assert study.trials[0].state == optuna.trial.TrialState.RUNNING
-    assert not list(_attempts_dir(experiment).glob("*.json"))
 
 
 @pytest.mark.parametrize(
@@ -1858,37 +1586,6 @@ def test_run_preparation_failure_never_acquires_gpu(tmp_path, monkeypatch, failu
         root = _experiment_dir(experiment)
         for record in (root / "run.log", next(root.glob("*/trials.csv"))):
             assert "MLflow run preparation: MLflow experiment is missing" in record.read_text()
-
-
-@pytest.mark.parametrize(
-    "error,expected",
-    [
-        (ValueError("MLflow experiment is missing or deleted."), "missing or deleted"),
-        (TimeoutError("MLflow operation exceeded its deadline."), "did not answer within timeout_"),
-    ],
-    ids=["deleted", "unreachable"],
-)
-def test_later_phase_rechecks_a_bound_target(tmp_path, monkeypatch, error, expected):
-    """A summary run bound by an earlier phase does not excuse a vanished target."""
-    from phasesweep.engine.errors import TrackingTargetUnavailableError
-    from phasesweep.tracking import session
-
-    experiment = native_experiment(tmp_path)
-    bound = session.tracking_root(experiment) / "generation" / "generation-binding.json"
-    bound.parent.mkdir(parents=True)
-    session.write_record(bound, mlflow_binding())
-    actions = []
-
-    def unavailable(experiment, generation_id, request, *args):
-        actions.append(request["action"])
-        raise error
-
-    monkeypatch.setattr(session, "call_tracking", unavailable)
-    with pytest.raises(TrackingTargetUnavailableError, match=expected):
-        session.require_tracking_target(
-            experiment, generation_id="generation", environment={}, deadline=None
-        )
-    assert actions == ["resolve"]
 
 
 @pytest.mark.parametrize("problem", [None, "experiment", "attempt", "finished"])

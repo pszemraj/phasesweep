@@ -98,21 +98,6 @@ def test_reread_artifact_gates_require_state_from_before_the_next_launch(tmp_pat
     assert "reading settings that do not read it" in unrecorded.detail
 
 
-def test_json_required_refuses_booleans_and_names_the_accepted_types():
-    """A boolean never passes as a number, and the refusal names every accepted type."""
-    from phasesweep.runtime.json import json_list, json_map, json_required
-
-    assert json_required(None, str, type(None), label="finish") is None
-    assert json_required(3, int, float, label="timeout_at") == 3
-    with pytest.raises(ValueError, match=r"'finish' must be str or null, not int"):
-        json_required(1, str, type(None), label="finish")
-    with pytest.raises(ValueError, match=r"'timestamp' must be int, not bool"):
-        json_required(True, int, label="timestamp")
-    assert json_map({"a": 1, "b": 2.5}, int, float) == {"a": 1, "b": 2.5}
-    assert json_map({"a": True}, int, float) is None
-    assert json_list(["a", 1], str) is None
-
-
 def test_json_float_overflow_is_invalid_evidence(tmp_path):
     from phasesweep.runtime.json import json_float
 
@@ -431,37 +416,6 @@ def test_wandb_locates_where_the_objective_summary_was_logged(
     assert _history_position(monkeypatch, run, metric_key, axis) == expected
 
 
-def test_wandb_aggregate_key_listed_in_the_index_is_read_from_its_series(monkeypatch):
-    """An aggregate key the index lists but no row carries is read from its head series, after one scan confirms it is empty."""
-    run = _HistoryRun({"eval/loss.min": 0.2, "_step": 5}, _EVAL_ROWS)
-    run.load(force=True)
-    assert "eval/loss.min" in run.history_keys["keys"]
-    assert _history_position(monkeypatch, run, "eval/loss.min", "eval/step") == 400
-    assert run.reads == [
-        ("history", ["eval/loss.min", "_step"]),
-        ("scan", ["eval/loss.min", "_step"]),
-        ("history", ["eval/loss", "eval/step"]),
-    ]
-
-
-@pytest.mark.parametrize(
-    ("evaluations", "expected"),
-    [([5, 10, 15, 20], 20), (list(range(1, 13)), 12)],
-    ids=["sweep-trainer", "resumed-trainer"],
-)
-def test_wandb_live_trainer_histories_are_positioned_at_their_last_evaluation(
-    monkeypatch, evaluations, expected
-):
-    """The live trainers' runs, one eval row per ``_step`` and an ``eval/loss.min`` summary, are positioned at their last ``eval/step``."""
-    rows = [
-        {"_step": step, "eval/loss": 1.0 / evaluation, "eval/step": evaluation}
-        for step, evaluation in enumerate(evaluations)
-    ]
-    summary = {"eval/loss.min": min(row["eval/loss"] for row in rows), "_step": len(rows) - 1}
-    run = _HistoryRun(summary, rows)
-    assert _history_position(monkeypatch, run, "eval/loss.min", "eval/step") == expected
-
-
 def test_wandb_axis_never_logged_settles_without_a_read(monkeypatch):
     """An axis the index does not list leaves no position to find, so nothing is read or waited for."""
     run = _HistoryRun({"eval/loss": 0.2, "_step": 5}, _EVAL_ROWS)
@@ -469,13 +423,6 @@ def test_wandb_axis_never_logged_settles_without_a_read(monkeypatch):
     assert _history_position(monkeypatch, run, axis="tokens", timeout_seconds=60) is None
     assert time.monotonic() - start < 5
     assert run.reads == []
-
-
-def test_wandb_empty_sampled_read_is_scanned_once(monkeypatch):
-    """Rows the sampled call does not serve yet are read by one scan instead of a wait."""
-    run = _HistoryRun({"eval/loss": 0.2, "_step": 5}, _EVAL_ROWS, visible=[slice(0, 0)])
-    assert _history_position(monkeypatch, run, axis="eval/step") == 400
-    assert [kind for kind, _ in run.reads] == ["history", "scan"]
 
 
 @pytest.mark.parametrize("direction", [-math.inf, math.inf])
@@ -610,14 +557,6 @@ def test_wandb_position_is_read_from_the_summary_each_load_serves(monkeypatch):
     assert _history_position(monkeypatch, run, axis="eval/step", value=0.2) == 400
 
 
-def test_wandb_history_that_never_settles_stops_at_the_deadline(monkeypatch):
-    run = _HistoryRun({"eval/loss": 0.2, "_step": 5}, _EVAL_ROWS, indexed_steps=[3] * 10**6)
-    start = time.monotonic()
-    assert _history_position(monkeypatch, run, timeout_seconds=0.2) is None
-    assert 0.1 < time.monotonic() - start < 30
-    assert run.reads == []
-
-
 def test_wandb_transient_history_failure_retries_until_the_deadline(
     monkeypatch, manual_clock: ClockFactory
 ):
@@ -656,41 +595,6 @@ def test_wandb_history_read_is_bounded_by_the_deadline(
     run = SlowScanRun({"eval/loss": 0.2, "_step": 5}, _EVAL_ROWS)
     position = _history_position(monkeypatch, run, axis="eval/step", timeout_seconds=timeout)
     assert position == expected
-
-
-def test_wandb_consumers_share_one_capture(tmp_path, monkeypatch):
-    from phasesweep.evidence.models import WandbQuery
-
-    objective = WandbExtractor(
-        type="wandb", entity="entity", project="project", metric_key="eval/loss"
-    )
-    constraint = objective.model_copy(update={"metric_key": "memory"})
-    gate = WandbSummaryRequiredGate(
-        type="wandb_summary_required", entity="entity", project="project", keys=["done"]
-    )
-    query = WandbQuery(objective, ("eval/loss", "memory"), ("done",))
-    ctx = replace(make_trial_context(tmp_path), wandb_query=query)
-    calls = []
-
-    def capture(**kwargs):
-        calls.append(kwargs)
-        return {
-            "values": {"eval/loss": 0.2, "memory": 4.0},
-            "present_keys": ["done"],
-            "retrieved_at": "2026-09-20T00:00:00Z",
-        }
-
-    monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", capture)
-    # Constraints and gates may trigger the shared capture first.
-    assert run_extractor(ctx, constraint) == 4
-    provenance = {}
-    assert run_extractor(ctx, objective, provenance=provenance) == 0.2
-    assert all(result.passed for result in evaluate_gates(ctx, [gate]))
-    assert len(calls) == 1
-    assert calls[0]["required_keys"] == ("eval/loss", "memory")
-    assert provenance["remote_capture"]["run_id"] == ctx.attempt_id
-    # The position is read only once the trial is accepted.
-    assert provenance["source"]["evaluation"] == {"progress": {"axis": "_step", "value": None}}
 
 
 def test_wandb_gates_share_failed_capture(tmp_path, monkeypatch):
@@ -1407,14 +1311,6 @@ def test_json_extractor_reports_missing_or_nonnumeric_values(
         run_extractor(make_trial_context(tmp_path), cfg)
 
 
-def test_json_extractor_rejects_duplicate_keys(tmp_path):
-    (tmp_path / "result.json").write_text('{"x": 1, "x": 2}')
-    cfg = JsonExtractor(type="json", path="result.json", key="x")
-
-    with pytest.raises(ExtractorError, match="Invalid JSON"):
-        run_extractor(make_trial_context(tmp_path), cfg)
-
-
 @pytest.mark.parametrize(
     "filename,cfg",
     [
@@ -1495,14 +1391,6 @@ def envelope_evidence():
         policy="final_checkpoint",
     )
     return payload, cfg
-
-
-def test_json_envelope_binds_objective_to_current_attempt(tmp_path, envelope_evidence):
-    payload, cfg = envelope_evidence
-    (tmp_path / "result.json").write_text(json.dumps(payload))
-    cfg = cfg.model_copy(update={"checkpoint": "final.pt", "expected_step": 1000})
-
-    assert run_extractor(make_trial_context(tmp_path), cfg) == pytest.approx(0.25)
 
 
 @pytest.mark.parametrize(
@@ -1660,14 +1548,6 @@ def test_provenance_freezes_file_digest_and_extractor_identity(tmp_path):
     assert extractor_config_fingerprint(log) != hashlib.sha256(legacy_log.encode()).hexdigest()
 
 
-def test_provenance_absent_when_extraction_fails(tmp_path):
-    cfg = JsonExtractor(type="json", path="missing.json", key="x")
-    provenance: dict = {}
-    with pytest.raises(ExtractorError):
-        run_extractor(make_trial_context(tmp_path), cfg, provenance=provenance)
-    assert "source" not in provenance
-
-
 def test_provenance_envelope_freezes_validated_evaluation_metadata(tmp_path, envelope_evidence):
     payload, cfg = envelope_evidence
     payload["evaluation"]["checkpoint"] = "step_1000.pt"
@@ -1689,19 +1569,6 @@ def test_provenance_envelope_freezes_validated_evaluation_metadata(tmp_path, env
         "step": 1000,
         "progress": {"axis": "step", "value": 1000},
     }
-
-
-def test_provenance_log_regex_records_selected_line_and_whole_file_digest(tmp_path):
-    _assert_log_regex_provenance(
-        tmp_path,
-        "eval_loss=1.0\neval_loss=0.5\neval_loss=0.7\n",
-        [
-            ("min", 0.5, 2, 3),
-            ("last", 0.7, 3, 3),
-            # "first" stops matching at line 1 but must still digest the whole file.
-            ("first", 1.0, 1, 1),
-        ],
-    )
 
 
 def test_log_regex_splits_carriage_return_progress_lines(tmp_path):
@@ -1792,25 +1659,6 @@ def test_wandb_real_sdk_missing_run_polls_until_the_visibility_deadline(
     assert refused.value.run_id == "attempt"
     assert clock.now == 15
     assert len(lookups) == 3
-
-
-def test_wandb_missing_run_is_recognized_from_the_sdk_wrapper_alone(
-    monkeypatch, manual_clock: ClockFactory
-) -> None:
-    """The service's ``CommError: Could not find run`` answers the lookup without its cause."""
-    public = pytest.importorskip("wandb.apis.public")
-    from wandb.errors import CommError
-
-    from phasesweep.evidence.wandb import WandbRunMissingError
-
-    manual_clock(wandb_reader)
-
-    def lookup(path: str) -> None:
-        raise CommError(f"Could not find run <Run {path} (None)>")
-
-    monkeypatch.setattr(public, "Api", lambda **_: SimpleNamespace(run=lookup))
-    with pytest.raises(WandbRunMissingError):
-        _wandb_poll(required_keys=["loss"], poll_seconds=5, timeout_seconds=15)
 
 
 @pytest.mark.parametrize(

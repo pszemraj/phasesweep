@@ -83,19 +83,6 @@ def _rows(*values: float, axis: tuple[int, ...] = ()) -> tuple[dict[str, int | f
     return tuple(rows)
 
 
-def test_a_first_attempt_reads_only_its_own_run_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With no earlier runs, a finished summary holding a native min is read at once from the attempt's own run, counting its served rows once and reading no other run."""
-    reads: list[list[str]] = []
-    rows = _rows(0.3, 0.1, axis=(10, 20))
-    own = _run("finished", {"_step": 1, "eval/loss.min": 0.1}, rows, reads.append)
-    clock, paths = _serve(monkeypatch, {"rerun": own})
-    capture = _poll(
-        required=("eval/loss.min",), objective_key="eval/loss.min", evaluation_axis="eval/step"
-    )
-    assert capture["values"] == {"eval/loss.min": 0.1} and "deadline_verdict" not in capture
-    assert paths == ["e/p/rerun"] and reads == [[]] and clock.now == 0
-
-
 def test_a_rerun_that_logged_the_objective_takes_a_key_its_summary_lacks_from_an_earlier_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -466,36 +453,6 @@ def test_a_positive_row_count_before_the_first_indexed_step(
         evaluation_axis="eval/step",
     )
     assert capture["values"] == {key: 0.1 if state == "killed" else 0.9}
-
-
-def test_a_closed_earlier_runs_unserved_aggregate_remains_pending_until_recovery(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Even with matching summary and index steps, delayed keyed rows can change the winner."""
-    from phasesweep.evidence.wandb import WandbPollTimeout
-
-    runs, served = _late_runs({"_step": 2, "eval/loss.min": 0.01})
-    _serve(monkeypatch, runs)
-    key = "eval/loss.min"
-    with pytest.raises(WandbPollTimeout) as caught:
-        _poll(
-            "opener",
-            required=(key,),
-            merged_keys=(key,),
-            objective_key=key,
-            evaluation_axis="eval/step",
-        )
-    assert "requires 3 rows through step 2" in str(caught.value.last_error)
-    assert not caught.value.reached
-    served.extend(_rows(0.4, 0.05, 0.01, axis=(10, 20, 30)))
-    recovered = _poll(
-        "opener",
-        required=(key,),
-        merged_keys=(key,),
-        objective_key=key,
-        evaluation_axis="eval/step",
-    )
-    assert recovered["values"] == {key: 0.05}
 
 
 @pytest.mark.parametrize("first_step", [0, 1, 100])

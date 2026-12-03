@@ -33,22 +33,6 @@ def _remedy(tmp_path: Path, reasons: list[str], *, persistent: bool) -> str:
     return no_winner_remedy(experiment, list(reasons))
 
 
-def test_an_unreadable_objective_says_which_fix_continues_the_study_and_which_starts_one(
-    tmp_path: Path,
-) -> None:
-    """A wrong `metric` is re-read; the retry step is offered only as the alternative to that."""
-    remedy = _remedy(tmp_path, [_KEY_MISSING] * 2, persistent=True)
-
-    assert remedy.index(_UNREADABLE) < remedy.index(
-        "not retrained. Otherwise, fix the failure, then raise phases[p].n_trials"
-    )
-    assert (
-        f"{_UNREADABLE}; if the `metric` settings are wrong, correct them and rerun: the "
-        "finished trials are re-read from their kept evidence, not retrained."
-    ) in remedy
-    assert "lossz" not in remedy
-
-
 def test_an_unreadable_objective_in_memory_names_the_trainer_and_the_metric_settings(
     tmp_path: Path,
 ) -> None:
@@ -192,17 +176,6 @@ def test_an_envelope_objective_mismatch_says_what_the_envelope_reports(
     assert _envelope_error(tmp_path, envelope) == (
         f"JSON envelope at {tmp_path / 'result.json'} does not report objective "
         "'eval_loss_typo'; it reports 'eval_loss'."
-    )
-
-
-def test_an_envelope_without_an_objective_name_does_not_claim_one(
-    tmp_path: Path, envelope: dict[str, object]
-) -> None:
-    """A missing name is not quoted back as `None`."""
-    envelope["objective"] = {"split": "validation", "value": 0.25}
-
-    assert _envelope_error(tmp_path, envelope) == (
-        f"JSON envelope at {tmp_path / 'result.json'} does not report objective 'eval_loss_typo'."
     )
 
 

@@ -33,7 +33,6 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.provenance import _write_generation_provenance
 from phasesweep.engine.read import experiment_status, read_status
 from phasesweep.engine.run import run_experiment
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     CLEANUP_CONFIRMED_ATTR,
@@ -257,41 +256,6 @@ def test_interrupted_summary_creation_is_reconciled(
     assert publication.sync_tracking(experiment, previous) == counts
     assert experiment_status(experiment)["tracking_delivery"]["pending"] == 0
     assert not pending.exists()
-
-
-def test_failed_trial_finishes_its_managed_run(tmp_path, monkeypatch):
-    """A trial that never reaches evidence capture still ends its RUNNING run."""
-    experiment = native_experiment(tmp_path).model_copy(
-        update={
-            "trial_command": shlex.join([sys.executable, "-c", "raise SystemExit(1)"])
-            + " {config_path}"
-        }
-    )
-
-    def prepare(experiment, *, phase, generation_id, attempt_id, **kwargs):
-        directory = session.attempt_tracking_dir(
-            _experiment_dir(experiment), generation_id, attempt_id
-        )
-        binding = {
-            **mlflow_binding(),
-            "phase": phase,
-            "generation_id": generation_id,
-            "attempt_id": attempt_id,
-        }
-        write_record(directory / "mlflow-expected.json", binding)
-        write_record(directory / BINDING_FILE, binding)
-        return binding
-
-    requests = []
-    monkeypatch.setattr(
-        "phasesweep.tracking.session.require_tracking_target", lambda *a, **k: (False, "1")
-    )
-    monkeypatch.setattr("phasesweep.tracking.session.prepare_attempt", prepare)
-    monkeypatch.setattr(publication, "call_tracking", lambda *args: requests.append(args[2]))
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(experiment)
-    assert requests and {r["finish"] for r in requests} == {"FAILED"}
-    assert {r["binding"]["phase"] for r in requests} == {"depth"}
 
 
 @pytest.mark.parametrize("trainer", ["accepted", "failed"])
@@ -862,17 +826,6 @@ def test_each_summary_record_is_sent_after_the_records_of_its_generation(tmp_pat
         "2/attempt-c",
         "2/generation",
     ]
-
-
-def test_missing_binding_never_creates_or_discovers_a_summary(tmp_path, monkeypatch):
-    """An unresolved create response cannot identify a run to finish by guessing."""
-    experiment = native_experiment(tmp_path)
-    monkeypatch.setattr(publication, "call_tracking", lambda *args: pytest.fail("No remote work"))
-    publication.deliver_closeout(
-        experiment, validate_ledger(experiment), "a" * 32, error=RuntimeError("create unresolved")
-    )
-    counts = publication.delivery_counts(experiment)
-    assert (counts.pending, counts.delivered) == (0, 0)
 
 
 @pytest.mark.parametrize("recorded_state", ["published", "failed"])

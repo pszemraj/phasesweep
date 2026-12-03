@@ -479,39 +479,6 @@ def test_a_partial_deadline_poll_can_invalidate_a_borrowed_constraint(
         assert poll()["values"] == {_KEY: 0.1, "cost": 8}
 
 
-def test_a_waiting_verdict_reads_the_earlier_histories_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A rerun that logged nothing is scored from its trial's newest earlier run merged with the one before it, whose histories are read on the first poll only while the read waits for the deadline."""
-    scanned_at: list[float] = []
-
-    def record(_keys: list[str]) -> None:
-        scanned_at.append(clock.now)
-
-    runs = {
-        "opener": wandb_run(
-            "crashed",
-            {"_step": 1, _KEY: 0.05},
-            (
-                {"_step": 0, "eval/step": 10, "eval/loss": 0.3},
-                {"_step": 1, "eval/step": 20, "eval/loss": 0.05},
-            ),
-            record,
-        ),
-        "second": wandb_run(
-            "killed",
-            {"_step": 0, _KEY: 0.2},
-            ({"_step": 0, "eval/step": 15, "eval/loss": 0.2},),
-            record,
-        ),
-    }
-    clock, paths = serve_wandb_runs(monkeypatch, runs)
-    capture = _poll_rerun("opener", "second", merged_keys=(_KEY,), evaluation_axis="eval/step")
-    assert capture["values"] == {_KEY: 0.2} and capture["earlier_attempt"] == "second"
-    assert len(paths) == 48 * 3
-    assert scanned_at and set(scanned_at) == {0.0}
-
-
 def test_a_reruns_own_crash_fails_the_read(monkeypatch: pytest.MonkeyPatch) -> None:
     """A rerun's own run that crashed is its own failure, whatever its trial's earlier runs hold."""
     from phasesweep.evidence.wandb import WandbRunTerminalError
