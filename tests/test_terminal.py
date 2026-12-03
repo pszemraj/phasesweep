@@ -213,11 +213,10 @@ def test_wrap_keeps_a_minimum_text_width_on_a_very_narrow_terminal() -> None:
 def test_display_path_prefers_the_working_directory_then_home_then_absolute(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The shortest applicable spelling wins, in that order."""
-    work = tmp_path / "work"
+    """The working directory takes precedence even when it is inside the home directory."""
     home = tmp_path / "home"
-    work.mkdir()
-    home.mkdir()
+    work = home / "work"
+    work.mkdir(parents=True)
     monkeypatch.chdir(work)
     monkeypatch.setenv("HOME", str(home))
 
@@ -240,20 +239,6 @@ def test_command_line_quotes_each_word_and_leaves_plain_ones_bare() -> None:
     assert command_line("run", "a.yaml", "--set", "note=it's\n\\x") == (
         "phasesweep run a.yaml --set $'note=it\\'s\\n\\\\x'"
     )
-
-
-def test_display_path_checks_the_working_directory_before_home(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A working directory under home shows paths relative to itself, not as ``~/...``."""
-    home = tmp_path / "home"
-    work = home / "work"
-    work.mkdir(parents=True)
-    monkeypatch.chdir(work)
-    monkeypatch.setenv("HOME", str(home))
-
-    assert display_path(work / "a.csv") == "a.csv"
-    assert display_path(home / "b.csv") == "~/b.csv"
 
 
 @pytest.mark.parametrize(
