@@ -51,7 +51,7 @@ from phasesweep.run_report import (
 from phasesweep.runtime.console import ConsoleHandler
 from phasesweep.runtime.gpu import _HOST_LOCK_WAIT
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
-from phasesweep.runtime.terminal import REPORT_LOGGER, ReportBlock, ReportText
+from phasesweep.runtime.terminal import REPORT_LOGGER, ReportBlock, ReportText, command_line
 from phasesweep.tracking.models import MlflowSettings
 from phasesweep.tracking.session import SYNC_TRACKING_STEP, count_text
 from tests.conftest import (
@@ -858,19 +858,28 @@ def test_a_dry_run_example_command_keeps_a_multiline_argument_on_one_line(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An argument with a newline prints as one ``$'...'`` word, so the pasted command passes it."""
+    """Printed commands preserve each argument, including multiline arguments on one line."""
+    assert command_line("run", "sweep.yaml", "--dry-run") == "phasesweep run sweep.yaml --dry-run"
+    assert (
+        command_line("run", "my dir/a.yaml", "--set", "note=it's here")
+        == "phasesweep run 'my dir/a.yaml' --set 'note=it'\"'\"'s here'"
+    )
+    assert command_line("run", "a.yaml", "--set", "note=it's\n\\x") == (
+        "phasesweep run a.yaml --set $'note=it\\'s\\n\\\\x'"
+    )
+
     monkeypatch.setenv("COLUMNS", "500")
     experiment = make_experiment(
         workdir=tmp_path / "runs",
         trial_command="echo {overrides}",
-        trainer_config={"note": "first\n    two  words"},
+        trainer_config={"note": "first's\n    two  \\words"},
         gpu_policy="none",
     )
     config = write_experiment_config(tmp_path / "multiline.yaml", experiment)
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
     lines = capsys.readouterr().err.splitlines()
     command = lines[[i for i, line in enumerate(lines) if "example command" in line][0] + 1]
-    assert command.strip().startswith("echo $'--note=first\\n    two  words' --x=")
+    assert command.strip().startswith("echo $'--note=first\\'s\\n    two  \\\\words' --x=")
 
 
 def test_a_dry_run_prints_every_info_line_of_the_starter(
