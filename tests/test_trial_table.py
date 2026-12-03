@@ -228,21 +228,6 @@ def test_colour_styles_only_the_winner_row_and_leaves_the_text_otherwise_identic
     assert "\x1b" not in plain
 
 
-def test_a_phase_without_trials_says_so() -> None:
-    """An empty phase prints its heading with the note in place of a count, and no table."""
-    phase = _phase("depth", **{"model.n_layers": IntParam(type="int", low=1, high=9)})
-    tables = _tables(_table("depth", []), represented=None, published=None)
-
-    assert _render(tables, phase) == "\n".join(
-        [
-            "phasesweep_starter",
-            "no generation is published, so no winner is marked",
-            "",
-            "depth: no trials yet, eval_loss (lower is better)",
-        ]
-    )
-
-
 def test_a_recorded_refusal_and_its_fix_print_under_the_heading() -> None:
     """A recorded refusal and fix wrap under the heading, keeping command lines whole."""
     phase = _phase("search", n_trials=8, x=IntParam(type="int", low=0, high=9))
@@ -333,13 +318,23 @@ def test_a_renamed_metric_relabels_the_heading_of_the_same_study(tmp_path: Path)
 
 
 def test_unreadable_trial_data_is_reported_without_a_table() -> None:
-    """A phase whose trials could not be read says so under its heading."""
+    """An empty or unreadable trial table prints the appropriate heading without rows."""
     phase = _phase("depth", **{"model.n_layers": IntParam(type="int", low=1, high=9)})
     tables = _tables(_table("depth", [], available=False), winners={})
 
     assert _render(tables, phase).splitlines()[3:] == [
         "depth: trial data unavailable, eval_loss (lower is better)"
     ]
+
+    empty = _tables(_table("depth", []), represented=None, published=None)
+    assert _render(empty, phase) == "\n".join(
+        [
+            "phasesweep_starter",
+            "no generation is published, so no winner is marked",
+            "",
+            "depth: no trials yet, eval_loss (lower is better)",
+        ]
+    )
 
 
 def test_storage_null_names_the_last_runs_csv_when_one_exists(
