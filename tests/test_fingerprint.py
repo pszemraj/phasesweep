@@ -29,7 +29,7 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     TrialTargetRefusedError,
 )
-from phasesweep.engine.fingerprints import _phase_fingerprint
+from phasesweep.engine.fingerprints import _phase_fingerprint, _semantic_payload_digest
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import ClaimedLedger, _resolve_storage
 from phasesweep.engine.paths import (
@@ -56,6 +56,7 @@ from phasesweep.engine.state import (
     TRIAL_TARGET_ATTR,
     Winner,
     WinnerSource,
+    _recorded_identity,
 )
 from phasesweep.engine.trial import _environment_identity
 from phasesweep.errors import (
@@ -1580,13 +1581,14 @@ def test_zero_trial_preflight_failure_does_not_poison_fingerprint(
     trainer = write_trainer(tmp_path, "print('x=1.0')")
     db = tmp_path / "fp.journal"
 
-    def _exp(command: str) -> Experiment:
+    def _exp(command: str, *, high: int = 10) -> Experiment:
         return make_experiment(
             experiment="fp_poison",
             workdir=tmp_path / "runs",
             storage=f"journal:///{db}",
             trial_command=command,
             n_trials=1,
+            search_space={"x": IntParam(type="int", low=0, high=high)},
         )
 
     def _gpu_preflight_fails(*_args: object, **_kwargs: object) -> None:
@@ -1599,8 +1601,19 @@ def test_zero_trial_preflight_failure_does_not_poison_fingerprint(
 
     # Corrected trainer command = different semantic fingerprint. The empty
     # study must rebind instead of rejecting the fix.
-    winners = run_experiment(_exp(f"python {trainer} {{overrides}}"))
+    corrected = _exp(f"python {trainer} {{overrides}}", high=11)
+    winners = run_experiment(corrected)
     assert winners["p"].metric == pytest.approx(1.0)
+    stored = _recorded_identity(phase_study(corrected))
+    assert stored is not None
+    assert stored["fingerprint"] == _phase_fingerprint(corrected, corrected.phases[0], {})
+    assert _semantic_payload_digest(stored["payload"]) == stored["fingerprint"]
+    assert stored["search_spaces"] == [
+        {
+            "search_space": {"x": {"type": "int", "low": 0, "high": 11, "log": False, "step": 1}},
+            "first_position": 0,
+        }
+    ]
 
 
 @pytest.mark.integration

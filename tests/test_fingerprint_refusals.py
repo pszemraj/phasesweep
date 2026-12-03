@@ -22,12 +22,11 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.fingerprints import (
     _phase_fingerprint,
     _render_changed_values,
-    _semantic_payload_digest,
     _stamp_identity,
     _verify_fingerprint,
 )
 from phasesweep.engine.paths import _artifact_root_binding_path, _experiment_dir
-from phasesweep.engine.state import Winner, _recorded_identity
+from phasesweep.engine.state import Winner
 from phasesweep.errors import (
     FRESH_STUDY,
     NEW_STUDY_STEP,
@@ -164,26 +163,6 @@ def test_refusal_names_the_trainer_cwd_when_the_same_config_runs_from_another_di
     # Running from the original directory keeps the study, so a new name is not offered.
     assert "new `experiment` name" not in message
     assert caught.value.action is OperatorAction.FIX_CONFIG
-
-
-def test_rebinding_an_empty_study_replaces_the_stored_payload() -> None:
-    """A study with no trials rebinds to the new config, payload and fingerprint together."""
-    narrow = make_experiment(search_space={"x": IntParam(type="int", low=0, high=10)})
-    wide = make_experiment(search_space={"x": IntParam(type="int", low=0, high=11)})
-    study = _stamped_study(narrow, populated=False)
-
-    fingerprint = _verify_fingerprint(study, wide, wide.phases[0], {})
-
-    stored = _recorded_identity(study)
-    assert stored is not None
-    assert stored["fingerprint"] == fingerprint
-    assert _semantic_payload_digest(stored["payload"]) == fingerprint
-    assert stored["search_spaces"] == [
-        {
-            "search_space": {"x": {"type": "int", "low": 0, "high": 11, "log": False, "step": 1}},
-            "first_position": 0,
-        }
-    ]
 
 
 def test_refusal_lists_ten_changed_keys_then_counts_the_rest() -> None:
