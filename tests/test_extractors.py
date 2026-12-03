@@ -1542,29 +1542,6 @@ def test_provenance_freezes_file_digest_and_extractor_identity(tmp_path):
     assert extractor_config_fingerprint(log) != hashlib.sha256(legacy_log.encode()).hexdigest()
 
 
-def test_provenance_envelope_freezes_validated_evaluation_metadata(tmp_path, envelope_evidence):
-    payload, cfg = envelope_evidence
-    payload["evaluation"]["checkpoint"] = "step_1000.pt"
-    raw = json.dumps(payload).encode("utf-8")
-    (tmp_path / "result.json").write_bytes(raw)
-
-    provenance: dict = {}
-    run_extractor(make_trial_context(tmp_path), cfg, provenance=provenance)
-
-    source = provenance["source"]
-    assert source["sha256"] == hashlib.sha256(raw).hexdigest()
-    # The checkpoint and step are the envelope's own validated values even
-    # when the config did not pin them; the default axis is that step.
-    assert source["evaluation"] == {
-        "objective_name": "val_loss",
-        "split": "validation",
-        "policy": "final_checkpoint",
-        "checkpoint": "step_1000.pt",
-        "step": 1000,
-        "progress": {"axis": "step", "value": 1000},
-    }
-
-
 def test_log_regex_splits_carriage_return_progress_lines(tmp_path):
     """Lone carriage returns are line boundaries, matching a text-mode
     universal-newline reader — tqdm-style progress logs separate updates with

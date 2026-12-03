@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from decimal import Decimal
 from pathlib import Path
@@ -13,6 +14,7 @@ from phasesweep import report_objective
 from phasesweep.cli import cli as cli_main
 from phasesweep.evidence.evaluation import ExtractorError, run_extractor
 from phasesweep.evidence.models import JsonEnvelopeExtractor
+from phasesweep.runtime.json import JsonObject
 from tests.conftest import invoke_cli, make_trial_context
 
 
@@ -109,23 +111,34 @@ def test_report_objective_progress_is_what_a_declared_evaluation_axis_reads(
         "tokens": 2_000_000
     }
 
-    def recorded_position(axis: str) -> object:
-        extractor = JsonEnvelopeExtractor(
-            type="json_envelope",
-            path="reports/objective.json",
-            objective_name="loss",
-            split="validation",
-            policy="final_checkpoint",
-            evaluation_axis=axis,
-        )
-        provenance: dict = {}
-        run_extractor(make_trial_context(tmp_path), extractor, provenance=provenance)
-        return provenance["source"]["evaluation"]["progress"]
+    extractor = JsonEnvelopeExtractor(
+        type="json_envelope",
+        path="reports/objective.json",
+        objective_name="loss",
+        split="validation",
+        policy="final_checkpoint",
+    )
 
-    assert recorded_position("tokens") == {"axis": "tokens", "value": 2_000_000}
-    assert recorded_position("step") == {"axis": "step", "value": 40}
+    context = make_trial_context(tmp_path)
+    for axis, value in ((None, 40), ("step", 40), ("tokens", 2_000_000)):
+        cfg = extractor if axis is None else extractor.model_copy(update={"evaluation_axis": axis})
+        provenance: JsonObject = {}
+        run_extractor(context, cfg, provenance=provenance)
+        source = provenance["source"]
+        assert isinstance(source, dict)
+        assert source["sha256"] == hashlib.sha256(reporting_environment.read_bytes()).hexdigest()
+        assert source["evaluation"] == {
+            "objective_name": "loss",
+            "split": "validation",
+            "policy": "final_checkpoint",
+            "checkpoint": "checkpoint-40",
+            "step": 40,
+            "progress": {"axis": axis or "step", "value": value},
+        }
+
+    missing_axis = extractor.model_copy(update={"evaluation_axis": "samples"})
     with pytest.raises(ExtractorError, match="no finite non-negative 'samples' position"):
-        recorded_position("samples")
+        run_extractor(context, missing_axis)
 
 
 def test_report_objective_writes_numpy_scalars_as_json_numbers(
