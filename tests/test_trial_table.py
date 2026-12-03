@@ -677,79 +677,54 @@ def _winner_tables(trial_dir: str | None, *, winner: bool = True) -> tuple[Trial
     return _tables(_table("depth", rows), winners={"depth": (GENERATION, True)}), phase
 
 
+@pytest.mark.parametrize(
+    ("directory", "winner", "width", "expected"),
+    [
+        (SHORT_DIR, True, 80, [f"  winner trial 1 directory: {SHORT_DIR}"]),
+        (
+            "/data/sweeps/depth/trial_00001",
+            True,
+            80,
+            ["  winner trial 1 directory: /data/sweeps/depth/trial_00001"],
+        ),
+        (ATTEMPT_DIR, True, 80, ["  winner trial 1 directory:", f"    {ATTEMPT_DIR}"]),
+        (ATTEMPT_DIR, True, 60, ["  winner trial 1 directory:", f"    {ATTEMPT_DIR}"]),
+        (SHORT_DIR, False, 80, []),
+        (None, True, 80, []),
+    ],
+    ids=["relative", "absolute", "long-80", "long-60", "unmarked", "unrecorded"],
+)
 def test_the_winning_trials_directory_prints_under_its_table(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    directory: str | None,
+    winner: bool,
+    width: int,
+    expected: list[str],
 ) -> None:
-    """A directory that fits shares a line with its label, relative to the working directory."""
+    """Only a winner's recorded directory prints, whole and dimmed when color is enabled."""
     monkeypatch.chdir(tmp_path)
-    tables, phase = _winner_tables(str(tmp_path / SHORT_DIR))
-
-    assert _render(tables, phase).splitlines()[3:] == [
-        "depth: 2 of 2 trials, eval_loss (lower is better)",
-        "          trial  eval_loss  x  state     time",
-        "              0        0.5  2  COMPLETE  0.5s",
-        "  winner      1        0.3  4  COMPLETE  0.5s",
-        f"  winner trial 1 directory: {SHORT_DIR}",
-    ]
-
-
-@pytest.mark.parametrize("width", [80, 60])
-def test_a_directory_too_wide_for_its_line_prints_whole_on_a_line_of_its_own(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int
-) -> None:
-    """A real attempt directory is wider than the terminal, so its label stands alone above it."""
-    monkeypatch.chdir(tmp_path)
-    tables, phase = _winner_tables(str(tmp_path / ATTEMPT_DIR))
-
-    lines = _render(tables, phase, width=width).splitlines()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    tables, phase = _winner_tables(str(tmp_path / directory) if directory else None, winner=winner)
+    rendered = _render(tables, phase, width=width)
+    lines = rendered.splitlines()
+    marker = "  winner" if winner else "        "
 
     assert lines[3:] == [
         "depth: 2 of 2 trials, eval_loss (lower is better)",
         "          trial  eval_loss  x  state     time",
         "              0        0.5  2  COMPLETE  0.5s",
-        "  winner      1        0.3  4  COMPLETE  0.5s",
-        "  winner trial 1 directory:",
-        f"    {ATTEMPT_DIR}",
+        f"{marker}      1        0.3  4  COMPLETE  0.5s",
+        *expected,
     ]
-    assert len(lines[-1]) > width
-
-
-def test_a_directory_outside_the_working_directory_prints_absolute(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A path under neither the working directory nor home keeps its full spelling."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    tables, phase = _winner_tables("/data/sweeps/depth/trial_00001")
-
-    assert _render(tables, phase).splitlines()[-1] == (
-        "  winner trial 1 directory: /data/sweeps/depth/trial_00001"
-    )
-
-
-def test_a_phase_without_a_winner_or_a_recorded_directory_prints_no_directory_line(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """No winner mark means no line, and a winner that recorded no directory gets none either."""
-    monkeypatch.chdir(tmp_path)
-    unmarked, phase = _winner_tables(SHORT_DIR, winner=False)
-    unrecorded, _ = _winner_tables(None)
-
-    assert "directory" not in _render(unmarked, phase)
-    assert "directory" not in _render(unrecorded, phase)
-
-
-def test_the_directory_is_dim_on_a_terminal_and_nothing_else_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Colour wraps only the path of the directory line."""
-    monkeypatch.chdir(tmp_path)
-    tables, phase = _winner_tables(str(tmp_path / SHORT_DIR))
-
-    styled = _render(tables, phase, color=True)
-
-    assert ANSI.sub("", styled) == _render(tables, phase)
-    assert styled.splitlines()[-1] == f"  winner trial 1 directory: \x1b[2m{SHORT_DIR}\x1b[0m"
+    if not expected:
+        assert "directory" not in rendered
+    if directory == ATTEMPT_DIR:
+        assert len(lines[-1]) > width
+    if directory == SHORT_DIR and winner:
+        styled = _render(tables, phase, width=width, color=True)
+        assert ANSI.sub("", styled) == rendered
+        assert styled.splitlines()[-1] == f"  winner trial 1 directory: \x1b[2m{SHORT_DIR}\x1b[0m"
 
 
 @pytest.mark.parametrize("width", [80, 60])
