@@ -62,7 +62,6 @@ from phasesweep.tracking.session import (
     resolve_pending_creations,
     send_pending_text,
     summary_binding_path,
-    target_recorded,
     tracking_root,
     write_record,
 )
@@ -1186,9 +1185,17 @@ def _deliver_outstanding(
 
     assert experiment.mlflow is not None
     source = experiment.mlflow.evidence_identity()
-    if not target_recorded(experiment) or any(
-        _read_delivery(path).source != source for path in _records(experiment, scope, skip=skip)
-    ):
+    used: Mapping[str, object] | None = recorded_target(experiment)
+    if used is None or used == source:
+        used = next(
+            (
+                saved
+                for path in _records(experiment, scope, skip=skip)
+                if (saved := _read_delivery(path).source) != source
+            ),
+            None,
+        )
+    if used is not None and used != source:
         if delivery_counts(experiment, scope, live=skip).pending or any(
             binding["run_mode"] == "managed"
             for generation_id in _delivery_generations(experiment, scope, skip)
@@ -1196,14 +1203,6 @@ def _deliver_outstanding(
         ):
             from phasesweep.engine.fingerprints import format_changed_keys
 
-            used: Mapping[str, object] | None = recorded_target(experiment)
-            if used is None or used == source:
-                # The tree's target matches, so a saved record names the other one.
-                used = next(
-                    saved
-                    for path in _records(experiment, scope, skip=skip)
-                    if (saved := _read_delivery(path).source) != source
-                )
             changes = [
                 (key, used.get(key), value)
                 for key, value in source.items()
