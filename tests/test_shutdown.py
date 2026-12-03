@@ -973,42 +973,33 @@ def test_the_handler_counts_registered_trainers_as_trials_and_names_workers(
     assert stopped == [registered]
 
 
-def test_the_longest_interrupt_line_wraps_within_an_80_column_terminal(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Three trials and a worker request under SIGTERM print on lines of at most 80 columns."""
-    monkeypatch.setenv("COLUMNS", "80")
-    text = _interrupt_text(signal.SIGTERM, ["trial"] * 3 + ["MLflow request"])
-    record = logging.LogRecord(
-        REPORT_LOGGER, logging.INFO, __file__, 0, ReportText(text), None, None
-    )
-
-    ConsoleHandler().emit(record)
-
-    lines = capsys.readouterr().err.splitlines()
-    assert " ".join(line.strip() for line in lines).endswith(text)
-    assert len(lines) > 1
-    assert max(len(line) for line in lines) <= 80
-
-
 @pytest.mark.parametrize(
-    "running", [["trial"] * 3, ["MLflow request"]], ids=["three-trials", "one-request"]
+    ("running", "wraps"),
+    [
+        (["trial"] * 3 + ["MLflow request"], True),
+        (["trial"] * 3, False),
+        (["MLflow request"], False),
+    ],
+    ids=["combined", "three-trials", "one-request"],
 )
-def test_the_usual_interrupt_lines_stay_on_one_line_of_an_80_column_terminal(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], running: list[str]
+def test_interrupt_lines_fit_an_80_column_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    running: list[str],
+    wraps: bool,
 ) -> None:
-    """Trainers alone, or one tracker request alone, print unbroken behind the time prefix, even for SIGTERM's longer name."""
+    """Interrupt lines wrap when necessary and preserve their text."""
     monkeypatch.setenv("COLUMNS", "80")
     text = _interrupt_text(signal.SIGTERM, running)
     record = logging.LogRecord(
         REPORT_LOGGER, logging.INFO, __file__, 0, ReportText(text), None, None
     )
-
     ConsoleHandler().emit(record)
-
-    [line] = capsys.readouterr().err.splitlines()
-    assert line.endswith(text)
-    assert len(line) <= 80
+    lines = capsys.readouterr().err.splitlines()
+    rendered = " ".join(line.strip() for line in lines) if wraps else lines[0]
+    assert rendered.endswith(text)
+    assert (len(lines) > 1) is wraps
+    assert max(len(line) for line in lines) <= 80
 
 
 def test_a_shutdown_prints_one_report_line_and_logs_the_confirmed_cleanup_quietly(
