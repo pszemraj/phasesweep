@@ -222,28 +222,6 @@ def _fake_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
     return clock
 
 
-def test_await_run_reports_failed_trial_progress_at_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, registry, _store = _app_with_run(tmp_path)
-    experiment = registry.get("srv").experiment
-    clock = {"now": 0.0}
-
-    async def sleep_then_fail_trial(seconds: float) -> None:
-        clock["now"] += seconds
-        study = new_phase_study(experiment, experiment.phases[0].name)
-        study.tell(study.ask(), state=optuna.trial.TrialState.FAIL)
-
-    monkeypatch.setattr("phasesweep.mcp.tools.time.monotonic", lambda: clock["now"])
-    monkeypatch.setattr("phasesweep.mcp.tools.asyncio.sleep", sleep_then_fail_trial)
-
-    result = asyncio.run(app.await_run("r1", timeout_seconds=AWAIT_MIN_TIMEOUT_SECONDS))
-
-    assert result["reason"] == "timeout"
-    assert result["changed"] is True
-    assert result["phases"][0]["trials"]["FAIL"] == 1
-
-
 @pytest.mark.parametrize(
     ("requested_timeout", "effective_timeout"),
     [
@@ -323,60 +301,53 @@ def test_await_run_read_timeout_policy(
     assert elapsed == pytest.approx(expected_elapsed)
 
 
+@pytest.mark.parametrize("event", ["winner", "failed-trial", "failed-run"])
 def test_await_run_returns_when_phase_gains_winner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str
 ) -> None:
-    app, registry, _store = _app_with_run(tmp_path)
+    """Await reports winner, terminal failure, and failed-trial progress during one wait."""
+    app, registry, store = _app_with_run(tmp_path)
     experiment = registry.get("srv").experiment
     clock = {"now": 0.0}
 
-    async def sleep_then_write_winner(seconds: float) -> None:
+    async def sleep_then_update(seconds: float) -> None:
         clock["now"] += seconds
-        mark_current_format(experiment)
-        winner = _generation_winner_path(experiment, "r1", experiment.phases[0].name)
-        winner.parent.mkdir(parents=True, exist_ok=True)
-        winner.write_text("{}\n")
+        if event == "winner":
+            mark_current_format(experiment)
+            winner = _generation_winner_path(experiment, "r1", experiment.phases[0].name)
+            winner.parent.mkdir(parents=True, exist_ok=True)
+            winner.write_text("{}\n")
+        elif event == "failed-trial":
+            study = new_phase_study(experiment, experiment.phases[0].name)
+            study.tell(study.ask(), state=optuna.trial.TrialState.FAIL)
+        else:
+            write_run_status(
+                store,
+                "r1",
+                returncode=1,
+                error_class="RuntimeError",
+                cleanup_confirmed=True,
+                result_snapshot=capture_result_snapshot(experiment),
+            )
 
     monkeypatch.setattr("phasesweep.mcp.tools.time.monotonic", lambda: clock["now"])
-    monkeypatch.setattr("phasesweep.mcp.tools.asyncio.sleep", sleep_then_write_winner)
+    monkeypatch.setattr("phasesweep.mcp.tools.asyncio.sleep", sleep_then_update)
 
-    result = asyncio.run(app.await_run("r1", timeout_seconds=AWAIT_MAX_TIMEOUT_SECONDS))
-    assert result["reason"] == "phase_completed"
+    timeout = AWAIT_MIN_TIMEOUT_SECONDS if event == "failed-trial" else AWAIT_MAX_TIMEOUT_SECONDS
+    result = asyncio.run(app.await_run("r1", timeout_seconds=timeout))
     assert result["changed"] is True
-    assert result["run"]["state"] == "running"
-    assert result["phases"][0]["winner_present"] is True
-    # The winner appeared after one recheck pause, well before the timeout.
-    assert clock["now"] == pytest.approx(AWAIT_RECHECK_SECONDS)
-
-
-def test_await_run_returns_when_run_fails_mid_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, registry, store = _app_with_run(tmp_path)
-    clock = {"now": 0.0}
-
-    async def sleep_then_fail(seconds: float) -> None:
-        clock["now"] += seconds
-        write_run_status(
-            store,
-            "r1",
-            returncode=1,
-            error_class="RuntimeError",
-            cleanup_confirmed=True,
-            result_snapshot=capture_result_snapshot(
-                registry.get("srv").experiment,
-            ),
-        )
-
-    monkeypatch.setattr("phasesweep.mcp.tools.time.monotonic", lambda: clock["now"])
-    monkeypatch.setattr("phasesweep.mcp.tools.asyncio.sleep", sleep_then_fail)
-
-    result = asyncio.run(app.await_run("r1", timeout_seconds=AWAIT_MAX_TIMEOUT_SECONDS))
-
-    assert result["reason"] == "terminal"
-    assert result["changed"] is True
-    assert result["run"]["state"] == "failed"
-    assert clock["now"] == pytest.approx(AWAIT_RECHECK_SECONDS)
+    if event == "failed-trial":
+        assert result["reason"] == "timeout"
+        assert result["phases"][0]["trials"]["FAIL"] == 1
+    elif event == "failed-run":
+        assert result["reason"] == "terminal"
+        assert result["run"]["state"] == "failed"
+    else:
+        assert result["reason"] == "phase_completed"
+        assert result["run"]["state"] == "running"
+        assert result["phases"][0]["winner_present"] is True
+    if event != "failed-trial":
+        assert clock["now"] == pytest.approx(AWAIT_RECHECK_SECONDS)
 
 
 def test_await_run_storage_read_does_not_block_event_loop(
