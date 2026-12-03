@@ -642,6 +642,8 @@ def test_launch_passes_config_snapshot_to_runner(
     assert handle.config_sha256 == registry.get("srv").config_sha256
     assert handle.allow_cancel is True
     assert handle.visible_params_at_launch == ["lr"]
+    assert handle.boot_id == read_boot_id()
+    assert handle.pid_namespace == read_pid_namespace()
 
 
 def test_launch_retries_run_id_collision_without_touching_existing_run(
@@ -1290,21 +1292,6 @@ def test_spawned_runner_cannot_execute_project_local_code(
     assert sorted(path.name for path in markers.iterdir()) == []
     # Neither the resolved module nor any sys.path entry comes from the project.
     assert str(project) not in resolved.read_text()
-
-
-def test_launch_records_the_spawned_process_identity(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config, app, _registry, store = side_effect_app(tmp_path)
-    patch_popen_capture(monkeypatch)
-
-    run_id = app.launch("srv")["run_id"]
-
-    handle = store.get(run_id)
-    assert handle is not None
-    assert handle.boot_id == read_boot_id()
-    assert handle.pid_namespace == read_pid_namespace()
 
 
 def test_runner_that_exits_before_its_receipt_names_its_exit_code(
