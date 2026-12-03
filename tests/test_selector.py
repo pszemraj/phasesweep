@@ -388,21 +388,11 @@ def test_a_timed_out_phase_is_told_to_raise_its_timeout_and_continue(tmp_path: P
         "failure, then raise phases[p].n_trials above 2"
     ) in remedy
     assert "new `name`" not in remedy
-
-
-@pytest.mark.parametrize(
-    "reason",
-    [
+    for reason in (
         "phase/run wallclock deadline exceeded",
         f"non-zero exit code 1; stderr: {TIMEOUT_REASON_PREFIX}5.0s",
-    ],
-    ids=["deadline", "quoted-stderr"],
-)
-def test_other_failures_are_not_read_as_a_per_trial_timeout(tmp_path: Path, reason: str) -> None:
-    """Only the supervisor's per-trial wording counts; a deadline or a quoted stderr line does not."""
-    phase = _sampled_phase(Sampler(type="random", seed=0))
-
-    assert "timed out" not in _crashed_remedy(tmp_path, phase, [reason, reason])
+    ):
+        assert "timed out" not in _crashed_remedy(tmp_path, phase, [reason, reason])
 
 
 @pytest.mark.parametrize(
