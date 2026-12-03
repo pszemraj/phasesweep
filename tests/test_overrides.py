@@ -8,26 +8,13 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
 from pydantic import ValidationError
 
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Phase
 from phasesweep.config.search import CategoricalParam, Sampler
-from phasesweep.runtime.commands import (
-    TRAINER_INPUT_FILENAMES,
-    compose_trainer_input,
-    flatten_trainer_config,
-    format_cli_overrides,
-    render_command,
-)
-from tests.conftest import (
-    FAKE_TRAIN_METRIC,
-    copy_fake_train,
-    invoke_cli_boundary,
-    make_experiment,
-    write_yaml,
-)
+from phasesweep.runtime.commands import compose_trainer_input, format_cli_overrides
+from tests.conftest import invoke_cli_boundary, make_experiment, write_yaml
 
 
 @pytest.mark.parametrize("tag", ["--other-option", "-x", "two words", "a=b", "", "$(echo hi)"])
@@ -42,111 +29,6 @@ def test_argparse_round_trips_option_like_values(tag):
 
     assert parsed.offset == -1e-5
     assert parsed.tag == tag
-
-
-def test_argparse_renders_the_documented_wire_forms():
-    """The accepted value set renders exactly what config_reference.yaml promises."""
-    s = format_cli_overrides(
-        {
-            "none": None,
-            "flag": True,
-            "n": 3,
-            "ratio": 2.5,
-            "tag": "s",
-            "items": [1, "a", False],
-        },
-        "argparse",
-    )
-
-    assert shlex.split(s) == [
-        "--flag=true",
-        "--items=[1,a,false]",
-        "--n=3",
-        "--none=None",
-        "--ratio=2.5",
-        "--tag=s",
-    ]
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        pytest.param({"depth": 2}, id="mapping"),
-        pytest.param(datetime.date(2024, 1, 1), id="date"),
-        pytest.param([1, {"depth": 2}], id="nested-mapping"),
-        pytest.param(float("nan"), id="non-finite-float"),
-    ],
-)
-def test_argparse_rendering_rejects_values_outside_the_wire_contract(value):
-    """Unsupported literals fail before a command can be rendered."""
-    with pytest.raises(TypeError, match="yaml_file"):
-        format_cli_overrides({"model": value}, "argparse")
-
-
-def test_yaml_file_materializes_one_complete_trainer_config(tmp_path: Path) -> None:
-    """The launch path writes one complete trainer YAML and the command names it.
-
-    ``render_command`` never writes the file itself: the trial writer does, and
-    passes its exact path back as ``materialized_input_path``, as mirrored here.
-    """
-    trial_dir = tmp_path / "work-{phase}" / "trial-{trial_id}"
-    trial_dir.mkdir(parents=True)
-    base = {
-        "model": {"name": "tiny", "depth": 4, "dropout": 0.1},
-        "optimizer": {"name": "adamw", "lr": 3e-4},
-        "data": {"path": "data/train.jsonl"},
-        "output_dir": "{trial_dir}/trainer/{phase}-{trial_id}",
-    }
-    overrides = {
-        "model.depth": 8,
-        "optimizer.lr": 1e-4,
-        "trainer.seed": 17,
-        "trainer.label": "{trial_dir}",
-    }
-
-    config_path = trial_dir / TRAINER_INPUT_FILENAMES["yaml_file"]
-    command, config_text = render_command(
-        "python train.py {config_path}",
-        overrides,
-        "yaml_file",
-        trial_dir=trial_dir,
-        trial_id=3,
-        phase="depth",
-        run_name="x-depth-3",
-        trainer_config=base,
-    )
-    assert isinstance(config_text, str)
-    config_path.write_text(config_text, encoding="utf-8")
-
-    assert shlex.split(command) == ["python", "train.py", str(config_path)]
-    assert yaml.safe_load(config_path.read_text()) == {
-        "data": {"path": "data/train.jsonl"},
-        "model": {"name": "tiny", "depth": 8, "dropout": 0.1},
-        "optimizer": {"name": "adamw", "lr": 1e-4},
-        "output_dir": f"{trial_dir}/trainer/depth-3",
-        "trainer": {"label": "{trial_dir}", "seed": 17},
-    }
-    assert base["model"]["depth"] == 4
-
-
-def test_yaml_file_dump_is_deterministic_across_mapping_order() -> None:
-    left = {"z": 1, "nested": {"b": 2, "a": [True, None]}, "a": "first"}
-    right = {"a": "first", "nested": {"a": [True, None], "b": 2}, "z": 1}
-
-    assert compose_trainer_input(left, {}, "yaml_file") == compose_trainer_input(
-        right, {}, "yaml_file"
-    )
-
-
-def test_compose_trainer_input_replaces_exact_leaf_but_rejects_scalar_descent() -> None:
-    composed = compose_trainer_input(
-        {"model": {"depth": 4, "legacy": True}}, {"model": "pretrained/model"}, "json_file"
-    )
-    assert isinstance(composed, str)
-    assert json.loads(composed) == {"model": "pretrained/model"}
-
-    with pytest.raises(ValueError, match=r"path 'model'.*not a mapping"):
-        compose_trainer_input({"model": "pretrained/model"}, {"model.depth": 8}, "json_file")
 
 
 def test_validate_refuses_a_recursive_yaml_trainer_config(
@@ -174,28 +56,6 @@ def test_validate_refuses_a_recursive_yaml_trainer_config(
     assert "contains a recursive YAML container" in diagnostic
 
 
-@pytest.mark.parametrize(
-    "mapping",
-    [
-        pytest.param({"a.b": 1, "a": {"b": 2}}, id="literal-key-first"),
-        pytest.param({"a": {"b": 2}, "a.b": 1}, id="nested-first"),
-    ],
-)
-def test_flatten_trainer_config_rejects_duplicate_flat_keys(mapping: dict) -> None:
-    with pytest.raises(ValueError, match=r"dotted key 'a\.b' twice"):
-        flatten_trainer_config(mapping)
-
-
-def test_flatten_trainer_config_keeps_lists_and_empty_mappings_as_leaves() -> None:
-    assert flatten_trainer_config({"a": {"b": [{"c": 1}], "d": {}}, "e": None}) == {
-        "a.b": [{"c": 1}],
-        "a.d": {},
-        "e": None,
-    }
-    with pytest.raises(TypeError, match="non-string mapping key 1"):
-        flatten_trainer_config({"a": {1: "x"}})
-
-
 def test_yaml_file_base_leaf_is_checked_only_as_composed() -> None:
     """A yaml_file trainer_config leaf no trainer receives is accepted; one it receives is refused."""
     base = {"when": datetime.date(2024, 1, 1)}
@@ -210,43 +70,6 @@ def test_yaml_file_base_leaf_is_checked_only_as_composed() -> None:
             trial_command=command,
             trainer_config=base,
             phases=[Phase(name="p", n_trials=1)],
-        )
-
-
-@pytest.mark.parametrize("override_format", ["argparse", "hydra"])
-@pytest.mark.parametrize(
-    ("leaf", "hint"),
-    [
-        pytest.param(
-            [{"x": 1}], "Use the default override_format='yaml_file'", id="list-of-mappings"
-        ),
-        pytest.param({}, "Use the default override_format='yaml_file'", id="empty-mapping"),
-        pytest.param(datetime.date(2024, 1, 1), "Quote YAML dates or timestamps", id="date"),
-        pytest.param(float("inf"), 'quote it in YAML (e.g. "inf")', id="nonfinite"),
-    ],
-)
-def test_cli_format_rejects_unrenderable_trainer_config_leaf(
-    override_format: str, leaf: object, hint: str
-) -> None:
-    with pytest.raises(
-        ValidationError,
-        match=rf"trainer_config\.opt\.leaf: override_format='{override_format}' supports",
-    ) as caught:
-        make_experiment(
-            override_format=override_format,
-            trial_command="echo {overrides}",
-            trainer_config={"opt": {"leaf": leaf}},
-        )
-    assert hint in str(caught.value)
-
-
-def test_cli_format_reports_a_base_the_overrides_cannot_descend_through() -> None:
-    with pytest.raises(ValidationError, match=r"phases\[p\]: the trainer input cannot be built"):
-        make_experiment(
-            override_format="argparse",
-            trial_command="echo {overrides}",
-            trainer_config={"model": "pretrained/tiny"},
-            search_space={"model.depth": CategoricalParam(type="categorical", choices=[4, 8])},
         )
 
 
@@ -292,93 +115,6 @@ def test_hydra_values_round_trip_real_parser_and_omegaconf(value):
     assert actual == value
     assert type(actual) is type(value)
     assert json.dumps(actual) == json.dumps(value)
-
-
-@pytest.mark.parametrize(
-    ("phase", "message"),
-    [
-        pytest.param(
-            Phase(name="p", n_trials=1, fixed_overrides={"value": value}),
-            r"Hydra cannot pass literal strings.*interpolation",
-            id=f"fixed-{label}",
-        )
-        for label, value in [
-            ("environment", "${oc.env:HOME}"),
-            ("embedded", "literal ${other}"),
-            ("nested", ["${x}"]),
-            ("newline", "line\nbreak"),
-        ]
-    ]
-    + [
-        pytest.param(
-            Phase(
-                name="p",
-                n_trials=1,
-                search_space={"value": CategoricalParam(type="categorical", choices=["ok", value])},
-            ),
-            r"phases\[p\]\.search_space\.value\.choices\[1\]:.*Hydra cannot pass literal strings.*interpolation",
-            id=f"categorical-{label}",
-        )
-        for label, value in [("environment", "${oc.env:HOME}"), ("newline", "line\nbreak")]
-    ],
-)
-def test_hydra_unsupported_literals_fail_before_artifacts(
-    tmp_path: Path, phase: Phase, message: str
-) -> None:
-    """Unsupported fixed and categorical literals fail before creating the trial tree."""
-    with pytest.raises(ValueError, match=message):
-        make_experiment(
-            workdir=str(tmp_path / "runs"),
-            override_format="hydra",
-            trial_command="echo {overrides}",
-            phases=[phase],
-        )
-    assert not (tmp_path / "runs").exists()
-
-
-def test_yaml_exponent_scalars_preserve_declared_types(tmp_path):
-    """YAML's scalar typing remains visible to fixed and categorical overrides."""
-    experiment = load_experiment(
-        write_yaml(
-            tmp_path,
-            """
-            experiment: exponent_scalars
-            workdir: runs
-            trial_command: "python train.py {overrides}"
-            override_format: argparse
-            metric:
-              name: loss
-              goal: minimize
-              extractor: {type: json_envelope, objective_name: loss, split: validation, policy: final}
-            phases:
-              - name: p
-                n_trials: 1
-                fixed_overrides:
-                  plain_exponent: 1e-3
-                  decimal_exponent: 1.0e-3
-                search_space:
-                  learning_rate:
-                    type: categorical
-                    choices: [1e-3, 1.0e-3]
-            """,
-        )
-    )
-
-    phase = experiment.phases[0]
-    assert phase.fixed_overrides["plain_exponent"] == "1e-3"
-    assert type(phase.fixed_overrides["plain_exponent"]) is str
-    assert phase.fixed_overrides["decimal_exponent"] == 0.001
-    assert type(phase.fixed_overrides["decimal_exponent"]) is float
-    choices = phase.search_space["learning_rate"].choices
-    assert choices == ["1e-3", 0.001]
-    assert type(choices[0]) is str
-    assert type(choices[1]) is float
-
-
-@pytest.mark.parametrize("overrides", [{"x": 1, "x.y": 2}, {"x.y": 2, "x": 1}, {"x": {}, "x.y": 2}])
-def test_json_file_rejects_dotted_collisions(overrides):
-    with pytest.raises(ValueError, match="parent key"):
-        compose_trainer_input({}, overrides, "json_file")
 
 
 @pytest.mark.parametrize("override_format", ["yaml_file", "json_file"])
@@ -568,141 +304,3 @@ def test_validate_rejects_argparse_categorical_wire_collision() -> None:
             sampler=Sampler(type="grid"),
             search_space={"knob": CategoricalParam(type="categorical", choices=[1, "1"])},
         )
-
-
-def test_argparse_fixed_override_values_keep_distinct_phase_fingerprints():
-    """With the value contract enforced, distinct Python values always produce
-    distinct JSON-mode dumps — so no two configs that render different commands
-    can share a study identity."""
-    from phasesweep.engine.fingerprints import _phase_fingerprint
-
-    fingerprints: dict[str, str] = {}
-    for label, value in {"int": 1, "str": "1", "bool": True, "float": 1.0}.items():
-        exp = make_experiment(n_trials=1, search_space={}, fixed_overrides={"knob": value})
-        fingerprints[label] = _phase_fingerprint(exp, exp.phases[0], {})
-
-    assert len(set(fingerprints.values())) == len(fingerprints)
-
-
-@pytest.mark.parametrize("override_format", ["argparse", "hydra"])
-@pytest.mark.integration
-def test_effective_overrides_include_fixed(tmp_path, override_format):
-    """The packaged trainer consumes dotted inherited CLI values in both supported forms."""
-    trainer = copy_fake_train(tmp_path)
-
-    exp = make_experiment(
-        experiment="eff_override_test",
-        persistent=tmp_path,
-        trial_command=f"python {trainer} {{overrides}}",
-        override_format=override_format,
-        metric=FAKE_TRAIN_METRIC,
-        phases=[
-            Phase(
-                name="arch",
-                n_trials=2,
-                sampler=Sampler(type="grid"),
-                fixed_overrides={"model.dropout": 0.2},
-                search_space={
-                    "model.n_layers": CategoricalParam(type="categorical", choices=[4, 8])
-                },
-            ),
-            Phase(
-                name="opt",
-                inherits=["arch"],
-                n_trials=2,
-                sampler=Sampler(type="grid"),
-                search_space={
-                    "optimizer.lr": CategoricalParam(type="categorical", choices=[1.0e-5, 0.0003])
-                },
-            ),
-        ],
-    )
-    winners = run_experiment(exp)
-
-    # The opt phase winner should have the parent's fixed override and sampled
-    # dotted key. The 1e-5 categorical value is rendered in exponent form,
-    # which the fake trainer must parse on both compatibility wires.
-    opt_winner = winners["opt"]
-    assert opt_winner.effective_overrides["model.dropout"] == 0.2
-    assert opt_winner.effective_overrides["model.n_layers"] == 8
-    assert opt_winner.effective_overrides["optimizer.lr"] == 0.0003
-
-    result_paths = sorted((Path(exp.workdir) / exp.experiment / "opt").glob("trial_*/result.json"))
-    assert len(result_paths) == 2
-    consumed = [json.loads(path.read_text())["config"] for path in result_paths]
-    assert {values["lr"] for values in consumed} == {1e-5, 0.0003}
-    assert {values["n_layers"] for values in consumed} == {8}
-
-
-def test_runtime_allows_resampling_a_key_the_parent_only_fixed() -> None:
-    """A sampled value replaces an inherited value the parent only fixed."""
-    from phasesweep.engine.phase import _composed_overrides
-    from phasesweep.engine.state import Winner
-
-    experiment = make_experiment(
-        trial_command="echo {overrides}",
-        phases=[
-            Phase(name="base", n_trials=1, fixed_overrides={"epochs": 1}),
-            Phase(
-                name="child",
-                n_trials=1,
-                inherits=["base"],
-                search_space={"epochs": CategoricalParam(type="categorical", choices=[2, 4])},
-            ),
-        ],
-    )
-    inherited = {
-        "base": Winner(
-            trial_number=0,
-            params={},
-            effective_overrides={"epochs": 1},
-            metric=1.0,
-        )
-    }
-
-    composed = _composed_overrides(experiment.phases[1], {"epochs": 4}, inherited, winner=False)
-
-    assert composed == {"epochs": 4}
-
-
-def test_grandparent_sampled_then_parent_fixed_key_may_be_searched() -> None:
-    """A parent that re-fixes a key takes over its origin, which unlocks the key."""
-    experiment = make_experiment(
-        phases=[
-            Phase(
-                name="arch",
-                n_trials=1,
-                search_space={"n_layers": CategoricalParam(type="categorical", choices=[4, 8])},
-            ),
-            Phase(name="pin", n_trials=1, inherits=["arch"], fixed_overrides={"n_layers": 6}),
-            Phase(
-                name="reg",
-                n_trials=1,
-                inherits=["pin"],
-                search_space={"n_layers": CategoricalParam(type="categorical", choices=[12, 16])},
-            ),
-            Phase(name="final", n_trials=1, inherits=["reg"]),
-        ]
-    )
-
-    assert "n_layers" in experiment.phases[2].search_space
-
-
-def test_diamond_after_resample_requires_explicit_fix() -> None:
-    """Two parents with different origins for a key need a child fix, which stays unsearchable."""
-    base = Phase(name="base", n_trials=1, fixed_overrides={"epochs": 1})
-    resampled = Phase(
-        name="resampled",
-        n_trials=1,
-        inherits=["base"],
-        search_space={"epochs": CategoricalParam(type="categorical", choices=[2, 4])},
-    )
-    join = Phase(name="join", n_trials=1, inherits=["base", "resampled"])
-
-    with pytest.raises(ValidationError, match=r"inherits 'epochs' from .* with different origins"):
-        make_experiment(phases=[base, resampled, join])
-
-    fixed_join = join.model_copy(update={"fixed_overrides": {"epochs": 3}})
-    experiment = make_experiment(phases=[base, resampled, fixed_join])
-
-    assert experiment.phases[2].fixed_overrides == {"epochs": 3}

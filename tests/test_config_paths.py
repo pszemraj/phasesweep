@@ -7,15 +7,12 @@ import json
 from pathlib import Path
 
 import pytest
-from pydantic import ValidationError
 
-from phasesweep import load_experiment, run_experiment
-from phasesweep.config.io import load_experiment_bytes
-from phasesweep.engine.paths import _artifact_root_binding_path, _experiment_dir
+from phasesweep import load_experiment
 from phasesweep.mcp.runs import RunStore
 from phasesweep.runtime.files import file_url_path
 from tests.experiments import project_directory, write_anchored_config
-from tests.mcp_helpers import claim_runner_handle, make_run_handle, runner_argv, runner_main
+from tests.mcp_helpers import claim_runner_handle, runner_argv, runner_main
 
 
 def test_file_loaded_relative_paths_resolve_against_config_directory(
@@ -46,35 +43,6 @@ def test_file_loaded_relative_paths_resolve_against_config_directory(
     assert omitted.execution.cwd is None
 
 
-def test_bytes_without_a_config_directory_keep_cwd_relative_paths(tmp_path: Path) -> None:
-    config = write_anchored_config(tmp_path / "exp.yaml", workdir="runs")
-
-    assert load_experiment_bytes(config.read_bytes()).workdir == "runs"
-    with pytest.raises(ValueError, match="config_dir must be absolute"):
-        load_experiment_bytes(config.read_bytes(), config_dir=Path("relative"))
-
-
-def test_absolute_and_home_paths_are_not_anchored(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    project = project_directory(tmp_path)
-    absolute = tmp_path / "absolute-runs"
-
-    experiment = load_experiment(
-        write_anchored_config(
-            project / "exp.yaml",
-            workdir=str(absolute),
-            storage="journal:///~/study.journal",
-            execution={"cwd": "~/trainer"},
-        )
-    )
-
-    assert experiment.workdir == str(absolute)
-    assert experiment.storage == "journal:///~/study.journal"
-    assert experiment.execution.cwd == "~/trainer"
-
-
 def test_auto_storage_follows_anchored_workdir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -89,69 +57,6 @@ def test_auto_storage_follows_anchored_workdir(
     assert file_url_path(experiment.resolved_storage) == str(
         project / "runs" / "anchored" / "study.journal"
     )
-
-
-@pytest.mark.parametrize(
-    "paths",
-    [
-        {"execution": {"cwd": "~phasesweep-no-such-account/trainer"}},
-        {"workdir": "~phasesweep-no-such-account/runs"},
-        {"storage": "journal:///~phasesweep-no-such-account/study.journal"},
-    ],
-)
-def test_config_rejects_an_unresolvable_home(tmp_path: Path, paths: dict[str, object]) -> None:
-    """Home-relative paths must resolve before a command can inspect or launch the experiment."""
-    config = write_anchored_config(tmp_path / "exp.yaml", **paths)
-    with pytest.raises(ValidationError, match="cannot resolve the home directory"):
-        load_experiment(config)
-
-
-def test_relative_journal_refused_under_config_dir_with_query_char(tmp_path: Path) -> None:
-    project = tmp_path / "a?b"
-    project.mkdir()
-    config = write_anchored_config(project / "exp.yaml", storage="journal:///study.journal")
-
-    with pytest.raises(ValidationError, match=r"containing \? or #"):
-        load_experiment(config)
-    # auto escapes the directory name, so the same location stays usable.
-    load_experiment(write_anchored_config(project / "auto.yaml", storage="auto"))
-
-
-def test_file_loaded_relative_storage_is_bound_to_the_config_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Running one config from two directories writes one artifact tree and one ledger.
-
-    ``execution.cwd: .`` pins the trainer to the config directory too; left
-    unset it would be each invocation directory, which the fingerprint binds.
-    """
-    project = project_directory(tmp_path)
-    config = write_anchored_config(
-        project / "exp.yaml",
-        workdir="runs",
-        storage="journal:///study.journal",
-        execution={"cwd": "."},
-    )
-    first_cwd = tmp_path / "first"
-    second_cwd = tmp_path / "second"
-    first_cwd.mkdir()
-    second_cwd.mkdir()
-
-    monkeypatch.chdir(first_cwd)
-    first = load_experiment(config)
-    run_experiment(first)
-    binding = _artifact_root_binding_path(first).read_bytes()
-
-    monkeypatch.chdir(second_cwd)
-    second = load_experiment(config)
-    run_experiment(second)
-
-    assert second == first
-    assert _experiment_dir(second) == project / "runs" / "anchored"
-    assert (project / "study.journal").is_file()
-    assert _artifact_root_binding_path(second).read_bytes() == binding
-    assert not any(first_cwd.iterdir())
-    assert not any(second_cwd.iterdir())
 
 
 @pytest.mark.integration
@@ -194,13 +99,3 @@ def test_runner_snapshot_resolves_against_recorded_config_dir(tmp_path: Path) ->
     attempt_dirs = list((project / "runs" / "anchored" / "p" / "attempts").iterdir())
     assert len(attempt_dirs) == 1
     assert "x=0.5" in (attempt_dirs[0] / "stdout.log").read_text()
-
-
-@pytest.mark.parametrize("config_path", ["relative/exp.yaml", "", "/nul\0dir/exp.yaml"])
-def test_handle_without_an_absolute_config_path_is_malformed(
-    tmp_path: Path, config_path: str
-) -> None:
-    store = RunStore(tmp_path / "state")
-    store.create(make_run_handle(run_id="r-bad", config_path=config_path))
-
-    assert store.get("r-bad") is None

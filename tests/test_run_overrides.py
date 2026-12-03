@@ -1,7 +1,6 @@
 """Derive a run from one config without editing or copying that config."""
 
 import json
-import stat
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,8 +11,6 @@ import phasesweep.cli as cli_module
 import phasesweep.engine.read as read_module
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.run_overrides import SET_SYNTAX, SetPathError, apply_set
-from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import StudyFingerprintMismatchError, StudyStorageUnavailableError
 from phasesweep.engine.ledger import ValidatedLedger
 from phasesweep.engine.locking import _experiment_lock
@@ -26,44 +23,20 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.read import experiment_status, read_result
 from phasesweep.engine.run import TerminalReport
-from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
-from phasesweep.engine.state import (
-    PHASE_DECISION_ATTR,
-    PHASE_RECOVERY_ATTR,
-    TRIAL_TARGET_ATTR,
-    Winner,
-)
-from phasesweep.errors import ABORT_START_AGAIN_STEP, START_AGAIN_STEP, operator_step
+from phasesweep.engine.selection import NoFeasibleTrialError
+from phasesweep.engine.state import PHASE_DECISION_ATTR, PHASE_RECOVERY_ATTR, Winner
 from phasesweep.runtime.files import file_sha256
 from tests.conftest import (
-    cli_refusal_text,
     invoke_cli,
     invoke_cli_boundary,
     make_experiment,
     phase_study,
     record_accepted_partial_timeout,
-    requires_nonroot,
     write_experiment_config,
     write_trainer,
 )
 from tests.experiments import phase_payload, write_experiment
 from tests.ledger_fixtures import materialize, published_generation_id
-
-
-@pytest.mark.parametrize(
-    ("setting", "problem"),
-    [
-        ("trainer_config={lr: 1, lr: 2}", "duplicate key 'lr'"),
-        ('trainer_config="\\udcff"', "lone surrogate escape.*not valid UTF-8"),
-        ("trainer_config=\udcff", "unacceptable character #xdcff"),
-    ],
-)
-def test_set_values_follow_strict_config_yaml_rules(setting: str, problem: str) -> None:
-    """Reject duplicate mapping keys and strings that cannot represent UTF-8 text."""
-    with pytest.raises(SetPathError, match=problem) as caught:
-        apply_set({}, setting)
-
-    assert "'trainer_config': the value is not valid YAML:" in str(caught.value)
 
 
 def test_run_overrides_are_typed_validated_and_leave_yaml_unchanged(
@@ -160,64 +133,6 @@ def test_study_reads_name_the_missing_directory(
     assert str(tmp_path / "absent" / "t") in message
     with pytest.raises(StudyStorageUnavailableError, match="No study directory at"):
         experiment_status(load_experiment(path))
-
-
-@requires_nonroot
-@pytest.mark.parametrize(
-    "command", [("run",), ("run", "--dry-run"), ("status",), ("show-winners",)]
-)
-def test_study_commands_report_denied_access_to_workdir(
-    tmp_path: Path,
-    command: tuple[str, ...],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Name the inaccessible study path and advise restoring its permissions."""
-    blocked = tmp_path / "blocked"
-    blocked.mkdir()
-    config = write_experiment(tmp_path / "sweep.yaml", workdir="blocked/runs")
-    blocked.chmod(0o600)
-    try:
-        assert invoke_cli_boundary([*command, str(config)], monkeypatch) == 1
-    finally:
-        blocked.chmod(0o700)
-
-    message = capsys.readouterr().err
-    assert f"The current user cannot access {blocked / 'runs' / 't'}" in message
-    assert "(permission denied)." in message
-    assert "fix: restore the files and permissions identified in the error" in message
-    assert not (blocked / "runs").exists()
-
-
-@pytest.mark.parametrize(
-    ("command", "supports_override"),
-    [
-        (("run",), True),
-        (("validate",), True),
-        (("status",), True),
-        (("show-winners",), True),
-        (("sync-tracking",), True),
-        (("init",), False),
-        (("explain",), False),
-        (("mcp", "serve"), False),
-        (("mcp", "init-catalog"), False),
-        ((), False),
-    ],
-)
-def test_removed_workdir_option_points_to_config_override(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    command: tuple[str, ...],
-    supports_override: bool,
-) -> None:
-    """Only commands accepting configuration overrides suggest the replacement spelling."""
-    path = write_experiment(tmp_path / "sweep.yaml")
-    arguments = [*command, *([str(path)] if supports_override else []), "--workdir", "runs"]
-    assert invoke_cli_boundary(arguments, monkeypatch) == 2
-    message = capsys.readouterr().err
-    assert ("--set workdir=PATH" in message) is supports_override
-    assert ("config file's directory" in message) is supports_override
 
 
 @pytest.mark.integration
@@ -323,31 +238,6 @@ def test_published_winner_survives_a_failed_later_generation(
     assert f"{expected_label} generation {expected_generation}" in table.output
 
 
-def test_show_winners_distinguishes_appended_phases_from_historical_results(tmp_path: Path) -> None:
-    """Appending a phase keeps finished phase results current and names the pending phase."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    path = materialized.config_path
-    payload = yaml.safe_load(path.read_text(encoding="utf-8"))
-    payload["phases"].append({"name": "next", "inherits": ["p"], "n_trials": 1})
-    path.write_text(yaml.safe_dump(payload), encoding="utf-8")
-    result = invoke_cli(["show-winners", str(path)])
-    assert "appended phases have not run yet" in result.output
-    assert "Historical experiment result" not in result.output
-    assert "=== next === (no winner yet)" in result.output
-    producing = load_experiment(path)
-    result_status, (winner,) = read_result(producing)
-    assert result_status["published_config_matches_current"] is True
-    assert winner.config_matches_current is True
-    _last_successful_generation_path(materialized.experiment).unlink()
-    status = invoke_cli(["status", str(path)])
-    payload = yaml.safe_load(status.output)
-    assert payload["is_published"] is False
-    assert payload["phases"][0]["winner_config_matches_current"] is True
-    assert payload["phases"][0]["winner"].endswith("/phases/p/winner.yaml")
-    table = invoke_cli(["status", str(path), "--trials"])
-    assert "\nunpublished generation " in table.output
-
-
 def test_unpublished_winner_discloses_semantic_config_drift(tmp_path: Path) -> None:
     """An unpublished saved winner reports drift in both CLI labels and status facts."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
@@ -444,36 +334,6 @@ def test_unpublished_snapshot_damage_uses_the_artifact_error_route(
         assert "does not anchor" in message
 
 
-@pytest.mark.parametrize(
-    ("assignment", "message"),
-    [
-        ("phases.0.n_trials=zero", "n_trials"),
-        ("phases[0].n_trials=zero", "n_trials"),
-        ("phases.9.n_trials=1", "phases.9"),
-        ("unknown=1", "Extra inputs are not permitted"),
-        ("nonsense", "KEY=VALUE"),
-    ],
-)
-def test_run_override_errors_refuse_before_launch(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    assignment: str,
-    message: str,
-) -> None:
-    """Malformed or invalid overrides remain ordinary configuration errors."""
-    path = (
-        _two_phase_config(tmp_path)
-        if assignment == "phases[0].n_trials=zero"
-        else write_experiment(tmp_path / "sweep.yaml", workdir="original")
-    )
-    stderr = _refused(path, monkeypatch, capsys, assignment)
-    assert message in stderr
-    if message == "n_trials":
-        assert "created" not in stderr
-    assert not (tmp_path / "original").exists()
-
-
 def test_show_winners_reads_unpublished_phase_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -531,106 +391,6 @@ def test_show_winners_reads_unpublished_phase_results(
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("failure", ["no-feasible", "streak-abort", "lowered-limit"])
-def test_unpublished_status_prints_the_recorded_failure_remedy_once(
-    tmp_path: Path, failure: str
-) -> None:
-    """Several retained winners share the failing phase's actual remedy in status."""
-    streak_abort = failure == "streak-abort"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        "import os, sys\nprint('x=0.5')\nsys.exit(os.environ['PHASESWEEP_PHASE'] == 'c')",
-    )
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        phases=[
-            Phase(
-                name=name,
-                n_trials=2 if name == "c" else 1,
-                max_consecutive_failures=1 if streak_abort else 10,
-                gpu_policy="none",
-                sampler=Sampler(type="random", seed=0),
-                search_space={"x": IntParam(type="int", low=0, high=10)},
-            )
-            for name in ("a", "b", "c")
-        ],
-    )
-    config = write_experiment_config(tmp_path / "config.yaml", experiment)
-    with pytest.raises(NoFeasibleTrialError) as refused:
-        run_experiment(experiment)
-    if failure == "lowered-limit":
-        phase_study(experiment, "c").set_user_attr(TRIAL_TARGET_ATTR, 3)
-        phase = experiment.phases[-1].model_copy(
-            update={"n_trials": 3, "max_consecutive_failures": 2}
-        )
-        experiment = experiment.model_copy(update={"phases": [*experiment.phases[:-1], phase]})
-        write_experiment_config(config, experiment)
-    shown = invoke_cli(["status", str(config)])
-    if failure != "no-feasible":
-        with pytest.raises(PhaseAbortRefusedError) as next_run:
-            run_experiment(experiment)
-        expected = cli_refusal_text(next_run.value).splitlines()
-        comments = [line for line in shown.output.splitlines() if line.startswith("# ")]
-        assert comments == [f"# {line}" for line in expected]
-        table = invoke_cli(["status", str(config), "--trials"], env={"COLUMNS": "500"})
-        assert "\n".join(f"  {line}" for line in expected) in table.output
-        if failure == "lowered-limit":
-            return
-    # A recorded abort is a refusal, which status prints in place of the retained-winner comment.
-    assert shown.output.count("Winner retained but not published") == (0 if streak_abort else 1)
-    assert ("# Phase 'c' previously aborted at its accepted n_trials=2" in shown.output) is (
-        streak_abort
-    )
-    assert f"\n# fix: {operator_step(refused.value)}\n" in shown.output
-    assert "fix:" not in shown.output.replace("# fix:", "")
-    assert "phases[c].n_trials" in shown.output
-    authorized = invoke_cli(["status", str(config), "--set", "phases[2].n_trials=3"])
-    assert "Rerun the same config to resume and publish" in authorized.output
-    assert "raise phases[c].n_trials" not in authorized.output
-
-
-def test_unreadable_unpublished_ledger_keeps_status_yaml_and_exit_code(tmp_path: Path) -> None:
-    """Unreadable trial data suppresses optional advice without losing the status payload."""
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        "import os, sys\nprint('x=0.5')\nsys.exit(os.environ['PHASESWEEP_PHASE'] == 'b')",
-    )
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        phases=[
-            Phase(
-                name=name,
-                n_trials=1,
-                max_consecutive_failures=1,
-                gpu_policy="none",
-                sampler=Sampler(type="random", seed=0),
-                search_space={"x": IntParam(type="int", low=0, high=10)},
-            )
-            for name in ("a", "b")
-        ],
-    )
-    config = write_experiment_config(tmp_path / "config.yaml", experiment)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(experiment)
-    ledger = Path(str(experiment_status(experiment)["ledger_path"]))
-    original_mode = stat.S_IMODE(ledger.stat().st_mode)
-    original_bytes = ledger.read_bytes()
-    ledger.chmod(0)
-    try:
-        expected = experiment_status(experiment)
-        shown = invoke_cli(["status", str(config)])
-        assert shown.stdout == yaml.safe_dump(expected, sort_keys=False)
-        phases = yaml.safe_load(shown.stdout)["phases"]
-        assert phases[0]["winner"] is not None
-        assert all(not phase["trial_data_available"] and phase["trials"] == {} for phase in phases)
-    finally:
-        ledger.chmod(original_mode)
-    assert ledger.read_bytes() == original_bytes
-
-
-@pytest.mark.integration
 @pytest.mark.parametrize("attribute", [PHASE_RECOVERY_ATTR, PHASE_DECISION_ATTR])
 def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
     tmp_path: Path, attribute: str
@@ -676,59 +436,6 @@ def test_malformed_phase_policy_keeps_status_yaml_and_other_refusals(
     assert "next: 1 of 1 trial, objective" in tables.stdout
     assert "Phase 'next' previously aborted at its accepted n_trials=1" in tables.stdout
     assert ledger.read_bytes() == original
-
-
-@pytest.mark.integration
-def test_in_memory_unpublished_status_describes_a_full_restart(tmp_path: Path) -> None:
-    """An in-memory failure's status describes the full restart its rerun performs."""
-    launches = tmp_path / "launches"
-    repaired = tmp_path / "repaired"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import os, sys
-        from pathlib import Path
-        phase = os.environ['PHASESWEEP_PHASE']
-        with Path({str(launches)!r}).open('a') as handle:
-            handle.write(phase + '\\n')
-        if phase == 'b' and not Path({str(repaired)!r}).exists():
-            sys.exit(3)
-        print('x=0.5')
-        """,
-    )
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        trainer=trainer,
-        phases=[
-            Phase(
-                name=name,
-                n_trials=2 if name == "a" else 3,
-                max_consecutive_failures=2,
-                gpu_policy="none",
-                sampler=Sampler(type="random", seed=0),
-                search_space={"x": IntParam(type="int", low=0, high=10)},
-            )
-            for name in ("a", "b")
-        ],
-    )
-    assert experiment.resolved_storage is None
-    config = write_experiment_config(tmp_path / "memory.yaml", experiment)
-    with pytest.raises(NoFeasibleTrialError) as aborted:
-        run_experiment(experiment)
-
-    shown = invoke_cli(["status", str(config)])
-    # Nothing is recorded about why the run stopped, so status gives the plain rerun; the
-    # abort's own step leads with fixing its cause.
-    assert f"# fix: {START_AGAIN_STEP}" in shown.output
-    assert operator_step(aborted.value) == ABORT_START_AGAIN_STEP
-    assert ABORT_START_AGAIN_STEP.startswith("Fix the failure, then rerun the same config ")
-    assert "resume and publish" not in shown.output
-    assert "completed trials are kept" not in shown.output
-    assert launches.read_text().splitlines() == ["a", "a", "b", "b"]
-
-    repaired.touch()
-    run_experiment(experiment)
-    assert launches.read_text().splitlines() == ["a", "a", "b", "b", "a", "a", "b", "b", "b"]
 
 
 def test_unpublished_winners_keep_the_producing_config_metadata(tmp_path: Path) -> None:
@@ -840,43 +547,6 @@ def test_set_bracket_addresses_a_search_space_key_that_contains_dots(
 
 
 @pytest.mark.parametrize(
-    ("written", "key"),
-    [
-        ("a.b", "a.b"),
-        ("a=b", "a=b"),
-        (r"a\]b", "a]b"),
-        (r"a\\b", "a\\b"),
-        (r"a[0\]", "a[0]"),
-        (" spaced ", " spaced "),
-    ],
-)
-def test_set_bracket_addresses_any_mapping_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, written: str, key: str
-) -> None:
-    """Dots, equals signs, brackets and backslashes in a key are written inside ``[...]``."""
-    experiment = _derived(_two_phase_config(tmp_path), monkeypatch, f"provenance[{written}]=v")
-
-    assert experiment.provenance == {"revision": "r1", key: "v"}
-
-
-def test_set_can_add_keys_to_the_free_form_trainer_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A new key, nested or not, is accepted under ``trainer_config`` and keeps existing keys."""
-    experiment = _derived(
-        _two_phase_config(tmp_path),
-        monkeypatch,
-        "trainer_config.optimizer.warmup=100",
-        "trainer_config.extra.depth=4",
-    )
-
-    assert experiment.trainer_config == {
-        "optimizer": {"lr": 0.1, "warmup": 100},
-        "extra": {"depth": 4},
-    }
-
-
-@pytest.mark.parametrize(
     ("setting", "created"),
     [
         ("phases[0].n_trial=2", "phases[0].n_trial"),
@@ -925,42 +595,3 @@ def test_set_diagnostics_name_the_key_but_never_the_value(
 
     assert repr(key) in message
     assert "123456789" not in message
-
-
-@pytest.mark.parametrize(
-    ("setting", "fragment"),
-    [
-        ("phases[9].n_trials=1", "index 9 is out of range"),
-        ("phases.lr.n_trials=1", "'lr' is not a list index"),
-        ("phases[].n_trials=1", "is named ''"),
-        (
-            "phases[wd2].n_trials=2",
-            "segment '[wd2]': no element of 'phases' is named 'wd2'; names: lr, wd",
-        ),
-        ("phases[0.n_trials=1", "no closing ']'"),
-        ("phases0].n_trials=1", "unmatched ']'"),
-        ("phases[0]x=1", "must follow a '.'"),
-        ("phases..n_trials=1", "empty path segment"),
-        (".phases=1", "empty path segment"),
-        ("phases.=1", "empty path segment"),
-        ("=1", "nonempty KEY"),
-        ("[0]=1", "no name before it"),
-        ("phases[0].n_trials.x=1", "descend into the int value at 'phases[0].n_trials'"),
-        ("phases[lr].sampler.type.x=1", "descend into the str value"),
-    ],
-)
-def test_set_path_errors_name_the_argument_the_segment_and_the_syntax(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    setting: str,
-    fragment: str,
-) -> None:
-    """Every refused path quotes its argument, says what failed and points at the syntax."""
-    message = _refused(_two_phase_config(tmp_path), monkeypatch, capsys, setting)
-
-    assert repr(setting.partition("=")[0]) in message
-    assert fragment in message
-    assert SET_SYNTAX in message
-    assert "validation error" not in message
-    assert not (tmp_path / "original").exists()

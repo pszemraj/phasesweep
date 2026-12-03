@@ -1113,53 +1113,46 @@ class Experiment(_Frozen):
         :return Experiment: Self, unchanged.
         """
         fmt = self.override_format
-        if fmt in ("yaml_file", "json_file"):
-            # A yaml_file base is checked as composed per phase, so an override may replace a bad leaf.
-            if fmt == "json_file":
-                _validate_file_config_value(self.trainer_config, position="trainer_config")
-            for phase in self.phases:
-                for key, value in phase.fixed_overrides.items():
-                    _validate_file_config_value(
-                        value, position=f"phases[{phase.name}].fixed_overrides.{key}"
-                    )
+        if fmt == "yaml_file":
+            # Phase rendering checks the full composed input.
             return self
-        cli: Literal["argparse", "hydra"] = "hydra" if fmt == "hydra" else "argparse"
+        if fmt == "json_file":
+            _validate_file_config_value(self.trainer_config, position="trainer_config")
+            return self
+
+        def render_value(path: str, value: object) -> str:
+            try:
+                return _render_override_value(value, fmt)
+            except _OverrideValueError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+
         try:
             flat = flatten_trainer_config(self.trainer_config)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"trainer_config cannot be flattened for {fmt}: {exc}") from exc
-        # Each entry is (path, value, the choice list whose values must render apart).
-        entries: list[tuple[str, JsonValue, str | None]] = [
-            (f"trainer_config.{key}", value, None) for key, value in flat.items()
-        ]
+        for key, value in flat.items():
+            render_value(f"trainer_config.{key}", value)
         for phase in self.phases:
             prefix = f"phases[{phase.name}]"
-            entries += [
-                (f"{prefix}.fixed_overrides.{key}", value, None)
-                for key, value in phase.fixed_overrides.items()
-            ]
+            for key, value in phase.fixed_overrides.items():
+                render_value(f"{prefix}.fixed_overrides.{key}", value)
             for key, param in sampler_search_space(phase.search_space, phase.repeats).items():
-                if isinstance(param, CategoricalParam):
-                    field = (
-                        "repeats.values"
-                        if phase.repeats is not None and key == phase.repeats.key
-                        else f"search_space.{key}.choices"
-                    )
-                    entries += [
-                        (f"{prefix}.{field}[{index}]", choice, f"{prefix}.{field}")
-                        for index, choice in enumerate(param.choices)
-                    ]
-        rendered: dict[tuple[str, str], str] = {}
-        for path, value, group in entries:
-            try:
-                wire = _render_override_value(value, cli)
-            except _OverrideValueError as exc:
-                raise ValueError(f"{path}: {exc}") from exc
-            if group is not None and (earlier := rendered.setdefault((group, wire), path)) != path:
-                raise ValueError(
-                    f"{earlier} and {path} both render as {wire!r} under override_format {fmt}; "
-                    "use choices that render differently."
+                if not isinstance(param, CategoricalParam):
+                    continue
+                field = (
+                    "repeats.values"
+                    if phase.repeats is not None and key == phase.repeats.key
+                    else f"search_space.{key}.choices"
                 )
+                rendered: dict[str, str] = {}
+                for index, choice in enumerate(param.choices):
+                    path = f"{prefix}.{field}[{index}]"
+                    wire = render_value(path, choice)
+                    if (earlier := rendered.setdefault(wire, path)) != path:
+                        raise ValueError(
+                            f"{earlier} and {path} both render as {wire!r} under override_format {fmt}; "
+                            "use choices that render differently."
+                        )
         return self
 
     @model_validator(mode="after")

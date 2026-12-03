@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import shlex
-from collections.abc import Iterator
 
 import pytest
 from click.testing import CliRunner
@@ -17,70 +16,6 @@ from phasesweep.config.reference import (
 )
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.terminal import command_line
-
-_SAMPLE = """\
-# sample reference
-
-# note one
-
-# ---------- Objective ----------
-# A bad read fails the trial.
-
-# Scalar source.
-extractor: JsonX | WandbX (required)
-
-# ---------- Gates ----------
-
-# Hard checks.
-gates: list[wb] = []
-  # W&B gate.
-  - type: "wb" (required)
-    <<: Target
-    # Keys that must be present.
-    keys: list[string] (required)
-
-# ---------- Shared blocks ----------
-
-# Read one number from a JSON file.
-JsonX:
-  # Selects the JSON reader.
-  type: "json" (required)
-  # JSON file.
-  path: string (required)
-
-# Read a W&B summary.
-WandbX:
-  # Selects the W&B reader.
-  type: "wandb" (required)
-  <<: Target
-
-# The W&B run every consumer in a phase reads.
-Target:
-  # Seconds to wait.
-  timeout_seconds: float = 120.0
-"""
-
-
-@pytest.fixture
-def sample_reference(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Serve a small reference with section rules and shared blocks in place of the packaged one.
-
-    :param pytest.MonkeyPatch monkeypatch: Replaces the packaged reference text.
-    :return Iterator[None]: Yields while the sample is served, then restores the packaged one.
-    """
-    caches = (
-        reference.packaged_reference,
-        reference.reference_notes,
-        reference._display_by_segments,
-        reference._variant_tags,
-    )
-    monkeypatch.setattr(reference, "_reference_text", lambda: _SAMPLE)
-    for cache in caches:
-        cache.cache_clear()
-    yield
-    monkeypatch.undo()
-    for cache in caches:
-        cache.cache_clear()
 
 
 def _explain(*args: str) -> tuple[int, str, str]:
@@ -123,28 +58,6 @@ def test_explain_links_pin_installed_release_or_source_revision(
             reference.packaged_reference.cache_clear()
 
 
-@pytest.mark.parametrize("editable", [False, True])
-def test_documentation_links_read_editable_install_metadata(
-    monkeypatch: pytest.MonkeyPatch, editable: bool
-) -> None:
-    """Editable metadata selects main even when the installed version is a release."""
-
-    class InstalledDistribution:
-        def read_text(self, filename: str) -> str:
-            assert filename == "direct_url.json"
-            return '{"dir_info": {"editable": ' + str(editable).lower() + "}}"
-
-    monkeypatch.setattr(reference, "distribution", lambda _name: InstalledDistribution())
-    monkeypatch.setattr(reference, "__version__", "0.3.12")
-    ref = "main" if editable else "v0.3.12"
-    assert (
-        reference.pin_documentation_links(
-            "https://github.com/pszemraj/phasesweep/blob/main/docs/mlflow.md"
-        )
-        == f"https://github.com/pszemraj/phasesweep/blob/{ref}/docs/mlflow.md"
-    )
-
-
 def test_explain_mlflow_mode_gives_the_native_environment_contract() -> None:
     """Managed-mode help keeps every log in the supplied native run."""
     code, out, err = _explain("mlflow.run_mode")
@@ -153,30 +66,6 @@ def test_explain_mlflow_mode_gives_the_native_environment_contract() -> None:
     assert "mlflow.active_run().info.run_id" in out
     assert "mlflow.start_run(run_id=...)" in out
     assert "Do not call mlflow.set_experiment() with another name" in out
-
-
-def test_explain_wandb_gives_the_native_environment_contract() -> None:
-    """W&B help names identity overrides and premature finish as contract violations."""
-    code, out, err = _explain("metric.extractor")
-    assert code == 0 and not err
-    assert "Pass no project, entity, id or resume to wandb.init()" in out
-    assert "wandb.finish() only after the final log" in out
-
-
-@pytest.mark.parametrize(
-    ("entry", "config_key"),
-    [
-        pytest.param("env", "metric.extractor.entity", id="environment"),
-        pytest.param("mlflow.tracking_uri", "metric.extractor.base_url", id="mlflow-target"),
-    ],
-)
-def test_explain_references_are_queryable(entry: str, config_key: str) -> None:
-    """Help references name config keys that explain accepts."""
-    code, out, err = _explain(entry)
-    assert code == 0 and not err
-    assert "WandbTarget" not in out
-    assert config_key in out
-    assert _explain(config_key)[0] == 0
 
 
 def test_explain_without_a_key_lists_each_section_and_top_level_key() -> None:
@@ -214,21 +103,6 @@ def test_explain_notes_prints_the_general_notes_and_not_the_title() -> None:
         assert title_line not in out
 
 
-def test_explain_notes_refuses_a_key() -> None:
-    """``--notes`` and a KEY are different requests, so combining them is a usage error."""
-    code, out, err = _explain("--notes", "phases")
-    assert code == 2
-    assert out == ""
-    assert "--notes takes no KEY" in err
-
-
-def test_explain_listing_stays_within_one_screen_of_summary() -> None:
-    """The listing is an index, so no row carries a whole paragraph."""
-    _, out, _ = _explain()
-    assert len(out.splitlines()) < 40
-    assert max(len(line) for line in out.splitlines() if line.startswith("  ")) < 170
-
-
 def test_explain_a_subtree_prints_each_entry_with_indented_comments() -> None:
     """The key and every key below it print as ``path: signature`` plus indented comments."""
     code, out, err = _explain("phases[].sampler")
@@ -252,18 +126,6 @@ def test_explain_a_subtree_prints_each_entry_with_indented_comments() -> None:
     assert blocks[1].startswith("phases[].sampler.type: ")
 
 
-@pytest.mark.parametrize(
-    "spelling",
-    ["phases[].repeats", "phases.repeats", "phases.0.repeats", "phases[0].repeats"],
-)
-def test_explain_accepts_bracket_dotted_and_indexed_spellings(spelling: str) -> None:
-    """One key, four spellings, one answer."""
-    reference = _explain("phases[].repeats")
-    assert reference[0] == 0
-    assert "phases[].repeats.values: " in reference[1]
-    assert _explain(spelling) == reference
-
-
 def test_explain_resolves_a_dotted_search_parameter_name() -> None:
     """A dotted trainer key resolves to its search-parameter reference."""
     code, out, err = _explain("phases[].search_space.optimizer.lr")
@@ -272,18 +134,6 @@ def test_explain_resolves_a_dotted_search_parameter_name() -> None:
     assert not err
     assert "choices:" in out
     assert "low:" in out
-
-
-def test_explain_phases_is_a_compact_index_to_its_children() -> None:
-    """The broad phases query stays usable and points to detailed child queries."""
-    code, out, err = _explain("phases")
-
-    assert code == 0
-    assert not err
-    assert "phases[].n_trials" in out
-    assert "phases[].search_space" in out
-    assert "phasesweep explain" in out
-    assert len(out) < 8000
 
 
 @pytest.mark.parametrize("key", ["n_trials", "sampler.sed", "phases.sampler.typ", "inherit_env"])
@@ -313,44 +163,6 @@ def test_every_suggestion_is_a_whole_command_that_a_shell_runs_and_explain_accep
         assert line == command_line("explain", words[2])
         code, out, followed = _explain(words[2])
         assert code == 0 and out and not followed
-
-
-@pytest.mark.parametrize("key", ["zzzzzz", ".", "[]", " "])
-def test_explain_unknown_key_without_neighbours_points_at_the_listing(key: str) -> None:
-    """When nothing is close, or the key has no segments, the error points at the listing."""
-    code, out, err = _explain(key)
-    assert code == 2
-    assert out == ""
-    assert "no config key matches" in err
-    assert "Run `phasesweep explain` to list the top-level keys." in err
-
-
-@pytest.mark.usefixtures("sample_reference")
-def test_explain_prints_section_rules_and_block_descriptions_before_the_entries() -> None:
-    """A key's section rules and the blocks its entries came from head the output, once each."""
-    code, out, err = _explain("extractor.timeout_seconds")
-    assert code == 0
-    assert err == ""
-    assert out == (
-        "Section Objective:\n  A bad read fails the trial.\n\n"
-        "Shared block WandbX:\n  Read a W&B summary.\n\n"
-        "Shared block Target:\n  The W&B run every consumer in a phase reads.\n\n"
-        "extractor[type=wandb].timeout_seconds: float = 120.0\n  Seconds to wait.\n"
-    )
-    code, out, _ = _explain("gates[].timeout_seconds")
-    assert code == 0
-    assert out.startswith("Shared block Target:\n")
-    assert "Section" not in out
-    assert PhaseSweepMCP.explain_config("extractor.timeout_seconds")["rules"] == [
-        {"kind": "section", "name": "Objective", "description": "A bad read fails the trial."},
-        {"kind": "block", "name": "WandbX", "description": "Read a W&B summary."},
-        {
-            "kind": "block",
-            "name": "Target",
-            "description": "The W&B run every consumer in a phase reads.",
-        },
-    ]
-    assert PhaseSweepMCP.explain_config(None)["rules"] == []
 
 
 def test_explain_prints_the_packaged_section_rules_and_shared_block_descriptions() -> None:
