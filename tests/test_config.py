@@ -524,33 +524,27 @@ def test_env_rejects_names_and_values_the_launch_cannot_pass(
 
 
 @pytest.mark.parametrize(
-    "name",
+    "env",
     [
-        "PHASESWEEP_TRIAL_DIR",
-        "PHASESWEEP_TRIAL_ID",
-        "PHASESWEEP_PHASE",
-        "PHASESWEEP_RUN_NAME",
-        "PHASESWEEP_GENERATION_ID",
-        "PHASESWEEP_ATTEMPT_ID",
-        "PHASESWEEP_OVERRIDES_SHA256",
-        "PHASESWEEP_OBJECTIVE_PATH",
+        {"PHASESWEEP_TRIAL_DIR": "ignored"},
+        {"PHASESWEEP_TRIAL_ID": "ignored"},
+        {"PHASESWEEP_PHASE": "ignored"},
+        {"PHASESWEEP_RUN_NAME": "ignored"},
+        {"PHASESWEEP_GENERATION_ID": "ignored"},
+        {"PHASESWEEP_ATTEMPT_ID": "ignored"},
+        {"PHASESWEEP_OVERRIDES_SHA256": "ignored"},
+        {"PHASESWEEP_OBJECTIVE_PATH": "ignored"},
+        {"PHASESWEEP_PHASE": "p", "PHASESWEEP_TRIAL_ID": "123"},
     ],
 )
-def test_env_rejects_per_attempt_variables(name: str) -> None:
+def test_env_rejects_per_attempt_variables(env: dict[str, str]) -> None:
     with pytest.raises(ValidationError) as caught:
-        make_experiment(env={name: "ignored"})
+        make_experiment(env=env)
     message = str(caught.value)
-    assert name in message
+    assert all(name in message for name in env)
     assert "PhaseSweep sets" in message
     assert "every attempt" in message
     assert "remove them" in message
-
-
-def test_env_reports_all_reserved_variables_together() -> None:
-    with pytest.raises(ValidationError) as caught:
-        make_experiment(env={"PHASESWEEP_PHASE": "p", "PHASESWEEP_TRIAL_ID": "123"})
-    assert "PHASESWEEP_PHASE" in str(caught.value)
-    assert "PHASESWEEP_TRIAL_ID" in str(caught.value)
 
 
 @pytest.mark.parametrize(
