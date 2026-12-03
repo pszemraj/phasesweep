@@ -51,19 +51,23 @@ def _experiment(tmp_path: Path, *, repeats: Repeats, n_trials: int) -> Experimen
     )
 
 
-@pytest.mark.parametrize("reduce", ["mean", "median"])
+@pytest.mark.parametrize("reduce", ["mean", "median", pytest.param(None, id="interrupted-only")])
 def test_repeat_summary_includes_losing_infeasible_and_partial_groups(
-    tmp_path: Path, reduce: str
+    tmp_path: Path, reduce: str | None
 ) -> None:
     """Partial statistics stay visible, while only complete eligible groups rank."""
     experiment = _experiment(
         tmp_path,
-        repeats=Repeats.model_validate({"key": "seed", "values": [0, 1, 2], "reduce": reduce}),
-        n_trials=9,
+        repeats=Repeats(
+            key="seed", values=[0, 1] if reduce is None else [0, 1, 2], reduce=reduce or "mean"
+        ),
+        n_trials=2 if reduce is None else 9,
     )
     study = new_phase_study(experiment, "p")
-    for number, (x, seed, value, memory) in enumerate(
-        [
+    trials = (
+        [(1, 0, None, 0.5)]
+        if reduce is None
+        else [
             (1, 0, 1.0, 0.5),
             (1, 1, 2.0, 0.5),
             (1, 2, 6.0, 0.5),
@@ -73,7 +77,8 @@ def test_repeat_summary_includes_losing_infeasible_and_partial_groups(
             (3, 0, 7.0, 0.5),
             (3, 1, None, 0.5),
         ]
-    ):
+    )
+    for number, (x, seed, value, memory) in enumerate(trials):
         add_synthetic_trial(
             study,
             value,
@@ -82,11 +87,19 @@ def test_repeat_summary_includes_losing_infeasible_and_partial_groups(
             constraint_vals={"memory": memory},
             generation_id="generation-a",
             attempt_id=f"attempt-{number}",
-            outcome="success" if value is not None else "failure",
+            outcome="interrupted"
+            if reduce is None
+            else ("success" if value is not None else "failure"),
         )
 
     tables = read_trial_tables(experiment)
     (table,) = tables.phases
+    if reduce is None:
+        (group,) = table.groups
+        assert group.n == 0 and group.expected == 2
+        assert group.mean is group.sd is group.min is group.max is group.aggregate is None
+        assert not group.eligible and not group.winner
+        return
     first, infeasible, partial = table.groups
 
     assert first.group == 2 and first.params == {"x": 1}
@@ -169,28 +182,6 @@ def test_repeat_summary_counts_a_rerun_once_and_keeps_random_slots_distinct(
     assert [group.n for group in table.groups] == [2, 2]
     assert [group.aggregate for group in table.groups] == [3.0, 7.0]
     assert all(group.params == {"x": 1} and group.eligible for group in table.groups)
-
-
-def test_repeat_summary_keeps_an_interrupted_group_without_measurements(tmp_path: Path) -> None:
-    """An interrupted-only group stays visible with no statistical estimate."""
-    experiment = _experiment(tmp_path, repeats=Repeats(key="seed", values=[0, 1]), n_trials=2)
-    study = new_phase_study(experiment, "p")
-    add_synthetic_trial(
-        study,
-        params={"x": 1, "seed": 0},
-        distributions=_REPEAT_DISTRIBUTIONS,
-        constraint_vals={"memory": 0.5},
-        generation_id="generation-a",
-        attempt_id="attempt-0",
-        outcome="interrupted",
-    )
-
-    (table,) = read_trial_tables(experiment).phases
-    (group,) = table.groups
-
-    assert group.n == 0 and group.expected == 2
-    assert group.mean is group.sd is group.min is group.max is group.aggregate is None
-    assert not group.eligible and not group.winner
 
 
 def test_repeat_observed_means_report_their_own_contributor_counts(tmp_path: Path) -> None:
