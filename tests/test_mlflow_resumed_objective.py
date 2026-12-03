@@ -125,15 +125,24 @@ def _rerun(
     return prior, ctx
 
 
-@pytest.mark.parametrize("earlier_reaches_the_step", [True, False], ids=["held", "absent"])
+@pytest.mark.parametrize(
+    ("steps", "own_metrics"),
+    [
+        pytest.param([(50, 0.5), (100, 0.25)], None, id="held"),
+        pytest.param([(50, 0.5)], None, id="absent"),
+        pytest.param([(100, 0.25)], {"phasesweep.objective": 0.25}, id="delivered-only"),
+    ],
+)
 def test_an_empty_managed_rerun_scores_the_selected_point_its_earlier_run_holds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier_reaches_the_step: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    steps: list[tuple[int, float]],
+    own_metrics: dict[str, float] | None,
 ) -> None:
-    """A managed rerun in its trial's directory whose own run logged nothing is scored from the selected point in its earlier attempt's run, names that run as the source, marks the result as an earlier attempt's and keeps its own run as the capture's binding; when the merged history lacks the point, the attempt leaves nothing to score."""
-    steps = [(50, 0.5), (100, 0.25)] if earlier_reaches_the_step else [(50, 0.5)]
-    prior, ctx = _rerun(tmp_path, monkeypatch, earlier_steps=steps)
+    """A managed rerun in its trial's directory whose own run logged no trainer metrics is scored from the selected point in its earlier attempt's run, names that run as the source, marks the result as an earlier attempt's and keeps its own run as the capture's binding; when the merged history lacks the point, the attempt leaves nothing to score."""
+    prior, ctx = _rerun(tmp_path, monkeypatch, earlier_steps=steps, own_metrics=own_metrics)
     provenance: JsonObject = {}
-    if not earlier_reaches_the_step:
+    if steps[-1][0] != 100:
         with pytest.raises(NothingToScoreError, match="step 100"):
             run_extractor(ctx, _OBJECTIVE, provenance=provenance)
         assert ctx.earlier_files == []
@@ -161,20 +170,6 @@ def test_a_rerun_that_logged_other_metrics_but_not_the_objective_is_not_scored_f
     with pytest.raises(NothingToScoreError, match="though its trainer logged train/loss,"):
         run_extractor(ctx, _OBJECTIVE)
     assert ctx.earlier_files == []
-
-
-def test_a_rerun_holding_only_delivered_metrics_is_scored_from_its_earlier_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A rerun's run that holds only the ``phasesweep.*`` metrics an earlier reading delivered logged nothing of its trainer's, so a later reading still scores it from its earlier attempt's run."""
-    _, ctx = _rerun(
-        tmp_path,
-        monkeypatch,
-        earlier_steps=[(100, 0.25)],
-        own_metrics={"phasesweep.objective": 0.25},
-    )
-    assert run_extractor(ctx, _OBJECTIVE) == 0.25
-    assert ctx.earlier_files == ["mlflow:stopped"]
 
 
 def test_an_empty_rerun_meets_its_gate_from_the_earlier_runs_metric_param_and_tag(
