@@ -1103,10 +1103,19 @@ def test_runner_receipt_from_another_namespace_is_refused(
     assert terminal["returncode"] == 1
 
 
+@pytest.mark.parametrize(
+    ("reader", "match"),
+    [
+        pytest.param("read_pid_namespace", "PID namespace", id="pid_namespace"),
+        pytest.param("read_proc_starttime", "start time unavailable", id="proc_starttime"),
+        pytest.param("read_boot_id", "boot id", id="boot_id"),
+    ],
+)
 def test_runner_refuses_to_persist_a_receipt_without_a_pid_namespace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reader: str, match: str
 ) -> None:
-    _config, _app, registry, store = side_effect_app(tmp_path)
+    """A runner that cannot read its process identity leaves the handle launching."""
+    _config, _app, _registry, store = side_effect_app(tmp_path)
     claim_runner_handle(
         store,
         run_id="srv-no-namespace",
@@ -1114,9 +1123,9 @@ def test_runner_refuses_to_persist_a_receipt_without_a_pid_namespace(
         config_path=tmp_path / "exp.yaml",
         started_at=utc_now_iso(),
     )
-    monkeypatch.setattr(mcp_runner, "read_pid_namespace", lambda: None)
+    monkeypatch.setattr(mcp_runner, reader, lambda *_args: None)
 
-    with pytest.raises(RuntimeError, match="PID namespace"):
+    with pytest.raises(RuntimeError, match=match):
         mcp_runner._persist_spawned_handle(store=store, run_id="srv-no-namespace")
 
     pending = store.get("srv-no-namespace")

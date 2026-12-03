@@ -1558,40 +1558,6 @@ def test_runner_persists_spawned_handle_for_restart_recovery(
     assert terminal["result_snapshot"]["winners"] == []
 
 
-@pytest.mark.parametrize(
-    ("reader", "match"),
-    [
-        pytest.param("read_proc_starttime", "start time unavailable", id="proc_starttime"),
-        pytest.param("read_boot_id", "boot id", id="boot_id"),
-    ],
-)
-def test_runner_does_not_persist_a_receipt_without_process_identity(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    reader: str,
-    match: str,
-) -> None:
-    """A runner that cannot read its process identity leaves its claimed handle launching."""
-    store = RunStore(tmp_path / "state")
-    run_id = "srv-no-identity"
-    started_at = "2026-06-24T00:00:00Z"
-    claim_runner_handle(
-        store,
-        run_id=run_id,
-        config_sha256="0" * 64,
-        config_path=tmp_path / "exp.yaml",
-        started_at=started_at,
-    )
-    monkeypatch.setattr(mcp_runner, reader, lambda *_args: None)
-
-    with pytest.raises(RuntimeError, match=match):
-        mcp_runner._persist_spawned_handle(store=store, run_id=run_id)
-
-    pending = store.get(run_id)
-    assert pending is not None
-    assert pending.launch_state == "launching"
-
-
 @pytest.mark.integration
 def test_runner_enters_the_project_directory_after_its_identity_is_durable(
     tmp_path: Path,
