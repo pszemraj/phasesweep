@@ -29,9 +29,7 @@ from phasesweep.config.reference import (
     closest,
     first_sentence,
     loc_to_path,
-    lookup,
     packaged_reference,
-    plain_path,
     reference_notes,
 )
 from phasesweep.mcp.registry import _Allow, _Catalog, _Entry
@@ -439,48 +437,6 @@ def test_packaged_reference_notes_are_neither_the_title_block_nor_an_entry_comme
     assert not notes & {
         comment for entry in packaged_reference().entries for comment in entry.comments
     }
-
-
-@pytest.mark.parametrize(
-    "typed",
-    [
-        "phases[].sampler.type",
-        "phases.sampler.type",
-        "phases.0.sampler.type",
-        "phases[0].sampler.type",
-        "  phases[].sampler.type  ",
-    ],
-)
-def test_plain_path_accepts_every_spelling_of_one_key(typed: str) -> None:
-    """Brackets, indexes and variant tags never change which key is meant."""
-    assert plain_path(typed) == "phases.sampler.type"
-
-
-def test_lookup_returns_the_entry_and_everything_below_it() -> None:
-    """A key matches itself and its descendants, in every spelling."""
-    sampler = [entry.path for entry in lookup("phases[].sampler")]
-    assert sampler[0] == "phases[].sampler"
-    assert "phases[].sampler.type" in sampler
-    assert all(path.startswith("phases[].sampler") for path in sampler)
-    assert [entry.path for entry in lookup("phases.0.sampler")] == sampler
-    assert [entry.path for entry in lookup("phases.sampler")] == sampler
-    assert [entry.path for entry in lookup("inherit_env")] == []
-    exact = lookup("execution.inherit_env")
-    assert [entry.path for entry in exact] == ["execution.inherit_env"]
-    assert exact[0].signature.startswith('"all" | "none" | list[string]')
-
-
-def test_lookup_labels_each_variant_of_a_shared_key() -> None:
-    """A key several discriminator variants share returns one labelled entry per variant."""
-    paths = [entry.path for entry in lookup("metric.extractor.path")]
-    assert "metric.extractor[type=json].path" in paths
-    assert "metric.extractor[type=json_envelope].path" in paths
-    assert len(paths) == len(set(paths)) >= 2
-    low = [entry.path for entry in lookup("phases.search_space.lr.low")]
-    assert low == [
-        "phases[].search_space.<key>[type=float].low",
-        "phases[].search_space.<key>[type=int].low",
-    ]
 
 
 def test_closest_suggests_the_documented_key_for_a_partial_or_misspelled_one() -> None:

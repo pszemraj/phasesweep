@@ -16,7 +16,7 @@ import pytest
 
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.reference import reference_notes
+from phasesweep.config.reference import plain_path, reference_notes
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.generation import (
     _write_generation_state,
@@ -1196,7 +1196,17 @@ def test_explain_config_returns_entries_and_closest(tmp_path: Path) -> None:
     paths = [entry["path"] for entry in sampler["entries"]]
     assert paths[0] == "phases[].sampler"
     assert "phases[].sampler.type" in paths
-    assert app.explain_config("phases.0.sampler") == {**sampler, "key": "phases.0.sampler"}
+    for path in (
+        "phases[].sampler.type",
+        "phases.sampler.type",
+        "phases.0.sampler.type",
+        "phases[0].sampler.type",
+        "  phases[].sampler.type  ",
+    ):
+        assert plain_path(path) == "phases.sampler.type"
+    assert all(path.startswith("phases[].sampler") for path in paths)
+    for key in ("phases.0.sampler", "phases.sampler"):
+        assert app.explain_config(key) == {**sampler, "key": key}
     first = sampler["entries"][0]
     assert set(first) == {"path", "signature", "section", "description"}
     assert first["section"] == "Phases"
@@ -1204,9 +1214,16 @@ def test_explain_config_returns_entries_and_closest(tmp_path: Path) -> None:
     assert [(group["kind"], group["name"]) for group in sampler["rules"]] == [("section", "Phases")]
 
     variants = app.explain_config("metric.extractor.path")
-    assert {"metric.extractor[type=json].path", "metric.extractor[type=json_envelope].path"} <= {
-        entry["path"] for entry in variants["entries"]
-    }
+    variant_paths = [entry["path"] for entry in variants["entries"]]
+    assert {"metric.extractor[type=json].path", "metric.extractor[type=json_envelope].path"} <= set(
+        variant_paths
+    )
+    assert len(variant_paths) == len(set(variant_paths)) >= 2
+    low = app.explain_config("phases.search_space.lr.low")["entries"]
+    assert [entry["path"] for entry in low] == [
+        "phases[].search_space.<key>[type=float].low",
+        "phases[].search_space.<key>[type=int].low",
+    ]
 
     missing = app.explain_config("inherit_env")
     assert missing == {
@@ -1217,6 +1234,9 @@ def test_explain_config_returns_entries_and_closest(tmp_path: Path) -> None:
         "closest": ["execution.inherit_env"],
         "notes": "",
     }
+    exact = app.explain_config("execution.inherit_env")["entries"]
+    assert [entry["path"] for entry in exact] == ["execution.inherit_env"]
+    assert exact[0]["signature"].startswith('"all" | "none" | list[string]')
     assert sampler["notes"] == ""
     assert app.explain_config("zzzzzz")["closest"] == []
     assert app.explain_config(".")["found"] is False
