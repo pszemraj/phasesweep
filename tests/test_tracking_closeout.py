@@ -22,6 +22,7 @@ from phasesweep.engine.errors import (
     PhaseTimeoutError,
     StudyFingerprintMismatchError,
     TrackingSyncRefusedError,
+    TrackingTargetUnavailableError,
 )
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.paths import _experiment_dir
@@ -35,6 +36,7 @@ from phasesweep.engine.state import (
     _trial_interrupted,
 )
 from phasesweep.errors import (
+    OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
@@ -51,6 +53,7 @@ from phasesweep.runtime.terminal import REPORT_LOGGER, ReportBlock
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import (
+    OperationOutcomeUnknownError,
     OperationRejectedError,
     OperationUnavailableError,
 )
@@ -1221,36 +1224,75 @@ def test_sync_tracking_says_when_a_creation_inside_its_window_can_be_settled(
         assert not intent.exists()
 
 
+@pytest.mark.parametrize(
+    ("failure", "action", "exit_code"),
+    [
+        ("refused", OperatorAction.FIX_CONFIG, 1),
+        ("timeout", OperatorAction.RETRY, 75),
+        ("unavailable", OperatorAction.RETRY, 75),
+        ("outcome-unknown", OperatorAction.RETRY, 75),
+        ("creation-unconfirmed", OperatorAction.RETRY, 75),
+    ],
+)
 def test_a_run_whose_target_gives_no_answer_ends_with_the_retry_step(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+    action: OperatorAction,
+    exit_code: int,
 ) -> None:
-    """`phasesweep run` against a tracker that gives no answer to its target check is told to retry.
-
-    The refusal names the target and starts no trial, and the step is the retry `sync-tracking`
-    prints for the same tracker, not a configuration fix. The run exits 75, the status that tells
-    a process supervisor the same command can succeed later.
-    """
+    """A target check that gets no usable answer advises retrying the run."""
     config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
     experiment = Experiment.model_validate(config)
     assert experiment.mlflow is not None
+    timeout = TimeoutError("MLflow operation exceeded its deadline.")
+    errors = {
+        "refused": OperationRejectedError("MLflow experiment is missing or deleted."),
+        "timeout": timeout,
+        "unavailable": OperationUnavailableError("the tracking server refused the connection"),
+        "outcome-unknown": OperationOutcomeUnknownError("MLflow worker failed (exit 1)."),
+    }
 
-    def silent(request: dict[str, object], **kwargs: object) -> JsonObject:
-        raise TimeoutError("MLflow operation exceeded its deadline.")
+    def silent(request: dict[str, object], **_: object) -> JsonObject:
+        if failure != "creation-unconfirmed":
+            raise errors[failure]
+        if request["action"] == "resolve":
+            return {"experiment_id": "1"}
+        if request["action"] == "create":
+            raise timeout
+        return {"found": False}
 
     monkeypatch.setattr(session, "request_operation", silent)
     monkeypatch.setattr(worker, "request_operation", silent)
+    with pytest.raises(TrackingTargetUnavailableError) as refused:
+        session.require_tracking_target(
+            experiment.model_copy(update={"workdir": tmp_path / "direct"}),
+            generation_id="diagnostic",
+            environment={},
+            deadline=None,
+        )
+    assert refused.value.action is action
+    assert refused.value.remediation == (session.NO_ANSWER_STEP if exit_code == 75 else None)
+
     path = write_experiment_config(Path.cwd() / "experiment.yaml", experiment)
     capsys.readouterr()
-
-    assert invoke_cli_boundary(["run", str(path)], monkeypatch) == 75
+    assert invoke_cli_boundary(["run", str(path)], monkeypatch) == exit_code
 
     assert uploads == []
-    assert (
+    stderr = capsys.readouterr().err
+    target = (
         f"phasesweep: MLflow tracking target experiment_name={experiment.mlflow.experiment_name!r} "
-        f"at {experiment.mlflow.tracking_uri!r} did not answer within "
-        "timeout_seconds. No trial was started.\n"
-        "fix: Start the MLflow server or correct `mlflow.tracking_uri`, then run again.\n"
-    ) in capsys.readouterr().err
+        f"at {experiment.mlflow.tracking_uri!r}"
+    )
+    fix = "fix: Start the MLflow server or correct `mlflow.tracking_uri`, then run again.\n"
+    assert target in stderr and "No trial was started." in stderr
+    assert (fix in stderr) == (exit_code == 75)
+    if failure == "timeout":
+        assert (
+            f"{target} did not answer within timeout_seconds. No trial was started.\n{fix}"
+            in stderr
+        )
 
 
 def test_a_silent_search_names_a_creation_record_whatever_its_generation_id_holds(
