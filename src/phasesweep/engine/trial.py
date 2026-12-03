@@ -19,7 +19,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR
-from typing import Protocol
 
 import optuna
 from optuna.trial import FrozenTrial
@@ -164,37 +163,21 @@ def _fresh_rerun_reason(reason: str) -> str:
     )
 
 
-class UserAttrSink(Protocol):
-    """Where a trial's extracted evidence is recorded: a live trial, or a trial being rebuilt."""
+def record_trial_result(
+    previous: Mapping[str, object], result: TrialResult, *, overrides_json: str
+) -> JsonObject:
+    """Return extracted evidence attributes, replacing an earlier extraction's optional values.
 
-    @property
-    def user_attrs(self) -> Mapping[str, object]:
-        """Return the attributes recorded so far.
-
-        :return Mapping[str, object]: Attribute value by name.
-        """
-        ...
-
-    def set_user_attr(self, key: str, value: object) -> None:
-        """Record one attribute.
-
-        :param str key: Attribute name.
-        :param object value: JSON-serializable value.
-        """
-        ...
-
-
-def record_trial_result(trial: UserAttrSink, result: TrialResult, *, overrides_json: str) -> None:
-    """Persist extracted evidence, replacing an earlier extraction's optional attributes, before the terminal outcome.
-
-    :param UserAttrSink trial: Active trial, or trial being rebuilt, receiving the evidence.
+    :param Mapping[str, object] previous: The trial's attributes recorded so far.
     :param TrialResult result: Canonical extraction result.
     :param str overrides_json: Fully composed trainer overrides serialized as JSON.
+    :return JsonObject: Attributes to set, in recording order, before the terminal outcome.
     """
-    previous = trial.user_attrs
-    trial.set_user_attr(RETURN_CODE_ATTR, result.return_code)
-    trial.set_user_attr(DURATION_ATTR, result.duration_seconds)
-    trial.set_user_attr(OVERRIDES_ATTR, overrides_json)
+    attrs: JsonObject = {
+        RETURN_CODE_ATTR: result.return_code,
+        DURATION_ATTR: result.duration_seconds,
+        OVERRIDES_ATTR: overrides_json,
+    }
     optional: dict[str, str | float | None] = {}
     if result.objective_provenance is not None:
         optional[OBJECTIVE_PROVENANCE_ATTR] = json.dumps(
@@ -233,8 +216,8 @@ def record_trial_result(trial: UserAttrSink, result: TrialResult, *, overrides_j
             and value is not None
         ):
             optional[key] = None
-    for key, value in optional.items():
-        trial.set_user_attr(key, value)
+    attrs.update(optional)
+    return attrs
 
 
 # How far back from the end of ``stderr.log`` a failed trial's reason reads.

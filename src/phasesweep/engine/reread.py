@@ -123,21 +123,6 @@ _ADAPTIVE_SAMPLERS = frozenset({"tpe", "cmaes"})
 _COMPLETE = optuna.trial.TrialState.COMPLETE
 
 
-@dataclass
-class _AttrSheet:
-    """A trial's user attributes being rebuilt before the trial is written in one storage write."""
-
-    user_attrs: dict[str, object]
-
-    def set_user_attr(self, key: str, value: object) -> None:
-        """Set one attribute, as :meth:`optuna.Trial.set_user_attr` would.
-
-        :param str key: Attribute name.
-        :param object value: JSON-serializable value.
-        """
-        self.user_attrs[key] = value
-
-
 def _trainer_seconds(trial: optuna.trial.FrozenTrial) -> float | None:
     """Return a finished trial's trainer time when its trainer exited successfully.
 
@@ -243,17 +228,17 @@ def _reread_trial(
     _require_reread_time(experiment, phase, deadline, exhausted=result.deadline_exhausted)
     if result.evidence_unreadable and result.failure_reason is not None:
         raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
-    sheet = _AttrSheet(dict(trial.user_attrs))
+    attrs = dict(trial.user_attrs)
     # A re-read launches nothing, so a row whose wanted evidence does not exist fails and owes
     # no rerun; a later retry continues the directory, where the trainer can write it.
     result = replace(result, nothing_to_score=False)
-    record_trial_result(sheet, result, overrides_json=overrides_json)
+    attrs.update(record_trial_result(attrs, result, overrides_json=overrides_json))
     failure = result.failure_reason
     if failure is None:
-        sheet.user_attrs.pop(FAILURE_REASON_ATTR, None)
+        attrs.pop(FAILURE_REASON_ATTR, None)
     else:
-        sheet.user_attrs[FAILURE_REASON_ATTR] = failure
-    sheet.user_attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(
+        attrs[FAILURE_REASON_ATTR] = failure
+    attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(
         outcome.sequence,
         "success" if failure is None else "failure",
         metric=result.metric if failure is None else None,
@@ -267,7 +252,7 @@ def _reread_trial(
         datetime_complete=trial.datetime_complete,
         params=trial.params,
         distributions=trial.distributions,
-        user_attrs=sheet.user_attrs,
+        user_attrs=attrs,
         system_attrs=trial.system_attrs,
         intermediate_values=trial.intermediate_values,
         trial_id=trial._trial_id,

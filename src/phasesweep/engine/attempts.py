@@ -1303,7 +1303,10 @@ def _recover_completed_trial(
     elif result.nothing_to_score:
         cause = _fresh_rerun_reason(cause)
     try:
-        record_trial_result(active_trial, result, overrides_json=overrides_json)
+        for key, value in record_trial_result(
+            active_trial.user_attrs, result, overrides_json=overrides_json
+        ).items():
+            active_trial.set_user_attr(key, value)
         _record_stale_trial_outcome(
             study,
             trial,

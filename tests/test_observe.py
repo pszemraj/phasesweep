@@ -77,16 +77,18 @@ def test_retry_replaces_optional_trial_results(tmp_path: Path) -> None:
         objective_provenance=log_regex_provenance(),
         observed={"old": 3.0, "kept": 4.0},
     )
-    record_trial_result(trial, original, overrides_json="{}")
+    for key, value in record_trial_result(trial.user_attrs, original, overrides_json="{}").items():
+        trial.set_user_attr(key, value)
 
     study = optuna.load_study(study_name="retry", storage=_resolve_storage(storage))
     retained = study.get_trials()[0]
     retried = optuna.Trial(study, retained._trial_id)
-    record_trial_result(
-        retried,
+    for key, value in record_trial_result(
+        retried.user_attrs,
         replace(original, metric=0.5, constraints={}, gate_results=None, observed={"kept": 5.0}),
         overrides_json="{}",
-    )
+    ).items():
+        retried.set_user_attr(key, value)
     study.tell(retried, 0.5)
     completed = study.get_trials()[0]
     assert completed.user_attrs[constraint_attr("old")] is None
@@ -112,14 +114,17 @@ def test_retry_replaces_optional_trial_results(tmp_path: Path) -> None:
         duration_seconds=1.0,
         failure_reason="missing evidence",
     )
-    record_trial_result(failed, original, overrides_json="{}")
-    record_trial_result(failed, rejected, overrides_json="{}")
+    for key, value in record_trial_result(failed.user_attrs, original, overrides_json="{}").items():
+        failed.set_user_attr(key, value)
+    for key, value in record_trial_result(failed.user_attrs, rejected, overrides_json="{}").items():
+        failed.set_user_attr(key, value)
     assert failed.user_attrs[OBJECTIVE_PROVENANCE_ATTR] is None
     assert failed.user_attrs[constraint_attr("old")] is None
     assert failed.user_attrs[observed_attr("old")] is None
 
     fresh = study.ask()
-    record_trial_result(fresh, rejected, overrides_json="{}")
+    for key, value in record_trial_result(fresh.user_attrs, rejected, overrides_json="{}").items():
+        fresh.set_user_attr(key, value)
     assert OBJECTIVE_PROVENANCE_ATTR not in fresh.user_attrs
     assert GATES_ATTR not in fresh.user_attrs
     assert constraint_attr("old") not in fresh.user_attrs
