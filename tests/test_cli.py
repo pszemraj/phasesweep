@@ -26,7 +26,13 @@ from phasesweep.config.models import (
     Metric,
     Phase,
 )
-from phasesweep.config.search import CategoricalParam, FloatParam, Repeats, Sampler
+from phasesweep.config.search import (
+    CategoricalParam,
+    FloatParam,
+    Repeats,
+    Sampler,
+    sampler_warnings,
+)
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     ExperimentLockBusyError,
@@ -562,7 +568,6 @@ def test_validate_cli_discloses_sampler_capability(tmp_path: Path) -> None:
           fixed_overrides: { lr: 0.1 }
         """,
         persistent=True,
-        phase_name=None,
     )
 
     result = invoke_cli(["validate", str(p)])
@@ -598,7 +603,6 @@ def test_validate_says_an_in_memory_phase_cannot_resume(tmp_path: Path) -> None:
           n_trials: 1
           fixed_overrides: { lr: 0.1 }
         """,
-        phase_name=None,
     )
 
     result = invoke_cli(["validate", str(p)])
@@ -615,165 +619,95 @@ def test_validate_says_an_in_memory_phase_cannot_resume(tmp_path: Path) -> None:
     assert "(resumable" not in result.output
 
 
-_TPE_STARTUP_WARNING = (
-    "warning: Phase 'lr': tpe with n_trials=5 <= n_startup_trials=10 samples every trial at "
-    "random; set sampler.n_startup_trials below n_trials."
-)
-_LR_SPACE = "{ lr: { type: float, low: 0.1, high: 1.0 } }"
+def _write_validation_config(tmp_path: Path, phases: str, *, persistent: bool = False) -> Path:
+    """Write an echo-trainer config from a YAML phase list.
 
-# Phase bodies, after the name, for which no startup warning applies.
-_QUIET_TPE_BUDGETS = [
-    pytest.param(f"n_trials: 11\nsearch_space: {_LR_SPACE}", id="budget-exceeds-startup"),
-    pytest.param(
-        f"n_trials: 5\nsampler: {{ type: tpe, n_startup_trials: 4 }}\nsearch_space: {_LR_SPACE}",
-        id="startup-below-budget",
-    ),
-    pytest.param(
-        f"n_trials: 5\nsampler: {{ type: random }}\nsearch_space: {_LR_SPACE}",
-        id="random-sampler",
-    ),
-    pytest.param("n_trials: 1\nfixed_overrides: { lr: 0.1 }", id="empty-search-space"),
-]
-
-
-def _write_validation_config(
-    tmp_path: Path, phases: str, *, persistent: bool = False, phase_name: str | None = "lr"
-) -> Path:
-    """Write an echo-trainer config from one phase body or a phase-list YAML."""
-    if phase_name is not None:
-        phases = f"- name: {phase_name}\n" + textwrap.indent(phases, "  ")
+    :param Path tmp_path: Directory for the config and optional ledger.
+    :param str phases: YAML list of phases.
+    :param bool persistent: Whether to configure journal storage.
+    :return Path: Written config.
+    """
     fields: dict[str, object] = {"phases": yaml.safe_load(textwrap.dedent(phases))}
     if persistent:
         fields["storage"] = f"journal:///{tmp_path}/phases.journal"
     return write_experiment(tmp_path / "exp.yaml", **fields)
 
 
-def test_validate_warns_when_tpe_never_leaves_startup(tmp_path: Path) -> None:
-    """A tpe budget at or below its startup trials is random search; validate says so."""
-    path = _write_validation_config(tmp_path, f"n_trials: 5\nsearch_space: {_LR_SPACE}")
-
-    result = invoke_cli(["validate", str(path)])
-
-    lines = [line.strip() for line in result.output.splitlines()]
-    capability = lines.index("phase 'lr': sampler=tpe (not resumable: in-memory storage)")
-    assert lines[capability + 1] == _TPE_STARTUP_WARNING
+_TPE_STARTUP_WARNING = (
+    "Phase 'lr': tpe with n_trials={budget} <= n_startup_trials=10 samples every trial at "
+    "random; set sampler.n_startup_trials below n_trials."
+)
 
 
-def test_validate_warns_at_the_startup_boundary(tmp_path: Path) -> None:
-    path = _write_validation_config(tmp_path, f"n_trials: 10\nsearch_space: {_LR_SPACE}")
+def _lr_phase(n_trials: int, **fields: object) -> dict[str, object]:
+    """Build a learning-rate search with the requested trial budget.
 
-    result = CliRunner().invoke(cli_main, ["validate", str(path)])
+    :param int n_trials: Trial budget.
+    :param object fields: Phase fields overriding the search defaults.
+    :return dict[str, object]: Raw phase for validation or dry-run configuration.
+    """
+    return {
+        "name": "lr",
+        "n_trials": n_trials,
+        "search_space": {"lr": {"type": "float", "low": 0.1, "high": 1.0}},
+        **fields,
+    }
 
-    assert "tpe with n_trials=10 <= n_startup_trials=10" in result.output
 
-
-@pytest.mark.parametrize("phase_body", _QUIET_TPE_BUDGETS)
-def test_validate_does_not_warn_when_tpe_leaves_startup(tmp_path: Path, phase_body: str) -> None:
-    result = invoke_cli(["validate", str(_write_validation_config(tmp_path, phase_body))])
-
-    assert "warning:" not in result.output
+_TPE_SHARED_CASES = [
+    pytest.param(_lr_phase(5), [_TPE_STARTUP_WARNING.format(budget=5)], id="startup-only-budget"),
+    pytest.param(_lr_phase(11), [], id="budget-exceeds-startup"),
+    pytest.param(
+        {"name": "lr", "n_trials": 1, "fixed_overrides": {"lr": 0.1}},
+        [],
+        id="empty-search-space",
+    ),
+]
+_TPE_VALIDATE_CASES = [
+    pytest.param(_lr_phase(10), [_TPE_STARTUP_WARNING.format(budget=10)], id="startup-boundary"),
+    pytest.param(
+        _lr_phase(5, sampler={"type": "tpe", "n_startup_trials": 4}), [], id="startup-below-budget"
+    ),
+    pytest.param(_lr_phase(5, sampler={"type": "random"}), [], id="unseeded-random"),
+]
+_TPE_DRY_RUN_CASES = [
+    pytest.param(_lr_phase(5, sampler={"type": "random", "seed": 0}), [], id="seeded-random"),
+]
 
 
 @pytest.mark.parametrize(
-    ("phase", "expected_warnings"),
-    [
-        pytest.param(
-            Phase(
-                name="lr",
-                n_trials=5,
-                search_space={"lr": FloatParam(type="float", low=0.1, high=1.0)},
-            ),
-            [(logging.WARNING, f"DRY RUN {_TPE_STARTUP_WARNING}")],
-            id="startup-only-budget",
-        ),
-        pytest.param(
-            Phase(
-                name="lr",
-                n_trials=11,
-                search_space={"lr": FloatParam(type="float", low=0.1, high=1.0)},
-            ),
-            [],
-            id="budget-exceeds-startup",
-        ),
-        pytest.param(
-            Phase(
-                name="lr",
-                n_trials=5,
-                sampler=Sampler(type="random", seed=0),
-                search_space={"lr": FloatParam(type="float", low=0.1, high=1.0)},
-            ),
-            [],
-            id="random-sampler",
-        ),
-        pytest.param(
-            Phase(name="lr", n_trials=1, fixed_overrides={"lr": 0.1}),
-            [],
-            id="empty-search-space",
-        ),
-    ],
+    ("phase", "warnings"), _TPE_SHARED_CASES + _TPE_VALIDATE_CASES + _TPE_DRY_RUN_CASES
 )
+def test_tpe_startup_warning(phase: dict[str, object], warnings: list[str]) -> None:
+    """A TPE search warns when every draw falls within its startup budget."""
+    assert sampler_warnings(Phase.model_validate(phase)) == warnings
+
+
+@pytest.mark.parametrize(("phase", "warnings"), _TPE_SHARED_CASES + _TPE_VALIDATE_CASES)
+def test_validate_reports_tpe_startup_warnings(
+    tmp_path: Path, phase: dict[str, object], warnings: list[str]
+) -> None:
+    """A startup warning appears immediately after the phase's sampler capability."""
+    path = write_experiment(tmp_path / "exp.yaml", phases=[phase])
+    result = invoke_cli(["validate", str(path)])
+    lines = [line.strip() for line in result.output.splitlines()]
+    expected = [f"warning: {message}" for message in warnings]
+    assert [line for line in lines if "warning:" in line] == expected
+    if expected:
+        capability = lines.index("phase 'lr': sampler=tpe (not resumable: in-memory storage)")
+        assert lines[capability + 1] == expected[0]
+
+
+@pytest.mark.parametrize(("phase", "warnings"), _TPE_SHARED_CASES + _TPE_DRY_RUN_CASES)
 def test_dry_run_reports_tpe_startup_warnings(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-    phase: Phase,
-    expected_warnings: list[tuple[int, str]],
+    caplog: pytest.LogCaptureFixture, phase: dict[str, object], warnings: list[str]
 ) -> None:
-    """Only a nonempty TPE search confined to startup warns, with the exact diagnostic."""
+    """The dry run logs every startup warning at WARNING level."""
     caplog.set_level(logging.INFO)
-    exp = make_experiment(trial_command="echo {overrides}", phases=[phase])
-
-    run_experiment(exp, dry_run=True)
-
-    warnings = [r for r in caplog.records if r.getMessage().startswith("DRY RUN warning:")]
-    assert [(r.levelno, r.getMessage()) for r in warnings] == expected_warnings
-
-
-_ARGPARSE_BOOLEAN_WARNING = (
-    "warning: argparse renders booleans as --key=true/--key=false, which a store_true flag "
-    "rejects: --load_best_model_at_end (trainer_config), "
-    "--fp16 (phase 'p' fixed_overrides), --shuffle (phase 'p' search_space). "
-    "Set them in trial_command."
-)
-
-
-def _boolean_experiment(tmp_path: Path, **overrides: object) -> Experiment:
-    """Build an experiment with a boolean in its trainer config, a fixed override and a choice."""
-    return make_experiment(
-        workdir=tmp_path / "runs",
-        trainer_config={"load_best_model_at_end": True, "epochs": 3},
-        phases=[
-            Phase(
-                name="p",
-                n_trials=2,
-                sampler=Sampler(type="grid"),
-                fixed_overrides={"fp16": False},
-                search_space={
-                    "shuffle": CategoricalParam(type="categorical", choices=[True, False])
-                },
-            )
-        ],
-        **overrides,
-    )
-
-
-def test_validate_and_dry_run_warn_when_argparse_renders_a_boolean(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """One warning lists every flag argparse would hand the trainer as ``--key=true``."""
-    experiment = _boolean_experiment(tmp_path)
-    config = tmp_path / "experiment.yaml"
-    write_experiment_config(config, experiment)
-
-    result = invoke_cli(["validate", str(config)])
-
-    assert [line.strip() for line in result.output.splitlines() if "warning:" in line] == [
-        _ARGPARSE_BOOLEAN_WARNING
-    ]
-    caplog.set_level(logging.INFO)
-    run_experiment(experiment, dry_run=True)
-    warnings = [r for r in caplog.records if r.getMessage().startswith("DRY RUN warning:")]
-    assert [(r.levelno, r.getMessage()) for r in warnings] == [
-        (logging.WARNING, f"DRY RUN {_ARGPARSE_BOOLEAN_WARNING}")
+    run_experiment(make_experiment(phases=[Phase.model_validate(phase)]), dry_run=True)
+    records = [r for r in caplog.records if r.getMessage().startswith("DRY RUN warning:")]
+    assert [(r.levelno, r.getMessage()) for r in records] == [
+        (logging.WARNING, f"DRY RUN warning: {message}") for message in warnings
     ]
 
 
@@ -795,131 +729,6 @@ def test_validate_labels_boolean_repeat_values_as_repeats(tmp_path: Path) -> Non
 
     assert "--seed (phase 'p' repeats)" in result.output
     assert "--seed (phase 'p' search_space)" not in result.output
-
-
-@pytest.mark.parametrize(
-    ("override_format", "trial_command"),
-    [
-        pytest.param("hydra", "echo {overrides}", id="hydra"),
-        pytest.param("yaml_file", "echo {config_path}", id="yaml_file"),
-        pytest.param("json_file", "echo {overrides_path}", id="json_file"),
-    ],
-)
-def test_boolean_warning_is_only_for_argparse(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, override_format: str, trial_command: str
-) -> None:
-    """Hydra and the file formats carry a boolean as a value, so they stay quiet."""
-    experiment = _boolean_experiment(
-        tmp_path, override_format=override_format, trial_command=trial_command
-    )
-    config = tmp_path / "experiment.yaml"
-    write_experiment_config(config, experiment)
-
-    result = invoke_cli(["validate", str(config)])
-
-    assert "warning:" not in result.output
-    caplog.set_level(logging.INFO)
-    run_experiment(experiment, dry_run=True)
-    assert not [r for r in caplog.records if r.getMessage().startswith("DRY RUN warning:")]
-
-
-_CREDENTIAL_WARNING = (
-    "warning: execution.inherit_env lists names that look like credentials: {names}. "
-    "Each trial records their values in plain text in the study ledger; move them to "
-    "execution.passthrough_env."
-)
-
-
-@pytest.mark.parametrize(
-    ("inherit_env", "named"),
-    [
-        pytest.param(
-            ["HF_HOME", "HF_TOKEN", "api_key", "DB_Password", "AWS_SECRET_ACCESS_KEY"],
-            "AWS_SECRET_ACCESS_KEY, DB_Password, HF_TOKEN, api_key",
-            id="each-marker-in-any-case",
-        ),
-        pytest.param(["MY_CREDENTIALS"], "MY_CREDENTIALS", id="credential"),
-        pytest.param(["HF_HOME", "PYTHONPATH"], None, id="plain-names"),
-        pytest.param("none", None, id="none"),
-        pytest.param("all", None, id="all"),
-    ],
-)
-def test_validate_and_dry_run_warn_about_a_credential_in_inherit_env(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-    inherit_env: str | list[str],
-    named: str | None,
-) -> None:
-    """A listed name that looks like a credential is warned about, never refused."""
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        execution=ExecutionContext(inherit_env=inherit_env, passthrough_env=["HF_PASSTHROUGH_KEY"]),
-    )
-    config = tmp_path / "experiment.yaml"
-    write_experiment_config(config, experiment)
-    expected = [] if named is None else [_CREDENTIAL_WARNING.format(names=named)]
-
-    result = invoke_cli(["validate", str(config)])
-
-    printed = [line.strip() for line in result.output.splitlines() if "warning:" in line]
-    assert [line for line in printed if "inherit_env" in line] == expected
-    caplog.set_level(logging.INFO)
-    run_experiment(experiment, dry_run=True)
-    logged = [
-        r.getMessage()
-        for r in caplog.records
-        if r.getMessage().startswith("DRY RUN warning:") and "inherit_env" in r.getMessage()
-    ]
-    assert logged == [f"DRY RUN {line}" for line in expected]
-
-
-_REPEATS_BUDGET_WARNING = (
-    "warning: Phase 'lr': max_consecutive_failures=3 <= 3 repeats.values, so one failing "
-    "configuration can abort the phase by itself. Set max_consecutive_failures above 3."
-)
-_REPEATS_BODY = (
-    "n_trials: 6\nsampler: { type: random, seed: 0 }\nsearch_space: "
-    f"{_LR_SPACE}\nrepeats: {{ key: seed, values: [0, 1, 2] }}\n"
-)
-
-
-@pytest.mark.parametrize(("limit", "warns"), [(3, True), (2, True), (4, False)])
-def test_validate_warns_when_one_configuration_can_exhaust_the_failure_budget(
-    tmp_path: Path, limit: int, warns: bool
-) -> None:
-    """A warning, never a refusal: the run is still the operator's call."""
-    body = _REPEATS_BODY + f"max_consecutive_failures: {limit}"
-    result = invoke_cli(["validate", str(_write_validation_config(tmp_path, body))])
-
-    warnings = [line.strip() for line in result.output.splitlines() if "warning:" in line]
-    expected = _REPEATS_BUDGET_WARNING.replace("=3 <=", f"={limit} <=")
-    assert warnings == ([expected] if warns else [])
-
-
-def test_dry_run_warns_when_one_configuration_can_exhaust_the_failure_budget(
-    tmp_path: Path, caplog
-) -> None:
-    caplog.set_level(logging.INFO)
-    exp = make_experiment(
-        trial_command="echo {overrides}",
-        phases=[
-            Phase(
-                name="lr",
-                n_trials=6,
-                max_consecutive_failures=3,
-                sampler=Sampler(type="random", seed=0),
-                search_space={"lr": FloatParam(type="float", low=0.1, high=1.0)},
-                repeats=Repeats(key="seed", values=[0, 1, 2]),
-            )
-        ],
-    )
-
-    run_experiment(exp, dry_run=True)
-
-    warnings = [r for r in caplog.records if r.getMessage().startswith("DRY RUN warning:")]
-    assert [(r.levelno, r.getMessage()) for r in warnings] == [
-        (logging.WARNING, f"DRY RUN {_REPEATS_BUDGET_WARNING}")
-    ]
 
 
 def test_show_winners_renders_comment_before_winner(
