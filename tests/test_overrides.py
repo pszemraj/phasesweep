@@ -162,37 +162,6 @@ def test_compose_trainer_input_replaces_exact_leaf_but_rejects_scalar_descent() 
         compose_trainer_input({"model": "pretrained/model"}, {"model.depth": 8}, "json_file")
 
 
-def test_yaml_file_is_the_default_and_requires_config_path(tmp_path: Path) -> None:
-    valid = write_yaml(
-        tmp_path,
-        """
-        experiment: yaml_first
-        trial_command: "python train.py {config_path}"
-        trainer_config:
-          model: {depth: 4}
-          optimizer: {lr: 0.001}
-        metric:
-          name: loss
-          goal: minimize
-          extractor: {type: json_envelope, objective_name: loss, split: test, policy: test}
-        phases:
-          - name: depth
-            n_trials: 1
-            search_space:
-              model.depth: {type: int, low: 4, high: 8}
-        """,
-    )
-
-    experiment = load_experiment(valid)
-    assert experiment.override_format == "yaml_file"
-    assert experiment.trainer_config["model"]["depth"] == 4
-
-    invalid = valid.with_name("missing-placeholder.yaml")
-    invalid.write_text(valid.read_text().replace("{config_path}", "--fixed"))
-    with pytest.raises(ValidationError, match=r"trial_command lacks \{config_path\}"):
-        load_experiment(invalid)
-
-
 def test_validate_refuses_a_recursive_yaml_trainer_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -282,25 +251,6 @@ def test_cli_format_rejects_unrenderable_trainer_config_leaf(
             trainer_config={"opt": {"leaf": leaf}},
         )
     assert hint in str(caught.value)
-
-
-@pytest.mark.parametrize(
-    ("override_format", "placeholder"),
-    [("argparse", "overrides"), ("hydra", "overrides"), ("json_file", "overrides_path")],
-)
-def test_cli_format_requires_overrides_placeholder_when_trainer_config_is_set(
-    override_format: str, placeholder: str
-) -> None:
-    constant = {"override_format": override_format, "n_trials": 1, "search_space": {}}
-
-    make_experiment(trial_command="echo constant", **constant)
-    with pytest.raises(ValidationError, match=rf"trial_command lacks \{{{placeholder}\}}"):
-        make_experiment(
-            trial_command="echo constant", trainer_config={"model": {"depth": 4}}, **constant
-        )
-    make_experiment(
-        trial_command=f"echo {{{placeholder}}}", trainer_config={"model": {"depth": 4}}, **constant
-    )
 
 
 def test_cli_format_reports_a_base_the_overrides_cannot_descend_through() -> None:

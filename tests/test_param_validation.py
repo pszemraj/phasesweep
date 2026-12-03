@@ -5,12 +5,15 @@ from __future__ import annotations
 import re
 import sys
 import warnings
+from pathlib import Path
 
 import optuna
 import pytest
+import yaml
 from optuna.exceptions import ExperimentalWarning
 from pydantic import ValidationError
 
+from phasesweep import load_experiment
 from phasesweep.config.common import _find_prefix_collisions
 from phasesweep.config.models import Constraint, Phase
 from phasesweep.config.search import (
@@ -420,40 +423,69 @@ def test_find_prefix_collisions() -> None:
 
 
 @pytest.mark.parametrize(
-    ("template", "override_format", "search_space", "fixed_overrides", "match"),
+    ("override_format", "inputs", "placeholder"),
     [
-        (
-            "python train.py --out {trial_dir}/result.json",
+        pytest.param(
             "argparse",
-            {"lr": FloatParam(type="float", low=1e-5, high=1e-3, log=True)},
-            None,
-            r"trial_command lacks \{overrides\}",
+            {"search_space": {"lr": FloatParam(type="float", low=1e-5, high=1e-3, log=True)}},
+            "overrides",
+            id="search-space",
         ),
-        (
-            "python train.py --out {trial_dir}/result.json",
+        pytest.param(
+            "argparse", {"fixed_overrides": {"lr": 1e-3}}, "overrides", id="fixed-overrides"
+        ),
+        pytest.param(
             "argparse",
+            {"trainer_config": {"model": {"depth": 4}}},
+            "overrides",
+            id="argparse-config",
+        ),
+        pytest.param(
+            "hydra", {"trainer_config": {"model": {"depth": 4}}}, "overrides", id="hydra-config"
+        ),
+        pytest.param(
+            "json_file",
+            {"trainer_config": {"model": {"depth": 4}}},
+            "overrides_path",
+            id="json-config",
+        ),
+        pytest.param(
             None,
-            {"lr": 1e-3},
-            r"trial_command lacks \{overrides\}",
+            {
+                "trainer_config": {"model": {"depth": 4}, "optimizer": {"lr": 1e-3}},
+                "search_space": {"model.depth": {"type": "int", "low": 4, "high": 8}},
+            },
+            "config_path",
+            id="yaml-default",
         ),
     ],
 )
 def test_trial_command_requires_live_override_placeholder(
-    template: str,
-    override_format: str,
-    search_space: dict | None,
-    fixed_overrides: dict | None,
-    match: str,
+    tmp_path: Path, override_format: str | None, inputs: dict[str, object], placeholder: str
 ) -> None:
-    """Override-bearing phases must expose the active placeholder to the trainer."""
-    with pytest.raises(ValueError, match=match):
-        make_experiment(
-            trial_command=template,
-            override_format=override_format,
-            n_trials=1,
-            search_space=search_space or {},
-            fixed_overrides=fixed_overrides or {},
-        )
+    """An input the trainer needs must have its active placeholder in the command."""
+    invalid = "python train.py --out {trial_dir}/result.json"
+    valid = f"python train.py {{{placeholder}}}"
+    match = rf"trial_command lacks \{{{placeholder}\}}"
+    if override_format is not None:
+        base = {"override_format": override_format, "n_trials": 1, "search_space": {}}
+        if "trainer_config" in inputs:
+            make_experiment(trial_command=invalid, **base)
+            make_experiment(trial_command=valid, **(base | inputs))
+        with pytest.raises(ValidationError, match=match):
+            make_experiment(trial_command=invalid, **(base | inputs))
+    else:
+        path = tmp_path / "experiment.yaml"
+        config = make_experiment(
+            override_format="yaml_file", trial_command=valid, n_trials=1, **inputs
+        ).model_dump(mode="json", exclude={"override_format"})
+        path.write_text(yaml.safe_dump(config), encoding="utf-8")
+        experiment = load_experiment(path)
+        assert experiment.override_format == "yaml_file"
+        assert experiment.trainer_config["model"]["depth"] == 4
+        path.write_text(yaml.safe_dump({**config, "trial_command": invalid}), encoding="utf-8")
+        with pytest.raises(ValidationError, match=match):
+            load_experiment(path)
 
 
 @pytest.mark.parametrize(
