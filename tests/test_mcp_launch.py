@@ -289,18 +289,6 @@ def test_capacity_refusal_qualifies_unobservable_runner_liveness(
     assert live_runs(store) == [handle]
 
 
-def test_safe_tool_redacts_unexpected_exception() -> None:
-    async def boom() -> None:
-        raise OSError("/tmp/SECRET_PATH/config.yaml")
-
-    with pytest.raises(ValueError) as excinfo:
-        asyncio.run(_safe_tool(boom, "boom")())
-    assert str(excinfo.value) == (
-        "internal server error in boom; report it to the operator and do not retry immediately"
-    )
-    assert "SECRET_PATH" not in str(excinfo.value)
-
-
 @pytest.mark.parametrize(
     ("allow", "kwargs", "action"),
     [

@@ -22,7 +22,7 @@ from phasesweep.mcp.errors import (
     LaunchInProgressError,
     UnknownRunError,
 )
-from phasesweep.mcp.server import CATALOG_RESOURCE_URI, PROMPT_RUN_AND_MONITOR
+from phasesweep.mcp.server import CATALOG_RESOURCE_URI, PROMPT_RUN_AND_MONITOR, _safe_tool
 from phasesweep.mcp.tool_names import (
     TOOL_AWAIT_RUN,
     TOOL_CANCEL_RUN,
@@ -686,5 +686,11 @@ def test_fastmcp_unexpected_errors_do_not_leak_internal_details(
     leaked = call_mcp_tool(app, TOOL_INSPECT_EXPERIMENT, {"experiment_id": "e2e_lm"})
 
     assert leaked.isError is True
-    assert "internal server error" in leaked.content[0].text
+    message = (
+        f"internal server error in {TOOL_INSPECT_EXPERIMENT}; "
+        "report it to the operator and do not retry immediately"
+    )
+    assert message in leaked.content[0].text
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        asyncio.run(_safe_tool(app.validate, TOOL_INSPECT_EXPERIMENT)("e2e_lm"))
     assert "SECRET_PATH" not in leaked.content[0].text
