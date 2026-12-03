@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path, PurePosixPath
-from typing import Literal, Protocol, TextIO
+from typing import Literal, TextIO
 
 #: Name of the logger whose records are a run's report: the lines a person reads on the console.
 REPORT_LOGGER = "phasesweep.report"
@@ -39,18 +39,10 @@ _DEFAULT_WIDTH = 80
 MIN_TEXT_WIDTH = 20
 
 
-class _SupportsIsatty(Protocol):
-    """The one stream method the colour decision reads."""
-
-    def isatty(self) -> bool:
-        """Report whether the stream is attached to a terminal."""
-        ...
-
-
-def use_color(stream: _SupportsIsatty) -> bool:
+def use_color(stream: TextIO) -> bool:
     """Decide whether styled text may be written to ``stream``.
 
-    :param _SupportsIsatty stream: Stream the text is about to be written to.
+    :param TextIO stream: Stream the text is about to be written to.
     :return bool: ``True`` when ANSI styling is appropriate for that stream.
     """
     return stream.isatty() and "NO_COLOR" not in os.environ
