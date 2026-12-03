@@ -822,9 +822,10 @@ def _capture(client: _SdkClient, request: CaptureRequest) -> JsonObject:
                     )
             final = client.get_run(binding["run_id"])
             verify_remote(final, binding)
-            if borrowed and final.info.status != status and time.monotonic() < stop:
+            if borrowed and final.info.status != status:
                 # The stand-in changed under the read, so its history may have grown: the
-                # observations and the status must come from one reading of the run.
+                # observations and the status must come from one reading of the run. A run's
+                # status changes a bounded number of times, and the worker's budget ends it.
                 continue
             if final.info.status != status or not readable_run_state(
                 status, binding["run_mode"], final.data.tags, borrowed=borrowed

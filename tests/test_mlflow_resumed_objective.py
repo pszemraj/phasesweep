@@ -359,7 +359,8 @@ def test_a_stand_in_that_logs_and_finishes_during_capture_is_read_again() -> Non
                 "objective": spec.model_dump(),
             },
             "settings": {"timeout_seconds": 10},
-            "timeout_at": time.monotonic() + 10,
+            # Already inside the reporting reserve: the second reading still happens.
+            "timeout_at": time.monotonic(),
         },
     )
 
