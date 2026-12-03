@@ -20,7 +20,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from phasesweep.config.models import Phase
+from phasesweep.config.models import GpuPolicy, Phase
 from phasesweep.config.search import IntParam
 from phasesweep.errors import GpuConfigurationError, operator_step
 from phasesweep.runtime.files import open_lock_file
@@ -76,26 +76,6 @@ def test_gpu_pool_allows_no_gpu_when_opted_in(monkeypatch):
     with pool.acquire() as gid:
         assert gid.visible_devices is None
         assert gid.lease_fds == ()
-
-
-@pytest.mark.parametrize(
-    ("gpu_kwargs", "visible", "lease_count"),
-    [
-        pytest.param({"explicit_ids": [3]}, "3", 1, id="default-single-device"),
-        pytest.param(
-            {"explicit_ids": [0, 1, 2], "policy": "whole_node"},
-            "0,1,2",
-            3,
-            id="whole-node-all-devices",
-        ),
-    ],
-)
-def test_single_job_assigns_configured_gpu_ids(gpu_kwargs, visible, lease_count) -> None:
-    """Default acquisition isolates one GPU; whole-node acquisition leases every configured GPU."""
-    pool = GpuPool.create(n_jobs=1, **gpu_kwargs)
-    with pool.acquire() as gid:
-        assert gid.visible_devices == visible
-        assert len(gid.lease_fds) == lease_count
 
 
 def test_whole_node_policy_cancels_while_waiting_for_host_lock(tmp_path, monkeypatch) -> None:
@@ -779,19 +759,25 @@ def test_configured_invalid_visibility_is_rejected(
             "0,1",
             id="whole-node-pool-releases-partial-leases",
         ),
+        pytest.param([3], None, 1, "3", id="default-pool-restores-candidate"),
+        pytest.param([0, 1, 2], "whole_node", 3, "0,1,2", id="whole-node-leases-all-devices"),
     ],
 )
 def test_lock_layer_failure_rolls_back_gpu_pool(
     tmp_path,
     monkeypatch,
     explicit_ids: list[int],
-    policy: str,
+    policy: GpuPolicy | None,
     fail_on_call: int,
     expected_visible: str,
 ) -> None:
     """A lock failure restores candidates and permits a later acquisition."""
     monkeypatch.setattr("phasesweep.runtime.gpu.lock_dir", lambda: tmp_path)
-    pool = GpuPool.create(n_jobs=1, explicit_ids=explicit_ids, policy=policy)
+    pool = (
+        GpuPool.create(n_jobs=1, explicit_ids=explicit_ids)
+        if policy is None
+        else GpuPool.create(n_jobs=1, explicit_ids=explicit_ids, policy=policy)
+    )
     calls = {"n": 0}
 
     def flaky_lease(device: GpuDevice) -> object:
@@ -810,6 +796,7 @@ def test_lock_layer_failure_rolls_back_gpu_pool(
     ]
     with pool.acquire(deadline=time.monotonic() + 2.0) as gid:
         assert gid.visible_devices == expected_visible
+        assert len(gid.lease_fds) == len(explicit_ids)
 
 
 def test_pid_stamp_failure_releases_the_flock(monkeypatch) -> None:
