@@ -286,35 +286,26 @@ def test_explain_phases_is_a_compact_index_to_its_children() -> None:
     assert len(out) < 8000
 
 
-def test_explain_unknown_key_exits_two_with_closest_matches() -> None:
-    """A miss goes to stderr, names the closest documented keys and prints nothing else."""
-    code, out, err = _explain("inherit_env")
-    assert code == 2
-    assert out == ""
-    assert err == (
-        "phasesweep explain: no config key matches 'inherit_env'. Closest:\n"
-        "phasesweep explain execution.inherit_env\n"
-    )
-    code, out, err = _explain("phases.sampler.typ")
-    assert code == 2
-    assert out == ""
-    assert err.splitlines() == [
-        "phasesweep explain: no config key matches 'phases.sampler.typ'. Closest:",
-        "phasesweep explain 'phases[].sampler.type'",
-        "phasesweep explain 'phases[].sampler'",
-        "phasesweep explain 'phases[].sampler.seed'",
-    ]
-
-
 @pytest.mark.parametrize("key", ["n_trials", "sampler.sed", "phases.sampler.typ", "inherit_env"])
 def test_every_suggestion_is_a_whole_command_that_a_shell_runs_and_explain_accepts(
     key: str,
 ) -> None:
     """Each suggestion is one line, quoted for the shell with nothing glued to it, and running it finds the key."""
-    _, _, err = _explain(key)
-
-    suggestions = err.splitlines()[1:]
+    code, out, err = _explain(key)
+    assert code == 2
+    assert out == ""
+    heading, *suggestions = err.splitlines()
+    assert heading == f"phasesweep explain: no config key matches {key!r}. Closest:"
+    assert err.endswith("\n")
     assert suggestions
+    if key == "inherit_env":
+        assert suggestions == ["phasesweep explain execution.inherit_env"]
+    elif key == "phases.sampler.typ":
+        assert suggestions == [
+            "phasesweep explain 'phases[].sampler.type'",
+            "phasesweep explain 'phases[].sampler'",
+            "phasesweep explain 'phases[].sampler.seed'",
+        ]
     for line in suggestions:
         words = shlex.split(line)
         assert words[:2] == ["phasesweep", "explain"]
