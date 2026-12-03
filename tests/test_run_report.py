@@ -1550,42 +1550,11 @@ def test_a_resumed_run_counts_the_trials_a_previous_run_recorded(
     assert f"details: phasesweep show-winners {config} --set 'phases[p].n_trials=4'\n" in err
 
 
+@pytest.mark.parametrize("rerun", [False, True], ids=["interrupted", "rerun-completed"])
 def test_phase_counts_keep_an_interrupted_trial_out_of_the_counted_and_earlier_totals(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rerun: bool
 ) -> None:
     """The headline's counts follow the engine's rule: an interrupted trial never counts, nor is it earlier."""
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    experiment = make_experiment(
-        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), n_trials=2, gpu_policy="none"
-    )
-    winner = run_experiment(experiment)["p"]
-    add_synthetic_trial(
-        phase_study(experiment),
-        state=optuna.trial.TrialState.FAIL,
-        user_attrs={
-            GENERATION_ID_ATTR: "an-earlier-generation",
-            TRIAL_OUTCOME_ATTR: trial_outcome(9, "interrupted", cause="interrupted by SIGINT"),
-        },
-    )
-
-    counts = _phase_counts(
-        validate_ledger(experiment),
-        experiment,
-        experiment.phases[0],
-        study_name(experiment),
-        "this-run",
-        winner,
-    )
-
-    assert counts is not None
-    assert (counts.complete, counts.interrupted) == (2, 1)
-    assert (counts.counted, counts.earlier) == (2, 2)
-
-
-def test_phase_counts_name_no_interrupted_trial_that_a_rerun_replaced(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An interrupted trial its rerun completed is no pending work, so the summary counts none."""
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     experiment = make_experiment(
         persistent=tmp_path, trainer=write_constant_trainer(tmp_path), n_trials=2, gpu_policy="none"
@@ -1596,15 +1565,18 @@ def test_phase_counts_name_no_interrupted_trial_that_a_rerun_replaced(
         study,
         state=optuna.trial.TrialState.FAIL,
         user_attrs={
-            TRIAL_OUTCOME_ATTR: trial_outcome(9, "interrupted", cause="interrupted by SIGINT")
+            **({} if rerun else {GENERATION_ID_ATTR: "an-earlier-generation"}),
+            TRIAL_OUTCOME_ATTR: trial_outcome(9, "interrupted", cause="interrupted by SIGINT"),
         },
     )
-    add_synthetic_trial(
-        study,
-        state=optuna.trial.TrialState.COMPLETE,
-        value=0.5,
-        user_attrs={RERUN_OF_ATTR: 2, TRIAL_OUTCOME_ATTR: trial_outcome(10, "success")},
-    )
+
+    if rerun:
+        add_synthetic_trial(
+            study,
+            state=optuna.trial.TrialState.COMPLETE,
+            value=0.5,
+            user_attrs={RERUN_OF_ATTR: 2, TRIAL_OUTCOME_ATTR: trial_outcome(10, "success")},
+        )
 
     counts = _phase_counts(
         validate_ledger(experiment),
@@ -1616,7 +1588,9 @@ def test_phase_counts_name_no_interrupted_trial_that_a_rerun_replaced(
     )
 
     assert counts is not None
-    assert (counts.complete, counts.interrupted) == (3, 0)
+    assert (counts.complete, counts.interrupted) == ((3, 0) if rerun else (2, 1))
+    if not rerun:
+        assert (counts.counted, counts.earlier) == (2, 2)
 
 
 def test_the_summary_says_how_many_results_reran_an_interrupted_trial(
