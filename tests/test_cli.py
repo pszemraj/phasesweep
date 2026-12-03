@@ -280,29 +280,22 @@ def _environment_contract_experiment(tmp_path: Path, case: dict) -> Experiment:
 
 
 @pytest.mark.parametrize(("case", "expected"), _ENVIRONMENT_CONTRACT_CASES)
-def test_validate_discloses_environment_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: dict, expected: str
-) -> None:
-    """``validate`` prints the static environment contract and never reads the ambient one."""
-    monkeypatch.setenv("PHASESWEEP_TEST_AMBIENT_SECRET", "leak")
-    experiment = _environment_contract_experiment(tmp_path, case)
-    config = tmp_path / "experiment.yaml"
-    write_experiment_config(config, experiment)
-
-    result = invoke_cli(["validate", str(config)])
-
-    lines = [line.strip() for line in result.output.splitlines() if "environment:" in line]
-    assert lines == [expected]
-    assert "leak" not in result.output
-    assert "PHASESWEEP_TEST_AMBIENT_SECRET" not in result.output
-
-
-@pytest.mark.parametrize(("case", "expected"), _ENVIRONMENT_CONTRACT_CASES)
 def test_dry_run_logs_environment_contract(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, case: dict, expected: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: dict,
+    expected: str,
 ) -> None:
-    """``run --dry-run`` logs the same environment line ``validate`` prints."""
+    """Validation prints the environment contract without reading ambient secrets, and dry-run logs it."""
     experiment = _environment_contract_experiment(tmp_path, case)
+    with monkeypatch.context() as env:
+        env.setenv("PHASESWEEP_TEST_AMBIENT_SECRET", "leak")
+        config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+        output = invoke_cli(["validate", str(config)]).output
+    assert [line.strip() for line in output.splitlines() if "environment:" in line] == [expected]
+    assert "leak" not in output
+    assert "PHASESWEEP_TEST_AMBIENT_SECRET" not in output
 
     with caplog.at_level(logging.INFO):
         run_experiment(experiment, dry_run=True)
