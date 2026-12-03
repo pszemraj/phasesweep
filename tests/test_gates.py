@@ -17,6 +17,7 @@ from phasesweep.evidence.models import (
     ArtifactSizeGate,
     JsonEqualsGate,
     JsonExtractor,
+    JsonScalarBoundGate,
     RequiredFileGate,
     Sha256Gate,
 )
@@ -187,6 +188,17 @@ def test_json_equals_gate_requires_matching_json_type(tmp_path: Path) -> None:
     assert [result.passed for result in results] == [True, False, False]
     assert "bool" in results[1].detail
     assert "float" in results[2].detail
+
+
+def test_json_scalar_gate_rejects_overflowed_number(tmp_path: Path) -> None:
+    """A JSON numeric literal that overflows fails the finite-number guard."""
+    (tmp_path / "result.json").write_text('{"value": 1e999}')
+    gate = JsonScalarBoundGate(type="json_scalar_bound", path="result.json", key="value", min=0)
+
+    result = evaluate_gates(make_trial_context(tmp_path), [gate])[0]
+
+    assert result.passed is False
+    assert result.detail == "value was non-finite: inf"
 
 
 def _json_equals_gate_yaml(value_literal: str) -> str:
