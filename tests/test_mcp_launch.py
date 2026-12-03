@@ -519,6 +519,7 @@ def test_capacity_refusal_notes_runs_files_only_for_the_records_it_lists() -> No
         ("malformed_handle", "`srv-broken`", "srv-broken"),
         ("orphan_config", "`srv-orphan`", "srv-orphan"),
         ("unsafe_handle_name", "`runs/not a run id.json`", None),
+        pytest.param("mixed_records", "", None, id="mixed-inventory"),
     ],
 )
 def test_launch_names_unreadable_run_records_and_passes_once_they_are_moved_away(
@@ -528,19 +529,35 @@ def test_launch_names_unreadable_run_records_and_passes_once_they_are_moved_away
     listed: str,
     run_id: str | None,
 ) -> None:
-    """The refusal lists each blocking record and the step that clears it, which a launch then passes."""
+    """Inventory keeps valid handles and reports unreadable records that block a launch."""
     config, app, _registry, store = side_effect_app(tmp_path)
     captured = patch_popen_capture(monkeypatch)
     state_dir = tmp_path / "state"
-    if record_kind in {"empty_handle", "malformed_handle"}:
+    if record_kind in {"empty_handle", "malformed_handle", "mixed_records"}:
         handle_text = "" if record_kind == "empty_handle" else "{not valid json"
-        (state_dir / "runs" / "srv-broken.json").write_text(handle_text)
+        with open_private_text(state_dir / "runs" / "srv-broken.json", "x") as output:
+            output.write(handle_text)
         store.log_path("srv-broken").write_text("runner output\n")
-    elif record_kind == "orphan_config":
+    if record_kind in {"orphan_config", "mixed_records"}:
         with open_private_text(store.config_snapshot_path("srv-orphan"), "x") as output:
             output.write("experiment: srv\n")
-    else:
+    if record_kind == "unsafe_handle_name":
         (state_dir / "runs" / "not a run id.json").write_text("{not valid json")
+    if record_kind == "mixed_records":
+        valid_ids = {"exp-valid", "exp-valid-2"}
+        for valid_id in sorted(valid_ids):
+            store.create(make_run_handle(run_id=valid_id))
+        store.status_path("srv-orphan").write_text("{}\n")
+        store.status_path("srv-dangling").symlink_to("missing-status.json")
+        store.log_path("srv-directory").mkdir()
+        (state_dir / "logs" / "srv-transition.transition.lock").write_text("")
+        store.heartbeat_path("srv-heartbeat").write_text("")
+        handles, unreadable_records = store.launch_inventory()
+        assert {handle.run_id for handle in handles} == valid_ids
+        kinds = ("broken", "orphan", "dangling", "directory", "transition", "heartbeat")
+        unreadable_ids = {f"srv-{kind}" for kind in kinds}
+        assert unreadable_records == {UnreadableRecord(name, name) for name in unreadable_ids}
+        return
 
     with pytest.raises(RunCapacityUnknownError) as refused:
         app.launch("srv")

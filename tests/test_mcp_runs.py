@@ -25,7 +25,6 @@ from phasesweep.mcp.runs import (
     RunState,
     RunStore,
     TerminalStatus,
-    UnreadableRecord,
     write_status_file,
 )
 from phasesweep.runtime.files import UnsafePrivatePathError, private_atomic_write_text
@@ -620,35 +619,6 @@ def test_get_rejects_unsafe_run_id(tmp_path: Path, unsafe: str) -> None:
     store = RunStore(tmp_path / "state")
     store.create(make_run_handle(run_id="exp-1"))
     assert store.get(unsafe) is None
-
-
-def test_launch_inventory_reports_malformed_and_orphaned_run_authority(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    store.create(make_run_handle(run_id="exp-valid"))
-    store.create(make_run_handle(run_id="exp-valid-2"))
-    private_atomic_write_text(tmp_path / "state" / "runs" / "broken.json", "{not valid json")
-    store.log_path("broken").write_text("runner may still exist\n")
-    store.config_snapshot_path("exp-orphan").write_text("experiment: orphan\n")
-    store.status_path("exp-orphan").write_text("{}\n")
-    store.status_path("exp-dangling").symlink_to("missing-status.json")
-    store.log_path("exp-directory").mkdir()
-    (tmp_path / "state" / "logs" / "exp-transition.transition.lock").write_text("")
-    store.heartbeat_path("exp-heartbeat").write_text("")
-
-    handles, unreadable_records = store.launch_inventory()
-
-    assert {handle.run_id for handle in handles} == {"exp-valid", "exp-valid-2"}
-    assert unreadable_records == {
-        UnreadableRecord(run_id, run_id)
-        for run_id in (
-            "broken",
-            "exp-dangling",
-            "exp-directory",
-            "exp-heartbeat",
-            "exp-orphan",
-            "exp-transition",
-        )
-    }
 
 
 @pytest.mark.parametrize(
