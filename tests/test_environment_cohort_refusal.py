@@ -428,7 +428,7 @@ def test_winner_and_trial_attrs_record_trainer_environment_identity(
     experiment = make_experiment(
         persistent=tmp_path,
         trainer=write_constant_trainer(tmp_path),
-        env={"PHASESWEEP_TEST_CONFIGURED": "config-value"},
+        env={"PHASESWEEP_TEST_CONFIGURED": "config-value", "ALPHA": "1"},
         execution=ExecutionContext(
             inherit_env=["PHASESWEEP_TEST_LISTED"], passthrough_env=["PHASESWEEP_TEST_PASSED"]
         ),
@@ -438,6 +438,10 @@ def test_winner_and_trial_attrs_record_trainer_environment_identity(
     run_experiment(experiment)
 
     identity = _identity(experiment)
+    reversed_env = experiment.model_copy(update={"env": dict(reversed(experiment.env.items()))})
+    assert identity.digest == _identity(reversed_env).digest
+    assert len(identity.digest) == 64
+
     generation_id = published_generation_id(experiment)
     assert generation_id is not None
     winner_text = _generation_winner_path(experiment, generation_id, "p").read_text()

@@ -894,30 +894,6 @@ def test_launch_trial_missing_execution_cwd_fails_loudly(
         )
 
 
-def test_environment_identity_digest_ignores_mapping_order(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The digest identifies the environment's content, not its insertion order."""
-    monkeypatch.delenv("PHASESWEEP_TEST_AMBIENT_SECRET", raising=False)
-    forward = _environment_identity(
-        make_experiment(
-            env={"ALPHA": "1", "BETA": "2"},
-            execution=ExecutionContext(inherit_env="none"),
-        ),
-        "p",
-    )
-    reversed_order = _environment_identity(
-        make_experiment(
-            env={"BETA": "2", "ALPHA": "1"},
-            execution=ExecutionContext(inherit_env="none"),
-        ),
-        "p",
-    )
-
-    assert forward.digest == reversed_order.digest
-    assert len(forward.digest) == 64
-
-
 def test_launch_trial_records_private_environment_json_when_opted_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
