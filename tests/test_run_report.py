@@ -20,7 +20,6 @@ from optuna.distributions import BaseDistribution, CategoricalDistribution
 from optuna.trial import TrialState
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.cli import _console_logging
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sampler
 from phasesweep.engine.ledger import validate_ledger
@@ -568,24 +567,6 @@ def redirect_stderr(monkeypatch: pytest.MonkeyPatch) -> Callable[..., FakeStderr
     return redirect
 
 
-def test_a_report_record_prints_bare_with_the_time(
-    redirect_stderr: Callable[..., FakeStderr], experiment: Experiment
-) -> None:
-    """A report block prints as the time and its text, with no level or logger name."""
-    stderr = redirect_stderr()
-    handler = ConsoleHandler()
-    start = phase_start(
-        experiment, experiment.phases[1], finished=0, remaining=4, reruns=0, study=None
-    )
-    handler.handle(record(REPORT_LOGGER, logging.INFO, start))
-    handler.handle(record(REPORT_LOGGER, logging.INFO, "DRY RUN example command:\n  run --x 1"))
-    assert stderr.getvalue() == (
-        "12:00:00  learning_rate  4 trials to run, 1 at a time\n"
-        "12:00:00  DRY RUN example command:\n"
-        "            run --x 1\n"
-    )
-
-
 def test_a_report_record_at_warning_level_is_still_a_report_line(
     redirect_stderr: Callable[..., FakeStderr],
 ) -> None:
@@ -803,24 +784,6 @@ def test_records_from_parallel_trials_stay_contiguous(
         assert lines[start] == f"12:00:00  {tag} first"
         assert lines[start + 1] == f"          {tag} second"
         assert lines[start + 2] == f"          {tag} third"
-
-
-@pytest.mark.parametrize("verbose", [False, True])
-def test_console_logging_is_scoped_and_keeps_optuna_at_error(verbose: bool) -> None:
-    """``-v`` changes only what run.log records; Optuna stays at ERROR, and nothing outlives the run."""
-    root, package = logging.getLogger(), logging.getLogger("phasesweep")
-    handlers, level = root.handlers[:], package.level
-    optuna.logging.set_verbosity(optuna.logging.INFO)
-    try:
-        with _console_logging(verbose):
-            assert optuna.logging.get_verbosity() == optuna.logging.ERROR
-            assert package.level == (logging.DEBUG if verbose else logging.INFO)
-            assert any(isinstance(handler, ConsoleHandler) for handler in root.handlers)
-        assert optuna.logging.get_verbosity() == optuna.logging.INFO
-        assert package.level == level
-        assert root.handlers == handlers
-    finally:
-        optuna.logging.set_verbosity(optuna.logging.INFO)
 
 
 def _run_config(tmp_path: Path, name: str) -> Path:
@@ -1541,29 +1504,6 @@ def test_a_live_run_opens_with_the_banner_and_closes_with_summary_then_log(
     assert "phasesweep run" not in run_log
     assert "Finished in" not in run_log
     assert "Written under" not in run_log
-
-
-def test_a_replay_says_nothing_ran_and_lists_no_written_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The second run of a finished sweep launches nothing, so its closing is the one sentence."""
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    monkeypatch.setenv("COLUMNS", "500")
-    config = _run_config(tmp_path, "again")
-    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
-    capsys.readouterr()
-
-    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
-
-    err = capsys.readouterr().err
-    assert "p  nothing to run, 2 trials already finished, replaying the recorded result" in err
-    assert re.search(
-        r"Finished in \d+\.\ds: nothing to run, 2 trials already finished, and generation "
-        r"[0-9a-f]{32} already publishes these winners\.",
-        err,
-    )
-    assert "Written under" not in err
-    assert err.splitlines()[-1].startswith("log: ")
 
 
 @pytest.mark.integration

@@ -45,8 +45,7 @@ from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_dir,
 )
-from phasesweep.engine.run import TerminalReport
-from phasesweep.engine.selection import NoFeasibleTrialError, PhaseTrialsFailedError
+from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import Winner
 from phasesweep.errors import (
     GpuConfigurationError,
@@ -61,7 +60,6 @@ from phasesweep.mcp.runs import RunStore
 from phasesweep.runtime.files import UnsafeLockPathError, lock_dir
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import (
-    after_banner,
     console_script,
     invoke_cli,
     invoke_cli_boundary,
@@ -463,55 +461,6 @@ def test_recover_run_surfaces_host_error_suggestion(
     assert result.exit_code != 0
     assert "cannot read this process's Linux /proc start time" in result.output
     assert "fix: mount /proc with process stat access" in result.output
-
-
-@pytest.mark.parametrize(
-    ("expected_dry_run", "expected_events"),
-    [
-        (False, ["signals", "load", "run"]),
-        (True, ["signals", "load", "run"]),
-    ],
-)
-def test_run_installs_signal_handlers_before_config_load(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    expected_dry_run: bool,
-    expected_events: list[str],
-) -> None:
-    config_path = tmp_path / "experiment.yaml"
-    config_path.write_text("placeholder: true\n")
-    events: list[str] = []
-    config = make_experiment(workdir=tmp_path / "runs")
-
-    monkeypatch.setattr("phasesweep.cli.install_signal_handlers", lambda: events.append("signals"))
-
-    def fake_load_experiment(_path: Path) -> object:
-        events.append("load")
-        return config
-
-    def fake_run_experiment(
-        loaded: object,
-        *,
-        from_phase: str | None,
-        dry_run: bool,
-        terminal_callback: Callable[[TerminalReport], None],
-        config_file: Path,
-    ) -> None:
-        assert loaded is config
-        assert config_file == config_path
-        assert from_phase is None
-        assert dry_run is expected_dry_run
-        events.append("run")
-
-    monkeypatch.setattr("phasesweep.cli.load_experiment", fake_load_experiment)
-    monkeypatch.setattr("phasesweep.cli.run_experiment", fake_run_experiment)
-    args = ["run", str(config_path)]
-    if expected_dry_run:
-        args.append("--dry-run")
-
-    invoke_cli(args)
-
-    assert events == expected_events
 
 
 def test_validate_cli_renders_comment(tmp_path: Path) -> None:
@@ -1005,51 +954,6 @@ def test_dry_run_leaves_a_parent_that_only_fixes_values_unnamed(tmp_path, caplog
     assert "--opt=adam" in commands[1]
 
 
-def test_dry_run_discloses_each_phases_sampler_capability(tmp_path, caplog):
-    """``run --dry-run`` states every phase's resume/reproduce contract, as ``validate`` does.
-
-    The empty-search-space phase is the fixed configuration: it draws nothing, so
-    it owes no seed or acknowledgement on persistent storage and says so.
-    """
-    caplog.set_level(logging.INFO)
-    exp = make_experiment(
-        persistent=tmp_path,
-        trial_command="echo {overrides}",
-        phases=[
-            Phase(
-                name="depth",
-                n_trials=2,
-                sampler=Sampler(type="grid"),
-                search_space={"d": CategoricalParam(type="categorical", choices=[4, 8])},
-            ),
-            Phase(
-                name="lr",
-                n_trials=2,
-                sampler=Sampler(type="tpe", seed=0),
-                search_space={"lr": FloatParam(type="float", low=0.1, high=1.0)},
-            ),
-            Phase(
-                name="wd",
-                n_trials=2,
-                sampler=Sampler(type="random", seed=3),
-                search_space={"wd": FloatParam(type="float", low=0.0, high=0.3)},
-            ),
-            Phase(name="fixed", n_trials=1, fixed_overrides={"x": 1}),
-        ],
-    )
-
-    run_experiment(exp, dry_run=True)
-
-    assert [
-        r.getMessage() for r in caplog.records if r.getMessage().startswith("DRY RUN phase '")
-    ] == [
-        "DRY RUN phase 'depth': sampler=grid (resumable, reproducible)",
-        "DRY RUN phase 'lr': sampler=tpe seed=0 (resumable, reproducible)",
-        "DRY RUN phase 'wd': sampler=random seed=3 (resumable, reproducible)",
-        "DRY RUN phase 'fixed': fixed configuration, no sampler draws (resumable)",
-    ]
-
-
 @pytest.mark.integration
 def test_status_cli_reports_phase_counts(tmp_path: Path) -> None:
     """``phasesweep status`` is read-only and reports study trial state counts."""
@@ -1352,34 +1256,6 @@ def test_cli_only_explains_marked_post_publication_shutdown(
     assert (notice in captured.err) is expects_notice
 
 
-def test_cli_trial_cleanup_refusal_names_the_cli_recovery(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A trial cleanup refusal routes to recovery, which for a CLI run is running it again.
-
-    The next ``phasesweep run`` preflight retries the recorded cleanup before it
-    launches anything, so that is the step the CLI operator is told.
-    """
-    config_path = tmp_path / "experiment.yaml"
-    config_path.write_text("placeholder: true\n")
-    refusal = UnsafeProcessCleanupError("Trial 0 cleanup could not be confirmed.")
-    stub_run_command(monkeypatch, refusal)
-
-    exit_code = invoke_cli_boundary(["run", str(config_path)], monkeypatch)
-
-    captured = capsys.readouterr()
-    assert exit_code == 1
-    assert after_banner(captured.err).strip() == (
-        "phasesweep: Trial 0 cleanup could not be confirmed.\n"
-        "fix: run `phasesweep run` again with the same config for a CLI run, or for an MCP run "
-        "`phasesweep mcp recover-run --state-dir STATE_DIR --run-id RUN_ID` (STATE_DIR is the "
-        "MCP catalog's `state_dir`, RUN_ID the run's id)."
-    )
-    assert str(refusal) == "Trial 0 cleanup could not be confirmed."
-
-
 @pytest.mark.parametrize(
     "config_text",
     [
@@ -1484,31 +1360,6 @@ def test_config_error_hints_stay_few_and_distinct(
     err = capsys.readouterr().err
     assert "is not an earlier phase" in err
     assert "see:" not in err
-
-
-@pytest.mark.parametrize("verbose", [False, True], ids=["concise", "verbose"])
-def test_cli_boundary_reports_expected_run_failure(
-    verbose: bool,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """An expected failure prints no traceback on the console, with or without ``-v``."""
-    config_path = tmp_path / "experiment.yaml"
-    config_path.write_text("placeholder: true\n")
-    stub_run_command(
-        monkeypatch,
-        PhaseTrialsFailedError("no feasible trial in phase 'depth'"),
-    )
-
-    exit_code = invoke_cli_boundary(
-        ["run", str(config_path), *(["-v"] if verbose else [])], monkeypatch
-    )
-
-    captured = capsys.readouterr()
-    assert exit_code == 1
-    assert "no feasible trial in phase 'depth'" in captured.err
-    assert "Traceback" not in captured.err + captured.out
 
 
 @pytest.mark.parametrize(

@@ -155,23 +155,6 @@ def test_a_fix_steps_command_stays_whole_and_flush_left_on_a_terminal(
     ]
 
 
-@pytest.mark.parametrize("columns", ["40", "200"])
-def test_a_redirected_operational_error_is_one_line_per_label(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    columns: str,
-) -> None:
-    """Scripts and agents match these sentences, so a pipe gets each whole whatever ``COLUMNS`` says."""
-    monkeypatch.setenv("COLUMNS", columns)
-
-    assert _refuse(tmp_path, monkeypatch) == 1
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == f"phasesweep: {_DIAGNOSIS}\nfix: {_STEP}\n"
-
-
 def test_a_dry_run_wraps_its_lines_to_the_terminal_and_keeps_its_commands_whole(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

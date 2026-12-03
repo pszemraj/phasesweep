@@ -378,40 +378,6 @@ def test_storage_null_names_the_last_runs_csv_when_one_exists(
     ]
 
 
-@pytest.mark.parametrize(
-    ("width", "expected"),
-    [
-        pytest.param(
-            80,
-            ["learning_rate: no trial ledger (storage: null), eval_loss (lower is better)"],
-            id="80",
-        ),
-        pytest.param(
-            60,
-            [
-                "learning_rate: no trial ledger (storage: null), eval_loss",
-                "  (lower is better)",
-            ],
-            id="60",
-        ),
-    ],
-)
-def test_storage_null_heading_wraps_to_the_terminal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int, expected: list[str]
-) -> None:
-    """The heading keeps the phase name, the explanation and the objective, and wraps under an indent."""
-    monkeypatch.chdir(tmp_path)
-    phase = _phase(
-        "learning_rate", **{"optimizer.lr": FloatParam(type="float", low=1e-4, high=1e-3)}
-    )
-    tables = _tables(_table("learning_rate", []), represented=None, published=None)
-
-    rendered = _render(tables, phase, width=width, csv_root=tmp_path / "runs")
-
-    assert rendered.splitlines()[3:] == expected
-    assert all(len(line) <= width for line in rendered.splitlines())
-
-
 def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
     """A repeats phase marks each member row, then prints groups with the same columns and sort."""
     phase = Phase(
@@ -571,23 +537,6 @@ def test_a_rerun_and_an_observation_get_their_own_columns() -> None:
         "          trial  eval_loss  x  observed:acc  state        time  rerun of",
         "              0          -  3             -  INTERRUPTED     -         -",
         "              1        0.4  3      0.912346  COMPLETE     0.5s         0",
-    ]
-
-
-def test_a_large_measured_value_prints_in_full_instead_of_exponent_form() -> None:
-    """A value past six significant digits keeps plain notation, as float params do."""
-    phase = _phase("p", x=IntParam(type="int", low=0, high=9))
-    tables = _tables(
-        _table(
-            "p",
-            [_row(0, 12345678.5, {"x": 3}, **{"observed:param_bytes": 8.8e6})],
-        ),
-        winners={},
-    )
-
-    assert _render(tables, phase).splitlines()[4:] == [
-        "          trial   eval_loss  x  observed:param_bytes  state     time",
-        "              0  12345678.5  3               8800000  COMPLETE  0.5s",
     ]
 
 

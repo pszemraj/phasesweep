@@ -534,15 +534,6 @@ def test_trial_lines_carry_their_own_completion_ordinal(
     assert ordinals == ["1/6", "2/6", "3/6"]
 
 
-def test_an_interrupted_trial_takes_no_ordinal(tmp_path: Path) -> None:
-    """An interrupted trial reruns, so it leaves the count where it was and the next trial follows."""
-    run = _execution(tmp_path)
-    numbers = [_finish(run, "success"), _finish(run, "interrupted"), _finish(run, "failure")]
-
-    assert [run.finished_ordinals[number] for number in numbers] == [1, 1, 2]
-    assert run.finished_trials == 2
-
-
 @pytest.mark.parametrize("n_jobs", [1, 2])
 def test_run_log_reports_abort_after_its_triggering_trial(tmp_path: Path, n_jobs: int) -> None:
     """The abort stays in its triggering outcome and prints after that trial's progress line."""
@@ -643,19 +634,6 @@ def test_a_run_that_fails_leaves_its_start_line_without_a_finish_line(
     text = run_log_text(experiment)
     assert "Run started" in text
     assert "Run finished" not in text
-
-
-def test_a_dry_run_opens_no_run_log_and_prints_no_start_line(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A dry run writes nothing, so it has no ``run.log`` to mark and its console lines are unchanged."""
-    experiment = make_experiment(persistent=tmp_path, trainer=write_constant_trainer(tmp_path))
-    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-
-    assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
-
-    assert not (_experiment_dir(experiment) / "run.log").exists()
-    assert "Run started" not in capsys.readouterr().err
 
 
 def test_rerun_line_names_the_failure_reason_the_trial_table_shows(

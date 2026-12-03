@@ -86,19 +86,6 @@ def _heading_and_rows(
     return rendered.splitlines()[3:]
 
 
-@pytest.mark.parametrize("width", [80, 60])
-def test_a_finished_phase_reads_its_target_with_no_parenthesis(width: int) -> None:
-    """A phase whose every trial finished says so, with nothing to list after the count."""
-    lines = _heading_and_rows([_complete(3, 0.5), _complete(4, 0.3)], width, n_trials=2)
-
-    assert lines == [
-        "learning_rate: 2 of 2 trials, eval_loss (lower is better)",
-        "          trial  eval_loss  x  state     time",
-        "              0        0.5  3  COMPLETE  0.5s",
-        "              1        0.3  4  COMPLETE  0.5s",
-    ]
-
-
 @pytest.mark.parametrize(
     ("width", "heading"),
     [

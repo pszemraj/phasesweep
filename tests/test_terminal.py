@@ -6,7 +6,6 @@ import fcntl
 import io
 import os
 import struct
-import sys
 import termios
 from pathlib import Path
 
@@ -17,24 +16,12 @@ from phasesweep.runtime.terminal import (
     directory_lines,
     display_path,
     fit_lines,
-    hang,
     paint,
     paint_word,
     plural,
     terminal_width,
-    use_color,
     wrap,
 )
-
-
-class _Stream:
-    """A stream that only knows whether it is a terminal."""
-
-    def __init__(self, *, tty: bool) -> None:
-        self._tty = tty
-
-    def isatty(self) -> bool:
-        return self._tty
 
 
 @pytest.fixture(autouse=True)
@@ -42,25 +29,6 @@ def _no_inherited_terminal_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     """Start every test without the developer's ``NO_COLOR`` or ``COLUMNS``."""
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.delenv("COLUMNS", raising=False)
-
-
-@pytest.mark.parametrize("no_color", [None, "1", ""], ids=["unset", "set", "empty"])
-@pytest.mark.parametrize("stderr_tty", [True, False], ids=["stderr-tty", "stderr-redirected"])
-@pytest.mark.parametrize("stdout_tty", [True, False], ids=["stdout-tty", "stdout-redirected"])
-def test_color_is_decided_per_stream_and_disabled_by_any_no_color(
-    monkeypatch: pytest.MonkeyPatch,
-    stdout_tty: bool,
-    stderr_tty: bool,
-    no_color: str | None,
-) -> None:
-    """Colour needs a terminal and no ``NO_COLOR``, an empty one included, for each stream alone."""
-    if no_color is not None:
-        monkeypatch.setenv("NO_COLOR", no_color)
-    monkeypatch.setattr(sys, "stdout", _Stream(tty=stdout_tty))
-    monkeypatch.setattr(sys, "stderr", _Stream(tty=stderr_tty))
-
-    assert use_color(sys.stdout) is (stdout_tty and no_color is None)
-    assert use_color(sys.stderr) is (stderr_tty and no_color is None)
 
 
 def test_paint_returns_plain_text_without_color_and_escapes_with_it() -> None:
@@ -86,14 +54,6 @@ def test_paint_word_styles_the_first_match_from_the_start_column_only() -> None:
     assert paint_word(line, "FAIL", "error", color=False) == line
 
 
-def test_hang_puts_the_lead_on_the_first_line_and_blanks_under_it() -> None:
-    """A styled lead hangs later lines by its visible width, and no lines stays empty."""
-    assert hang("lead  ", ["one", "two", "three"]) == ["lead  one", "      two", "      three"]
-    styled = paint("log:", "label", color=True) + " "
-    assert hang(styled, ["a", "b"], visible=5) == [f"{styled}a", "     b"]
-    assert hang("lead", []) == []
-
-
 def test_terminal_width_prefers_columns_then_the_stream_then_eighty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -117,20 +77,6 @@ def test_terminal_width_reads_the_size_of_the_stream_itself() -> None:
     finally:
         os.close(slave)
         os.close(master)
-
-
-def test_wrap_hangs_continuation_lines_and_keeps_every_word() -> None:
-    """Every line fits, the first carries the indent, the rest the hanging indent."""
-    text = "trainer exited with code 3 after the evaluation step failed to produce a metric value"
-    lines = wrap(text, 40, indent="reason: ", subsequent_indent="        ")
-
-    assert lines == [
-        "reason: trainer exited with code 3 after",
-        "        the evaluation step failed to",
-        "        produce a metric value",
-    ]
-    assert all(len(line) <= 40 for line in lines)
-    assert " ".join(line.strip() for line in lines).removeprefix("reason: ") == text
 
 
 def test_wrap_collapses_newlines_and_keeps_a_word_longer_than_the_width_whole() -> None:

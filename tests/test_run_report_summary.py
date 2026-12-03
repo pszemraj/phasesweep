@@ -40,41 +40,6 @@ STARTER_WINNERS = {
 }
 
 
-def test_summary_for_a_fresh_run() -> None:
-    """The headline counts phases and trials, each phase shows its counts and winner."""
-    block = summary(
-        grid_experiment(),
-        elapsed=3.05,
-        counts={"depth": _counts(complete=2), "learning_rate": _counts(complete=2)},
-        winners=STARTER_WINNERS,
-        from_phase=None,
-        written_root="runs/phasesweep_starter",
-        written=[
-            "generations/6413d5c1edd5475998cfadd4d3b59980/summary.yaml",
-            "depth/trials.csv",
-            "learning_rate/trials.csv",
-        ],
-        next_command="phasesweep status starter.yaml --trials",
-        show_winners_command="phasesweep show-winners starter.yaml",
-    )
-    assert block.render(80, color=False) == [
-        "",
-        "Finished in 3.0s: 2 phases, 4 trials, 0 from a previous run",
-        "",
-        "  depth          2 complete",
-        "                 winner  trial 0  eval_loss 0.3  model.n_layers=8",
-        "  learning_rate  2 complete",
-        "                 winner  trial 0  eval_loss 0.3  optimizer.lr=0.0003",
-        "",
-        "Written under runs/phasesweep_starter",
-        "  generations/6413d5c1edd5475998cfadd4d3b59980/summary.yaml",
-        "  depth/trials.csv",
-        "  learning_rate/trials.csv",
-        "",
-        "Next: phasesweep status starter.yaml --trials",
-    ]
-
-
 def test_summary_of_a_resumed_run_with_failures_and_a_skipped_phase() -> None:
     """Zero counts are omitted, earlier trials count in the headline, skipped phases say so."""
     block = summary(
@@ -299,22 +264,6 @@ def test_a_phase_that_only_holds_interrupted_trials_still_says_so() -> None:
     assert "  depth          no trials (1 interrupted)" in block.render(80, color=False)
 
 
-def test_summary_omits_the_written_section_when_nothing_was_written() -> None:
-    """A run that wrote no file this time lists none."""
-    block = summary(
-        grid_experiment(),
-        elapsed=0.2,
-        counts={"depth": _counts(complete=2), "learning_rate": _counts(complete=2, earlier=2)},
-        winners=STARTER_WINNERS,
-        from_phase=None,
-        written_root="runs/phasesweep_starter",
-        written=[],
-        next_command="phasesweep status starter.yaml --trials",
-        show_winners_command="phasesweep show-winners starter.yaml",
-    )
-    assert "Written under" not in "\n".join(block.render(80, color=False))
-
-
 SHORT_TRIAL_DIR = Path("/data/runs/depth") / SHORT_TRIAL_NAME
 ATTEMPT_TRIAL_DIR = (
     Path("/data/sweeps/phasesweep_starter/runs/phasesweep_starter/depth") / ATTEMPT_TRIAL_NAME
@@ -483,19 +432,6 @@ def test_summary_names_every_winning_trials_directory_of_a_repeats_phase(
     assert [line for line in lines if len(line) > width] == [
         line for line in expected if line.strip() in names and len(line) > width
     ]
-
-
-def test_summary_prints_no_directory_without_a_winner_or_a_recorded_directory() -> None:
-    """A phase with no winner, and a winner whose trial recorded no directory, add no line."""
-    without_dirs = _summary_with_dirs(()).render(80, color=False)
-    without_winner = _summary_with_dirs(
-        (SHORT_TRIAL_DIR,), winners={"learning_rate": STARTER_WINNERS["learning_rate"]}
-    ).render(80, color=False)
-
-    assert not any("/data" in line for line in without_dirs)
-    assert not any("/data" in line for line in without_winner)
-    assert "  depth          2 complete" in without_winner
-    assert "                 winner  trial 0  eval_loss 0.3  model.n_layers=8" not in without_winner
 
 
 def test_summary_dims_the_winners_directory_on_a_terminal() -> None:

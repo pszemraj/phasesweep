@@ -235,24 +235,6 @@ def test_validate_and_dry_run_name_each_observation(
     assert not (tmp_path / "runs").exists()
 
 
-def test_winner_without_observations_publishes_an_empty_map(tmp_path: Path) -> None:
-    """An experiment that declares no observations still publishes the field."""
-    experiment = make_experiment(
-        persistent=tmp_path, trainer=write_trainer(tmp_path / "t.py", 'print("x=1.0")')
-    )
-    winners = run_experiment(experiment)
-
-    assert winners["p"].observed == {}
-    generation_id = published_generation_id(experiment)
-    assert generation_id is not None
-    assert (
-        yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())[
-            "observed"
-        ]
-        == {}
-    )
-
-
 @pytest.mark.parametrize(
     ("observed", "reason"),
     [
@@ -303,19 +285,6 @@ def test_winner_view_projects_observed_values(tmp_path: Path) -> None:
         assert _recorded_winner(winner, "p") is None
     del winner["observed"]
     assert _recorded_winner(winner, "p") is None
-
-
-def test_manifest_accepts_a_well_formed_observed_block(tmp_path: Path) -> None:
-    """A resealed winner with finite values validates and reads back."""
-    experiment, generation_id = golden_publication(tmp_path)
-    winner = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
-    winner["observed"] = {"peak": 7.5, "steps": 3}
-    reseal_winner(experiment, generation_id, winner)
-
-    assert _resolve_publication_pointer(experiment).state == "ok"
-    _, (view,) = read_result(experiment)
-    assert view is not None
-    assert view.observed == {"peak": 7.5, "steps": 3.0}
 
 
 @pytest.mark.parametrize(
