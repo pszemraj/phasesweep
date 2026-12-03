@@ -644,7 +644,7 @@ def test_trainer_killed_by_a_signal_is_reported_as_that_without_an_environment_h
     code: int,
     reason: str,
 ) -> None:
-    """A signal death, direct or as the shell's 128 + N, is named, and no inherit_env hint follows it."""
+    """A signal death names the signal, retains stderr, and omits the inherit_env hint."""
     monkeypatch.setattr("phasesweep.engine.progress._WARNED", set())
 
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.trial"):
@@ -654,21 +654,13 @@ def test_trainer_killed_by_a_signal_is_reported_as_that_without_an_environment_h
     signal_like = reason.startswith("killed by") or "shell's report" in reason
     assert (_environment_hints(caplog) == []) is (signal_like or code == 0)
 
-
-def test_trainer_killed_by_a_signal_keeps_its_stderr_line(tmp_path: Path) -> None:
-    """The stderr line is appended to a signal death exactly as it is to a nonzero exit."""
-    direct = _exit_code_result(
-        tmp_path, make_experiment(), "p", -signal.SIGKILL, stderr=b"loading shards\n"
-    )
-    reported = _exit_code_result(tmp_path, make_experiment(), "p", 137, stderr=b"loading shards\n")
-
-    assert direct.failure_reason == (
-        f"killed by signal 9 (SIGKILL); {OOM_CLAUSE}; stderr: loading shards"
-    )
-    assert reported.failure_reason == (
-        "non-zero exit code 137: the shell's report of a command killed by SIGKILL; "
-        f"{OOM_CLAUSE}; stderr: loading shards"
-    )
+    if code in (-signal.SIGKILL, 137):
+        with caplog.at_level(logging.WARNING, logger="phasesweep.engine.trial"):
+            result = _exit_code_result(
+                tmp_path, make_experiment(), "p", code, stderr=b"loading shards\n"
+            )
+        assert result.failure_reason == f"{reason}; stderr: loading shards"
+        assert not _environment_hints(caplog)
 
 
 @pytest.mark.integration
