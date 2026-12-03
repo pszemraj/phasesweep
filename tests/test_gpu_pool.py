@@ -583,32 +583,25 @@ def test_uuid_map_parser_rejects_placeholder_values(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "failure",
+    "outcome",
     [
         pytest.param(FileNotFoundError("nvidia-smi"), id="missing-binary"),
         pytest.param(PermissionError("nvidia-smi"), id="not-executable"),
         pytest.param(subprocess.TimeoutExpired("nvidia-smi", 5), id="timeout"),
+        pytest.param(subprocess.CompletedProcess([], 9, stdout="0, GPU-abc123\n"), id="exit-9"),
     ],
 )
-def test_inventory_probe_without_a_usable_nvidia_smi_is_empty(monkeypatch, failure) -> None:
-    """A missing, unrunnable or hung nvidia-smi is an empty inventory, which callers refuse on."""
+def test_inventory_probe_without_a_usable_nvidia_smi_is_empty(
+    monkeypatch: pytest.MonkeyPatch, outcome: BaseException | subprocess.CompletedProcess[str]
+) -> None:
+    """A probe failure or nonzero exit yields an empty GPU inventory."""
 
-    def run(*_args, **_kwargs):
-        raise failure
+    def run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
     monkeypatch.setattr("phasesweep.runtime.gpu.subprocess.run", run)
-
-    assert _real_detect_gpu_inventory() == ([], {})
-
-
-def test_inventory_probe_with_a_nonzero_exit_is_empty(monkeypatch) -> None:
-    """An nvidia-smi that fails reports no inventory, whatever it printed."""
-
-    class _Out:
-        returncode = 9
-        stdout = "0, GPU-abc123\n"
-
-    monkeypatch.setattr("phasesweep.runtime.gpu.subprocess.run", lambda *args, **kwargs: _Out())
 
     assert _real_detect_gpu_inventory() == ([], {})
 
