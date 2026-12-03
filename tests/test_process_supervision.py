@@ -1622,9 +1622,11 @@ def test_shutdown_handler_uses_initial_pgid_snapshot(
     assert excinfo.value.report.child_pgids == (1234,)
 
 
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
 def test_shutdown_handler_reports_uncertain_when_group_termination_fails(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, signum: signal.Signals
 ) -> None:
+    """Unconfirmed cleanup names its signal and the groups it left in the report and ERROR log."""
     monkeypatch.setattr(
         "phasesweep.runtime.shutdown._active_children",
         {1234: _RegisteredGroup(SimpleNamespace(pid=4321), "trial")},
@@ -1635,11 +1637,14 @@ def test_shutdown_handler_reports_uncertain_when_group_termination_fails(
     )
 
     with pytest.raises(PhaseSweepShutdown) as excinfo:
-        _shutdown_handler(signal.SIGTERM, None)
+        _shutdown_handler(signum, None)
 
-    assert int(excinfo.value.code) == 143
+    assert int(excinfo.value.code) == 128 + signum
     assert excinfo.value.report.cleanup_confirmed is False
     assert excinfo.value.report.child_pgids == (1234,)
+    assert [record.getMessage() for record in caplog.records if record.levelname == "ERROR"] == [
+        f"Received {signum.name}; cleanup is uncertain for 1 child group: [1234]"
+    ]
 
 
 def test_shutdown_handler_ignores_reentrant_signal_during_cleanup(

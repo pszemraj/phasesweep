@@ -936,26 +936,6 @@ def test_interrupt_lines_fit_an_80_column_terminal(
     assert max(len(line) for line in lines) <= 80
 
 
-def test_unconfirmed_cleanup_is_logged_with_the_signals_name_and_the_groups_left(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The error ``run.log`` keeps for an unconfirmed cleanup names the signal and counts and lists the groups it left."""
-    monkeypatch.setattr(runtime_shutdown, "_active_children", {})
-    monkeypatch.setattr(
-        runtime_shutdown,
-        "_terminate_process_groups",
-        lambda pgids, **_: dict.fromkeys(pgids, False),
-    )
-    runtime_shutdown._register(SimpleNamespace(pid=4321), label="trial", pgid=1234)
-
-    with caplog.at_level(logging.INFO, logger="phasesweep"), pytest.raises(PhaseSweepShutdown):
-        _shutdown_handler(signal.SIGHUP, None)
-
-    assert [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR] == [
-        "Received SIGHUP; cleanup is uncertain for 1 child group: [1234]"
-    ]
-
-
 def test_shutdown_handler_wakes_registered_waiters_after_naming_the_signal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
