@@ -133,54 +133,6 @@ class PublicationHook(Protocol):
         ...
 
 
-def _terminal_report_from_cleanup(
-    generation_id: str,
-    cleanup: attempt_ops._PreflightCleanupReport,
-    *,
-    primary_error: BaseException | None,
-    failure_stage: str | None,
-    winners: Mapping[str, Winner] | None = None,
-    replayed_generation_id: str | None = None,
-    published_without_launch: bool = False,
-    phase_counts: Mapping[str, PhaseCounts] | None = None,
-) -> TerminalReport:
-    """Freeze accumulated cleanup evidence into one terminal report.
-
-    :param str generation_id: Generation whose invocation ended.
-    :param attempt_ops._PreflightCleanupReport cleanup: Cleanup evidence to freeze.
-    :param BaseException | None primary_error: Invocation's authoritative error.
-    :param str | None failure_stage: Stage where the invocation failed.
-    :param Mapping[str, Winner] | None winners: Winners of a successful invocation.
-    :param str | None replayed_generation_id: Publication a successful invocation replayed.
-    :param bool published_without_launch: Whether it published without a launch, defaults to False.
-    :param Mapping[str, PhaseCounts] | None phase_counts: Per-phase trial counts of a success.
-    :return TerminalReport: Immutable terminal outcome snapshot.
-    """
-    return TerminalReport(
-        generation_id=generation_id,
-        primary_error=primary_error,
-        cleanup_confirmed=cleanup.cleanup_confirmed,
-        recovered_attempt_ids=frozenset(cleanup.recovered_attempt_ids),
-        recovered_attempt_generations=MappingProxyType(dict(cleanup.recovered_attempt_generations)),
-        uncertain_attempt_ids=frozenset(cleanup.uncertain_attempt_ids),
-        cleanup_error=cleanup.error,
-        failure_stage=failure_stage,
-        winners=MappingProxyType(dict(winners)) if winners is not None else None,
-        replayed_generation_id=replayed_generation_id,
-        published_without_launch=published_without_launch,
-        phase_counts=MappingProxyType(dict(phase_counts or {})),
-    )
-
-
-def _failure_stage(generation: generation_ops.InvocationGeneration) -> str:
-    """Name the stage a failed invocation was in.
-
-    :param generation_ops.InvocationGeneration generation: The invocation's generation.
-    :return str: ``"execution"`` once the generation is claimed, else ``"preflight"``.
-    """
-    return "execution" if generation.claimed else "preflight"
-
-
 def run_experiment(
     experiment: Experiment,
     *,
@@ -289,7 +241,7 @@ def run_experiment(
         )
         generation_id = generation.generation_id
         terminal_error: BaseException | None = None
-        terminal_report: TerminalReport | None = None
+        winners: dict[str, Winner] | None = None
         cleanup = attempt_ops._PreflightCleanupReport()
         tracking: DeliveryTally | None = None
         if experiment.mlflow is not None:
@@ -325,7 +277,7 @@ def run_experiment(
                 preloaded_winners=preloaded_winners,
                 existing_studies=existing_studies,
             )
-            result = _run_experiment_inner(
+            winners = _run_experiment_inner(
                 experiment,
                 from_phase=from_phase,
                 ledger=claimed,
@@ -367,33 +319,10 @@ def run_experiment(
             primary_cleanup_uncertain = cleanup.mark_uncertain_if_unconfirmed(primary_error)
             # Keeps a more specific publication_failed record and pointer intact.
             generation.record_failure(type(primary_error).__name__)
-            if experiment.mlflow is not None and cleanup.cleanup_confirmed:
-                from phasesweep.tracking.publication import deliver_closeout
-
-                try:
-                    deliver_closeout(
-                        experiment, claimed, generation_id, error=primary_error, tally=tracking
-                    )
-                except ProcessCleanupUncertainError as tracking_exc:
-                    cleanup.mark_uncertain(tracking_exc)
-                    log.exception("MLflow failure delivery cleanup could not be confirmed")
-                except (PhaseSweepShutdown, KeyboardInterrupt) as tracking_exc:
-                    cleanup.mark_uncertain_if_unconfirmed(tracking_exc)
-                    log.info("MLflow failure delivery stopped by a shutdown")
-                except BaseException:
-                    log.exception(
-                        "MLflow failure delivery did not complete; preserving the original error"
-                    )
-            elif tracking is not None:
-                from phasesweep.tracking.publication import report_delivery
-
-                report_delivery(experiment, generation_id, tracking)
-            terminal_report = _terminal_report_from_cleanup(
-                generation_id,
-                cleanup,
-                primary_error=primary_error,
-                failure_stage=_failure_stage(generation),
-            )
+            if tracking is not None:
+                _deliver_run_closeout(
+                    experiment, claimed, generation, cleanup, tracking, error=primary_error
+                )
             if (
                 not cleanup.cleanup_confirmed
                 and not isinstance(
@@ -417,27 +346,8 @@ def run_experiment(
                 raise control_error from exc
             raise
         else:
-            try:
-                if tracking is not None:
-                    _mirror_publication(
-                        experiment,
-                        generation_id,
-                        cleanup,
-                        ledger=claimed,
-                        published=generation.claimed,
-                        tally=tracking,
-                    )
-            finally:
-                terminal_report = _terminal_report_from_cleanup(
-                    generation_id,
-                    cleanup,
-                    primary_error=None,
-                    failure_stage=None,
-                    winners=result,
-                    replayed_generation_id=generation.replayed_generation_id,
-                    published_without_launch=generation.published_without_launch,
-                    phase_counts=generation.phase_counts,
-                )
+            if tracking is not None:
+                _deliver_run_closeout(experiment, claimed, generation, cleanup, tracking)
             log.info(
                 "Run finished: experiment %s, pid %d, %s, %s",
                 experiment.experiment,
@@ -448,14 +358,36 @@ def run_experiment(
         finally:
             if terminal_callback is not None:
                 try:
-                    if terminal_report is None:
-                        terminal_report = _terminal_report_from_cleanup(
-                            generation_id,
-                            cleanup,
+                    terminal_callback(
+                        TerminalReport(
+                            generation_id=generation_id,
                             primary_error=terminal_error,
-                            failure_stage=_failure_stage(generation),
+                            cleanup_confirmed=cleanup.cleanup_confirmed,
+                            recovered_attempt_ids=frozenset(cleanup.recovered_attempt_ids),
+                            uncertain_attempt_ids=frozenset(cleanup.uncertain_attempt_ids),
+                            recovered_attempt_generations=MappingProxyType(
+                                dict(cleanup.recovered_attempt_generations)
+                            ),
+                            cleanup_error=cleanup.error,
+                            failure_stage=(
+                                None
+                                if terminal_error is None
+                                else "execution"
+                                if generation.claimed
+                                else "preflight"
+                            ),
+                            winners=None if winners is None else MappingProxyType(dict(winners)),
+                            replayed_generation_id=(
+                                None if winners is None else generation.replayed_generation_id
+                            ),
+                            published_without_launch=(
+                                winners is not None and generation.published_without_launch
+                            ),
+                            phase_counts=MappingProxyType(
+                                {} if winners is None else dict(generation.phase_counts)
+                            ),
                         )
-                    terminal_callback(terminal_report)
+                    )
                 except BaseException:
                     log.exception("terminal callback failed; the engine outcome is unchanged")
     try:
@@ -463,52 +395,76 @@ def run_experiment(
     except PhaseSweepShutdown as exc:
         exc.published_result_committed = True
         raise
-    return dict(result)
+    assert winners is not None
+    return dict(winners)
 
 
-def _mirror_publication(
+def _deliver_run_closeout(
     experiment: Experiment,
-    generation_id: str,
-    cleanup: attempt_ops._PreflightCleanupReport,
-    *,
     ledger: ledger_ops.ValidatedLedger,
-    published: bool,
+    generation: generation_ops.InvocationGeneration,
+    cleanup: attempt_ops._PreflightCleanupReport,
     tally: DeliveryTally,
+    *,
+    error: BaseException | None = None,
 ) -> None:
-    """Mirror a successful run's result to MLflow without changing the run's outcome.
+    """Report delivery without replacing the engine's authoritative outcome.
 
     :param Experiment experiment: MLflow-backed experiment.
-    :param str generation_id: This run's generation.
-    :param attempt_ops._PreflightCleanupReport cleanup: Cleanup evidence for the terminal report.
-    :param ledger_ops.ValidatedLedger ledger: The run's ledger.
-    :param bool published: Whether this run published ``generation_id``, not a replay.
+    :param ledger_ops.ValidatedLedger ledger: The closed run's ledger.
+    :param generation_ops.InvocationGeneration generation: The closed run's generation.
+    :param attempt_ops._PreflightCleanupReport cleanup: Cleanup evidence for the terminal callback.
     :param DeliveryTally tally: The run's MLflow delivery tally.
-    :raises PhaseSweepShutdown: A shutdown signal arrived during the mirror.
+    :param BaseException | None error: The engine's primary error, when it failed.
+    :raises PhaseSweepShutdown: A shutdown cut short delivery after a successful run.
     """
-    from phasesweep.tracking.publication import deliver_closeout
+    from phasesweep.tracking.publication import deliver_closeout, report_delivery
     from phasesweep.tracking.session import SYNC_TRACKING_STEP
 
+    generation_id = generation.generation_id
+    if error is not None and not cleanup.cleanup_confirmed:
+        report_delivery(experiment, generation_id, tally)
+        return
     try:
-        deliver_closeout(experiment, ledger, generation_id, published=published, tally=tally)
+        deliver_closeout(
+            experiment,
+            ledger,
+            generation_id,
+            error=error,
+            published=error is None and generation.claimed,
+            tally=tally,
+        )
     except ProcessCleanupUncertainError as exc:
         cleanup.mark_uncertain(exc)
-        log.exception(
-            "An MLflow tracking worker of generation %s's run may still be running. Run %s "
-            "to retry its cleanup and delivery.",
-            generation_id,
-            SYNC_TRACKING_STEP,
-        )
-    except PhaseSweepShutdown as exc:
+        if error is not None:
+            log.exception("MLflow failure delivery cleanup could not be confirmed")
+        else:
+            log.exception(
+                "An MLflow tracking worker of generation %s's run may still be running. Run %s "
+                "to retry its cleanup and delivery.",
+                generation_id,
+                SYNC_TRACKING_STEP,
+            )
+    except (PhaseSweepShutdown, KeyboardInterrupt) as exc:
+        if error is None:
+            if isinstance(exc, PhaseSweepShutdown):
+                cleanup.mark_uncertain_if_unconfirmed(exc)
+                exc.published_result_committed = True
+            raise
         cleanup.mark_uncertain_if_unconfirmed(exc)
-        exc.published_result_committed = True
-        raise
-    except Exception:
-        log.exception(
-            "MLflow delivery records of generation %s's run were not all saved. Run %s to "
-            "rebuild them.",
-            generation_id,
-            SYNC_TRACKING_STEP,
-        )
+        log.info("MLflow failure delivery stopped by a shutdown")
+    except BaseException as exc:
+        if error is not None:
+            log.exception("MLflow failure delivery did not complete; preserving the original error")
+        elif isinstance(exc, Exception):
+            log.exception(
+                "MLflow delivery records of generation %s's run were not all saved. Run %s to "
+                "rebuild them.",
+                generation_id,
+                SYNC_TRACKING_STEP,
+            )
+        else:
+            raise
 
 
 def _phase_counts(
@@ -658,7 +614,7 @@ def _run_experiment_inner(
                     experiment,
                     phase,
                     inherited,
-                    None if recorded is None else recorded[phase.name],
+                    recorded,
                 )
             )
             winner = previews[-1].winner

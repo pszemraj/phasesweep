@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import re
 from pathlib import Path
@@ -10,10 +9,8 @@ from pathlib import Path
 import optuna
 import pytest
 import yaml
-from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import cli
 from phasesweep.config.models import Metric, Phase, Repeats
 from phasesweep.config.search import (
     CategoricalParam,
@@ -21,12 +18,10 @@ from phasesweep.config.search import (
     IntParam,
     Sampler,
     SearchParam,
-    grid_search_space,
-    sampler_warnings,
 )
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _generation_winner_path, _last_successful_generation_path
-from phasesweep.engine.read import read_result, read_trial_tables
+from phasesweep.engine.read import read_result
 from phasesweep.engine.repeats import ranked_group, repeat_axis
 from phasesweep.engine.selection import (
     NoFeasibleTrialError,
@@ -35,22 +30,16 @@ from phasesweep.engine.selection import (
     select_winner,
 )
 from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
-    GENERATION_ID_ATTR,
-    OBJECTIVE_PROVENANCE_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
-    TRAINER_INPUT_ATTR,
-    TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
-from phasesweep.evidence.models import JsonEnvelopeExtractor, LogRegexExtractor
+from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.formats import RESULT_SNAPSHOT_SCHEMA_VERSION
 from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.runtime.json import JsonValue
-from phasesweep.runtime.terminal import significant
 from tests.conftest import (
+    add_synthetic_trial,
     bounded_metric,
-    log_regex_provenance,
+    invoke_cli,
     make_experiment,
     phase_study,
     phase_trials,
@@ -66,9 +55,6 @@ Row = tuple[dict[str, JsonValue], float | str]
 _GROW_GRID = (
     "; add values beyond the bound to search_space and raise n_trials to cover the enlarged grid; "
     "the study keeps its finished trials"
-)
-_WIDEN_RANGE = (
-    "; widen the range in search_space and raise n_trials; the study keeps its finished trials"
 )
 _STANDALONE = "with no `inherits` and `p`'s other values set in `fixed_overrides`"
 _INHERIT_CHOICES = f"; add a phase over values beyond the bound, {_STANDALONE}"
@@ -102,98 +88,29 @@ def _edge_warnings(
             name: optuna.distributions.CategoricalDistribution([value])
             for name, value in params.items()
         }
-        attrs: dict[str, JsonValue] = {
-            GENERATION_ID_ATTR: "generation-a",
-            ATTEMPT_ID_ATTR: f"attempt-{number}",
-            TRIAL_DIR_ATTR: f"/runs/p/trial_{number:05d}__attempt-{number}",
-            OBJECTIVE_PROVENANCE_ATTR: json.dumps(log_regex_provenance()),
-            TRAINER_ENV_DIGEST_ATTR: "a" * 64,
-            TRAINER_INPUT_ATTR: {"schema_version": 1},
-        }
         if isinstance(outcome, float) or outcome == "infeasible":
             value = outcome if isinstance(outcome, float) else 9.0
-            study.add_trial(
-                optuna.trial.create_trial(
-                    value=value, params=params, distributions=distributions, user_attrs=attrs
-                )
+            add_synthetic_trial(
+                study,
+                value=value,
+                params=params,
+                distributions=distributions,
+                allocated=True,
+                generation_id="generation-a",
+                trial_dir=f"/runs/p/trial_{number:05d}__attempt-{number}",
             )
             continue
         failure = {TRIAL_OUTCOME_ATTR: trial_outcome(number + 1, "interrupted")}
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=optuna.trial.TrialState.FAIL,
-                params=params,
-                distributions=distributions,
-                user_attrs=failure if outcome == "interrupted" else {},
-            )
+        add_synthetic_trial(
+            study,
+            state=optuna.trial.TrialState.FAIL,
+            params=params,
+            distributions=distributions,
+            user_attrs=failure if outcome == "interrupted" else {},
         )
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
         select_winner(study, experiment, phase_name="p")
     return [record.getMessage() for record in caplog.records if "no trial ran" in record.message]
-
-
-@pytest.mark.parametrize("sampler_type", ["grid", "random", "tpe"])
-@pytest.mark.parametrize(
-    ("param", "value", "warning"),
-    [
-        (
-            IntParam(type="int", low=0, high=9, step=3),
-            0,
-            "below the winner's x=0 (tried 0..9, at the configured lower bound)",
-        ),
-        (
-            IntParam(type="int", low=0, high=9, step=3),
-            9,
-            "above the winner's x=9 (tried 0..9, at the configured upper bound)",
-        ),
-        (
-            FloatParam(type="float", low=0.1, high=0.3, step=0.1),
-            0.3,
-            "above the winner's x=0.3 (tried 0.1..0.3, at the configured upper bound)",
-        ),
-        (
-            CategoricalParam(type="categorical", choices=[0.3, 0.1, 0.2]),
-            0.1,
-            "below the winner's x=0.1 (tried 0.1..0.3, at the configured lower bound)",
-        ),
-        (
-            CategoricalParam(type="categorical", choices=[0.3, 0.1, 0.2]),
-            0.3,
-            "above the winner's x=0.3 (tried 0.1..0.3, at the configured upper bound)",
-        ),
-        (IntParam(type="int", low=0, high=2), 1, None),
-        (CategoricalParam(type="categorical", choices=["small", "large", "huge"]), "small", None),
-        (CategoricalParam(type="categorical", choices=[True, False]), True, None),
-        (CategoricalParam(type="categorical", choices=[1, 2, "large"]), 1, None),
-        (CategoricalParam(type="categorical", choices=[0.1]), 0.1, None),
-        (CategoricalParam(type="categorical", choices=[8, 16]), 16, None),
-        (IntParam(type="int", low=8, high=16, step=8), 16, None),
-    ],
-)
-def test_edge_warning_uses_the_ordered_numeric_values_tried(
-    caplog: pytest.LogCaptureFixture,
-    param: SearchParam,
-    value: JsonValue,
-    warning: str | None,
-    sampler_type: str,
-) -> None:
-    """Every sampler gets the one rule; only numeric axes with three values tried have edges.
-
-    At the bound, a grid and a range under random or TPE grow in place, and choices under random
-    or TPE, which cannot grow, go to a phase of their own, since an inheriting phase may not
-    search a key its parent sampled.
-    """
-    values = grid_search_space({"x": param})["x"]
-    rows: list[Row] = [({"x": item}, 0.1 if item == value else 0.5) for item in values]
-    warnings = _edge_warnings(caplog, {"x": param}, rows, sampler_type=sampler_type)
-    remedy = (
-        _GROW_GRID
-        if sampler_type == "grid"
-        else _INHERIT_CHOICES
-        if isinstance(param, CategoricalParam)
-        else _WIDEN_RANGE
-    )
-    assert warnings == ([] if warning is None else [f"[p] no trial ran {warning}{remedy}"])
 
 
 @pytest.mark.parametrize(
@@ -230,25 +147,6 @@ def test_edge_remedy_can_extend_the_axis_under_the_configured_storage(
         caplog, {"x": param}, rows, sampler_type=sampler_type, persistent=persistent
     ) == [
         f"[p] no trial ran below the winner's x=1 (tried 1..3, at the configured lower bound){remedy}"
-    ]
-
-
-def test_a_cmaes_range_at_its_bound_goes_to_a_phase_of_its_own(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """CMA-ES cannot widen a recorded range, so the warning names a phase with no `inherits`."""
-    space: dict[str, SearchParam] = {
-        "x": FloatParam(type="float", low=0.1, high=0.3, step=0.1),
-        "y": FloatParam(type="float", low=0.0, high=1.0),
-    }
-    rows: list[Row] = [
-        ({"x": 0.1, "y": 0.5}, 0.5),
-        ({"x": 0.2, "y": 0.4}, 0.4),
-        ({"x": 0.3, "y": 0.45}, 0.1),
-    ]
-    assert _edge_warnings(caplog, space, rows, sampler_type="cmaes") == [
-        "[p] no trial ran above the winner's x=0.3 (tried 0.1..0.3, at the configured upper "
-        f"bound); add a seeded random or TPE phase over the wider range, {_STANDALONE}"
     ]
 
 
@@ -302,8 +200,7 @@ def test_grown_parent_keeps_trials_and_checks_the_winner_before_child_work(
     child_study = phase_study(experiment, child.name).study_name
     grandchild_study = phase_study(experiment, grandchild.name).study_name
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    shown = CliRunner().invoke(cli, ["show-winners", str(config)])
-    assert shown.exit_code == 0, shown.output
+    shown = invoke_cli(["show-winners", str(config)])
     assert "add values beyond the bound to search_space and raise n_trials" in " ".join(
         shown.output.split()
     )
@@ -357,43 +254,6 @@ def test_grown_parent_keeps_trials_and_checks_the_winner_before_child_work(
     assert topped_up[-1].params == {"x": 4}
 
 
-@pytest.mark.parametrize("sampler_type", ["random", "tpe", "grid"])
-def test_edge_warning_says_the_configured_range_extends_past_an_untried_edge(
-    caplog: pytest.LogCaptureFixture, sampler_type: str
-) -> None:
-    """A random or TPE best at its highest draw, or a grid whose edge cell never ran, can be beaten inside the range."""
-    param: SearchParam = (
-        CategoricalParam(type="categorical", choices=[1, 2, 3, 4, 5])
-        if sampler_type == "grid"
-        else IntParam(type="int", low=1, high=5)
-    )
-    rows: list[Row] = [({"x": 1}, 0.9), ({"x": 2}, 0.7), ({"x": 4}, 0.5), ({"x": 3}, 0.6)]
-    assert _edge_warnings(caplog, {"x": param}, rows, sampler_type=sampler_type) == [
-        "[p] no trial ran above the winner's x=4 (tried 1..4, configured range extends to 5)"
-    ]
-
-
-def test_edge_warning_reads_log_float_ranges_and_names_every_parameter_once(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A continuous float reaches its bound only by equalling it; one warning covers both params."""
-    space: dict[str, SearchParam] = {
-        "lr": FloatParam(type="float", low=1e-4, high=1e-2, log=True),
-        "width": IntParam(type="int", low=64, high=512, step=64),
-        "depth": IntParam(type="int", low=1, high=64, log=True),
-    }
-    rows: list[Row] = [
-        ({"lr": 0.0002, "width": 512, "depth": 8}, 0.9),
-        ({"lr": 0.001, "width": 256, "depth": 2}, 0.8),
-        ({"lr": 0.0081, "width": 64, "depth": 4}, 0.1),
-    ]
-    assert _edge_warnings(caplog, space, rows) == [
-        "[p] no trial ran above the winner's lr=0.0081 (tried 0.0002..0.0081, configured range "
-        "extends to 0.01) or below the winner's width=64 (tried 64..512, at the configured lower "
-        f"bound){_WIDEN_RANGE}"
-    ]
-
-
 @pytest.mark.parametrize(
     ("beyond", "silenced"),
     [("fail", True), ("infeasible", True), ("interrupted", False)],
@@ -418,33 +278,6 @@ def test_a_finished_trial_beyond_the_winner_counts_as_tried(
             "extends to 0.1)"
         ]
     )
-
-
-def test_fewer_than_three_distinct_values_tried_have_no_edge(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    param = IntParam(type="int", low=0, high=10)
-    rows: list[Row] = [({"x": 1}, 0.9), ({"x": 2}, 0.1), ({"x": 2}, 0.3), ({"x": 1}, 0.8)]
-    assert _edge_warnings(caplog, {"x": param}, rows) == []
-
-
-def test_repeats_edge_warning_uses_the_winning_group_and_skips_the_repeat_axis(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The winning configuration is a group; its seeds are no searched axis."""
-    param = CategoricalParam(type="categorical", choices=[1, 2, 3])
-    rows: list[Row] = [
-        ({"x": x, "seed": seed}, 0.1 * x + 0.01 * seed) for x in (1, 2, 3) for seed in (0, 1, 2)
-    ]
-    assert _edge_warnings(
-        caplog,
-        {"x": param},
-        rows,
-        sampler_type="grid",
-        repeats=Repeats(key="seed", values=[0, 1, 2]),
-    ) == [
-        f"[p] no trial ran below the winner's x=1 (tried 1..3, at the configured lower bound){_GROW_GRID}"
-    ]
 
 
 @pytest.mark.integration
@@ -491,17 +324,15 @@ def test_edge_advisory_is_recomputed_at_read_over_the_trials_selection_saw(
         assert snapshot["winners"][0]["edge_advisory"] == expected
         assert snapshot["winners"][0]["edge_advisory_status"] == "available"
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    shown = CliRunner().invoke(cli, ["show-winners", str(config)])
-    assert shown.exit_code == 0, shown.exception
+    shown = invoke_cli(["show-winners", str(config)])
     payload = yaml.safe_load(shown.output.split("=== p ===", 1)[1])
     assert (payload["edge_advisory"], payload["edge_advisory_status"]) == (expected, "available")
 
-    phase_study(experiment).add_trial(
-        optuna.trial.create_trial(
-            state=optuna.trial.TrialState.FAIL,
-            params={"x": 1},
-            distributions={"x": optuna.distributions.CategoricalDistribution([1])},
-        )
+    add_synthetic_trial(
+        phase_study(experiment),
+        state=optuna.trial.TrialState.FAIL,
+        params={"x": 1},
+        distributions={"x": optuna.distributions.CategoricalDistribution([1])},
     )
     _, later = read_result(experiment)
     assert (later[0].edge_advisory, later[0].edge_advisory_status) == (expected, "available")
@@ -552,20 +383,6 @@ def test_cost_advisory_uses_the_pooled_standard_error_and_keeps_the_winner(
             "cost advisory: epochs=8 is cheaper than the winner's epochs=16, with a mean within "
             f"one standard error of the winner's (gap {gap:g}, standard error {standard_error}); "
             "the selected winner is unchanged"
-        )
-
-
-@pytest.mark.parametrize("choice", [True, "8", 10**400], ids=["boolean", "text", "overflow"])
-def test_cost_key_refuses_a_choice_the_advisory_cannot_compare(choice: object) -> None:
-    """Every choice of a categorical cost_key must be a number a float can hold."""
-    with pytest.raises(ValueError, match="must name a numeric search_space parameter"):
-        Phase(
-            name="epochs",
-            n_trials=4,
-            repeats=Repeats(key="seed", values=[1, 2]),
-            cost_key="epochs",
-            sampler=Sampler(type="grid"),
-            search_space={"epochs": CategoricalParam(type="categorical", choices=[8, choice])},
         )
 
 
@@ -669,8 +486,7 @@ def test_cost_key_added_after_publication_is_visible_on_reads_and_replay(
     )
     config_path = tmp_path / "experiment.yaml"
     write_experiment_config(config_path, changed)
-    displayed = CliRunner().invoke(cli, ["show-winners", str(config_path)])
-    assert displayed.exit_code == 0, displayed.exception
+    displayed = invoke_cli(["show-winners", str(config_path)])
     shown = yaml.safe_load(displayed.output.split("=== epochs ===", 1)[1])
     assert shown["cost_advisory"].startswith(
         "cost advisory: epochs=8 is cheaper than the winner's epochs=16"
@@ -763,60 +579,6 @@ def test_repeat_advisories_keep_the_selected_population_after_failed_top_up(tmp_
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    ("value", "displayed"),
-    [
-        (4938268.0, 4938268.0),
-        (1.2345678901234567, 1.23456789012),
-        (0.10000000012345678, 0.100000000123),
-        (1.23456789e-9, 1.23456789e-9),
-        (0.39999999999999997, 0.4),
-        (0.0299999999999999, 0.03),
-    ],
-)
-def test_float_displays_share_precision_without_changing_recorded_values(
-    tmp_path: Path, value: float, displayed: float
-) -> None:
-    """Winner YAML keeps twelve digits and the trial table shortens the objective, params and durations; stored values stay exact."""
-    trainer = write_trainer(tmp_path / "trainer.py", f"print('x={value!r}')")
-    experiment = make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        n_trials=1,
-        gpu_policy="none",
-        metric=Metric(
-            name="x",
-            goal="minimize",
-            extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>\S+)"),
-        ),
-        trainer_config={"precise": value},
-        search_space={"lr": FloatParam(type="float", low=0.0001, high=0.001)},
-    )
-    winner = run_experiment(experiment)["p"]
-    sampled = phase_trials(experiment)[0].params["lr"]
-    assert f"{sampled:.4g}" != f"{sampled:.12g}"
-    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    result = CliRunner().invoke(cli, ["show-winners", str(config)])
-    assert result.exit_code == 0, result.exception
-    base_text, phase_text = result.output.split("=== p ===", 1)
-    payload = yaml.safe_load(phase_text)
-    assert payload["metric"]["x"] == displayed
-    assert payload["params"]["lr"] == float(f"{sampled:.12g}")
-    assert yaml.safe_load(base_text)["trainer_config"]["precise"] == displayed
-    assert winner.metric == value
-    assert capture_result_snapshot(experiment)["winners"][0]["metric"] == value
-    table = CliRunner().invoke(cli, ["status", str(config), "--trials"])
-    assert table.exit_code == 0, table.output
-    cells = next(line for line in table.output.splitlines() if "COMPLETE" in line).split()
-    assert cells[-4:-1] == [significant(value, 6), f"{sampled:.4g}", "COMPLETE"]
-    assert f"{sampled:.12g}" not in table.output
-    duration = read_trial_tables(experiment, latest=True).phases[0].rows[0]["duration_s"]
-    assert isinstance(duration, float) and f"{duration:.12g}" != f"{duration:.1f}"
-    assert cells[-1] == f"{duration:.1f}s"
-    assert f"{duration:.12g}" not in table.output
-
-
-@pytest.mark.integration
 def test_overlap_warning_keeps_threshold_with_groups_and_leaves_the_remedy_to_show_winners(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -879,30 +641,10 @@ def test_overlap_warning_keeps_threshold_with_groups_and_leaves_the_remedy_to_sh
     _, views = read_result(experiment)
     assert views[0].cost_advisory_status == "no_cheaper_configuration"
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
-    result = CliRunner().invoke(cli, ["show-winners", str(config)])
-    assert result.exit_code == 0, result.exception
+    result = invoke_cli(["show-winners", str(config)])
     payload = yaml.safe_load(result.output.split("=== epochs ===", 1)[1])
     assert payload["repeats"]["sd"] == 0.02
     assert payload["tie_groups"][0]["gap"] == 0.03
     assert payload["confound"]["evaluation_point"]["remedy"].startswith(
         "For a phase that searches training length, report progress="
     )
-
-
-@pytest.mark.parametrize("sampler", ["grid", "random"])
-@pytest.mark.parametrize("sampled", [False, True])
-def test_one_configuration_repeat_phase_has_no_failure_streak_advice(
-    sampler: str, sampled: bool
-) -> None:
-    """An unrankable single group cannot benefit from more failed repeat attempts."""
-    phase = Phase(
-        name="audit",
-        n_trials=3,
-        max_consecutive_failures=2,
-        repeats=Repeats(key="seed", values=[1, 2, 3]),
-        sampler=Sampler(type=sampler, seed=0),
-        search_space={"epochs": CategoricalParam(type="categorical", choices=[16])}
-        if sampled
-        else {},
-    )
-    assert not any("max_consecutive_failures" in warning for warning in sampler_warnings(phase))

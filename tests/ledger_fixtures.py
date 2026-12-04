@@ -1,6 +1,6 @@
 """Discover, materialize, and police the golden ledger fixtures.
 
-The fixtures under ``tests/fixtures/ledgers`` are real on-disk PhaseSweep
+The fixture archives under ``tests/fixtures/ledgers`` contain real on-disk PhaseSweep
 output, so a test that reads one has to answer two questions before it can
 assert anything: where does the copy live, and what did it look like before the
 read? :func:`materialize` answers both, and :func:`forbid_file_backed_storage`
@@ -14,13 +14,13 @@ import contextlib
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import stat
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn, ParamSpec, Protocol
+from zipfile import ZipFile
 
 import pytest
 import yaml
@@ -41,7 +41,6 @@ from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
 from phasesweep.runtime.json import JsonObject, json_list, json_object
 from tests.fixtures.make_ledger_fixtures import (
-    FIXTURE_ENVIRONMENT,
     LEDGER_FILENAME,
     experiment_payload,
     storage_url,
@@ -141,7 +140,7 @@ def readonly_tree(root: Path) -> Iterator[None]:
 
 @dataclass(frozen=True)
 class LedgerFixture:
-    """One committed golden ledger fixture and its manifest."""
+    """One committed golden ledger archive and its manifest."""
 
     name: str
     path: Path
@@ -199,20 +198,17 @@ def discover_ledger_fixtures() -> list[LedgerFixture]:
     """Load every committed golden ledger fixture, in name order.
 
     :return list[LedgerFixture]: Fixtures with their parsed manifests.
-    :raises FileNotFoundError: A fixture directory carries no manifest.
+    :raises KeyError: A fixture archive carries no manifest.
     """
     fixtures: list[LedgerFixture] = []
-    for path in sorted(LEDGER_FIXTURE_ROOT.iterdir()):
-        if not path.is_dir():
-            continue
-        manifest_path = path / "manifest.json"
-        if not manifest_path.is_file():
-            raise FileNotFoundError(f"{path} has no manifest.json; regenerate the fixtures")
+    for path in sorted(LEDGER_FIXTURE_ROOT.glob("*.zip")):
+        with ZipFile(path) as archive:
+            manifest = json_object(json.loads(archive.read("manifest.json")))
         fixtures.append(
             LedgerFixture(
-                name=path.name,
+                name=path.stem,
                 path=path,
-                manifest=json_object(json.loads(manifest_path.read_text(encoding="utf-8"))),
+                manifest=manifest,
             )
         )
     return fixtures
@@ -221,7 +217,7 @@ def discover_ledger_fixtures() -> list[LedgerFixture]:
 def fixture_by_name(name: str) -> LedgerFixture:
     """Return one committed fixture by name.
 
-    :param str name: Fixture directory name.
+    :param str name: Fixture archive stem.
     :return LedgerFixture: The matching fixture.
     :raises KeyError: No committed fixture carries that name.
     """
@@ -232,39 +228,16 @@ def fixture_by_name(name: str) -> LedgerFixture:
 
 
 def copy_fixture(name: str, dest: Path) -> Path:
-    """Copy one committed fixture tree to a writable location.
+    """Extract one committed fixture archive to a writable location.
 
-    The MCP run store is a private namespace whose permissions git cannot
-    carry, so it is restored here rather than left at the checkout's umask.
-
-    :param str name: Fixture directory name.
+    :param str name: Fixture archive stem.
     :param Path dest: Destination directory, which must not already exist.
-    :return Path: The copied fixture root.
+    :return Path: The extracted fixture root.
     """
-    shutil.copytree(fixture_by_name(name).path, dest)
-    mcp_state = dest / "mcp_state"
-    if mcp_state.is_dir():
-        mcp_state.chmod(0o700)
-        for child in mcp_state.rglob("*"):
-            if child.is_dir():
-                child.chmod(0o700)
+    dest.mkdir(parents=True)
+    with ZipFile(fixture_by_name(name).path) as archive:
+        archive.extractall(dest)
     return dest
-
-
-def pin_fixture_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give this process the base environment the fixture's trials were generated under.
-
-    A test that resumes a fixture study and allocates new trials passes the environment
-    cohort check only from that environment, since each recorded trial holds its tracked
-    values.
-
-    :param pytest.MonkeyPatch monkeypatch: The test's monkeypatch, which undoes the pin.
-    """
-    for name, value in FIXTURE_ENVIRONMENT.items():
-        if value is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, value)
 
 
 def write_fixture_config(config_path: Path, *, ledger_dir: Path, workdir: Path) -> Experiment:
@@ -338,17 +311,17 @@ def _rebind_studies(experiment: Experiment, ledger: Path) -> None:
 
 
 def materialize(name: str, tmp_path: Path, *, mode: str) -> Materialized:
-    """Copy one fixture into ``tmp_path`` and build the config that reads it.
+    """Extract one fixture into ``tmp_path`` and build the config that reads it.
 
-    ``tree`` mode copies the whole fixture, so the read sees the ledger *and*
-    the artifact root that claimed it. ``ledger-only`` copies just the ledger
+    ``tree`` mode extracts the whole fixture, so the read sees the ledger *and*
+    the artifact root that claimed it. ``ledger-only`` extracts just the ledger
     and points the experiment at a workdir that does not exist, which is the
     case a binding cannot answer and the ledger format scan must.
 
     The config file and any MCP state a caller needs live beside ``root``, not
     inside it, so ``root`` holds fixture bytes and nothing else.
 
-    :param str name: Fixture directory name.
+    :param str name: Fixture archive stem.
     :param Path tmp_path: Per-test temporary directory.
     :param str mode: ``"tree"`` or ``"ledger-only"``.
     :return Materialized: Copied tree, its experiment, and its byte snapshot.
@@ -363,7 +336,10 @@ def materialize(name: str, tmp_path: Path, *, mode: str) -> Materialized:
         workdir = root / "artifact_root"
     else:
         root.mkdir()
-        shutil.copytree(fixture.path / "ledger", root / "ledger")
+        with ZipFile(fixture.path) as archive:
+            archive.extractall(
+                root, members=(name for name in archive.namelist() if name.startswith("ledger/"))
+            )
         # Never created: a read path that materializes it has written.
         workdir = root / "unvisited_workdir"
     experiment = write_fixture_config(
@@ -431,23 +407,6 @@ def winner_payload(experiment: Experiment, generation_id: str, phase: str = "p")
     return loaded
 
 
-def published_survivorship(experiment: Experiment) -> JsonObject:
-    """Read the survivorship check that phase ``p``'s published winner records.
-
-    :param Experiment experiment: Experiment holding the publication.
-    :return JsonObject: The check's verdict and counts.
-    """
-    generation_id = published_generation_id(experiment)
-    assert generation_id is not None
-    confound = winner_payload(experiment, generation_id)["confound"]
-    assert isinstance(confound, dict)
-    checks = confound["checks"]
-    assert isinstance(checks, dict)
-    survivorship = checks["survivorship"]
-    assert isinstance(survivorship, dict)
-    return survivorship
-
-
 def reseal_winner(
     experiment: Experiment,
     generation_id: str,
@@ -483,22 +442,6 @@ def reseal_winner(
         phase_item["winner_source"] = dict(winner_source)
     summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
     reanchor_summary_pointer(_last_successful_generation_path(experiment), summary_path)
-
-
-def republish_as_incomplete(experiment: Experiment, phase: str = "p") -> None:
-    """Reseal the last-success publication so ``phase``'s winner is a partial result that still validates."""
-    generation = published_generation_id(experiment)
-    assert generation is not None
-    winner = winner_payload(experiment, generation, phase)
-    completion = winner["completion"]
-    assert isinstance(completion, dict)
-    completion["incomplete"] = True
-    summary_path = _generation_summary_path(experiment, generation)
-    summary = yaml.safe_load(summary_path.read_text())
-    (mirrored,) = [entry for entry in summary["phases"] if entry["name"] == phase]
-    mirrored["completion"]["incomplete"] = True
-    summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
-    reseal_winner(experiment, generation, winner, phase=phase)
 
 
 def forbid_file_backed_storage(

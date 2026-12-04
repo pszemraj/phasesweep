@@ -72,6 +72,7 @@ from phasesweep.engine.state import (
     PHASE_DECISION_ATTR,
     RERUN_OF_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
+    TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
     PhaseIdentityRecord,
     _completed_trainer_duration,
@@ -98,9 +99,8 @@ from phasesweep.engine.study_policy import (
     _trial_environment,
     _undrawn_grid_cells,
 )
-from phasesweep.engine.trial import TrialResult, _failed_trial, record_trial_result
+from phasesweep.engine.trial import TrialResult, record_trial_result
 from phasesweep.engine.trial_dirs import (
-    DirectoryLaunch,
     ProducingAttempt,
     _rerun_chain,
     directory_history,
@@ -121,21 +121,6 @@ _REREAD_OUTCOMES = frozenset({"success", "failure"})
 _ADOPTED_OUTCOMES = _REREAD_OUTCOMES | {"interrupted"}
 _ADAPTIVE_SAMPLERS = frozenset({"tpe", "cmaes"})
 _COMPLETE = optuna.trial.TrialState.COMPLETE
-
-
-@dataclass
-class _AttrSheet:
-    """A trial's user attributes being rebuilt before the trial is written in one storage write."""
-
-    user_attrs: dict[str, object]
-
-    def set_user_attr(self, key: str, value: object) -> None:
-        """Set one attribute, as :meth:`optuna.Trial.set_user_attr` would.
-
-        :param str key: Attribute name.
-        :param object value: JSON-serializable value.
-        """
-        self.user_attrs[key] = value
 
 
 def _trainer_seconds(trial: optuna.trial.FrozenTrial) -> float | None:
@@ -160,118 +145,6 @@ class Deadline(NamedTuple):
     at: float
     #: ``"run"`` or ``"phase"``.
     scope: str | None
-
-
-def _reread_trial(
-    experiment: Experiment,
-    phase: Phase,
-    trial: optuna.trial.FrozenTrial,
-    trials: Mapping[int, optuna.trial.FrozenTrial],
-    producing: dict[str, Experiment | WinnerIntegrityError],
-    attempts: Mapping[str, ProducingAttempt],
-    launches: Mapping[str, Sequence[DirectoryLaunch]],
-    *,
-    deadline: Deadline | None,
-    reader_generation_id: str,
-) -> optuna.trial.FrozenTrial | None:
-    """Read one finished attempt again under the current settings.
-
-    :param Experiment experiment: Current config, whose reading settings apply.
-    :param Phase phase: The trial's phase.
-    :param optuna.trial.FrozenTrial trial: The row holding the attempt.
-    :param Mapping[int, optuna.trial.FrozenTrial] trials: That row's study's trials by number.
-    :param dict[str, Experiment | WinnerIntegrityError] producing: Producing configurations by
-        generation, filled as they are loaded.
-    :param Mapping[str, ProducingAttempt] attempts: Producing rows by physical attempt ID.
-    :param Mapping[str, Sequence[DirectoryLaunch]] launches: Physical launches by directory.
-    :param Deadline | None deadline: The deadline the read stops at.
-    :param str reader_generation_id: Generation running the reader.
-    :raises PhaseTimeoutError: The deadline stopped a read.
-    :raises TrackingTargetUnavailableError: The tracker gave no answer; the verdict waits.
-    :return optuna.trial.FrozenTrial | None: The re-read row, or ``None`` without a finished trainer.
-    """
-    attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-    owner = attempts.get(attempt_id) if isinstance(attempt_id, str) else None
-    physical = trial if owner is None else owner.trial
-    seconds = _trainer_seconds(physical)
-    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-    overrides_json = physical.user_attrs.get(OVERRIDES_ATTR)
-    if seconds is None or outcome is None or not isinstance(overrides_json, str):
-        return None
-    try:
-        record = _trial_attempt(physical, phase.name)
-    except ProcessCleanupUncertainError:
-        return None
-    directory = record.trial_dir
-    if record.generation_id is None or directory is None:
-        return None
-    result: TrialResult
-    try:
-        baseline = read_evidence_baseline(record.attempt_dir)
-        if record.generation_id not in producing:
-            try:
-                producing[record.generation_id] = _load_generation_experiment(
-                    _experiment_dir(experiment), record.generation_id
-                )
-            except WinnerIntegrityError as exc:
-                producing[record.generation_id] = exc
-        launched = producing[record.generation_id]
-        if isinstance(launched, WinnerIntegrityError):
-            raise ValueError(str(launched))
-        result, _ = read_finished_attempt(
-            directory_history(
-                launches,
-                directory,
-                trials,
-                trial,
-                attempts,
-                attempt_id=record.attempt_id,
-                baseline=baseline,
-            ),
-            physical,
-            record,
-            producing=launched,
-            reading=experiment,
-            current=experiment,
-            trainer_duration=seconds,
-            baseline=baseline,
-            deadline=None if deadline is None else deadline.at,
-            reader_generation_id=reader_generation_id,
-        )
-    except ValueError as exc:
-        result = _failed_trial(rc=0, duration=seconds, failure_reason=str(exc))
-    _require_reread_time(experiment, phase, deadline, exhausted=result.deadline_exhausted)
-    if result.evidence_unreadable and result.failure_reason is not None:
-        raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
-    sheet = _AttrSheet(dict(trial.user_attrs))
-    # A re-read launches nothing, so a row whose wanted evidence does not exist fails and owes
-    # no rerun; a later retry continues the directory, where the trainer can write it.
-    result = replace(result, nothing_to_score=False)
-    record_trial_result(sheet, result, overrides_json=overrides_json)
-    failure = result.failure_reason
-    if failure is None:
-        sheet.user_attrs.pop(FAILURE_REASON_ATTR, None)
-    else:
-        sheet.user_attrs[FAILURE_REASON_ATTR] = failure
-    sheet.user_attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(
-        outcome.sequence,
-        "success" if failure is None else "failure",
-        metric=result.metric if failure is None else None,
-        cause=failure,
-    )
-    return optuna.trial.FrozenTrial(
-        number=trial.number,
-        state=optuna.trial.TrialState.COMPLETE if failure is None else optuna.trial.TrialState.FAIL,
-        value=result.metric if failure is None else None,
-        datetime_start=trial.datetime_start,
-        datetime_complete=trial.datetime_complete,
-        params=trial.params,
-        distributions=trial.distributions,
-        user_attrs=sheet.user_attrs,
-        system_attrs=trial.system_attrs,
-        intermediate_values=trial.intermediate_values,
-        trial_id=trial._trial_id,
-    )
 
 
 def _require_reread_time(
@@ -341,31 +214,6 @@ def adoption_identity(
     if refusal is not None:
         raise refusal
     return None
-
-
-def stamp_adoption_identity(
-    experiment: Experiment,
-    phase: Phase,
-    inherited: Mapping[str, object],
-    study: optuna.Study,
-    others: Sequence[optuna.Study],
-) -> None:
-    """Bind an empty study to the identity :func:`adoption_identity` chooses, before any row.
-
-    A stopped first read can leave a stamped identity without rows, so the next run chooses again.
-
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
-    :param Mapping[str, object] inherited: The parent layer the phase inherits now.
-    :param optuna.Study study: The addressed study, writable.
-    :param Sequence[optuna.Study] others: The phase's other studies, oldest first.
-    :raises StudyFingerprintMismatchError: See :func:`adoption_identity`.
-    """
-    if study.get_trials(deepcopy=False):
-        return
-    chosen = adoption_identity(experiment, phase, inherited, others)
-    if chosen is not None and chosen != _recorded_identity(study):
-        _stamp_identity(study, chosen)
 
 
 class _Candidate(NamedTuple):
@@ -751,7 +599,7 @@ def _adopted_row(
     candidate: _Candidate,
     content: optuna.trial.FrozenTrial,
     proposal: optuna.trial.FrozenTrial | None,
-    sequence: int,
+    outcome: JsonObject,
 ) -> optuna.trial.FrozenTrial:
     """Build the row a slot takes from a kept attempt's content as read under this study.
 
@@ -765,15 +613,10 @@ def _adopted_row(
     :param _Candidate candidate: The kept attempt.
     :param optuna.trial.FrozenTrial content: The attempt's row as read under this study.
     :param optuna.trial.FrozenTrial | None proposal: The study's own draw for a seeded new slot.
-    :param int sequence: The completion sequence the outcome takes.
+    :param JsonObject outcome: Serialized outcome with this study's next sequence.
     :return optuna.trial.FrozenTrial: The row.
     """
-    attrs = dict(content.user_attrs)
-    outcome = _parsed_trial_outcome(attrs.get(TRIAL_OUTCOME_ATTR))
-    assert outcome is not None  # kept_attempts takes only attempts with an outcome.
-    attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(
-        sequence, outcome.outcome, metric=outcome.metric, cause=outcome.cause, policy=outcome.policy
-    )
+    attrs = {**content.user_attrs, TRIAL_OUTCOME_ATTR: outcome}
     if not attrs.get(TRAINER_ENV_DIGEST_ATTR):
         environment = _trial_environment(candidate.owner.study, candidate.owner.trial)
         if environment is not None:
@@ -982,16 +825,22 @@ def walk(
         content = read(match)
         if slot.waiting is not None:
             _settle_waiting(mirror, slot.waiting.number)
-        sequence = _recorded_outcome_sequence(mirror) + 1
-        row = _adopted_row(phase, mirror, slot, match, content, asked, sequence)
         state = _load_phase_policy_state(mirror, experiment)
-        measured = _parsed_trial_outcome(row.user_attrs[TRIAL_OUTCOME_ATTR])
-        assert measured is not None
+        measured = _parsed_trial_outcome(content.user_attrs.get(TRIAL_OUTCOME_ATTR))
+        assert measured is not None  # kept_attempts takes only attempts with an outcome.
+        outcome = _trial_outcome_payload(
+            state.max_sequence + 1,
+            measured.outcome,
+            metric=measured.metric,
+            cause=measured.cause,
+            policy=measured.policy,
+        )
+        row = _adopted_row(phase, mirror, slot, match, content, asked, outcome)
         abort = _abort_decision(
             phase,
             row.number,
             _counted_outcome(measured.outcome, measured.metric, row, experiment),
-            completion_sequence=sequence - 1,
+            completion_sequence=state.max_sequence,
             consecutive_failures=state.consecutive_failures,
             abort_recorded=state.abort is not None,
         )
@@ -1017,14 +866,14 @@ def assumed_reader(experiment: Experiment, assumed: optuna.trial.TrialState) -> 
         """Project a kept attempt without opening its evidence.
 
         :param _Candidate candidate: The kept attempt filling a projected slot.
-        :return optuna.trial.FrozenTrial: A copy of the kept row, with the assumed verdict applied
-            when a re-read is required.
+        :return optuna.trial.FrozenTrial: The kept row with any assumed verdict applied.
         """
-        trial = copy.deepcopy(candidate.content)
-        if candidate.rereads:
-            value, attrs = _assumed_verdict(experiment, candidate.owner.study, assumed)
-            trial.state, trial.value = assumed, value
-            trial.user_attrs.update(attrs)
+        if not candidate.rereads:
+            return candidate.content
+        trial = copy.copy(candidate.content)
+        value, attrs = _assumed_verdict(experiment, candidate.owner.study, assumed)
+        trial.state, trial.value = assumed, value
+        trial.user_attrs = {**trial.user_attrs, **attrs}
         return trial
 
     return read
@@ -1038,7 +887,7 @@ def _evidence_reader(
     deadline: Deadline | None,
     reader_generation_id: str,
 ) -> Reader:
-    """Read each taken attempt from its kept evidence, or copy what has no trainer result to read.
+    """Read each taken attempt from its kept evidence when it needs a new verdict.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -1060,12 +909,11 @@ def _evidence_reader(
         :param _Candidate candidate: The kept attempt filling the next slot.
         :raises PhaseTimeoutError: The invocation deadline expires before or during the re-read.
         :raises TrackingTargetUnavailableError: The tracker cannot supply a verdict yet.
-        :return optuna.trial.FrozenTrial: The carried content, the re-read result, or a copy of
-            the producing trial when the re-read yields no row.
+        :return optuna.trial.FrozenTrial: Carried content or the result of re-reading.
         """
         trial = candidate.owner.trial
         if not candidate.rereads:
-            return copy.deepcopy(candidate.content)
+            return candidate.content
         _require_reread_time(experiment, phase, deadline)
         log.info(
             "Phase %s re-reading trial %d of study %s.",
@@ -1073,20 +921,90 @@ def _evidence_reader(
             trial.number,
             candidate.owner.study.study_name,
         )
-        row = _reread_trial(
-            experiment,
-            phase,
-            trial,
-            candidate.owner.rows,
-            producing,
-            attempts,
-            launches,
-            deadline=deadline,
-            reader_generation_id=reader_generation_id,
-        )
-        _require_reread_time(experiment, phase, deadline)
+        attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
+        owner = attempts.get(attempt_id) if isinstance(attempt_id, str) else None
+        physical = trial if owner is None else owner.trial
+        seconds = _trainer_seconds(physical)
+        outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
+        overrides_json = physical.user_attrs.get(OVERRIDES_ATTR)
         # A trainer that failed or timed out holds no result for any reading.
-        return copy.deepcopy(trial) if row is None else row
+        if seconds is None or outcome is None or not isinstance(overrides_json, str):
+            _require_reread_time(experiment, phase, deadline)
+            return trial
+        record = None
+        with contextlib.suppress(ProcessCleanupUncertainError):
+            record = _trial_attempt(physical, phase.name)
+        if record is None or record.generation_id is None or record.trial_dir is None:
+            _require_reread_time(experiment, phase, deadline)
+            return trial
+        result: TrialResult
+        try:
+            baseline = read_evidence_baseline(record.attempt_dir)
+            if record.generation_id not in producing:
+                try:
+                    producing[record.generation_id] = _load_generation_experiment(
+                        _experiment_dir(experiment), record.generation_id
+                    )
+                except WinnerIntegrityError as exc:
+                    producing[record.generation_id] = exc
+            launched = producing[record.generation_id]
+            if isinstance(launched, WinnerIntegrityError):
+                raise ValueError(str(launched))
+            result, _ = read_finished_attempt(
+                directory_history(
+                    launches,
+                    record.trial_dir,
+                    candidate.owner.rows,
+                    trial,
+                    attempts,
+                    attempt_id=record.attempt_id,
+                    baseline=baseline,
+                ),
+                physical,
+                record,
+                producing=launched,
+                reading=experiment,
+                current=experiment,
+                trainer_duration=seconds,
+                baseline=baseline,
+                deadline=None if deadline is None else deadline.at,
+                reader_generation_id=reader_generation_id,
+            )
+        except ValueError as exc:
+            result = TrialResult(
+                metric=None,
+                constraints={},
+                return_code=0,
+                duration_seconds=seconds,
+                failure_reason=str(exc),
+            )
+        _require_reread_time(experiment, phase, deadline, exhausted=result.deadline_exhausted)
+        if result.evidence_unreadable and result.failure_reason is not None:
+            raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
+        attrs = dict(trial.user_attrs)
+        # A re-read launches nothing, so a row whose wanted evidence does not exist fails and owes
+        # no rerun; a later retry continues the directory, where the trainer can write it.
+        result = replace(result, nothing_to_score=False)
+        attrs.update(record_trial_result(attrs, result, overrides_json=overrides_json))
+        failure = result.failure_reason
+        if failure is None:
+            attrs.pop(FAILURE_REASON_ATTR, None)
+        else:
+            attrs[FAILURE_REASON_ATTR] = failure
+        attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(
+            outcome.sequence,
+            "success" if failure is None else "failure",
+            metric=result.metric if failure is None else None,
+            cause=failure,
+        )
+        row = copy.copy(trial)
+        row.state = (
+            optuna.trial.TrialState.COMPLETE if failure is None else optuna.trial.TrialState.FAIL
+        )
+        row.value = result.metric if failure is None else None
+        row.user_attrs = attrs
+        _require_reread_time(experiment, phase, deadline)
+        return row
 
     return read
 
@@ -1204,18 +1122,11 @@ def _with_abort(step: Adopt) -> optuna.trial.FrozenTrial:
     if step.abort is None:
         return step.row
     row = copy.copy(step.row)
-    outcome = _parsed_trial_outcome(row.user_attrs[TRIAL_OUTCOME_ATTR])
-    assert outcome is not None
+    outcome: object = row.user_attrs[TRIAL_OUTCOME_ATTR]
+    assert isinstance(outcome, dict)
     row.user_attrs = {
         **row.user_attrs,
-        TRIAL_OUTCOME_ATTR: _trial_outcome_payload(
-            outcome.sequence,
-            outcome.outcome,
-            metric=outcome.metric,
-            cause=outcome.cause,
-            policy=outcome.policy,
-            abort=step.abort,
-        ),
+        TRIAL_OUTCOME_ATTR: {**outcome, TRIAL_OUTCOME_ABORT_KEY: step.abort},
     }
     return row
 

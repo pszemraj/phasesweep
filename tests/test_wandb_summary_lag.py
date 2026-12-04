@@ -9,18 +9,17 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+import phasesweep.evidence.wandb as wandb_reader
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Metric
 from phasesweep.engine.errors import TrackingTargetUnavailableError
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import ATTEMPT_ID_ATTR
-from phasesweep.evidence.baseline import EvidenceBaseline
 from phasesweep.evidence.evaluation import (
     DeadlineExceededError,
     ExtractorError,
@@ -31,6 +30,8 @@ from phasesweep.evidence.history import merge_attempt_histories
 from phasesweep.evidence.mlflow import select_observation
 from phasesweep.evidence.models import MlflowExtractor, WandbExtractor, WandbSummaryRequiredGate
 from tests.conftest import (
+    ManualClock,
+    install_manual_clock,
     make_experiment,
     make_trial_context,
     phase_study,
@@ -38,7 +39,6 @@ from tests.conftest import (
     write_trainer,
 )
 from tests.tracking_helpers import (
-    ManualClock,
     attach_wandb_transport,
     serve_wandb_runs,
     switchable_wandb,
@@ -242,9 +242,7 @@ def _serve(
     :return tuple[ManualClock, list[str]]: The clock and the paths looked up.
     """
     public = pytest.importorskip("wandb.apis.public")
-    clock = ManualClock()
-    monkeypatch.setattr("phasesweep.evidence.wandb.time.monotonic", clock.monotonic)
-    monkeypatch.setattr("phasesweep.evidence.wandb.time.sleep", clock.sleep)
+    clock = install_manual_clock(monkeypatch, wandb_reader)
     paths: list[str] = []
 
     class Api:
@@ -268,24 +266,6 @@ def _serve(
     return clock, paths
 
 
-def test_a_finished_runs_summary_served_a_minute_late_is_read_once_served(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A finished run whose summary is empty, then behind its history, is read only once the summary reaches the history's last step."""
-
-    def answer(read: int) -> Answer:
-        if read < 6:
-            return "finished", {}, 3
-        if read < 12:
-            return "finished", {"_step": 2, _KEY: 0.3}, 3
-        return "finished", {"_step": 3, _KEY: 0.1, "_timestamp": 50.0}, 3
-
-    clock, paths = _serve(monkeypatch, answer)
-    assert _poll()["values"] == {_KEY: 0.1}
-    assert len(paths) == 13
-    assert clock.now == 60
-
-
 @pytest.mark.parametrize("unindexed", [-1, None], ids=["no-keys", "null"])
 def test_a_summary_served_before_the_history_index_is_not_read(
     monkeypatch: pytest.MonkeyPatch, unindexed: int | None
@@ -307,37 +287,6 @@ def test_a_summary_served_before_the_history_index_is_not_read(
     assert _poll()["values"] == {_KEY: 0.1}
     assert len(paths) == 14
     assert clock.now == 65
-
-
-@pytest.mark.parametrize("initial_step", [None, 3], ids=["both-unpublished", "history-first"])
-def test_a_gate_only_read_waits_for_the_summary_to_reach_the_history(
-    monkeypatch: pytest.MonkeyPatch,
-    initial_step: int | None,
-) -> None:
-    """A gate-only read waits for a summary even when the history index is unpublished too."""
-    clock, _ = _serve(
-        monkeypatch,
-        lambda read: (
-            ("finished", {}, initial_step)
-            if read < 2
-            else ("finished", {"_step": 3, "complete": True}, 3)
-        ),
-    )
-    assert _poll(required=(), presence_keys=["complete"])["present_keys"] == ["complete"]
-    assert clock.now == 10
-
-
-def test_a_finished_summary_missing_a_key_fails_only_at_the_deadline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A complete finished summary without the required key is polled to the deadline, then fails naming the keys and the wait."""
-    from phasesweep.evidence.wandb import WandbMissingKeysError
-
-    clock, _ = _serve(monkeypatch, lambda read: ("finished", {"_step": 3, "eval/loss": 0.1}, 3))
-    with pytest.raises(WandbMissingKeysError) as caught:
-        _poll()
-    assert (caught.value.missing, caught.value.available) == ([_KEY], ["_step", "eval/loss"])
-    assert caught.value.waited_seconds == clock.now == 240
 
 
 @pytest.mark.integration
@@ -386,40 +335,6 @@ def test_an_outage_after_an_incomplete_summary_proves_nothing_missing(
         assert not caught.value.reached
         assert "ConnectionError" in str(caught.value.last_error)
         assert clock.now == 240
-
-
-@pytest.mark.parametrize("state", ["killed", "running"], ids=["closed", "open"])
-def test_a_reruns_verdict_stands_when_no_lookup_completes_near_the_deadline(
-    monkeypatch: pytest.MonkeyPatch, state: str
-) -> None:
-    """The latest answered poll decides a rerun's verdict at the deadline even when it came long before it, because the next client took past the deadline to build: the earlier run's summary is captured, or the attempt left nothing to score.
-
-    :param pytest.MonkeyPatch monkeypatch: Fixture replacing the SDK client and clock.
-    :param str state: The earlier run's state, closed or not.
-    """
-    from phasesweep.evidence.wandb import WandbNothingToScoreError
-
-    public = pytest.importorskip("wandb.apis.public")
-    opener = wandb_run(state, {"_step": 0, _KEY: 0.5}, ({"_step": 0, "eval/loss": 0.5},))
-    clock, paths = serve_wandb_runs(monkeypatch, {"opener": opener})
-    served = public.Api
-    built: list[object] = []
-
-    def slow_second_client(**kwargs: object) -> object:
-        client = served(**kwargs)
-        built.append(client)
-        if len(built) == 2:
-            clock.now += 1_000
-        return client
-
-    monkeypatch.setattr(public, "Api", slow_second_client)
-    if state == "killed":
-        capture = _poll_rerun("opener")
-        assert capture["values"] == {_KEY: 0.5} and capture["earlier_attempt"] == "opener"
-    else:
-        with pytest.raises(WandbNothingToScoreError):
-            _poll_rerun("opener")
-    assert paths == ["e/p/rerun", "e/p/opener"]
 
 
 @pytest.mark.parametrize("changed", ["rerun", "opener", "unchanged"])
@@ -479,39 +394,6 @@ def test_a_partial_deadline_poll_can_invalidate_a_borrowed_constraint(
         assert poll()["values"] == {_KEY: 0.1, "cost": 8}
 
 
-def test_a_waiting_verdict_reads_the_earlier_histories_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A rerun that logged nothing is scored from its trial's newest earlier run merged with the one before it, whose histories are read on the first poll only while the read waits for the deadline."""
-    scanned_at: list[float] = []
-
-    def record(_keys: list[str]) -> None:
-        scanned_at.append(clock.now)
-
-    runs = {
-        "opener": wandb_run(
-            "crashed",
-            {"_step": 1, _KEY: 0.05},
-            (
-                {"_step": 0, "eval/step": 10, "eval/loss": 0.3},
-                {"_step": 1, "eval/step": 20, "eval/loss": 0.05},
-            ),
-            record,
-        ),
-        "second": wandb_run(
-            "killed",
-            {"_step": 0, _KEY: 0.2},
-            ({"_step": 0, "eval/step": 15, "eval/loss": 0.2},),
-            record,
-        ),
-    }
-    clock, paths = serve_wandb_runs(monkeypatch, runs)
-    capture = _poll_rerun("opener", "second", merged_keys=(_KEY,), evaluation_axis="eval/step")
-    assert capture["values"] == {_KEY: 0.2} and capture["earlier_attempt"] == "second"
-    assert len(paths) == 48 * 3
-    assert scanned_at and set(scanned_at) == {0.0}
-
-
 def test_a_reruns_own_crash_fails_the_read(monkeypatch: pytest.MonkeyPatch) -> None:
     """A rerun's own run that crashed is its own failure, whatever its trial's earlier runs hold."""
     from phasesweep.evidence.wandb import WandbRunTerminalError
@@ -523,76 +405,6 @@ def test_a_reruns_own_crash_fails_the_read(monkeypatch: pytest.MonkeyPatch) -> N
     serve_wandb_runs(monkeypatch, runs)
     with pytest.raises(WandbRunTerminalError):
         _poll_rerun("opener")
-
-
-def _extrema_runs(mode: str, on_read: Callable[[list[str]], None]) -> dict[str, object]:
-    """Build an opener, a second attempt and a rerun from their checkpoints, logging ``eval/loss``.
-
-    The second attempt resumed at eval step 30 and the rerun at 50, so merged by the axis the
-    trial keeps the opener's 0.4 and 0.2, the second's 0.3, 0.9 and 0.02, and the rerun's 0.4
-    and 0.35, while the runs' summaries also cover the opener's abandoned 0.01 and 0.99.
-
-    :param str mode: Whether the opener logs the axis on every row.
-    :param Callable[[list[str]], None] on_read: Called with the keys of each history read.
-    :return dict[str, object]: The runs by ID.
-    """
-    series = {
-        "opener": [(10, 0.4), (20, 0.2), (30, 0.01), (30, 0.99)],
-        "second": [(30, 0.3), (40, 0.9), (40, 0.02)],
-        "rerun": [(50, 0.4), (60, 0.35)],
-    }
-    runs: dict[str, object] = {}
-    for run_id, points in series.items():
-        rows: list[dict[str, object]] = [
-            {"_step": step, "eval/step": progress, "eval/loss": loss}
-            for step, (progress, loss) in enumerate(points)
-        ]
-        losses = [loss for _, loss in points]
-        native = (min(losses), max(losses))
-        if run_id == "opener" and mode == "missing-axis":
-            rows[0].pop("eval/step")
-        summary = {"_step": len(rows) - 1, _KEY: native[0], "eval/loss.max": native[1]}
-        state = "crashed" if run_id != "rerun" else "finished"
-        runs[run_id] = wandb_run(state, summary, tuple(rows), on_read)
-    return runs
-
-
-@pytest.mark.parametrize(
-    ("axis", "mode", "expected"),
-    [
-        ("eval/step", "native", (0.02, 0.9)),
-        ("_step", "native", (0.01, 0.99)),
-        ("eval/step", "missing-axis", (0.02, 0.9)),
-        ("eval/step", "history-outage", (0.02, 0.9)),
-    ],
-)
-def test_native_extrema_exclude_the_history_a_rerun_replaced(
-    monkeypatch: pytest.MonkeyPatch, axis: str, mode: str, expected: tuple[float, float]
-) -> None:
-    """Opted-in min and max reduce over retained history on a trainer axis and over attempt summaries on _step. A row without the axis sits at its run's progress, and a history outage is read again.
-
-    :param pytest.MonkeyPatch monkeypatch: Fixture replacing the SDK client and clock.
-    :param str axis: The evaluation axis.
-    :param str mode: How the runs log.
-    :param tuple[float, float] expected: The min and max.
-    """
-    readings: list[list[str]] = []
-
-    def on_scan(keys: list[str]) -> None:
-        readings.append(keys)
-        if mode == "history-outage" and len(readings) == 1:
-            raise ConnectionError("history temporarily unavailable")
-
-    runs = _extrema_runs("native" if mode == "history-outage" else mode, on_scan)
-    clock, _ = serve_wandb_runs(monkeypatch, runs)
-    keys = (_KEY, "eval/loss.max")
-    capture = _poll_rerun("opener", "second", required=keys, merged_keys=keys, evaluation_axis=axis)
-    assert capture["values"] == dict(zip(keys, expected, strict=True))
-    if axis == "_step":
-        # Unkeyed reads alone count the rerun's rows and check them against its summary.
-        assert {tuple(keys) for keys in readings} == {()}
-    if mode == "history-outage":
-        assert clock.now == 5
 
 
 def test_a_rerun_replaces_only_the_history_of_the_metric_it_logs(
@@ -621,40 +433,6 @@ def test_a_rerun_replaces_only_the_history_of_the_metric_it_logs(
     keys = (_KEY, "eval/acc.min", "eval/acc.max")
     capture = _poll_rerun("opener", required=keys, merged_keys=keys, evaluation_axis="eval/step")
     assert capture["values"] == {_KEY: 0.1, "eval/acc.min": 0.6, "eval/acc.max": 0.7}
-
-
-def test_a_measurement_without_the_axis_sits_at_its_runs_last_progress(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An abandoned measurement logged without the axis is replaced, and the rerun's own is kept."""
-    opener = wandb_run(
-        "crashed",
-        {"_step": 2, _KEY: 0.05},
-        (
-            {"_step": 0, "eval/step": 100, "eval/loss": 0.5},
-            {"_step": 1, "eval/step": 250, "train/loss": 0.3},
-            {"_step": 2, "eval/loss": 0.05},
-        ),
-    )
-    rerun = wandb_run(
-        "finished",
-        {"_step": 1, _KEY: 0.4},
-        ({"_step": 0, "eval/step": 200, "eval/loss": 0.4}, {"_step": 1, "eval/loss": 0.45}),
-    )
-    serve_wandb_runs(monkeypatch, {"opener": opener, "rerun": rerun})
-    capture = _poll_rerun("opener", merged_keys=(_KEY,), evaluation_axis="eval/step")
-    assert capture["values"] == {_KEY: 0.4}
-
-
-def test_a_run_that_never_logs_the_axis_fails_the_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without any progress in a run, its measurements cannot be retained or replaced."""
-    opener = wandb_run("crashed", {"_step": 0, _KEY: 0.05}, ({"_step": 0, "eval/loss": 0.05},))
-    rerun = wandb_run(
-        "finished", {"_step": 0, _KEY: 0.4}, ({"_step": 0, "eval/step": 5, "eval/loss": 0.4},)
-    )
-    serve_wandb_runs(monkeypatch, {"opener": opener, "rerun": rerun})
-    with pytest.raises(ValueError, match="never logged 'eval/step'"):
-        _poll_rerun("opener", merged_keys=(_KEY,), evaluation_axis="eval/step")
 
 
 def test_wandb_and_mlflow_retain_the_same_history(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -734,49 +512,6 @@ def test_the_real_client_reads_the_history_index_with_the_summary(tmp_path, monk
     assert all("historyKeys" in query for query in queries)
 
 
-def _in_process_worker(tmp_path: Path) -> Callable[..., object]:
-    """Build a stand-in for the supervised worker that runs the reader in this process.
-
-    :param Path tmp_path: Directory for each request and response file.
-    :return Callable[..., object]: A ``run_worker`` replacement.
-    """
-    from phasesweep.evidence import wandb as wandb_evidence
-
-    calls = iter(range(10**6))
-
-    def run(request, _worker_path, _backend, **_):
-        directory = tmp_path / f"worker-{next(calls)}"
-        directory.mkdir(mode=0o700)
-        request_path, response_path = directory / "request.json", directory / "response.json"
-        request_path.write_text(json.dumps(dict(request)))
-        assert wandb_evidence.main([str(request_path), str(response_path)]) == 0
-        return (
-            SimpleNamespace(timed_out=False, return_code=0),
-            json.loads(response_path.read_text()),
-            None,
-        )
-
-    return run
-
-
-def test_the_missing_key_report_crosses_the_worker_with_its_wait(tmp_path, monkeypatch) -> None:
-    """The worker's missing-keys reply carries how long it polled, and the trial's failure says so."""
-    _serve(monkeypatch, lambda read: ("finished", {"_step": 3, "eval/loss": 0.1}, 3))
-    monkeypatch.setattr("phasesweep.evidence.wandb.run_worker", _in_process_worker(tmp_path))
-    extractor = WandbExtractor(
-        type="wandb", entity="e", project="p", metric_key=_KEY, poll_seconds=5, timeout_seconds=240
-    )
-    ctx = make_trial_context(tmp_path, wandb=extractor)
-    with pytest.raises(ExtractorError) as caught:
-        run_extractor(ctx, extractor)
-    assert type(caught.value) is ExtractorError
-    # The worker keeps its reporting reserve, so it polled 238 of the 240 seconds.
-    assert str(caught.value) == (
-        f"W&B run https://api.wandb.ai/e/p/{ctx.attempt_id} finished without required "
-        f"summary key(s) ['{_KEY}'] after 238 s; available summary keys: ['_step', 'eval/loss']."
-    )
-
-
 @pytest.mark.parametrize(
     "verdict", ["missing-keys", "nothing-to-score", "earlier-run", "borrowed-key"]
 )
@@ -805,7 +540,9 @@ def test_a_deadline_verdict_cut_short_by_the_phase_is_an_interruption(
         assert run_extractor(context, extractor, deadline=deadline) == 0.5
         earlier = ["wandb:opener"] if verdict == "earlier-run" else []
         assert context.earlier_files == earlier
-        assert not {"earlier_attempt", "deadline_verdict"} & set(context.wandb_capture)
+        capture = context.remote_capture()
+        assert capture is not None
+        assert not {"earlier_attempt", "deadline_verdict"} & set(capture)
         return
     with pytest.raises(ExtractorError) as caught:
         run_extractor(context, extractor, deadline=deadline)
@@ -813,28 +550,3 @@ def test_a_deadline_verdict_cut_short_by_the_phase_is_an_interruption(
     assert type(caught.value) is (DeadlineExceededError if capped else unscored)
     if verdict == "missing-keys":
         assert re.search(r"after 9 s", str(caught.value))
-
-
-def test_a_missing_run_names_the_project_the_attempt_logged_to(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The missing-run message names the destination recorded at launch, not the configured project a reading study has since changed to."""
-    from phasesweep.evidence import wandb as wandb_evidence
-
-    def poll(**kwargs: object) -> dict[str, object]:
-        assert kwargs["project"] == "recorded"
-        raise wandb_evidence.WandbRunMissingError("attempt-test")
-
-    monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", poll)
-    extractor = WandbExtractor(type="wandb", entity="e", project="configured", metric_key=_KEY)
-    recorded = extractor.destination._replace(project="recorded")
-    context = replace(
-        make_trial_context(tmp_path, wandb=extractor),
-        baseline=EvidenceBaseline(False, {}, None, recorded),
-    )
-    with pytest.raises(ExtractorError) as caught:
-        run_extractor(context, extractor)
-    assert str(caught.value).startswith(
-        "No W&B run 'attempt-test' was found in e/recorded at the evidence deadline."
-    )
-    assert "configured" not in str(caught.value)

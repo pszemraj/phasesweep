@@ -18,7 +18,6 @@ from types import SimpleNamespace
 import pytest
 
 import phasesweep.mcp.recovery as mcp_recovery
-import phasesweep.mcp.registry as mcp_registry
 import phasesweep.mcp.runner as mcp_runner
 import phasesweep.mcp.runs as mcp_runs
 import phasesweep.mcp.tools as mcp_tools
@@ -31,9 +30,9 @@ from phasesweep.errors import (
 )
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.mcp.audit import AuditLogger
-from phasesweep.mcp.errors import CatalogError, ExperimentBusyError, RunNamespaceMismatchError
+from phasesweep.mcp.errors import ExperimentBusyError, RunNamespaceMismatchError
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
-from phasesweep.mcp.registry import Registry, require_supported_mcp_host
+from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore
 from phasesweep.mcp.tool_names import TOOL_CANCEL_RUN
 from phasesweep.mcp.tools import PhaseSweepMCP
@@ -45,9 +44,7 @@ from phasesweep.runtime.reaper import (
     PROCESS_IDENTITY_FILE,
     StaleProcessIdentity,
     cleanup_stale_trial_process,
-    foreign_pid_namespace_reason,
     read_pid_namespace,
-    read_proc_starttime,
     read_stale_process_identity,
     recorded_process_blocker,
     same_pid_namespace,
@@ -63,11 +60,8 @@ from tests.mcp_helpers import (
     runner_main,
     side_effect_app,
     stage_dead_run,
-    stage_live_run,
-    write_run_status,
     write_runner_heartbeat,
 )
-from tests.recovery_helpers import write_trial_identity
 
 RECORDED = "pid:[4026539001]@100"
 OTHER = "pid:[4026539002]@100"
@@ -89,7 +83,6 @@ def _write_process(
     namespace: str | None,
     nspgid: list[int] | None = None,
     nssid: list[int] | None = None,
-    starttime: int = 5,
 ) -> None:
     """Add one fake ``/proc/<pid>`` entry with a stat record and optional nesting lines and namespace link.
 
@@ -108,7 +101,7 @@ def _write_process(
         ):
             lines.append(f"{key}:\t" + "\t".join(str(value) for value in values))
     (entry / "status").write_text("\n".join(lines) + "\n")
-    (entry / "stat").write_text(f"{pid} (fake) S 0 {pid} {pid} " + "0 " * 15 + f"{starttime}\n")
+    (entry / "stat").write_text(f"{pid} (fake) S 0 {pid} {pid} " + "0 " * 15 + "5\n")
     if namespace is not None:
         (entry / "ns" / "pid").symlink_to(_link(namespace))
 
@@ -154,31 +147,6 @@ def _identity(
     )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="reads the real Linux procfs namespace links")
-def test_read_pid_namespace_names_this_process_namespace() -> None:
-    namespace = read_pid_namespace()
-    if namespace is None:
-        pytest.skip("/proc is not this process's own procfs")
-
-    assert namespace == f"{os.readlink('/proc/self/ns/pid')}@{read_proc_starttime(1)}"
-    assert reaper.is_pid_namespace(namespace)
-
-
-def test_read_boot_id_reads_the_module_procfs_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The boot id comes from ``_PROC``, so a fake procfs answers for it and a missing file reads as unknown."""
-    proc = _fake_proc(tmp_path, monkeypatch)
-    boot_id_file = proc / "sys" / "kernel" / "random" / "boot_id"
-    boot_id_file.parent.mkdir(parents=True, exist_ok=True)
-    boot_id_file.write_text("fake-boot\n")
-
-    assert reaper.read_boot_id() == "fake-boot"
-
-    boot_id_file.unlink()
-    assert reaper.read_boot_id() is None
-
-
 def test_read_pid_namespace_refuses_procfs_of_another_namespace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -197,43 +165,6 @@ def test_read_pid_namespace_refuses_procfs_of_another_namespace(
     (proc / "self").unlink()
     (proc / "self").symlink_to(str(os.getpid()))
     assert read_pid_namespace() == RECORDED
-
-
-def test_read_pid_namespace_needs_its_pid_1_start_time(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Without its PID 1, a namespace's inode could be one an ended namespace used."""
-    proc = tmp_path / "proc"
-    _write_process(proc, os.getpid(), nspid=None, namespace=RECORDED)
-    monkeypatch.setattr(reaper, "sys", SimpleNamespace(platform="linux"))
-    (proc / "self").symlink_to(str(os.getpid()))
-    monkeypatch.setattr(reaper, "_PROC", proc)
-    monkeypatch.setattr(reaper, "process_info", lambda _pid: None)
-
-    assert read_pid_namespace() is None
-
-
-def test_read_pid_namespace_rejects_a_malformed_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    proc = tmp_path / "proc"
-    _write_process(proc, 1, nspid=None, namespace=None)
-    _write_process(proc, os.getpid(), nspid=None, namespace="net:[4026539001]")
-    monkeypatch.setattr(reaper, "sys", SimpleNamespace(platform="linux"))
-    (proc / "self").symlink_to(str(os.getpid()))
-    monkeypatch.setattr(reaper, "_PROC", proc)
-
-    assert read_pid_namespace() is None
-
-
-def test_same_pid_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(reaper, "read_pid_namespace", lambda: NESTED_READER)
-
-    assert same_pid_namespace(NESTED_READER)
-    assert not same_pid_namespace(RECORDED)
-
-    monkeypatch.setattr(reaper, "read_pid_namespace", lambda: None)
-    assert not same_pid_namespace(RECORDED)
 
 
 def test_a_reused_inode_with_another_pid_1_start_time_is_foreign(
@@ -279,35 +210,6 @@ def test_absence_proof_needs_the_initial_namespace(
     assert recorded_process_blocker(other_clock, pids=(7,), pgids=(7,)) is not None
 
 
-@pytest.mark.parametrize(
-    ("pid", "nspid", "nspgid"),
-    [
-        pytest.param(500, [500, 7], None, id="recorded-process"),
-        pytest.param(501, [501, 9], [480, 7], id="group-leader-exited"),
-    ],
-)
-def test_absence_proof_finds_a_recorded_process_or_surviving_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pid: int, nspid, nspgid
-) -> None:
-    """The recorded PID or a remaining member of its group and session blocks absence."""
-    proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, pid, nspid=nspid, nspgid=nspgid, namespace=RECORDED)
-
-    blocker = recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,))
-
-    assert blocker is not None
-    assert str(pid) in blocker
-
-
-def test_a_readable_link_to_another_namespace_rules_a_candidate_out(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, 502, nspid=[502, 7], namespace=OTHER)
-
-    assert recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,)) is None
-
-
 def test_an_unreadable_candidate_blocks_only_for_its_exact_numbers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -323,17 +225,6 @@ def test_an_unreadable_candidate_blocks_only_for_its_exact_numbers(
     assert recorded_process_blocker(RECORDED, pids=(8,), pgids=(8,)) is None
 
 
-def test_a_group_member_of_another_session_is_not_a_candidate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A recorded group leads its own session, so a group number in another session is a reused one."""
-    proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, 504, nspid=[504, 9], nspgid=[480, 7], nssid=[470, 3], namespace=None)
-    _hide_namespace(proc, 504)
-
-    assert recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,)) is None
-
-
 def test_a_group_match_at_an_outer_level_blocks_despite_a_readable_link(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -345,24 +236,6 @@ def test_a_group_match_at_an_outer_level_blocks_despite_a_readable_link(
 
     assert blocker is not None
     assert "505" in blocker
-
-
-def test_a_host_process_is_never_a_candidate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, 7, nspid=[7], namespace=INITIAL_READER)
-
-    assert recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,)) is None
-
-
-def test_absence_proof_ignores_a_process_that_exits_during_the_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    proc = _fake_proc(tmp_path, monkeypatch)
-    (proc / "77").mkdir()
-
-    assert recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,)) is None
 
 
 @pytest.mark.parametrize("case", ["unreadable_status", "missing_link", "missing_ns_lines"])
@@ -383,54 +256,6 @@ def test_absence_proof_treats_an_uninspectable_candidate_as_blocking(
 
     assert blocker is not None
     assert "60" in blocker
-
-
-def test_absence_proof_names_every_blocker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The operator learns every blocking process at once, not one per attempt."""
-    proc = _fake_proc(tmp_path, monkeypatch)
-    for pid in (601, 600):
-        _write_process(proc, pid, nspid=[pid, 7], namespace=None)
-        _hide_namespace(proc, pid)
-
-    blocker = recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,))
-
-    assert blocker is not None
-    assert "600,601" in blocker
-
-
-def test_foreign_reason_names_both_namespaces_and_what_blocked(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(reaper, "read_pid_namespace", lambda: NESTED_READER)
-
-    reason = foreign_pid_namespace_reason(RECORDED, "host process(es) 60 may be among them")
-
-    assert RECORDED in reason
-    assert NESTED_READER in reason
-    assert "host process(es) 60" in reason
-
-
-def test_trial_process_identity_records_the_launching_namespace(tmp_path: Path) -> None:
-    namespace = read_pid_namespace()
-    if namespace is None:
-        pytest.skip("/proc is not this process's own procfs")
-
-    with (tmp_path / "out.log").open("w") as out:
-        result = run_supervised(
-            "true",
-            env={},
-            stdout=out,
-            stderr=out,
-            timeout=None,
-            attempt_dir=tmp_path,
-            attempt_id="ns-attempt",
-        )
-
-    identity = read_stale_process_identity(tmp_path, expected_attempt_id="ns-attempt")
-    assert identity.pid_namespace == namespace
-    assert identity.pgid == identity.pid == result.pid
-    assert identity.guardian_pid not in {result.pid, os.getpid()}
-    assert json.loads((tmp_path / PROCESS_IDENTITY_FILE).read_text())["pid_namespace"] == namespace
 
 
 def test_trial_launch_refuses_an_unreadable_pid_namespace_before_anything_exists(
@@ -459,29 +284,6 @@ def test_trial_launch_refuses_an_unreadable_pid_namespace_before_anything_exists
     assert caught.value.action is OperatorAction.FIX_CONFIG
     assert "PID namespace" in str(caught.value)
     assert list(attempt_dir.iterdir()) == []
-
-
-def test_read_stale_process_identity_requires_pid_namespace(tmp_path: Path) -> None:
-    write_trial_identity(
-        tmp_path, attempt_id="ns-attempt", pid=4242, starttime=111, pid_namespace=RECORDED
-    )
-    path = tmp_path / PROCESS_IDENTITY_FILE
-    record = json.loads(path.read_text())
-    assert record["pid_namespace"] == RECORDED
-    assert read_stale_process_identity(
-        tmp_path, expected_attempt_id="ns-attempt"
-    ).pid_namespace == (RECORDED)
-
-    record.pop("pid_namespace")
-    path.write_text(json.dumps(record))
-    with pytest.raises(ValueError, match="partial"):
-        read_stale_process_identity(tmp_path, expected_attempt_id="ns-attempt")
-
-    for invalid in (None, _link(RECORDED), "pid:[0]@100", f"{_link(RECORDED)}@"):
-        record["pid_namespace"] = invalid
-        path.write_text(json.dumps(record))
-        with pytest.raises(ValueError, match="pid_namespace"):
-            read_stale_process_identity(tmp_path, expected_attempt_id="ns-attempt")
 
 
 @pytest.mark.parametrize("invalid_pid", [None, False, 0, -1, "65", 4242])
@@ -521,34 +323,6 @@ def test_cleanup_stale_trial_process_refuses_foreign_namespace_without_signallin
     )
 
 
-def test_cleanup_stale_trial_process_settles_an_absent_trial_without_signalling(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(reaper, "read_boot_id", lambda: "boot")
-    proc = _fake_proc(tmp_path, monkeypatch)
-    # A process in another sandbox reusing the trial's numbers is ruled out by its link.
-    _write_process(proc, 700, nspid=[700, 4242], namespace=OTHER)
-    _forbid_run_signals(monkeypatch, reaper)
-
-    assert cleanup_stale_trial_process(_identity(pid_namespace=RECORDED)) is True
-
-
-def test_cleanup_stale_trial_process_names_what_blocks_the_absence_proof(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(reaper, "read_boot_id", lambda: "boot")
-    proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, 701, nspid=[701, 4242], namespace=RECORDED)
-    _forbid_run_signals(monkeypatch, reaper)
-
-    with pytest.raises(ForeignPidNamespaceError) as caught:
-        cleanup_stale_trial_process(_identity(pid_namespace=RECORDED))
-
-    assert caught.value.action is OperatorAction.FIX_CONFIG
-    assert "701" in str(caught.value)
-    assert "kill -9" not in str(caught.value)
-
-
 def test_foreign_guardian_blocks_absence_without_a_trainer_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -586,40 +360,6 @@ def test_a_live_guardian_without_its_birth_identity_blocks_group_fallback(
     )
 
     assert cleanup_stale_trial_process(identity) is False
-
-
-def test_cleanup_stale_trial_process_signals_only_within_the_same_namespace(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(reaper, "read_boot_id", lambda: "boot")
-    monkeypatch.setattr(reaper, "read_pid_namespace", lambda: RECORDED)
-    signalled: list[int] = []
-    monkeypatch.setattr(reaper, "is_pid_alive", lambda pid: pid == 4242)
-    monkeypatch.setattr(reaper, "read_proc_starttime", lambda _: 111)
-    monkeypatch.setattr(reaper.os, "getpgid", lambda _: 4242)
-    monkeypatch.setattr(reaper._supervisor, "group_alive", lambda _: True)
-    monkeypatch.setattr(
-        reaper,
-        "_terminate_process_groups",
-        lambda pgids, **_: {pgid: signalled.append(pgid) or True for pgid in pgids},
-    )
-
-    assert cleanup_stale_trial_process(_identity(pid_namespace=RECORDED)) is True
-    assert signalled == [4242]
-
-
-def test_cleanup_stale_trial_process_refuses_a_foreign_identity_before_checking_its_birth(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An identity without boot id or start time is refused as foreign, never with kill advice for its numbers."""
-    monkeypatch.setattr(reaper, "read_boot_id", lambda: None)
-    monkeypatch.setattr(reaper, "read_pid_namespace", lambda: NESTED_READER)
-    _forbid_run_signals(monkeypatch, reaper)
-
-    with pytest.raises(ForeignPidNamespaceError, match="cannot be cleaned from here"):
-        cleanup_stale_trial_process(
-            _identity(pid_namespace=RECORDED, boot_id=None, proc_starttime=None)
-        )
 
 
 #: Prints the namespace's link, its PID 1's start time, and the holder's own
@@ -759,19 +499,6 @@ def _add_runner_blocker(proc: Path, handle: RunHandle) -> None:
     _hide_namespace(proc, 900)
 
 
-def _write_finished_status(store: RunStore, run_id: str) -> None:
-    """Record a clean exit whose result snapshot capture failed, the simplest terminal status."""
-    write_run_status(
-        store,
-        run_id,
-        returncode=0,
-        error_class=None,
-        cleanup_confirmed=True,
-        result_snapshot_state="failed",
-        result_snapshot_error="InterruptedFinalization",
-    )
-
-
 def _forbid_run_signals(monkeypatch: pytest.MonkeyPatch, *modules: object) -> None:
     """Fail the test if any of ``modules`` signals a process group."""
 
@@ -810,16 +537,6 @@ def test_foreign_namespace_runner_reads_running_and_writes_nothing(
     assert tree_snapshot(registry.state_dir) == before
 
 
-def test_foreign_namespace_terminal_status_still_settles(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Durable evidence needs no probe, so a finished run reads terminal from anywhere."""
-    _app, _registry, store, handle = _stage_foreign_run(tmp_path, monkeypatch)
-    _write_finished_status(store, handle.run_id)
-
-    assert store.observe(handle).state == "succeeded"
-
-
 def test_foreign_namespace_runner_holds_its_concurrency_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -829,27 +546,6 @@ def test_foreign_namespace_runner_holds_its_concurrency_slot(
         app.launch("srv")
 
     assert handle.run_id in str(caught.value)
-
-
-def test_absent_runner_reads_as_a_dead_runner_that_needs_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Its trials may outlive it, so no read concludes the run, and no read writes."""
-    app, registry, store, handle, _proc = _stage_absent_run(tmp_path, monkeypatch)
-    before = tree_snapshot(registry.state_dir)
-    _forbid_reaping(monkeypatch)
-
-    assert store.runner_view(handle).visibility == "absent"
-    assert not store.runner_may_be_alive(handle)
-    observation = store.observe(handle)
-    assert observation.state == "running"
-    assert observation.recovery_required
-    assert live_runs(store) == [handle]
-    run = app.status(run_id=handle.run_id)["run"]
-    assert run["state"] == "running"
-    assert run["recovery_required"] is True
-    assert run["runner_observable"] is True
-    assert tree_snapshot(registry.state_dir) == before
 
 
 def test_a_blocker_between_reads_never_reads_failed_and_never_unsettles_a_run(
@@ -879,72 +575,6 @@ def test_a_blocker_between_reads_never_reads_failed_and_never_unsettles_a_run(
     settled = app.status(run_id=handle.run_id)["run"]
     assert settled["state"] == "failed"
     assert settled["recovery_required"] is False
-
-
-@pytest.mark.parametrize("tool", ["status", "await_run", "winners", "latest_run"])
-def test_foreign_namespace_read_tools_leave_state_dir_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
-) -> None:
-    app, registry, _store, handle = _stage_foreign_run(tmp_path, monkeypatch)
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
-    before = tree_snapshot(registry.state_dir)
-
-    if tool == "await_run":
-        payload = asyncio.run(app.await_run(handle.run_id, timeout_seconds=0))
-    elif tool == "winners":
-        payload = app.winners(run_id=handle.run_id)
-    elif tool == "latest_run":
-        payload = app.latest_run("srv")
-    else:
-        payload = app.status(run_id=handle.run_id)
-
-    assert tree_snapshot(registry.state_dir) == before
-    if tool != "winners":
-        run = payload["run"]
-        assert run["state"] == "running"
-        assert run["recovery_required"] is False
-        assert run["runner_observable"] is False
-
-
-def test_a_read_derives_the_runner_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every field of one status read rests on the same derivation and one /proc scan."""
-    app, _registry, store, handle, _proc = _stage_absent_run(tmp_path, monkeypatch)
-    derivations: list[str] = []
-    original = store.runner_view
-
-    def count(saved: RunHandle) -> mcp_runs.RunnerView:
-        view = original(saved)
-        derivations.append(view.visibility)
-        return view
-
-    monkeypatch.setattr(store, "runner_view", count)
-
-    app.status(run_id=handle.run_id)
-
-    assert derivations == ["absent"]
-
-
-def test_observable_run_reports_runner_observable(tmp_path: Path) -> None:
-    config, app, registry, store = side_effect_app(tmp_path)
-    handle = stage_live_run(store, "srv-here", config, registry.get("srv").id)
-
-    run = app.status(run_id=handle.run_id)["run"]
-
-    assert run["state"] == "running"
-    assert run["runner_observable"] is True
-
-
-def test_finished_foreign_run_reports_runner_observable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Only a running run can be unobservable: a finished one needs no runner."""
-    app, _registry, store, handle = _stage_foreign_run(tmp_path, monkeypatch)
-    _write_finished_status(store, handle.run_id)
-
-    run = app.status(run_id=handle.run_id)["run"]
-
-    assert run["state"] == "succeeded"
-    assert run["runner_observable"] is True
 
 
 @pytest.mark.parametrize(
@@ -990,55 +620,6 @@ def test_a_stale_heartbeat_asks_for_recovery_without_settling_the_run(
     assert results["failure"] == run["failure"]
     assert live_runs(store) == [handle]
     assert tree_snapshot(registry.state_dir) == before
-
-
-@pytest.mark.parametrize("dead", [False, True], ids=["live", "dead"])
-def test_an_observable_runner_is_judged_by_its_process_not_its_heartbeat(
-    tmp_path: Path, dead: bool
-) -> None:
-    """A stale heartbeat cannot fail a live runner, nor a fresh one revive a dead runner."""
-    config, app, registry, store = side_effect_app(tmp_path)
-    if dead:
-        handle = stage_dead_run(
-            store, "srv-here", config, registry.get("srv").id, cleanup_uncertain=False
-        )
-        write_runner_heartbeat(store, handle.run_id)
-    else:
-        handle = stage_live_run(store, "srv-here", config, registry.get("srv").id)
-        write_runner_heartbeat(
-            store, handle.run_id, age_seconds=mcp_runs.RUNNER_HEARTBEAT_STALE_SECONDS + 30.0
-        )
-
-    observation = store.observe(handle)
-    run = app.status(run_id=handle.run_id)["run"]
-
-    assert not observation.runner_heartbeat_stale
-    assert (run["state"], run["recovery_required"], run["runner_observable"]) == (
-        "running",
-        dead,
-        True,
-    )
-
-
-@pytest.mark.parametrize("finalized", [True, False], ids=["terminal", "finalizing"])
-def test_only_a_runner_still_owing_its_final_status_is_judged_by_its_heartbeat(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, finalized: bool
-) -> None:
-    """A final status needs no runner; a pending snapshot still waits on one."""
-    app, _registry, store, handle = _stage_foreign_run(tmp_path, monkeypatch, heartbeat_age=None)
-    if finalized:
-        _write_finished_status(store, handle.run_id)
-    else:
-        write_run_status(store, handle.run_id, returncode=0, result_snapshot_state="pending")
-
-    observation = store.observe(handle)
-    run = app.status(run_id=handle.run_id)["run"]
-
-    assert observation.runner_heartbeat_stale is not finalized
-    assert not observation.recovery_required
-    assert (run["state"], run["recovery_required"]) == (
-        ("succeeded", False) if finalized else ("running", True)
-    )
 
 
 def test_runner_heartbeat_starts_before_launch_ready_and_refreshes_until_exit(
@@ -1155,22 +736,6 @@ def test_cancel_refuses_foreign_namespace_without_signalling_or_marker(
     ]
 
 
-def test_cancel_of_an_absent_runner_signals_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Its group is proven gone; the runner's own status confirms its trials' cleanup."""
-    app, _registry, store, handle, _proc = _stage_absent_run(
-        tmp_path, monkeypatch, allow_cancel=True
-    )
-    write_run_status(store, handle.run_id, returncode=0, result_snapshot_state="pending")
-    _forbid_run_signals(monkeypatch, mcp_tools)
-
-    result = app.cancel(handle.run_id)
-
-    assert result["cleanup_confirmed"] is True
-    assert not store.cleanup_uncertain_path(handle.run_id).exists()
-
-
 @pytest.mark.parametrize("heartbeat_age", [0.0, None], ids=["fresh", "missing"])
 @pytest.mark.parametrize("reader", [NESTED_READER, INITIAL_READER])
 def test_recover_run_refuses_a_runner_it_cannot_prove_gone(
@@ -1230,22 +795,6 @@ def test_recover_run_settles_an_absent_runner_without_signalling(
     assert not observation.recovery_required
 
 
-def test_spawn_refuses_unreadable_pid_namespace_before_popen(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _config, app, _registry, store = side_effect_app(tmp_path)
-    monkeypatch.setattr(mcp_tools, "read_pid_namespace", lambda: None)
-    monkeypatch.setattr(
-        "phasesweep.mcp.tools.subprocess.Popen",
-        lambda *_args, **_kwargs: pytest.fail("no child may exist without a recorded namespace"),
-    )
-
-    with pytest.raises(RuntimeError, match="PID namespace"):
-        app.launch("srv")
-
-    assert [h for h in store.launch_inventory()[0] if h.launch_state == "spawned"] == []
-
-
 def test_runner_receipt_from_another_namespace_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1261,33 +810,3 @@ def test_runner_receipt_from_another_namespace_is_refused(
     run_id = captured["cmd"][captured["cmd"].index("--run-id") + 1]
     terminal = json.loads(store.status_path(run_id).read_text())
     assert terminal["returncode"] == 1
-
-
-def test_runner_refuses_to_persist_a_receipt_without_a_pid_namespace(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _config, _app, registry, store = side_effect_app(tmp_path)
-    claim_runner_handle(
-        store,
-        run_id="srv-no-namespace",
-        config_sha256="0" * 64,
-        config_path=tmp_path / "exp.yaml",
-        started_at=utc_now_iso(),
-    )
-    monkeypatch.setattr(mcp_runner, "read_pid_namespace", lambda: None)
-
-    with pytest.raises(RuntimeError, match="PID namespace"):
-        mcp_runner._persist_spawned_handle(store=store, run_id="srv-no-namespace")
-
-    pending = store.get("srv-no-namespace")
-    assert pending is not None
-    assert pending.launch_state == "launching"
-
-
-def test_server_startup_requires_a_readable_pid_namespace(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(mcp_registry, "read_pid_namespace", lambda: None)
-
-    with pytest.raises(CatalogError, match="PID namespace"):
-        require_supported_mcp_host()

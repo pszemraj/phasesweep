@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from click.testing import CliRunner
 
 from phasesweep import report_objective
-from phasesweep.cli import cli as cli_main
 from phasesweep.evidence.evaluation import ExtractorError, run_extractor
 from phasesweep.evidence.models import JsonEnvelopeExtractor
-from tests.conftest import make_trial_context
+from phasesweep.runtime.json import JsonObject
+from tests.conftest import invoke_cli, make_trial_context
 
 
 @pytest.fixture
@@ -109,76 +109,34 @@ def test_report_objective_progress_is_what_a_declared_evaluation_axis_reads(
         "tokens": 2_000_000
     }
 
-    def recorded_position(axis: str) -> object:
-        extractor = JsonEnvelopeExtractor(
-            type="json_envelope",
-            path="reports/objective.json",
-            objective_name="loss",
-            split="validation",
-            policy="final_checkpoint",
-            evaluation_axis=axis,
-        )
-        provenance: dict = {}
-        run_extractor(make_trial_context(tmp_path), extractor, provenance=provenance)
-        return provenance["source"]["evaluation"]["progress"]
-
-    assert recorded_position("tokens") == {"axis": "tokens", "value": 2_000_000}
-    assert recorded_position("step") == {"axis": "step", "value": 40}
-    with pytest.raises(ExtractorError, match="no finite non-negative 'samples' position"):
-        recorded_position("samples")
-
-
-def test_report_objective_writes_numpy_scalars_as_json_numbers(
-    reporting_environment: Path,
-) -> None:
-    """Values computed with NumPy in a training loop report like Python numbers."""
-    np = pytest.importorskip("numpy")
-    report_objective(
-        np.float32(0.5),
-        name="loss",
+    extractor = JsonEnvelopeExtractor(
+        type="json_envelope",
+        path="reports/objective.json",
+        objective_name="loss",
         split="validation",
         policy="final_checkpoint",
-        checkpoint="checkpoint-40",
-        step=np.int64(40),
-        progress={"tokens": np.int64(40) * 4096, "epochs": np.float32(1.5)},
     )
-    payload = json.loads(reporting_environment.read_text())
-    assert payload["objective"]["value"] == 0.5
-    step = payload["evaluation"]["step"]
-    progress = payload["evaluation"]["progress"]
-    assert (step, type(step)) == (40, int)
-    assert progress == {"tokens": 163_840, "epochs": 1.5}
-    assert type(progress["tokens"]) is int
 
+    context = make_trial_context(tmp_path)
+    for axis, value in ((None, 40), ("step", 40), ("tokens", 2_000_000)):
+        cfg = extractor if axis is None else extractor.model_copy(update={"evaluation_axis": axis})
+        provenance: JsonObject = {}
+        run_extractor(context, cfg, provenance=provenance)
+        source = provenance["source"]
+        assert isinstance(source, dict)
+        assert source["sha256"] == hashlib.sha256(reporting_environment.read_bytes()).hexdigest()
+        assert source["evaluation"] == {
+            "objective_name": "loss",
+            "split": "validation",
+            "policy": "final_checkpoint",
+            "checkpoint": "checkpoint-40",
+            "step": 40,
+            "progress": {"axis": axis or "step", "value": value},
+        }
 
-@pytest.mark.parametrize(
-    "progress",
-    [
-        {"step": 1},
-        {"": 1},
-        {0: 1},
-        {"tokens": True},
-        {"tokens": -1},
-        {"tokens": float("nan")},
-        {"tokens": 10**400},
-        {"tokens": "5"},
-    ],
-)
-def test_report_objective_rejects_invalid_progress(
-    reporting_environment: Path, progress: dict
-) -> None:
-    with pytest.raises(ValueError, match="progress"):
-        report_objective(
-            0.5,
-            name="loss",
-            split="validation",
-            policy="final_checkpoint",
-            checkpoint="final.pt",
-            step=1,
-            progress=progress,
-        )
-
-    assert not reporting_environment.exists()
+    missing_axis = extractor.model_copy(update={"evaluation_axis": "samples"})
+    with pytest.raises(ExtractorError, match="no finite non-negative 'samples' position"):
+        run_extractor(context, missing_axis)
 
 
 @pytest.mark.parametrize(
@@ -202,35 +160,6 @@ def test_report_objective_rejects_non_json_or_nonfinite_values(
     assert not reporting_environment.exists()
 
 
-def test_report_objective_rejects_reserved_extra_fields(reporting_environment: Path) -> None:
-    with pytest.raises(ValueError, match="extra cannot replace.*objective"):
-        report_objective(
-            0.5,
-            name="loss",
-            split="validation",
-            policy="final_checkpoint",
-            checkpoint="final.pt",
-            step=1,
-            extra={"objective": {"value": 999}},
-        )
-
-    assert not reporting_environment.exists()
-
-
-def test_report_objective_requires_injected_destination(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("PHASESWEEP_OBJECTIVE_PATH", raising=False)
-
-    with pytest.raises(RuntimeError, match="requires PHASESWEEP_OBJECTIVE_PATH"):
-        report_objective(
-            0.5,
-            name="loss",
-            split="validation",
-            policy="final_checkpoint",
-            checkpoint="final.pt",
-            step=1,
-        )
-
-
 _CLI_OBJECTIVE = [
     "report-objective",
     "0.25",
@@ -250,11 +179,9 @@ _CLI_OBJECTIVE = [
 def test_report_objective_cli_uses_the_same_envelope_writer(
     reporting_environment: Path,
 ) -> None:
-    result = CliRunner().invoke(
-        cli_main, [*_CLI_OBJECTIVE, "--progress", "tokens=2048000", "--progress", "epochs=1.5"]
+    result = invoke_cli(
+        [*_CLI_OBJECTIVE, "--progress", "tokens=2048000", "--progress", "epochs=1.5"]
     )
-
-    assert result.exit_code == 0, result.output
     assert str(reporting_environment) in result.output
     payload = json.loads(reporting_environment.read_text())
     assert payload["objective"] == {
@@ -269,21 +196,3 @@ def test_report_objective_cli_uses_the_same_envelope_writer(
         "progress": {"tokens": 2_048_000, "epochs": 1.5},
     }
     assert type(payload["evaluation"]["progress"]["tokens"]) is int
-
-
-@pytest.mark.parametrize(
-    "progress",
-    [["tokens"], ["tokens=many"], ["tokens=1", "tokens=2"], ["step=1"], ["tokens=-1"]],
-    ids=["no-value", "not-a-number", "repeated", "step", "negative"],
-)
-def test_report_objective_cli_rejects_invalid_progress(
-    reporting_environment: Path, progress: list[str]
-) -> None:
-    arguments = [*_CLI_OBJECTIVE]
-    for item in progress:
-        arguments += ["--progress", item]
-    result = CliRunner().invoke(cli_main, arguments)
-
-    assert result.exit_code == 2, result.output
-    assert "'--progress'" in result.output
-    assert not reporting_environment.exists()

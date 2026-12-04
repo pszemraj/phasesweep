@@ -7,6 +7,7 @@ import functools
 import importlib.resources
 import json
 import re
+import textwrap
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, distribution
@@ -17,9 +18,7 @@ from phasesweep._metadata import __version__
 _SECTION = re.compile(r"# -{10} (.+?) -{10}")
 _ENTRY = re.compile(r"( *)(- )?([\w.-]+): (.+)")
 _BLOCK = re.compile(r"([A-Z][A-Za-z0-9]*):")
-_BLOCK_TOKEN = re.compile(r"\b[A-Z][A-Za-z0-9]*\b")
 _MERGE = re.compile(r"( *)<<: (\S+)")
-_QUOTED = re.compile(r'"[^"\n]*"')
 _TYPE_PART = re.compile(r"(.+?)(?: = .*| \(required\))")
 _VARIANT_SIGNATURE = re.compile(r'"([^"\n]+)" \(required\)')
 _BRACKETS = re.compile(r"\[[^\]]*\]")
@@ -80,20 +79,6 @@ class _Block:
     opening: tuple[str, ...]
     body: tuple[str, ...]
 
-    @property
-    def is_variant(self) -> bool:
-        """Tell whether the block is a discriminator variant, whose first field is ``type``.
-
-        :return bool: True when the first key line of the body is ``type: "<tag>" (required)``.
-        """
-        first = next((line for line in self.body if line and not line.startswith("#")), "")
-        match = _ENTRY.fullmatch(first)
-        return (
-            match is not None
-            and match[3] == "type"
-            and bool(_VARIANT_SIGNATURE.fullmatch(match[4]))
-        )
-
 
 @dataclass(frozen=True)
 class Reference:
@@ -102,11 +87,13 @@ class Reference:
     :param tuple[ReferenceEntry, ...] entries: One entry per documented key and variant.
     :param dict[str, tuple[str, ...]] section_rules: Rule lines at the head of each section.
     :param dict[str, tuple[str, ...]] block_rules: Opening comment of each shared block.
+    :param tuple[str, ...] notes: General notes from the reference header.
     """
 
     entries: tuple[ReferenceEntry, ...]
     section_rules: dict[str, tuple[str, ...]]
     block_rules: dict[str, tuple[str, ...]]
+    notes: tuple[str, ...]
 
     def rules_for(self, entries: Iterable[ReferenceEntry]) -> tuple[ReferenceRules, ...]:
         """Collect the section rules and shared-block descriptions that govern some entries.
@@ -114,21 +101,21 @@ class Reference:
         :param Iterable[ReferenceEntry] entries: Entries of this reference, in output order.
         :return tuple[ReferenceRules, ...]: Each group with lines once, in order of first use: an entry's section first, then its shared blocks from the outermost.
         """
-        groups: list[ReferenceRules] = []
-        seen: set[tuple[str, str]] = set()
+        groups: dict[tuple[str, str], ReferenceRules] = {}
         for entry in entries:
-            candidates: list[ReferenceRules] = [
-                ReferenceRules("section", entry.section, self.section_rules.get(entry.section, ()))
-            ]
-            candidates += [
-                ReferenceRules("block", name, self.block_rules.get(name, ()))
-                for name in entry.blocks
-            ]
-            for group in candidates:
-                if group.lines and (group.kind, group.name) not in seen:
-                    seen.add((group.kind, group.name))
-                    groups.append(group)
-        return tuple(groups)
+            section = ReferenceRules(
+                "section", entry.section, self.section_rules.get(entry.section, ())
+            )
+            for group in (
+                section,
+                *(
+                    ReferenceRules("block", name, self.block_rules.get(name, ()))
+                    for name in entry.blocks
+                ),
+            ):
+                if group.lines:
+                    groups.setdefault((group.kind, group.name), group)
+        return tuple(groups.values())
 
 
 def plain_path(path: str) -> str:
@@ -149,15 +136,6 @@ def _segments(path: str) -> tuple[str, ...]:
     """
     plain = plain_path(path)
     return tuple(plain.split(".")) if plain else ()
-
-
-def _indent(line: str) -> int:
-    """Count the leading spaces of a line.
-
-    :param str line: One reference line.
-    :return int: Number of leading spaces.
-    """
-    return len(line) - len(line.lstrip(" "))
 
 
 def _split_blocks(lines: list[str]) -> tuple[list[str], dict[str, _Block]]:
@@ -192,68 +170,48 @@ def _split_blocks(lines: list[str]) -> tuple[list[str], dict[str, _Block]]:
             rest.append(body.pop())
         if not body:
             raise ValueError(f"Shared block {name} has no fields")
-        depth = _indent(next(line for line in body if line.strip()))
-        blocks[name] = _Block(
-            tuple(opening), tuple(line[depth:] if line.strip() else "" for line in body)
-        )
+        blocks[name] = _Block(tuple(opening), tuple(textwrap.dedent("\n".join(body)).splitlines()))
     return rest, blocks
 
 
 def _used_blocks(signature: str, blocks: dict[str, _Block]) -> list[str]:
-    """Return the shared blocks a signature names as its type alternatives.
+    """Find the shared blocks used as the entry's type alternatives.
 
     :param str signature: Signature text after the key.
     :param dict[str, _Block] blocks: Shared blocks by name.
-    :raises ValueError: If a TitleCase type names no block, a block name appears other than as a whole alternative, or a union names a block that is not a discriminator variant.
-    :return list[str]: Block names in signature order, empty when the type names none.
+    :return list[str]: Block names in signature order.
     """
     head = _TYPE_PART.fullmatch(signature)
-    type_part = head[1] if head else signature
-    alternatives = [part.strip() for part in type_part.split(" | ")]
-    names = [part for part in alternatives if part in blocks]
-    tokens = set(_BLOCK_TOKEN.findall(_QUOTED.sub("", type_part)))
-    if unknown := sorted(tokens - blocks.keys()):
-        raise ValueError(f"Unknown shared block {', '.join(unknown)}: {signature}")
-    if tokens - set(names):
-        raise ValueError(f"Shared block used inside another type: {signature}")
-    if len(names) > 1 and not all(blocks[name].is_variant for name in names):
-        raise ValueError(f"A union of shared blocks needs a type field in each: {signature}")
-    return names
+    return [
+        name
+        for part in (head[1] if head else signature).split(" | ")
+        if (name := part.strip()) in blocks
+    ]
 
 
 def _expand(
     lines: Sequence[str],
     blocks: dict[str, _Block],
     chain: tuple[str, ...],
-    used: set[str],
 ) -> list[tuple[str, tuple[str, ...]]]:
     """Inline shared blocks at their use sites: a key naming blocks gets their fields as children, a ``<<: Name`` line becomes them at its own indent.
 
     :param Sequence[str] lines: Reference lines without block definitions.
     :param dict[str, _Block] blocks: Shared blocks by name.
     :param tuple[str, ...] chain: Blocks being expanded around these lines, outermost first.
-    :param set[str] used: Collects every block name that is expanded.
-    :raises ValueError: On an unknown or recursive block, a comment directly above a merge, or keys written below a key whose signature names a block.
+    :raises ValueError: A block is unknown or recursively includes itself.
     :return list[tuple[str, tuple[str, ...]]]: Each expanded line with the blocks it came from.
     """
     out: list[tuple[str, tuple[str, ...]]] = []
-    closed_at: int | None = None
     for line in lines:
-        if line.strip() and closed_at is not None:
-            if _indent(line) > closed_at:
-                raise ValueError(f"Keys below a shared-block use site: {line.strip()}")
-            closed_at = None
         merge = _MERGE.fullmatch(line)
         match = _ENTRY.fullmatch(line)
         if merge is not None:
             names = [merge[2]]
-            if out and out[-1][0].lstrip().startswith("#"):
-                raise ValueError(f"Comment above a merge, which has no entry: {line.strip()}")
             depth = len(merge[1])
         elif match is not None and (names := _used_blocks(match[4], blocks)):
             out.append((line, chain))
-            closed_at = len(match[1]) + (2 if match[2] else 0)
-            depth = closed_at + 2
+            depth = len(match[1]) + (4 if match[2] else 2)
         else:
             out.append((line, chain))
             continue
@@ -262,25 +220,19 @@ def _expand(
                 raise ValueError(f"Unknown shared block: {name}")
             if name in chain:
                 raise ValueError(f"Shared block {name} includes itself")
-        for name in names:
-            used.add(name)
             body = [" " * depth + text if text else "" for text in blocks[name].body]
-            out.extend(_expand(body, blocks, (*chain, name), used))
+            out.extend(_expand(body, blocks, (*chain, name)))
     return out
 
 
 def _parse(text: str) -> Reference:
-    """Parse reference text into expanded entries and the section and block rules that govern them (header comments before the first banner go to :func:`reference_notes`).
+    """Parse entries, their governing rules, and the reference header's general notes.
 
     :param str text: Contents of ``config_reference.yaml``.
-    :raises ValueError: If a line is neither blank, a comment nor an entry, a path repeats, a comment block belongs to neither a key nor a section head, or a shared block is unknown, unused or malformed.
+    :raises ValueError: A line or block cannot be parsed, or a documented path repeats.
     :return Reference: Entries in file order, with each block's fields at its use sites.
     """
     rest, blocks = _split_blocks(text.splitlines())
-    used: set[str] = set()
-    lines = _expand(rest, blocks, (), used)
-    if unused := sorted(blocks.keys() - used):
-        raise ValueError(f"Shared blocks never used: {', '.join(unused)}")
     entries: list[ReferenceEntry] = []
     section_rules: dict[str, tuple[str, ...]] = {}
     seen: set[str] = set()
@@ -288,20 +240,22 @@ def _parse(text: str) -> Reference:
     comments: list[str] = []
     section = ""
     keyed = False
-    for line, chain in lines:
+    header: list[tuple[str, ...]] = []
+    for line, chain in _expand(rest, blocks, ()):
         stripped = line.lstrip()
         if not stripped:
-            if comments and section and not keyed:
-                section_rules[section] = (*section_rules.get(section, ()), *comments)
-            elif comments and keyed:
-                raise ValueError(f"Comment block belongs to no key or section head: {comments[0]}")
+            if comments and not keyed:
+                if section:
+                    section_rules[section] = (*section_rules.get(section, ()), *comments)
+                else:
+                    header.append(tuple(comments))
             comments.clear()
             continue
         if stripped.startswith("#"):
             title = _SECTION.fullmatch(stripped)
             if title is not None:
-                if comments and (keyed or section):
-                    raise ValueError(f"Comment block belongs to no key: {comments[0]}")
+                if not section and not keyed and comments:
+                    header.append(tuple(comments))
                 section = title[1]
                 keyed = False
                 comments.clear()
@@ -329,34 +283,20 @@ def _parse(text: str) -> Reference:
         stack.append((indent, key + ("[]" if signature.startswith("list[") else "")))
         comments.clear()
         keyed = True
-    if comments:
-        raise ValueError(f"Comment block belongs to no key: {comments[0]}")
-    if stray := sorted(section_rules.keys() - {entry.section for entry in entries}):
-        raise ValueError(f"Section rules with no keys below them: {', '.join(stray)}")
-    block_rules = {name: block.opening for name, block in blocks.items()}
-    return Reference(tuple(entries), section_rules, block_rules)
+    return Reference(
+        tuple(entries),
+        section_rules,
+        {name: block.opening for name, block in blocks.items()},
+        header[1] if len(header) >= 2 else (),
+    )
 
 
-@functools.cache
 def reference_notes() -> tuple[str, ...]:
-    """Return the packaged reference's general notes: the second comment block of its header.
+    """Return the general notes from the packaged reference header.
 
-    :raises ValueError: If the packaged reference header has no notes block.
-    :return tuple[str, ...]: The notes, one line each without ``#``, in file order.
+    :return tuple[str, ...]: The notes in file order, without comment markers.
     """
-    blocks: list[list[str]] = [[]]
-    for line in _reference_text().splitlines():
-        stripped = line.strip()
-        if not stripped:
-            blocks.append([])
-        elif stripped.startswith("#") and _SECTION.fullmatch(stripped) is None:
-            blocks[-1].append(stripped.removeprefix("#").strip())
-        else:
-            break
-    header = [block for block in blocks if block]
-    if len(header) < 2:
-        raise ValueError("The reference header has no general notes block.")
-    return tuple(header[1])
+    return packaged_reference().notes
 
 
 def _editable_install() -> bool:

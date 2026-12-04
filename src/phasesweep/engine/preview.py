@@ -27,7 +27,6 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
-    CarriesOverrides,
     _inherited_override_payload,
     _inherited_override_suppliers,
     _judge_record,
@@ -96,17 +95,12 @@ def warn_dry_run(message: str, *args: object) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class RecordedPhase:
-    """What a ledger already holds for one phase."""
+class RecordedStudies:
+    """One read-only study snapshot and its projected recovery and adoption."""
 
-    #: Attempts that count toward ``n_trials`` after projected recovery.
-    finished: int
-    #: Attempts that were RUNNING in the capture, before projected recovery.
-    running: int
-    #: The phase's study as a read-only snapshot, or ``None`` when the ledger holds none.
-    study: optuna.Study | None
-    #: The adoption projection, when one exists.
-    plan: AdoptionPlan | None = None
+    studies: Mapping[str, Sequence[optuna.Study]]
+    running: Mapping[str, int]
+    plans: Mapping[str, AdoptionPlan]
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,10 +141,6 @@ def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
     return line
 
 
-#: Every study of each phase as the ledger holds it, oldest first, by phase name.
-RecordedStudies = Mapping[str, Sequence[RecordedPhase]]
-
-
 def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedStudies | None:
     """Read every study of every phase from one write-free ledger capture.
 
@@ -171,7 +161,8 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
             exc,
         )
         return None
-    recorded = {}
+    recorded: dict[str, Sequence[optuna.Study]] = {}
+    running: dict[str, int] = {}
     for phase in experiment.phases:
         projected = project_stale_trials(experiment, phase.name, studies[phase.name])
         if projected.evidence_pending and active:
@@ -194,37 +185,31 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
                     f"pending trial of `{phase.name}`."
                 ),
             )
-        recorded[phase.name] = [
-            RecordedPhase(
-                len(_finished_trials(study.get_trials(deepcopy=False))),
-                projected.running.get(study.study_name, 0),
-                study,
-            )
-            for study in projected.studies
-        ]
-    return recorded
+        if projected.studies:
+            recorded[phase.name] = projected.studies
+            running.update(projected.running)
+    return RecordedStudies(recorded, running, {})
 
 
-def _addressed_record(
+def _addressed_study(
     experiment: Experiment,
     phase: Phase,
     inherited_winners: dict[str, Winner],
-    recorded: Sequence[RecordedPhase],
-) -> tuple[str | None, RecordedPhase | None]:
-    """Pick the recorded study a phase addresses under its parents' winners.
+    recorded: RecordedStudies,
+) -> tuple[str | None, optuna.Study | None, AdoptionPlan | None] | None:
+    """Address the phase's study, unless inherited stand-ins leave it unresolved.
 
     :param Experiment experiment: Parsed experiment config.
-    :param Phase phase: The phase being previewed.
-    :param dict[str, Winner] inherited_winners: Winners, or stand-ins for them.
-    :param Sequence[RecordedPhase] recorded: Every study the phase has.
-    :return tuple[str | None, RecordedPhase | None]: The study name and its record; either is
-        ``None`` when a stand-in prevents choosing.
+    :param Phase phase: Phase being previewed.
+    :param dict[str, Winner] inherited_winners: Winners or stand-ins from earlier phases.
+    :param RecordedStudies recorded: Single read-only snapshot of the recorded studies.
+    :return tuple | None: Study name, existing study and adoption plan, or an unresolved address.
     """
-    fresh = RecordedPhase(finished=0, running=0, study=None)
+    siblings = recorded.studies.get(phase.name, ())
     stand_ins = _inherited_placeholder_keys(phase, inherited_winners)
-    if stand_ins and not any(record.study is not None for record in recorded):
-        return None, fresh
     if stand_ins:
+        if not siblings:
+            return None, None, None
         groups = "; ".join(f"{parent!r} ({', '.join(keys)})" for parent, keys in stand_ins.items())
         warn_dry_run(
             "phase=%s study and launch count depend on the inherited values selected by %s. "
@@ -232,40 +217,31 @@ def _addressed_record(
             phase.name,
             groups,
         )
-        return None, None
+        return None
+
     inherited = _inherited_override_payload(phase, inherited_winners)
     name = phase_study_name(experiment, phase, inherited)
-    addressed = next(
-        (r for r in recorded if r.study is not None and r.study.study_name == name), None
-    )
-    if addressed is not None and addressed.study is not None:
-        _validate_study_direction(addressed.study, experiment.metric.goal)
-    record = fresh if addressed is None else addressed
-    plan = record.plan
-    if record.study is None or phase.inherits:
-        plan = plan_adoption(
-            experiment,
-            phase,
-            inherited,
-            record.study,
-            [r.study for r in recorded if r.study is not None],
-            study_name=name,
-        )
-    remaining = max(0, phase.n_trials - record.finished)
-    if plan is not None and (
-        plan.adoption.total or plan.partial or plan.launches != (remaining, remaining)
-    ):
-        return name, replace(record, plan=plan)
-    if record.study is None or not record.study.get_trials(deepcopy=False):
+    study = study_named(siblings, name)
+    if study is not None:
+        _validate_study_direction(study, experiment.metric.goal)
+    trials = () if study is None else study.get_trials(deepcopy=False)
+    plan = recorded.plans.get(name)
+    if study is None or phase.inherits:
+        plan = plan_adoption(experiment, phase, inherited, study, siblings, study_name=name)
+    if plan is not None:
+        remaining = max(0, phase.n_trials - len(_finished_trials(trials)))
+        if plan.adoption.total or plan.partial or plan.launches != (remaining, remaining):
+            return name, study, plan
+    if not trials:
         note = new_study_note(
             experiment,
             phase,
             inherited,
-            [r.study for r in recorded if r.study is not None and r.study.study_name != name],
+            [other for other in siblings if other.study_name != name],
         )
         if note is not None:
             log.info("DRY RUN phase=%s %s", phase.name, note)
-    return name, replace(record, plan=None) if record.plan is not None else record
+    return name, study, None
 
 
 def validate_trial_targets(experiment: Experiment) -> None:
@@ -320,11 +296,7 @@ def _preview_ledger(
     recorded = _read_recorded_phases(experiment, active=active)
     if recorded is None:
         return None
-    studies = {
-        name: tuple(record.study for record in records if record.study is not None)
-        for name, records in recorded.items()
-        if records
-    }
+    studies = recorded.studies
     _check_published_phase_studies(experiment, studies, from_phase=from_phase)
     for bound_study in (study for every in studies.values() for study in every):
         _check_study_artifact_root(bound_study, experiment)
@@ -355,62 +327,51 @@ def _preview_ledger(
     resume_ops._reject_fixed_targets_without_study(
         experiment, from_phase=from_phase, existing_studies=studies
     )
-    if not plans:
-        return recorded
-    return {
-        phase_name: [
-            replace(record, plan=plans[held.study_name])
-            if (held := record.study) is not None and held.study_name in plans
-            else record
-            for record in records
-        ]
-        for phase_name, records in recorded.items()
-    }
+    return replace(recorded, plans=plans)
 
 
 def _preview_phase(
     experiment: Experiment,
     phase: Phase,
     inherited_winners: dict[str, Winner],
-    recorded_studies: Sequence[RecordedPhase] | None,
+    recorded: RecordedStudies | None,
 ) -> PhasePreview:
     """Log and return the phase's predicted replay or trial work.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
-    :param Sequence[RecordedPhase] | None recorded_studies: The phase's studies, or ``None``.
+    :param RecordedStudies | None recorded: Single study snapshot, or None if unreadable.
     :raises PhaseSweepError: A launch would refuse the phase's recorded state or launch preflight.
     :return PhasePreview: The winner or placeholder, the trials a launch would run, and replay.
     """
-    recorded: RecordedPhase | None = None
     study_name = _phase_namespace(experiment.experiment, phase.name)
-    if recorded_studies is not None:
-        addressed, recorded = _addressed_record(
-            experiment, phase, inherited_winners, recorded_studies
-        )
-        if recorded is None:
+    study: optuna.Study | None = None
+    running = 0
+    if recorded is not None:
+        addressed = _addressed_study(experiment, phase, inherited_winners, recorded)
+        if addressed is None:
             winner = _preview_trial_command(experiment, phase, inherited_winners)
             return PhasePreview(winner=winner, launches=None, reruns=0)
-        study_name = study_name if addressed is None else addressed
-    if recorded is not None and recorded.plan is not None:
-        return _preview_adoption(experiment, phase, inherited_winners, recorded, study_name)
-    finished = 0 if recorded is None else recorded.finished
+        name, study, plan = addressed
+        if name is not None:
+            study_name = name
+        if plan is not None:
+            return _preview_adoption(experiment, phase, inherited_winners, study, plan, study_name)
+        if study is not None:
+            running = recorded.running.get(study.study_name, 0)
+    trials = () if study is None else study.get_trials(deepcopy=False)
+    finished = len(_finished_trials(trials))
     reruns = 0
     remaining = max(0, phase.n_trials - finished)
-    study: optuna.Study | None = None
     resume: _PhaseResume | None = None
     phase_fingerprint = _phase_fingerprint(experiment, phase, inherited_winners)
-    if (
-        recorded is not None
-        and recorded.study is not None
-        and recorded.study.get_trials(deepcopy=False)
-    ):
+    if study is not None and trials:
         # Judged only: the preview reads a snapshot and records nothing.
         verdict = _judge_record(
-            _recorded_identity(recorded.study),
-            recorded.study.get_trials(deepcopy=False),
-            recorded.study.study_name,
+            _recorded_identity(study),
+            trials,
+            study.study_name,
             experiment,
             phase,
             _inherited_override_payload(phase, inherited_winners),
@@ -423,8 +384,7 @@ def _preview_phase(
                 describe_gains(verdict.gained, sampler=phase.sampler),
                 plural(finished, "finished trial"),
             )
-    if recorded is not None and recorded.study is not None:
-        study = recorded.study
+    if study is not None:
         reruns = _pending_rerun_count(study, phase)
         resumed = _judge_recorded_phase(
             experiment,
@@ -463,11 +423,11 @@ def _preview_phase(
             "previewed as a fresh phase; a real run refuses a ledger it cannot read",
             phase.name,
         )
-    elif recorded.running:
+    elif running:
         warn_dry_run(
             "phase=%s has %s; the preview projects recovery before planning its trials",
             phase.name,
-            plural(recorded.running, "RUNNING attempt"),
+            plural(running, "RUNNING attempt"),
         )
     if remaining == 0:
         log.info(
@@ -477,7 +437,7 @@ def _preview_phase(
             finished,
             phase.n_trials,
         )
-        if study is None or resume is None or (recorded is not None and recorded.running):
+        if study is None or resume is None or running:
             winner = _placeholder_winner(phase, inherited_winners)
         else:
             winner = _replay_met_target(
@@ -485,7 +445,7 @@ def _preview_phase(
             )
         return _replayed_phase_preview(phase, inherited_winners, winner)
     if recorded is None or phase.inherits:
-        _launch_preflight(experiment, phase.name, None if recorded is None else recorded.study)
+        _launch_preflight(experiment, phase.name, study)
     GpuPool.for_phase(phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"))
     return _preview_launches(experiment, phase, inherited_winners, remaining, reruns)
 
@@ -538,7 +498,8 @@ def _preview_adoption(
     experiment: Experiment,
     phase: Phase,
     inherited_winners: dict[str, Winner],
-    recorded: RecordedPhase,
+    source: optuna.Study | None,
+    plan: AdoptionPlan,
     study_name: str,
 ) -> PhasePreview:
     """Preview a phase whose study would adopt kept attempts from the phase's other studies.
@@ -546,13 +507,12 @@ def _preview_adoption(
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
-    :param RecordedPhase recorded: The addressed study's record, with its plan.
+    :param optuna.Study | None source: The addressed study, if it already exists.
+    :param AdoptionPlan plan: Adoption projections for the addressed study.
     :param str study_name: The addressed study's name.
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
-    plan = recorded.plan
-    assert plan is not None
     if plan.adoption.total:
         log.info(
             "DRY RUN phase=%s %swould %s; no kept trial would retrain",
@@ -635,8 +595,8 @@ def _preview_adoption(
             if not placeholder:
                 raise
             warn_dry_run("phase=%s is refused if every re-read fails: %s", phase.name, exc)
-    elif recorded.study is not None and recorded.study.get_trials(deepcopy=False):
-        _validate_selection_evidence(experiment, {phase.name: recorded.study})
+    elif source is not None and source.get_trials(deepcopy=False):
+        _validate_selection_evidence(experiment, {phase.name: source})
     if plan.partial or high_or_unknown == 0:
         log.info(
             "DRY RUN phase=%s %s: would select from the %s evidence and launch no trials",
@@ -649,7 +609,7 @@ def _preview_adoption(
         winner = _placeholder_winner(phase, inherited_winners)
         return PhasePreview(winner=winner, launches=0, reruns=0)
     if low > 0:
-        if phase.inherits or recorded.study is None:
+        if phase.inherits or source is None:
             _launch_preflight(experiment, phase.name, study)
         GpuPool.for_phase(phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"))
     if low == high_or_unknown:
@@ -684,13 +644,13 @@ def _preview_adoption(
 def replay_study_names(
     experiment: Experiment,
     every: Mapping[str, Sequence[optuna.Study]],
-    latest: Mapping[str, CarriesOverrides],
+    latest: Mapping[str, JsonObject],
 ) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
     """Resolve the study each phase addresses when its parents can already replay.
 
     :param Experiment experiment: Config the next run would use.
     :param Mapping[str, Sequence[optuna.Study]] every: Phase studies from one journal capture.
-    :param Mapping[str, CarriesOverrides] latest: Parent values from the captured winner files.
+    :param Mapping[str, JsonObject] latest: Parent values from the captured winner files.
     :return tuple[dict[str, str], dict[str, tuple[str, ...]]]: Study names by phase, and the
         parents whose next choices could change them.
     """
@@ -706,8 +666,7 @@ def replay_study_names(
             key for parent, keys in stand_ins.items() for key in keys if key in missing[parent]
         }
         if phase.name in needed:
-            previous = latest.get(phase.name)
-            observed = {} if previous is None else previous.effective_overrides
+            observed = latest.get(phase.name, {})
             samples = _placeholder_values_for(phase.search_space)
             samples.update({key: observed[key] for key in samples.keys() & observed.keys()})
             winners[phase.name] = _placeholder_winner(
@@ -876,7 +835,7 @@ def _preview_trial_command(
     sampled = _suggest_all(sample_trial, phase)
     overrides = _composed_overrides(phase, sampled, inherited_winners, winner=False)
     preview_dir = _phase_dir(experiment, phase.name) / "trial_dryrun"
-    cmd = render_command(
+    cmd, _ = render_command(
         experiment.trial_command,
         overrides,
         experiment.override_format,

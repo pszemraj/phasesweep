@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, NoReturn, TypeGuard
+from typing import NoReturn, TypeGuard
 
 import optuna
 
@@ -51,8 +51,8 @@ from phasesweep.evidence.evaluation import (
     TrialPathError,
     extractor_config_fingerprint,
     resolve_evidence_file,
-    retained_evidence_digests,
     retained_evidence_dir,
+    retained_evidence_files,
     trial_file,
 )
 from phasesweep.evidence.mlflow import compile_query as compile_mlflow_query
@@ -81,9 +81,6 @@ from phasesweep.runtime.process import (
     read_attempt_lifecycle,
 )
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural
-
-if TYPE_CHECKING:
-    from phasesweep.engine.selection import SelectedTrial
 
 report = logging.getLogger(REPORT_LOGGER)
 
@@ -205,12 +202,9 @@ def _preserve_shared_measurements(
     """
     for measurement in measurements:
         attempt_dir = _attempt_dir(trial_dir.parent, measurement.attempt_id)
-        if measurement.digest in retained_evidence_digests(attempt_dir, measurement.path):
-            retained = retained_evidence_dir(attempt_dir, measurement.path) / measurement.digest
-            if file_sha256(retained) == measurement.digest:
-                continue
-            # A damaged copy is rebuilt below while the original still holds the measured
-            # bytes; with neither, no reader can use the measurement and nothing is lost.
+        retained = retained_evidence_files(attempt_dir, measurement.path).get(measurement.digest)
+        if retained is not None and file_sha256(retained) == measurement.digest:
+            continue
         try:
             original = trial_file(trial_dir, attempt_dir, measurement.path)
             info = original.stat()
@@ -939,20 +933,18 @@ def _validate_selection_evidence(
 def _verify_winner_evidence(
     experiment: Experiment,
     phase: Phase,
-    winner: SelectedTrial | Winner,
+    winner: Winner,
 ) -> None:
     """Digest-verify a selected or carried winner against each member's own evidence.
 
     :param Experiment experiment: Parsed experiment naming the artifact tree.
     :param Phase phase: Phase whose winner is selected or carried into the publication.
-    :param SelectedTrial | Winner winner: Selected trial or authenticated carried winner.
+    :param Winner winner: Fresh selection or authenticated carried winner.
     :raises TrialEvidenceMissingError: The evidence directory, audit artifacts,
         generated trainer input, or objective source of the winner or of any
         member of its group are missing, foreign, or altered.
     """
-    if isinstance(winner, Winner):
-        source = winner.source
-        assert source is not None
+    if (source := winner.source) is not None:
         phase_name = source.phase
         subject = f"Skipped phase {phase.name!r} winner source phase {phase_name!r} trial"
     else:

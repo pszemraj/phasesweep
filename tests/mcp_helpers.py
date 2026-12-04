@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import json
 import os
 import subprocess
 import sys
@@ -17,20 +16,21 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Required, TypedDict, Unpack
 
+import optuna
 import pytest
 import yaml
 
 import phasesweep.engine.ledger as engine_ledger
-import phasesweep.engine.optuna as engine_optuna
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
+from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.paths import _generation_summary_path
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.registry import Registry, VisibleParamsPolicy
 from phasesweep.mcp.runs import RunHandle, RunLaunchState, RunStore, write_status_file
 from phasesweep.mcp.tools import PhaseSweepMCP
-from phasesweep.runtime.files import open_private_text, private_atomic_write_text
+from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import REPO, make_experiment, reaped_pid, restored_signal_ownership
@@ -50,27 +50,28 @@ def fail_prepared_snapshot_reads(monkeypatch: pytest.MonkeyPatch, generation_id:
     :param str generation_id: Generation whose prepared result cannot read storage.
     :return list[None]: One entry for each capture that encountered the failure.
     """
-    original_stats = engine_ledger.read_trial_stats
+    original_capture = engine_ledger.read_every_phase_study
     capture_reads: list[None] = []
 
     def transient_capture_failure(
         ledger: engine_ledger.ValidatedLedger,
-        published_trials: Mapping[str, engine_optuna._TrialRef | None],
-        study_names: Mapping[str, str],
-    ) -> dict[str, engine_optuna._PhaseTrialStats]:
+        phase_names: Iterable[str],
+        *,
+        failures: dict[str, Exception] | None = None,
+    ) -> dict[str, list[optuna.Study]]:
         if _generation_summary_path(ledger.experiment, generation_id).is_file():
             capture_reads.append(None)
 
             def locked_read(*_args: object, **_kwargs: object) -> None:
-                raise OSError("journal storage is locked")
+                raise StudyStorageUnavailableError("journal storage is locked")
 
             with monkeypatch.context() as capture_patch:
                 capture_patch.setattr(engine_ledger, "_journal_snapshot", locked_read)
-                return original_stats(ledger, published_trials, study_names)
+                return original_capture(ledger, phase_names, failures=failures)
 
-        return original_stats(ledger, published_trials, study_names)
+        return original_capture(ledger, phase_names, failures=failures)
 
-    monkeypatch.setattr("phasesweep.engine.read.read_trial_stats", transient_capture_failure)
+    monkeypatch.setattr("phasesweep.engine.read.read_every_phase_study", transient_capture_failure)
     return capture_reads
 
 
@@ -112,9 +113,6 @@ def write_mcp_config_catalog(
     configs: Mapping[str, str],
     *,
     allow: Mapping[str, bool] | None = None,
-    cwd: Mapping[str, Path] | None = None,
-    visible_params: Mapping[str, object] | None = None,
-    max_concurrent_runs: int | None = None,
     filename: str = "catalog.yaml",
 ) -> Path:
     entries = {}
@@ -126,9 +124,6 @@ def write_mcp_config_catalog(
         tmp_path,
         entries,
         allow=allow,
-        cwd=cwd,
-        visible_params=visible_params,
-        max_concurrent_runs=max_concurrent_runs,
         filename=filename,
     )
 
@@ -543,26 +538,6 @@ def write_runner_heartbeat(store: RunStore, run_id: str, *, age_seconds: float =
     return path
 
 
-def record_confirmed_recovery(store: RunStore, handle: RunHandle) -> None:
-    """Write the evidence a confirmed ``recover-run`` leaves, settling the run's process cleanup.
-
-    :param RunStore store: Store owning the run.
-    :param RunHandle handle: Run whose cleanup recovery settled.
-    """
-    private_atomic_write_text(
-        store.cleanup_recovery_path(handle.run_id),
-        json.dumps(
-            {
-                "run_id": handle.run_id,
-                "config_sha256": handle.config_sha256,
-                "cleanup_confirmed": True,
-                "reaped_attempt_ids": [],
-                "reaped_attempt_locations": {},
-            }
-        ),
-    )
-
-
 def _stage_run(
     store: RunStore,
     config: Path,
@@ -636,20 +611,6 @@ def stage_live_run(
         run_id=run_id,
         experiment_id=experiment_id,
         visible_params_at_launch=visible_params_at_launch,
-    )
-
-
-def stage_launching_run(
-    store: RunStore, run_id: str, config: Path, experiment_id: str = "srv"
-) -> RunHandle:
-    """Persist the launch handle and config snapshot a server saves before it spawns the runner."""
-    return _stage_run(
-        store,
-        config,
-        make_run_handle,
-        run_id=run_id,
-        experiment_id=experiment_id,
-        launch_state="launching",
     )
 
 

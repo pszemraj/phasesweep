@@ -2,31 +2,25 @@
 
 from __future__ import annotations
 
-import json
-import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
-import optuna
 import pytest
 import yaml
+from optuna import Study
 
 import phasesweep.engine.ledger as engine_ledger
-import phasesweep.engine.optuna as engine_optuna
 import phasesweep.engine.read as engine_read
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Observation, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
+from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.errors import PublishedStudyMissingError
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_path,
-    _generation_record_path,
-    _generation_summary_path,
     _generation_winner_path,
     _last_successful_generation_path,
 )
-from phasesweep.engine.preview import _read_recorded_phases
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.read import (
     EngineStatus,
@@ -36,121 +30,18 @@ from phasesweep.engine.read import (
     read_trial_tables,
 )
 from phasesweep.engine.selection import NoFeasibleTrialError
-from phasesweep.engine.state import DURATION_ATTR, TRIAL_OUTCOME_ATTR, observed_attr
-from phasesweep.errors import OperatorAction
 from phasesweep.evidence.models import JsonExtractor, LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, json_object
 from tests.conftest import (
+    invoke_cli_boundary,
     make_experiment,
-    mark_current_format,
     new_phase_study,
-    phase_trials,
-    study_name,
-    trial_outcome,
     write_constant_trainer,
+    write_experiment_config,
     write_param_echo_trainer,
     write_trainer,
 )
 from tests.ledger_fixtures import materialize, published_generation_id, tree_snapshot
-
-
-def _experiment(tmp_path: Path, *, storage: str | None = None) -> Experiment:
-    return make_experiment(
-        experiment="read_t",
-        workdir=tmp_path / "wd",
-        storage=storage,
-        trial_command="python x.py {overrides}",
-        metric=Metric(
-            name="loss",
-            extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>[0-9.eE+-]+)"),
-        ),
-        n_trials=1,
-        # Explicit, because in-memory storage gets no injected default sampler.
-        sampler=Sampler(type="random", seed=0),
-        search_space={"lr": FloatParam(type="float", low=1.0e-5, high=1.0e-2, log=True)},
-    )
-
-
-def test_read_status_does_not_create_missing_storage(tmp_path: Path) -> None:
-    path = tmp_path / "missing.journal"
-    exp = _experiment(tmp_path, storage=f"journal:///{path}")
-
-    status = read_status(exp)
-
-    assert not path.exists()
-    assert status["phases"][0]["trials"] == {}
-    assert status["phases"][0]["trial_data_available"] is True
-    assert status["phases"][0]["running_attempts"] == []
-    assert status["metric"]["objective_evidence"] == {"kind": "log_regex"}
-
-
-def test_read_status_reports_running_attempts_from_the_counted_snapshot(tmp_path: Path) -> None:
-    """Status reports RUNNING identities beside the counts they explain.
-
-    The MCP terminal snapshot reconciles RUNNING rows against cleanup evidence
-    and must not reread a study to learn which rows those are, so this comes
-    from the same tolerant read.
-    """
-    path = tmp_path / "phases.journal"
-    exp = _experiment(tmp_path, storage=f"journal:///{path}")
-    study = optuna.create_study(
-        study_name=study_name(exp),
-        storage=engine_ledger._resolve_storage(exp.storage) or exp.storage,
-    )
-    study.tell(study.ask(), 1.0)
-    running = study.ask()
-    running.set_user_attr("phasesweep_generation_id", "gen-1")
-    running.set_user_attr("phasesweep_attempt_id", "attempt-1")
-    running.set_user_attr(
-        TRIAL_OUTCOME_ATTR,
-        trial_outcome(1, "failure"),
-    )
-    study.ask()
-    mark_current_format(exp, study)
-
-    phase = read_status(exp)["phases"][0]
-
-    assert phase["trial_data_available"] is True
-    assert phase["trials"] == {"COMPLETE": 1, "RUNNING": 2}
-    assert phase["running_attempts"] == [
-        {
-            "trial_number": 1,
-            "generation_id": "gen-1",
-            "attempt_id": "attempt-1",
-            "recovers_as": "FAIL",
-        },
-        {
-            "trial_number": 2,
-            "generation_id": None,
-            "attempt_id": None,
-            "recovers_as": "INTERRUPTED",
-        },
-    ]
-
-
-def test_read_status_reports_null_running_attempts_when_storage_is_unreadable(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Unread trial data reports no RUNNING identities, not an empty list."""
-    ledger = tmp_path / "corrupt.journal"
-    exp = _experiment(tmp_path, storage=f"journal:///{ledger}")
-    new_phase_study(exp, "p")
-    # Journal tolerates a torn final record; an earlier malformed record must fail.
-    ledger.write_text("not a database or journal\nanother record\n", encoding="utf-8")
-
-    with caplog.at_level(logging.WARNING, logger="phasesweep.engine.ledger"):
-        phase = read_status(exp)["phases"][0]
-
-    assert phase["trial_data_available"] is False
-    assert phase["running_attempts"] is None
-    warnings = [
-        record.getMessage()
-        for record in caplog.records
-        if record.name == "phasesweep.engine.ledger"
-    ]
-    assert len(warnings) == 1
-    assert str(ledger) in warnings[0]
-    assert "JSONDecodeError" in warnings[0]
 
 
 def _journal_experiment(tmp_path: Path, *, published: bool) -> tuple[Experiment, Path, Path]:
@@ -291,345 +182,78 @@ def test_journal_partial_final_record_reads_as_optuna_does_and_is_repaired_befor
     assert len(backups) == 1
     assert backups[0].read_bytes() == damaged
     assert ledger.read_bytes().startswith(prefix)
-    assert engine_ledger.validate_ledger(experiment).format_verified is True
+    assert engine_ledger.validate_ledger(experiment).format_scan_failure is None
 
 
-@pytest.mark.parametrize("change", ["append", "finish-partial", "truncate"])
-def test_journal_status_uses_one_bounded_snapshot_during_file_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
-) -> None:
-    ledger = tmp_path / "study.journal"
-    experiment = _experiment(tmp_path, storage=f"journal:///{ledger}")
-    # Stamped first, as the engine does, so the journal's last record is the
-    # trial's completion: a partial copy of it reads as a RUNNING trial.
-    study = new_phase_study(experiment, "p")
-    trial = study.ask()
-    trial.set_user_attr("phasesweep_generation_id", "generation")
-    trial.set_user_attr("phasesweep_attempt_id", "attempt")
-    study.tell(trial, 0.5)
-    complete = ledger.read_bytes()
-    expected = engine_optuna._TrialRef(0, "generation", "attempt", study_name=study.study_name)
-    # The handle's format scan also captures the journal. Take it on the whole
-    # journal, before the damage and the patch, so the handle is verified and
-    # the one capture the file changes under is the phase snapshot's. A handle
-    # scanned over the partial record would report every read unavailable.
-    handle = engine_ledger.validate_ledger(experiment)
-    assert handle.format_verified
-    study_names = {"p": study_name(experiment)}
-    if change == "finish-partial":
-        ledger.write_bytes(complete[:-1])
-    real_fstat = engine_ledger.os.fstat
-
-    def change_after_capture(fd):
-        captured = real_fstat(fd)
-        if change == "append":
-            with ledger.open("ab") as target:
-                target.write(b"{")
-        elif change == "finish-partial":
-            ledger.write_bytes(complete)
-        else:
-            ledger.write_bytes(b"")
-        return captured
-
-    with monkeypatch.context() as patched:
-        patched.setattr(engine_ledger.os, "fstat", change_after_capture)
-        first = engine_ledger.read_trial_stats(handle, {"p": expected}, study_names)["p"]
-    second = engine_ledger.read_trial_stats(handle, {"p": expected}, study_names)["p"]
-
-    # The first read sees only the bytes present when it opened the file: all
-    # of them, the journal less its final newline (a partial last record,
-    # skipped as Optuna skips it), or a file that shrank under it.
-    assert (
-        first.available,
-        first.counts,
-        first.running_attempts,
-        first.published_trial_available,
-    ) == {
-        "append": (True, {"COMPLETE": 1}, [], True),
-        "finish-partial": (True, {"RUNNING": 1}, [expected], False),
-        "truncate": (False, {}, None, False),
-    }[change]
-    # The second read sees the finished change; a partial record appended
-    # after the complete trial is skipped the same way.
-    assert second.available is True
-    assert second.published_trial_available is (change != "truncate")
-
-
-@pytest.mark.parametrize("phase_count", [1, 3])
-@pytest.mark.parametrize("reader", ["status", "preview"])
-def test_phase_reads_capture_trial_data_once_whatever_the_phase_count(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase_count: int, reader: str
-) -> None:
-    """Status and preview studies each capture the format boundary and one shared trial snapshot."""
-    ledger = tmp_path / "study.journal"
-    phases = [
-        Phase(
-            name=f"p{index}",
-            n_trials=1,
-            sampler=Sampler(type="random", seed=0),
-            search_space={"x": IntParam(type="int", low=0, high=10)},
-        )
-        for index in range(phase_count)
-    ]
-    experiment = make_experiment(
-        experiment="capture_count",
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{ledger}",
-        phases=phases,
-    )
-    storage = engine_ledger._resolve_storage(experiment.resolved_storage)
-    studies = [
-        optuna.create_study(study_name=study_name(experiment, phase.name), storage=storage)
-        for phase in phases
-    ]
-    mark_current_format(experiment, *studies)
-    for study in studies:
-        study.tell(study.ask(), 0.5)
-    real_capture = engine_ledger._read_journal
-    captures: list[Path] = []
-
-    def counted_capture(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
-        captures.append(path)
-        return real_capture(path)
-
-    monkeypatch.setattr(engine_ledger, "_read_journal", counted_capture)
-
-    if reader == "status":
-        counts = [phase["trials"] for phase in read_status(experiment)["phases"]]
-    else:
-        snapshots = _read_recorded_phases(experiment, active=False)
-        assert snapshots is not None
-        counts = []
-        for records in snapshots.values():
-            (record,) = records
-            assert record.study is not None
-            (trial,) = record.study.get_trials(deepcopy=False)
-            counts.append({trial.state.name: 1})
-
-    assert len(captures) == 2
-    assert counts == [{"COMPLETE": 1}] * phase_count
-
-
-def test_read_status_captures_trial_data_after_resolving_the_publication_pointer(
+def test_journal_snapshot_stops_at_its_captured_size(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A trial finished before the pointer is read shows in the same status read."""
-    ledger = tmp_path / "study.journal"
-    experiment = _experiment(tmp_path, storage=f"journal:///{ledger}")
-    study = new_phase_study(experiment, "p")
-    trial = study.ask()
-    real_resolve = engine_read._resolve_publication_pointer
+    """A concurrent append after the size check appears only in the next read."""
+    journal = tmp_path / "study.journal"
+    first = b'{"op_code": 0, "study_name": "first"}\n'
+    second = b'{"op_code": 0, "study_name": "second"}\n'
+    journal.write_bytes(first)
+    fstat = engine_ledger.os.fstat
 
-    def finish_then_resolve(target: Experiment):
-        # A publication tells its winning trial before it moves the pointer.
-        study.tell(trial, 0.5)
-        return real_resolve(target)
+    def append_after_size_check(fd: int) -> engine_ledger.os.stat_result:
+        captured = fstat(fd)
+        with journal.open("ab") as output:
+            output.write(second)
+        return captured
 
-    monkeypatch.setattr(engine_read, "_resolve_publication_pointer", finish_then_resolve)
+    with monkeypatch.context() as boundary:
+        boundary.setattr(engine_ledger.os, "fstat", append_after_size_check)
+        captured = engine_ledger._read_journal(journal)
+    assert captured is not None
+    assert captured[0] == first
+    assert captured[1] == [{"op_code": 0, "study_name": "first"}]
+    assert journal.read_bytes() == first + second
 
-    status = read_status(experiment)
 
-    assert status["phases"][0]["trials"] == {"COMPLETE": 1}
-    assert status["phases"][0]["running_attempts"] == []
-
-
-@pytest.mark.parametrize(
-    "damage", ["missing-ledger", "missing-study", "empty-study", "corrupt", "stale-ledger"]
-)
+@pytest.mark.parametrize("damage", ["missing", "corrupt", "rolled-back"])
 @pytest.mark.integration
 def test_published_status_distinguishes_absent_history_from_read_failure(
     tmp_path: Path, damage: str
 ) -> None:
-    """The same status flags select the same remedy whatever damaged the ledger."""
+    """A readable publication cannot authorize training against missing history."""
     from phasesweep.errors import ProcessCleanupUncertainError
-    from phasesweep.mcp.redaction import status_payload
-    from phasesweep.mcp.snapshots import capture_result_snapshot, run_result_snapshot
 
-    experiment = make_experiment(
-        workdir=tmp_path / "runs",
-        storage="auto",
-        n_trials=1,
-        allow_no_gpu_isolation=True,
-        trial_command="echo x=-{trial_id} {overrides}",
-    )
-    run_experiment(experiment)
-    ledger = tmp_path / "runs" / "t" / "study.journal"
-    if damage == "stale-ledger":
-        backup = ledger.read_bytes()
-        experiment = experiment.model_copy(
-            update={"phases": [experiment.phases[0].model_copy(update={"n_trials": 2})]}
-        )
-        assert run_experiment(experiment)["p"].trial_number == 1
-        ledger.write_bytes(backup)
-    elif damage == "missing-ledger":
-        ledger.unlink()
-    elif damage == "corrupt":
-        ledger.write_text("not a database or journal\nanother record\n", encoding="utf-8")
-    else:
-        storage = engine_ledger._resolve_storage(experiment.resolved_storage)
-        name = study_name(experiment)
-        optuna.delete_study(study_name=name, storage=storage)
-        if damage == "empty-study":
-            mark_current_format(experiment, optuna.create_study(study_name=name, storage=storage))
-    ledger_before = ledger.read_bytes() if ledger.exists() else None
-    generation_before = _generation_path(experiment).read_bytes()
-    generation_dirs_before = {
-        path.name for path in (_experiment_dir(experiment) / "generations").iterdir()
-    }
-
-    status = read_status(experiment)
-    cli_status = experiment_status(experiment)
-    mcp_status = status_payload(
-        experiment_id="t",
-        status=run_result_snapshot(status, [], represented_config_fingerprint=None).status,
-        run={"run_id": "mcp-run"},
-        tracking_delivery=None,
-        result_source="current_shared_study",
-        elapsed_seconds=None,
-    )
-    snapshot = capture_result_snapshot(experiment)["status"]
-    for payload in (status, cli_status, mcp_status, snapshot):
-        assert payload["publication_integrity"] == "ok"
-        phase = payload["phases"][0]
-        assert phase["published_study_unavailable"] is True
-        assert phase["trial_data_available"] is (damage != "corrupt")
-        if payload is mcp_status and damage == "corrupt":
-            assert phase["trials"] is None
-        else:
-            assert {state: count for state, count in phase["trials"].items() if count} == (
-                {"COMPLETE": 1} if damage == "stale-ledger" else {}
-            )
-    assert status["phases"][0]["running_attempts"] == (None if damage == "corrupt" else [])
-    assert (ledger.read_bytes() if ledger.exists() else None) == ledger_before
-    expected_error = (
-        ProcessCleanupUncertainError if damage == "corrupt" else PublishedStudyMissingError
-    )
-    with pytest.raises(expected_error) as excinfo:
-        run_experiment(experiment)
-    assert _generation_path(experiment).read_bytes() == generation_before
-    assert {
-        path.name for path in (_experiment_dir(experiment) / "generations").iterdir()
-    } == generation_dirs_before
-
-    # A lost ledger and a lost study report the same refusal; an emptied or
-    # stale one names its own reason. All carry the same remedy, never a
-    # silent rerun.
-    reason_for_damage = {
-        "missing-ledger": "persistent study is missing",
-        "missing-study": "persistent study is missing",
-        "empty-study": "persistent study contains no trials",
-        "stale-ledger": "persistent study does not contain the published trial identity",
-    }
-    if damage in reason_for_damage:
-        message = str(excinfo.value)
-        assert reason_for_damage[damage] in message
-        assert excinfo.value.action == OperatorAction.RESTORE_LEDGER
-
-
-@pytest.mark.integration
-def test_published_phase_rejects_a_restored_partial_ledger(tmp_path: Path) -> None:
-    """A retained winner row alone cannot authorize replacement trials.
-
-    Trial 0 (the published winner) keeps its complete record, but every
-    record from trial 1's own creation onward is gone, so the study is neither
-    missing nor empty, just below the completion boundary the publication
-    recorded.
-    """
     experiment = make_experiment(
         persistent=tmp_path,
-        trainer=write_constant_trainer(tmp_path),
-        n_trials=3,
+        n_trials=1,
+        gpu_policy="none",
+        trial_command="echo {overrides} x={trial_id}",
     )
     run_experiment(experiment)
-    published = published_generation_id(experiment)
-    assert published is not None
-    generation_before = _generation_path(experiment).read_bytes()
-    generation_dirs_before = {
-        path.name for path in (_experiment_dir(experiment) / "generations").iterdir()
-    }
-
     journal = tmp_path / "studies.journal"
-    lines = journal.read_text(encoding="utf-8").splitlines(keepends=True)
-    records = [json.loads(line) for line in lines]
-    # optuna.storages.journal._storage.JournalOperation: CREATE_STUDY == 0,
-    # CREATE_TRIAL == 4. Study ids are assigned by the order CREATE_STUDY
-    # records replay, so this finds "t::p"'s id instead of assuming 0.
-    created_studies = [record for record in records if record.get("op_code") == 0]
-    name = study_name(experiment)
-    study_id = next(
-        index for index, record in enumerate(created_studies) if record.get("study_name") == name
-    )
-    create_trial_indices = [
-        index
-        for index, record in enumerate(records)
-        if record.get("op_code") == 4 and record.get("study_id") == study_id
-    ]
-    assert len(create_trial_indices) == 3
-    # Keep every record up to, but not including, trial 1's own CREATE_TRIAL:
-    # trial 0's full lifecycle survives; trials 1 and 2 never existed.
-    cutoff = create_trial_indices[1]
-    journal.write_text("".join(lines[:cutoff]), encoding="utf-8")
+    if damage == "rolled-back":
+        backup = journal.read_bytes()
+        experiment = _edited(experiment, n_trials=3)
+        assert run_experiment(experiment)["p"].trial_number == 0
+        journal.write_bytes(backup)
+    elif damage == "missing":
+        journal.unlink()
+    else:
+        journal.write_text("malformed journal\nnext record\n", encoding="utf-8")
 
+    before = tree_snapshot(tmp_path)
     status = read_status(experiment)
-    assert status["phases"][0]["published_study_unavailable"] is True
-    assert status["phases"][0]["trials"] == {"COMPLETE": 1}
-
-    with pytest.raises(PublishedStudyMissingError) as refused:
+    (phase,) = status["phases"]
+    assert status["publication_integrity"] == "ok"
+    assert phase["published_study_unavailable"] is True
+    assert phase["trial_data_available"] is (damage != "corrupt")
+    if damage == "rolled-back":
+        assert phase["trials"] == {"COMPLETE": 1}
+    assert tree_snapshot(tmp_path) == before
+    generation = _generation_path(experiment).read_bytes()
+    pointer = _last_successful_generation_path(experiment).read_bytes()
+    error = ProcessCleanupUncertainError if damage == "corrupt" else PublishedStudyMissingError
+    with pytest.raises(error) as refused:
         run_experiment(experiment)
-    assert (
-        "has only 1 finished and 1 measured trials, below the published "
-        "completion boundary (3 finished, 3 measured)"
-    ) in str(refused.value)
-
-    assert [trial.number for trial in phase_trials(experiment)] == [0]
-    assert _generation_path(experiment).read_bytes() == generation_before
-    assert published_generation_id(experiment) == published
-    assert {
-        path.name for path in (_experiment_dir(experiment) / "generations").iterdir()
-    } == generation_dirs_before
-
-
-@pytest.mark.parametrize("mismatch", [None, "number", "generation", "attempt", "state"])
-def test_published_trial_status_requires_the_exact_completed_attempt(
-    tmp_path: Path, mismatch: str | None
-) -> None:
-    experiment = _experiment(tmp_path, storage=f"journal:///{tmp_path / 'ledger'}")
-    study = optuna.create_study(
-        study_name=study_name(experiment),
-        storage=engine_ledger._resolve_storage(experiment.resolved_storage),
-    )
-    trial = study.ask()
-    trial.set_user_attr("phasesweep_generation_id", "generation")
-    trial.set_user_attr("phasesweep_attempt_id", "attempt")
-    if mismatch != "state":
-        study.tell(trial, 0.5)
-    mark_current_format(experiment, study)
-    expected = engine_optuna._TrialRef(
-        1 if mismatch == "number" else 0,
-        "different" if mismatch == "generation" else "generation",
-        "different" if mismatch == "attempt" else "attempt",
-        study_name=study.study_name,
-    )
-
-    stats = engine_ledger.read_trial_stats(
-        engine_ledger.validate_ledger(experiment),
-        {"p": expected},
-        {"p": study_name(experiment)},
-    )["p"]
-
-    assert stats.available
-    assert stats.published_trial_available is (mismatch is None)
-    assert stats.counts == {"RUNNING" if mismatch == "state" else "COMPLETE": 1}
-
-
-def test_read_status_untouched_workdir_is_not_published(tmp_path: Path) -> None:
-    """An untouched workdir has no published generation."""
-    exp = _experiment(tmp_path)
-
-    status = read_status(exp)
-
-    assert status["is_published"] is False
-    assert status["phases"][0]["winner_present"] is False
+    if damage == "rolled-back":
+        assert "below the published completion boundary" in str(refused.value)
+    assert _generation_path(experiment).read_bytes() == generation
+    assert _last_successful_generation_path(experiment).read_bytes() == pointer
 
 
 # --------------------------------------------------------------------------
@@ -750,18 +374,6 @@ def test_published_result_is_not_reinterpreted_by_config_drift(tmp_path: Path) -
     )
 
 
-def test_run_control_edits_keep_published_config_current(tmp_path: Path) -> None:
-    """A top-up or comment edit is not semantic drift for a published result."""
-    published = _published(tmp_path)
-    topped_up = _edited(
-        published, n_trials=published.phases[0].n_trials + 1, comment="reworded documentation"
-    )
-
-    status = read_status(topped_up)
-    assert status["published_config_matches_current"] is True
-    assert status["metric"]["name"] == "objective"
-
-
 @pytest.mark.parametrize("change", ["append", "prepend", "phase"])
 def test_config_agreement_uses_the_producing_phase_prefix(tmp_path: Path, change: str) -> None:
     """Live and frozen results preserve agreement only for an unchanged producing prefix."""
@@ -787,30 +399,6 @@ def test_config_agreement_uses_the_producing_phase_prefix(tmp_path: Path, change
     assert comparison_snapshot["represented_config_fingerprint"] == (
         original_snapshot["represented_config_fingerprint"] if change == "append" else None
     )
-
-
-def test_catalog_drift_leaves_advice_equal_to_the_frozen_snapshot(tmp_path: Path) -> None:
-    """A live read against an edited catalog advises from the run's own config, as frozen."""
-    from phasesweep.mcp.snapshots import capture_result_snapshot
-
-    published = _published(tmp_path)
-    drifted = _edited(published, fixed_overrides={"changed": True})
-
-    _status, (live,) = read_result(published, comparison_experiment=drifted)
-    (frozen,) = capture_result_snapshot(published)["winners"]
-
-    assert live.config_matches_current is False
-    assert live.edge_advisory_status == frozen["edge_advisory_status"] == "not_at_edge"
-    assert live.cost_advisory_status == frozen["cost_advisory_status"]
-
-
-def test_read_status_without_any_publication_uses_current_config(tmp_path: Path) -> None:
-    """With nothing published there is no historical context to render."""
-    status = read_status(_experiment(tmp_path))
-    assert status["result_context"] == "current_config"
-    assert status["published_config_matches_current"] is None
-    assert status["result_phase_plan"] == ["p"]
-    assert status["metric"]["name"] == "loss"
 
 
 def test_published_result_keeps_its_own_phase_plan_after_a_rename(tmp_path: Path) -> None:
@@ -840,136 +428,11 @@ def test_published_result_keeps_its_own_phase_plan_after_a_rename(tmp_path: Path
     )
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        pytest.param("phase", "other", id="other-phase"),
-        pytest.param("trial_number", True, id="bool-trial"),
-        pytest.param("trial_number", 0.0, id="float-trial"),
-        pytest.param("trial_number", "0", id="string-trial"),
-    ],
-)
-def test_read_result_rejects_a_malformed_winner_source(
-    tmp_path: Path, field: str, value: object
-) -> None:
-    """The permissive reader treats invalid source phase or field types as absent."""
-    experiment = _published(tmp_path)
-    generation_id = published_generation_id(experiment)
-    assert generation_id is not None
-
-    winner_path = _generation_winner_path(experiment, generation_id, "p")
-    winner = yaml.safe_load(winner_path.read_text())
-    winner["winner_source"][field] = value
-    winner_path.write_text(yaml.safe_dump(winner, sort_keys=False))
-
-    assert read_result(experiment, generation_id=generation_id)[1] == []
-
-
-@pytest.mark.parametrize(
-    "contents",
-    [
-        pytest.param(b"\xff", id="invalid-utf8"),
-        pytest.param(b"completed_at: 2026-99-99\n", id="invalid-timestamp"),
-        pytest.param(None, id="metric-overflow"),
-    ],
-)
-@pytest.mark.parametrize("reader", ["winner", "snapshot"])
-def test_pinned_reads_treat_malformed_winner_as_absent(
-    tmp_path: Path, contents: bytes | None, reader: str
-) -> None:
-    """Pinned winner and snapshot reads omit invalid or unrepresentable winner data."""
-    from phasesweep.mcp.snapshots import capture_result_snapshot
-
-    experiment = _published(tmp_path)
-    generation_id = published_generation_id(experiment)
-    assert generation_id is not None
-    path = _generation_winner_path(experiment, generation_id, "p")
-    if contents is None:
-        winner = yaml.safe_load(path.read_text())
-        winner["metric"][experiment.metric.name] = 10**400
-        path.write_text(yaml.safe_dump(winner, sort_keys=False))
-    else:
-        path.write_bytes(contents)
-
-    if reader == "winner":
-        assert read_result(experiment, generation_id=generation_id)[1] == []
-    else:
-        snapshot = capture_result_snapshot(experiment, generation_id=generation_id)
-        assert snapshot["winners"] == []
-        assert snapshot["status"]["represented_generation_id"] == generation_id
-
-
-@pytest.mark.parametrize(
-    "contents",
-    [
-        pytest.param(b"\xff", id="invalid-utf8"),
-        pytest.param(b"updated_at: 2026-99-99\n", id="invalid-timestamp"),
-    ],
-)
-@pytest.mark.parametrize(
-    "artifact", ["current_pointer", "last_success_pointer", "summary", "lifecycle"]
-)
-def test_reads_tolerate_malformed_generation_metadata(
-    tmp_path: Path, contents: bytes, artifact: str
-) -> None:
-    from phasesweep.mcp.snapshots import capture_result_snapshot
-
-    experiment = _published(tmp_path)
-    generation_id = published_generation_id(experiment)
-    assert generation_id is not None
-    paths = {
-        "current_pointer": _generation_path(experiment),
-        "last_success_pointer": _last_successful_generation_path(experiment),
-        "summary": _generation_summary_path(experiment, generation_id),
-        "lifecycle": _generation_record_path(experiment, generation_id),
-    }
-    paths[artifact].write_bytes(contents)
-
-    status = read_status(experiment, generation_id=generation_id)
-    snapshot = capture_result_snapshot(experiment, generation_id=generation_id)
-
-    integrity = "failed" if artifact in {"last_success_pointer", "summary"} else "ok"
-    assert status["publication_integrity"] == integrity
-    assert snapshot["status"]["publication_integrity"] == integrity
-    assert snapshot["status"]["represented_generation_id"] == generation_id
-    assert len(snapshot["winners"]) == 1
-    assert snapshot["winners"][0]["phase"] == "p"
-    if artifact == "current_pointer":
-        assert status["current_generation_id"] is None
-
-
-def test_read_status_reuses_the_pointer_authenticated_summary(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A status snapshot never reopens summary bytes after authenticating its pointer."""
-    experiment = _published(tmp_path)
-    publication = _resolve_publication_pointer(experiment)
-    assert publication.state == "ok"
-    generation_id = publication.generation_id
-    assert generation_id is not None
-
-    summary_path = _generation_summary_path(experiment, generation_id)
-    summary_path.write_bytes(summary_path.read_bytes() + b"\n# changed after resolution\n")
-    monkeypatch.setattr(engine_read, "_resolve_publication_pointer", lambda _exp: publication)
-
-    def unexpected_reread(*_args: object, **_kwargs: object):
-        raise AssertionError("authenticated summary was reopened")
-
-    monkeypatch.setattr(engine_read, "_read_summary", unexpected_reread)
-
-    status = read_status(experiment)
-    assert status["publication_integrity"] == "ok"
-    assert status["result_phase_plan"] == ["p"]
-    assert status["metric"]["name"] == "objective"
-    assert _resolve_publication_pointer(experiment).state == "failed"
-
-
 @pytest.mark.integration
 def test_read_status_addresses_child_from_the_validated_parent_winner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A parent that cannot replay leaves the child in the study of the captured published winner."""
+    """A child keeps the captured parent winner's study even as the live parent finishes."""
 
     def plan(parent_trials: int) -> Experiment:
         return make_experiment(
@@ -997,6 +460,7 @@ def test_read_status_addresses_child_from_the_validated_parent_winner(
 
     path = _generation_winner_path(experiment, generation_id, "parent")
     swapped = yaml.safe_load(path.read_text())
+    published_x = swapped["effective_overrides"]["x"]
     swapped["effective_overrides"]["x"] = 500
     path.write_text(yaml.safe_dump(swapped), encoding="utf-8")
     monkeypatch.setattr(engine_read, "_resolve_publication_pointer", lambda _exp: publication)
@@ -1007,53 +471,28 @@ def test_read_status_addresses_child_from_the_validated_parent_winner(
     assert status["phases"][1]["trials"] == {"COMPLETE": 1}
     assert _resolve_publication_pointer(experiment).state == "failed"
 
+    live = _generation_winner_path(experiment, "live", "parent")
+    live.parent.mkdir(parents=True)
+    _generation_path(experiment).write_text("generation_id: live\n")
+    swapped["effective_overrides"]["x"] = 3 - published_x
+    live_winner = yaml.safe_dump(swapped)
+    original_capture = engine_read.read_every_phase_study
 
-def test_read_trial_tables_has_no_rows_without_a_persisted_study(tmp_path: Path) -> None:
-    """A phase that never ran, and an in-memory ledger, read as empty tables and create nothing."""
-    path = tmp_path / "missing.journal"
-    persistent = read_trial_tables(_experiment(tmp_path, storage=f"journal:///{path}"))
-    in_memory = read_trial_tables(_experiment(tmp_path))
+    def capture_then_publish_parent(
+        ledger: engine_ledger.ValidatedLedger,
+        phase_names: Iterable[str],
+        *,
+        failures: dict[str, Exception] | None = None,
+    ) -> dict[str, list[Study]]:
+        """Finish the live parent just after the journal capture."""
+        studies = original_capture(ledger, phase_names, failures=failures)
+        live.write_text(live_winner)
+        return studies
 
-    assert not path.exists()
-    for tables in (persistent, in_memory):
-        (table,) = tables.phases
-        assert (table.phase, table.available, table.rows) == ("p", True, ())
-        assert table.columns == (
-            "trial",
-            "state",
-            "value",
-            "params",
-            "duration_s",
-            "trial_dir",
-            "winner",
-        )
-        assert tables.publication_integrity == "absent"
-        assert tables.published_generation_id is None
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        pytest.param(10**400, None, id="positive-overflow"),
-        pytest.param(-(10**400), None, id="negative-overflow"),
-        pytest.param(7, 7.0, id="integer"),
-    ],
-)
-def test_read_trial_tables_projects_unrepresentable_numbers_as_empty_cells(
-    tmp_path: Path, value: int, expected: float | None
-) -> None:
-    """Unrepresentable attributes leave empty cells; representable integers remain numeric."""
-    experiment = _experiment(tmp_path, storage=f"journal:///{tmp_path / 'study.journal'}")
-    trial = new_phase_study(experiment, "p").ask()
-    trial.set_user_attr(DURATION_ATTR, value)
-    trial.set_user_attr(observed_attr("peak"), value)
-
-    (table,) = read_trial_tables(experiment).phases
-
-    assert table.available
-    assert table.rows[0]["state"] == "RUNNING"
-    assert table.rows[0]["duration_s"] == expected
-    assert table.rows[0]["observed:peak"] == expected
+    monkeypatch.setattr(engine_read, "read_every_phase_study", capture_then_publish_parent)
+    assert read_status(experiment)["phases"][1]["trials"] == {"COMPLETE": 1}
+    live.unlink()
+    assert len(read_trial_tables(experiment).phases[1].rows) == 1
 
 
 def _trial_id_trainer(tmp_path: Path, *, mem: dict[str, str] | None = None) -> Path:
@@ -1134,39 +573,6 @@ def test_read_trial_tables_marks_winner_and_infeasible(tmp_path: Path) -> None:
     assert "non-zero exit code 1" in str(rows[2]["reason"])
 
 
-def test_trial_tables_say_a_bound_edit_made_the_published_generation_historical(
-    tmp_path: Path,
-) -> None:
-    """After a bound edit the published winner's row reads INFEASIBLE, and the line says why.
-
-    The mark still names the publication's winner, as ``show-winners`` does, so the generation
-    line carries the same "does not match the current config" judgement.
-    """
-    from phasesweep.trial_table import render_trial_tables
-
-    published = _published(tmp_path)
-    tightened = published.model_copy(
-        update={"metric": published.metric.model_copy(update={"max": 0.1})}
-    )
-    generation = published_generation_id(published)
-
-    tables = read_trial_tables(tightened)
-    text = render_trial_tables(tables, tightened, csv_root=None, width=200, color=False)
-
-    (table,) = tables.phases
-    assert [(row["state"], row["winner"]) for row in table.rows] == [
-        ("INFEASIBLE", "*"),
-        ("INFEASIBLE", ""),
-    ]
-    assert text.splitlines()[1] == (
-        f"published generation {generation} (does not match the current config)"
-    )
-    unchanged = render_trial_tables(
-        read_trial_tables(published), published, csv_root=None, width=200, color=False
-    )
-    assert unchanged.splitlines()[1] == f"published generation {generation}"
-
-
 @pytest.mark.integration
 def test_read_trial_tables_adds_one_column_per_observed_name(tmp_path: Path) -> None:
     """Every ``observed:<name>`` any trial recorded is a column, empty where a trial lacked it."""
@@ -1201,3 +607,66 @@ def test_read_trial_tables_adds_one_column_per_observed_name(tmp_path: Path) -> 
         "winner",
     )
     assert [row["observed:mem"] for row in table.rows] == [3.0, 4.0, None]
+
+
+def test_experiment_status_has_a_publication_and_trial_counts(tmp_path: Path) -> None:
+    """Report the published generation and phase counts from a real ledger."""
+    materialized = materialize("current-journal", tmp_path, mode="tree")
+    status = experiment_status(materialized.experiment)
+    assert status["kind"] == "experiment"
+    assert status["publication_integrity"] == "ok"
+    assert status["published_generation_id"] == status["current_generation_id"]
+    assert status["ledger_path"] == str(materialized.ledger_path.resolve())
+    (phase,) = status["phases"]
+    assert phase["trials"] == {"COMPLETE": 2}
+    assert phase["winner"] is not None
+
+
+def test_status_keeps_running_trials_visible_when_lock_probe_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unreadable host lock leaves readable trial data and disables idle-run advice."""
+    experiment = make_experiment(persistent=tmp_path)
+    new_phase_study(experiment, "p").ask()
+    config = write_experiment_config(tmp_path / "config.yaml", experiment)
+    lock_dir = tmp_path / "missing-locks"
+    monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(lock_dir))
+
+    for flags, text in (([], "RUNNING: 1"), (["--trials"], "RUNNING")):
+        assert invoke_cli_boundary(["status", str(config), *flags], monkeypatch) == 0
+        captured = capsys.readouterr()
+        assert text in captured.out
+        assert "No run is active" not in captured.out
+        assert not captured.err
+    assert not lock_dir.exists()
+
+
+@pytest.mark.integration
+def test_status_reports_a_refused_parents_fix_for_its_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both status forms point a dependent child to the parent's actual refusal."""
+    parent = Phase(
+        name="parent",
+        n_trials=2,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"x": IntParam(type="int", low=0, high=9)},
+    )
+    child = Phase(name="child", n_trials=1, inherits=["parent"], gpu_policy="none")
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), phases=[parent, child]
+    )
+    run_experiment(experiment)
+    lowered = experiment.model_copy(
+        update={"phases": [parent.model_copy(update={"n_trials": 1}), child]}
+    )
+    config = write_experiment_config(tmp_path / "lowered.yaml", lowered)
+
+    for flags in ([], ["--trials"]):
+        assert invoke_cli_boundary(["status", str(config), *flags], monkeypatch) == 0
+        output = " ".join(capsys.readouterr().out.replace("# ", " ").split())
+        assert output.count("Set phases[parent].n_trials to at least 2.") == 2
+        assert "Phase 'child' shows counts using the last recorded values from 'parent'." in output

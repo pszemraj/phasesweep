@@ -24,7 +24,7 @@ def test_hf_argparse_recipe_reads_results_below_the_rendered_output_dir(tmp_path
     )
     phase = experiment.phases[0]
     trial_dir = tmp_path / "trial"
-    command = render_command(
+    command, _ = render_command(
         experiment.trial_command,
         {**phase.fixed_overrides, "learning_rate": 0.00002},
         experiment.override_format,

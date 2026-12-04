@@ -9,7 +9,7 @@ import platform
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol, TypedDict
+from typing import Literal, TypedDict
 
 import optuna
 from pydantic.main import IncEx
@@ -40,7 +40,7 @@ from phasesweep.formats import (
     FINGERPRINT_SCHEMA_VERSION,
     PHASE_IDENTITY_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, JsonValue, json_object
+from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
@@ -269,25 +269,13 @@ def _semantic_phase_dump(phase: Phase) -> JsonObject:
     return dump
 
 
-class CarriesOverrides(Protocol):
-    """A winner's composed overrides, as a child phase reads them."""
-
-    @property
-    def effective_overrides(self) -> Mapping[str, JsonValue]:
-        """Return the winner's composed overrides.
-
-        :return Mapping[str, JsonValue]: Override value by trainer key.
-        """
-        ...
-
-
 def _inherited_override_suppliers(
-    phase: Phase, inherited_winners: Mapping[str, CarriesOverrides]
+    phase: Phase, inherited_winners: Mapping[str, Winner]
 ) -> dict[str, str]:
     """Name the last parent supplying each key.
 
     :param Phase phase: The phase whose inheritance order applies.
-    :param Mapping[str, CarriesOverrides] inherited_winners: Parent winners supplying overrides.
+    :param Mapping[str, Winner] inherited_winners: Parent winners supplying overrides.
     :return dict[str, str]: Parent by override key.
     """
     return {
@@ -298,12 +286,12 @@ def _inherited_override_suppliers(
 
 
 def _inherited_override_payload(
-    phase: Phase, inherited_winners: Mapping[str, CarriesOverrides]
+    phase: Phase, inherited_winners: Mapping[str, Winner]
 ) -> JsonObject:
     """Return the parent layer of a trial's composed overrides.
 
     :param Phase phase: The phase whose local keys and inheritance precedence apply.
-    :param Mapping[str, CarriesOverrides] inherited_winners: Parent winners supplying overrides.
+    :param Mapping[str, Winner] inherited_winners: Parent winners supplying overrides.
     :return JsonObject: Parent values, including keys the phase replaces.
     """
     return {
@@ -373,22 +361,6 @@ def _recorded_goal(study: optuna.Study) -> Literal["minimize", "maximize"] | Non
     if goal == "maximize":
         return "maximize"
     return None
-
-
-def addressed_study_names(
-    experiment: Experiment, winners: Mapping[str, CarriesOverrides]
-) -> dict[str, str]:
-    """Return the study each phase addresses under the given parent winners.
-
-    :param Experiment experiment: The experiment whose phases are addressed.
-    :param Mapping[str, CarriesOverrides] winners: Winners by phase name.
-    :return dict[str, str]: Study name by phase name, for phases whose parents all have a winner.
-    """
-    return {
-        phase.name: phase_study_name(experiment, phase, _inherited_override_payload(phase, winners))
-        for phase in experiment.phases
-        if all(parent in winners for parent in phase.inherits)
-    }
 
 
 def _identity_payload(
@@ -592,13 +564,7 @@ def new_study_note(
     published = (
         {}
         if recorded is None
-        else json_object(
-            {
-                key: recorded.effective_overrides[key]
-                for key in current
-                if key in recorded.effective_overrides
-            }
-        )
+        else json_object({key: recorded[key] for key in current if key in recorded})
     )
     changes = _changed_payload_keys(published, current)
     if published or not changes:

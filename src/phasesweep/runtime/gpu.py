@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
-from phasesweep.config.models import GpuPolicy, Phase
+from phasesweep.config.models import Phase
 from phasesweep.errors import GpuConfigurationError
 from phasesweep.runtime.files import lock_dir, try_lock_file, unlock_file
 from phasesweep.runtime.shutdown import (
@@ -92,31 +92,13 @@ class GpuAssignment:
     lease_fds: tuple[int, ...]
 
 
-@dataclass
-class _GpuAcquisition:
-    """One local GPU assignment plus the host locks that back it."""
-
-    devices: list[GpuDevice]
-    leases: list[IO[str]]
-    visible_devices: str | None
-
-
-def _gpu_lock_path(device: GpuDevice) -> Path:
-    """Return the host-wide lock file for a CUDA or MPS device token.
-
-    :param GpuDevice device: Canonical CUDA or MPS device identity.
-    :return Path: Host-wide lock file path for ``device``.
-    """
-    return lock_dir() / f"gpu_{device.lock_name}.lock"
-
-
 def _try_host_gpu_lease(device: GpuDevice) -> IO[str] | None:
     """Try to acquire the per-GPU host lock without blocking.
 
     :param GpuDevice device: CUDA device token to lease.
     :return IO[str] | None: Acquired lock handle, or ``None`` if already locked.
     """
-    handle = try_lock_file(_gpu_lock_path(device))
+    handle = try_lock_file(lock_dir() / f"gpu_{device.lock_name}.lock")
     if handle is None:
         return None
     try:
@@ -132,16 +114,14 @@ def _try_host_gpu_lease(device: GpuDevice) -> IO[str] | None:
     return handle
 
 
-def _release_host_gpu_lease(lease: IO[str] | None) -> None:
+def _release_host_gpu_lease(lease: IO[str]) -> None:
     """Close this process's lease copy without unlocking guardian copies.
 
     ``flock(LOCK_UN)`` acts on the shared open-file description and would release the guardian's
     inherited lock too; the lock stays held until the last descriptor closes.
 
-    :param IO[str] | None lease: This process's lease handle, or None for no lease.
+    :param IO[str] lease: This process's lease handle.
     """
-    if lease is None:
-        return
     with suppress(OSError):
         lease.close()
 
@@ -265,79 +245,67 @@ def _no_gpus_parallel(n_jobs: int, *, host: str = "") -> GpuConfigurationError:
 
 
 def _bind_lock_identities(
-    devices: list[GpuDevice],
-    *,
-    uuid_map: dict[str, str] | None = None,
+    tokens: list[str], *, uuid_map: dict[str, str] | None = None
 ) -> list[GpuDevice]:
-    """Bind CUDA tokens to canonical GPU or MIG lock identities.
+    """Bind CUDA tokens to canonical GPU or MIG lock identities without dropping aliases.
 
-    Aliases and order are preserved so whole-node validation can detect a world size larger than
-    the physical device set.
-
-    :param list[GpuDevice] devices: Devices built from configured, ambient, or detected tokens.
+    :param list[str] tokens: Explicit, ambient, or detected CUDA visibility tokens.
     :param dict[str, str] | None uuid_map: Already-probed index-to-UUID map, when available.
-    :raises GpuConfigurationError: A token is malformed, or absent from the readable inventory.
-    :return list[GpuDevice]: The same devices, in order, with ``lock_token`` set; none dropped.
+    :raises GpuConfigurationError: A token is malformed or absent from the readable inventory.
+    :return list[GpuDevice]: Bound devices in visibility order.
     """
-    for device in devices:
-        token = device.visible_token
-        if not token.isdigit() and token[:4].upper() not in ("GPU-", "MIG-"):
+    numeric: list[str] = []
+    gpu_tokens: list[str] = []
+    mig_tokens: list[str] = []
+    for token in tokens:
+        if token.isdigit():
+            numeric.append(token)
+        elif token[:4].upper() == "GPU-":
+            gpu_tokens.append(token)
+        elif token[:4].upper() == "MIG-":
+            mig_tokens.append(token)
+        else:
             raise GpuConfigurationError(
                 f"CUDA device token {token!r} is not a numeric index, GPU- UUID or "
                 "MIG- instance ID.",
                 remediation="Fix gpu_ids, gpu_devices or CUDA_VISIBLE_DEVICES.",
             )
-    numeric = [device for device in devices if device.visible_token.isdigit()]
-    gpu_tokens = [device for device in devices if device.visible_token[:4].upper() == "GPU-"]
-    mig_tokens = [device for device in devices if device.visible_token[:4].upper() == "MIG-"]
-
     if uuid_map is None and (numeric or gpu_tokens):
         uuid_map = _detect_gpu_inventory()[1]
     uuid_map = uuid_map or {}
     mig_uuids = _detect_mig_uuid_set() if mig_tokens else set()
     if mig_tokens and not mig_uuids:
         raise _inventory_unusable(
-            "nvidia-smi -L",
-            "MIG",
-            [device.visible_token for device in mig_tokens],
-            "gpu_devices/CUDA_VISIBLE_DEVICES",
+            "nvidia-smi -L", "MIG", mig_tokens, "gpu_devices/CUDA_VISIBLE_DEVICES"
         )
     if not uuid_map:
         if gpu_tokens:
             raise _inventory_unusable(
-                "nvidia-smi",
-                "GPU UUID",
-                [device.visible_token for device in gpu_tokens],
-                "gpu_devices/CUDA_VISIBLE_DEVICES",
+                "nvidia-smi", "GPU UUID", gpu_tokens, "gpu_devices/CUDA_VISIBLE_DEVICES"
             )
         if numeric:
             raise _inventory_unusable(
-                "nvidia-smi",
-                "index-to-UUID",
-                [device.visible_token for device in numeric],
-                "gpu_ids/gpu_devices/CUDA_VISIBLE_DEVICES",
+                "nvidia-smi", "index-to-UUID", numeric, "gpu_ids/gpu_devices/CUDA_VISIBLE_DEVICES"
             )
 
-    resolved: list[GpuDevice] = []
-    for device in devices:
-        token = device.visible_token
-        if token[:4].upper() == "GPU-":
-            identity = _match_inventory_token(token, uuid_map.values(), "GPU UUID")
-            resolved.append(GpuDevice(visible_token=identity, lock_token=identity))
-            continue
-        if token[:4].upper() == "MIG-":
-            identity = _match_inventory_token(token, mig_uuids, "MIG")
-            resolved.append(GpuDevice(visible_token=identity, lock_token=identity))
-            continue
-        uuid = uuid_map.get(token)
-        if uuid is None:
+    devices: list[GpuDevice] = []
+    for token in tokens:
+        prefix = token[:4].upper()
+        if prefix == "GPU-":
+            uuid = _match_inventory_token(token, uuid_map.values(), "GPU UUID")
+            devices.append(GpuDevice(visible_token=uuid, lock_token=uuid))
+        elif prefix == "MIG-":
+            uuid = _match_inventory_token(token, mig_uuids, "MIG")
+            devices.append(GpuDevice(visible_token=uuid, lock_token=uuid))
+        elif (indexed_uuid := uuid_map.get(token)) is not None:
+            devices.append(GpuDevice(visible_token=token, lock_token=indexed_uuid))
+        else:
             raise GpuConfigurationError(
                 f"Configured CUDA device index {token} is not in the nvidia-smi inventory "
                 f"(resolvable indices: {sorted(uuid_map, key=int)}).",
                 remediation="Fix gpu_ids, gpu_devices or CUDA_VISIBLE_DEVICES.",
             )
-        resolved.append(GpuDevice(visible_token=token, lock_token=uuid))
-    return resolved
+    return devices
 
 
 def _dedupe_by_lock_identity(devices: list[GpuDevice]) -> list[GpuDevice]:
@@ -365,10 +333,10 @@ def _dedupe_by_lock_identity(devices: list[GpuDevice]) -> list[GpuDevice]:
 def _require_distinct_whole_node_devices(requested: list[str], bound: list[GpuDevice]) -> None:
     """Refuse whole-node tokens that name fewer devices than the declared world size.
 
-    Exact repeats, empty tokens and shared bound identities count as collapses.
+    Phase validation already refuses exact repeats and empty device tokens.
 
     :param list[str] requested: Stripped device tokens exactly as configured.
-    :param list[GpuDevice] bound: One bound device per nonempty requested token, in order.
+    :param list[GpuDevice] bound: One bound device per requested token, in order.
     :raises GpuConfigurationError: The tokens name fewer distinct GPUs than the world size.
     """
     identities = {device.lock_identity for device in bound}
@@ -380,22 +348,21 @@ def _require_distinct_whole_node_devices(requested: list[str], bound: list[GpuDe
 
     aliases: list[str] = []
     first_by_identity: dict[str, str] = {}
-    for token, device in zip((token for token in requested if token), bound, strict=True):
+    for token, device in zip(requested, bound, strict=True):
         first = first_by_identity.setdefault(device.lock_identity, token)
         if first != token:
             aliases.append(
                 f"{token!r} names the same physical GPU as {first!r} "
                 f"(identity {device.lock_identity!r})"
             )
-    repeats = sorted({token for token in requested if requested.count(token) > 1})
-    effective = len(first_by_identity)
-    if effective == len(requested):
+    if not aliases:
         return
-    detail = "; ".join(aliases + ([f"token(s) {repeats} appear more than once"] if repeats else []))
+    effective = len(first_by_identity)
+    detail = "; ".join(aliases)
     raise GpuConfigurationError(
         f"gpu_policy='whole_node' declares {plural(len(requested), 'CUDA device token')} "
         f"({requested}) that resolve to {plural(effective, 'distinct physical GPU')}: "
-        f"{detail or 'an empty token was dropped'}.",
+        f"{detail}.",
         remediation="List one distinct GPU per world-size slot.",
     )
 
@@ -439,42 +406,16 @@ class GpuPool:
         :return GpuPool: Pool ready for acquisition, after inventory checks and diagnostics.
         :raises GpuConfigurationError: The phase's isolation policy cannot be honored.
         """
-        return cls.create(
-            n_jobs=phase.n_jobs,
-            explicit_ids=phase.gpu_ids,
-            explicit_devices=phase.gpu_devices,
-            allow_no_gpu=phase.allow_no_gpu_isolation,
-            policy=phase.gpu_policy,
-            cuda_visible_devices=cuda_visible_devices,
-        )
-
-    @classmethod
-    def create(
-        cls,
-        n_jobs: int,
-        explicit_ids: list[int] | None = None,
-        explicit_devices: list[str] | None = None,
-        allow_no_gpu: bool = False,
-        policy: GpuPolicy = "single_per_trial",
-        cuda_visible_devices: str | None = None,
-    ) -> GpuPool:
-        """Build a pool, applying phasesweep's GPU isolation policy.
-
-        :param int n_jobs: Number of parallel trials.
-        :param list[int] | None explicit_ids: GPU indices, or None to autodetect.
-        :param list[str] | None explicit_devices: Numeric, GPU UUID, or MIG tokens, on Linux only.
-        :param bool allow_no_gpu: Allow an unresolved inventory or parallel CPU-only work.
-        :param GpuPolicy policy: ``single_per_trial``, ``whole_node``, or ``none`` (no isolation).
-        :param str | None cuda_visible_devices: Configured visibility override, or None for ambient.
-        :raises GpuConfigurationError: The inventory is unreadable or tokens do not resolve.
-        :return GpuPool: Configured pool; inactive acquisitions retain disable sentinels.
-        """
+        policy = phase.gpu_policy
+        n_jobs = phase.n_jobs
+        allow_no_gpu = phase.allow_no_gpu_isolation
+        explicit = phase.gpu_ids if phase.gpu_ids is not None else phase.gpu_devices
         if policy == "none":
             log.info("GPU isolation disabled by gpu_policy='none'.")
             return cls(devices=[])
 
         if sys.platform == "darwin":
-            if explicit_ids is not None or explicit_devices is not None:
+            if explicit is not None:
                 raise GpuConfigurationError(
                     "gpu_ids and gpu_devices are unavailable on macOS.",
                     remediation="Remove gpu_ids and gpu_devices from the phase.",
@@ -489,22 +430,21 @@ class GpuPool:
             raise _no_gpus_parallel(n_jobs, host=" on this Intel Mac")
 
         # Explicit configuration always wins, even at n_jobs==1.
-        explicit = explicit_ids if explicit_ids is not None else explicit_devices
         if explicit is not None:
-            requested = [str(token).strip() for token in explicit]
-            bound = _bind_lock_identities([GpuDevice(token) for token in requested if token])
+            requested = [str(token) for token in explicit]
+            bound = _bind_lock_identities(requested)
             if policy == "whole_node":
                 _require_distinct_whole_node_devices(requested, bound)
             devices = _dedupe_by_lock_identity(bound)
             _log_pool_size(n_jobs, [device.visible_token for device in devices], "configured")
             return cls(devices=devices, whole_node=policy == "whole_node")
 
-        ambient_cvd = cuda_visible_devices is None and "CUDA_VISIBLE_DEVICES" in os.environ
         user_cvd = (
-            cuda_visible_devices
-            if cuda_visible_devices is not None
-            else os.environ.get("CUDA_VISIBLE_DEVICES")
+            os.environ.get("CUDA_VISIBLE_DEVICES")
+            if cuda_visible_devices is None
+            else cuda_visible_devices
         )
+        ambient_cvd = cuda_visible_devices is None and user_cvd is not None
         detected_uuid_map: dict[str, str] | None = None
         ambient_inventory_failure = False
         if user_cvd is not None:
@@ -519,10 +459,10 @@ class GpuPool:
                 )
                 tokens = []
                 user_cvd = ""
-            devices = [GpuDevice(token) for token in tokens if token != "-1"]
+            visible_tokens = [token for token in tokens if token != "-1"]
         else:
             detected_ids, detected_uuid_map = _detect_gpu_inventory()
-            devices = [GpuDevice(str(index)) for index in detected_ids]
+            visible_tokens = [str(index) for index in detected_ids]
         # Only an empty value and '-1' disable CUDA; a value of only commas names nothing.
         if user_cvd is not None and user_cvd.strip() and not tokens:
             if not ambient_cvd:
@@ -534,27 +474,25 @@ class GpuPool:
                 user_cvd, "does not name a device or a supported disable sentinel"
             )
             user_cvd = ""
-        if devices:
-            inventory_dependent_tokens = all(
-                device.visible_token.isdigit()
-                or device.visible_token[:4].upper() in {"GPU-", "MIG-"}
-                for device in devices
-            )
+        devices = []
+        if visible_tokens:
             try:
                 devices = _dedupe_by_lock_identity(
-                    _bind_lock_identities(devices, uuid_map=detected_uuid_map)
+                    _bind_lock_identities(visible_tokens, uuid_map=detected_uuid_map)
                 )
             except GpuConfigurationError:
                 if not ambient_cvd:
                     raise
-                ambient_inventory_failure = inventory_dependent_tokens
+                ambient_inventory_failure = all(
+                    token.isdigit() or token[:4].upper() in {"GPU-", "MIG-"}
+                    for token in visible_tokens
+                )
                 if not ambient_inventory_failure:
                     _warn_ambient_cvd_unusable(
                         user_cvd,
                         "cannot be resolved against the local GPU inventory",
                         exc_info=True,
                     )
-                devices = []
                 user_cvd = ""
         if not devices:
             # A configured or ambient sentinel ("" / "-1") is a decision, not
@@ -645,16 +583,14 @@ class GpuPool:
         with self._condition:
             self._condition.notify_all()
 
-    def _acquire(self, *, deadline: float | None = None) -> _GpuAcquisition | None:
+    def _acquire(self, deadline: float | None) -> tuple[tuple[GpuDevice, ...], list[IO[str]]]:
         """Block until a local slot is free and every device in it holds its host lease.
 
         :param float | None deadline: Optional monotonic deadline for slot and lock waits.
-        :return _GpuAcquisition | None: The slot's assignment, or None for an inactive pool.
+        :return tuple[tuple[GpuDevice, ...], list[IO[str]]]: Devices and their host leases.
         :raises GpuLeaseTimeoutError: The deadline expired before acquisition.
         :raises GpuLeaseCancelledError: The owning phase cancelled queued waits.
         """
-        if not self._devices:
-            return None
         waiting_logged = False
         while True:
             with self._condition:
@@ -692,13 +628,7 @@ class GpuPool:
                     self._available.extend(slot for slot in candidates if slot is not leased)
                     self._condition.notify_all()
             if leased is not None:
-                visible = ",".join(device.visible_token for device in leased)
-                log.debug("GPU host leases acquired: %s", visible)
-                return _GpuAcquisition(
-                    devices=list(leased),
-                    leases=leases,
-                    visible_devices=None if visible == "mps" else visible,
-                )
+                return leased, leases
             if not waiting_logged:
                 report.info(_HOST_LOCK_WAIT)
                 waiting_logged = True
@@ -713,27 +643,24 @@ class GpuPool:
         :raises GpuLeaseTimeoutError: The deadline expired before acquisition.
         :raises GpuLeaseCancelledError: The owning phase cancelled queued waits.
         """
-        acquired = self._acquire(deadline=deadline)
+        if not self._devices:
+            yield GpuAssignment(self._pinned_visible_devices, ())
+            return
+
+        devices, leases = self._acquire(deadline)
         try:
+            visible = ",".join(device.visible_token for device in devices)
+            log.debug("GPU host leases acquired: %s", visible)
             yield GpuAssignment(
-                visible_devices=(
-                    acquired.visible_devices
-                    if acquired is not None
-                    else self._pinned_visible_devices
-                ),
-                lease_fds=(
-                    tuple(lease.fileno() for lease in acquired.leases)
-                    if acquired is not None
-                    else ()
-                ),
+                visible_devices=None if visible == "mps" else visible,
+                lease_fds=tuple(lease.fileno() for lease in leases),
             )
         finally:
-            if acquired is not None:
-                for lease in acquired.leases:
-                    _release_host_gpu_lease(lease)
-                with self._condition:
-                    self._available.append(tuple(acquired.devices))
-                    self._condition.notify()
+            for lease in leases:
+                _release_host_gpu_lease(lease)
+            with self._condition:
+                self._available.append(devices)
+                self._condition.notify()
 
 
 # Every pool alive in this process, so a shutdown can wake the threads queued on

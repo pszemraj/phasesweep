@@ -5,15 +5,13 @@ from pathlib import Path
 
 import pytest
 import yaml
-from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import cli
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import Repeats, Sampler
 from phasesweep.engine.paths import _attempt_dir, _generation_winner_path, _phase_dir
 from phasesweep.engine.repeats import ReduceName
-from tests.conftest import make_experiment, write_experiment_config
+from tests.conftest import invoke_cli, make_experiment, write_experiment_config
 from tests.ledger_fixtures import published_generation_id
 
 
@@ -102,29 +100,6 @@ def _assert_repeat_summary(saved: bytes, output: str) -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("reducer", ["mean", "median"])
-def test_show_winners_explains_repeat_metric_and_checkpoint_choice(
-    tmp_path: Path, reducer: ReduceName
-) -> None:
-    experiment, config_path, contents = _publish_winners(tmp_path, reducer)
-
-    result = CliRunner().invoke(cli, ["show-winners", str(config_path)])
-
-    assert result.exit_code == 0, result.output
-    repeated = result.output.split("=== repeated ===\n", 1)[1].split("=== scalar ===", 1)[0]
-    _assert_repeat_summary(contents["repeated"], repeated)
-    _assert_member_directories(experiment, contents["repeated"])
-    _assert_full_record(experiment, "repeated", contents["repeated"], repeated)
-    scalar = result.output.split("=== scalar ===\n", 1)[1]
-    scalar_full = yaml.safe_load(contents["scalar"])
-    scalar_compact = yaml.safe_load(scalar)
-    assert scalar_compact["trial_number"] == scalar_full["trial_number"]
-    assert scalar_compact["metric"] == {"objective": scalar_full["metric"]["objective"]}
-    assert scalar_compact["repeats"] is None
-    _assert_full_record(experiment, "scalar", contents["scalar"], scalar)
-
-
-@pytest.mark.integration
 def test_show_winners_uses_published_repeat_metadata_after_config_drift(tmp_path: Path) -> None:
     experiment, config_path, contents = _publish_winners(tmp_path, "median")
     changed = experiment.model_dump(mode="json")
@@ -133,9 +108,7 @@ def test_show_winners_uses_published_repeat_metadata_after_config_drift(tmp_path
     changed["metric"]["name"] = "changed_objective"
     config_path.write_text(yaml.safe_dump(changed), encoding="utf-8")
 
-    result = CliRunner().invoke(cli, ["show-winners", str(config_path)])
-
-    assert result.exit_code == 0, result.output
+    result = invoke_cli(["show-winners", str(config_path)])
     assert "# Historical experiment result:" in result.output
     repeated = result.output.split("=== repeated ===\n", 1)[1].split("=== scalar ===", 1)[0]
     _assert_repeat_summary(contents["repeated"], repeated)

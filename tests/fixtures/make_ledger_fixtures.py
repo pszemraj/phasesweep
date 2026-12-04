@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Generate the golden journal fixture under tests/fixtures/ledgers.
+"""Generate the golden journal fixture as a deterministic zip under tests/fixtures/ledgers.
 
 Run ``python -m tests.fixtures.make_ledger_fixtures`` from the repository root.
-The fixture contains two seeded random trials, with no GPU, trainer cwd ``/``,
-and the pinned ``FIXTURE_ENVIRONMENT``. Its manifest records the toolchain and
-verified read-path expectations.
+The archive contains two seeded random trials, with no GPU, trainer cwd ``/``, and the pinned ``FIXTURE_ENVIRONMENT``. Its manifest records the toolchain and verified read-path expectations. Members use paths relative to the fixture root, without a fixture-name prefix.
 """
 
 from __future__ import annotations
@@ -13,7 +11,6 @@ import argparse
 import json
 import logging
 import os
-import shutil
 import sqlite3
 import sys
 import tempfile
@@ -22,6 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 if TYPE_CHECKING:
     from phasesweep.runtime.json import JsonObject
@@ -76,16 +74,6 @@ STUDY_SCHEMA_ATTR = "phasesweep_study_schema_version"
 JOURNAL_SET_STUDY_USER_ATTR = 2
 #: Artifact-root binding file, relative to ``<workdir>/<experiment>``.
 BINDING_FILENAME = "artifact_root_binding.json"
-#: Replacement for the ``.gitignore`` PhaseSweep writes into every artifact
-#: root. Its ``*`` keeps ordinary run output out of a user's repository; here it
-#: would hide the fixture from git, and a deeper ignore file wins over the
-#: repository root's negation, so the generator rewrites it in place.
-FIXTURE_TREE_GITIGNORE = (
-    "# Golden fixture: this artifact tree is committed on purpose.\n"
-    "# PhaseSweep writes '*' here; see tests/fixtures/ledgers/README.md.\n"
-    "!*\n"
-)
-
 #: Ledger file name, relative to the fixture's ``ledger/`` directory.
 LEDGER_FILENAME = "study.journal"
 FIXTURE_NAME = "current-journal"
@@ -329,9 +317,6 @@ def _run_experiment_into(paths: FixturePaths, scratch: Path) -> None:
     config_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
     with _pinned_environment():
         run_experiment(load_experiment(config_path))
-    tree_gitignore = paths.experiment_dir / ".gitignore"
-    if tree_gitignore.is_file():
-        tree_gitignore.write_text(FIXTURE_TREE_GITIGNORE, encoding="utf-8")
 
 
 def _produced_by(source_root: Path) -> dict[str, str]:
@@ -385,6 +370,27 @@ def _write_manifest(
     )
 
 
+def pack_fixture(root: Path, archive: Path) -> None:
+    """Pack a fixture's regular files into a deterministic deflated zip.
+
+    :param Path root: Fixture tree whose relative POSIX paths name archive members.
+    :param Path archive: Zip archive to write.
+    """
+    members = sorted(
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*")
+        if path.is_file() and not path.is_symlink()
+    )
+    with ZipFile(archive, "w", compression=ZIP_DEFLATED, compresslevel=9) as output:
+        for name in members:
+            info = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            output.writestr(
+                info, (root / name).read_bytes(), compress_type=ZIP_DEFLATED, compresslevel=9
+            )
+
+
 def generate(
     out_dir: Path,
     *,
@@ -392,18 +398,16 @@ def generate(
     produced_by: dict[str, str],
     notes: str | None = None,
 ) -> Path:
-    """Produce the golden ledger fixture from scratch.
+    """Build and check the golden ledger fixture in scratch space, then write its zip.
 
-    :param Path out_dir: Directory that holds every fixture.
-    :param Path scratch: Throwaway directory for the generation-time config.
+    :param Path out_dir: Directory that receives the fixture archive.
+    :param Path scratch: Throwaway directory for the fixture tree and generation-time config.
     :param dict[str, str] produced_by: Toolchain identifiers for the manifest.
     :param str | None notes: Optional replacement for the fixture's default note.
-    :return Path: The produced fixture directory.
+    :return Path: The produced fixture archive.
     :raises RuntimeError: The computed verdicts contradict the declared ones.
     """
-    root = out_dir / FIXTURE_NAME
-    if root.exists():
-        shutil.rmtree(root)
+    root = scratch / FIXTURE_NAME
     paths = FixturePaths(
         root=root,
         ledger_dir=root / "ledger",
@@ -422,8 +426,10 @@ def generate(
         produced_by=produced_by,
         notes=FIXTURE_NOTES if notes is None else notes,
     )
-    logger.info("wrote %s (%s)", root, expect or "no read-path modes")
-    return root
+    archive = out_dir / f"{FIXTURE_NAME}.zip"
+    pack_fixture(root, archive)
+    logger.info("wrote %s (%s)", archive, expect or "no read-path modes")
+    return archive
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -443,7 +449,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out",
         type=Path,
         default=Path(__file__).resolve().parent / "ledgers",
-        help="directory for the generated fixture",
+        help="directory that receives the fixture archive",
     )
     parser.add_argument(
         "--notes",
@@ -460,13 +466,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main() -> int:
     """Generate the golden ledger fixture.
 
-    :param list[str] | None argv: Arguments after the program name.
     :return int: ``0`` on success, ``1`` on a generation failure, ``2`` on bad input.
     """
-    args = parse_args(argv)
+    args = parse_args(None)
     logging.basicConfig(
         level=max(logging.WARNING - 10 * args.verbose, logging.DEBUG),
         stream=sys.stderr,
@@ -482,11 +487,11 @@ def main(argv: list[str] | None = None) -> int:
         source_root = Path(phasesweep.__file__).resolve().parent.parent
         produced_by = _produced_by(source_root)
         try:
-            generate(out_dir, scratch=sandbox, produced_by=produced_by, notes=args.notes)
+            archive = generate(out_dir, scratch=sandbox, produced_by=produced_by, notes=args.notes)
         except Exception as exc:
             print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
-    print(f"generated {FIXTURE_NAME} under {out_dir}")
+    print(f"generated {archive}")
     return 0
 
 

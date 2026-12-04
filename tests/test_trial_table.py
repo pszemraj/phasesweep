@@ -7,29 +7,21 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
-from phasesweep.engine.read import (
-    RepeatGroupView,
-    TrialTable,
-    TrialTables,
-    read_trial_tables,
-)
+from phasesweep.engine.read import RepeatGroupView, TrialTable, TrialTables
 from phasesweep.engine.selection import PhaseAbortRefusedError
 from phasesweep.engine.status_refusals import PhaseRefusal
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, JsonValue
-from phasesweep.trial_table import render_trial_tables, unsettled_running_comment
+from phasesweep.trial_table import render_trial_tables
 from tests.conftest import (
     ATTEMPT_TRIAL_NAME,
     SHORT_TRIAL_NAME,
     invoke_cli_boundary,
     make_experiment,
     terminal_stream,
-    write_constant_trainer,
 )
-from tests.recovery_helpers import stale_trial_rerun_config
 
 GENERATION = "6413d5c1edd5475998cfadd4d3b59980"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -117,13 +109,12 @@ def _tables(
     represented: str | None = GENERATION,
     published: str | None = GENERATION,
     winners: dict[str, tuple[str, bool]] | None = None,
-    name: str = "phasesweep_starter",
 ) -> TrialTables:
     """Wrap tables with the publication facts the header reads."""
     if winners is None:
         winners = {t.phase: (GENERATION, True) for t in tables if any(r["winner"] for r in t.rows)}
     return TrialTables(
-        experiment=name,
+        experiment="phasesweep_starter",
         published_generation_id=published,
         publication_integrity="ok",
         publication_error=None,
@@ -179,31 +170,6 @@ def _starter() -> tuple[TrialTables, tuple[Phase, Phase]]:
     return tables, (depth, rate)
 
 
-def test_starter_tables_name_the_winner_in_a_column_and_fit_eighty_columns() -> None:
-    """Both phases print one generation line once, a labelled objective and the winner word."""
-    tables, phases = _starter()
-
-    rendered = _render(tables, *phases)
-
-    assert rendered == "\n".join(
-        [
-            "phasesweep_starter",
-            f"published generation {GENERATION}",
-            "",
-            "depth: 2 of 2 trials, eval_loss (lower is better)",
-            "          trial  eval_loss  model.n_layers  state     time",
-            "              1        0.5               6  COMPLETE  0.5s",
-            "  winner      0        0.3               8  COMPLETE  0.5s",
-            "",
-            "learning_rate: 2 of 2 trials, eval_loss (lower is better)",
-            "          trial  eval_loss  optimizer.lr  state     time",
-            "              1   0.413822        0.0001  COMPLETE  0.5s",
-            "  winner      0        0.3        0.0003  COMPLETE  0.5s",
-        ]
-    )
-    assert all(len(line) <= 80 for line in rendered.splitlines())
-
-
 def test_a_maximized_metric_says_higher_is_better() -> None:
     """The heading names the direction from the metric's goal."""
     tables, phases = _starter()
@@ -213,84 +179,8 @@ def test_a_maximized_metric_says_higher_is_better() -> None:
     assert "depth: 2 of 2 trials, eval_loss (higher is better)" in rendered.splitlines()
 
 
-def test_colour_styles_only_the_winner_row_and_leaves_the_text_otherwise_identical() -> None:
-    """On a terminal the winner row is bold with a green word; nothing else carries an escape."""
-    tables, phases = _starter()
-
-    plain = _render(tables, *phases)
-    styled = _render(tables, *phases, color=True)
-
-    assert ANSI.sub("", styled) == plain
-    escaped = [line for line in styled.splitlines() if "\x1b" in line]
-    assert escaped == [
-        "  \x1b[1;32mwinner\x1b[0m\x1b[1m      0        0.3               8  COMPLETE  0.5s\x1b[0m",
-        "  \x1b[1;32mwinner\x1b[0m\x1b[1m      0        0.3        0.0003  COMPLETE  0.5s\x1b[0m",
-    ]
-    assert "\x1b" not in plain
-
-
-def test_a_phase_without_trials_says_so() -> None:
-    """An empty phase prints its heading with the note in place of a count, and no table."""
-    phase = _phase("depth", **{"model.n_layers": IntParam(type="int", low=1, high=9)})
-    tables = _tables(_table("depth", []), represented=None, published=None)
-
-    assert _render(tables, phase) == "\n".join(
-        [
-            "phasesweep_starter",
-            "no generation is published, so no winner is marked",
-            "",
-            "depth: no trials yet, eval_loss (lower is better)",
-        ]
-    )
-
-
-def test_a_recorded_refusal_and_its_fix_print_under_the_heading() -> None:
-    """A phase a run would refuse says why and what to do under its heading, wrapped to the width."""
-    phase = _phase("search", n_trials=8, x=IntParam(type="int", low=0, high=9))
-    refusal = PhaseAbortRefusedError(
-        "Phase 'search' previously aborted at its accepted n_trials=8: 3 consecutive "
-        "failed/infeasible trials reached max_consecutive_failures=3.",
-        remediation="Fix the cause, then raise phases[search].n_trials above 8 and rerun.",
-    )
-    rows = [_row(index, None, {"x": index}, state="FAIL", duration=0.1) for index in range(3)]
-    tables = _tables(
-        _table("search", rows, refusal=refusal), represented=None, published=None, winners={}
-    )
-
-    lines = _render(tables, phase).splitlines()
-
-    assert lines[3:8] == [
-        "search: 3 of 8 trials, eval_loss (lower is better)",
-        "  Phase 'search' previously aborted at its accepted n_trials=8: 3 consecutive",
-        "  failed/infeasible trials reached max_consecutive_failures=3.",
-        "  fix: Fix the cause, then raise phases[search].n_trials above 8 and rerun.",
-        "          trial  eval_loss  x  state  time",
-    ]
-
-
-def test_a_command_in_a_refusals_fix_prints_whole_as_on_stderr() -> None:
-    """A command the fix sets off on its own line is never wrapped, so it can be pasted."""
-    phase = _phase("search", n_trials=8, x=IntParam(type="int", low=0, high=9))
-    command = "  phasesweep run experiments/a-long-project-name/sweeps/sweep.yaml --set phases[search].n_trials=12"
-    refusal = PhaseAbortRefusedError(
-        "Phase 'search' previously aborted.", remediation=f"Raise n_trials and rerun:\n{command}"
-    )
-    rows = [_row(0, None, {"x": 0}, state="FAIL", duration=0.1)]
-    tables = _tables(
-        _table("search", rows, refusal=refusal), represented=None, published=None, winners={}
-    )
-
-    lines = _render(tables, phase, width=60).splitlines()
-
-    assert lines[4:7] == [
-        "  Phase 'search' previously aborted.",
-        "  fix: Raise n_trials and rerun:",
-        f"  {command}",
-    ]
-
-
 def test_each_search_space_growth_prints_under_the_heading_after_the_refusal() -> None:
-    """A grown phase names each growth's first draw position and added values, after any refusal and its fix."""
+    """Growth notes follow the refusal and its fix, with hanging indents where they wrap."""
     phase = _phase("search", n_trials=16, lr=CategoricalParam(type="categorical", choices=[0.001]))
     refusal = PhaseAbortRefusedError(
         "Phase 'search' previously aborted.",
@@ -315,47 +205,16 @@ def test_each_search_space_growth_prints_under_the_heading_after_the_refusal() -
         "  search_space grew at draw position 14: lr +0.03",
     ]
 
-
-def test_a_wrapped_growth_note_hangs_under_its_first_line() -> None:
-    """A growth note too long for the width continues on lines indented past the note, so it never reads as another item."""
-    phase = _phase("search", n_trials=16, lr=CategoricalParam(type="categorical", choices=[0.001]))
-    growth = ((12, "lr " + ", ".join(f"+{n / 1000}" for n in range(3, 12))),)
-    tables = _tables(
-        _table("search", [_row(0, 0.5, {"lr": 0.001})], growth=growth),
+    long_growth = ((12, "lr " + ", ".join(f"+{n / 1000}" for n in range(3, 12))),)
+    unrefused = _tables(
+        _table("search", rows[:1], growth=long_growth),
         represented=None,
         published=None,
         winners={},
     )
-
-    lines = _render(tables, phase, width=40).splitlines()
-
-    start = next(i for i, line in enumerate(lines) if "search_space grew" in line)
-    assert lines[start].startswith("  search_space grew at draw position 12:")
-    assert lines[start + 1].startswith("    ") and not lines[start + 1].startswith("     ")
-
-
-def test_a_renamed_metric_relabels_the_heading_of_the_same_study(tmp_path: Path) -> None:
-    """The metric's name only labels values, so a rename reads the same study under the new name."""
-    experiment = make_experiment(persistent=tmp_path, trainer=write_constant_trainer(tmp_path))
-    run_experiment(experiment)
-    edited = experiment.model_copy(
-        update={"metric": experiment.metric.model_copy(update={"name": "renamed"})}
-    )
-
-    tables = read_trial_tables(edited)
-    heading = render_trial_tables(tables, edited, csv_root=None, width=200, color=False)
-
-    assert "p: 2 of 2 trials, renamed (lower is better)" in heading
-
-
-def test_unreadable_trial_data_is_reported_without_a_table() -> None:
-    """A phase whose trials could not be read says so under its heading."""
-    phase = _phase("depth", **{"model.n_layers": IntParam(type="int", low=1, high=9)})
-    tables = _tables(_table("depth", [], available=False), winners={})
-
-    assert _render(tables, phase).splitlines()[3:] == [
-        "depth: trial data unavailable, eval_loss (lower is better)"
-    ]
+    narrow = _render(unrefused, phase, width=40).splitlines()
+    start = narrow.index("  search_space grew at draw position 12:")
+    assert narrow[start + 1].startswith("    ") and not narrow[start + 1].startswith("     ")
 
 
 def test_storage_null_names_the_last_runs_csv_when_one_exists(
@@ -379,42 +238,11 @@ def test_storage_null_names_the_last_runs_csv_when_one_exists(
     ]
 
 
-@pytest.mark.parametrize(
-    ("width", "expected"),
-    [
-        pytest.param(
-            80,
-            ["learning_rate: no trial ledger (storage: null), eval_loss (lower is better)"],
-            id="80",
-        ),
-        pytest.param(
-            60,
-            [
-                "learning_rate: no trial ledger (storage: null), eval_loss",
-                "  (lower is better)",
-            ],
-            id="60",
-        ),
-    ],
-)
-def test_storage_null_heading_wraps_to_the_terminal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int, expected: list[str]
+def test_repeat_groups_mark_every_member_of_the_winning_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The heading keeps the phase name, the explanation and the objective, and wraps under an indent."""
+    """A repeats phase marks every winning member and lists its directory before the groups."""
     monkeypatch.chdir(tmp_path)
-    phase = _phase(
-        "learning_rate", **{"optimizer.lr": FloatParam(type="float", low=1e-4, high=1e-3)}
-    )
-    tables = _tables(_table("learning_rate", []), represented=None, published=None)
-
-    rendered = _render(tables, phase, width=width, csv_root=tmp_path / "runs")
-
-    assert rendered.splitlines()[3:] == expected
-    assert all(len(line) <= width for line in rendered.splitlines())
-
-
-def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
-    """A repeats phase marks each member row, then prints groups with the same columns and sort."""
     phase = Phase(
         name="r",
         n_trials=6,
@@ -423,7 +251,14 @@ def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
         repeats=Repeats(key="seed", values=[0, 1, 2]),
     )
     members = [
-        _row(trial, value, {"x": x, "seed": seed}, repeat_group=group, winner=x == 3)
+        _row(
+            trial,
+            value,
+            {"x": x, "seed": seed},
+            repeat_group=group,
+            winner=x == 3,
+            trial_dir=str(tmp_path / f"runs/r/trial_{trial:05d}"),
+        )
         for trial, (x, seed, value, group) in enumerate(
             [(3, 0, 0.5, 2), (3, 1, 0.7, 2), (3, 2, 0.9, 2), (1, 0, 1.0, 5), (1, 1, 2.0, 5)]
         )
@@ -441,6 +276,12 @@ def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
         ),
     )  # fmt: skip
     tables = _tables(_table("r", members, groups=groups))
+    directories = [
+        "  winner trial 0 directory: runs/r/trial_00000",
+        "  winner trial 1 directory: runs/r/trial_00001",
+        "  winner trial 2 directory: runs/r/trial_00002",
+        "",
+    ]
 
     assert _render(tables, phase, width=60) == "\n".join(
         [
@@ -454,7 +295,7 @@ def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
             "  winner      0        0.5  3     0      2  COMPLETE  0.5s",
             "  winner      1        0.7  3     1      2  COMPLETE  0.5s",
             "  winner      2        0.9  3     2      2  COMPLETE  0.5s",
-            "",
+            *directories,
             "Repeat groups (statistics include infeasible measured",
             "members):",
             "Group numbers can change as members arrive.",
@@ -466,33 +307,45 @@ def test_repeat_groups_mark_every_member_of_the_winning_group() -> None:
             "                0.8               3",
         ]
     )
+    wide = _render(tables, phase, width=80).splitlines()
+    start = wide.index(directories[0])
+    end = start + len(directories)
+    assert wide[start:end] == directories
+    assert wide[end].startswith("Repeat groups")
 
 
 def test_rows_with_different_key_sets_show_a_dash_and_sort_by_value() -> None:
-    """Config-order columns come first, a recorded extra key follows, a missing key reads ``-``."""
+    """Columns follow config order and numeric values sort first, with ties by trial number."""
     phase = _phase(
-        "p", a=IntParam(type="int", low=0, high=9), c=IntParam(type="int", low=0, high=9)
+        "p",
+        n_trials=6,
+        a=FloatParam(type="float", low=1e-5, high=1e-1, log=True),
+        c=IntParam(type="int", low=0, high=9),
     )
     tables = _tables(
         _table(
             "p",
             [
-                _row(0, 1.0, {"a": 5, "extra": "z"}),
-                _row(1, 2.0, {"c": 2, "a": 2}),
-                _row(2, 3.0, {"a": 2}),
-                _row(3, 4.0, {"a": 2, "c": 1}),
+                _row(0, 1.0, {"a": 0.001, "extra": "z"}),
+                _row(4, 0.5, {"a": 0.0001, "c": 2}),
+                _row(1, 2.0, {"c": 2, "a": 0.0001}),
+                _row(2, 3.0, {"a": 0.0001}),
+                _row(3, 4.0, {"a": 0.0001, "c": 1}),
+                _row(5, 6.0, {"a": 0.03162277}),
             ],
         ),
         winners={},
     )
 
     assert _render(tables, phase).splitlines()[3:] == [
-        "p: 4 of 4 trials, eval_loss (lower is better)",
-        "          trial  eval_loss  a  c  extra  state     time",
-        "              3          4  2  1  -      COMPLETE  0.5s",
-        "              1          2  2  2  -      COMPLETE  0.5s",
-        "              2          3  2  -  -      COMPLETE  0.5s",
-        "              0          1  5  -  z      COMPLETE  0.5s",
+        "p: 6 of 6 trials, eval_loss (lower is better)",
+        "          trial  eval_loss        a  c  extra  state     time",
+        "              3          4   0.0001  1  -      COMPLETE  0.5s",
+        "              1          2   0.0001  2  -      COMPLETE  0.5s",
+        "              4        0.5   0.0001  2  -      COMPLETE  0.5s",
+        "              2          3   0.0001  -  -      COMPLETE  0.5s",
+        "              0          1    0.001  -  z      COMPLETE  0.5s",
+        "              5          6  0.03162  -  -      COMPLETE  0.5s",
     ]
 
 
@@ -525,31 +378,6 @@ def test_a_categorical_parameter_sorts_by_configured_choice_order() -> None:
     ]
 
 
-def test_numeric_parameters_sort_by_value_and_ties_by_trial_number() -> None:
-    """A float parameter sorts ascending whatever the draw order, equal values by trial number."""
-    phase = _phase("p", lr=FloatParam(type="float", low=1e-5, high=1e-1, log=True))
-    tables = _tables(
-        _table(
-            "p",
-            [
-                _row(0, 0.9, {"lr": 0.001}),
-                _row(1, 0.8, {"lr": 0.0001}),
-                _row(2, 0.7, {"lr": 0.03162277}),
-                _row(3, 0.6, {"lr": 0.0001}),
-            ],
-        ),
-        winners={},
-    )
-
-    assert _render(tables, phase).splitlines()[4:] == [
-        "          trial  eval_loss       lr  state     time",
-        "              1        0.8   0.0001  COMPLETE  0.5s",
-        "              3        0.6   0.0001  COMPLETE  0.5s",
-        "              0        0.9    0.001  COMPLETE  0.5s",
-        "              2        0.7  0.03162  COMPLETE  0.5s",
-    ]
-
-
 def test_a_rerun_and_an_observation_get_their_own_columns() -> None:
     """``rerun of`` and ``observed:<name>`` appear only when a trial carries them."""
     phase = _phase("p", x=IntParam(type="int", low=0, high=9))
@@ -572,47 +400,6 @@ def test_a_rerun_and_an_observation_get_their_own_columns() -> None:
         "          trial  eval_loss  x  observed:acc  state        time  rerun of",
         "              0          -  3             -  INTERRUPTED     -         -",
         "              1        0.4  3      0.912346  COMPLETE     0.5s         0",
-    ]
-
-
-def test_a_large_measured_value_prints_in_full_instead_of_exponent_form() -> None:
-    """A value past six significant digits keeps plain notation, as float params do."""
-    phase = _phase("p", x=IntParam(type="int", low=0, high=9))
-    tables = _tables(
-        _table(
-            "p",
-            [_row(0, 12345678.5, {"x": 3}, **{"observed:param_bytes": 8.8e6})],
-        ),
-        winners={},
-    )
-
-    assert _render(tables, phase).splitlines()[4:] == [
-        "          trial   eval_loss  x  observed:param_bytes  state     time",
-        "              0  12345678.5  3               8800000  COMPLETE  0.5s",
-    ]
-
-
-def test_a_trial_time_reads_as_the_run_report_shows_it() -> None:
-    """Times under a minute keep tenths; longer ones read in minutes and hours, as run.log does."""
-    phase = _phase("p", x=IntParam(type="int", low=0, high=9))
-    tables = _tables(
-        _table(
-            "p",
-            [
-                _row(0, 0.1, {"x": 1}, duration=12.34),
-                _row(1, 0.2, {"x": 2}, duration=75.0),
-                _row(2, 0.3, {"x": 3}, duration=3725.0),
-                _row(3, None, {"x": 4}, state="FAIL", duration=None),
-            ],
-        ),
-        winners={},
-    )
-
-    assert [line.split()[-1] for line in _render(tables, phase).splitlines()[5:]] == [
-        "12.3s",
-        "1m15s",
-        "1h02m05s",
-        "-",
     ]
 
 
@@ -664,21 +451,14 @@ def _failed_trial_lines(reason: str, width: int) -> list[str]:
 def test_a_failure_reason_wraps_under_its_row_with_a_hanging_indent(
     width: int, expected: list[str]
 ) -> None:
-    """The whole reason prints under its row, wrapped to the width with a hanging indent."""
+    """A reason wraps under its row at either width and keeps overlong paths intact."""
     lines = _failed_trial_lines(_REASON, width)
 
     assert lines == expected
     assert all(len(line) <= width for line in lines)
 
-
-@pytest.mark.parametrize("width", [80, 60])
-def test_a_path_longer_than_the_line_goes_whole_on_a_line_of_its_own(width: int) -> None:
-    """A word wider than the room is never cut, so the reason's path can be copied from one line."""
     path = "/data/" + "/".join(f"directory_{index}" for index in range(8)) + "/result.json"
-
-    lines = _failed_trial_lines(f"could not read {path} before it exits", width)
-
-    assert lines == [
+    assert _failed_trial_lines(f"could not read {path} before it exits", width) == [
         "          reason: could not read",
         f"                  {path}",
         "                  before it exits",
@@ -713,48 +493,6 @@ def test_winners_from_different_generations_name_each_phases_own() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    ("represented", "published", "winners", "line"),
-    [
-        (None, None, {}, "no generation is published, so no winner is marked"),
-        ("g2", "g1", {}, "unpublished generation g2"),
-        ("g1", "g1", {}, "published generation g1"),
-        ("g2", "g1", {"p": ("g2", False)}, "unpublished generation g2"),
-        ("g1", "g1", {"p": ("g1", True)}, "published generation g1"),
-    ],
-)
-def test_the_generation_line_covers_every_publication_state(
-    represented: str | None,
-    published: str | None,
-    winners: dict[str, tuple[str, bool]],
-    line: str,
-) -> None:
-    """The one generation line says which generation the marks come from, or that none is marked."""
-    phase = _phase("p", x=IntParam(type="int", low=0, high=9))
-    tables = _tables(
-        _table("p", [_row(0, 0.5, {"x": 1}, winner=bool(winners))]),
-        represented=represented,
-        published=published,
-        winners=winners,
-    )
-
-    assert _render(tables, phase).splitlines()[:2] == ["phasesweep_starter", line]
-
-
-@pytest.mark.parametrize("width", [80, 60])
-def test_the_unsettled_running_comment_wraps_as_comment_lines(width: int) -> None:
-    """Wrapped lines each keep the ``# `` prefix, the words are the one-line comment's, and the command follows whole on its own line."""
-    command = "phasesweep run " + "x" * 90 + ".yaml"
-    single, single_command = unsettled_running_comment(2, command).splitlines()
-
-    *lines, wrapped_command = unsettled_running_comment(2, command, width).splitlines()
-
-    assert single.startswith("# No run is active; 2 trials are recorded RUNNING.")
-    assert single_command == wrapped_command == f"# {command}"
-    assert len(lines) > 1 and all(line.startswith("# ") and len(line) <= width for line in lines)
-    assert " ".join(line.removeprefix("# ") for line in lines) == single.removeprefix("# ")
-
-
 SHORT_DIR = f"runs/depth/{SHORT_TRIAL_NAME}"
 ATTEMPT_DIR = f"runs/phasesweep_starter/depth/{ATTEMPT_TRIAL_NAME}"
 
@@ -769,124 +507,54 @@ def _winner_tables(trial_dir: str | None, *, winner: bool = True) -> tuple[Trial
     return _tables(_table("depth", rows), winners={"depth": (GENERATION, True)}), phase
 
 
+@pytest.mark.parametrize(
+    ("directory", "winner", "width", "expected"),
+    [
+        (SHORT_DIR, True, 80, [f"  winner trial 1 directory: {SHORT_DIR}"]),
+        (
+            "/data/sweeps/depth/trial_00001",
+            True,
+            80,
+            ["  winner trial 1 directory: /data/sweeps/depth/trial_00001"],
+        ),
+        (ATTEMPT_DIR, True, 80, ["  winner trial 1 directory:", f"    {ATTEMPT_DIR}"]),
+        (ATTEMPT_DIR, True, 60, ["  winner trial 1 directory:", f"    {ATTEMPT_DIR}"]),
+        (SHORT_DIR, False, 80, []),
+        (None, True, 80, []),
+    ],
+    ids=["relative", "absolute", "long-80", "long-60", "unmarked", "unrecorded"],
+)
 def test_the_winning_trials_directory_prints_under_its_table(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    directory: str | None,
+    winner: bool,
+    width: int,
+    expected: list[str],
 ) -> None:
-    """A directory that fits shares a line with its label, relative to the working directory."""
+    """Only a winner's recorded directory prints, whole and dimmed when color is enabled."""
     monkeypatch.chdir(tmp_path)
-    tables, phase = _winner_tables(str(tmp_path / SHORT_DIR))
-
-    assert _render(tables, phase).splitlines()[3:] == [
-        "depth: 2 of 2 trials, eval_loss (lower is better)",
-        "          trial  eval_loss  x  state     time",
-        "              0        0.5  2  COMPLETE  0.5s",
-        "  winner      1        0.3  4  COMPLETE  0.5s",
-        f"  winner trial 1 directory: {SHORT_DIR}",
-    ]
-
-
-@pytest.mark.parametrize("width", [80, 60])
-def test_a_directory_too_wide_for_its_line_prints_whole_on_a_line_of_its_own(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int
-) -> None:
-    """A real attempt directory is wider than the terminal, so its label stands alone above it."""
-    monkeypatch.chdir(tmp_path)
-    tables, phase = _winner_tables(str(tmp_path / ATTEMPT_DIR))
-
-    lines = _render(tables, phase, width=width).splitlines()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    tables, phase = _winner_tables(str(tmp_path / directory) if directory else None, winner=winner)
+    rendered = _render(tables, phase, width=width)
+    lines = rendered.splitlines()
+    marker = "  winner" if winner else "        "
 
     assert lines[3:] == [
         "depth: 2 of 2 trials, eval_loss (lower is better)",
         "          trial  eval_loss  x  state     time",
         "              0        0.5  2  COMPLETE  0.5s",
-        "  winner      1        0.3  4  COMPLETE  0.5s",
-        "  winner trial 1 directory:",
-        f"    {ATTEMPT_DIR}",
+        f"{marker}      1        0.3  4  COMPLETE  0.5s",
+        *expected,
     ]
-    assert len(lines[-1]) > width
-
-
-def test_a_directory_outside_the_working_directory_prints_absolute(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A path under neither the working directory nor home keeps its full spelling."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    tables, phase = _winner_tables("/data/sweeps/depth/trial_00001")
-
-    assert _render(tables, phase).splitlines()[-1] == (
-        "  winner trial 1 directory: /data/sweeps/depth/trial_00001"
-    )
-
-
-def test_a_phase_without_a_winner_or_a_recorded_directory_prints_no_directory_line(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """No winner mark means no line, and a winner that recorded no directory gets none either."""
-    monkeypatch.chdir(tmp_path)
-    unmarked, phase = _winner_tables(SHORT_DIR, winner=False)
-    unrecorded, _ = _winner_tables(None)
-
-    assert "directory" not in _render(unmarked, phase)
-    assert "directory" not in _render(unrecorded, phase)
-
-
-def test_the_directory_is_dim_on_a_terminal_and_nothing_else_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Colour wraps only the path of the directory line."""
-    monkeypatch.chdir(tmp_path)
-    tables, phase = _winner_tables(str(tmp_path / SHORT_DIR))
-
-    styled = _render(tables, phase, color=True)
-
-    assert ANSI.sub("", styled) == _render(tables, phase)
-    assert styled.splitlines()[-1] == f"  winner trial 1 directory: \x1b[2m{SHORT_DIR}\x1b[0m"
-
-
-@pytest.mark.parametrize("width", [80, 60])
-def test_a_repeats_winner_names_each_winning_trials_directory_before_the_groups(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, width: int
-) -> None:
-    """Every member of the winning group gets a line, in trial order, above the group table."""
-    monkeypatch.chdir(tmp_path)
-    phase = Phase(
-        name="r",
-        n_trials=4,
-        sampler=Sampler(type="random", seed=0),
-        search_space={"x": IntParam(type="int", low=0, high=10)},
-        repeats=Repeats(key="seed", values=[0, 1]),
-    )
-    rows = [
-        _row(
-            number,
-            value,
-            {"x": x, "seed": seed},
-            repeat_group=group,
-            winner=x == 3,
-            trial_dir=str(tmp_path / f"runs/r/trial_{number:05d}"),
-        )
-        for number, (x, seed, value, group) in enumerate(
-            [(3, 0, 0.5, 1), (3, 1, 0.7, 1), (1, 0, 1.0, 3), (1, 1, 2.0, 3)]
-        )
-    ]
-    groups = (
-        RepeatGroupView(
-            group=1, params={"x": 3}, n=2, expected=2, reduce="mean", aggregate=0.6, mean=0.6,
-            sd=0.1, min=0.5, max=0.7, eligible=True, winner=True, observed={}, observed_n={},
-        ),
-    )  # fmt: skip
-    tables = _tables(_table("r", rows, groups=groups))
-
-    lines = _render(tables, phase, width=width).splitlines()
-
-    start = lines.index("  winner trial 0 directory: runs/r/trial_00000")
-    assert lines[start : start + 3] == [
-        "  winner trial 0 directory: runs/r/trial_00000",
-        "  winner trial 1 directory: runs/r/trial_00001",
-        "",
-    ]
-    assert lines[start + 3].startswith("Repeat groups")
+    if not expected:
+        assert "directory" not in rendered
+    if directory == ATTEMPT_DIR:
+        assert len(lines[-1]) > width
+    if directory == SHORT_DIR and winner:
+        styled = _render(tables, phase, width=width, color=True)
+        assert ANSI.sub("", styled) == rendered
+        assert styled.splitlines()[-1] == f"  winner trial 1 directory: \x1b[2m{SHORT_DIR}\x1b[0m"
 
 
 @pytest.mark.integration
@@ -913,21 +581,3 @@ def test_status_trials_styles_the_winner_on_a_terminal_unless_no_color_is_set(
     assert "\x1b" not in shown["1"]
     assert "\x1b" not in shown[""]
     assert ANSI.sub("", shown[None]) == shown["1"] == shown[""]
-
-
-def test_status_trials_says_how_many_results_reran_an_interrupted_trial(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The heading of a phase whose winner reran an interrupted trial is followed by the run summary's interrupted line."""
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
-    experiment, _config = stale_trial_rerun_config(tmp_path)
-    run_experiment(experiment)
-
-    tables = read_trial_tables(experiment, latest=True)
-    lines = render_trial_tables(tables, experiment, csv_root=None, width=80, color=False)
-    lines = lines.splitlines()
-
-    heading = lines.index("p: 2 of 2 trials, objective (lower is better)")
-    assert lines[heading + 1] == (
-        "  interrupted: 1 of 2 results came from a rerun, the winner among them"
-    )

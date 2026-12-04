@@ -19,21 +19,13 @@ import phasesweep.mcp.recovery as mcp_recovery
 import phasesweep.mcp.runs as mcp_runs
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
-from phasesweep.engine.artifact_roots import (
-    _write_artifact_root_binding,
-)
 from phasesweep.engine.attempts import (
-    _AttemptRecord,
     _preflight_active_attempts,
     _PreflightCleanupReport,
     _register_active_attempt,
     _register_tracking_operation,
     _tracking_cleanup_receipts,
 )
-from phasesweep.engine.cleanup import _recover_study_trials
-from phasesweep.engine.errors import TrackingSyncRefusedError
-from phasesweep.engine.guards import _preflight_existing_studies
-from phasesweep.engine.ledger import claim_ledger, validate_ledger
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _attempt_dir,
@@ -45,7 +37,6 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
-    CLEANUP_CONFIRMED_ATTR,
     CLEANUP_RECOVERED_TRIALS_ATTR,
 )
 from phasesweep.evidence.models import JsonExtractor
@@ -64,18 +55,12 @@ from phasesweep.mcp.snapshots import capture_result_snapshot, finalize_result_sn
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.files import private_atomic_write_text
 from phasesweep.runtime.process import write_attempt_lifecycle
-from phasesweep.runtime.reaper import (
-    StaleProcessIdentity,
-    read_boot_id,
-)
-from phasesweep.tracking.publication import sync_tracking
 from phasesweep.tracking.session import tracking_root
 from tests.conftest import (
     make_experiment,
     mark_current_format,
     new_phase_study,
     phase_study,
-    reaped_pid,
     study_name,
     write_constant_trainer,
     write_experiment_config,
@@ -99,11 +84,9 @@ from tests.mcp_helpers import (
 )
 from tests.recovery_helpers import (
     CliOutcome,
-    make_stale_trial_dirs,
     recover_run_cli,
     stamp_artifact_root,
     write_launched_stale_trial,
-    write_trial_identity,
 )
 
 
@@ -168,23 +151,6 @@ def test_recover_run_keeps_trials_csv_in_the_addressed_study(tmp_path: Path) -> 
 
     mcp_recovery.recover_run(registry.state_dir, run_id, confirm=True, emit=lambda _: None)
     assert path.read_bytes() == before
-
-
-def _interrupt_first_cleanup_clear() -> Callable[[RunStore, RunHandle], None]:
-    """Return a cleanup-marker clear that fails once, then delegates normally."""
-    real_clear = RunStore.clear_cleanup_uncertain
-    clear_calls = 0
-
-    def interrupt_first_clear(candidate_store: RunStore, candidate: RunHandle) -> None:
-        nonlocal clear_calls
-        clear_calls += 1
-        if clear_calls == 1:
-            # The marker's removal is filesystem work, so an interruption there
-            # is an OSError recovery reports; a defect would propagate instead.
-            raise OSError("interrupted before clearing cleanup marker")
-        real_clear(candidate_store, candidate)
-
-    return interrupt_first_clear
 
 
 def _load_first_phase_study(config: Path) -> optuna.Study:
@@ -275,40 +241,13 @@ def _stage_stale_running_recovery_scaffold(
     return app, store, handle, attempt_id, recover
 
 
-def _stage_terminal_uncertain_run(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    run_id: str,
-    mark_uncertain: bool,
-) -> tuple[RunStore, RunHandle, int, Path, Path, Callable[[], CliOutcome]]:
-    """Stage a run whose only cleanup evidence is one of its own
-    cleanup-uncertain terminal trials (generation id == run id, matching the
-    detached-runner contract). Returns ``(store, handle, trial_number,
-    config, state_dir, recover)``."""
-    config = write_srv_config(tmp_path)
-    trial_number = write_launched_stale_trial(config, generation_id=run_id, terminal=True)
-    _app, registry, store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    )
-    reg = registry.get("srv")
-    handle = stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=mark_uncertain)
-    write_unsafe_cleanup_status(store, run_id)
-
-    def fake_cleanup(*args: object, **kwargs: object) -> bool:
-        return True
-
-    monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", fake_cleanup)
-    monkeypatch.setattr("phasesweep.engine.attempts.cleanup_stale_trial_process", fake_cleanup)
-    recover = partial(recover_run_cli, registry.state_dir, run_id, confirm=True)
-    return store, handle, trial_number, config, registry.state_dir, recover
-
-
-@pytest.mark.parametrize("interrupted_recovery", [False, True])
+@pytest.mark.parametrize(
+    "interrupted_recovery", [False, True, None], ids=["free-lease", "interrupted", "no-lease"]
+)
 def test_operator_recovery_clears_abandoned_transactional_preparation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted_recovery: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted_recovery: bool | None
 ) -> None:
-    """A free launch lease makes a persisted launch recoverable without losing its log."""
+    """Only a free recorded launch lease proves a pending launch can be cleared."""
     config, app, registry, store = side_effect_app(tmp_path)
     reg = registry.get("srv")
     run_id = "srv-abandoned-preparation"
@@ -317,32 +256,54 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
         launch_state="launching",
-        allow_cancel=True,
+        allow_cancel=interrupted_recovery is not None,
     )
-    preparation = store.prepare_launch(pending, config.read_bytes())
-    with pytest.raises(RunLaunchUnsettledError, match="its runner identity"):
-        app.cancel(run_id)
     log_path = store.log_path(run_id)
     recovered_log = log_path.with_suffix(".log.recovered")
     log_bytes = b"runner failed before persisting its process identity\n"
-    log_path.write_bytes(log_bytes)
-    # The runner starts its heartbeat before it persists its process identity.
-    heartbeat_path = write_runner_heartbeat(store, run_id)
-    artifacts = (
-        registry.state_dir / "runs" / f"{run_id}.json",
-        store.config_snapshot_path(run_id),
-        store.launch_lease_path(run_id),
-        store._logs_dir / f"{run_id}.transition.lock",
-        heartbeat_path,
-        log_path,
-    )
+    artifacts = [registry.state_dir / "runs" / f"{run_id}.json", store.config_snapshot_path(run_id)]
+    if interrupted_recovery is None:
+        preparation = None
+        store.create(pending)
+        store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+    else:
+        preparation = store.prepare_launch(pending, config.read_bytes())
+        with pytest.raises(RunLaunchUnsettledError, match="its runner identity"):
+            app.cancel(run_id)
+        log_path.write_bytes(log_bytes)
+        # The runner starts its heartbeat before it persists its process identity.
+        artifacts.extend(
+            [
+                store.launch_lease_path(run_id),
+                store._logs_dir / f"{run_id}.transition.lock",
+                write_runner_heartbeat(store, run_id),
+                log_path,
+            ]
+        )
     original = {path: path.read_bytes() for path in artifacts}
 
-    held = recover_run_cli(registry.state_dir, run_id, confirm=True)
+    cleanup = Mock(side_effect=AssertionError("an unresolved launch cannot identify a process"))
+    with monkeypatch.context() as patch:
+        patch.setattr(mcp_recovery, "kill_stale_group", cleanup)
+        held = recover_run_cli(registry.state_dir, run_id, confirm=True)
+    cleanup.assert_not_called()
 
     assert held.exit_code != 0
     assert "launch outcome is unresolved" in held.output
+    assert "stays reserved" in held.output
+    assert "look for its runner on the host" in held.output
+    assert "fix: retry once the reported blocker clears." in held.output
+    assert "start a new run" not in held.output
+    assert not store.cleanup_recovery_path(run_id).exists()
+    assert not store.status_path(run_id).exists()
+    observation = store.observe(pending)
+    assert observation.state == "running"
+    assert observation.recovery_required
+    with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
+        app.launch("srv")
     assert {path: path.read_bytes() for path in artifacts} == original
+    if preparation is None:
+        return
 
     preparation.close()
 
@@ -379,60 +340,6 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
     assert all(not path.exists() for path in artifacts)
     assert recovered_log.read_bytes() == log_bytes
     assert store.launch_inventory() == ([], set())
-
-
-@pytest.mark.parametrize(
-    "terminal_evidence",
-    ["status", "cleanup_uncertain", "cleanup_recovery"],
-)
-def test_operator_recovery_refuses_leased_preparation_with_terminal_evidence(
-    tmp_path: Path,
-    terminal_evidence: str,
-) -> None:
-    """Terminal evidence prevents a launch lease from proving a pre-spawn orphan."""
-    config, app, registry, store = side_effect_app(tmp_path)
-    del app
-    reg = registry.get("srv")
-    run_id = f"srv-leased-{terminal_evidence.replace('_', '-')}"
-    pending = make_run_handle(
-        run_id=run_id,
-        experiment_id=reg.id,
-        config_sha256=reg.config_sha256,
-        launch_state="launching",
-    )
-    preparation = store.prepare_launch(pending, config.read_bytes())
-    preparation.close()
-    evidence_path = {
-        "status": store.status_path(run_id),
-        "cleanup_uncertain": store.cleanup_uncertain_path(run_id),
-        "cleanup_recovery": store.cleanup_recovery_path(run_id),
-    }[terminal_evidence]
-    evidence_path.write_text(json.dumps({"run_id": run_id}) + "\n")
-    artifacts = (
-        registry.state_dir / "runs" / f"{run_id}.json",
-        store.config_snapshot_path(run_id),
-        store.launch_lease_path(run_id),
-        evidence_path,
-    )
-    original = {path: path.read_bytes() for path in artifacts}
-
-    result = recover_run_cli(registry.state_dir, run_id, confirm=True)
-
-    assert result.exit_code != 0
-    assert "launch outcome is unresolved" in result.output
-    assert {path: path.read_bytes() for path in artifacts} == original
-
-
-def test_terminal_cleanup_uncertainty_blocks_relaunch(tmp_path: Path) -> None:
-    config, app, registry, store = side_effect_app(tmp_path)
-    reg = registry.get("srv")
-    run_id = "srv-terminal-uncertain"
-    handle = stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=False)
-    write_unsafe_cleanup_status(store, run_id)
-
-    assert store.observe(handle).state == "running"
-    with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
-        app.launch("srv")
 
 
 def test_operator_recovery_clears_no_status_cleanup_uncertainty(
@@ -488,106 +395,6 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
     launched = app.launch("srv")
     assert launched["state"] == "running"
     assert captured["cmd"]
-
-
-def test_recovery_preserves_status_written_after_initial_read(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config, _app, registry, store = side_effect_app(tmp_path)
-    reg = registry.get("srv")
-    run_id = "srv-status-during-recovery"
-    handle = stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=True)
-    experiment = load_experiment(config)
-    assert isinstance(experiment, Experiment)
-    snapshot = capture_result_snapshot(experiment, generation_id=run_id)
-
-    def runner_finishes_during_cleanup(*_args: object, **_kwargs: object) -> None:
-        write_run_status(
-            store,
-            run_id,
-            returncode=0,
-            error_class=None,
-            cleanup_confirmed=True,
-            result_snapshot_state="complete",
-            result_snapshot=snapshot,
-        )
-
-    monkeypatch.setattr(mcp_recovery, "_require_dead_runner", runner_finishes_during_cleanup)
-    result = recover_run_cli(registry.state_dir, run_id, confirm=True)
-    assert result.exit_code == 0, result.output
-    terminal = store.recorded_terminal_status(handle)
-    assert terminal is not None
-    assert terminal["returncode"] == 0
-    assert terminal["result_snapshot_state"] == "complete"
-
-
-def test_operator_recovery_refuses_unknown_boot_process_cleanup(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A spawned handle always records its own boot id; only the current lookup can fail.
-
-    A recovery-time boot id read failure still must not signal, since it
-    cannot rule out PID reuse after a reboot.
-    """
-    current_boot = read_boot_id()
-    if current_boot is None:
-        pytest.skip("boot id unavailable on this platform")
-    config, _app, registry, store = side_effect_app(tmp_path)
-    reg = registry.get("srv")
-    run_id = "srv-recovery-unknown-boot"
-    stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=True)
-    monkeypatch.setattr(mcp_runs, "read_boot_id", lambda: None)
-    monkeypatch.setattr(mcp_recovery, "read_boot_id", lambda: None, raising=False)
-    signal_group = Mock(return_value=True)
-    monkeypatch.setattr(mcp_recovery, "kill_stale_group", signal_group)
-
-    for confirmed in (False, True):
-        result = recover_run_cli(registry.state_dir, run_id, confirm=confirmed)
-        assert result.exit_code != 0
-        assert "boot id" in result.output.lower()
-
-    signal_group.assert_not_called()
-    assert store.cleanup_uncertain_path(run_id).is_file()
-
-
-def test_operator_recovery_skips_liveness_and_signalling_for_earlier_boot(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A PID recycled after a reboot must not fake runner liveness or absorb
-    the recovery group signal: a recorded boot id from an earlier boot proves
-    the runner and its descendants are gone.
-
-    The handle deliberately records this test process's own live PID and start
-    time — the strongest possible "looks live" collision — under a foreign
-    boot id.
-    """
-    config, app, registry, store = side_effect_app(tmp_path)
-    reg = registry.get("srv")
-    run_id = "srv-earlier-boot"
-    handle = make_run_handle(
-        run_id=run_id,
-        experiment_id=reg.id,
-        config_sha256=reg.config_sha256,
-        boot_id="00000000-0000-0000-0000-000000000000",
-    )
-    store.create(handle)
-    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
-    store.mark_cleanup_uncertain(handle)
-
-    signal_group = Mock(return_value=True)
-    monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", signal_group)
-
-    dry = recover_run_cli(registry.state_dir, run_id)
-    assert dry.exit_code == 0, dry.output
-    assert "still appears live" not in dry.output
-
-    confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)
-    assert confirmed.exit_code == 0, confirmed.output
-    assert "Cleared cleanup uncertainty" in confirmed.output
-    signal_group.assert_not_called()
-    assert not store.cleanup_uncertain_path(run_id).exists()
 
 
 def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
@@ -669,177 +476,6 @@ def test_operator_recovery_refuses_engine_lock_contention_before_signalling(
     assert store.cleanup_uncertain_path(run_id).is_file()
     assert not store.cleanup_recovery_path(run_id).exists()
     assert not store.status_path(run_id).exists()
-
-
-def test_operator_recovery_finalizes_orphaned_pending_snapshot(tmp_path: Path) -> None:
-    config, app, registry, store = side_effect_app(tmp_path)
-    reg = registry.get("srv")
-    run_id = "srv-pending-finalization"
-    handle = stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=False)
-    write_run_status(
-        store,
-        run_id,
-        returncode=0,
-        error_class=None,
-        cleanup_confirmed=True,
-        result_snapshot_state="pending",
-    )
-
-    observation = store.observe(handle)
-    assert observation.state == "running"
-    assert observation.recovery_required
-    status = app.status(run_id=run_id)
-    winners = app.winners(run_id=run_id)
-    awaited = asyncio.run(app.await_run(run_id))
-
-    for payload in (status, awaited):
-        assert payload["result_source"] == "terminal_snapshot_unavailable"
-        assert payload["publication_integrity"] == "unknown"
-        assert payload["represented_generation_id"] is None
-        assert payload["run"]["state"] == "running"
-        assert payload["run"]["recovery_required"] is True
-        assert payload["run"]["failure"]["code"] == "result_snapshot_unavailable"
-    assert winners["result_source"] == "terminal_snapshot_unavailable"
-    assert winners["publication_integrity"] == "unknown"
-    assert winners["winner_count"] == 0
-    assert awaited["reason"] == "recovery_required"
-    preflight = recover_run_cli(registry.state_dir, run_id)
-    assert preflight.exit_code == 0, preflight.output
-    assert "historical terminal snapshot is unavailable" in preflight.output
-
-    confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)
-
-    assert confirmed.exit_code == 0, confirmed.output
-    terminal = json.loads(store.status_path(run_id).read_text())
-    assert terminal["result_snapshot_state"] == "failed"
-    assert terminal["result_snapshot_error"] == "InterruptedFinalization"
-    # The engine exit status stays authoritative: an unavailable frozen
-    # snapshot degrades result reads (below), never the run outcome itself.
-    observation = store.observe(handle)
-    assert observation.state == "succeeded"
-    assert not observation.recovery_required
-    assert live_runs(store) == []
-    unavailable = app.status(run_id=run_id)
-    assert unavailable["result_source"] == "terminal_snapshot_unavailable"
-    assert unavailable["run"]["state"] == "succeeded"
-    assert unavailable["run"]["failure"]["code"] == "result_snapshot_unavailable"
-
-
-def test_operator_recovery_keeps_unresolved_launch_reserved(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config, app, registry, store = side_effect_app(tmp_path)
-    reg = registry.get("srv")
-    run_id = "srv-launch-failed"
-    handle = make_run_handle(
-        run_id=run_id,
-        experiment_id=reg.id,
-        config_sha256=reg.config_sha256,
-        launch_state="launching",
-    )
-    store.create(handle)
-    store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
-
-    def unexpected_cleanup(*args: object, **kwargs: object) -> bool:
-        raise AssertionError("pre-spawn launch failure must not run process cleanup")
-
-    monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", unexpected_cleanup)
-
-    result = recover_run_cli(registry.state_dir, run_id, confirm=True)
-
-    assert result.exit_code != 0
-    assert "launch outcome is unresolved" in result.output
-    assert "stays reserved" in result.output
-    assert "look for its runner on the host" in result.output
-    assert "fix: retry once the reported blocker clears." in result.output
-    assert "start a new run" not in result.output
-    assert not store.cleanup_recovery_path(run_id).exists()
-    assert not store.status_path(run_id).exists()
-    observation = store.observe(handle)
-    assert observation.state == "running"
-    assert observation.recovery_required
-    with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
-        app.launch("srv")
-
-
-def test_operator_recovery_reconciles_registry_attempt_when_storage_is_missing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A trial supervisor can outlive its runner in a separate process group.
-
-    With no loadable Optuna study, the experiment-level attempt registry is
-    the only remaining authority. Recovery must inspect it in dry-run mode,
-    refuse to clear the run while its process cleanup is uncertain, and only
-    finalize after the registered supervisor is confirmed gone.
-    """
-    config = write_srv_config(tmp_path)
-    experiment = load_experiment(config)
-    assert isinstance(experiment, Experiment)
-    app, registry, store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    )
-    reg = registry.get("srv")
-    run_id = "srv-registry-only-recovery"
-    handle = stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=False)
-
-    mark_current_format(experiment)
-    attempt_id = "registry-only-attempt"
-    trial_dir, attempt_dir = make_stale_trial_dirs(experiment, "p", 0, attempt_id)
-    write_attempt_lifecycle(attempt_dir, attempt_id=attempt_id, state="allocated")
-    write_trial_identity(
-        attempt_dir,
-        attempt_id=attempt_id,
-        pid=reaped_pid(),
-        starttime=222,
-    )
-    _register_active_attempt(
-        experiment,
-        attempt_id=attempt_id,
-        phase_name="removed-phase",
-        study_name="srv::removed-phase",
-        trial_number=0,
-        trial_dir=trial_dir,
-        attempt_dir=attempt_dir,
-        generation_id=run_id,
-    )
-    entry_path = _attempts_dir(experiment) / f"{attempt_id}.json"
-
-    runner_cleanup = Mock(return_value=True)
-    trial_cleanup = Mock(return_value=False)
-    monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", runner_cleanup)
-    monkeypatch.setattr("phasesweep.engine.attempts.cleanup_stale_trial_process", trial_cleanup)
-
-    dry = recover_run_cli(registry.state_dir, run_id)
-
-    assert dry.exit_code == 0, dry.output
-    assert "reconcile 1 registered attempt" in dry.output
-    runner_cleanup.assert_not_called()
-    trial_cleanup.assert_not_called()
-
-    refused = recover_run_cli(registry.state_dir, run_id, confirm=True)
-
-    assert refused.exit_code != 0
-    assert "process cleanup could not be confirmed" in refused.output
-    runner_cleanup.assert_called_once()
-    trial_cleanup.assert_called_once()
-    assert entry_path.is_file()
-    assert not store.status_path(run_id).exists()
-    assert not store.cleanup_recovery_path(run_id).exists()
-    assert store.observe(handle).state == "running"
-    with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
-        app.launch("srv")
-
-    trial_cleanup.return_value = True
-    confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)
-
-    assert confirmed.exit_code == 0, confirmed.output
-    assert "reconciled 1 registered attempt" in confirmed.output
-    recovery = json.loads(store.cleanup_recovery_path(run_id).read_text())
-    assert recovery["registered_attempts_reconciled"] == 1
-    assert not entry_path.exists()
-    assert store.observe(handle).state == "failed"
 
 
 class _TrackingRun(NamedTuple):
@@ -927,24 +563,6 @@ def _recovered_tracking_run(run: _TrackingRun) -> None:
     assert observation.state == "failed"
     assert not observation.recovery_required
     assert run.study.get_trials() == trials_before
-
-
-@pytest.mark.parametrize("consumer", ["nobody", "sync_preflight", "run_preflight"])
-def test_operator_recovery_accepts_a_resolved_tracking_operation_as_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, consumer: str
-) -> None:
-    """A tracking worker whose cleanup was uncertain stays the run's evidence after any pass."""
-    run = _stage_tracking_run(tmp_path, monkeypatch)
-    if consumer == "sync_preflight":
-        _preflight_active_attempts(
-            run.experiment, _PreflightCleanupReport(), confirm=True, tracking_only=True
-        )
-    elif consumer == "run_preflight":
-        _preflight_existing_studies(claim_ledger(validate_ledger(run.experiment)), after_run=True)
-    assert run.entry_path.exists() == (consumer == "nobody")
-    assert run.receipt_path(run.handle.run_id).is_file() == (consumer != "nobody")
-
-    _recovered_tracking_run(run)
 
 
 @pytest.mark.parametrize("failing_pass", ["sync_preflight", "recover_run"])
@@ -1089,226 +707,6 @@ def test_damaged_tracking_receipt_is_not_cleanup_evidence(
     assert run.store.observe(run.handle).recovery_required
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("scope", ["own_generation", "other_generation"])
-def test_sync_tracking_leaves_the_originating_runs_recovery_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str
-) -> None:
-    """The real sync retires a tracking entry only in its own generation, and recover-run clears the run either way."""
-    pytest.importorskip("mlflow")
-    from tests.tracking_helpers import remote_mlflow_example
-
-    config, _uploads = remote_mlflow_example(tmp_path, monkeypatch)
-    config["storage"] = "journal:///" + str(tmp_path / "study.journal")
-    config["phases"] = config["phases"][:1]
-    experiment = Experiment.model_validate(config)
-    run_id = "tracking-recovery-run"
-    run_experiment(experiment, generation_id=run_id)
-    config_path = tmp_path / "experiment.yaml"
-    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    _, registry, store = make_mcp_app(
-        write_srv_catalog(tmp_path, config_path, allow=ALLOW_SIDE_EFFECTS)
-    )
-    handle = stage_dead_run(
-        store, run_id, config_path, registry.get("srv").id, cleanup_uncertain=True
-    )
-    write_unsafe_cleanup_status(
-        store,
-        run_id,
-        result_snapshot_state="complete",
-        result_snapshot=capture_result_snapshot(experiment, generation_id=run_id),
-    )
-    operation_id = "a" * 32
-    directory = tracking_root(experiment) / run_id / "operations" / operation_id
-    directory.mkdir(parents=True)
-    write_attempt_lifecycle(directory, attempt_id=operation_id, state="allocated")
-    _register_tracking_operation(
-        experiment, operation_id=operation_id, generation_id=run_id, directory=directory
-    )
-    monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *a, **k: True)
-
-    if scope == "own_generation":
-        assert sync_tracking(experiment, run_id)["pending"] == 0
-    else:
-        with pytest.raises(
-            TrackingSyncRefusedError, match="No tracking deliveries exist"
-        ) as refused:
-            sync_tracking(experiment, "other-generation")
-        assert refused.value.remediation == (
-            "Check --generation 'other-generation' and pass the `--set` overrides the run used; "
-            "an MCP run's ID is its generation ID."
-        )
-
-    study = _load_first_phase_study(config_path)
-    _recovered_tracking_run(
-        _TrackingRun(experiment, registry.state_dir, store, handle, study, operation_id)
-    )
-
-
-@pytest.mark.parametrize(
-    (
-        "causally_reported",
-        "interrupt_recovery_write",
-        "anonymous_snapshot",
-        "changed_storage",
-    ),
-    [
-        (False, False, False, False),
-        (True, False, False, False),
-        (True, True, True, False),
-        (True, True, False, True),
-    ],
-)
-def test_operator_recovery_scopes_cleanup_evidence_to_its_reported_cause(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    causally_reported: bool,
-    interrupt_recovery_write: bool,
-    anonymous_snapshot: bool,
-    changed_storage: bool,
-) -> None:
-    """Cross-generation evidence is causal and survives an interrupted write."""
-    config = write_srv_config(tmp_path)
-    attempt_config = config
-    if changed_storage:
-        attempt_config = tmp_path / "srv-later-storage.yaml"
-        attempt_config.write_text(
-            config.read_text().replace("/srv.journal", "/srv-later.journal"),
-        )
-    earlier_run_id = "srv-earlier-uncertain"
-    later_generation_id = "later-cli-generation"
-    trial_number = write_launched_stale_trial(
-        attempt_config,
-        generation_id=later_generation_id,
-        persist_trial_attrs=not anonymous_snapshot,
-    )
-    experiment = load_experiment(attempt_config)
-    assert isinstance(experiment, Experiment)
-    phase = experiment.phases[0]
-    study = _load_first_phase_study(attempt_config)
-    attempt_id = f"stale-attempt-{trial_number}"
-    trial_dir = _trial_dir_for(experiment, phase.name, trial_number, attempt_id=attempt_id)
-    _register_active_attempt(
-        experiment,
-        attempt_id=attempt_id,
-        phase_name=phase.name,
-        study_name=study.study_name,
-        trial_number=trial_number,
-        trial_dir=trial_dir,
-        attempt_dir=_attempt_dir(trial_dir.parent, attempt_id),
-        generation_id=later_generation_id,
-    )
-    if changed_storage:
-        recovery_experiment = load_experiment(config)
-        assert isinstance(recovery_experiment, Experiment)
-        assert recovery_experiment.resolved_storage != experiment.resolved_storage
-        _write_artifact_root_binding(recovery_experiment)
-
-    app, registry, store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    )
-    reg = registry.get("srv")
-    handle = stage_dead_run(store, earlier_run_id, config, reg.id, cleanup_uncertain=False)
-    status_kwargs: dict[str, object] = {}
-    if anonymous_snapshot:
-        snapshot = capture_result_snapshot(
-            experiment,
-            generation_id=earlier_run_id,
-        )
-        frozen_attempt = snapshot["status"]["phases"][0]["running_attempts"][0]
-        assert frozen_attempt["attempt_id"] is None
-        assert frozen_attempt["generation_id"] is None
-        status_kwargs = {
-            "result_snapshot_state": "complete",
-            "result_snapshot": snapshot,
-        }
-    write_unsafe_cleanup_status(
-        store,
-        earlier_run_id,
-        uncertain_attempt_ids=[attempt_id] if causally_reported else [],
-        **status_kwargs,
-    )
-    monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *args, **kwargs: True)
-    monkeypatch.setattr(
-        "phasesweep.engine.attempts.cleanup_stale_trial_process",
-        lambda _identity, **_kwargs: True,
-    )
-    recovery_path = store.cleanup_recovery_path(earlier_run_id)
-    entry_path = _attempts_dir(experiment) / f"{attempt_id}.json"
-    if interrupt_recovery_write:
-        recovery_path.mkdir()
-
-    result = recover_run_cli(registry.state_dir, earlier_run_id, confirm=True)
-
-    assert study.get_trials(deepcopy=False)[trial_number].state == optuna.trial.TrialState.FAIL
-    assert study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [trial_number]
-    if interrupt_recovery_write:
-        assert result.exit_code != 0
-        assert entry_path.exists()
-        recovery_path.rmdir()
-        result = recover_run_cli(registry.state_dir, earlier_run_id, confirm=True)
-    if causally_reported:
-        assert result.exit_code == 0, result.output
-        assert recovery_path.is_file()
-        recovery = json.loads(recovery_path.read_text())
-        assert recovery["reaped_attempt_ids"] == [attempt_id]
-        assert not entry_path.exists()
-        if anonymous_snapshot:
-            assert recovery["reaped_attempt_locations"] == {
-                attempt_id: {
-                    "phase": phase.name,
-                    "trial_number": trial_number,
-                    "generation_id": later_generation_id,
-                }
-            }
-            terminal = json.loads(store.status_path(earlier_run_id).read_text())
-            frozen_phase = terminal["result_snapshot"]["status"]["phases"][0]
-            assert frozen_phase["trials"]["RUNNING"] == 0
-            assert frozen_phase["trials"]["INTERRUPTED"] == 1
-            assert frozen_phase["running_attempts"] == []
-        assert store.observe(handle).state == "failed"
-    else:
-        assert result.exit_code != 0
-        assert "found no trial-level cleanup evidence" in result.output
-        assert not recovery_path.exists()
-        assert store.observe(handle).state == "running"
-        with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
-            app.launch("srv")
-
-
-def test_operator_recovery_refuses_to_rebuild_missing_historical_snapshot(tmp_path: Path) -> None:
-    config, app, registry, store = side_effect_app(tmp_path)
-    reg = registry.get("srv")
-    run_id = "srv-result-repair"
-    stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=False)
-    write_run_status(
-        store,
-        run_id,
-        returncode=0,
-        error_class=None,
-        cleanup_confirmed=True,
-        result_snapshot_state="failed",
-        result_snapshot_error="RuntimeError",
-    )
-
-    unavailable = app.status(run_id=run_id)
-    assert unavailable["result_source"] == "terminal_snapshot_unavailable"
-    assert unavailable["run"]["failure"]["code"] == "result_snapshot_unavailable"
-    assert app.winners(run_id=run_id)["failure"]["code"] == "result_snapshot_unavailable"
-
-    preflight = recover_run_cli(registry.state_dir, run_id)
-    assert preflight.exit_code != 0
-    assert "cannot be rebuilt from the shared study" in preflight.output
-    assert json.loads(store.status_path(run_id).read_text())["result_snapshot_state"] == "failed"
-
-    confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)
-    assert confirmed.exit_code != 0
-    assert "cannot be rebuilt from the shared study" in confirmed.output
-    terminal = json.loads(store.status_path(run_id).read_text())
-    assert terminal["result_snapshot_state"] == "failed"
-    assert terminal["result_snapshot_error"] == "RuntimeError"
-
-
 @pytest.mark.parametrize("terminal", [False, True], ids=["running", "cleanup-uncertain-terminal"])
 def test_registered_trial_recovery_counts_match_preflight_and_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal: bool
@@ -1373,167 +771,6 @@ def test_registered_trial_recovery_counts_match_preflight_and_ledger(
     assert trial.state == optuna.trial.TrialState.FAIL
     study = _load_first_phase_study(config)
     assert study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [trial_number]
-
-
-@pytest.mark.parametrize(
-    (
-        "trial_setup_fn",
-        "trial_starttime",
-        "dry_run_substring",
-        "confirm_output_substring",
-        "expected_reaped_running",
-        "expected_cleanup_uncertain_terminal",
-        "expect_running_before_confirm",
-    ),
-    [
-        pytest.param(
-            partial(write_launched_stale_trial, terminal=True),
-            111,
-            "confirm 1 cleanup-uncertain trial",
-            "Cleared cleanup uncertainty",
-            0,
-            1,
-            False,
-            id="terminal-cleanup-uncertain-trial",
-        ),
-        pytest.param(
-            partial(write_launched_stale_trial, cleanup_confirmed=False),
-            222,
-            "settle 1 stale trial",
-            "settled 1 stale trial",
-            1,
-            0,
-            True,
-            id="stale-running-trial",
-        ),
-    ],
-)
-@pytest.mark.integration
-def test_operator_recovery_clears_cleanup_uncertainty(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    trial_setup_fn,
-    trial_starttime: int,
-    dry_run_substring: str,
-    confirm_output_substring: str,
-    expected_reaped_running: int,
-    expected_cleanup_uncertain_terminal: int,
-    expect_running_before_confirm: bool,
-) -> None:
-    """Recovery clears cleanup uncertainty from a terminal cleanup-uncertain
-    trial and a stale RUNNING trial reaped by recovery.
-    """
-    config = write_srv_config(tmp_path)
-    run_id = "srv-cleanup-uncertainty-recover"
-    trial_pid = reaped_pid()
-    trial_number = trial_setup_fn(config, generation_id=run_id, pid=trial_pid)
-    app, registry, store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    )
-    reg = registry.get("srv")
-    handle = stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=False)
-    status_kwargs: dict[str, object] = {}
-    if expect_running_before_confirm:
-        exp = load_experiment(config)
-        assert isinstance(exp, Experiment)
-        status_kwargs["result_snapshot"] = capture_result_snapshot(exp)
-    write_unsafe_cleanup_status(store, run_id, **status_kwargs)
-    if expect_running_before_confirm:
-        assert app.status(run_id=run_id)["phases"][0]["trials"]["RUNNING"] == 1
-
-    trial_cleanup_calls: list[tuple[int | None, int | None, int | None]] = []
-
-    def fake_trial_cleanup(identity: StaleProcessIdentity, **_kwargs: object) -> bool:
-        """Record the durable identity selected for trial cleanup.
-
-        :param StaleProcessIdentity identity: Trial group selected for cleanup.
-        :param object _kwargs: Optional cleanup callbacks supplied by recovery.
-        :return bool: Confirmed cleanup for the staged identity.
-        """
-        trial_cleanup_calls.append((identity.pid, identity.proc_starttime, identity.pgid))
-        return True
-
-    runner_cleanup_calls = record_runner_cleanup(monkeypatch, module="phasesweep.mcp.recovery")
-    monkeypatch.setattr(
-        "phasesweep.engine.attempts.cleanup_stale_trial_process", fake_trial_cleanup
-    )
-
-    with pytest.raises(ExperimentBusyError, match="already has a running sweep"):
-        app.launch("srv")
-
-    dry = recover_run_cli(registry.state_dir, run_id)
-
-    assert dry.exit_code == 0, dry.output
-    assert "Re-run with --confirm" in dry.output
-    assert dry_run_substring in dry.output
-    assert runner_cleanup_calls == []
-    assert trial_cleanup_calls == []
-    assert not store.cleanup_uncertain_path(run_id).exists()
-    assert not store.cleanup_recovery_path(run_id).exists()
-    assert store.observe(handle).state == "running"
-    if expect_running_before_confirm:
-        study = _load_first_phase_study(config)
-        trial = next(t for t in study.get_trials(deepcopy=False) if t.number == trial_number)
-        assert trial.state == optuna.trial.TrialState.RUNNING
-        assert trial.user_attrs[CLEANUP_CONFIRMED_ATTR] is False
-    else:
-        trial = _load_phase_trial(config, trial_number)
-        assert trial.user_attrs[CLEANUP_CONFIRMED_ATTR] is False
-        study = _load_first_phase_study(config)
-        assert CLEANUP_RECOVERED_TRIALS_ATTR not in study.user_attrs
-
-    confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)
-
-    assert confirmed.exit_code == 0, confirmed.output
-    assert confirm_output_substring in confirmed.output
-    recovery = json.loads(store.cleanup_recovery_path(run_id).read_text())
-    assert recovery["run_id"] == run_id
-    assert recovery["config_sha256"] == reg.config_sha256
-    assert recovery["cleanup_confirmed"] is True
-    assert recovery["reaped_running_trials"] == expected_reaped_running
-    assert recovery["cleanup_uncertain_terminal_trials"] == expected_cleanup_uncertain_terminal
-    assert store.observe(handle).state == "failed"
-    assert runner_cleanup_calls == [(handle.pid, 111, handle.pid)]
-    assert trial_cleanup_calls == [(trial_pid, trial_starttime, trial_pid)]
-    trial = _load_phase_trial(config, trial_number)
-    assert trial.user_attrs[CLEANUP_CONFIRMED_ATTR] is False
-    assert trial.state == optuna.trial.TrialState.FAIL
-    study = _load_first_phase_study(config)
-    assert study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [trial_number]
-    if expect_running_before_confirm:
-        recovered_status = app.status(run_id=run_id)
-        assert recovered_status["phases"][0]["trials"] == {
-            "WAITING": 0,
-            "RUNNING": 0,
-            "COMPLETE": 0,
-            "INFEASIBLE": 0,
-            "FAIL": 0,
-            "INTERRUPTED": 1,
-        }
-        assert recovered_status["phases"][0]["trials"]["RUNNING"] == 0
-
-    final_status = store.status_path(run_id).read_bytes()
-    final_recovery = store.cleanup_recovery_path(run_id).read_bytes()
-    repeat = recover_run_cli(registry.state_dir, run_id, confirm=True)
-    if expect_running_before_confirm:
-        assert repeat.exit_code == 0, repeat.output
-        assert "No cleanup uncertainty or terminal result repair" in repeat.output
-    else:
-        # Cleanup is settled, but an absent historical snapshot remains an
-        # explicit refusal; retry must not repeat process cleanup to repair it.
-        assert repeat.exit_code == 1, repeat.output
-        assert "no terminal result snapshot" in repeat.output
-        assert "No further cleanup or result repair is available for this run" in repeat.output
-        assert "inspect the PhaseSweep run log" not in repeat.output
-    assert store.status_path(run_id).read_bytes() == final_status
-    assert store.cleanup_recovery_path(run_id).read_bytes() == final_recovery
-    assert runner_cleanup_calls == [(handle.pid, 111, handle.pid)]
-    assert trial_cleanup_calls == [(trial_pid, trial_starttime, trial_pid)]
-
-    captured = patch_popen_capture(monkeypatch)
-    launched = app.launch("srv")
-    assert launched["state"] == "running"
-    assert captured["cmd"]
 
 
 @pytest.mark.parametrize("earlier_boot", [False, True])
@@ -1629,306 +866,6 @@ def test_operator_snapshot_repair_retry_reuses_cleanup_recovery(
     assert "No cleanup uncertainty or terminal result repair" in repeat.output
     assert store.status_path(run_id).read_bytes() == final_status
     assert not store.observe(handle).recovery_required
-
-
-@pytest.mark.integration
-def test_operator_recovery_keeps_frozen_snapshot_when_final_status_cannot_be_written(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Failed final status persistence keeps the prior frozen result and reservation."""
-    run_id = "srv-pending-write-failure"
-    app, store, handle, attempt_id, recover = _stage_stale_running_recovery_scaffold(
-        tmp_path,
-        run_id=run_id,
-        error_class="UnsafeProcessCleanupError",
-        include_generation_record=True,
-        mark_cleanup_uncertain=False,
-        snapshot_bound_to_generation=True,
-        kill_stale_group_stub=lambda *_args, **_kwargs: True,
-        cleanup_trial_stub=lambda *_args, **_kwargs: True,
-        monkeypatch=monkeypatch,
-        allow_cancel=True,
-    )
-
-    def refuse_status_write(_path: Path, _payload: dict) -> None:
-        raise OSError("status file unavailable")
-
-    with monkeypatch.context() as patch:
-        patch.setattr("phasesweep.mcp.recovery.write_status_file", refuse_status_write)
-        failed = recover()
-
-    assert failed.exit_code != 0
-    assert "failed to finalize terminal result snapshot" in failed.output
-    assert store.observe(handle).recovery_required
-    frozen_status = app.status(run_id=run_id)
-    assert frozen_status["run"]["recovery_required"] is True
-    assert frozen_status["result_source"] == "frozen_run_snapshot"
-    assert frozen_status["phases"][0]["trials"]["RUNNING"] == 1
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
-    awaited = asyncio.run(app.await_run(run_id, timeout_seconds=0))
-    assert awaited["result_source"] == "frozen_run_snapshot"
-    assert json.loads(store.status_path(run_id).read_text())["result_snapshot_state"] == "complete"
-    assert store.cleanup_recovery_path(run_id).is_file()
-    assert store.cleanup_uncertain_path(run_id).is_file()
-    monkeypatch.setattr("phasesweep.mcp.tools.kill_stale_group", lambda *_args, **_kwargs: True)
-    cancelled = app.cancel(run_id)
-    assert cancelled["state"] == "running"
-    assert cancelled["recovery_required"] is True
-    assert store.cleanup_uncertain_path(run_id).is_file()
-    with pytest.raises(ExperimentBusyError):
-        app.launch("srv")
-
-    retried = recover()
-    assert retried.exit_code == 0, retried.output
-    recovery = json.loads(store.cleanup_recovery_path(run_id).read_text())
-    assert recovery["reaped_attempt_ids"] == [attempt_id]
-    assert not store.cleanup_uncertain_path(run_id).exists()
-    assert not store.observe(handle).recovery_required
-    phase = app.status(run_id=run_id)["phases"][0]
-    assert phase["trials"]["RUNNING"] == 0
-    assert phase["trials"]["INTERRUPTED"] == 1
-
-
-def test_operator_recovery_uses_runner_reconciliation_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    config = write_srv_config(tmp_path)
-    run_id = "srv-runner-reconciled"
-    trial_number = write_launched_stale_trial(
-        config,
-        cleanup_confirmed=False,
-        generation_id=run_id,
-    )
-    attempt_id = f"stale-attempt-{trial_number}"
-    experiment = load_experiment(config)
-    assert isinstance(experiment, Experiment)
-    study = _load_first_phase_study(config)
-    reconciled_attempts: dict[str, _AttemptRecord] = {}
-    monkeypatch.setattr(
-        "phasesweep.engine.attempts.cleanup_stale_trial_process",
-        lambda _identity, **_kwargs: True,
-    )
-    assert _recover_study_trials(
-        study,
-        experiment,
-        experiment.phases[0].name,
-        confirm=True,
-        recovered_attempts=reconciled_attempts,
-    ) == (0, 1)
-    reconciled_attempt_ids = set(reconciled_attempts)
-    reconciled_attempt_generations = {
-        aid: record.generation_id for aid, record in reconciled_attempts.items()
-    }
-    assert reconciled_attempt_ids == {attempt_id}
-    assert reconciled_attempt_generations == {attempt_id: run_id}
-
-    _app, registry, store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    )
-    reg = registry.get("srv")
-    handle = stage_dead_run(store, run_id, config, reg.id, cleanup_uncertain=False)
-    write_run_status(
-        store,
-        run_id,
-        returncode=1,
-        error_class="cancelled",
-        cleanup_confirmed=False,
-        recovered_attempt_ids=sorted(reconciled_attempt_ids),
-        recovered_attempt_generations=reconciled_attempt_generations,
-        result_snapshot_state="complete",
-        result_snapshot=capture_result_snapshot(experiment),
-    )
-    monkeypatch.setattr("phasesweep.mcp.recovery.kill_stale_group", lambda *args, **kwargs: True)
-
-    result = recover_run_cli(registry.state_dir, run_id, confirm=True)
-
-    assert result.exit_code == 0, result.output
-    recovery = json.loads(store.cleanup_recovery_path(run_id).read_text())
-    assert recovery["reaped_attempt_ids"] == [attempt_id]
-    assert recovery["reaped_running_trials"] == 0
-    assert recovery["cleanup_uncertain_terminal_trials"] == 0
-    assert store.observe(handle).state == "cancelled"
-    assert live_runs(store) == []
-
-
-@pytest.mark.integration
-def test_operator_cleanup_recovery_retry_counts_persisted_attempt_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A --confirm retry after an interrupted
-    ``RunStore.clear_cleanup_uncertain`` call still counts the reaped-attempt
-    evidence persisted by the first attempt, rather than treating the retry as
-    having found no cleanup evidence.
-    """
-    run_id = "srv-cleanup-recovery-retry"
-    app, store, handle, attempt_id, recover = _stage_stale_running_recovery_scaffold(
-        tmp_path,
-        run_id=run_id,
-        error_class="cancelled",
-        include_generation_record=False,
-        mark_cleanup_uncertain=True,
-        snapshot_bound_to_generation=False,
-        kill_stale_group_stub=lambda *args, **kwargs: True,
-        cleanup_trial_stub=lambda _identity, **_kwargs: True,
-        monkeypatch=monkeypatch,
-    )
-
-    monkeypatch.setattr(
-        RunStore,
-        "clear_cleanup_uncertain",
-        _interrupt_first_cleanup_clear(),
-    )
-
-    first = recover()
-
-    assert first.exit_code != 0
-    assert "interrupted before clearing cleanup marker" in first.output
-    assert store.cleanup_uncertain_path(run_id).is_file()
-    recovery = json.loads(store.cleanup_recovery_path(run_id).read_text())
-    assert recovery["reaped_attempt_ids"] == [attempt_id]
-    terminal = json.loads(store.status_path(run_id).read_text())
-    assert terminal["result_snapshot_state"] == "complete"
-    frozen_status = app.status(run_id=run_id)
-    assert frozen_status["result_source"] == "frozen_run_snapshot"
-    assert app.winners(run_id=run_id)["result_source"] == "frozen_run_snapshot"
-
-    retry = recover()
-
-    assert retry.exit_code == 0, retry.output
-    assert not store.cleanup_uncertain_path(run_id).exists()
-    recovery = json.loads(store.cleanup_recovery_path(run_id).read_text())
-    assert recovery["reaped_attempt_ids"] == [attempt_id]
-    assert recovery["reaped_running_trials"] == 0
-    terminal = json.loads(store.status_path(run_id).read_text())
-    phase = terminal["result_snapshot"]["status"]["phases"][0]
-    assert phase["trials"]["RUNNING"] == 0
-    assert phase["trials"]["INTERRUPTED"] == 1
-    assert store.observe(handle).state == "cancelled"
-    assert live_runs(store) == []
-
-
-def test_operator_recovery_consumes_terminal_cleanup_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    first_run = "srv-terminal-first"
-    store, handle, trial_number, config, state_dir, recover = _stage_terminal_uncertain_run(
-        tmp_path, monkeypatch, run_id=first_run, mark_uncertain=False
-    )
-    first = recover()
-
-    assert first.exit_code == 0, first.output
-    study = _load_first_phase_study(config)
-    assert study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [trial_number]
-
-    second_run = "srv-terminal-second"
-    second_handle = stage_dead_run(
-        store, second_run, config, handle.experiment_id, cleanup_uncertain=False
-    )
-    write_unsafe_cleanup_status(store, second_run)
-
-    replay = recover_run_cli(state_dir, second_run, confirm=True)
-
-    assert replay.exit_code != 0
-    assert "found no trial-level cleanup evidence" in replay.output
-    assert not store.cleanup_recovery_path(second_run).exists()
-    assert store.observe(second_handle).state == "running"
-
-
-def test_operator_recovery_retry_counts_ledger_evidence_after_lost_recovery_record(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A crash after the study-ledger write but before the run-level recovery
-    record must not wedge the run forever: the --confirm retry counts the
-    durable ledger evidence for this run's own generation instead of refusing
-    with "no trial-level cleanup evidence"."""
-    from phasesweep.runtime.files import private_atomic_write_text as real_write
-
-    run_id = "srv-ledger-retry"
-    store, handle, trial_number, config, _state_dir, recover = _stage_terminal_uncertain_run(
-        tmp_path, monkeypatch, run_id=run_id, mark_uncertain=False
-    )
-    experiment = load_experiment(config)
-    assert isinstance(experiment, Experiment)
-    write_unsafe_cleanup_status(
-        store,
-        run_id,
-        result_snapshot_state="complete",
-        result_snapshot=capture_result_snapshot(experiment),
-    )
-    recovery_record = store.cleanup_recovery_path(run_id)
-
-    def crash_on_recovery_record(path: Path, text: str) -> None:
-        if path == recovery_record:
-            raise RuntimeError("simulated crash before the recovery record")
-        real_write(path, text)
-
-    monkeypatch.setattr(
-        "phasesweep.mcp.recovery.private_atomic_write_text", crash_on_recovery_record
-    )
-
-    first = recover()
-
-    assert first.exit_code != 0
-    # The durable study ledger consumed the trial before the crash; the
-    # run-level record never landed.
-    study = _load_first_phase_study(config)
-    assert study.user_attrs[CLEANUP_RECOVERED_TRIALS_ATTR] == [trial_number]
-    assert not recovery_record.exists()
-    assert store.observe(handle).recovery_required
-    assert json.loads(store.status_path(run_id).read_text())["result_snapshot_state"] == "complete"
-    app, _registry, _store = make_mcp_app(
-        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
-    )
-    assert app.status(run_id=run_id)["result_source"] == "frozen_run_snapshot"
-    assert app.winners(run_id=run_id)["result_source"] == "frozen_run_snapshot"
-
-    monkeypatch.setattr("phasesweep.mcp.recovery.private_atomic_write_text", real_write)
-
-    retry = recover()
-
-    assert retry.exit_code == 0, retry.output
-    recovery = json.loads(recovery_record.read_text())
-    assert recovery["cleanup_confirmed"] is True
-    assert live_runs(store) == []
-
-
-def test_operator_recovery_retry_clears_marker_after_terminal_only_recovery(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Interrupting ``clear_cleanup_uncertain`` after a recovery whose only
-    evidence was a cleanup-uncertain terminal trial must not wedge the run:
-    the retry finds nothing fresh to recover but must not refuse while the
-    recovery record is already on disk. The study ledger supplies the
-    evidence."""
-    run_id = "srv-terminal-marker-retry"
-    store, handle, _trial, write_srv_config, _state_dir, recover = _stage_terminal_uncertain_run(
-        tmp_path, monkeypatch, run_id=run_id, mark_uncertain=True
-    )
-
-    monkeypatch.setattr(
-        RunStore,
-        "clear_cleanup_uncertain",
-        _interrupt_first_cleanup_clear(),
-    )
-
-    first = recover()
-
-    assert first.exit_code != 0
-    assert store.cleanup_uncertain_path(run_id).is_file()
-    recovery = json.loads(store.cleanup_recovery_path(run_id).read_text())
-    assert recovery["cleanup_uncertain_terminal_trials"] == 1
-
-    retry = recover()
-
-    assert retry.exit_code == 0, retry.output
-    assert not store.cleanup_uncertain_path(run_id).exists()
-    assert live_runs(store) == []
 
 
 @pytest.mark.parametrize(

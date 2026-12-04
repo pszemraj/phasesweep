@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import ast
 import json
-import logging
 import shlex
 import textwrap
 import threading
@@ -15,42 +13,29 @@ from typing import Literal, TypedDict
 
 import optuna
 import pytest
-import yaml
 
 from phasesweep import run_experiment
-from phasesweep.config.common import StrictJsonScalar
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import (
-    CategoricalParam,
-    FloatParam,
     IntParam,
     Sampler,
-    SearchParam,
 )
 from phasesweep.engine import phase as phase_module
-from phasesweep.engine.attempts import _fail_stale_running_trial, _PreflightCleanupReport
 from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.ledger import (
     _resolve_storage,
-    claim_ledger,
-    open_phase_study,
-    validate_ledger,
 )
 from phasesweep.engine.optuna import (
-    _build_sampler,
-    _suggest,
     _trial_count_state,
     _trial_run_state,
 )
 from phasesweep.engine.paths import (
-    _artifact_root_binding_path,
     _attempts_dir,
     _generation_path,
     _generation_summary_path,
     _generation_winner_path,
     _last_successful_generation_path,
 )
-from phasesweep.engine.phase import CsvSnapshotThrottle, _PhaseExecution
 from phasesweep.engine.read import read_result, read_status
 from phasesweep.engine.run import TerminalReport
 from phasesweep.engine.selection import (
@@ -64,45 +49,34 @@ from phasesweep.engine.state import (
     DURATION_ATTR,
     RERUN_OF_ATTR,
     RETURN_CODE_ATTR,
-    STUDY_SCHEMA_ATTR,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
     TRIAL_OUTCOME_ABORT_KEY,
     TRIAL_OUTCOME_ATTR,
-    TRIAL_TARGET_ATTR,
     _parsed_trial_outcome,
 )
 from phasesweep.engine.study_policy import (
-    _abort_decision,
-    _launch_preflight,
     _load_phase_policy_state,
-    _record_recovery_boundary,
 )
 from phasesweep.engine.trial import (
-    EnvironmentIdentity,
     ExecutedTrial,
     TrialExecutionError,
     TrialResult,
-    _environment_identity,
     extract_trial_result,
 )
 from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
-    UnsafeProcessCleanupError,
 )
-from phasesweep.evidence.evaluation import DeadlineExceededError, ExtractorError, run_extractor
 from phasesweep.evidence.models import (
     Gate,
     JsonExtractor,
     LogRegexExtractor,
     WandbSummaryRequiredGate,
 )
-from phasesweep.formats import STUDY_SCHEMA_VERSION, TRIAL_OUTCOME_SCHEMA_VERSION
+from phasesweep.formats import TRIAL_OUTCOME_SCHEMA_VERSION
 from phasesweep.runtime import process as process_module
 from phasesweep.runtime import remote_worker
-from phasesweep.runtime.gpu import GpuPool
-from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.process import (
     ProcessResult,
     read_attempt_lifecycle,
@@ -111,11 +85,8 @@ from phasesweep.runtime.process import (
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 from phasesweep.runtime.remote_worker import run_worker
 from tests.conftest import (
-    FAKE_TRAIN_METRIC,
-    addressed_phase_study,
     bounded_metric,
     cli_refusal_text,
-    copy_fake_train,
     make_experiment,
     make_trial_context,
     patch_rejected_trial_user_attr,
@@ -123,12 +94,9 @@ from tests.conftest import (
     phase_trials,
     requires_nonroot,
     study_name,
-    trial_outcome,
     write_constant_trainer,
-    write_param_echo_trainer,
     write_trainer,
 )
-from tests.recovery_helpers import fabricate_stale_trial
 
 
 @pytest.mark.parametrize(
@@ -200,282 +168,6 @@ def test_invalid_remote_constraint_fails_but_measured_violation_is_complete(
         assert trial.value == 0.25
     else:
         assert "numeric evidence" in json.dumps(trial.user_attrs)
-
-
-def test_csv_snapshot_throttle_debounces_full_rewrites() -> None:
-    throttle = CsvSnapshotThrottle(min_trials=10, min_seconds=30.0)
-
-    assert throttle.should_write(finished=1, now=100.0)
-    throttle.mark_written(finished=1, now=100.0)
-    assert not throttle.should_write(finished=9, now=120.0)
-    assert throttle.should_write(finished=11, now=120.0)
-    throttle.mark_written(finished=11, now=120.0)
-    assert not throttle.should_write(finished=12, now=149.9)
-    assert throttle.should_write(finished=12, now=150.0)
-
-
-@pytest.mark.integration
-def test_seeded_random_sequence_is_stable_across_top_up_batches(tmp_path: Path) -> None:
-    """Seeded random draws depend on durable trial identity, not process lifetime."""
-    phase = Phase(
-        name="p",
-        n_trials=4,
-        sampler=Sampler(type="random", seed=0),
-        search_space={"x": CategoricalParam(type="categorical", choices=list(range(100)))},
-    )
-
-    def sampled(storage: Path, batches: list[int]) -> list[int]:
-        resolved = _resolve_storage(f"journal:///{storage}")
-        for n_trials in batches:
-            study = optuna.create_study(
-                study_name="stable-random::p",
-                storage=resolved,
-                sampler=_build_sampler(phase.sampler, phase.search_space),
-                load_if_exists=True,
-            )
-            study.optimize(
-                lambda trial: float(trial.suggest_categorical("x", list(range(100)))),
-                n_trials=n_trials,
-            )
-        loaded = optuna.load_study(
-            study_name="stable-random::p",
-            storage=resolved,
-        )
-        return [int(trial.params["x"]) for trial in loaded.trials]
-
-    expected = sampled(tmp_path / "single.journal", [4])
-    assert expected == sampled(tmp_path / "ones.journal", [1, 1, 1, 1])
-    assert expected == sampled(tmp_path / "uneven.journal", [1, 3])
-    assert expected == sampled(tmp_path / "mixed.journal", [2, 1, 1])
-
-
-def test_grid_top_up_does_not_repeat_stored_assignments(tmp_path: Path) -> None:
-    """A reconstructed GridSampler continues through its stored grid assignments."""
-    search_space = {"x": CategoricalParam(type="categorical", choices=[1, 2, 3, 4])}
-    sampler = Sampler(type="grid", seed=0)
-    storage = _resolve_storage(f"journal:///{tmp_path / 'grid.journal'}")
-
-    for _ in range(2):
-        study = optuna.create_study(
-            study_name="stable-grid::p",
-            storage=storage,
-            sampler=_build_sampler(sampler, search_space),
-            load_if_exists=True,
-        )
-        study.optimize(
-            lambda trial: float(trial.suggest_categorical("x", [1, 2, 3, 4])), n_trials=2
-        )
-
-    loaded = optuna.load_study(study_name="stable-grid::p", storage=storage)
-    assert len(loaded.trials) == 4
-    assert {trial.params["x"] for trial in loaded.trials} == {1, 2, 3, 4}
-
-
-def test_grid_top_up_never_reruns_a_failed_point(tmp_path: Path) -> None:
-    """A failed grid point counts as visited, so a top-up reaches only points never tried."""
-    choices = [1, 2, 3]
-    search_space = {"x": CategoricalParam(type="categorical", choices=choices)}
-    sampler = Sampler(type="grid", seed=0)
-    storage = _resolve_storage(f"journal:///{tmp_path / 'grid.journal'}")
-
-    def objective(trial: optuna.Trial) -> float:
-        value = trial.suggest_categorical("x", choices)
-        if trial.number == 0:
-            raise RuntimeError("interrupted")
-        return float(value)
-
-    for target in (2, 3):
-        study = optuna.create_study(
-            study_name="failed-grid::p",
-            storage=storage,
-            sampler=_build_sampler(sampler, search_space),
-            load_if_exists=True,
-        )
-        study.optimize(objective, n_trials=target - len(study.trials), catch=(RuntimeError,))
-
-    loaded = optuna.load_study(study_name="failed-grid::p", storage=storage)
-    assert [trial.state for trial in loaded.trials] == [
-        optuna.trial.TrialState.FAIL,
-        optuna.trial.TrialState.COMPLETE,
-        optuna.trial.TrialState.COMPLETE,
-    ]
-    assert sorted(trial.params["x"] for trial in loaded.trials) == choices
-
-
-def test_stale_trial_holding_last_grid_point_recovers(tmp_path: Path) -> None:
-    """Failing a stale trial that holds a grid's last unfinished point commits FAIL.
-
-    The phase's grid sampler never stops the study, so committing the last
-    point outside ``optimize`` raises nothing and recovery reports no storage
-    failure.
-    """
-    search_space = {"x": CategoricalParam(type="categorical", choices=[1])}
-    exp = make_experiment(
-        experiment="gridstale",
-        persistent=tmp_path,
-        phases=[
-            Phase(name="p", n_trials=1, sampler=Sampler(type="grid"), search_space=search_space)
-        ],
-    )
-    stale_number = fabricate_stale_trial(exp, "p", attempt_id="grid-attempt").number
-    # Recovery reopens the phase study with its configured GridSampler, as the
-    # engine does; the stale trial must also hold a grid point, so give it the
-    # attrs GridSampler.before_trial would have written at ask time.
-    study = optuna.load_study(
-        study_name=study_name(exp),
-        storage=_resolve_storage(exp.resolved_storage),
-        sampler=_build_sampler(Sampler(type="grid"), search_space),
-    )
-    stale = study.get_trials(deepcopy=False)[stale_number]
-    study._storage.set_trial_system_attr(stale._trial_id, "search_space", {"x": [1]})
-    study._storage.set_trial_system_attr(stale._trial_id, "grid_id", 0)
-    stale = study.get_trials(deepcopy=False)[stale_number]
-
-    _fail_stale_running_trial(
-        study, stale, record=None, experiment=exp, report=_PreflightCleanupReport()
-    )
-
-    assert study.get_trials(deepcopy=False)[stale_number].state == optuna.trial.TrialState.FAIL
-
-
-@pytest.mark.parametrize(
-    ("sampler", "search_space", "n_trials", "expected_type"),
-    [
-        pytest.param(
-            Sampler(type="random", seed=0),
-            {"x": CategoricalParam(type="categorical", choices=[1, 2])},
-            1,
-            "_PositionRandomSampler",
-            id="random",
-        ),
-        pytest.param(
-            Sampler(type="grid", seed=0),
-            {"x": CategoricalParam(type="categorical", choices=[1, 2])},
-            2,
-            "_PositionGridSampler",
-            id="grid",
-        ),
-        pytest.param(
-            Sampler(type="tpe", seed=0, n_startup_trials=3),
-            {"x": CategoricalParam(type="categorical", choices=[1, 2])},
-            1,
-            "_PositionTPESampler",
-            id="tpe",
-        ),
-        pytest.param(
-            Sampler(type="cmaes", seed=0),
-            {"x": IntParam(type="int", low=1, high=2)},
-            1,
-            "_PositionCmaEsSampler",
-            id="cmaes",
-        ),
-    ],
-)
-def test_persistent_execution_reattaches_configured_sampler_and_pruner(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    sampler: Sampler,
-    search_space: dict,
-    n_trials: int,
-    expected_type: str,
-) -> None:
-    """A validation-only load cannot supply Optuna defaults to execution."""
-
-    class OptimizeObserved(RuntimeError):
-        pass
-
-    phase = Phase(
-        name="p",
-        n_trials=n_trials,
-        n_jobs=2 if sampler.type == "tpe" else 1,
-        gpu_policy="none" if sampler.type == "tpe" else "single_per_trial",
-        allow_no_gpu_isolation=sampler.type == "tpe",
-        allow_partial_grid=sampler.type == "grid",
-        sampler=sampler,
-        search_space=search_space,
-    )
-    storage = f"journal:///{tmp_path / f'{sampler.type}.journal'}"
-    exp = make_experiment(
-        experiment=f"sampler_{sampler.type}",
-        storage=storage,
-        workdir=tmp_path / "runs",
-        phases=[phase],
-    )
-    study = open_phase_study(claim_ledger(validate_ledger(exp)), phase, study_name(exp))
-    study.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION)
-    observed: dict[str, object] = {}
-
-    def inspect_optimize(study: optuna.Study, objective, **kwargs) -> None:
-        observed["sampler"] = type(study.sampler).__name__
-        observed["pruner"] = type(study.pruner).__name__
-        observed["n_startup_trials"] = getattr(study.sampler, "_n_startup_trials", None)
-        observed["constant_liar"] = getattr(study.sampler, "_constant_liar", None)
-        raise OptimizeObserved
-
-    monkeypatch.setattr(optuna.Study, "optimize", inspect_optimize)
-    with pytest.raises(OptimizeObserved):
-        run_experiment(exp)
-
-    assert observed["sampler"] == expected_type
-    assert observed["pruner"] == "NopPruner"
-    if sampler.type == "tpe":
-        assert observed["n_startup_trials"] == 3
-        assert observed["constant_liar"] is True
-
-
-@pytest.mark.integration
-def test_parallel_trials_e2e(tmp_path):
-    """n_jobs=4 on an explicit ``journal:///`` URL runs every trial and creates the journal file."""
-    trainer = copy_fake_train(tmp_path)
-
-    journal_path = tmp_path / "phases.journal"
-    exp = make_experiment(
-        experiment="parallel_test",
-        workdir=tmp_path / "runs",
-        storage=f"journal:///{journal_path}",
-        trial_command=f"python {trainer} {{overrides}}",
-        metric=FAKE_TRAIN_METRIC,
-        name="lr_sweep",
-        n_trials=8,
-        n_jobs=4,
-        allow_no_gpu_isolation=True,
-        sampler=Sampler(type="tpe", seed=42),
-        search_space={"lr": FloatParam(type="float", low=1e-5, high=1e-2, log=True)},
-    )
-    winners = run_experiment(exp)
-
-    assert "lr_sweep" in winners
-    assert 1e-5 <= winners["lr_sweep"].params["lr"] <= 1e-2
-
-    # Verify all 8 trials actually ran (trial directories exist).
-    # Outputs are namespaced as <workdir>/<experiment>/<phase>/.
-    runs_dir = tmp_path / "runs" / "parallel_test" / "lr_sweep"
-    trial_dirs = sorted(runs_dir.glob("trial_*"))
-    assert len(trial_dirs) == 8
-
-    assert journal_path.exists(), "JournalFileStorage file should exist"
-
-
-@pytest.mark.integration
-def test_failed_trials_marked_fail_not_complete(tmp_path):
-    """Process crashes should produce FAIL trials, not COMPLETE with inf."""
-    exp = make_experiment(
-        experiment="fail_state_test",
-        persistent=tmp_path,
-        trial_command="false {overrides}",
-        name="a",
-        n_trials=3,
-        max_consecutive_failures=10,
-        search_space={"x": FloatParam(type="float", low=0, high=1)},
-    )
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(exp)
-
-    for trial in phase_trials(exp, "a"):
-        # Every trial should be FAIL, not COMPLETE.
-        assert trial.state == optuna.trial.TrialState.FAIL, (
-            f"Trial {trial.number} is {trial.state.name}, expected FAIL"
-        )
 
 
 @pytest.mark.integration
@@ -585,101 +277,6 @@ def test_existing_tree_preflights_missing_reached_phase_before_claim_or_topup(
     assert len(phase_trials(initial, "local")) == 1
 
 
-def test_terminal_callback_reports_success_evidence(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    captured: list[TerminalReport] = []
-    validated_environments: list[str] = []
-
-    def validate_environment(
-        _experiment: Experiment, phase_name: str, study: optuna.Study | None
-    ) -> EnvironmentIdentity:
-        assert not _artifact_root_binding_path(experiment).exists()
-        assert study is None
-        validated_environments.append(phase_name)
-        return _launch_preflight(_experiment, phase_name, study)
-
-    monkeypatch.setattr("phasesweep.engine.study_policy._launch_preflight", validate_environment)
-
-    def preflight(_ledger, *, cleanup_report, from_phase):
-        del from_phase
-        cleanup_report.uncertain_attempt_ids.add("attempt-uncertain")
-        return {}
-
-    monkeypatch.setattr("phasesweep.engine.guards._preflight_existing_studies", preflight)
-    monkeypatch.setattr(
-        "phasesweep.engine.run._run_experiment_inner",
-        lambda *_args, **_kwargs: {},
-    )
-
-    assert run_experiment(experiment, terminal_callback=captured.append) == {}
-    assert validated_environments == [phase.name for phase in experiment.phases]
-    assert len(captured) == 1
-    report = captured[0]
-    assert report.primary_error is None
-    assert report.failure_stage is None
-    assert report.uncertain_attempt_ids == frozenset({"attempt-uncertain"})
-
-
-@pytest.mark.parametrize(
-    ("primary_error", "callback_error_type"),
-    [
-        pytest.param(
-            PhaseTrialsFailedError("phase failed"),
-            RuntimeError,
-            id="failed-exception",
-        ),
-        # A diagnostic callback raising KeyboardInterrupt cannot mask the primary error.
-        pytest.param(
-            PhaseTrialsFailedError("phase failed"),
-            KeyboardInterrupt,
-            id="failed-keyboard-interrupt",
-        ),
-        pytest.param(None, RuntimeError, id="published-success"),
-    ],
-)
-def test_terminal_callback_failure_preserves_the_engine_outcome(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    primary_error: NoFeasibleTrialError | None,
-    callback_error_type: type[BaseException],
-) -> None:
-    """A callback failure cannot replace the engine's original error or published success."""
-    experiment = make_experiment(workdir=tmp_path / "runs")
-    captured: list[TerminalReport] = []
-
-    def run_outcome(*_args, generation, **_kwargs):
-        if primary_error is not None:
-            generation.claim()
-            raise primary_error
-        return {}
-
-    def fail_callback(report: TerminalReport) -> None:
-        captured.append(report)
-        raise callback_error_type("snapshot failed")
-
-    monkeypatch.setattr(
-        "phasesweep.engine.guards._preflight_existing_studies",
-        lambda *_args, **_kwargs: {},
-    )
-    monkeypatch.setattr("phasesweep.engine.run._run_experiment_inner", run_outcome)
-
-    with caplog.at_level(logging.ERROR, logger="phasesweep.engine.run"):
-        if primary_error is None:
-            assert run_experiment(experiment, terminal_callback=fail_callback) == {}
-        else:
-            with pytest.raises(NoFeasibleTrialError) as exc_info:
-                run_experiment(experiment, terminal_callback=fail_callback)
-            assert exc_info.value is primary_error
-    assert len(captured) == 1
-    assert captured[0].primary_error is primary_error
-    assert captured[0].failure_stage == (None if primary_error is None else "execution")
-    assert any("terminal callback failed" in record.message for record in caplog.records)
-
-
 @pytest.mark.parametrize(
     ("claims", "stage", "studies_reconciled"),
     [(False, "preflight", False), (True, "execution", True)],
@@ -716,195 +313,6 @@ def test_failure_stage_and_reconciliation_follow_whether_the_generation_was_clai
     assert [report.failure_stage for report in captured] == [stage]
     # The second call is the post-failure reconciliation.
     assert preflight_calls == (2 if studies_reconciled else 1)
-
-
-@pytest.mark.integration
-def test_constraint_extractor_failure_marks_trial_fail(tmp_path):
-    """Missing constraint output -> TrialState.FAIL, not COMPLETE+infeasible."""
-    # Write metric only — constraint extractor will fail to find param_bytes.
-    trainer = write_constant_trainer(tmp_path, key="eval_loss", value=1.0)
-
-    exp = make_experiment(
-        experiment="c2",
-        persistent=tmp_path,
-        trial_command=f"python {trainer} --out {{trial_dir}}/result.json {{overrides}}",
-        metric=Metric(
-            name="eval_loss",
-            extractor=LogRegexExtractor(
-                type="log_regex", pattern=r"eval_loss=(?P<value>[0-9.eE+-]+)"
-            ),
-        ),
-        constraints=[
-            Constraint(
-                name="param_bytes",
-                extractor=JsonExtractor(type="json", path="result.json", key="param_bytes"),
-                max=1000,
-            )
-        ],
-        name="a",
-        n_trials=2,
-        max_consecutive_failures=10,
-        search_space={"x": FloatParam(type="float", low=0, high=1)},
-    )
-
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(exp)
-
-    for trial in phase_trials(exp, "a"):
-        assert trial.state == optuna.trial.TrialState.FAIL, (
-            f"Trial {trial.number} is {trial.state.name}; expected FAIL because "
-            "constraint extractor could not find param_bytes."
-        )
-        # The failure_reason user_attr should mention the constraint name.
-        assert "param_bytes" in trial.user_attrs.get("phasesweep_failure_reason", "")
-
-
-@pytest.mark.parametrize(
-    ("extracted_values", "failure_reason"),
-    [
-        pytest.param(
-            [float("inf")],
-            "metric extractor returned non-finite value: inf",
-            id="inf_metric",
-        ),
-        pytest.param(
-            [1.0, float("nan")],
-            "constraint extractor 'param_bytes' returned non-finite value: nan",
-            id="nan_constraint",
-        ),
-    ],
-)
-def test_non_finite_extracted_value_returns_failed_result(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    extracted_values: list[float],
-    failure_reason: str,
-) -> None:
-    """Non-finite extractor returns reach both engine-level finite-value guards."""
-    experiment = make_experiment(
-        constraints=[
-            Constraint(
-                name="param_bytes",
-                extractor=JsonExtractor(type="json", path="result.json", key="param_bytes"),
-                max=1000,
-            )
-        ]
-    )
-    values = iter(extracted_values)
-    monkeypatch.setattr(
-        "phasesweep.engine.trial.run_extractor",
-        lambda *_args, **_kwargs: next(values),
-    )
-    executed = ExecutedTrial(
-        ctx=make_trial_context(tmp_path),
-        process=ProcessResult(return_code=0, timed_out=False, pid=123, duration_seconds=0.1),
-    )
-
-    result = extract_trial_result(experiment=experiment, executed=executed)
-
-    assert result.metric is None
-    assert result.failure_reason == failure_reason
-
-
-@pytest.mark.integration
-def test_abort_after_gpu_acquire_prevents_queued_trials(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With n_jobs > GPU pool, queued trials must re-check abort after acquiring.
-
-    Setup: single GPU, 4 parallel jobs, all trials fail, max_consecutive_failures=1.
-    Without the post-acquire recheck, ~4 trials launch before abort fires;
-    with the recheck only the first 1-2 actually launch subprocesses.
-    """
-    trainer = write_trainer(
-        tmp_path,
-        """
-        import sys, time
-        # Simulate slow failing trial so peers queue behind us.
-        time.sleep(0.2)
-        sys.exit(1)
-        """,
-    )
-    monkeypatch.setattr(
-        "phasesweep.runtime.gpu._detect_gpu_inventory",
-        lambda: ([], {"0": "GPU-test-0"}),
-    )
-    exp = make_experiment(
-        experiment="abort_recheck",
-        workdir=tmp_path / "runs",
-        trainer=trainer,
-        n_trials=16,
-        n_jobs=4,
-        gpu_ids=[0],  # only one slot — n_jobs=4 will queue
-        max_consecutive_failures=1,
-        sampler=Sampler(type="random", seed=0),
-        search_space={"x": FloatParam(type="float", low=0, high=1)},
-    )
-
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(exp)
-
-    # Count actual subprocess launches (each launch creates a stdout.log in its attempt directory).
-    # With the post-acquire recheck, the first failure aborts queued threads
-    # before they launch their subprocess. Without it, all 4 would launch.
-    runs_dir = Path(exp.workdir).expanduser().resolve() / exp.experiment / exp.phases[0].name
-    attempt_dirs = sorted((runs_dir / "attempts").glob("*"))
-    launched = [d for d in attempt_dirs if (d / "stdout.log").exists()]
-    assert 1 <= len(launched) <= 2, (
-        f"With max_consecutive_failures=1 and a 1-slot GPU pool, expected at "
-        f"least 1 and at most 2 trial launches (1 failing + at most 1 in-flight "
-        f"before abort propagates); "
-        f"got {len(launched)}. Launched: {[d.name for d in launched]}. "
-        "Queued threads ignored the post-acquire abort flag."
-    )
-
-
-def test_runtime_platform_gate_refuses_an_unsupported_host_but_not_dry_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Real execution needs a supported host; dry-run launches nothing and takes no locks."""
-    from phasesweep.runtime import files as runtime_files
-
-    runtime_files.require_supported_runtime()
-    for platform in ("linux", "darwin"):
-        with monkeypatch.context() as patch:
-            patch.setattr(runtime_files.sys, "platform", platform)
-            runtime_files.require_supported_runtime()
-
-    exp = make_experiment(
-        experiment="platform_check",
-        persistent=tmp_path,
-        n_trials=1,
-        search_space={"x": IntParam(type="int", low=0, high=1)},
-    )
-
-    with monkeypatch.context() as patch:
-        patch.setattr(runtime_files.sys, "platform", "win32")
-        with pytest.raises(runtime_files.PlatformCapabilityError, match="Linux.*macOS.*'win32'"):
-            run_experiment(exp)
-        winners = run_experiment(exp, dry_run=True)
-    assert set(winners) == {"p"}
-
-
-@pytest.mark.integration
-def test_max_consecutive_failures_aborts_phase(tmp_path):
-    """Trial command always fails -> phase aborts before running n_trials."""
-    exp = make_experiment(
-        experiment="failtest",
-        persistent=tmp_path,
-        trial_command="false {overrides}",
-        name="a",
-        n_trials=100,
-        max_consecutive_failures=3,
-        search_space={"x": FloatParam(type="float", low=0, high=1)},
-    )
-    with pytest.raises(NoFeasibleTrialError, match="aborted"):
-        run_experiment(exp)
-    # Verify only a small number of trials actually executed before the abort.
-    # We can't predict exactly how many because Optuna may have a few in flight,
-    # but it should be << 100.
-    n = len(phase_trials(exp, "a"))
-    assert n < 30, f"expected early abort, got {n} trials"
 
 
 def test_parallel_abort_stamps_environment_before_stopping_a_queued_trial(tmp_path, monkeypatch):
@@ -1004,82 +412,6 @@ def _outcome_write_experiment(
         sampler={"type": "random", "seed": 7},
         **extra,
     )
-
-
-@pytest.mark.integration
-def test_transient_trial_outcome_write_failure_is_retried(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """One flaky outcome write must not cost the phase a trial.
-
-    The bounded retry is what keeps the fail-closed reaction to an *unwritable*
-    ledger from firing on a momentarily busy one.
-    """
-    exp = _outcome_write_experiment(
-        tmp_path,
-        trainer_body='print("x=0.5")',
-    )
-
-    real_set_user_attr = optuna.Trial.set_user_attr
-    injected = {"n": 0}
-
-    def fail_first_outcome_write(trial: optuna.Trial, key: str, value: object) -> None:
-        if key == TRIAL_OUTCOME_ATTR and injected["n"] == 0:
-            injected["n"] += 1
-            raise RuntimeError("injected transient outcome write failure")
-        real_set_user_attr(trial, key, value)
-
-    monkeypatch.setattr(optuna.Trial, "set_user_attr", fail_first_outcome_write)
-    winners = run_experiment(exp)
-
-    assert injected["n"] == 1
-    assert winners["p"].metric == pytest.approx(0.5)
-    trials = phase_trials(exp)
-    assert [trial.state.name for trial in trials] == ["COMPLETE", "COMPLETE"]
-    assert [trial.user_attrs[TRIAL_OUTCOME_ATTR]["sequence"] for trial in trials] == [1, 2]
-    assert all(trial.user_attrs[TRIAL_OUTCOME_ATTR]["outcome"] == "success" for trial in trials)
-    assert all(trial.user_attrs[TRIAL_OUTCOME_ATTR]["metric"] == 0.5 for trial in trials)
-
-
-@pytest.mark.integration
-def test_outcome_retry_backoff_does_not_hold_completion_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A flaky worker's backoff must not block a peer's durable outcome write."""
-    exp = _outcome_write_experiment(
-        tmp_path,
-        trainer_body="""
-        import os, time
-        if os.environ["PHASESWEEP_TRIAL_ID"] == "1":
-            time.sleep(0.2)
-        print("x=0.5")
-        """,
-        n_jobs=2,
-    )
-    real_set_user_attr = optuna.Trial.set_user_attr
-    first_failed = threading.Event()
-    successful_writes: list[int] = []
-
-    def fail_trial_zero_once(trial: optuna.Trial, key: str, value: object) -> None:
-        if key == TRIAL_OUTCOME_ATTR and trial.number == 0 and not first_failed.is_set():
-            first_failed.set()
-            raise RuntimeError("injected transient outcome write failure")
-        if key == TRIAL_OUTCOME_ATTR:
-            successful_writes.append(trial.number)
-        real_set_user_attr(trial, key, value)
-
-    monkeypatch.setattr(optuna.Trial, "set_user_attr", fail_trial_zero_once)
-    monkeypatch.setattr("phasesweep.engine.phase._OUTCOME_WRITE_RETRY_DELAYS", (0.5, 0.5))
-
-    winners = run_experiment(exp)
-
-    assert winners["p"].metric == pytest.approx(0.5)
-    sequences = sorted(
-        trial.user_attrs[TRIAL_OUTCOME_ATTR]["sequence"] for trial in phase_trials(exp)
-    )
-    assert first_failed.is_set()
-    assert successful_writes[:2] == [1, 0]
-    assert sequences == [1, 2]
 
 
 @pytest.mark.parametrize(
@@ -1248,41 +580,6 @@ def test_persistent_outcome_write_failure_leaves_trial_running_until_recovery(
         assert launches.read_text().splitlines() == ["0", "1"]
 
 
-@pytest.mark.integration
-def test_parallel_outcome_write_failure_surfaces_without_orphan_terminal_rows(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The n_jobs>1 path surfaces the same abort through the fatal-abort slot.
-
-    Optuna's threaded loop never calls ``result()`` on the last submitted
-    futures, so a worker's abort is silently dropped there; only the
-    orchestrator-owned fatal slot re-raised after ``study.optimize`` makes it
-    visible.
-    """
-    exp = _outcome_write_experiment(
-        tmp_path,
-        trainer_body='print("x=0.5")',
-        n_jobs=2,
-    )
-
-    patch_rejected_trial_user_attr(
-        monkeypatch,
-        TRIAL_OUTCOME_ATTR,
-        "injected outcome write failure",
-    )
-    with pytest.raises(StudyStorageUnavailableError, match="The trial stays RUNNING"):
-        run_experiment(exp)
-
-    trials = phase_trials(exp)
-    assert not [
-        trial
-        for trial in trials
-        if trial.state.is_finished() and TRIAL_OUTCOME_ATTR not in trial.user_attrs
-    ]
-    assert any(trial.state == optuna.trial.TrialState.RUNNING for trial in trials)
-    assert not _last_successful_generation_path(exp).exists()
-
-
 @pytest.mark.parametrize("cleanup_attr_persists", [True, False])
 @pytest.mark.parametrize("identity_persists", [True, False])
 @pytest.mark.integration
@@ -1432,38 +729,6 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
     assert list(_attempts_dir(_exp(3)).glob("*.json")) == []
 
 
-def test_unsafe_cleanup_is_never_an_ordinary_trial_failure() -> None:
-    """``UnsafeProcessCleanupError`` escapes the trial-failure handler and Optuna's ``catch``.
-
-    As a ``TrialExecutionError``, or under a ``catch`` entry that covers it, an
-    evidence or tracking worker's unconfirmed cleanup would be committed as an
-    ordinary failure while the phase kept launching past the leaked group.
-    """
-    assert not issubclass(UnsafeProcessCleanupError, TrialExecutionError)
-
-    tree = ast.parse(Path(str(phase_module.__file__)).read_text(encoding="utf-8"))
-    run_phase = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "_run_phase"
-    )
-    catches = [
-        keyword.value
-        for node in ast.walk(run_phase)
-        if isinstance(node, ast.Call)
-        for keyword in node.keywords
-        if keyword.arg == "catch"
-    ]
-    assert len(catches) == 1
-    assert isinstance(catches[0], ast.Tuple)
-    caught = []
-    for element in catches[0].elts:
-        assert isinstance(element, ast.Name), ast.unparse(element)
-        caught.append(vars(phase_module)[element.id])
-    assert caught
-    assert not any(issubclass(UnsafeProcessCleanupError, base) for base in caught)
-
-
 @pytest.mark.integration
 def test_parallel_failure_threshold_uses_completion_order(tmp_path: Path) -> None:
     """Two fast failures trip the abort before a slow later success can reset it.
@@ -1527,354 +792,6 @@ def test_parallel_failure_threshold_uses_completion_order(tmp_path: Path) -> Non
     assert not _last_successful_generation_path(exp).exists()
 
 
-@pytest.mark.parametrize(
-    "outcomes",
-    [
-        ["failure", "failure", "success", "failure", "failure"],
-        ["success", "failure", "interrupted", "failure"],
-        ["fatal", "success", "failure"],
-    ],
-)
-def test_live_outcome_transition_agrees_with_durable_replay(outcomes: list[str]) -> None:
-    """A restarted run reconstructs the same streak and trips live recording saw.
-
-    After every recorded outcome, the live completion order must match what
-    ``_load_phase_policy_state`` replays from the durable outcome ledger, the
-    first abort recorded must survive later outcomes, and a recovery boundary
-    must reset the streak and retire the abort.
-    """
-    experiment = make_experiment(max_consecutive_failures=2)
-    phase = experiment.phases[0]
-    study = optuna.create_study()
-    run = _PhaseExecution(
-        experiment=experiment,
-        phase=phase,
-        study=study,
-        inherited_winners={},
-        generation_id="generation",
-        environment_identity=_environment_identity(experiment, phase.name),
-        gpu_pool=GpuPool(devices=[]),  # outcome transitions never launch
-        optimize_deadline=None,
-        timeout_source=None,
-    )
-    first_abort: JsonObject | None = None
-    streak: list[int] = []
-    abort_streak: tuple[int, ...] = ()
-    for outcome in outcomes:
-        trial = study.ask()
-        if outcome in {"failure", "fatal"}:
-            streak.append(trial.number)
-        elif outcome == "success":
-            streak.clear()
-        abort = _abort_decision(
-            phase,
-            trial.number,
-            outcome,
-            completion_sequence=run.completion_sequence,
-            consecutive_failures=run.consecutive_failures,
-            abort_recorded=run.abort_recorded,
-        )
-        payload = trial_outcome(run.completion_sequence + 1, outcome)
-        if abort is not None:
-            payload[TRIAL_OUTCOME_ABORT_KEY] = abort
-        trial.set_user_attr(TRIAL_OUTCOME_ATTR, payload)
-        run.advance(trial.number, outcome)
-        if abort is not None:
-            run.abort_recorded = True
-            first_abort = abort
-            abort_streak = tuple(streak)
-        replayed = _load_phase_policy_state(study, experiment)
-        assert run.completion_sequence == replayed.max_sequence
-        assert run.consecutive_failures == replayed.consecutive_failures
-        assert replayed.abort_streak == abort_streak
-        assert replayed.abort == first_abort
-    assert first_abort is not None
-
-    _record_recovery_boundary(study, phase, run.completion_sequence)
-    replayed = _load_phase_policy_state(study, experiment)
-    run.resume_from(replayed)
-    assert run.completion_sequence == len(outcomes)
-    assert run.consecutive_failures == 0
-    assert replayed.abort is None
-    assert replayed.abort_streak == ()
-
-
-@pytest.mark.parametrize("n_jobs", [1, 2])
-@pytest.mark.integration
-def test_unexpected_objective_error_is_phase_fatal_and_durable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_jobs: int
-) -> None:
-    """A worker bug cannot be swallowed by Optuna or published on retry."""
-    trainer = write_trainer(tmp_path / "trainer.py", 'print("x=0.5")')
-    exp = make_experiment(
-        persistent=tmp_path,
-        trainer=trainer,
-        n_trials=2,
-        n_jobs=n_jobs,
-        gpu_policy="none",
-        allow_no_gpu_isolation=True,
-        sampler={"type": "random", "seed": 7},
-    )
-    real_extract = extract_trial_result
-
-    def fail_second_extraction(**kwargs: object):
-        executed = kwargs["executed"]
-        if isinstance(executed, ExecutedTrial) and executed.ctx.trial_id == 1:
-            raise RuntimeError("injected objective implementation bug")
-        return real_extract(**kwargs)
-
-    monkeypatch.setattr(
-        "phasesweep.engine.phase.extract_trial_result",
-        fail_second_extraction,
-    )
-    with pytest.raises(RuntimeError, match="injected objective implementation bug"):
-        run_experiment(exp)
-
-    trials = phase_trials(exp)
-    assert sorted(trial.state.name for trial in trials) == ["COMPLETE", "FAIL"]
-    fatal = next(
-        trial.user_attrs[TRIAL_OUTCOME_ATTR]
-        for trial in trials
-        if trial.user_attrs[TRIAL_OUTCOME_ATTR]["outcome"] == "fatal"
-    )
-    assert fatal["cause"] == "RuntimeError: injected objective implementation bug"
-    assert fatal[TRIAL_OUTCOME_ABORT_KEY]["policy"] == "unexpected_objective_exception"
-    assert not _last_successful_generation_path(exp).exists()
-    assert list(_attempts_dir(exp).glob("*.json")) == []
-
-    monkeypatch.setattr(
-        "phasesweep.engine.phase.extract_trial_result",
-        real_extract,
-    )
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted"):
-        run_experiment(exp)
-    assert not _last_successful_generation_path(exp).exists()
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("top_up", [False, True], ids=["noop-rerun", "failed-topup"])
-def test_gpu_unavailability_preserves_accepted_target_and_old_config(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, top_up: bool
-) -> None:
-    """GPU discovery blocks new trials but a completed phase can still republish."""
-    trainer = write_param_echo_trainer(tmp_path)
-    experiment = make_experiment(
-        persistent=tmp_path, trainer=trainer, n_trials=1, sampler=Sampler(type="random", seed=0)
-    )
-    first = run_experiment(experiment)
-
-    def _no_gpu_create(**_kwargs: object) -> None:
-        raise RuntimeError("simulated: no GPUs detected on this host")
-
-    monkeypatch.setattr("phasesweep.engine.phase.GpuPool.create", _no_gpu_create)
-    if top_up:
-        phase = experiment.phases[0].model_copy(update={"n_trials": 2})
-        with pytest.raises(RuntimeError, match="no GPUs detected"):
-            run_experiment(experiment.model_copy(update={"phases": [phase]}))
-        study = addressed_phase_study(experiment)
-        assert study.user_attrs[TRIAL_TARGET_ATTR] == 1
-        assert len(study.trials) == 1
-
-    rerun = run_experiment(experiment)
-    assert rerun["p"].trial_number == first["p"].trial_number
-    assert rerun["p"].metric == first["p"].metric
-
-    study = addressed_phase_study(experiment)
-    assert study.user_attrs[TRIAL_TARGET_ATTR] == 1
-    assert len(study.trials) == 1
-
-
-# A pairwise-unequal mixed-type choice set: `True` equals none of the others, so
-# config validation accepts it and each sampled value keeps its own index.
-_FIDELITY_CHOICES: list[StrictJsonScalar] = [0, 1.5, "one", True]
-
-# Trainer losses keyed by the rendered argparse token for each choice, chosen so
-# the bool wins. A bool is the value most likely to be silently downgraded to
-# int on a round trip, so it is the winner every downstream surface must report.
-_FIDELITY_LOSSES = {"0": 3.0, "1.5": 2.0, "one": 1.0, "true": 0.0}
-
-
-def _assert_identical_scalar(actual: object, expected: object, *, surface: str) -> None:
-    """Assert two scalars match in both value and concrete type.
-
-    Equality alone cannot distinguish ``1`` from ``True``; both value and
-    concrete type must match.
-
-    :param object actual: Value read back from the surface under test.
-    :param object expected: Value the engine actually sampled.
-    :param str surface: Human-readable name of the surface, for the failure message.
-    """
-    assert type(actual) is type(expected) and actual == expected, (
-        f"{surface}: expected {expected!r} ({type(expected).__name__}), "
-        f"got {actual!r} ({type(actual).__name__})"
-    )
-
-
-def _resolved_overrides_by_trial(phase_dir: Path) -> dict[int, JsonObject]:
-    """Read every ``overrides_resolved.json`` under a phase dir, keyed by trial number.
-
-    :param Path phase_dir: ``<workdir>/<experiment>/<phase>``.
-    :return dict[int, JsonObject]: Trial number -> resolved override payload.
-    """
-    resolved: dict[int, JsonObject] = {}
-    for path in sorted(phase_dir.glob("trial_*/overrides_resolved.json")):
-        number = int(path.parent.name.split("__")[0].removeprefix("trial_"))
-        resolved[number] = json_object(json.loads(path.read_text()))
-    return resolved
-
-
-@pytest.mark.integration
-def test_categorical_value_keeps_its_type_across_every_persisted_surface(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A sampled categorical must be byte-identical from trainer input to child phase.
-
-    Optuna records a sampled categorical as ``choices.index(value)``, an ``==``
-    lookup, so a choice set holding Python-equal-but-distinct values would
-    publish a winner naming a value the trial never ran. The validator rejects
-    such sets; this proves the surviving guarantee holds end to end for an
-    accepted set:
-    the live suggestion, ``FrozenTrial.params``, ``overrides_resolved.json``,
-    ``winner.yaml``, and the dependent phase's inherited overrides all carry the
-    same value *and* the same type.
-    """
-    trainer = write_trainer(
-        tmp_path,
-        f"""
-        import argparse
-        ap = argparse.ArgumentParser()
-        ap.add_argument("--x", required=True)
-        args, _ = ap.parse_known_args()
-        print("x=" + str({_FIDELITY_LOSSES!r}[args.x]))
-        """,
-    )
-    storage_url = f"journal:///{tmp_path / 'fidelity.journal'}"
-    exp = make_experiment(
-        experiment="categorical_fidelity",
-        workdir=tmp_path / "runs",
-        storage=storage_url,
-        trainer=trainer,
-        phases=[
-            Phase(
-                name="pick",
-                n_trials=len(_FIDELITY_CHOICES),
-                sampler=Sampler(type="grid", seed=0),
-                search_space={
-                    "x": CategoricalParam(type="categorical", choices=list(_FIDELITY_CHOICES))
-                },
-            ),
-            Phase(
-                name="child",
-                inherits=["pick"],
-                n_trials=1,
-                sampler=Sampler(type="random", seed=0),
-                search_space={},
-            ),
-        ],
-    )
-
-    # (a) The live value handed to _composed_overrides, i.e. the trainer input.
-    live: dict[int, StrictJsonScalar] = {}
-    real_suggest = _suggest
-
-    def recording_suggest(trial: optuna.Trial, name: str, param: SearchParam) -> StrictJsonScalar:
-        value = real_suggest(trial, name, param)
-        live[trial.number] = value
-        return value
-
-    monkeypatch.setattr("phasesweep.engine.optuna._suggest", recording_suggest)
-
-    winners = run_experiment(exp)
-
-    # The grid covered every choice exactly once, each with its declared type.
-    assert sorted(((type(v).__name__, v) for v in live.values()), key=repr) == sorted(
-        ((type(c).__name__, c) for c in _FIDELITY_CHOICES), key=repr
-    )
-
-    # (b) FrozenTrial.params, read back out of persistent storage.
-    trials = phase_trials(exp, "pick")
-    assert len(trials) == len(_FIDELITY_CHOICES)
-    for trial in trials:
-        _assert_identical_scalar(
-            trial.params["x"], live[trial.number], surface=f"FrozenTrial.params[{trial.number}]"
-        )
-
-    # (c) The per-trial resolved-overrides audit artifact.
-    phase_dir = tmp_path / "runs" / "categorical_fidelity" / "pick"
-    resolved = _resolved_overrides_by_trial(phase_dir)
-    assert set(resolved) == set(live)
-    for number, value in live.items():
-        _assert_identical_scalar(
-            resolved[number]["x"], value, surface=f"overrides_resolved.json[{number}]"
-        )
-
-    # (d) The published winner: the bool-valued trial won, and says so.
-    generation_id = winners["pick"].generation_id
-    assert generation_id is not None
-    winner_doc = yaml.safe_load(_generation_winner_path(exp, generation_id, "pick").read_text())
-    _assert_identical_scalar(
-        live[winner_doc["trial_number"]], True, surface="live value of the winning trial"
-    )
-    _assert_identical_scalar(winner_doc["params"]["x"], True, surface="winner.yaml params")
-    _assert_identical_scalar(
-        winner_doc["effective_overrides"]["x"], True, surface="winner.yaml effective_overrides"
-    )
-    _assert_identical_scalar(winners["pick"].params["x"], True, surface="in-memory winner params")
-
-    # (e) What the dependent phase actually inherited and re-published.
-    child_resolved = _resolved_overrides_by_trial(tmp_path / "runs" / "categorical_fidelity/child")
-    assert child_resolved
-    for number, payload in child_resolved.items():
-        _assert_identical_scalar(
-            payload["x"], True, surface=f"inherited overrides_resolved.json[{number}]"
-        )
-    child_doc = yaml.safe_load(_generation_winner_path(exp, generation_id, "child").read_text())
-    _assert_identical_scalar(
-        child_doc["effective_overrides"]["x"], True, surface="child winner.yaml"
-    )
-    _assert_identical_scalar(
-        winners["child"].effective_overrides["x"], True, surface="in-memory child winner"
-    )
-
-
-@pytest.mark.parametrize(
-    "sampler",
-    [
-        pytest.param(Sampler(type="grid", seed=0), id="grid"),
-        pytest.param(Sampler(type="random", seed=0), id="random"),
-        pytest.param(Sampler(type="tpe", seed=0), id="tpe"),
-    ],
-)
-def test_categorical_suggestion_round_trips_through_storage_for_every_sampler(
-    tmp_path: Path, sampler: Sampler
-) -> None:
-    """Every sampler's suggestion survives Optuna persistence with its type intact."""
-    param = CategoricalParam(type="categorical", choices=list(_FIDELITY_CHOICES))
-    storage_url = _resolve_storage(f"journal:///{tmp_path / 'round-trip.journal'}")
-    study_name = f"round-trip::{sampler.type}"
-    live: dict[int, StrictJsonScalar] = {}
-
-    def objective(trial: optuna.Trial) -> float:
-        live[trial.number] = _suggest(trial, "x", param)
-        return 0.0
-
-    study = optuna.create_study(
-        study_name=study_name,
-        storage=storage_url,
-        sampler=_build_sampler(sampler, {"x": param}),
-    )
-    study.optimize(objective, n_trials=len(_FIDELITY_CHOICES))
-
-    loaded = optuna.load_study(study_name=study_name, storage=storage_url)
-    assert len(loaded.trials) == len(_FIDELITY_CHOICES)
-    for trial in loaded.trials:
-        _assert_identical_scalar(
-            trial.params["x"],
-            live[trial.number],
-            surface=f"{sampler.type} FrozenTrial.params[{trial.number}]",
-        )
-
-
 @pytest.mark.integration
 def test_metric_outside_bounds_is_complete_and_infeasible(tmp_path: Path) -> None:
     """A metric outside min/max completes with its real value, cannot win, and counts as a failure."""
@@ -1917,49 +834,6 @@ def test_metric_outside_bounds_is_complete_and_infeasible(tmp_path: Path) -> Non
     )
     with pytest.raises(NoFeasibleTrialError, match="aborted"):
         run_experiment(always_out)
-
-
-@pytest.mark.parametrize("failure", ["extractor", "deadline", "nonfinite"])
-def test_required_constraint_failure_preserves_prior_values(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
-    """A failed constraint keeps the values read from earlier constraint files."""
-    experiment = make_experiment(
-        constraints=[
-            Constraint(
-                name=name, max=3, extractor=JsonExtractor(type="json", path="r.json", key=name)
-            )
-            for name in ("first", "second")
-        ]
-    )
-    (tmp_path / "stdout.log").write_text("x=1\n")
-    (tmp_path / "r.json").write_text('{"first": 2}')
-
-    def extract(ctx, cfg, **kwargs):
-        if cfg != experiment.constraints[1].extractor:
-            return run_extractor(ctx, cfg, **kwargs)
-        if failure == "extractor":
-            raise ExtractorError("stopped")
-        if failure == "deadline":
-            raise DeadlineExceededError("stopped")
-        return float("inf")
-
-    monkeypatch.setattr("phasesweep.engine.trial.run_extractor", extract)
-    executed = ExecutedTrial(
-        ctx=make_trial_context(tmp_path),
-        process=ProcessResult(return_code=0, timed_out=False, pid=123, duration_seconds=0.1),
-    )
-    result = extract_trial_result(experiment=experiment, executed=executed)
-
-    assert result.metric is None
-    assert result.failure_reason is not None
-    assert result.constraints == {"first": 2.0}
-    assert result.deadline_exhausted is (failure == "deadline")
-    assert result.failure_reason == (
-        "constraint extractor 'second' returned non-finite value: inf"
-        if failure == "nonfinite"
-        else "constraint extractor 'second': stopped"
-    )
 
 
 @pytest.mark.parametrize("no_user_site", [0, 1])

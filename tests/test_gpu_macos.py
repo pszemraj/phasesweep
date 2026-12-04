@@ -8,11 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from phasesweep.config.models import GpuPolicy, Phase
-from phasesweep.config.search import IntParam
-from phasesweep.engine.fingerprints import _semantic_phase_dump
+from phasesweep.config.models import GpuPolicy
 from phasesweep.errors import GpuConfigurationError, operator_step
-from phasesweep.runtime.gpu import GpuLeaseTimeoutError, GpuPool, _gpu_lock_path
+from phasesweep.runtime.gpu import GpuLeaseTimeoutError, GpuPool
+from tests.conftest import make_experiment
 
 
 @pytest.fixture(autouse=True)
@@ -36,11 +35,10 @@ def test_mps_policies_share_a_host_lease_without_cuda_visibility(
     """Separate pools serialize MPS work on the same host lock and release it."""
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     monkeypatch.setattr("phasesweep.runtime.gpu.lock_dir", lambda: tmp_path)
-    first = GpuPool.create(n_jobs=1, policy=policy)
-    second = GpuPool.create(n_jobs=2)
+    first = GpuPool.for_phase(make_experiment(gpu_policy=policy).phases[0])
+    second = GpuPool.for_phase(make_experiment(n_jobs=2).phases[0])
 
     assert [device.visible_token for device in first._devices] == ["mps"]
-    assert _gpu_lock_path(first._devices[0]) == tmp_path / "gpu_mps.lock"
     with first.acquire() as assignment:
         assert assignment.visible_devices is None
         assert len(assignment.lease_fds) == 1
@@ -54,28 +52,12 @@ def test_mps_policies_share_a_host_lease_without_cuda_visibility(
         assert len(assignment.lease_fds) == 1
 
 
-@pytest.mark.parametrize("policy", ["single_per_trial", "whole_node"])
-def test_mps_phase_configuration_uses_discovered_pool(policy: GpuPolicy) -> None:
-    """Whole-node MPS runs need no fabricated CUDA device list."""
-    phase = Phase(
-        name="mps",
-        n_trials=1,
-        gpu_policy=policy,
-        search_space={"x": IntParam(type="int", low=0, high=1)},
-    )
-    pool = GpuPool.for_phase(phase)
-    assert [device.visible_token for device in pool._devices] == ["mps"]
-    assert pool._available == [(pool._devices[0],)]
-    if policy == "whole_node":
-        assert _semantic_phase_dump(phase)["whole_node_device_count"] == 1
-
-
 def test_macos_refuses_explicit_cuda_device_lists() -> None:
     """macOS device leases always come from discovery, never CUDA tokens."""
     with pytest.raises(GpuConfigurationError, match="unavailable on macOS") as ids_refused:
-        GpuPool.create(n_jobs=1, explicit_ids=[0])
+        GpuPool.for_phase(make_experiment(gpu_ids=[0]).phases[0])
     with pytest.raises(GpuConfigurationError, match="unavailable on macOS") as devices_refused:
-        GpuPool.create(n_jobs=1, explicit_devices=["GPU-example"])
+        GpuPool.for_phase(make_experiment(gpu_devices=["GPU-example"]).phases[0])
     assert (
         operator_step(ids_refused.value)
         == operator_step(devices_refused.value)
@@ -83,24 +65,15 @@ def test_macos_refuses_explicit_cuda_device_lists() -> None:
     )
 
 
-def test_mps_none_policy_does_not_take_a_host_lease(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Opting out of GPU isolation leaves the MPS device unlocked."""
-    monkeypatch.setattr("phasesweep.runtime.gpu.lock_dir", lambda: tmp_path)
-    pool = GpuPool.create(n_jobs=2, policy="none")
-    with pool.acquire() as assignment:
-        assert assignment.visible_devices is None
-        assert assignment.lease_fds == ()
-    assert not list(tmp_path.glob("gpu_*.lock"))
-
-
 def test_intel_mac_has_no_gpu_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     """Intel Macs retain the no-GPU host rules for single and parallel work."""
     monkeypatch.setattr("phasesweep.runtime.gpu.platform.machine", lambda: "x86_64")
-    for pool in [GpuPool.create(n_jobs=1), GpuPool.create(n_jobs=2, allow_no_gpu=True)]:
+    for pool in [
+        GpuPool.for_phase(make_experiment().phases[0]),
+        GpuPool.for_phase(make_experiment(n_jobs=2, allow_no_gpu_isolation=True).phases[0]),
+    ]:
         with pool.acquire() as assignment:
             assert assignment.visible_devices is None
             assert assignment.lease_fds == ()
     with pytest.raises(GpuConfigurationError, match="no GPUs detected on this Intel Mac"):
-        GpuPool.create(n_jobs=2)
+        GpuPool.for_phase(make_experiment(n_jobs=2).phases[0])

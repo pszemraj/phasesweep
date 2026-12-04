@@ -89,7 +89,7 @@ def _file_log_handler(path: Path) -> Iterator[None]:
     )
     handler.setLevel(logging.DEBUG)
     old_level = logger.level
-    if old_level in (logging.NOTSET, 0) or old_level > logging.INFO:
+    if old_level == logging.NOTSET or old_level > logging.INFO:
         logger.setLevel(logging.INFO)
     logger.addHandler(handler)
     try:
@@ -311,9 +311,7 @@ def _warn_environment_drift(
     if stored_digest == current.digest:
         return
     differences = (
-        capped_listing(
-            [change.text for change in _environment_entries(stored_environment, current.tracked)]
-        )
+        capped_listing(list(_environment_entries(stored_environment, current.tracked).values()))
         if stored_environment is not None
         else ""
     )

@@ -74,7 +74,7 @@ from phasesweep.evidence.baseline import ReadPath, read_paths, walk_directory
 from phasesweep.evidence.evaluation import (
     TrialPathError,
     resolve_evidence_file,
-    retained_evidence_digests,
+    retained_evidence_files,
     trial_file,
 )
 from phasesweep.runtime.files import entry_exists, file_sha256, fsync_directory
@@ -588,14 +588,11 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
 
 
 def _remove_tree(path: Path) -> None:
-    """Remove a directory tree, or a single entry, without following links.
+    """Remove a directory tree without following links.
 
-    :param Path path: Entry to remove.
+    :param Path path: Directory tree to remove.
     """
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    else:
-        path.unlink(missing_ok=True)
+    shutil.rmtree(path)
 
 
 def _retain_results(
@@ -635,13 +632,13 @@ def _retain_results(
             continue
         digest = file_sha256(source)
         # A reader takes the one copy a path has, so another retained copy wins.
-        if retained_evidence_digests(attempt_dir, relative) - {digest}:
+        if retained_evidence_files(attempt_dir, relative).keys() - {digest}:
             # The retained version is authoritative only while it is readable and intact.
             resolve_evidence_file(entry.path, attempt_dir, relative)
             continue
         measurement = _SharedMeasurement(launch.attempt_id, relative, digest, source.stat().st_size)
         _preserve_shared_measurements(entry.path, [measurement])
-        if digest not in retained_evidence_digests(attempt_dir, relative):
+        if digest not in retained_evidence_files(attempt_dir, relative):
             raise PruneRefusedError(
                 f"{source} changed while prune copied it, so trial {entry.trial}'s directory "
                 "was kept.",

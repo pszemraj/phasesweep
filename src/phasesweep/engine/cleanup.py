@@ -82,7 +82,7 @@ def project_stale_trials(
         outcomes = _unique_trial_outcomes(mirror.study_name, mirror.get_trials(deepcopy=False))
         for trial in mirror.get_trials(deepcopy=False, states=(_RUNNING,)):
             outcome = outcomes.get(trial.number)
-            predicted = _stale_trial_settlement(trial, outcome).state
+            settlement = _stale_trial_settlement(trial, outcome)
             environment = _trial_environment(mirror, trial)
             if environment is not None and environment != trial.user_attrs.get(
                 TRAINER_ENV_DIGEST_ATTR
@@ -90,7 +90,7 @@ def project_stale_trials(
                 optuna.Trial(mirror, trial._trial_id).set_user_attr(
                     TRAINER_ENV_DIGEST_ATTR, environment
                 )
-            if predicted == "EVIDENCE_PENDING":
+            if settlement.state == "EVIDENCE_PENDING":
                 evidence_pending = True
                 if not assume_pending_failures:
                     return RecoveryProjection(studies, running, True)
@@ -107,7 +107,8 @@ def project_stale_trials(
                     mirror,
                     trial,
                     None,
-                    record=_trial_attempt(trial, phase_name) if predicted == "FAIL" else None,
+                    settlement,
+                    record=_trial_attempt(trial, phase_name) if settlement.failure else None,
                     experiment=experiment,
                 )
             _record_cleanup_recovery(mirror, trial)
@@ -123,7 +124,7 @@ def _recover_study_trials(
     confirm: bool,
     report: _PreflightCleanupReport | None = None,
     recovered_attempts: dict[str, _AttemptRecord] | None = None,
-) -> tuple[int, int]:
+) -> None:
     """Confirm cleanup of a study's cleanup-uncertain terminal trials and settle its stale RUNNING ones.
 
     :param optuna.Study study: Study being recovered.
@@ -138,8 +139,6 @@ def _recover_study_trials(
         attempt identity or process cleanup could not be proven safe.
     :raises StudyStorageUnavailableError: Cleanup succeeded but a settlement could not be
         recorded.
-    :return tuple[int, int]: Terminal trials confirmed clean and RUNNING trials settled, or
-        found when inspecting.
     """
     report = report or _PreflightCleanupReport()
     try:
@@ -150,7 +149,6 @@ def _recover_study_trials(
             f"Could not inspect study {study.study_name!r} for stale trials.",
             action=OperatorAction.RESTORE_LEDGER,
         ) from exc
-    confirmed = reaped = 0
     for trial in trials:
         terminal = trial.number in uncertain
         if not terminal and trial.state != _RUNNING:
@@ -207,10 +205,9 @@ def _recover_study_trials(
         if recovered_attempts is not None and record is not None:
             recovered_attempts[record.attempt_id] = record
         if terminal:
-            confirmed += 1
+            report.cleanup_recovered_trials += 1
         else:
-            reaped += 1
-    return confirmed, reaped
+            report.reaped_running_trials += 1
 
 
 def _previously_recovered_attempt_locations(

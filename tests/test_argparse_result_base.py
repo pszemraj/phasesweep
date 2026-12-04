@@ -6,14 +6,12 @@ from pathlib import Path
 
 import pytest
 import yaml
-from click.testing import CliRunner
 
 from phasesweep import run_experiment
-from phasesweep.cli import cli
 from phasesweep.config.models import Phase
 from phasesweep.engine.paths import _generation_summary_path
 from phasesweep.runtime.json import JsonObject
-from tests.conftest import make_experiment, write_constant_trainer
+from tests.conftest import invoke_cli, make_experiment, write_constant_trainer
 from tests.ledger_fixtures import published_generation_id
 
 
@@ -39,8 +37,7 @@ def test_argparse_result_reports_producing_base_after_current_config_edit(
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
 
     if surface.startswith("show-winners"):
-        result = CliRunner().invoke(cli, ["show-winners", str(config_path)])
-        assert result.exit_code == 0, result.output
+        result = invoke_cli(["show-winners", str(config_path)])
         producing = yaml.safe_load(result.output.split("=== p ===", 1)[0])
         assert producing["trainer_config"] == recorded_base
         assert "edited-base" not in result.output

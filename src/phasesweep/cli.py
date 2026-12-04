@@ -114,11 +114,9 @@ from phasesweep.next_steps import (
 from phasesweep.reporting import progress_values, report_objective
 from phasesweep.run_report import (
     INTERRUPTED_LABEL,
-    Banner,
-    LogLine,
-    Summary,
     banner,
     interrupted_clause,
+    log_path_lines,
 )
 from phasesweep.runtime.console import ConsoleHandler
 from phasesweep.runtime.files import atomic_create_text, entry_exists, private_atomic_write_text
@@ -299,7 +297,11 @@ def main() -> None:
             # log there must not raise a second error over the first.
             logged = False
         if logged and run_log is not None:
-            _print_block(LogLine(str(run_log.resolve())))
+            _print_lines(
+                log_path_lines(
+                    str(run_log.resolve()), terminal_width(sys.stderr), color=use_color(sys.stderr)
+                )
+            )
 
 
 def _error_boundary() -> None:
@@ -627,13 +629,15 @@ def run(
         run_log = _run_log_path(config)
         if not dry_run:
             _RUN_LOG.set(run_log)
-            _print_block(
+            _print_lines(
                 banner(
                     config,
                     config_path=display_path(config_path),
                     workdir=display_path(_experiment_dir(config)),
                     log_path=str(run_log.resolve()),
                     from_phase=from_phase,
+                    width=terminal_width(sys.stderr),
+                    color=use_color(sys.stderr),
                 )
             )
         finished: list[TerminalReport] = []
@@ -663,7 +667,7 @@ def run(
             raise
         else:
             if not dry_run and finished:
-                _print_block(
+                _print_lines(
                     closing_block(
                         config,
                         finished[-1],
@@ -672,6 +676,8 @@ def run(
                         config_path=config_path,
                         settings=settings,
                         from_phase=from_phase,
+                        width=terminal_width(sys.stderr),
+                        color=use_color(sys.stderr),
                     )
                 )
         finally:
@@ -682,13 +688,11 @@ def run(
                 echo_sync_step(config, config_path, settings)
 
 
-def _print_block(block: Banner | Summary | LogLine) -> None:
-    """Write a block the run prints but does not log to stderr, fitted to its width and colour.
+def _print_lines(lines: list[str]) -> None:
+    """Write one rendered block to stderr.
 
-    :param Banner | Summary | LogLine block: The block to draw.
+    :param list[str] lines: Rendered lines of the block.
     """
-    stream = sys.stderr
-    lines = block.render(terminal_width(stream), color=use_color(stream))
     click.echo("\n".join(lines), err=True)
 
 
@@ -1621,8 +1625,12 @@ def init_catalog(from_configs: tuple[Path, ...], output: Path) -> None:
         """Validate the staged catalog and record where it is published.
 
         :param Path staged: The staged catalog.
+        :raises CatalogError: A cataloged config failed validation.
         """
         registry = Registry.load(staged)
+        if registry.failures:
+            first = registry.failures[0]
+            raise CatalogError(first.error or first.experiment_id, suggestion=first.suggestion)
         private_atomic_write_text(registry.state_dir / "origin", str(output.resolve()) + "\n")
 
     try:
@@ -1631,7 +1639,7 @@ def init_catalog(from_configs: tuple[Path, ...], output: Path) -> None:
     except CatalogError as exc:
         _refuse("mcp init-catalog", with_fix(exc, exc.suggestion))
     except OSError as exc:
-        _refuse("mcp init-catalog", f"cannot write {output}: {exc}")
+        _refuse("mcp init-catalog", f"cannot write {output}: {exc}", status=_FAILURE_EXIT)
     if not written:
         _refuse("mcp init-catalog", _overwrite_refusal(output))
     click.echo(f"wrote {output}")

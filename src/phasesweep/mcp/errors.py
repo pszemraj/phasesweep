@@ -167,20 +167,6 @@ class UnknownRunError(McpToolError):
         )
 
 
-class UnreadableRunRecordError(McpToolError):
-    """Raised when a requested run has persisted evidence but no readable handle."""
-
-    def __init__(self, run_id: str) -> None:
-        """Direct the agent to the operator's state inventory check.
-
-        :param str run_id: Run whose handle or sibling evidence exists.
-        """
-        super().__init__(
-            f"MCP state has an unreadable or orphaned record for run {run_id!r}. "
-            f"Ask the operator to run {CHECK_CATALOG_COMMAND} and resolve it."
-        )
-
-
 class InvalidPhaseError(McpToolError):
     """Raised when a ``from_phase`` is not a declared phase of the experiment."""
 
@@ -289,23 +275,6 @@ class RunSnapshotUnavailableError(McpToolError):
         super().__init__(
             f"saved config snapshot for run {run_id!r} is unavailable or invalid, so the run "
             "cannot be monitored. Report this to the operator."
-        )
-
-
-class RunResultSnapshotUnavailableError(McpToolError):
-    """Raised when a terminal run lacks its immutable result snapshot."""
-
-    def __init__(self, run_id: str, finalization_state: str | None = None) -> None:
-        """Create a terminal-result-snapshot tool error.
-
-        :param str run_id: MCP run id whose terminal result snapshot is unusable.
-        :param str | None finalization_state: Persisted snapshot finalization state, if known.
-        """
-        state = f" (finalization state: {finalization_state})" if finalization_state else ""
-        super().__init__(
-            f"terminal result snapshot for run {run_id!r} is unavailable or invalid{state}. "
-            "Retry once after a short delay if finalization is still pending; otherwise report "
-            "it to the operator."
         )
 
 

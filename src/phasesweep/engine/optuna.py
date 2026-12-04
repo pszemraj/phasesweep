@@ -25,7 +25,6 @@ from phasesweep.config.search import (
     Repeats,
     Sampler,
     SearchParam,
-    grid_search_space,
     sampler_search_space,
 )
 from phasesweep.engine.bounds import trial_bound_violations
@@ -49,12 +48,10 @@ from phasesweep.engine.state import (
     _recorded_identity,
     _trial_interrupted,
 )
-from phasesweep.runtime.json import JsonObject, dump_json, json_object
+from phasesweep.runtime.json import JsonObject, dump_json
 
 if TYPE_CHECKING:
     from optuna.samplers._cmaes import CmaClass
-
-    from phasesweep.engine.publication_validation import ValidatedWinner
 
 
 @dataclass(frozen=True)
@@ -81,8 +78,7 @@ class _PhaseTrialStats:
 
     ``running_attempts`` is ``None`` exactly when ``available`` is false. ``generation_counts``
     counts producing rows of every study, not their copies. ``published_trial_available`` is true
-    when the snapshot holds the published trial with its study's count boundary met. ``studies``
-    lists the phase's studies, oldest first.
+    when the snapshot holds the published trial with its study's count boundary met.
     """
 
     counts: dict[str, int]
@@ -90,7 +86,6 @@ class _PhaseTrialStats:
     generation_counts: dict[str, dict[str, int]]
     running_attempts: list[_TrialRef] | None
     published_trial_available: bool = False
-    studies: tuple[optuna.Study, ...] = ()
     #: The addressed study's results that reran an interrupted trial.
     reruns: InterruptedReruns = InterruptedReruns()
 
@@ -146,61 +141,6 @@ def _measured_draw_positions(trials: Sequence[optuna.trial.FrozenTrial]) -> set[
         for trial in trials
         if trial.state == optuna.trial.TrialState.COMPLETE
     }
-
-
-def _published_phase_trial_refs(
-    summary: Mapping[str, object] | None,
-    *,
-    winners: Mapping[str, ValidatedWinner] | None = None,
-) -> dict[str, _TrialRef | None]:
-    """Return each published phase's local winning-trial identity.
-
-    :param Mapping[str, object] | None summary: Already-resolved publication summary.
-    :param Mapping[str, ValidatedWinner] | None winners: Validated winner artifacts that
-        name their selecting studies, for callers checking the ledger.
-    :return dict[str, _TrialRef | None]: Local trial identities by phase, with
-        their known finished and measured count boundary; None when a published
-        phase does not record a complete identity.
-    """
-    refs: dict[str, _TrialRef | None] = {}
-    phases = (summary or {}).get("phases", ())
-    if not isinstance(phases, Iterable):
-        raise TypeError("the summary's phases are not iterable")
-    for item in phases:
-        if not isinstance(item, Mapping) or not isinstance(item.get("name"), str):
-            continue
-        name = item["name"]
-        number = item.get("trial_number")
-        generation = item.get("generation_id")
-        attempt = item.get("attempt_id")
-        completion = item.get("completion")
-        finished, measured = (
-            count
-            if isinstance(completion, Mapping)
-            and type(count := completion.get(key)) is int
-            and count >= 0
-            else None
-            for key in ("finished_trials", "measured_trials")
-        )
-        winner = None if winners is None else winners.get(name)
-        refs[name] = (
-            _TrialRef(
-                number,
-                generation,
-                attempt,
-                finished,
-                measured,
-                study_name=None if winner is None else winner.study_name,
-            )
-            if isinstance(number, int)
-            and not isinstance(number, bool)
-            and isinstance(generation, str)
-            and generation
-            and isinstance(attempt, str)
-            and attempt
-            else None
-        )
-    return refs
 
 
 def published_history_issue(
@@ -389,24 +329,19 @@ class _PositionGridSampler(optuna.samplers.BaseSampler):
     ) -> None:
         """Keep configurations shuffled and their repeat values consecutive.
 
-        :param Mapping[str, SearchParam] search_space: The phase's sampler search space,
-            repeat axis included.
+        :param Mapping[str, SearchParam] search_space: The phase's search space, excluding the repeat axis.
         :param int | None seed: Seed for the configuration shuffle; None uses zero.
-        :param Repeats | None repeats: Repeat axis to group in its configured value order.
-        :raises ValueError: A parameter cannot be represented as a grid or the grid is too large.
+        :param Repeats | None repeats: The separate repeat axis, grouped in its configured value order.
         """
-        grid_search_space(search_space)
         self._seed = seed
         self._repeats = repeats
-        own = {
-            name: dump_json(param)
-            for name, param in search_space.items()
-            if repeats is None or name != repeats.key
-        }
         self._own_history: list[SearchSpaceEntry] = [
-            {"search_space": json_object(own), "first_position": 0}
+            {
+                "search_space": {name: dump_json(param) for name, param in search_space.items()},
+                "first_position": 0,
+            }
         ]
-        self._names = grid_axis_names(list(own), repeats)
+        self._names = grid_axis_names(list(search_space), repeats)
         self._orders: dict[str, list[GridCell]] = {}
 
     def cell_order(self, study: optuna.Study) -> list[GridCell]:
@@ -490,20 +425,8 @@ class _PositionGridSampler(optuna.samplers.BaseSampler):
         return self.cell_order(study)[grid_id][self._names.index(param_name)]
 
 
-class _ThreadRandomState(threading.local):
-    """The random state the calling thread's draw in progress seeded."""
-
-    state: LazyRandomState | None = None
-
-    def current(self) -> LazyRandomState:
-        """Return the calling thread's random state.
-
-        :raises RuntimeError: No draw on this thread seeded one.
-        :return LazyRandomState: The state the draw in progress seeded.
-        """
-        if self.state is None:
-            raise RuntimeError("A position-seeded sampler drew before it seeded its random state.")
-        return self.state
+class _ThreadRandomState(LazyRandomState, threading.local):
+    """Keep each Optuna worker's random stream independent."""
 
 
 class _PositionTPESampler(optuna.samplers.TPESampler):
@@ -516,26 +439,10 @@ class _PositionTPESampler(optuna.samplers.TPESampler):
         :param int n_startup_trials: Random trials before TPE fits its model.
         :param bool constant_liar: Whether running trials count as pessimistic observations.
         """
-        self._thread_rng = _ThreadRandomState()
         super().__init__(seed=seed, n_startup_trials=n_startup_trials, constant_liar=constant_liar)
+        self._rng = _ThreadRandomState(seed)
         self._base_seed = seed
         self._random_sampler = _PositionRandomSampler(seed=seed)
-
-    @property
-    def _rng(self) -> LazyRandomState:
-        """Return the stream the calling thread's candidate draw seeded.
-
-        :return LazyRandomState: That thread's position-seeded state.
-        """
-        return self._thread_rng.current()
-
-    @_rng.setter
-    def _rng(self, value: LazyRandomState) -> None:
-        """Set the calling thread's candidate stream.
-
-        :param LazyRandomState value: The state its next candidate draw uses.
-        """
-        self._thread_rng.state = value
 
     def reseed_rng(self) -> None:
         """Do nothing: every draw seeds its own stream from its draw position."""
@@ -559,7 +466,7 @@ class _PositionTPESampler(optuna.samplers.TPESampler):
         """
         position = _draw_position(study, trial)
         label = f"tpe:{param_name}"
-        self._rng = LazyRandomState(
+        self._rng.rng.seed(
             _derived_seed(self._base_seed, _study_namespace(study.study_name), position, label)
         )
         return super().sample_independent(study, trial, param_name, param_distribution)
@@ -573,29 +480,13 @@ class _PositionCmaEsSampler(optuna.samplers.CmaEsSampler):
 
         :param int seed: Base seed supplied by the phase's sampler config.
         """
-        self._thread_rng = _ThreadRandomState()
         self._draw_space: ContextVar[
             tuple[dict[str, optuna.distributions.BaseDistribution], optuna.study.StudyDirection]
             | None
         ] = ContextVar("cmaes_draw_space", default=None)
         super().__init__(seed=seed, independent_sampler=_PositionRandomSampler(seed=seed))
+        self._cma_rng = _ThreadRandomState(seed)
         self._base_seed = seed
-
-    @property
-    def _cma_rng(self) -> LazyRandomState:
-        """Return the stream the calling thread's relative draw seeded.
-
-        :return LazyRandomState: That thread's position-seeded state.
-        """
-        return self._thread_rng.current()
-
-    @_cma_rng.setter
-    def _cma_rng(self, value: LazyRandomState) -> None:
-        """Set the calling thread's relative-draw stream.
-
-        :param LazyRandomState value: The state its next relative draw uses.
-        """
-        self._thread_rng.state = value
 
     def sample_relative(
         self,
@@ -613,7 +504,7 @@ class _PositionCmaEsSampler(optuna.samplers.CmaEsSampler):
             to the independent sampler.
         """
         position = _draw_position(study, trial)
-        self._cma_rng = LazyRandomState(
+        self._cma_rng.rng.seed(
             _derived_seed(self._base_seed, _study_namespace(study.study_name), position, "cmaes")
         )
         positioned = copy.copy(trial)
@@ -708,16 +599,14 @@ def _build_sampler(
     """Construct the Optuna sampler for a phase from its YAML ``sampler`` block.
 
     :param Sampler cfg: Parsed sampler config (type, seed, startup-trials, etc.).
-    :param dict[str, SearchParam] search_space: The sampler axes, including repeats
-        (:func:`phasesweep.config.search.sampler_search_space`).
+    :param dict[str, SearchParam] search_space: The phase's own search space, excluding the repeat axis.
     :param int n_jobs: Phase parallelism; enables TPE's ``constant_liar`` heuristic when
         ``n_jobs > 1``.
     :param Repeats | None repeats: The phase's repeats block.
-    :raises ValueError: The validated grid search space cannot be enumerated.
     :return optuna.samplers.BaseSampler: A position-seeded sampler when seeded, Optuna's own
-        when not, and a never-consulted random sampler for an empty search space.
+        when not, and a never-consulted random sampler for an empty search space without repeats.
     """
-    if not search_space:
+    if not search_space and repeats is None:
         return optuna.samplers.RandomSampler(seed=cfg.seed)
     if cfg.type == "tpe":
         with warnings.catch_warnings():

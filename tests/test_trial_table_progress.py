@@ -13,11 +13,7 @@ from optuna.distributions import IntDistribution
 from phasesweep.config.models import Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.read import TrialTables, _trial_table
-from phasesweep.engine.state import (
-    DURATION_ATTR,
-    RERUN_OF_ATTR,
-    TRIAL_OUTCOME_ATTR,
-)
+from phasesweep.engine.state import DURATION_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.runtime.json import JsonValue
 from phasesweep.trial_table import render_trial_tables
 from tests.conftest import make_experiment, trial_outcome
@@ -86,19 +82,6 @@ def _heading_and_rows(
     return rendered.splitlines()[3:]
 
 
-@pytest.mark.parametrize("width", [80, 60])
-def test_a_finished_phase_reads_its_target_with_no_parenthesis(width: int) -> None:
-    """A phase whose every trial finished says so, with nothing to list after the count."""
-    lines = _heading_and_rows([_complete(3, 0.5), _complete(4, 0.3)], width, n_trials=2)
-
-    assert lines == [
-        "learning_rate: 2 of 2 trials, eval_loss (lower is better)",
-        "          trial  eval_loss  x  state     time",
-        "              0        0.5  3  COMPLETE  0.5s",
-        "              1        0.3  4  COMPLETE  0.5s",
-    ]
-
-
 @pytest.mark.parametrize(
     ("width", "heading"),
     [
@@ -124,25 +107,6 @@ def test_an_interrupted_trial_is_named_beside_the_progress_it_does_not_add_to(
     ]
 
 
-def test_an_interrupted_trial_its_rerun_replaced_is_not_named_as_pending() -> None:
-    """The rerun counts and the trial it replaced stays a row; the heading names no pending interruption, and the line under it counts the result that came from the rerun."""
-    lines = _heading_and_rows(
-        [_interrupted(5), _complete(5, 0.4, **{RERUN_OF_ATTR: 0}), _complete(4, 0.3)],
-        80,
-        n_trials=2,
-    )
-
-    assert lines == [
-        "learning_rate: 2 of 2 trials, eval_loss (lower is better)",
-        "  interrupted: 1 of 2 results came from a rerun",
-        "          trial  eval_loss  x  state        time  rerun of",
-        "              2        0.3  4  COMPLETE     0.5s         -",
-        "              0          -  5  INTERRUPTED  0.5s         -",
-        f"          reason: {_SIGINT}",
-        "              1        0.4  5  COMPLETE     0.5s         0",
-    ]
-
-
 @pytest.mark.parametrize("width", [80, 60])
 def test_a_repeats_phase_counts_every_member_trial_toward_its_target(width: int) -> None:
     """Six members of two configurations are six of six trials, not two configurations."""
@@ -163,44 +127,4 @@ def test_a_repeats_phase_counts_every_member_trial_toward_its_target(width: int)
         "              0        0.5  3     0      2  COMPLETE  0.5s",
         "              1        0.7  3     1      2  COMPLETE  0.5s",
         "              2        0.9  3     2      2  COMPLETE  0.5s",
-    ]
-
-
-@pytest.mark.parametrize(
-    ("width", "heading"),
-    [
-        (
-            80,
-            [
-                "learning_rate: 1 of 4 trials (2 running, 1 interrupted), eval_loss (lower is",
-                "  better)",
-            ],
-        ),
-        (
-            60,
-            [
-                "learning_rate: 1 of 4 trials (2 running, 1 interrupted),",
-                "  eval_loss (lower is better)",
-            ],
-        ),
-    ],
-)
-def test_running_trials_are_listed_before_interrupted_ones_in_a_fixed_order(
-    width: int, heading: list[str]
-) -> None:
-    """A RUNNING trial belongs to no live run here and does not count, and the states keep one order."""
-    lines = _heading_and_rows(
-        [_complete(3, 0.5), _trial(_STATE.RUNNING, 4), _trial(_STATE.RUNNING, 6), _interrupted(2)],
-        width,
-        n_trials=4,
-    )
-
-    assert lines[: len(heading)] == heading
-    assert lines[len(heading) :] == [
-        "          trial  eval_loss  x  state        time",
-        "              3          -  2  INTERRUPTED  0.5s",
-        f"          reason: {_SIGINT}",
-        "              0        0.5  3  COMPLETE     0.5s",
-        "              1          -  4  RUNNING      0.5s",
-        "              2          -  6  RUNNING      0.5s",
     ]

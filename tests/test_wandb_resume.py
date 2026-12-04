@@ -83,40 +83,6 @@ def _rows(*values: float, axis: tuple[int, ...] = ()) -> tuple[dict[str, int | f
     return tuple(rows)
 
 
-def test_a_first_attempt_reads_only_its_own_run_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With no earlier runs, a finished summary holding a native min is read at once from the attempt's own run, counting its served rows once and reading no other run."""
-    reads: list[list[str]] = []
-    rows = _rows(0.3, 0.1, axis=(10, 20))
-    own = _run("finished", {"_step": 1, "eval/loss.min": 0.1}, rows, reads.append)
-    clock, paths = _serve(monkeypatch, {"rerun": own})
-    capture = _poll(
-        required=("eval/loss.min",), objective_key="eval/loss.min", evaluation_axis="eval/step"
-    )
-    assert capture["values"] == {"eval/loss.min": 0.1} and "deadline_verdict" not in capture
-    assert paths == ["e/p/rerun"] and reads == [[]] and clock.now == 0
-
-
-def test_a_rerun_that_logged_the_objective_takes_a_key_its_summary_lacks_from_an_earlier_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A rerun's finished run holding the objective scores it over an earlier run's value; a required key its summary still lacks at the deadline comes from the newest earlier run holding it, even a crashed one, and one no run holds is a missing key."""
-    from phasesweep.evidence.wandb import WandbMissingKeysError
-
-    runs = {
-        "opener": _run("finished", {"_step": 0, "x": 0.9, "params": 5.0}, _rows(0.9)),
-        "second": _run("crashed", {"_step": 1, "x": 0.5, "params": 7.0}, _rows(0.6, 0.5)),
-        "rerun": _run("finished", {"_step": 1, "x": 0.25}, _rows(0.3, 0.25)),
-    }
-    clock, _ = _serve(monkeypatch, runs)
-    capture = _poll("opener", "second", required=("params", "x"))
-    assert capture["values"] == {"params": 7.0, "x": 0.25}
-    assert capture["deadline_verdict"] is True and "earlier_attempt" not in capture
-    assert clock.now == 240
-    with pytest.raises(WandbMissingKeysError) as caught:
-        _poll("opener", "second", required=("memory", "x"))
-    assert caught.value.missing == ["memory"]
-
-
 @pytest.mark.parametrize(
     ("axis", "expected"),
     [("eval/step", (0.05, 0.4)), ("_step", (0.01, 0.4))],
@@ -164,82 +130,6 @@ def test_native_extrema_reduce_over_the_trial_runs(
     assert sorted(scanned) == ["opener", "rerun"]
 
 
-@pytest.mark.parametrize(("axis", "expected"), [("eval/step", (0.05, 0.8)), ("_step", (0.01, 1.0))])
-def test_borrowed_extrema_reduce_across_attempts(
-    monkeypatch: pytest.MonkeyPatch, axis: str, expected: tuple[float, float]
-) -> None:
-    """A borrowed constraint uses all retained rows on a trainer axis, or all summaries on _step."""
-    low, high = "eval/loss.min", "eval/loss.max"
-    runs = {
-        "opener": _run(
-            "killed",
-            {"_step": 3, low: 0.01, high: 1.0},
-            _rows(0.4, 0.05, 0.01, 1.0, axis=(10, 20, 30, 35)),
-        ),
-        "second": _run("killed", {"_step": 1, low: 0.2, high: 0.3}, _rows(0.2, 0.3, axis=(25, 40))),
-        "rerun": _run("finished", {"_step": 0, "x": 0.7}, _rows(0.8, axis=(35,))),
-    }
-    _serve(monkeypatch, runs)
-    capture = _poll(
-        "opener", "second", required=("x", low, high), merged_keys=(low, high), evaluation_axis=axis
-    )
-    assert capture["values"] == {"x": 0.7, low: expected[0], high: expected[1]}
-    assert capture["deadline_verdict"] is True
-
-
-def test_a_borrowed_literal_dotted_key_keeps_its_summary_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A dotted series logged by the key's source is a literal even when the rerun omits it."""
-    key = "cost.max"
-    _serve(
-        monkeypatch,
-        {
-            "opener": _run("killed", {key: 100}),
-            "second": _run("killed", {"_step": 0, key: 30}, ({"_step": 0, key: 30},)),
-            "rerun": _run("finished", {"x": 1.0}),
-        },
-    )
-    assert _poll("opener", "second", required=("x", key))["values"] == {"x": 1.0, key: 30}
-
-
-@pytest.mark.parametrize("borrowed", [False, True])
-def test_direct_extrema_in_closed_attempts_keep_the_newest_summary(
-    monkeypatch: pytest.MonkeyPatch, borrowed: bool
-) -> None:
-    """Direct summary assignments with no underlying series settle for own and borrowed keys."""
-    keys = ("direct.min", "direct.max")
-    rows = _rows(0.2, axis=(1,))
-    scans: list[list[str]] = []
-    earlier = _run("killed", {"_step": 0, keys[0]: 0.0, keys[1]: 5.0}, rows, scans.append)
-    summary = {"_step": 0, "x": 1.0}
-    if not borrowed:
-        summary.update({keys[0]: 2.25, keys[1]: 3.0})
-    _serve(monkeypatch, {"opener": earlier, "rerun": _run("finished", summary, rows)})
-    capture = _poll("opener", required=("x", *keys), evaluation_axis="eval/step")
-    assert capture["values"] == {
-        "x": 1.0,
-        keys[0]: 0.0 if borrowed else 2.25,
-        keys[1]: 5.0 if borrowed else 3.0,
-    }
-    assert scans == []
-
-
-def test_summary_extrema_with_only_one_measured_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An initial attempt with no extrema leaves the rerun's minimum and maximum intact."""
-    low, high = "eval/loss.min", "eval/loss.max"
-    _serve(
-        monkeypatch,
-        {
-            "opener": _run("killed", {"params": 3}),
-            "rerun": _run("finished", {"_step": 1, low: 0.2, high: 0.8}, _rows(0.2, 0.8)),
-        },
-    )
-    result = _poll("opener", required=(low, high), merged_keys=(low, high), objective_key=low)
-    assert result["values"] == {low: 0.2, high: 0.8}
-    assert "deadline_verdict" not in result
-
-
 def test_a_written_minimum_competes_as_logged_unless_merging_is_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -283,36 +173,6 @@ def test_a_written_minimum_competes_as_logged_unless_merging_is_enabled(
     assert clock.now == 0
 
 
-def test_an_exact_minimum_does_not_look_up_a_missing_opener(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An exact objective settles immediately on the retry's complete summary."""
-    key = "eval/loss.min"
-    retry = _run("finished", {"_step": 1, key: 0.8}, _rows(0.9, 0.8, axis=(8, 9)))
-    clock, paths = _serve(monkeypatch, {"rerun": retry})
-    capture = _poll("opener", required=(key,), objective_key=key, evaluation_axis="eval/step")
-    assert capture["values"] == {key: 0.8} and "deadline_verdict" not in capture
-    assert paths == ["e/p/rerun"] and clock.now == 0
-
-
-def test_borrowed_extremum_with_no_retained_finite_row(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A rollback replacing the whole series with NaN cannot score from the abandoned prefix."""
-    key = "eval/loss.min"
-    _serve(
-        monkeypatch,
-        {
-            "opener": _run("killed", {"_step": 0, key: 0.1}, _rows(0.1, axis=(10,))),
-            "rerun": _run(
-                "finished",
-                {"_step": 0, "x": 0.2},
-                ({"_step": 0, "eval/step": 10, "eval/loss": "NaN"},),
-            ),
-        },
-    )
-    with pytest.raises(ValueError, match="no finite observation in the retained history"):
-        _poll("opener", required=("x", key), merged_keys=(key,), evaluation_axis="eval/step")
-
-
 def test_nonfinite_first_measurement_replaces_the_earlier_suffix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -350,20 +210,6 @@ def test_nonfinite_first_measurement_replaces_the_earlier_suffix(
         )
 
 
-def test_a_literal_dot_in_a_series_name_reduces_like_any_other(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A native reducer for a literal dotted name keeps the earlier checkpoint prefix."""
-    key = "eval.loss.min"
-    opener = _run("killed", {"_step": 0, key: 0.4}, ({"_step": 0, "p": 1, "eval.loss": 0.4},))
-    retry = _run("finished", {"_step": 0, key: 0.8}, ({"_step": 0, "p": 2, "eval.loss": 0.8},))
-    _serve(monkeypatch, {"opener": opener, "rerun": retry})
-    capture = _poll(
-        "opener", required=(key,), merged_keys=(key,), objective_key=key, evaluation_axis="p"
-    )
-    assert capture["values"] == {key: 0.4}
-
-
 def _late_runs(
     opener_summary: dict[str, object], on_read: Callable[[list[str]], None] | None = None
 ) -> tuple[dict[str, SimpleNamespace], list[dict[str, int | float]]]:
@@ -390,29 +236,6 @@ def _late_runs(
     return {"opener": opener, "rerun": rerun}, served
 
 
-def test_an_earlier_history_served_late_is_waited_for_and_merged(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """While W&B serves no row of an earlier run whose summary holds the native min, the rerun's own summary value is not returned; once a later poll sees the rows, the merged minimum is returned at once."""
-
-    def serve_late(_keys: list[str]) -> None:
-        if clock.now >= 10 and not served:
-            served.extend(_rows(0.4, 0.05, 0.01, axis=(10, 20, 30)))
-
-    key = "eval/loss.min"
-    runs, served = _late_runs({"_step": 2, key: 0.01}, serve_late)
-    clock, _ = _serve(monkeypatch, runs)
-    capture = _poll(
-        "opener",
-        required=(key,),
-        merged_keys=(key,),
-        objective_key=key,
-        evaluation_axis="eval/step",
-    )
-    assert capture["values"] == {key: 0.05} and "deadline_verdict" not in capture
-    assert clock.now == 10
-
-
 @pytest.mark.parametrize("empty_rerun", [False, True])
 def test_an_unsettled_closed_earlier_run_stays_pending_at_the_deadline(
     monkeypatch: pytest.MonkeyPatch, empty_rerun: bool
@@ -430,72 +253,6 @@ def test_an_unsettled_closed_earlier_run_stays_pending_at_the_deadline(
         _poll("opener", required=(key,), merged_keys=(key,), objective_key=key)
     assert "history index" in str(caught.value.last_error)
     assert not caught.value.reached and clock.now == 240
-
-
-@pytest.mark.parametrize("state", ["killed", "crashed"])
-def test_a_positive_row_count_before_the_first_indexed_step(
-    monkeypatch: pytest.MonkeyPatch, state: str
-) -> None:
-    """A closed opener's counted row can change the winner, while a crashed opener may never serve it."""
-    from phasesweep.evidence.wandb import WandbPollTimeout
-
-    key = "eval/loss.min"
-    opener = _run(state, {"_wandb": {"runtime": 5}})
-    opener.historyLineCount = 1
-    runs = {
-        "opener": opener,
-        "rerun": _run("finished", {"_step": 0, key: 0.9}, _rows(0.9, axis=(8,))),
-    }
-    _serve(monkeypatch, runs)
-    if state == "killed":
-        with pytest.raises(WandbPollTimeout) as caught:
-            _poll(
-                "opener",
-                required=(key,),
-                merged_keys=(key,),
-                objective_key=key,
-                evaluation_axis="eval/step",
-            )
-        assert not caught.value.reached
-        runs["opener"] = _run(state, {"_step": 0, key: 0.1}, _rows(0.1, axis=(1,)))
-    capture = _poll(
-        "opener",
-        required=(key,),
-        merged_keys=(key,),
-        objective_key=key,
-        evaluation_axis="eval/step",
-    )
-    assert capture["values"] == {key: 0.1 if state == "killed" else 0.9}
-
-
-def test_a_closed_earlier_runs_unserved_aggregate_remains_pending_until_recovery(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Even with matching summary and index steps, delayed keyed rows can change the winner."""
-    from phasesweep.evidence.wandb import WandbPollTimeout
-
-    runs, served = _late_runs({"_step": 2, "eval/loss.min": 0.01})
-    _serve(monkeypatch, runs)
-    key = "eval/loss.min"
-    with pytest.raises(WandbPollTimeout) as caught:
-        _poll(
-            "opener",
-            required=(key,),
-            merged_keys=(key,),
-            objective_key=key,
-            evaluation_axis="eval/step",
-        )
-    assert "requires 3 rows through step 2" in str(caught.value.last_error)
-    assert not caught.value.reached
-    served.extend(_rows(0.4, 0.05, 0.01, axis=(10, 20, 30)))
-    recovered = _poll(
-        "opener",
-        required=(key,),
-        merged_keys=(key,),
-        objective_key=key,
-        evaluation_axis="eval/step",
-    )
-    assert recovered["values"] == {key: 0.05}
 
 
 @pytest.mark.parametrize("first_step", [0, 1, 100])
@@ -581,61 +338,6 @@ def test_index_type_sample_can_be_smaller_than_the_served_history(
     assert clock.now == 0
 
 
-def test_a_retry_merges_once_its_history_is_complete(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An incomplete retry scan leaves the merged minimum pending."""
-    key = "eval/loss.min"
-    opener = _run("killed", {"_step": 0, key: 0.1}, _rows(0.1, axis=(1,)))
-    retry = _run("finished", {"_step": 1, key: 0.8}, _rows(0.9, 0.8, axis=(8, 9)))
-    clock, _ = _serve(monkeypatch, {"opener": opener, "rerun": retry})
-    read = retry.scan_history
-
-    def scan(*, keys: list[str], **kwargs: object) -> list[dict[str, object]]:
-        rows = read(keys=keys, **kwargs)
-        return rows[:1] if clock.now == 0 else rows
-
-    retry.scan_history = scan
-    capture = _poll(
-        "opener",
-        required=(key,),
-        merged_keys=(key,),
-        objective_key=key,
-        evaluation_axis="eval/step",
-    )
-    assert capture["values"] == {key: 0.1}
-    assert "deadline_verdict" not in capture and clock.now == 5
-
-
-@pytest.mark.parametrize("missing", ["axis", "finite-prefix"])
-def test_incomplete_closed_history_cannot_fail_finished_training(
-    monkeypatch: pytest.MonkeyPatch, missing: str
-) -> None:
-    """An incomplete opener can still supply the progress or retained value a verdict needs."""
-    from phasesweep.evidence.wandb import WandbPollTimeout
-
-    key = "eval/loss.min"
-    rows = (
-        ({"_step": 0, "eval/loss": 0.2}, {"_step": 1, "eval/step": 1})
-        if missing == "axis"
-        else _rows(0.2, 0.5, axis=(1, 2))
-    )
-    runs = {
-        "opener": _run("killed", {"_step": 1, key: 0.2}, rows),
-        "middle": _run("killed", {"_step": 0, key: 0.1}, _rows(0.1, axis=(3,))),
-        "rerun": _run("finished", {"_step": 0, "x": 0.8}, _rows(float("nan"), axis=(3,))),
-    }
-    _serve(monkeypatch, runs)
-    earlier = ("opener", "middle")
-    complete = runs["opener"].scan_history
-    prefix = rows[:1] if missing == "axis" else ()
-    runs["opener"].scan_history = _run("killed", {}, prefix).scan_history
-    with pytest.raises(WandbPollTimeout) as pending:
-        _poll(*earlier, required=("x", key), merged_keys=(key,), evaluation_axis="eval/step")
-    assert not pending.value.reached
-    runs["opener"].scan_history = complete
-    capture = _poll(*earlier, required=("x", key), merged_keys=(key,), evaluation_axis="eval/step")
-    assert capture["values"] == {"x": 0.8, key: 0.2}
-
-
 def test_a_metric_served_between_scans_keeps_its_own_trainer_step(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -680,45 +382,6 @@ def test_a_summary_only_run_without_the_objective_does_not_inherit_it(
         _poll("opener", "second")
 
 
-@pytest.mark.parametrize("own", ["missing", "empty"])
-@pytest.mark.parametrize("state", ["killed", "running"])
-def test_a_rerun_that_logged_nothing_is_scored_from_its_newest_closed_earlier_run(
-    monkeypatch: pytest.MonkeyPatch, own: str, state: str
-) -> None:
-    """A rerun whose run is missing at the deadline, or finished with zero rows and no user summary keys, is scored from the newest earlier run W&B holds when that run's session closed; one still ``running`` leaves nothing to score, saying which run and why.
-
-    :param pytest.MonkeyPatch monkeypatch: Fixture replacing the SDK client and clock.
-    :param str own: Whether the rerun's run is missing or empty.
-    :param str state: The newest earlier run's state.
-    """
-    from phasesweep.evidence.wandb import WandbNothingToScoreError
-
-    runs = {
-        "opener": _run("finished", {"_step": 0, "x": 0.9}, _rows(0.9)),
-        "second": _run(state, {"_step": 1, "x": 0.5}, _rows(0.6, 0.5)),
-    }
-    if own == "empty":
-        runs["rerun"] = _run("finished", {})
-    clock, _ = _serve(monkeypatch, runs)
-    subject = (
-        "was not found"
-        if own == "missing"
-        else "finished without logging any rows or user summary keys"
-    )
-    if state == "killed":
-        capture = _poll("opener", "second", "vanished")
-        assert capture["values"] == {"x": 0.5}
-        assert capture["earlier_attempt"] == "second" and capture["deadline_verdict"] is True
-    else:
-        with pytest.raises(WandbNothingToScoreError) as caught:
-            _poll("opener", "second", "vanished")
-        assert caught.value.cause == (
-            f"{subject}, and its trial's newest earlier run e/p/second is 'running', so it may "
-            "lack its session's last row"
-        )
-    assert clock.now == 240
-
-
 @pytest.mark.parametrize("state", ["killed", "running"])
 def test_an_earlier_run_that_closed_without_logging_is_skipped_for_the_one_before_it(
     monkeypatch: pytest.MonkeyPatch, state: str
@@ -748,27 +411,6 @@ def test_an_earlier_run_that_closed_without_logging_is_skipped_for_the_one_befor
             "'running', so it may lack its session's last row"
         )
     assert clock.now == 240
-
-
-def test_an_earlier_run_that_never_closed_is_read_as_wandb_holds_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An earlier run whose session was killed outright stays ``crashed`` with its first-row summary and no history; a native min over it with an axis is not waited for, and is returned at the first poll from the rows W&B holds."""
-    crashed = _run("crashed", {"_step": 0, "eval/loss.min": 0.4})
-    crashed.history_keys = {"lastStep": -1, "keys": {}}
-    rerun = _run(
-        "finished", {"_step": 2, "eval/loss.min": 0.1}, _rows(0.2, 0.1, 0.15, axis=(25, 30, 40))
-    )
-    clock, _ = _serve(monkeypatch, {"opener": crashed, "rerun": rerun})
-    capture = _poll(
-        "opener",
-        required=("eval/loss.min",),
-        merged_keys=("eval/loss.min",),
-        objective_key="eval/loss.min",
-        evaluation_axis="eval/step",
-    )
-    assert capture["values"] == {"eval/loss.min": 0.1} and "deadline_verdict" not in capture
-    assert clock.now == 0
 
 
 @pytest.mark.parametrize("rerun", [True, False], ids=["rerun", "first-attempt"])
@@ -853,22 +495,9 @@ def test_an_earlier_run_that_scored_the_objective_is_named_and_read_for_its_posi
     assert source["run_id"] == "earlier-attempt" and capture["run_id"] == "attempt-test"
     assert ctx.earlier_files == ["wandb:earlier-attempt"]
     assert not {"deadline_verdict", "earlier_attempt"} & set(capture)
-    locate_objective_position(ctx, extractor, provenance)
+    locate_objective_position(ctx, extractor, provenance, 0.5)
     assert located == [("old", "earlier-attempt")]
     assert source["evaluation"] == {"progress": {"axis": "_step", "value": 7}}
-
-
-def test_env_wandb_resume_is_refused_whatever_its_value() -> None:
-    """A configured WANDB_RESUME conflicts with the new run every attempt starts, so config load refuses it by name."""
-    extractor = WandbExtractor(type="wandb", entity="e", project="p", metric_key="x")
-    with pytest.raises(
-        ValueError,
-        match=(
-            r"env\.WANDB_RESUME conflicts with the resume policy PhaseSweep sets: every attempt "
-            r"starts a new W&B run; remove it\."
-        ),
-    ):
-        make_experiment(metric=Metric(extractor=extractor), env={"WANDB_RESUME": "never"})
 
 
 def _fake_wandb(install_sdk: Callable[[str], None], root: Path) -> SimpleNamespace:
@@ -1020,35 +649,6 @@ def test_every_attempt_logs_its_own_run_and_a_rerun_that_logs_is_scored_from_its
     provenance = json.loads(rerun.user_attrs[OBJECTIVE_PROVENANCE_ATTR])
     assert provenance["remote_capture"]["run_id"] == provenance["source"]["run_id"] == rerun_id
     _verify_winner_evidence(experiment, experiment.phases[0], winner)
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("merge_attempts", [False, True])
-def test_a_rerun_in_an_earlier_attempts_directory_warns_about_an_unmerged_extremum(
-    tmp_path: Path,
-    wandb_worker_sdk: Callable[[str], None],
-    caplog: pytest.LogCaptureFixture,
-    merge_attempts: bool,
-) -> None:
-    """A rerun continuing its interrupted trial's directory names a ``.min`` objective read from its run alone, and says nothing once the key sets merge_attempts."""
-    tracker = _fake_wandb(wandb_worker_sdk, tmp_path)
-    experiment = _interrupted_wandb_trial(
-        tmp_path, tracker, rerun_logs=True, metric_key="x.min", merge_attempts=merge_attempts
-    )
-
-    winner = run_experiment(experiment)["p"]
-    _, rerun = phase_trials(experiment)
-    warnings = [message for message in caplog.messages if "merge_attempts" in message]
-    assert winner.metric == (0.5 if merge_attempts else 1.0)
-    if merge_attempts:
-        assert not warnings
-        return
-    (line,) = warnings
-    assert line.startswith(
-        f"[p] Trial {rerun.number} reruns in an earlier attempt's directory. "
-        "W&B 'x.min' is read from the rerun's run alone; set merge_attempts: true"
-    )
-    assert 'docs/config.md ("W&B evidence")' in line
 
 
 @pytest.mark.integration

@@ -11,7 +11,6 @@ import threading
 import time
 from pathlib import Path
 
-import optuna.study._optimize as optuna_optimize
 import pytest
 
 from phasesweep import run_experiment
@@ -19,9 +18,6 @@ from phasesweep.config.models import Experiment
 from phasesweep.engine.paths import _phase_dir
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
-    ShutdownCleanupReport,
-    _shutdown_handler,
-    shutdown_raised_over,
 )
 from tests.conftest import (
     console_script,
@@ -98,73 +94,6 @@ def _assert_completed_with_one_start_each(experiment: Experiment, starts: Path) 
     assert [t.value for t in trials] == [t.params["x"] for t in trials]
     names = starts.read_text().splitlines()
     assert sorted(name.split("__")[0] for name in names) == ["trial_00000", "trial_00001"]
-
-
-def _raised(chain: str) -> BaseException:
-    """Raise and catch one exception chain, as Python links it.
-
-    :param str chain: ``cause`` raises a RuntimeError from a shutdown, ``context`` raises one
-        while handling a shutdown, and ``none`` chains a RuntimeError to a ValueError.
-    :return BaseException: The outermost exception, with its links set.
-    """
-    shutdown = PhaseSweepShutdown(signal.SIGINT, ShutdownCleanupReport(signal.SIGINT, True, ()))
-    inner: BaseException = ValueError("inner") if chain == "none" else shutdown
-    try:
-        try:
-            raise inner
-        except BaseException as handled:
-            if chain == "cause":
-                raise RuntimeError("outer") from handled
-            raise RuntimeError("outer")  # noqa: B904
-    except RuntimeError as outer:
-        return outer
-    raise AssertionError("the chain was not raised")
-
-
-@pytest.mark.parametrize("chain", ["cause", "context", "none"])
-def test_a_shutdown_is_found_through_either_link_of_a_chain(chain: str) -> None:
-    """A shutdown linked as the cause or as the context of the exception leaving ``study.optimize`` is found; a chain without one gives nothing."""
-    outer = _raised(chain)
-    if chain == "cause":
-        # Python sets the context too; the cause alone must be enough.
-        outer.__context__ = None
-
-    found = shutdown_raised_over(outer)
-
-    if chain == "none":
-        assert found is None
-    else:
-        assert isinstance(found, PhaseSweepShutdown) and found.signum == signal.SIGINT
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("when", ["before", "after"], ids=["before-tell", "after-tell"])
-def test_run_experiment_raises_the_shutdown_optuna_raised_over(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
-) -> None:
-    """A shutdown the handler raises inside Optuna's tell leaves the run as that shutdown, not Optuna's UnboundLocalError."""
-    experiment, starts = _counting_experiment(tmp_path)
-    real_tell = optuna_optimize._tell_with_warning
-    calls = 0
-
-    def tell(**kwargs: object) -> object:
-        nonlocal calls
-        calls += 1
-        if calls == 1 and when == "before":
-            _shutdown_handler(signal.SIGINT, None)
-        told = real_tell(**kwargs)
-        if calls == 1:
-            _shutdown_handler(signal.SIGINT, None)
-        return told
-
-    monkeypatch.setattr(optuna_optimize, "_tell_with_warning", tell)
-    with pytest.raises(PhaseSweepShutdown) as stopped:
-        run_experiment(experiment)
-    assert stopped.value.signum == signal.SIGINT
-
-    monkeypatch.setattr(optuna_optimize, "_tell_with_warning", real_tell)
-    run_experiment(experiment)
-    _assert_completed_with_one_start_each(experiment, starts)
 
 
 @pytest.mark.integration

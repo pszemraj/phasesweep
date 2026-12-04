@@ -30,8 +30,6 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
-    _ABSENT,
-    _changed_payload_keys,
     _recorded_inheritance,
     _render_value,
     _verify_recorded_identity,
@@ -1101,52 +1099,29 @@ _NO_RECORDED_ENVIRONMENT = (
 )
 
 
-class _EnvironmentChange(NamedTuple):
-    """One variable a tracked environment differs in, as the refusal shows it."""
+def _environment_entries(old: dict[str, str], new: dict[str, str]) -> dict[str, str]:
+    """Describe each tracked environment change by variable name.
 
-    name: str
-    #: The change as shown in the refusal.
-    text: str
-    #: Whether the other cohort's trial recorded the variable.
-    recorded: bool
-
-
-def _environment_entries(old: dict[str, str], new: dict[str, str]) -> list[_EnvironmentChange]:
-    """List each variable a tracked environment changed, with how it changed.
-
-    A search-path list such as ``PATH`` shows only the entries that differ, not both values.
+    Search paths show only the entries that differ.
 
     :param dict[str, str] old: Mapping a trial of the other cohort recorded.
     :param dict[str, str] new: Mapping this invocation composes.
-    :return list[_EnvironmentChange]: Changed variables, then added ones, then removed ones.
+    :return dict[str, str]: Changed variables, then added ones, then removed ones.
     """
-    changed: list[_EnvironmentChange] = []
-    added: list[_EnvironmentChange] = []
-    removed: list[_EnvironmentChange] = []
-    for name, before, after in _changed_payload_keys(old, new):
-        if before is _ABSENT:
-            added.append(
-                _EnvironmentChange(name, f"added {name}={_render_value(after)}", recorded=False)
-            )
-        elif after is _ABSENT:
-            removed.append(
-                _EnvironmentChange(
-                    name, f"removed {name} (was {_render_value(before)})", recorded=True
-                )
-            )
-        elif _is_search_path(name) and isinstance(before, str) and isinstance(after, str):
-            changed.append(
-                _EnvironmentChange(
-                    name, f"{name}: {_path_list_difference(before, after)}", recorded=True
-                )
-            )
+    changes = {}
+    for name in sorted(old.keys() & new.keys()):
+        before, after = old[name], new[name]
+        if before == after:
+            continue
+        if _is_search_path(name):
+            changes[name] = f"{name}: {_path_list_difference(before, after)}"
         else:
-            changed.append(
-                _EnvironmentChange(
-                    name, f"{name} {_render_value(before)} -> {_render_value(after)}", recorded=True
-                )
-            )
-    return [*changed, *added, *removed]
+            changes[name] = f"{name} {_render_value(before)} -> {_render_value(after)}"
+    for name in sorted(new.keys() - old.keys()):
+        changes[name] = f"added {name}={_render_value(new[name])}"
+    for name in sorted(old.keys() - new.keys()):
+        changes[name] = f"removed {name} (was {_render_value(old[name])})"
+    return changes
 
 
 def _path_list_difference(before: str, after: str) -> str:
@@ -1191,9 +1166,9 @@ def _environment_difference(
             continue
         changes = _environment_entries(recorded, current.tracked)
         if changes:
-            restore = [change.name for change in changes if change.recorded]
-            unset = [change.name for change in changes if not change.recorded]
-            description = capped_listing([change.text for change in changes])
+            restore = [name for name in changes if name in recorded]
+            unset = [name for name in changes if name not in recorded]
+            description = capped_listing(list(changes.values()))
             return f"Compared with trial {trial.number}: {description}.", restore, unset
     return _NO_RECORDED_ENVIRONMENT, [], []
 

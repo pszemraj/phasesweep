@@ -62,7 +62,6 @@ from phasesweep.tracking.session import (
     resolve_pending_creations,
     send_pending_text,
     summary_binding_path,
-    target_recorded,
     tracking_root,
     write_record,
 )
@@ -1186,9 +1185,17 @@ def _deliver_outstanding(
 
     assert experiment.mlflow is not None
     source = experiment.mlflow.evidence_identity()
-    if not target_recorded(experiment) or any(
-        _read_delivery(path).source != source for path in _records(experiment, scope, skip=skip)
-    ):
+    used: Mapping[str, object] | None = recorded_target(experiment)
+    if used is None or used == source:
+        used = next(
+            (
+                saved
+                for path in _records(experiment, scope, skip=skip)
+                if (saved := _read_delivery(path).source) != source
+            ),
+            None,
+        )
+    if used is not None and used != source:
         if delivery_counts(experiment, scope, live=skip).pending or any(
             binding["run_mode"] == "managed"
             for generation_id in _delivery_generations(experiment, scope, skip)
@@ -1196,14 +1203,6 @@ def _deliver_outstanding(
         ):
             from phasesweep.engine.fingerprints import format_changed_keys
 
-            used: Mapping[str, object] | None = recorded_target(experiment)
-            if used is None or used == source:
-                # The tree's target matches, so a saved record names the other one.
-                used = next(
-                    saved
-                    for path in _records(experiment, scope, skip=skip)
-                    if (saved := _read_delivery(path).source) != source
-                )
             changes = [
                 (key, used.get(key), value)
                 for key, value in source.items()
@@ -1244,11 +1243,8 @@ def _deliver_outstanding(
                 resolve_only=True,
             )
         if creations:
-            report.info(
-                ReportText(
-                    f"MLflow: checking {count_text(0, len(creations))} left by earlier runs."
-                )
-            )
+            left = "left pending" if skip is None else "left by earlier runs"
+            report.info(ReportText(f"MLflow: checking {count_text(0, len(creations))} {left}."))
             resolve_pending_creations(
                 experiment,
                 environment,
@@ -1283,8 +1279,8 @@ def _deliver_outstanding(
             pending = _pending_records(experiment, scope, skip=skip, shared=True)
         if tally.sending and (pending or own_pending):
             total = len(pending) + len(own_pending)
-            earlier = ""
-            if pending:
+            earlier = " left pending" if skip is None else ""
+            if skip is not None and pending:
                 earlier = f", {len(pending)} of them" if own_pending else ""
                 earlier += " left pending by earlier runs"
             report.info(ReportText(f"MLflow: sending {count_text(total, 0)}{earlier}."))
@@ -1428,12 +1424,19 @@ def deliver_closeout(
         report_delivery(experiment, generation_id, tally)
 
 
-def report_delivery(experiment: Experiment, generation_id: str, tally: DeliveryTally) -> None:
-    """Log what a run's MLflow delivery settled for earlier runs and what stays pending.
+def report_delivery(
+    experiment: Experiment,
+    generation_id: str,
+    tally: DeliveryTally,
+    *,
+    recovering: bool = False,
+) -> None:
+    """Log what live closeout or recovery delivered and what stays pending.
 
     :param Experiment experiment: MLflow-backed experiment.
-    :param str generation_id: The run's own generation.
+    :param str generation_id: The live or recovered run's generation.
     :param DeliveryTally tally: The run's delivery, both passes.
+    :param bool recovering: Whether delivery includes the recovered run's records, defaults to False.
     """
     try:
         counts = delivery_counts(experiment)
@@ -1443,7 +1446,8 @@ def report_delivery(experiment: Experiment, generation_id: str, tally: DeliveryT
         return
     if tally.delivered or tally.settled:
         done = count_text(tally.delivered, tally.settled, verbs=("delivered ", "settled "))
-        report.info(ReportText(f"MLflow: {done} left pending by earlier runs."))
+        left = "left pending" if recovering else "left pending by earlier runs"
+        report.info(ReportText(f"MLflow: {done} {left}."))
     if counts.pending:
         log.warning(
             "MLflow: %s pending%s; results are saved locally. %s",

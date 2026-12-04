@@ -402,7 +402,7 @@ def trial_target_refusal(
         return None
     exact = f"Set phases[{name}].n_trials to {accepted}." if ceiling == accepted else None
     if phase_draws(phase):
-        cardinality = grid_cardinality(phase)
+        cardinality = ceiling - finished + measured
         repeat_note = _repeat_note(phase, cardinality)
         remedy = exact or f"Set phases[{name}].n_trials to at most {ceiling}."
         if finished == 0:

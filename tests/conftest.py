@@ -19,19 +19,19 @@ import time
 import tty
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Literal, NoReturn, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Literal, NoReturn, Protocol
 
 import optuna
 import pytest
 import yaml
-from pydantic import ValidationError
+from click.testing import CliRunner, Result
 
 import phasesweep.engine.artifacts as artifact_io
 import phasesweep.engine.generation as generation_ops
-import phasesweep.engine.ledger as engine_ledger
-from phasesweep import load_experiment
+from phasesweep.cli import cli
 from phasesweep.cli import main as cli_boundary
 from phasesweep.config.models import (
     Constraint,
@@ -51,17 +51,22 @@ from phasesweep.engine.fingerprints import _judge_record, _verify_fingerprint, p
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.optuna import _measured_trial_count
 from phasesweep.engine.paths import _last_successful_generation_path, _run_log_path
-from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
 from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
-    FAILURE_REASON_ATTR,
+    ATTEMPT_ID_ATTR,
+    GENERATION_ID_ATTR,
+    OBJECTIVE_PROVENANCE_ATTR,
     PHASE_DECISION_ATTR,
     STUDY_SCHEMA_ATTR,
     TRAINER_ENV_ATTR,
     TRAINER_ENV_DIGEST_ATTR,
+    TRAINER_INPUT_ATTR,
+    TRIAL_DIR_ATTR,
+    TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
     PhaseIdentityRecord,
     _finished_trials,
+    constraint_attr,
 )
 from phasesweep.engine.study_policy import _recorded_outcome_sequence
 from phasesweep.engine.trial import EnvironmentIdentity, ExecutedTrial
@@ -95,35 +100,12 @@ if TYPE_CHECKING:
 # Repository root, derived from the conftest location. Tests that copy/edit
 # the example experiment.yaml read this so they don't hard-code paths.
 REPO = Path(__file__).resolve().parent.parent
-_P = ParamSpec("_P")
-_R = TypeVar("_R")
-
-# A support module's asserts keep pytest's failure introspection only when registered here, before
-# any test module imports it.
-pytest.register_assert_rewrite("tests.error_routing_helpers")
 
 #: Skip marker for a test or parametrized case that needs the kernel to deny a
 #: permission. Root bypasses file modes, so there the denial never happens.
 requires_nonroot = pytest.mark.skipif(
     os.geteuid() == 0, reason="root bypasses file permissions, so no denial can be provoked"
 )
-
-
-def raise_after_first_successful_call(
-    callback: Callable[_P, _R],
-    error: BaseException,
-) -> tuple[Callable[_P, _R], list[None]]:
-    """Wrap ``callback`` so its first successful call raises ``error`` afterward."""
-    calls: list[None] = []
-
-    def wrapped(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-        result = callback(*args, **kwargs)
-        calls.append(None)
-        if len(calls) == 1:
-            raise error
-        return result
-
-    return wrapped, calls
 
 
 def patch_directory_fsync_failure(
@@ -202,36 +184,6 @@ def fail_pointer_commit(
         original_write(path, payload)
 
     monkeypatch.setattr(artifact_io, "_write_yaml_atomic", flaky_write)
-
-
-def patch_published_trial_read_failure(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
-    """Fail trial reads only during the published-study check, after study opening.
-
-    :param pytest.MonkeyPatch monkeypatch: Patch scope for the published check.
-    :param Exception error: Error raised by the check's trial reads.
-    """
-    real_check = engine_ledger._check_published_phase_studies
-
-    def fail_trial_read(*_args: object, **_kwargs: object) -> NoReturn:
-        raise error
-
-    def check_while_reads_fail(
-        experiment: Experiment,
-        loaded: Mapping[str, optuna.Study],
-        *,
-        from_phase: str | None = None,
-    ) -> None:
-        with monkeypatch.context() as reads:
-            reads.setattr(optuna.Study, "get_trials", fail_trial_read)
-            real_check(experiment, loaded, from_phase=from_phase)
-
-    monkeypatch.setattr(engine_ledger, "_check_published_phase_studies", check_while_reads_fail)
-
-
-def assert_advises_target(message: str, before: int, after: int, action: str) -> None:
-    """Assert phase p's retry target and what it retries."""
-    assert f"phases[p].n_trials from {before} to {after} and rerun" in message
-    assert action in message
 
 
 def patch_rejected_trial_user_attr(
@@ -372,6 +324,87 @@ def stamped_environment_attrs(
     return attrs
 
 
+def add_synthetic_trial(
+    study: optuna.Study,
+    value: float | None = None,
+    *,
+    params: Mapping[str, int | float | str | bool | None] | None = None,
+    distributions: Mapping[str, optuna.distributions.BaseDistribution] | None = None,
+    state: optuna.trial.TrialState | None = None,
+    constraint_vals: Mapping[str, float] | None = None,
+    allocated: bool = False,
+    generation_id: str | None = None,
+    attempt_id: str | None = None,
+    trial_dir: str | None = None,
+    provenance: JsonObject | None = None,
+    outcome: str | None = None,
+    user_attrs: Mapping[str, object] | None = None,
+) -> None:
+    """Add a synthetic trial, preserving absent attributes unless requested.
+
+    :param optuna.Study study: Study receiving the next numbered trial.
+    :param float | None value: Objective value; absence defaults the state to FAIL.
+    :param Mapping[str, int | float | str | bool | None] | None params: Trial parameters; integers use singleton distributions when none are supplied.
+    :param Mapping[str, optuna.distributions.BaseDistribution] | None distributions: Explicit parameter distributions.
+    :param optuna.trial.TrialState | None state: State overriding the value-based default.
+    :param Mapping[str, float] | None constraint_vals: Measured constraint values, which determine feasibility.
+    :param bool allocated: Stamp a phase-p allocation with numbered attempt and directory, local provenance and trainer input attributes.
+    :param str | None generation_id: Recorded generation overriding the allocation default.
+    :param str | None attempt_id: Recorded attempt overriding the allocation default.
+    :param str | None trial_dir: Recorded training directory overriding the allocation default.
+    :param JsonObject | None provenance: Objective provenance serialized as the engine records it.
+    :param str | None outcome: Outcome label recorded at the next completion sequence.
+    :param Mapping[str, object] | None user_attrs: Extra attributes overriding the generated attributes.
+    """
+    number = len(study.get_trials(deepcopy=False)) if allocated or outcome is not None else 0
+    attrs: dict[str, object] = {}
+    if allocated:
+        attrs.update(
+            {
+                GENERATION_ID_ATTR: "generation-test",
+                ATTEMPT_ID_ATTR: f"attempt-{number}",
+                TRIAL_DIR_ATTR: f"/runs/p/trial-{number}",
+                OBJECTIVE_PROVENANCE_ATTR: json.dumps(log_regex_provenance()),
+                TRAINER_ENV_DIGEST_ATTR: "a" * 64,
+                TRAINER_INPUT_ATTR: {"schema_version": 1},
+            }
+        )
+    for key, attr in (
+        (GENERATION_ID_ATTR, generation_id),
+        (ATTEMPT_ID_ATTR, attempt_id),
+        (TRIAL_DIR_ATTR, trial_dir),
+    ):
+        if attr is not None:
+            attrs[key] = attr
+    if provenance is not None:
+        attrs[OBJECTIVE_PROVENANCE_ATTR] = json.dumps(provenance)
+    if outcome is not None:
+        attrs[TRIAL_OUTCOME_ATTR] = trial_outcome(number + 1, outcome)
+    attrs.update(user_attrs or {})
+    attrs.update(
+        {constraint_attr(name): measured for name, measured in (constraint_vals or {}).items()}
+    )
+    trial_params = dict(params or {})
+    trial_distributions = dict(distributions or {})
+    if distributions is None:
+        for name, parameter in trial_params.items():
+            assert isinstance(parameter, int)
+            trial_distributions[name] = optuna.distributions.IntDistribution(parameter, parameter)
+    study.add_trial(
+        optuna.trial.create_trial(
+            value=value,
+            state=state
+            if state is not None
+            else (
+                optuna.trial.TrialState.FAIL if value is None else optuna.trial.TrialState.COMPLETE
+            ),
+            params=trial_params,
+            distributions=trial_distributions,
+            user_attrs=attrs,
+        )
+    )
+
+
 def study_with_stamped_environment(
     identity: EnvironmentIdentity, *, mapping: bool = True
 ) -> optuna.Study:
@@ -382,10 +415,8 @@ def study_with_stamped_environment(
     :return optuna.Study: The study with its one completed trial.
     """
     study = optuna.create_study(study_name="t::p")
-    study.add_trial(
-        optuna.trial.create_trial(
-            value=1.0, user_attrs=stamped_environment_attrs(identity, mapping=mapping)
-        )
+    add_synthetic_trial(
+        study, value=1.0, user_attrs=stamped_environment_attrs(identity, mapping=mapping)
     )
     return study
 
@@ -469,37 +500,6 @@ def fingerprint_refusal(
     with pytest.raises(StudyFingerprintMismatchError) as caught:
         _verify_fingerprint(study, experiment, experiment.phases[0], {})
     return caught.value
-
-
-def no_winner_remedy(
-    experiment: Experiment,
-    reasons: list[str | None],
-    *,
-    phase_name: str = "p",
-    grid: bool = False,
-) -> str:
-    """Return the step selection gives when every trial of a phase failed with ``reasons``.
-
-    :param Experiment experiment: Experiment that holds the phase.
-    :param list[str | None] reasons: One failure reason per failed trial; ``None`` records none.
-    :param str phase_name: Phase whose trials failed.
-    :param bool grid: Give each trial its own grid point, as the grid sampler assigns them.
-    :return str: The remediation of the refusal selection raises.
-    """
-    study = optuna.create_study()
-    for index, reason in enumerate(reasons):
-        study.add_trial(
-            optuna.trial.create_trial(
-                state=optuna.trial.TrialState.FAIL,
-                user_attrs={} if reason is None else {FAILURE_REASON_ATTR: reason},
-                system_attrs={"grid_id": index} if grid else {},
-            )
-        )
-    with pytest.raises(NoFeasibleTrialError) as refused:
-        select_winner(study, experiment, phase_name=phase_name)
-    remedy = refused.value.remediation
-    assert remedy is not None
-    return remedy
 
 
 def record_accepted_partial_timeout(study: optuna.Study, target: int) -> None:
@@ -1007,12 +1007,6 @@ def write_yaml(tmp_path: Path, body: str) -> Path:
     return p
 
 
-def assert_invalid_experiment_yaml(tmp_path: Path, body: str, match: str) -> None:
-    """Assert that one YAML experiment fails model validation."""
-    with pytest.raises(ValidationError, match=match):
-        load_experiment(write_yaml(tmp_path, body))
-
-
 def after_banner(console: str) -> str:
     """Return what a live ``phasesweep run`` printed after its banner, which ends at a blank line."""
     return console.split("\n\n", 2)[2]
@@ -1021,6 +1015,26 @@ def after_banner(console: str) -> str:
 def cli_refusal_text(refusal: PhaseSweepError) -> str:
     """Return a refusal as the CLI prints it redirected, without the ``phasesweep:`` label."""
     return "\n".join(refusal_lines(refusal, None))
+
+
+def invoke_cli(
+    argv: list[str],
+    *,
+    runner: CliRunner | None = None,
+    terminal_width: int | None = None,
+    env: Mapping[str, str | None] | None = None,
+) -> Result:
+    """Invoke the Click CLI and include its output when the exit status differs.
+
+    :param list[str] argv: CLI arguments without the program name.
+    :param CliRunner | None runner: Existing runner, including its isolated filesystem.
+    :param int | None terminal_width: Width used to render command output.
+    :param Mapping[str, str | None] | None env: Environment overrides for the invocation.
+    :return Result: Captured output, exception and exit status.
+    """
+    result = (runner or CliRunner()).invoke(cli, argv, terminal_width=terminal_width, env=env)
+    assert result.exit_code == 0, result.output
+    return result
 
 
 def invoke_cli_boundary(argv: list[str], monkeypatch: pytest.MonkeyPatch) -> int:
@@ -1045,11 +1059,6 @@ class TerminalOutput:
     """What a pseudo-terminal's reader collected, complete once the ``terminal_stream`` block exits."""
 
     text: str = ""
-
-    @property
-    def lines(self) -> list[str]:
-        """Return the output split at line ends."""
-        return self.text.split("\n")
 
 
 @contextlib.contextmanager
@@ -1204,14 +1213,13 @@ def write_trainer(path: Path, body: str) -> Path:
     return path
 
 
-def assert_descendant_dies(pid: int, *, deadline_seconds: float = 5.0, on_timeout_msg: str) -> None:
+def assert_descendant_dies(pid: int, *, on_timeout_msg: str) -> None:
     """Poll until ``pid`` is gone; if it outlives the deadline, SIGKILL it and fail.
 
     :param int pid: Descendant PID expected to be reaped by supervisor cleanup.
-    :param float deadline_seconds: How long to poll before giving up.
     :param str on_timeout_msg: ``pytest.fail`` message used if still alive at the deadline.
     """
-    deadline = time.monotonic() + deadline_seconds
+    deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         try:
             os.kill(pid, 0)
@@ -1350,25 +1358,100 @@ def write_trial_zero_trainer(tmp_path: Path, *, otherwise: str) -> Path:
     )
 
 
-def offset_clock(monkeypatch: pytest.MonkeyPatch, *modules: ModuleType) -> dict[str, float]:
-    """Give ``modules`` one clock that runs ``offset["seconds"]`` ahead of the real one.
+class ManualClock:
+    """Control module-local monotonic time and record requested sleeps."""
 
-    Raising the offset passes a deadline those modules check without waiting for it. Every
-    other module keeps the real clock.
+    def __init__(
+        self,
+        now: float = 0.0,
+        *,
+        base: Literal["manual", "real"] = "manual",
+        sleep: Literal["advance", "noop", "real"] = "advance",
+    ) -> None:
+        """Set the clock's base and sleep behavior.
 
-    :param pytest.MonkeyPatch monkeypatch: Fixture that restores each module's ``time``.
-    :param ModuleType modules: Modules whose ``time.monotonic`` reads the shifted clock.
-    :return dict[str, float]: The offset, under ``"seconds"``, for the test to raise.
+        :param float now: Manual time or offset from the real monotonic clock.
+        :param Literal["manual", "real"] base: Source of the monotonic base.
+        :param Literal["advance", "noop", "real"] sleep: Whether sleeps advance, return immediately or wait.
+        """
+        self.now = now
+        self.sleeps: list[float] = []
+        self._base = base
+        self._sleep_mode = sleep
+        self._real_monotonic = time.monotonic
+        self._real_sleep = time.sleep
+
+    def monotonic(self) -> float:
+        """Read manual time or real time plus the mutable offset.
+
+        :return float: Monotonic time in seconds.
+        """
+        return self.now + (self._real_monotonic() if self._base == "real" else 0.0)
+
+    def sleep(self, seconds: float) -> None:
+        """Record the requested pause and apply the chosen sleep behavior.
+
+        :param float seconds: Requested pause in seconds.
+        """
+        self.sleeps.append(seconds)
+        if self._sleep_mode == "advance":
+            self.now += seconds
+        elif self._sleep_mode == "real":
+            self._real_sleep(seconds)
+
+
+def install_manual_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    *modules: ModuleType,
+    now: float = 0.0,
+    base: Literal["manual", "real"] = "manual",
+    sleep: Literal["advance", "noop", "real"] = "advance",
+) -> ManualClock:
+    """Replace named modules' time objects with one controllable clock.
+
+    :param pytest.MonkeyPatch monkeypatch: Patch scope restoring the module clocks.
+    :param ModuleType modules: Modules that share this clock.
+    :param float now: Manual time or offset from the real monotonic clock.
+    :param Literal["manual", "real"] base: Source of the monotonic base.
+    :param Literal["advance", "noop", "real"] sleep: Whether sleeps advance, return immediately or wait.
+    :return ManualClock: Mutable time and recorded sleep durations.
     """
-    offset = {"seconds": 0.0}
-    real_monotonic = time.monotonic
-    clock = SimpleNamespace(
-        monotonic=lambda: real_monotonic() + offset["seconds"],
-        sleep=lambda _seconds: None,
-    )
+    clock = ManualClock(now, base=base, sleep=sleep)
+    replacement = SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep, time=time.time)
     for module in modules:
-        monkeypatch.setattr(module, "time", clock)
-    return offset
+        monkeypatch.setattr(module, "time", replacement)
+    return clock
+
+
+class ClockFactory(Protocol):
+    """A module clock installer bound to a test's monkeypatch scope."""
+
+    def __call__(
+        self,
+        *modules: ModuleType,
+        now: float = 0.0,
+        base: Literal["manual", "real"] = "manual",
+        sleep: Literal["advance", "noop", "real"] = "advance",
+    ) -> ManualClock:
+        """Install a shared module-local clock.
+
+        :param ModuleType modules: Modules that share this clock.
+        :param float now: Manual time or real-clock offset.
+        :param Literal["manual", "real"] base: Source of the monotonic base.
+        :param Literal["advance", "noop", "real"] sleep: Sleep behavior.
+        :return ManualClock: Mutable time and recorded sleep durations.
+        """
+        ...
+
+
+@pytest.fixture
+def manual_clock(monkeypatch: pytest.MonkeyPatch) -> ClockFactory:
+    """Supply the shared clock installer in the test's patch scope.
+
+    :param pytest.MonkeyPatch monkeypatch: Fixture restoring module-local clocks.
+    :return ClockFactory: Clock installer bound to the fixture's patch scope.
+    """
+    return partial(install_manual_clock, monkeypatch)
 
 
 def announce_start(started: Path) -> str:
@@ -1410,7 +1493,7 @@ def cut_trial_at_phase_deadline(
     import phasesweep.engine.phase as phase_mod
     import phasesweep.runtime.process as process_mod
 
-    offset = offset_clock(monkeypatch, phase_mod)
+    clock = install_manual_clock(monkeypatch, phase_mod, base="real", sleep="noop")
     real_launch_trial = phase_mod.launch_trial
     cut: list[ProcessResult] = []
 
@@ -1434,7 +1517,7 @@ def cut_trial_at_phase_deadline(
             during_launch.setattr(process_mod, "_POLL_MAX_MILLISECONDS", _CUT_POLL_MILLISECONDS)
             executed = real_launch_trial(**kwargs)
         cut.append(executed.process)
-        offset["seconds"] = 10_000.0
+        clock.now = 10_000.0
         return executed
 
     monkeypatch.setattr(phase_mod, "launch_trial", launch)
@@ -1493,10 +1576,8 @@ def await_later_tick(directory: Path) -> None:
 def make_trial_context(
     tmp_path: Path,
     *,
-    experiment: str = "t",
     phase: str = "p",
     trial_id: int = 0,
-    run_name: str | None = None,
     wandb: WandbExtractor | WandbSummaryRequiredGate | None = None,
 ) -> TrialContext:
     """Build a minimal extractor trial context for unit tests.
@@ -1513,7 +1594,6 @@ def make_trial_context(
         query = WandbQuery(wandb, (), tuple(sorted(set(wandb.keys))))
     return TrialContext(
         wandb_query=query,
-        experiment=experiment,
         phase=phase,
         trial_id=trial_id,
         generation_id="generation-test",
@@ -1521,9 +1601,6 @@ def make_trial_context(
         overrides_sha256="a" * 64,
         trial_dir=tmp_path,
         attempt_dir=tmp_path,
-        run_name=run_name or f"{experiment}-{phase}-{trial_id}-attempt-test",
-        return_code=0,
-        duration_seconds=0.0,
     )
 
 

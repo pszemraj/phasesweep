@@ -29,7 +29,7 @@ from phasesweep.engine.state import TrialStateName, WinnerSourceKind
 from phasesweep.errors import with_fix
 from phasesweep.mcp import MCP_EXTRA_INSTALL_COMMAND, agent_prompt_text
 from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger, AuditTransport
-from phasesweep.mcp.errors import CatalogError, McpToolError
+from phasesweep.mcp.errors import CatalogError, CatalogReloadRefusal, McpToolError
 from phasesweep.mcp.failures import FailurePayload
 from phasesweep.mcp.redaction import ResultSource
 from phasesweep.mcp.registry import Registry
@@ -39,6 +39,7 @@ from phasesweep.mcp.snapshots import (
     McpPublicationState,
     MetricSnapshot,
     RepeatsSpread,
+    RereadPendingSnapshot,
     TieGroupSnapshot,
 )
 from phasesweep.mcp.tool_names import (
@@ -246,7 +247,7 @@ class CatalogStatusPayload(_ToolPayload):
     """Freshness of the catalog used to answer a read."""
 
     stale: bool
-    reload_refusal: Literal["invalid", "state_dir_changed"] | None
+    reload_refusal: CatalogReloadRefusal | None
     remediation: str | None
 
 
@@ -386,18 +387,6 @@ class GetLatestRunResult(_ToolPayload):
     run: RunPayload | None
 
 
-class RereadPendingPayload(_ToolPayload):
-    """Finished trials the next run can reuse under the current reading settings."""
-
-    statement: str = Field(
-        description="Which settings changed and when the next run can reuse the trials."
-    )
-    finished_trials: int = Field(
-        ge=0,
-        description="Finished trials whose outcomes can be carried or whose evidence can be read again.",
-    )
-
-
 class PhaseStatusPayload(_ToolPayload):
     """Per-phase status without filesystem paths."""
 
@@ -474,7 +463,7 @@ class PhaseStatusPayload(_ToolPayload):
             "fields are then null."
         )
     )
-    reread_pending: RereadPendingPayload | None = Field(
+    reread_pending: RereadPendingSnapshot | None = Field(
         default=None,
         description=(
             "Set when a reading setting (metric extractor or goal, constraints, gates) changed "
@@ -494,12 +483,23 @@ class TrackingDeliveryPayload(_ToolPayload):
     )
 
 
-class GetRunStatusResult(_ToolPayload):
-    """Structured output for get_run_status."""
+class _ResultContextPayload(_ToolPayload):
+    """Study and generation context shared by status and winner responses."""
 
     experiment_id: ExperimentId
     catalog_status: CatalogStatusPayload
     result_source: ResultSourceField
+    represented_generation_id: RepresentedGenerationId
+    run_wrote_generation: RunWroteGeneration
+    publication_integrity: PublicationIntegrity
+    result_context: ResultContext
+    published_config_matches_current: PublishedConfigMatchesCurrent
+    metric: MetricSnapshot
+
+
+class GetRunStatusResult(_ResultContextPayload):
+    """Structured output for get_run_status."""
+
     current_generation_id: str | None = Field(
         description=(
             "Current pointer at the live read or frozen snapshot capture, according to "
@@ -512,17 +512,12 @@ class GetRunStatusResult(_ToolPayload):
             "according to result_source; null before the first success."
         )
     )
-    represented_generation_id: RepresentedGenerationId
     is_published: bool = Field(
         description=(
             "True iff the non-null represented_generation_id equals published_generation_id; "
             "a run can still expose its own winners when this is false."
         )
     )
-    run_wrote_generation: RunWroteGeneration
-    publication_integrity: PublicationIntegrity
-    result_context: ResultContext
-    published_config_matches_current: PublishedConfigMatchesCurrent
     result_phase_plan: list[PhaseName] = Field(
         description=(
             "Represented generation's phase plan in execution order. Terminal snapshots "
@@ -530,7 +525,6 @@ class GetRunStatusResult(_ToolPayload):
             "Use inspect_experiment for the current catalog plan."
         )
     )
-    metric: MetricSnapshot
     phases: list[PhaseStatusPayload]
     summary_present: bool
     run: RunPayload
@@ -657,7 +651,7 @@ class WinnerPhasePayload(_ToolPayload):
     )
 
 
-class GetRunResultsResult(_ToolPayload):
+class GetRunResultsResult(_ResultContextPayload):
     """Structured output for get_run_results.
 
     metric, declared_phase_count, missing_phases and all_phases_have_winners follow the
@@ -665,16 +659,7 @@ class GetRunResultsResult(_ToolPayload):
     published_config_matches_current identify.
     """
 
-    experiment_id: ExperimentId
-    catalog_status: CatalogStatusPayload
     run_id: RunId
-    result_source: ResultSourceField
-    represented_generation_id: RepresentedGenerationId
-    run_wrote_generation: RunWroteGeneration
-    publication_integrity: PublicationIntegrity
-    result_context: ResultContext
-    published_config_matches_current: PublishedConfigMatchesCurrent
-    metric: MetricSnapshot
     declared_phase_count: int = Field(
         ge=0, description="Phases the represented generation's own plan declared."
     )
@@ -1046,7 +1031,7 @@ def _open_app(catalog: Path, transport: AuditTransport) -> PhaseSweepMCP | None:
         return None
     registry: Registry | None
     try:
-        registry = Registry.load(catalog, collect_errors=True)
+        registry = Registry.load(catalog)
         failures = [(failure.error or "", failure.suggestion) for failure in registry.failures]
     except CatalogError as exc:
         registry, failures = None, [(str(exc), exc.suggestion)]

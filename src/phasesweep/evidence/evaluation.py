@@ -68,7 +68,6 @@ from phasesweep.runtime.json import (
     json_float,
     json_object,
     json_path,
-    json_required,
     strict_json_loads,
     versioned_object,
 )
@@ -178,25 +177,24 @@ def retained_evidence_dir(attempt_dir: Path, relative: str) -> Path:
     return attempt_dir / f"retained-evidence-v{RETAINED_EVIDENCE_SCHEMA_VERSION}" / path_key
 
 
-def retained_evidence_digests(attempt_dir: Path, relative: str) -> set[str]:
-    """List the digests of the copies this attempt retains of a configured file path.
+def retained_evidence_files(attempt_dir: Path, relative: str) -> dict[str, Path]:
+    """Find this attempt's valid retained copies of a configured file, by original digest.
 
     :param Path attempt_dir: Producing attempt's audit directory.
     :param str relative: Configured path, relative to the trial directory.
     :raises TrialPathError: A copy is an unusable link or resolves outside the attempt directory.
-    :return set[str]: Each retained copy's name, the digest of its original bytes; empty when
-        none is retained.
+    :return dict[str, Path]: Contained retained copies by digest, empty when none is retained.
     """
     directory = retained_evidence_dir(attempt_dir, relative)
     try:
-        held = {entry.name for entry in directory.iterdir() if is_sha256_hex(entry.name)}
+        candidates = [entry for entry in directory.iterdir() if is_sha256_hex(entry.name)]
     except FileNotFoundError:
-        return set()
-    for name in held:
-        retained = trial_file(attempt_dir, attempt_dir, (directory / name).relative_to(attempt_dir))
-        if not retained.is_file():
-            raise TrialPathError(f"Retained evidence at {retained} is not a regular file.")
-    return held
+        return {}
+    for path in candidates:
+        trial_file(attempt_dir, attempt_dir, path.relative_to(attempt_dir))
+        if not path.is_file():
+            raise TrialPathError(f"Retained evidence at {path} is not a regular file.")
+    return {path.name: path for path in candidates}
 
 
 def resolve_evidence_file(
@@ -212,17 +210,15 @@ def resolve_evidence_file(
     :raises TrialPathError: The retained copy or configured path cannot be used.
     :return tuple[Path, bool]: The path to read and whether it is a retained copy.
     """
-    held = retained_evidence_digests(attempt_dir, relative)
-    if digest is not None:
-        held &= {digest}
-    if not held:
+    held = retained_evidence_files(attempt_dir, relative)
+    if digest is not None and digest in held:
+        return held[digest], True
+    if digest is not None or not held:
         return trial_file(trial_dir, attempt_dir, relative), False
     if len(held) != 1:
         raise TrialPathError(f"Several retained files claim {relative!r} in {attempt_dir}.")
-    name = held.pop()
-    copy = (retained_evidence_dir(attempt_dir, relative) / name).relative_to(attempt_dir)
-    retained = trial_file(attempt_dir, attempt_dir, copy)
-    if digest is None and file_sha256(retained) != name:
+    name, retained = next(iter(held.items()))
+    if file_sha256(retained) != name:
         raise TrialPathError(f"Retained evidence at {retained} no longer has its original bytes.")
     return retained, True
 
@@ -515,11 +511,10 @@ def _trial_json_read_errors(
         raise ExtractorError(f"Could not read {noun} at {target}: {exc}") from exc
 
 
-@dataclass(frozen=True)
+@dataclass
 class TrialContext:
     """Everything an extractor might need to find a trial's result."""
 
-    experiment: str
     phase: str
     trial_id: int
     generation_id: str
@@ -528,18 +523,15 @@ class TrialContext:
     # The trainer's directory, and beside it the attempt's own records and process slot.
     trial_dir: Path
     attempt_dir: Path
-    run_name: str  # "{experiment}-{phase}-{trial_id}-{attempt_id}"
-    return_code: int
-    duration_seconds: float
     wandb_environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
     wandb_query: WandbQuery | None = None
-    wandb_capture: JsonObject = field(default_factory=dict, compare=False)
-    # Holds at most one failed capture.
-    wandb_capture_failure: list[ExtractorError] = field(default_factory=list, compare=False)
     mlflow_settings: MlflowTarget | None = None
     mlflow_query: MlflowQuery | None = None
     mlflow_environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
-    mlflow_capture: JsonObject = field(default_factory=dict, compare=False)
+    wandb_capture: tuple[JsonObject, WandbRunAddress] | ExtractorError | None = field(
+        default=None, compare=False
+    )
+    mlflow_capture: tuple[MlflowCapture, str] | None = field(default=None, compare=False)
     # Value paths and file stamps recorded before the attempt ran.
     baseline: EvidenceBaseline | None = field(default=None, compare=False)
     # Configured value paths read so far from a file an earlier attempt of the trial wrote, and
@@ -562,6 +554,17 @@ class TrialContext:
         :return tuple[str, Path]: The registered reader slot, or the active attempt's slot.
         """
         return self.worker_process or (self.attempt_id, self.attempt_dir)
+
+    def remote_capture(self) -> JsonObject | None:
+        """Return the accepted tracker evidence in its persisted shape.
+
+        :return JsonObject | None: Captured remote evidence, if this attempt read any.
+        """
+        if isinstance(self.wandb_capture, tuple):
+            return dict(self.wandb_capture[0])
+        if self.mlflow_capture is not None:
+            return json_object(self.mlflow_capture[0])
+        return None
 
     @property
     def reused(self) -> bool:
@@ -918,7 +921,9 @@ def _earlier_wandb_runs(ctx: TrialContext) -> list[WandbRunAddress]:
     return runs
 
 
-def _capture_wandb(ctx: TrialContext, *, deadline: float | None) -> JsonObject:
+def _capture_wandb(
+    ctx: TrialContext, *, deadline: float | None
+) -> tuple[JsonObject, WandbRunAddress]:
     """Share one W&B capture or capture failure between the attempt's consumers.
 
     :param TrialContext ctx: Trial identity, the phase's W&B query and the shared capture.
@@ -933,12 +938,13 @@ def _capture_wandb(ctx: TrialContext, *, deadline: float | None) -> JsonObject:
         :class:`NothingToScoreError` when at the deadline a rerun's run and its trial's earlier
         runs leave no result to score.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
-    :return JsonObject: Finished run identity, numeric values, present keys, and retrieval time.
+    :return tuple[JsonObject, WandbRunAddress]: Accepted capture and the run that scored it.
     """
-    if ctx.wandb_capture:
-        return ctx.wandb_capture
-    if ctx.wandb_capture_failure:
-        raise ctx.wandb_capture_failure[0]
+    previous = ctx.wandb_capture
+    if isinstance(previous, ExtractorError):
+        raise previous
+    if previous is not None:
+        return previous
     query = ctx.wandb_query
     if query is None:
         raise ExtractorError("W&B capture requires the phase's W&B query.")
@@ -954,14 +960,18 @@ def _capture_wandb(ctx: TrialContext, *, deadline: float | None) -> JsonObject:
             raise ExtractorError(
                 f"Attempt {ctx.attempt_id!r} had no managed W&B destination at launch."
             )
+        own: WandbRunAddress = {
+            "base_url": destination.base_url,
+            "entity": destination.entity,
+            "project": destination.project,
+            "run_id": run_id,
+        }
         target = f"{destination.base_url}/{destination.entity}/{destination.project}/{run_id}"
         try:
             worker_id, worker_dir = ctx.process_slot
+            earlier = _earlier_wandb_runs(ctx)
             capture = poll_wandb_summary(
-                base_url=destination.base_url,
-                entity=destination.entity,
-                project=destination.project,
-                run_id=run_id,
+                **own,
                 attempt_id=worker_id,
                 attempt_dir=worker_dir,
                 poll_seconds=source.poll_seconds,
@@ -970,7 +980,7 @@ def _capture_wandb(ctx: TrialContext, *, deadline: float | None) -> JsonObject:
                 merged_keys=query.merged_keys,
                 presence_keys=query.presence_keys,
                 objective_key=query.objective_key,
-                earlier=_earlier_wandb_runs(ctx),
+                earlier=earlier,
                 evaluation_axis=(
                     source.evaluation_axis if isinstance(source, WandbExtractor) else "_step"
                 ),
@@ -1042,25 +1052,25 @@ def _capture_wandb(ctx: TrialContext, *, deadline: float | None) -> JsonObject:
     except DeadlineExceededError:
         raise
     except ExtractorError as exc:
-        ctx.wandb_capture_failure.append(exc)
+        ctx.wandb_capture = exc
         raise
-    # An earlier run that scored the capture discloses the trial's result the way an earlier
-    # attempt's value file does.
     source_run = capture.pop("earlier_attempt", None)
+    scoring_run = own
     if isinstance(source_run, str):
         ctx.earlier_files.append(f"wandb:{source_run}")
-    ctx.wandb_capture.update(
-        {
-            "kind": "wandb",
-            **destination._asdict(),
-            "run_id": run_id,
-            "constraint_keys": dict(query.constraint_keys),
-            "merged_keys": list(query.merged_keys),
-            "gate_keys": {identity: list(keys) for identity, keys in query.gate_keys},
-            **capture,
-        }
-    )
-    return ctx.wandb_capture
+        address: WandbRunAddress = {**own, "run_id": source_run}
+        scoring_run = next((run for run in earlier if run["run_id"] == source_run), address)
+    evidence: JsonObject = {
+        "kind": "wandb",
+        **destination._asdict(),
+        "run_id": run_id,
+        "constraint_keys": dict(query.constraint_keys),
+        "merged_keys": list(query.merged_keys),
+        "gate_keys": {identity: list(keys) for identity, keys in query.gate_keys},
+        **capture,
+    }
+    ctx.wandb_capture = evidence, scoring_run
+    return evidence, scoring_run
 
 
 def _extract_wandb(
@@ -1079,19 +1089,16 @@ def _extract_wandb(
     :raises ExtractorError: Capture fails or the selected key is not finite numeric evidence.
     :return float: Selected metric value.
     """
-    capture = _capture_wandb(ctx, deadline=deadline)
+    capture, scoring_run = _capture_wandb(ctx, deadline=deadline)
     try:
         value = json_float(json_path(capture, "values", cfg.metric_key), label=cfg.metric_key)
     except (ValueError, KeyError) as exc:
         raise ExtractorError(f"W&B key {cfg.metric_key!r} has no valid numeric evidence.") from exc
     if provenance is not None:
-        # Only the objective records provenance; the run that supplied it is the attempt's own
-        # unless an earlier attempt's run scored the capture.
-        marks = [mark for mark in ctx.earlier_files if mark.startswith("wandb:")]
         provenance["source"] = {
             "kind": "wandb",
             "metric_key": cfg.metric_key,
-            "run_id": marks[0].removeprefix("wandb:") if marks else capture["run_id"],
+            "run_id": scoring_run["run_id"],
             "evaluation": {"progress": {"axis": cfg.evaluation_axis, "value": None}},
         }
         provenance["remote_capture"] = dict(capture)
@@ -1102,6 +1109,7 @@ def locate_objective_position(
     ctx: TrialContext,
     cfg: ObjectiveExtractor,
     provenance: JsonObject,
+    value: float,
     *,
     deadline: float | None = None,
 ) -> None:
@@ -1110,39 +1118,26 @@ def locate_objective_position(
     :param TrialContext ctx: Accepted attempt.
     :param ObjectiveExtractor cfg: Objective extractor.
     :param JsonObject provenance: Objective evidence updated in place.
+    :param float value: Objective accepted from the scoring run's summary.
     :param float | None deadline: Remaining absolute monotonic execution deadline.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
     """
     if not isinstance(cfg, WandbExtractor):
         return
     progress = json_path(provenance, "source", "evaluation", "progress")
-    capture = provenance["remote_capture"]
-    # The position is read in the run whose summary supplied the objective.
-    source_run = json_path(provenance, "source", "run_id")
-    # _extract_wandb wrote these records when it accepted the objective.
-    if not isinstance(progress, dict) or not isinstance(capture, dict):
-        raise TypeError("W&B objective provenance has no progress record or capture")
-    if not isinstance(source_run, str):
-        raise TypeError("W&B objective provenance names no source run")
-    location: Mapping[str, object] = next(
-        (run for run in _earlier_wandb_runs(ctx) if run["run_id"] == source_run),
-        capture,
-    )
+    accepted = ctx.wandb_capture
+    assert isinstance(accepted, tuple) and isinstance(progress, dict)
+    _, location = accepted
     worker_id, worker_dir = ctx.process_slot
     progress["value"] = locate_wandb_position(
-        base_url=json_required(location["base_url"], str, label="base_url"),
-        entity=json_required(location["entity"], str, label="entity"),
-        project=json_required(location["project"], str, label="project"),
-        run_id=source_run,
+        **location,
         attempt_id=worker_id,
         attempt_dir=worker_dir,
         poll_seconds=cfg.poll_seconds,
         timeout_seconds=cfg.timeout_seconds,
         metric_key=cfg.metric_key,
         axis=cfg.evaluation_axis,
-        value=json_required(
-            json_object(capture["values"])[cfg.metric_key], int, float, label=cfg.metric_key
-        ),
+        value=value,
         environment=ctx.wandb_environment,
         deadline=deadline,
     )
@@ -1182,12 +1177,12 @@ def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[Ru
     return earlier
 
 
-def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCapture:
+def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> tuple[MlflowCapture, str]:
     """Read the trial's native MLflow histories once, after verifying the bound run.
 
     :param TrialContext ctx: Attempt and configured capture contract.
     :param float | None deadline: Existing execution deadline.
-    :return MlflowCapture: Shared frozen evidence.
+    :return tuple[MlflowCapture, str]: Shared frozen evidence and the objective's run ID.
     :raises DeadlineExceededError: The execution deadline stopped the capture.
     :raises EvidenceUnreadableError: MLflow gave no answer.
     :raises MlflowObjectiveMissingError: A finished managed first attempt lacks the objective.
@@ -1206,8 +1201,8 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
         read_record,
     )
 
-    if ctx.mlflow_capture:
-        return validate_capture(ctx.mlflow_capture)
+    if ctx.mlflow_capture is not None:
+        return ctx.mlflow_capture
     if ctx.mlflow_settings is None or ctx.mlflow_query is None:
         raise ExtractorError("MLflow capture requires a configured target and query.")
     tracking_dir = attempt_tracking_dir(
@@ -1276,8 +1271,8 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> MlflowCaptu
     # the way an earlier attempt's value file does; delivery still goes to the bound run.
     if binding is None or source_run != binding["run_id"]:
         ctx.earlier_files.append(f"mlflow:{source_run}")
-    ctx.mlflow_capture.update(retrieved)
-    return capture
+    ctx.mlflow_capture = capture, source_run
+    return capture, source_run
 
 
 def _extract_mlflow(
@@ -1297,22 +1292,21 @@ def _extract_mlflow(
     """
     from phasesweep.evidence.mlflow import observation_id
 
-    capture = _capture_mlflow(ctx, deadline=deadline)
-    point = capture["observations"][observation_id(cfg)]
+    capture, source_run = _capture_mlflow(ctx, deadline=deadline)
+    identity = observation_id(cfg)
+    point = capture["observations"][identity]
     if provenance is not None:
-        # Only the objective records provenance, and only its point can be an earlier run's.
-        marks = [mark for mark in ctx.earlier_files if mark.startswith("mlflow:")]
         provenance["source"] = {
             "kind": "mlflow",
             "metric_key": cfg.metric_key,
-            "selection": observation_id(cfg),
-            "run_id": marks[0].removeprefix("mlflow:") if marks else capture["binding"]["run_id"],
+            "selection": identity,
+            "run_id": source_run,
             "evaluation": {
                 "progress": {"axis": "step", "value": point["step"]},
                 "timestamp": point["timestamp"],
             },
         }
-        provenance["remote_capture"] = dict(ctx.mlflow_capture)
+        provenance["remote_capture"] = json_object(capture)
     return float(point["value"])
 
 
@@ -1508,7 +1502,8 @@ def _tracker_gate(
             # The capture refuses a run that lacks a required metric, param or tag.
             _capture_mlflow(ctx, deadline=deadline)
             return GateResult(gate.type, True, "MLflow metrics, parameters, and tags are present")
-        present = _capture_wandb(ctx, deadline=deadline)["present_keys"]
+        capture, _ = _capture_wandb(ctx, deadline=deadline)
+        present = capture["present_keys"]
     except ExtractorError as exc:
         return GateResult(
             gate.type,

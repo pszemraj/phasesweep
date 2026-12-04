@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import threading
 from pathlib import Path
 
 import pytest
@@ -12,7 +11,6 @@ import pytest
 from phasesweep.mcp.errors import (
     CatalogEntryInvalidError,
     CatalogReloadRefusedError,
-    ConcurrencyLimitError,
     ConfigChangedError,
     ExperimentBusyError,
     PermissionDeniedError,
@@ -20,7 +18,7 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore
-from phasesweep.mcp.tool_names import TOOL_LAUNCH_RUN, TOOL_LIST_EXPERIMENTS
+from phasesweep.mcp.tool_names import TOOL_LAUNCH_RUN
 from phasesweep.mcp.tools import PhaseSweepMCP
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
@@ -52,57 +50,14 @@ def _messages(caplog: pytest.LogCaptureFixture, needle: str) -> list[str]:
     return [record.getMessage() for record in caplog.records if needle in record.getMessage()]
 
 
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def test_added_entry_is_listed_and_inspected_without_a_restart(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A new entry is visible to the next call, through the tool adapter too, after one reload."""
-    caplog.set_level(logging.INFO, logger=LOGGER)
-    config = write_srv_config(tmp_path)
-    app, _registry, _store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}))
-    assert _listed_ids(app) == ["srv"]
-
-    write_mcp_catalog(tmp_path, {"srv": config, "other": write_srv_config(tmp_path, name="other")})
-
-    listed = call_mcp_tool(app, TOOL_LIST_EXPERIMENTS, {})
-    assert not listed.isError
-    assert listed.structuredContent is not None
-    assert [entry["id"] for entry in listed.structuredContent["experiments"]] == ["srv", "other"]
-    assert app.validate("other")["experiment_id"] == "other"
-    assert _listed_ids(app) == ["srv", "other"]
-    assert len(_messages(caplog, "reloaded catalog")) == 1
-
-
-def test_edited_config_is_inspected_and_launched_with_its_new_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Launch snapshots and pins the edited config, not the one loaded at startup."""
-    config, app, registry, store = side_effect_app(tmp_path)
-    captured = patch_popen_capture(monkeypatch)
-    startup_sha256 = registry.get("srv").config_sha256
-    config.write_text(config.read_text().replace("n_trials: 1", "n_trials: 3"))
-
-    assert app.validate("srv")["phases"][0]["n_trials"] == 3
-    result = app.launch("srv")
-
-    handle = store.get(str(result["run_id"]))
-    assert handle is not None
-    assert handle.config_sha256 == _sha256(config) != startup_sha256
-    assert store.config_snapshot_path(handle.run_id).read_bytes() == config.read_bytes()
-    cmd = captured["cmd"]
-    assert cmd[cmd.index("--run-id") + 1] == handle.run_id
-
-
 def test_launch_refuses_a_config_edited_after_its_reread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An edit between the call's reread and the spawn refuses that launch; the next call loads it."""
-    config, app, _registry, store = side_effect_app(tmp_path)
+    config, app, registry, store = side_effect_app(tmp_path)
+    startup_sha256 = registry.get("srv").config_sha256
     captured = patch_popen_capture(monkeypatch)
-    edited = config.read_text().replace("python train.py", "python changed.py")
+    edited = config.read_text().replace("n_trials: 1", "n_trials: 3")
     original_inventory = store.launch_inventory
 
     def edit_during_launch() -> tuple[list[RunHandle], set[str]]:
@@ -116,9 +71,13 @@ def test_launch_refuses_a_config_edited_after_its_reread(
     assert store.launch_inventory()[0] == []
 
     monkeypatch.setattr(store, "launch_inventory", original_inventory)
+    assert app.validate("srv")["phases"][0]["n_trials"] == 3
     handle = store.get(str(app.launch("srv")["run_id"]))
     assert handle is not None
-    assert handle.config_sha256 == hashlib.sha256(edited.encode()).hexdigest()
+    assert handle.config_sha256 == hashlib.sha256(edited.encode()).hexdigest() != startup_sha256
+    assert store.config_snapshot_path(handle.run_id).read_bytes() == config.read_bytes()
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--run-id") + 1] == handle.run_id
 
 
 def _break_catalog(tmp_path: Path, catalog: Path, config: Path, damage: str) -> None:
@@ -238,7 +197,7 @@ def test_startup_with_a_failed_entry_serves_the_rest_and_refuses_launch_until_fi
         cwd={"broken": missing_cwd},
         filename="srv.catalog.yaml",
     )
-    registry = Registry.load(catalog, collect_errors=True)
+    registry = Registry.load(catalog)
     store = RunStore(registry.state_dir)
     app = PhaseSweepMCP(registry, store)
     assert [failure.experiment_id for failure in registry.failures] == ["broken"]
@@ -326,53 +285,3 @@ def test_granting_launch_takes_effect_on_the_next_call(
 
     assert handle is not None
     assert handle.allow_cancel is True
-
-
-def test_reloaded_max_concurrent_runs_applies_to_the_next_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    configs = {name: write_srv_config(tmp_path, name=name) for name in ("a", "b")}
-    catalog = write_mcp_catalog(tmp_path, configs, allow=ALLOW_SIDE_EFFECTS, max_concurrent_runs=1)
-    app, _registry, store = make_mcp_app(catalog)
-    stage_live_run(store, "a-live", configs["a"], "a")
-    patch_popen_capture(monkeypatch)
-    with pytest.raises(ConcurrencyLimitError, match="max_concurrent_runs=1"):
-        app.launch("b")
-
-    write_mcp_catalog(tmp_path, configs, allow=ALLOW_SIDE_EFFECTS, max_concurrent_runs=2)
-
-    assert app.launch("b")["experiment_id"] == "b"
-
-
-def test_concurrent_calls_share_one_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Calls racing on an edited catalog reload it once and never see a partial registry."""
-    config = write_srv_config(tmp_path)
-    app, _registry, _store = make_mcp_app(write_mcp_catalog(tmp_path, {"srv": config}))
-    write_mcp_catalog(tmp_path, {"srv": config, "other": write_srv_config(tmp_path, name="other")})
-    original_load = Registry.load
-    loads: list[Path] = []
-
-    def counting_load(
-        catalog_path: Path, *, bound_state_dir: Path | None = None, collect_errors: bool = False
-    ) -> Registry:
-        loads.append(catalog_path)
-        return original_load(
-            catalog_path, bound_state_dir=bound_state_dir, collect_errors=collect_errors
-        )
-
-    monkeypatch.setattr(Registry, "load", staticmethod(counting_load))
-    barrier = threading.Barrier(8)
-    seen: list[list[str]] = []
-
-    def list_once() -> None:
-        barrier.wait()
-        seen.append(_listed_ids(app))
-
-    threads = [threading.Thread(target=list_once) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-
-    assert seen == [["srv", "other"]] * 8
-    assert len(loads) == 1

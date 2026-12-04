@@ -9,7 +9,7 @@ import logging
 import math
 import typing
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
@@ -17,16 +17,14 @@ import optuna
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, SearchParam
+from phasesweep.engine.artifacts import _warn_environment_drift
 from phasesweep.engine.bounds import trial_bound_violations
-from phasesweep.engine.confound import (
-    ConfoundBlock,
-    _assess_population,
-    _describe_flagged,
-)
+from phasesweep.engine.confound import _assess_population, _describe_flagged
 from phasesweep.engine.errors import TrialEvidenceMissingError
 from phasesweep.engine.evidence import (
     _selection_candidate_identity,
     _trial_objective_provenance,
+    _verify_winner_evidence,
 )
 from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.ledger import phase_studies_for
@@ -46,7 +44,7 @@ from phasesweep.engine.repeats import (
     RankedGroup,
     RepeatAxis,
     RepeatsRecord,
-    group_key,
+    group_labels_for,
     noise_band,
     observed_means,
     ranked_group,
@@ -65,6 +63,7 @@ from phasesweep.engine.state import (
     TRAINER_ENV_DIGEST_ATTR,
     TRAINER_INPUT_ATTR,
     TRIAL_DIR_ATTR,
+    Winner,
     _failure_reason_starts,
     _finished_trials,
     _recorded_identity,
@@ -95,7 +94,7 @@ from phasesweep.errors import (
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
-from phasesweep.runtime.json import JsonObject, float_or_none, json_map
+from phasesweep.runtime.json import float_or_none, json_map
 from phasesweep.runtime.terminal import (
     display_path,
     objective_text,
@@ -134,40 +133,6 @@ def _no_feasible_remedy(
         else _failure_advice(trials, phase.name, _raised_target_step(phase, trials))
     )
     return f"{evidence} {advice}"
-
-
-@dataclass
-class SelectedTrial:
-    """The best feasible trial from a completed phase, without the effective_overrides."""
-
-    trial_number: int
-    params: JsonObject
-    metric: float
-    generation_id: str
-    attempt_id: str
-    # Name of the trial directory inside its phase that the attempt ran in.
-    trial_dir: str
-    # Frozen evidence provenance recorded when the trial's objective was
-    # extracted.
-    objective_provenance: JsonObject
-    # Digest of the trainer environment this trial ran under.
-    trainer_env_digest: str
-    # Versioned identity of the exact generated input consumed by the trainer.
-    trainer_input: JsonObject
-    # Advisory verdicts on the population this selection ranked.
-    confound: ConfoundBlock
-    # The tracked environment mapping behind ``trainer_env_digest``, or ``None`` when the
-    # trial recorded none. Only the ledger trial holds it; winner.yaml keeps the digest.
-    trainer_env: dict[str, str] | None = None
-    constraints: dict[str, float] = field(default_factory=dict)
-    gates: list[JsonObject] = field(default_factory=list)
-    # Report-only values the selected trial recorded, by observation name; for
-    # a repeats phase, the mean over the members that recorded each name.
-    observed: dict[str, float] = field(default_factory=dict)
-    # The winning repeat group, or ``None`` for a phase without repeats. With
-    # repeats, the scalar fields describe the group's highest-numbered member,
-    # ``params`` omits the repeat key, and ``metric`` is the reduced value.
-    repeats: RepeatsRecord | None = None
 
 
 class NoFeasibleTrialError(PhaseSweepError):
@@ -243,6 +208,7 @@ class _GroupRanking:
     groups: list[RankedGroup]
     #: Each complete group's members with the values they rank by, by the group's last member.
     members: dict[int, list[tuple[optuna.trial.FrozenTrial, float]]]
+    standing: dict[int, list[optuna.trial.FrozenTrial]]
     incomplete_group: list[int]
     incomplete_groups: int
 
@@ -253,7 +219,8 @@ def select_winner(
     *,
     phase_name: str | None = None,
     emit_advisories: bool = True,
-) -> SelectedTrial:
+    verify_evidence: bool = False,
+) -> Winner:
     """Select the best feasible COMPLETE trial, or complete repeat group, and assess its confounds.
 
     An exact tie in the signed value goes to the lowest draw position. A study with a
@@ -264,10 +231,11 @@ def select_winner(
     :param str | None phase_name: Phase supplying repeat axis, advisories and retry step, or
         ``None`` for none of them.
     :param bool emit_advisories: Whether to log the confound, edge and cost advisories.
+    :param bool verify_evidence: Whether to verify the selected files and warn on environment drift.
     :raises NoFeasibleTrialError: No COMPLETE trial within every bound, or no complete group.
     :raises TrialEvidenceMissingError: A winning trial's gates, provenance or observed values
         are missing or malformed.
-    :return SelectedTrial: The winning trial or group, with the population's confound block.
+    :return Winner: The winning trial or group before composing inherited overrides.
     """
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
     repeats = None
@@ -374,13 +342,15 @@ def select_winner(
             if advisory is not None:
                 log.warning("[%s] %s", phase.name, advisory)
 
-    return SelectedTrial(
+    environment_digest = str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR])
+    winner = Winner(
         trial_number=best.number,
         params={
             name: value
             for name, value in best.params.items()
             if record is None or name != record["key"]
         },
+        effective_overrides={},
         metric=metric,
         constraints={
             c.name: float(best.user_attrs[constraint_attr(c.name)]) for c in experiment.constraints
@@ -390,10 +360,7 @@ def select_winner(
         attempt_id=str(best.user_attrs[ATTEMPT_ID_ATTR]),
         trial_dir=Path(str(best.user_attrs[TRIAL_DIR_ATTR])).name,
         objective_provenance=objective_provenance,
-        # Allocation writes both before the trainer can run, so every
-        # completed trial carries them.
-        trainer_env_digest=str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR]),
-        trainer_env=json_map(best.user_attrs.get(TRAINER_ENV_ATTR), str),
+        trainer_env_digest=environment_digest,
         trainer_input=dict(best.user_attrs[TRAINER_INPUT_ATTR]),
         confound=confound,
         observed=(
@@ -403,6 +370,16 @@ def select_winner(
         ),
         repeats=record,
     )
+    if verify_evidence:
+        assert phase is not None
+        _verify_winner_evidence(experiment, phase, winner)
+        _warn_environment_drift(
+            experiment,
+            phase.name,
+            environment_digest,
+            json_map(best.user_attrs.get(TRAINER_ENV_ATTR), str),
+        )
+    return winner
 
 
 def _cost_advisory(
@@ -566,6 +543,8 @@ def _rank_groups(
     trials: Sequence[optuna.trial.FrozenTrial],
     experiment: Experiment,
     axis: RepeatAxis,
+    *,
+    labels: Mapping[int, int] | None = None,
 ) -> _GroupRanking:
     """Group a repeats phase's trials by configuration and keep the complete groups.
 
@@ -574,23 +553,21 @@ def _rank_groups(
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial in the phase study.
     :param Experiment experiment: Parsed experiment supplying the eligibility bounds.
     :param RepeatAxis axis: The phase's repeat axis.
+    :param Mapping[int, int] | None labels: Group labels when the caller already computed them.
     :return _GroupRanking: The complete groups, the eligible trials in incomplete groups, and
         the incomplete-group count.
     """
-    by_key: dict[str, list[optuna.trial.FrozenTrial]] = {}
-    draw_positions = _draw_positions(trials)
+    if labels is None:
+        labels = group_labels_for(trials, axis)
+    standing: dict[int, list[optuna.trial.FrozenTrial]] = {}
     for trial in standing_repeat_attempts(trials):
-        if axis.key in trial.params:
-            key = group_key(draw_positions[trial.number], trial.params, axis)
-            by_key.setdefault(key, []).append(trial)
+        if (label := labels.get(trial.number)) is not None:
+            standing.setdefault(label, []).append(trial)
     groups: list[RankedGroup] = []
     members: dict[int, list[tuple[optuna.trial.FrozenTrial, float]]] = {}
-    for found in by_key.values():
-        scored = [
-            (t, value)
-            for t in sorted(found, key=lambda t: t.number)
-            if (value := _ranked_value(t, experiment)) is not None
-        ]
+    for found in standing.values():
+        found.sort(key=lambda trial: trial.number)
+        scored = [(t, value) for t in found if (value := _ranked_value(t, experiment)) is not None]
         # Repeat values are distinct, so one member per value is as many members as values,
         # each value matched.
         if len(scored) == len(found) == len(axis.values) and all(
@@ -608,12 +585,13 @@ def _rank_groups(
         axis=axis,
         groups=groups,
         members=members,
+        standing=standing,
         incomplete_group=[
             t.number
             for t in trials
             if t.number not in ranked and _ranked_value(t, experiment) is not None
         ],
-        incomplete_groups=len(by_key) - len(groups),
+        incomplete_groups=len(standing) - len(groups),
     )
 
 

@@ -10,7 +10,7 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, NamedTuple, Protocol, TypedDict
+from typing import NamedTuple, Protocol, TypedDict
 
 from phasesweep.evidence.history import merge_attempt_histories
 from phasesweep.runtime.json import (
@@ -21,10 +21,6 @@ from phasesweep.runtime.json import (
     json_required,
 )
 from phasesweep.runtime.remote_worker import report_reserve, run_worker
-
-_HistoryRead = Literal["settled", "lagging", "retry"]
-"""How one history read ended: an answer, history behind the summary, or a
-transient failure worth another read."""
 
 _RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _HISTORY_RETRY_SECONDS = 2.0
@@ -410,27 +406,25 @@ def locate_wandb_position(
 
 
 def _history_position(
-    run: _LoadableRun,
+    run: _Run,
     *,
     metric_key: str,
     axis: str,
     value: float,
     deadline: float,
-) -> tuple[_HistoryRead, int | float | None]:
+) -> tuple[bool, int | float | None]:
     """Locate an accepted objective's evaluation position in the run's history.
 
     A plain key takes its latest exact-value row, or else a single adjacent float that the
     final row holds; an aggregate such as ``loss.min`` that no row carries takes its series'
     final position. W&B's index lists aggregate keys no row carries, so rows decide.
 
-    :param _LoadableRun run: Finished public-API run.
+    :param _Run run: Finished public-API run.
     :param str metric_key: Configured objective summary key.
     :param str axis: History key marking where the metric was measured.
     :param float value: Captured objective value.
     :param float deadline: ``time.monotonic()`` time at which a read gives up.
-    :return tuple[_HistoryRead, int | float | None]: How the read ended, and
-        the position once ``settled`` (``None`` when a plain key has neither
-        an exact match nor an unambiguous neighboring final observation).
+    :return tuple[bool, int | float | None]: Whether reading can stop, and the recorded position.
     """
     head, dot, aggregation = metric_key.rpartition(".")
     position: int | float | None = None
@@ -438,18 +432,18 @@ def _history_position(
         run.load(force=True)
         summary = run.summary_metrics
         if not summary:
-            return "lagging", None
+            return False, None
         last_step = finite_nonnegative(summary.get("_step"))
         if last_step is None:
-            return "settled", None
+            return True, None
         indexed = _last_history_step(run)
         if indexed is None or indexed < last_step:
-            return "lagging", None
+            return False, None
         # _last_history_step found an index whose keys are a mapping.
         index = getattr(run, "history_keys", None)
         logged_keys = index.get("keys") if isinstance(index, Mapping) else None
         if not isinstance(logged_keys, Mapping) or axis not in logged_keys:
-            return "settled", None
+            return True, None
         candidates = [metric_key]
         if dot and aggregation in {"min", "max", "mean", "last", "first"}:
             candidates.append(head)
@@ -465,18 +459,18 @@ def _history_position(
                     run, [candidate, "_step"], last_step=last_step, deadline=deadline
                 )
                 if found is None:
-                    return "retry", None
+                    return False, None
                 literal = any(row.get(candidate) is not None for row in found)
                 if not literal:
                     continue
             read = _read_series(run, [candidate, axis], last_step=last_step, deadline=deadline)
             if read is None:
-                return "retry", None
+                return False, None
             if read or literal:
                 series, rows = candidate, read
                 break
         if not rows:
-            return "settled", None
+            return True, None
         exact_match = False
         neighbors: set[float] = set()
         final_value: float | None = None
@@ -499,12 +493,12 @@ def _history_position(
         if not exact_match and len(neighbors) == 1 and final_value in neighbors:
             position = final_position
     except Exception as exc:
-        return ("retry" if _is_retryable_setup_error(exc) else "settled"), None
-    return "settled", position
+        return not _is_retryable_setup_error(exc), None
+    return True, position
 
 
-class _HistoryReader(Protocol):
-    """The public-API run's two history reads."""
+class _Run(Protocol):
+    """The public-API run fields, history reads and refresh operation."""
 
     def history(
         self, *, keys: list[str], samples: int, pandas: bool
@@ -518,9 +512,23 @@ class _HistoryReader(Protocol):
         """Return every row logging every key in ``keys``, in pages."""
         ...
 
+    @property
+    def state(self) -> str:
+        """Return the run's state, such as ``running`` or ``finished``."""
+        ...
+
+    @property
+    def summary_metrics(self) -> Mapping[str, object]:
+        """Return the run's decoded summary."""
+        ...
+
+    def load(self, force: bool = False) -> object:
+        """Fetch the run's attributes from the service again."""
+        ...
+
 
 def _read_series(
-    run: _HistoryReader,
+    run: _Run,
     keys: list[str],
     *,
     last_step: int | float,
@@ -531,7 +539,7 @@ def _read_series(
     Below the server's sample cap a sampled read returns every row; longer histories, and an
     empty sampled read, which W&B can serve before scanned rows, are scanned in pages.
 
-    :param _HistoryReader run: Finished public-API run.
+    :param _Run run: Finished public-API run.
     :param list[str] keys: History keys to read, metric series first.
     :param int | float last_step: The summary's ``_step``, the last row's step.
     :param float deadline: ``time.monotonic()`` time at which the read gives up.
@@ -554,28 +562,6 @@ def _read_series(
         if series in row:
             rows.append(row)
     return rows
-
-
-class _Run(_HistoryReader, Protocol):
-    """The public-API run fields the summary reader uses."""
-
-    @property
-    def state(self) -> str:
-        """Return the run's state, such as ``running`` or ``finished``."""
-        ...
-
-    @property
-    def summary_metrics(self) -> Mapping[str, object]:
-        """Return the run's decoded summary."""
-        ...
-
-
-class _LoadableRun(_Run, Protocol):
-    """A public-API run that can fetch its state, summary and history index again."""
-
-    def load(self, force: bool = False) -> object:
-        """Fetch the run's attributes from the service again."""
-        ...
 
 
 class _Api(Protocol):
@@ -1230,9 +1216,8 @@ def _locate_wandb_position(
     from wandb.apis.public import Api
 
     interval = min(poll_seconds, _HISTORY_RETRY_SECONDS)
-    run: _LoadableRun | None = None
+    run: _Run | None = None
     while True:
-        read: _HistoryRead = "retry"
         try:
             if run is None:
                 api = Api(
@@ -1244,14 +1229,14 @@ def _locate_wandb_position(
             if not _is_retryable_setup_error(exc):
                 return None
         else:
-            read, position = _history_position(
+            settled, position = _history_position(
                 run,
                 metric_key=metric_key,
                 axis=axis,
                 value=value,
                 deadline=deadline,
             )
-            if read == "settled":
+            if settled:
                 return position
         if time.monotonic() + interval >= deadline:
             return None

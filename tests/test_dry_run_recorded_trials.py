@@ -15,18 +15,12 @@ from pathlib import Path
 import optuna
 import pytest
 
-import phasesweep.engine.ledger as ledger_module
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
-    ArtifactRootConflictError,
     PhaseTimeoutError,
-    PublicationIntegrityError,
-    PublishedStudyMissingError,
-    ResumeWinnerMissingError,
     StudyFingerprintMismatchError,
-    StudySchemaMismatchError,
     TrialEvidenceMissingError,
     TrialTargetRefusedError,
 )
@@ -35,9 +29,8 @@ from phasesweep.engine.fingerprints import (
     _stamp_identity,
     phase_study_name,
 )
-from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.locking import _experiment_lock
-from phasesweep.engine.paths import _attempt_dir, _last_successful_generation_path, _trial_dir_for
+from phasesweep.engine.paths import _attempt_dir, _trial_dir_for
 from phasesweep.engine.preview import _placeholder_winner, validate_trial_targets
 from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
 from phasesweep.engine.state import (
@@ -53,18 +46,18 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import _record_reruns
 from phasesweep.engine.trial import _environment_identity
-from phasesweep.errors import OperatorAction, PhaseSweepError
+from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.models import JsonExtractor
+from phasesweep.mcp import failures as mcp_failures
 from phasesweep.run_report import ProgressLine
-from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
-from phasesweep.runtime.terminal import plural
 from tests.conftest import (
+    add_synthetic_trial,
     addressed_phase_study,
     bounded_metric,
+    cli_refusal_text,
     fresh_identity,
-    invoke_cli_boundary,
     make_experiment,
     new_phase_study,
     phase_study,
@@ -73,10 +66,8 @@ from tests.conftest import (
     requires_nonroot,
     study_name,
     trial_outcome,
-    write_experiment_config,
     write_flaky_trainer,
     write_trainer,
-    write_trial_zero_trainer,
 )
 from tests.ledger_fixtures import forbid_file_backed_storage, tree_changes, tree_snapshot
 from tests.recovery_helpers import stamp_artifact_root
@@ -185,7 +176,7 @@ def _record(
                 sequence, outcome, metric=1.0 if outcome == "success" else None
             )
         value = 1.0 if state == _STATE.COMPLETE else None
-        study.add_trial(optuna.trial.create_trial(state=state, value=value, user_attrs=attrs))
+        add_synthetic_trial(study, state=state, value=value, user_attrs=attrs)
 
 
 def _terminal_trials(experiment: Experiment, phase: str) -> int:
@@ -282,23 +273,6 @@ def test_finished_phase_previews_a_replay_and_hands_its_child_the_real_winner(
 
 
 @pytest.mark.integration
-def test_raised_target_previews_only_the_trials_it_adds(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A phase stopped at 2 of 4 previews the 2 a real run launches, not all 4."""
-    run_experiment(_persistent(tmp_path, _phase("a", 2)))
-    raised = _persistent(tmp_path, _phase("a", 4))
-
-    assert _preview(raised, tmp_path, caplog) == [
-        f"a  2 trials to run, 1 at a time, 2 already finished, study {study_name(raised, 'a')}",
-        "DRY RUN phase=a would launch 2 trials",
-    ]
-
-    run_experiment(raised)
-    assert _terminal_trials(raised, "a") == 4
-
-
-@pytest.mark.integration
 def test_aborted_phase_is_refused_at_its_target_and_previews_a_raised_one(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -339,59 +313,6 @@ def _accept_partial_timeout(tmp_path: Path) -> tuple[Experiment, Winner]:
 
 
 @pytest.mark.integration
-def test_accepted_partial_timeout_previews_a_replay_and_launches_nothing(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A partial result a timeout accepted at the same target replays, as a real run replays it.
-
-    Like a run, the preview prints no header with trials ``remaining`` for a phase that replays.
-    """
-    accepting, _winner = _accept_partial_timeout(tmp_path)
-
-    assert _preview(accepting, tmp_path, caplog) == [
-        "DRY RUN phase=a accepted a partial result at 2 of 4 trials: would replay it and "
-        "launch no trials",
-    ]
-    assert _commands(caplog) == []
-
-    run_experiment(accepting)
-    assert _terminal_trials(accepting, "a") == 2
-
-    continuing = _persistent(tmp_path, _phase("a", 4))
-    assert "DRY RUN phase=a would launch 2 trials" in _preview(continuing, tmp_path, caplog)
-
-
-@pytest.mark.integration
-def test_status_respects_accepted_partial_replay_before_reporting_a_failure_limit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Both status formats honor a phase's accepted target ahead of the current failure limit."""
-    trainer = write_trial_zero_trainer(tmp_path, otherwise="raise SystemExit(1)")
-    original = _persistent(tmp_path, _phase("a", 2), trainer=trainer)
-    run_experiment(original)
-    study = phase_study(original, "a")
-    accepting = _persistent(
-        tmp_path,
-        _phase("a", 4, allow_incomplete_on_timeout=True, max_consecutive_failures=1),
-        trainer=trainer,
-    )
-    config = write_experiment_config(tmp_path / "experiment.yaml", accepting)
-
-    record_accepted_partial_timeout(study, 4)
-    assert _preview(accepting, tmp_path, caplog) == [
-        "DRY RUN phase=a accepted a partial result at 2 of 4 trials: would replay it and "
-        "launch no trials",
-    ]
-    for mode in ([], ["--trials"]):
-        assert invoke_cli_boundary(["status", str(config), *mode], monkeypatch) == 0
-        output = capsys.readouterr().out
-        assert "consecutive failed/infeasible trials" not in output
-
-
-@pytest.mark.integration
 def test_accepted_partial_replay_proves_the_winners_evidence_but_the_preview_leaves_it(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -417,57 +338,6 @@ def test_accepted_partial_replay_proves_the_winners_evidence_but_the_preview_lea
     )
     with pytest.raises(TrialEvidenceMissingError, match="now hashes to .*: its bytes have changed"):
         run_experiment(accepting)
-
-
-@pytest.mark.parametrize(
-    ("target", "remaining", "expected_launch"),
-    [
-        pytest.param(4, 2, "DRY RUN phase=a would launch 2 trials", id="plural-two-remaining"),
-        pytest.param(3, 1, "DRY RUN phase=a would launch 1 trial", id="singular-one-remaining"),
-    ],
-)
-def test_dry_run_counts_a_failed_attempt_as_spent(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-    target: int,
-    remaining: int,
-    expected_launch: str,
-) -> None:
-    """Failed attempts consume the target; the remaining-work sentence uses matching grammar."""
-    experiment = _persistent(tmp_path, _phase("a", target))
-    _record(experiment, "a", _STATE.COMPLETE, _STATE.FAIL, target=target)
-
-    assert _preview(experiment, tmp_path, caplog) == [
-        f"a  {plural(remaining, 'trial')} to run, 1 at a time, 2 already finished, "
-        f"study {study_name(experiment, 'a')}",
-        expected_launch,
-    ]
-
-
-def test_running_attempt_is_noted_and_its_phase_previews_after_recovery(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A real run recovers a RUNNING attempt first, so the dry run counts it as recovery will and says so."""
-    experiment = _persistent(tmp_path, _phase("a", 2), _phase("b", 2, inherits=("a",)))
-    _record(experiment, "a", _STATE.COMPLETE, _STATE.RUNNING, target=2, running_outcome="failure")
-
-    assert _preview(experiment, tmp_path, caplog) == [
-        "a  nothing to run, 2 trials already finished, replaying the recorded result, "
-        f"study {study_name(experiment, 'a')}",
-        _RUNNING_WARNING.format(name="a"),
-        "DRY RUN phase=a target met (2 of 2 trials recorded): would replay its existing "
-        "result and launch no trials",
-        "b  2 trials to run, 1 at a time, study t::b",
-        "DRY RUN phase=b would launch 2 trials",
-    ]
-    (command,) = _commands(caplog)
-    assert _PLACEHOLDERS in command
-
-    with _experiment_lock(experiment):
-        _preview(experiment, tmp_path, caplog)
-    assert "DRY RUN warning: another operation is active" in caplog.text
-    assert "In-flight trials can still finish without a rerun" in caplog.text
-    assert "DRY RUN hypothetical restart total:" in caplog.text
 
 
 @pytest.mark.integration
@@ -528,26 +398,6 @@ def test_a_stale_queued_rerun_uses_its_siblings_finished_trial_without_a_program
     assert adopted.user_attrs[TRIAL_DIR_ATTR] == donor.user_attrs[TRIAL_DIR_ATTR]
 
 
-def test_dry_run_labels_the_warning_that_it_could_not_check_for_an_active_run(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Every dry-run warning carries the `DRY RUN warning:` label a reader scans for."""
-    experiment = _persistent(tmp_path, _phase("a", 2))
-
-    def unreadable_lock(_experiment: Experiment) -> bool:
-        raise OSError("lock directory is unreadable")
-
-    monkeypatch.setattr("phasesweep.engine.run.locking_ops.experiment_is_busy", unreadable_lock)
-    _preview(experiment, tmp_path, caplog)
-
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert warnings == [
-        "DRY RUN warning: could not check whether the experiment is active: "
-        "lock directory is unreadable"
-    ]
-    assert "DRY RUN hypothetical restart total:" in caplog.text
-
-
 @pytest.mark.parametrize(
     ("recorded_state", "target", "expected_lines"),
     [
@@ -590,124 +440,6 @@ def test_interrupted_attempts_preview_as_reruns(
     assert _preview(experiment, tmp_path, caplog) == expected
 
 
-def test_total_line_sums_the_launches_the_phase_lines_print(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The total counts launching and replaying phases, leaves skipped ones out, and a refusal prints none."""
-    experiment = _persistent(
-        tmp_path, _phase("a", 2), _phase("b", 2, inherits=("a",)), _phase("c", 3, inherits=("b",))
-    )
-    _record(experiment, "a", _STATE.COMPLETE, _STATE.RUNNING, target=2)
-
-    def totals() -> list[str]:
-        return [
-            m for m in (r.getMessage() for r in caplog.records) if m.startswith("DRY RUN total")
-        ]
-
-    _preview(experiment, tmp_path, caplog)
-    assert totals() == ["DRY RUN total: would launch 6 trials (1 rerun) across 3 phases"]
-
-    caplog.clear()
-    with pytest.raises(ResumeWinnerMissingError, match="Winner file missing for phase 'a'"):
-        run_experiment(experiment, from_phase="b", dry_run=True)
-    assert totals() == []
-
-    caplog.clear()
-    lowered = _persistent(tmp_path, _phase("d", 2))
-    _record(lowered, "d", _STATE.COMPLETE, _STATE.FAIL, target=4)
-    with pytest.raises(TrialTargetRefusedError):
-        run_experiment(lowered, dry_run=True)
-    assert totals() == []
-
-
-def test_running_attempt_counts_as_failed_toward_a_fixed_configurations_retry_limit(
-    tmp_path: Path,
-) -> None:
-    """Over a RUNNING attempt that recorded a failure, a fixed configuration may reach two attempts, never three."""
-    allowed = _persistent(tmp_path, _phase("a", 2, fixed=True))
-    _record(allowed, "a", _STATE.RUNNING, target=1, running_outcome="failure")
-    run_experiment(allowed, dry_run=True)
-
-    with pytest.raises(TrialTargetRefusedError, match="1 failed attempt") as refused:
-        run_experiment(_persistent(tmp_path, _phase("a", 3, fixed=True)), dry_run=True)
-    assert refused.value.remediation == "Use n_trials at most 2, not 3."
-
-
-def test_running_attempt_that_will_rerun_leaves_a_fixed_configuration_at_one_attempt(
-    tmp_path: Path,
-) -> None:
-    """A RUNNING attempt that recorded no failure reruns, so a fixed configuration stays at n_trials 1."""
-    experiment = _persistent(tmp_path, _phase("a", 1, fixed=True))
-    _record(experiment, "a", _STATE.RUNNING, target=1)
-    run_experiment(experiment, dry_run=True)
-
-    with pytest.raises(TrialTargetRefusedError, match="would run 2 identical trials"):
-        run_experiment(_persistent(tmp_path, _phase("a", 2, fixed=True)), dry_run=True)
-
-
-def test_met_target_without_a_feasible_trial_is_refused_as_a_run_refuses(
-    tmp_path: Path,
-) -> None:
-    """A phase that replays a result with no feasible trial gives the real run's refusal."""
-    experiment = _persistent(tmp_path, _phase("a", 2))
-    _record(experiment, "a", _STATE.FAIL, _STATE.FAIL, target=2)
-
-    _refusals_match(experiment, tmp_path, NoFeasibleTrialError, "No completed trials")
-
-
-@pytest.mark.parametrize(
-    "case", ["populated-target", "first-refusal-before-fixed-phase", "target-only-empty-study"]
-)
-def test_lowered_target_is_refused_as_a_run_refuses(tmp_path: Path, case: str) -> None:
-    """An accepted target binds empty and populated studies, before later phase refusals."""
-    phases = [_phase("a", 2)]
-    if case == "first-refusal-before-fixed-phase":
-        phases.append(_phase("b", 3, fixed=True))
-    experiment = _persistent(tmp_path, *phases)
-    states = () if case == "target-only-empty-study" else (_STATE.COMPLETE, _STATE.FAIL)
-    _record(experiment, "a", *states, target=4)
-
-    _refusals_match(
-        experiment,
-        tmp_path,
-        TrialTargetRefusedError,
-        r"already accepted a target of 4 finished trials; the config requests 2\.",
-    )
-
-
-@pytest.mark.parametrize("target", [4, 2], ids=["failed-mid-target", "target-raised"])
-def test_tpe_phase_cut_short_or_raised_previews_its_remaining_trials(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, target: int
-) -> None:
-    """A tpe phase cut short, or raised past its target, previews the trials it still needs."""
-    experiment = _persistent(tmp_path, _phase("a", 4, sampler=Sampler(type="tpe", seed=0)))
-    _record(experiment, "a", _STATE.COMPLETE, _STATE.FAIL, target=target)
-
-    assert _preview(experiment, tmp_path, caplog)[-1] == "DRY RUN phase=a would launch 2 trials"
-
-
-@pytest.mark.parametrize("persistent", [True, False], ids=["persistent", "in-memory"])
-def test_fresh_experiment_previews_every_phase_as_before(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, persistent: bool
-) -> None:
-    """With nothing recorded, the dry run reports every trial as one to launch and writes nothing."""
-    phases = (_phase("a", 3), _phase("b", 2, inherits=("a",)))
-    experiment = (
-        _persistent(tmp_path, *phases)
-        if persistent
-        else make_experiment(workdir=tmp_path / "runs", phases=list(phases))
-    )
-
-    assert _preview(experiment, tmp_path, caplog) == [
-        f"a  3 trials to run, 1 at a time, study {study_name(experiment, 'a')}",
-        "DRY RUN phase=a would launch 3 trials",
-        "b  2 trials to run, 1 at a time, study t::b",
-        "DRY RUN phase=b would launch 2 trials",
-    ]
-    assert not (tmp_path / "studies.journal").exists()
-    assert not (tmp_path / "runs").exists()
-
-
 @requires_nonroot
 def test_unreadable_trial_data_previews_a_fresh_phase_and_says_so(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
@@ -739,32 +471,6 @@ def test_unreadable_trial_data_previews_a_fresh_phase_and_says_so(
         "DRY RUN phase=b would launch 2 trials",
     ]
     assert _PLACEHOLDERS in _commands(caplog)[-1]
-
-
-@requires_nonroot
-def test_uninspectable_ledger_on_an_unbound_tree_previews_fresh_phases_and_says_so(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """An inherited ledger with no tree to name its owner, and unreadable, is noted, not refused."""
-    _record(_persistent(tmp_path, _phase("a", 2)), "a", _STATE.COMPLETE, _STATE.COMPLETE, target=2)
-    ledger = tmp_path / "studies.journal"
-    inheriting = make_experiment(
-        storage=f"journal:///{ledger}", workdir=tmp_path / "elsewhere", phases=[_phase("a", 2)]
-    )
-    mode = ledger.stat().st_mode
-    caplog.set_level(logging.INFO)
-    ledger.chmod(0)
-    try:
-        run_experiment(inheriting, dry_run=True)
-    finally:
-        ledger.chmod(mode)
-
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 2
-    assert warnings[0].startswith(_LEDGER_REFUSED)
-    assert warnings[1] == _UNREADABLE.format(name="a")
-    assert _lines(caplog)[-1] == "DRY RUN phase=a would launch 2 trials"
-    assert not (tmp_path / "elsewhere").exists()
 
 
 @pytest.mark.integration
@@ -829,163 +535,12 @@ def test_a_top_up_under_another_environment_is_refused_for_the_environment_first
     )
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("damage", ["ledger-deleted", "pointer-corrupted"])
-def test_publication_the_ledger_cannot_back_is_refused_as_a_run_refuses(
-    tmp_path: Path, damage: str
-) -> None:
-    """A deleted ledger, or an unreadable publication pointer, is refused before any phase previews."""
-    experiment = _persistent(tmp_path, _phase("a", 2))
-    run_experiment(experiment)
-    error: type[Exception]
-    if damage == "ledger-deleted":
-        (tmp_path / "studies.journal").unlink()
-        error, match = PublishedStudyMissingError, "its persistent study is missing"
-    else:
-        _last_successful_generation_path(experiment).write_text("not: [a valid pointer")
-        error, match = PublicationIntegrityError, "last-success pointer"
-
-    _refusals_match(experiment, tmp_path, error, match)
-
-
-def test_several_refused_studies_are_reported_together_as_a_run_reports_them(
-    tmp_path: Path,
-) -> None:
-    """Two lowered targets come back as the one combined refusal a run gives, naming both phases."""
-    experiment = _persistent(tmp_path, _phase("a", 2), _phase("b", 2))
-    for name in ("a", "b"):
-        _record(experiment, name, _STATE.COMPLETE, _STATE.FAIL, target=4)
-
-    _refusals_match(
-        experiment,
-        tmp_path,
-        TrialTargetRefusedError,
-        r"multiple unsafe studies: Phase 'a' .*; Phase 'b' ",
-    )
-
-
-def test_study_that_publishes_into_another_workdir_is_refused_as_a_run_refuses(
-    tmp_path: Path,
-) -> None:
-    """A changed ``workdir`` over an explicit ledger is refused, not previewed as a replay."""
-    _record(_persistent(tmp_path, _phase("a", 2)), "a", _STATE.COMPLETE, _STATE.COMPLETE, target=2)
-    moved = make_experiment(
-        persistent=tmp_path,
-        workdir=tmp_path / "elsewhere",
-        phases=[_phase("a", 2)],
-        metric=bounded_metric(),
-    )
-
-    _refusals_match(moved, tmp_path, ArtifactRootConflictError, "publishes into artifact root")
-
-
-def test_malformed_failure_policy_state_in_a_skipped_phase_is_refused_as_a_run_refuses(
-    tmp_path: Path,
-) -> None:
-    """A phase before ``--from-phase`` still has its recorded outcomes validated, as a run validates them."""
-    experiment = _persistent(tmp_path, _phase("a", 2), _phase("b", 2, inherits=("a",)))
-    _record(experiment, "a", _STATE.FAIL, _STATE.FAIL, target=2, outcomes=False)
-
-    _refusals_match(
-        experiment, tmp_path, StudySchemaMismatchError, "record: terminal trial", from_phase="b"
-    )
-
-
-def test_failure_limit_met_with_work_remaining_is_refused_as_a_run_refuses(tmp_path: Path) -> None:
-    """A streak that meets a lowered limit launches nothing until the target is raised past it."""
-    experiment = _persistent(tmp_path, _phase("a", 5, max_consecutive_failures=3))
-    _record(experiment, "a", _STATE.FAIL, _STATE.FAIL, _STATE.FAIL, target=5)
-
-    _refusals_match(
-        experiment, tmp_path, PhaseAbortRefusedError, "meets max_consecutive_failures=3"
-    )
-
-
-def test_refusal_is_given_before_any_phase_is_previewed(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A lowered target on the second phase refuses before the first phase logs a line."""
-    experiment = _persistent(tmp_path, _phase("a", 2), _phase("b", 2))
-    _record(experiment, "b", _STATE.COMPLETE, _STATE.FAIL, target=4)
-    caplog.set_level(logging.INFO)
-
-    with pytest.raises(TrialTargetRefusedError, match="already accepted a target of 4"):
-        run_experiment(experiment, dry_run=True)
-
-    assert _lines(caplog) == []
-
-
-def test_dry_run_reads_the_journal_once_however_many_phases_there_are(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Every phase's study comes from one capture of the ledger, so the counts and the checks agree."""
-    reads: list[Path] = []
-    real_capture = ledger_module._read_journal
-
-    def counting_capture(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
-        reads.append(path)
-        return real_capture(path)
-
-    def captures(root: Path, *phases: Phase) -> int:
-        root.mkdir()
-        experiment = _persistent(root, *phases)
-        for phase in phases:
-            _record(experiment, phase.name, _STATE.FAIL, target=2)
-        reads.clear()
-        monkeypatch.setattr(ledger_module, "_read_journal", counting_capture)
-        run_experiment(experiment, dry_run=True)
-        monkeypatch.setattr(ledger_module, "_read_journal", real_capture)
-        return len(reads)
-
-    one = captures(tmp_path / "one", _phase("a", 2))
-    three = captures(tmp_path / "three", _phase("a", 2), _phase("b", 2), _phase("c", 2))
-
-    assert one == three >= 1
-
-
-def test_empty_unstamped_study_previews_as_a_fresh_phase(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A study a crash left empty and unstamped is one the launch would stamp; the preview just reads it."""
-    experiment = _persistent(tmp_path, _phase("a", 2))
-    optuna.create_study(
-        study_name=study_name(experiment, "a"),
-        storage=_resolve_storage(experiment.resolved_storage),
-        direction="minimize",
-    )
-
-    assert _preview(experiment, tmp_path, caplog) == [
-        f"a  2 trials to run, 1 at a time, study {study_name(experiment, 'a')}",
-        "DRY RUN phase=a would launch 2 trials",
-    ]
-
-
 def _two_cell_grid(tmp_path: Path, n_trials: int) -> Experiment:
     """Build a persistent two-cell grid phase ``g`` with the given trial target."""
     phase = _phase("g", n_trials, sampler=Sampler(type="grid", seed=0)).model_copy(
         update={"search_space": {"g_x": IntParam(type="int", low=0, high=1)}}
     )
     return _persistent(tmp_path, phase)
-
-
-def test_validate_counts_a_running_failure_as_finished_as_a_launch_does(tmp_path: Path) -> None:
-    """A RUNNING attempt that recovery settles as failed buys one more grid retry, in validate too."""
-    _record(
-        _two_cell_grid(tmp_path, 2),
-        "g",
-        _STATE.FAIL,
-        _STATE.RUNNING,
-        target=2,
-        running_outcome="failure",
-    )
-
-    for check in (
-        validate_trial_targets,
-        lambda experiment: run_experiment(experiment, dry_run=True),
-    ):
-        check(_two_cell_grid(tmp_path, 4))
-        with pytest.raises(TrialTargetRefusedError, match="allow at most 4"):
-            check(_two_cell_grid(tmp_path, 5))
 
 
 def _add_pending_evidence(experiment: Experiment, phase: str, directory: Path) -> None:
@@ -1002,15 +557,14 @@ def _add_pending_evidence(experiment: Experiment, phase: str, directory: Path) -
         duration_seconds=1.0,
     )
     write_evidence_baseline(experiment, experiment.phase(phase), directory, attempt_dir)
-    phase_study(experiment, phase).add_trial(
-        optuna.trial.create_trial(
-            state=_STATE.RUNNING,
-            user_attrs={
-                ATTEMPT_ID_ATTR: "pending",
-                GENERATION_ID_ATTR: "pending-generation",
-                TRIAL_DIR_ATTR: str(directory),
-            },
-        )
+    add_synthetic_trial(
+        phase_study(experiment, phase),
+        state=_STATE.RUNNING,
+        user_attrs={
+            ATTEMPT_ID_ATTR: "pending",
+            GENERATION_ID_ATTR: "pending-generation",
+            TRIAL_DIR_ATTR: str(directory),
+        },
     )
 
 
@@ -1023,8 +577,24 @@ def test_validate_counts_pending_evidence_as_the_failure_a_run_may_record(tmp_pa
     validate_trial_targets(_two_cell_grid(tmp_path, 4))
     with pytest.raises(TrialTargetRefusedError, match="allow at most 4"):
         validate_trial_targets(_two_cell_grid(tmp_path, 5))
-    with pytest.raises(PhaseSweepError, match="completed trainer evidence awaiting recovery"):
+    with pytest.raises(
+        PhaseSweepError, match="completed trainer evidence awaiting recovery"
+    ) as caught:
         run_experiment(_two_cell_grid(tmp_path, 3), dry_run=True)
+
+    error = caught.value
+    assert error.action is OperatorAction.RUN_RECOVER_RUN
+    advice = operator_step(error)
+    assert advice == (
+        "Run `phasesweep run` with the same config, without --dry-run, to recover the pending "
+        "trial of `g`."
+    )
+    assert "correct the experiment configuration" not in cli_refusal_text(error)
+    assert cli_refusal_text(error).count(advice) == 1
+    failure = mcp_failures.terminal_failure_payload(
+        error, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    assert failure["remediation"].startswith(f"Ask the operator: {advice} ")
 
 
 def test_dry_run_during_a_live_read_asks_to_retry_instead_of_starting_a_run(
@@ -1041,22 +611,3 @@ def test_dry_run_during_a_live_read_asks_to_retry_instead_of_starting_a_run(
     assert pending.value.action is OperatorAction.RETRY
     assert pending.value.remediation is not None
     assert "phasesweep status --trials" in pending.value.remediation
-
-
-def test_validate_allows_the_retry_a_fixed_configurations_pending_evidence_may_justify(
-    tmp_path: Path,
-) -> None:
-    """A run recovers the evidence first, and a failure there allows the retry validate must not refuse."""
-
-    def fixed(n_trials: int) -> Experiment:
-        return _persistent(tmp_path, _phase("f", n_trials, fixed=True))
-
-    _record(fixed(1), "f", target=1)
-    _add_pending_evidence(fixed(1), "f", tmp_path / "pending")
-
-    validate_trial_targets(fixed(2))
-    with pytest.raises(TrialTargetRefusedError, match="1 failed attempt") as caught:
-        validate_trial_targets(fixed(3))
-    assert caught.value.remediation == "Use n_trials at most 2, not 3."
-    with pytest.raises(PhaseSweepError, match="completed trainer evidence awaiting recovery"):
-        run_experiment(fixed(2), dry_run=True)

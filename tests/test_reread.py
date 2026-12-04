@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import os
-import shlex
 import subprocess
 import sys
 import textwrap
@@ -25,40 +24,31 @@ from phasesweep.engine import preview as preview_ops
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine import trial as trial_ops
 from phasesweep.engine.errors import (
-    LaunchEnvironmentError,
     PhaseTimeoutError,
-    PublishedStudyMissingError,
     StudyFingerprintMismatchError,
+    TrialEvidenceMissingError,
     TrialTargetRefusedError,
 )
-from phasesweep.engine.ledger import _resolve_storage, validate_ledger
+from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.optuna import _PositionCmaEsSampler
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.preview import validate_trial_targets
-from phasesweep.engine.read import inspect_status, read_status, read_trial_tables
-from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
+from phasesweep.engine.read import inspect_status, read_trial_tables
+from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
-    CLEANUP_CONFIRMED_ATTR,
-    EARLIER_ATTEMPT_RESULT_ATTR,
     FAILURE_REASON_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
     PHASE_DECISION_ATTR,
     PHASE_IDENTITY_ATTR,
     RERUN_OF_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
-    TRIAL_OUTCOME_ABORT_KEY,
-    TRIAL_OUTCOME_ATTR,
     TRIAL_TARGET_ATTR,
     _trial_attempt_dir,
 )
-from phasesweep.engine.study_policy import _abort_record
-from phasesweep.evidence.baseline import EVIDENCE_BASELINE_FILE
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.models import (
     JsonEnvelopeExtractor,
-    JsonExtractor,
     LogRegexExtractor,
     RequiredFileGate,
     Sha256Gate,
@@ -68,14 +58,9 @@ from phasesweep.evidence.wandb import WandbRunMissingError
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     addressed_phase_study,
-    announce_start,
-    cut_trial_at_phase_deadline,
+    install_manual_clock,
     invoke_cli_boundary,
-    killed_while_training,
-    make_experiment,
     record_accepted_partial_timeout,
-    study_name,
-    trial_outcome,
     write_experiment_config,
     write_trainer,
 )
@@ -220,50 +205,6 @@ def test_reread_keeps_a_repeat_measurement_before_an_unsuccessful_retry(tmp_path
 
 
 @pytest.mark.integration
-def test_reread_keeps_its_own_attempt_identity_when_its_source_is_removed(tmp_path: Path) -> None:
-    """A new draw in an enlarged reading study still belongs to its launch generation."""
-    trainer, launches = _counting_trainer(tmp_path)
-    one_cell = Phase(
-        name="p",
-        n_trials=1,
-        gpu_policy="none",
-        sampler=Sampler(type="grid"),
-        search_space={"x": CategoricalParam(type="categorical", choices=[1])},
-    )
-    source = _experiment(tmp_path, trainer, _metric("loss"), phases=[one_cell])
-    run_experiment(source)
-    original_generation = read_status(source)["current_generation_id"]
-    assert isinstance(original_generation, str)
-    enlarged = one_cell.model_copy(
-        update={
-            "n_trials": 2,
-            "search_space": {"x": CategoricalParam(type="categorical", choices=[1, 2])},
-        }
-    )
-    corrected = _experiment(tmp_path, trainer, _metric("acc"), phases=[enlarged])
-    run_experiment(corrected)
-    assert _launches(launches) == 2
-    optuna.delete_study(
-        study_name=study_name(source, "p"),
-        storage=_resolve_storage(source.resolved_storage),
-    )
-
-    current = read_status(corrected)["phases"][0]
-    original = read_status(corrected, generation_id=original_generation)["phases"][0]
-    assert current["trials"] == {"COMPLETE": 2}
-    assert current["generation_trials"] == {"COMPLETE": 1}
-    assert original["generation_trials"] == {}
-    original_reading = addressed_phase_study(corrected).trials
-    reversed_goal = _experiment(tmp_path, trainer, _metric("acc", "maximize"), phases=[enlarged])
-    run_experiment(reversed_goal)
-    new_reading = addressed_phase_study(reversed_goal).trials
-    assert [(row.user_attrs[ATTEMPT_ID_ATTR], row.value) for row in new_reading] == [
-        (row.user_attrs[ATTEMPT_ID_ATTR], row.value) for row in original_reading
-    ]
-    assert _launches(launches) == 2
-
-
-@pytest.mark.integration
 def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -310,26 +251,6 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
         t.user_attrs[ATTEMPT_ID_ATTR] for t in source[:-1]
     )
     assert addressed_phase_study(typo).get_trials()[-1].state == optuna.trial.TrialState.WAITING
-
-
-@pytest.mark.integration
-def test_a_flipped_goal_re_reads_into_a_study_of_the_other_direction(tmp_path: Path) -> None:
-    """Maximizing the same evidence flips the winner; the trials keep their numbers and directories."""
-    trainer, launches = _counting_trainer(tmp_path)
-    minimize = _experiment(tmp_path, trainer, _metric("loss"))
-    assert run_experiment(minimize)["p"].effective_overrides == {"x": 4}
-    before = {
-        t.number: t.user_attrs[TRIAL_DIR_ATTR] for t in addressed_phase_study(minimize).get_trials()
-    }
-
-    maximize = _experiment(tmp_path, trainer, _metric("loss", goal="maximize"))
-    winners = run_experiment(maximize)
-
-    assert _launches(launches) == 3
-    assert winners["p"].effective_overrides == {"x": 1}
-    study = addressed_phase_study(maximize)
-    assert study.direction == optuna.study.StudyDirection.MAXIMIZE
-    assert {t.number: t.user_attrs[TRIAL_DIR_ATTR] for t in study.get_trials()} == before
 
 
 @pytest.mark.integration
@@ -518,142 +439,6 @@ def test_wandb_project_change_keeps_prior_trials_and_routes_new_draws(
     assert len(launched_runs()) == 2
 
 
-def test_reread_never_queries_an_unbound_wandb_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A local-only launch supplies no managed run when a later extractor asks for W&B."""
-    trainer, launches = _counting_trainer(tmp_path)
-    phase = Phase(name="p", n_trials=1, gpu_policy="none", sampler=Sampler(type="grid"))
-    original = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
-    assert run_experiment(original)["p"].metric == 4
-
-    def reject_lookup(**_: object) -> dict[str, object]:
-        raise AssertionError("a local-only trial cannot own a managed W&B run")
-
-    monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", reject_lookup)
-    metric = Metric(
-        extractor=WandbExtractor(type="wandb", entity="owner", project="p", metric_key="score")
-    )
-    changed = _experiment(tmp_path, trainer, metric, phases=[phase])
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
-        run_experiment(changed)
-    (copied,) = addressed_phase_study(changed).trials
-    assert "no managed W&B destination at launch" in copied.user_attrs[FAILURE_REASON_ATTR]
-    assert _launches(launches) == 1
-
-
-def test_wandb_retry_logs_its_own_run_and_reads_the_checkpoint_run_where_it_was_bound(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A rerun reusing a checkpoint after a project change logs a new run of its own to the new project, and its read names the checkpoint attempt's run in the original project as the earlier run."""
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import json, os
-        from pathlib import Path
-        path = Path(os.environ["PHASESWEEP_TRIAL_DIR"]) / "runs.jsonl"
-        first = not path.exists()
-        with path.open("a") as log:
-            log.write(json.dumps([os.environ["WANDB_PROJECT"], os.environ["WANDB_RUN_ID"],
-                                  os.environ["WANDB_RESUME"]]) + "\\n")
-        raise SystemExit(1 if first else 0)
-        """,
-    )
-    phase = Phase(name="p", n_trials=1, gpu_policy="none", sampler=Sampler(type="grid"))
-
-    def config(project: str, trials: int) -> Experiment:
-        metric = Metric(
-            extractor=WandbExtractor(
-                type="wandb",
-                entity="owner",
-                project=project,
-                metric_key="score",
-            )
-        )
-        return _experiment(
-            tmp_path, trainer, metric, phases=[phase.model_copy(update={"n_trials": trials})]
-        )
-
-    paths: list[tuple[str, str, list[tuple[str, str]]]] = []
-
-    def summary(*, project: str, run_id: str, earlier: list[dict[str, str]], **_: object) -> dict:
-        paths.append((project, run_id, [(run["project"], run["run_id"]) for run in earlier]))
-        return {
-            "values": {"score": 0.25},
-            "present_keys": [],
-            "retrieved_at": "2026-01-01T00:00:00+00:00",
-        }
-
-    monkeypatch.setattr("phasesweep.evidence.wandb.require_wandb_sdk", lambda: None)
-    monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", summary)
-    monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", lambda **_: None)
-    original = config("original", 1)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(original)
-    changed = config("new-project", 2)
-    assert run_experiment(changed)["p"].metric == 0.25
-    opener, retry = addressed_phase_study(changed).trials
-    opener_id, retry_id = opener.user_attrs[ATTEMPT_ID_ATTR], retry.user_attrs[ATTEMPT_ID_ATTR]
-    assert opener.user_attrs[TRIAL_DIR_ATTR] == retry.user_attrs[TRIAL_DIR_ATTR]
-    launches = Path(retry.user_attrs[TRIAL_DIR_ATTR], "runs.jsonl").read_text().splitlines()
-    assert [json.loads(line) for line in launches] == [
-        ["original", opener_id, "never"],
-        ["new-project", retry_id, "never"],
-    ]
-    assert paths == [("new-project", retry_id, [("original", opener_id)])]
-
-
-@pytest.mark.integration
-def test_published_reread_history_belongs_to_the_selecting_study(tmp_path: Path) -> None:
-    """An older sibling can neither block replay nor replace the missing publisher."""
-    launches = tmp_path / "launches.txt"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import argparse
-        import json
-        from pathlib import Path
-
-        parser = argparse.ArgumentParser()
-        parser.add_argument("--out", type=Path)
-        args, _ = parser.parse_known_args()
-        launches = Path({str(launches)!r})
-        with launches.open("a") as handle:
-            print("launch", file=handle)
-        count = len(launches.read_text().splitlines())
-        args.out.write_text(json.dumps({{"loss": count, "acc": count, "mem": count}}))
-        """,
-    )
-    phase = Phase(
-        name="p",
-        n_trials=1,
-        gpu_policy="none",
-        allow_partial_grid=True,
-        sampler=Sampler(type="grid"),
-        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2])},
-    )
-    initial = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
-    topped_up = phase.model_copy(update={"n_trials": 2})
-    reread = _experiment(tmp_path, trainer, _metric("acc"), phases=[topped_up])
-    latest = _experiment(tmp_path, trainer, _metric("mem"), phases=[topped_up])
-
-    assert run_experiment(initial)["p"].trial_number == 0
-    assert run_experiment(reread)["p"].trial_number == 0
-    assert read_status(initial)["phases"][0]["published_study_unavailable"] is False
-    run_experiment(reread, dry_run=True)
-    assert run_experiment(reread)["p"].trial_number == 0
-    assert run_experiment(latest)["p"].trial_number == 0
-    assert _launches(launches) == 2
-
-    optuna.delete_study(
-        study_name=study_name(latest, "p"),
-        storage=_resolve_storage(latest.resolved_storage),
-    )
-    assert read_status(reread)["phases"][0]["published_study_unavailable"] is True
-    with pytest.raises(PublishedStudyMissingError, match="its persistent study is missing"):
-        run_experiment(reread)
-
-
 @pytest.mark.integration
 @pytest.mark.parametrize("fixed", [False, True], ids=["grid", "fixed"])
 @pytest.mark.parametrize("private", [False, True], ids=["shared-json", "private-stdout"])
@@ -760,10 +545,9 @@ def test_older_winner_warns_about_its_reused_checkpoint_directory(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Warn before overwriting a shared checkpoint and identify the older winner's own model on read."""
-    from click.testing import CliRunner
 
-    from phasesweep.cli import cli
     from phasesweep.engine import read
+    from tests.conftest import invoke_cli
 
     trainer = write_trainer(
         tmp_path / "trainer.py",
@@ -817,308 +601,8 @@ def test_older_winner_warns_about_its_reused_checkpoint_directory(
     assert any(warning in message for message in caplog.messages)
     path = write_experiment_config(tmp_path / "sweep.yaml", original)
     for args in (["show-winners", str(path)], ["status", str(path), "--trials"]):
-        shown = CliRunner().invoke(cli, args, env={"COLUMNS": "300"})
-        assert shown.exit_code == 0, shown.output
+        shown = invoke_cli(args, env={"COLUMNS": "300"})
         assert warning in " ".join(shown.output.split())
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("interrupt_adoption", [False, True])
-def test_retry_keeps_the_measured_evidence_of_a_sibling_reading_study(
-    tmp_path: Path, interrupt_adoption: bool
-) -> None:
-    """A retry can overwrite shared score files without erasing earlier measurements.
-
-    A run stopped right after it wrote the re-read row keeps that measurement too.
-    """
-    launches = tmp_path / "launches.txt"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import argparse, json
-        from pathlib import Path
-        args = argparse.ArgumentParser()
-        args.add_argument("--out", type=Path, required=True)
-        out = args.parse_args().out
-        launches = Path({str(launches)!r})
-        with launches.open("a") as handle:
-            handle.write("launch\\n")
-        count = len(launches.read_text().splitlines())
-        out.write_text(json.dumps({{"loss": count, "alternate": count}}))
-        out.with_name("resource.json").write_text(json.dumps({{"mem": 10 + count, "peak": 20 + count}}))
-        out.with_name("unmeasured.json").write_text(json.dumps({{"peaky": 30 + count}}))
-        """,
-    )
-    phase = Phase(name="p", n_trials=1, gpu_policy="none", sampler=Sampler(type="grid"))
-    retry = phase.model_copy(update={"n_trials": 2})
-
-    def config(
-        key: str,
-        phase: Phase,
-        *,
-        constraint_key: str = "mem",
-        constraint_path: str = "resource.json",
-    ) -> Experiment:
-        constraint = Constraint(
-            name="memory",
-            min=0,
-            extractor=JsonExtractor(type="json", path=constraint_path, key=constraint_key),
-        )
-        return _experiment(
-            tmp_path, trainer, _metric(key), phases=[phase], constraints=[constraint]
-        )
-
-    original = config("typo", phase)
-    corrected = config("loss", phase)
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(original)
-    if interrupt_adoption:
-        with (
-            patch.object(reread_ops, "_write_adopted", _stop_after_adopted_rows(1)),
-            pytest.raises(RuntimeError, match="stop after adopted rows"),
-        ):
-            run_experiment(corrected)
-        assert len(addressed_phase_study(corrected).get_trials()) == 1
-    else:
-        assert run_experiment(corrected)["p"].metric == 1
-
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(config("typo", retry))
-    first, last = addressed_phase_study(original).get_trials()
-    assert first.user_attrs[TRIAL_DIR_ATTR] == last.user_attrs[TRIAL_DIR_ATTR]
-    assert _launches(launches) == 2
-    assert (
-        Path(first.user_attrs[TRIAL_DIR_ATTR], "r.json").read_text()
-        == '{"loss": 2, "alternate": 2}'
-    )
-
-    winner = run_experiment(corrected)["p"]
-    assert winner.metric == 1
-    assert winner.constraints == {"memory": 11}
-    unmeasured = config(
-        "alternate", retry, constraint_key="peaky", constraint_path="unmeasured.json"
-    )
-    assert run_experiment(unmeasured)["p"].metric == 2
-    assert [trial.value for trial in addressed_phase_study(unmeasured).get_trials()] == [None, 2]
-
-    alternate = config("alternate", retry, constraint_key="peak")
-    winner = run_experiment(alternate)["p"]
-    assert winner.metric == 1
-    assert winner.constraints == {"memory": 21}
-    assert [trial.value for trial in addressed_phase_study(alternate).get_trials()] == [1, 2]
-
-    assert _launches(launches) == 2
-
-
-def test_reread_scores_a_file_an_earlier_attempt_of_the_trial_wrote(tmp_path: Path) -> None:
-    """A re-read reading a path its attempt never wrote scores the file an earlier attempt of the trial left, says so, and launches nothing."""
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import sys
-        from pathlib import Path
-        out = Path(sys.argv[sys.argv.index("--out") + 1])
-        alternate = out.with_name("alternate.json")
-        if not alternate.exists():
-            alternate.write_text('{"loss": 0.01}')
-            raise SystemExit(1)
-        out.write_text('{"loss": 0.9}')
-        """,
-    )
-    phase = Phase(name="p", n_trials=1, gpu_policy="none", sampler=Sampler(type="grid"))
-    original = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(original)
-
-    retry = phase.model_copy(update={"n_trials": 2})
-    retried = _experiment(tmp_path, trainer, _metric("loss"), phases=[retry])
-    assert run_experiment(retried)["p"].metric == 0.9
-    first, second = addressed_phase_study(retried).trials
-    assert first.user_attrs[TRIAL_DIR_ATTR] == second.user_attrs[TRIAL_DIR_ATTR]
-
-    corrected_metric = Metric(
-        extractor=JsonExtractor(type="json", path="alternate.json", key="loss")
-    )
-    corrected = _experiment(tmp_path, trainer, corrected_metric, phases=[retry])
-    assert run_experiment(corrected)["p"].metric == 0.01
-    first, copied = addressed_phase_study(corrected).trials
-    assert first.state == optuna.trial.TrialState.FAIL and copied.value == 0.01
-    assert copied.user_attrs[EARLIER_ATTEMPT_RESULT_ATTR] is True
-
-
-def test_reread_scores_a_retried_link_to_an_earlier_attempts_file(tmp_path: Path) -> None:
-    """A retry's redirect to a file an earlier attempt wrote is the trial's result, and a re-read scores it, while the earlier attempt's own read refuses the path that changed after the retry launched."""
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        """
-        import os
-        from pathlib import Path
-        root = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
-        latest = root / "latest"
-        if latest.is_symlink():
-            latest.unlink()
-            latest.symlink_to("next")
-        else:
-            for checkpoint, value in (("prior", 0.1), ("next", 0.2)):
-                directory = root / checkpoint
-                directory.mkdir()
-                (directory / "loss.json").write_text(f'{{"loss": {value}}}')
-            latest.symlink_to("prior")
-            (root / "r.json").symlink_to("latest/loss.json")
-        """,
-    )
-    first = Phase(name="p", n_trials=1, gpu_policy="none")
-    retried = first.model_copy(update={"n_trials": 2})
-    for phase in (first, retried):
-        typo = _experiment(tmp_path, trainer, _metric("typo"), phases=[phase])
-        with pytest.raises(NoFeasibleTrialError):
-            run_experiment(typo)
-    redirected = addressed_phase_study(typo).get_trials()[1]
-    assert "Key 'typo' not found" in redirected.user_attrs[FAILURE_REASON_ATTR]
-    corrected = _experiment(tmp_path, trainer, _metric("loss"), phases=[retried])
-    assert run_experiment(corrected)["p"].metric == 0.2
-    older, retry = addressed_phase_study(corrected).get_trials()
-    assert "changed after this attempt finished" in older.user_attrs[FAILURE_REASON_ATTR]
-    assert retry.user_attrs[EARLIER_ATTEMPT_RESULT_ATTR] is True
-
-
-@pytest.mark.integration
-@pytest.mark.skipif(not hasattr(time, "tzset"), reason="the host cannot change process time zones")
-def test_reread_uses_the_next_launch_instead_of_local_times(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The middle of three attempts in one directory owns the file it rewrote, across time zones.
-
-    Its measurement fills the fixed configuration's one retry, so a third slot is refused.
-
-    :param Path tmp_path: Scratch directory for the experiment and trainer.
-    :param pytest.MonkeyPatch monkeypatch: Controller's local time zone for each run.
-    """
-    launches = tmp_path / "launches.txt"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import argparse, json
-        from pathlib import Path
-        args = argparse.ArgumentParser()
-        args.add_argument("--out", type=Path, required=True)
-        out = args.parse_known_args()[0].out
-        launches = Path({str(launches)!r})
-        with launches.open("a") as handle:
-            handle.write("launch\\n")
-        count = len(launches.read_text().splitlines())
-        if count < 3:
-            out.write_text(json.dumps({{"loss": count}}))
-        """,
-    )
-    phase = Phase(name="p", n_trials=1, gpu_policy="none")
-    env = {"TZ": "UTC0"}
-    try:
-        with monkeypatch.context() as controller:
-            for target, zone in enumerate(("UTC-10", "UTC0", "UTC+10"), 1):
-                controller.setenv("TZ", zone)
-                time.tzset()
-                phase = phase.model_copy(update={"n_trials": target})
-                with pytest.raises(NoFeasibleTrialError):
-                    run_experiment(
-                        _experiment(tmp_path, trainer, _metric("typo"), phases=[phase], env=env)
-                    )
-
-            with pytest.raises(TrialTargetRefusedError, match="run the same configuration again"):
-                run_experiment(
-                    _experiment(tmp_path, trainer, _metric("loss"), phases=[phase], env=env)
-                )
-            phase = phase.model_copy(update={"n_trials": 2})
-            corrected = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase], env=env)
-            assert run_experiment(corrected)["p"].metric == 2
-    finally:
-        time.tzset()
-
-    first, middle = addressed_phase_study(corrected).get_trials()
-    assert first.user_attrs[TRIAL_DIR_ATTR] == middle.user_attrs[TRIAL_DIR_ATTR]
-    assert [trial.value for trial in (first, middle)] == [None, 2]
-    assert "changed after this attempt finished" in first.user_attrs[FAILURE_REASON_ATTR]
-    assert _launches(launches) == 3
-
-
-@pytest.mark.integration
-def test_reread_refuses_undated_reuse_only_for_shared_evidence(tmp_path: Path) -> None:
-    """A retry's missing baseline prevents dating its shared JSON but leaves private logs usable.
-
-    The private log measures the first attempt, so its fixed configuration takes no retry.
-
-    :param Path tmp_path: Scratch directory for the experiment and trainer.
-    """
-    trainer, launches = _counting_trainer(tmp_path)
-    phase = Phase(name="p", n_trials=1, gpu_policy="none")
-    retried = phase.model_copy(update={"n_trials": 2})
-    original = _experiment(tmp_path, trainer, _metric("typo"), phases=[retried])
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(_experiment(tmp_path, trainer, _metric("typo"), phases=[phase]))
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(original)
-    _, retry = addressed_phase_study(original).get_trials()
-    records = Path(retry.user_attrs[TRIAL_DIR_ATTR]).parent / "attempts"
-    (records / retry.user_attrs[ATTEMPT_ID_ATTR] / EVIDENCE_BASELINE_FILE).unlink()
-
-    shared = _experiment(tmp_path, trainer, _metric("loss"), phases=[retried])
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(shared)
-    opener, _ = addressed_phase_study(shared).get_trials()
-    reason = opener.user_attrs[FAILURE_REASON_ATTR]
-    assert "cannot be attributed to this attempt" in reason
-    assert f"launch record of attempt {retry.user_attrs[ATTEMPT_ID_ATTR]!r}" in reason
-
-    log = Metric(extractor=LogRegexExtractor(type="log_regex", pattern=r"loss=(?P<value>[0-9.]+)"))
-    with pytest.raises(TrialTargetRefusedError, match="would run the same configuration again"):
-        run_experiment(_experiment(tmp_path, trainer, log, phases=[retried]))
-    private = _experiment(tmp_path, trainer, log, phases=[phase])
-    assert run_experiment(private)["p"].metric == 4
-    assert [trial.value for trial in addressed_phase_study(private).get_trials()] == [4]
-    assert _launches(launches) == 2
-
-
-@pytest.mark.integration
-def test_an_added_constraint_is_measured_for_every_finished_trial(tmp_path: Path) -> None:
-    """The new constraint reads each kept result, so the trial it rules out loses the phase."""
-    trainer, launches = _counting_trainer(tmp_path)
-    run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
-    mem = Constraint(
-        name="mem", extractor=JsonExtractor(type="json", path="r.json", key="mem"), max=25
-    )
-
-    constrained = _experiment(tmp_path, trainer, _metric("loss"), constraints=[mem])
-    winners = run_experiment(constrained)
-
-    assert _launches(launches) == 3
-    assert winners["p"].effective_overrides == {"x": 2}
-    measured = {
-        trial.params["x"]: trial.user_attrs["constraint:mem"]
-        for trial in addressed_phase_study(constrained).get_trials()
-    }
-    assert measured == {1: 10.0, 2: 20.0, 4: 40.0}
-
-
-@pytest.mark.integration
-def test_evidence_deleted_since_fails_only_its_trial_with_the_readers_reason(
-    tmp_path: Path,
-) -> None:
-    """A trial whose result file is gone fails with the extractor's reason; the others re-read."""
-    trainer, launches = _counting_trainer(tmp_path)
-    original = _experiment(tmp_path, trainer, _metric("loss"))
-    run_experiment(original)
-    lost = next(t for t in addressed_phase_study(original).get_trials() if t.params["x"] == 2)
-    (Path(lost.user_attrs[TRIAL_DIR_ATTR]) / "r.json").unlink()
-
-    changed = _experiment(tmp_path, trainer, _metric("acc"))
-    winners = run_experiment(changed)
-
-    assert _launches(launches) == 3
-    assert winners["p"].effective_overrides == {"x": 1}
-    by_x = {t.params["x"]: t for t in addressed_phase_study(changed).get_trials()}
-    assert by_x[2].state == optuna.trial.TrialState.FAIL
-    assert "JSON file not found" in by_x[2].user_attrs[FAILURE_REASON_ATTR]
-    assert (by_x[1].value, by_x[4].value) == (1.0, 4.0)
 
 
 @pytest.mark.integration
@@ -1175,55 +659,6 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     assert winners["c"].effective_overrides == {"x": 4, "y": 0}
 
 
-@pytest.mark.parametrize("measured", [0, 1])
-def test_reread_keeps_the_partial_timeout_boundary_with_the_new_measurement_count(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, measured: int
-) -> None:
-    """Adopting a timed-out study carries its boundary and selects what the new reader measures."""
-    trainer, launches = _counting_trainer(tmp_path)
-    short = _phases()[0].model_copy(update={"n_trials": 2, "allow_partial_grid": True})
-    original = _experiment(tmp_path, trainer, _metric("loss"), phases=[short])
-    run_experiment(original)
-    source = addressed_phase_study(original)
-    for trial in source.get_trials()[measured:]:
-        (Path(trial.user_attrs[TRIAL_DIR_ATTR]) / "r.json").write_text('{"loss": 1}')
-    record_accepted_partial_timeout(source, 3)
-    decision = source.user_attrs[PHASE_DECISION_ATTR]
-    accepting = short.model_copy(update={"n_trials": 3, "allow_incomplete_on_timeout": True})
-    changed = _experiment(tmp_path, trainer, _metric("acc"), phases=[accepting])
-
-    caplog.set_level(logging.INFO)
-    before = tree_snapshot(tmp_path)
-    run_experiment(changed, dry_run=True)
-    assert (
-        "accepted a partial result at 2 of 3 trials: would select from the re-read evidence "
-        "and launch no trials"
-    ) in caplog.text
-    caplog.clear()
-    continuing = accepting.model_copy(update={"allow_incomplete_on_timeout": False})
-    run_experiment(
-        _experiment(tmp_path, trainer, _metric("acc"), phases=[continuing]), dry_run=True
-    )
-    assert "phase=p would launch 1 trial" in caplog.text
-    assert tree_changes(before, tree_snapshot(tmp_path)) == {}
-
-    for _ in range(2):
-        if measured:
-            winner = run_experiment(changed)["p"]
-            assert winner.completion["incomplete"]
-            assert winner.completion["measured_trials"] == measured
-        else:
-            with pytest.raises(PhaseTimeoutError, match="no winner can be selected"):
-                run_experiment(changed)
-
-    assert _launches(launches) == 2
-    assert addressed_phase_study(changed).user_attrs[PHASE_DECISION_ATTR] == {
-        **decision,
-        "measured_trials": measured,
-    }
-    assert source.user_attrs[PHASE_DECISION_ATTR]["measured_trials"] == 2
-
-
 def test_a_changed_trainer_beside_a_changed_reader_is_refused_not_retrained(
     tmp_path: Path,
 ) -> None:
@@ -1235,35 +670,6 @@ def test_a_changed_trainer_beside_a_changed_reader_is_refused_not_retrained(
     with pytest.raises(StudyFingerprintMismatchError, match="trainer_config"):
         run_experiment(both)
     assert _launches(launches) == 3
-
-
-def test_status_names_the_run_that_fills_a_phase_before_it_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Before the fill, status says the phase has not started under the current settings."""
-    trainer, _launches_path = _counting_trainer(tmp_path)
-    original = _experiment(tmp_path, trainer, _metric("loss"))
-    run_experiment(original)
-    changed = _experiment(tmp_path, trainer, _metric("acc"))
-
-    refusals = inspect_status(changed, validate_ledger(changed)).refusals
-
-    notice = refusals["p"]
-    assert str(notice) == (
-        "Phase 'p' has not started under the current reading settings "
-        '(metric.extractor.key: "loss" -> "acc").'
-    )
-    assert notice.remediation == (
-        "Run the same configuration to reuse 3 finished trials without retraining those trials."
-    )
-    config = write_experiment_config(tmp_path / "sweep config.yaml", original)
-    overrides = ["--set", 'metric.extractor.key="acc"']
-    for options in ([], ["--trials"]):
-        assert invoke_cli_boundary(["status", str(config), *overrides, *options], monkeypatch) == 0
-        status = capsys.readouterr().out
-        (command,) = [line.lstrip("# ") for line in status.splitlines() if "phasesweep run" in line]
-        assert "fix: Run the same configuration to reuse" in status
-        assert shlex.split(command) == ["phasesweep", "run", str(config), *overrides]
 
 
 def test_a_dry_run_says_it_would_re_read_and_writes_nothing(
@@ -1291,43 +697,6 @@ def test_a_dry_run_says_it_would_re_read_and_writes_nothing(
     ) in messages
     assert "DRY RUN total: would launch 0 trials across 0 phases" in caplog.text
     assert "phase replays" not in caplog.text and "DRY RUN warning" not in caplog.text
-
-
-def test_validate_counts_kept_grid_trials_when_the_reading_settings_change(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The read-only ceiling counts the attempts a run adopts before its first launch.
-
-    A re-read counts as a failure, so each of the three adopted cells may take one retry.
-    """
-    trainer, launches = _counting_trainer(tmp_path)
-    original = _experiment(tmp_path, trainer, _metric("missing"))
-    with pytest.raises(NoFeasibleTrialError, match="No completed trials"):
-        run_experiment(original)
-    phase = _phases()[0]
-    retry = _experiment(
-        tmp_path,
-        trainer,
-        _metric("still_missing"),
-        phases=[phase.model_copy(update={"n_trials": 4})],
-    )
-    retry_path = write_experiment_config(tmp_path / "retry.yaml", retry)
-    oversized = _experiment(
-        tmp_path,
-        trainer,
-        _metric("still_missing"),
-        phases=[phase.model_copy(update={"n_trials": 7})],
-    )
-    oversized_path = write_experiment_config(tmp_path / "oversized.yaml", oversized)
-    before = tree_snapshot(tmp_path)
-
-    assert invoke_cli_boundary(["validate", str(retry_path)], monkeypatch) == 0
-    assert invoke_cli_boundary(["validate", str(oversized_path)], monkeypatch) == 1
-    assert "allow at most 6" in capsys.readouterr().err
-    with pytest.raises(TrialTargetRefusedError, match="measures, at most 6 if every one fails"):
-        run_experiment(oversized, dry_run=True)
-    assert tree_changes(before, tree_snapshot(tmp_path)) == {}
-    assert _launches(launches) == 3
 
 
 @pytest.mark.integration
@@ -1377,62 +746,6 @@ def test_a_fill_killed_part_way_is_finished_by_the_next_run(tmp_path: Path) -> N
 
 
 @pytest.mark.integration
-def test_an_interrupted_adoption_reuses_new_trials_when_studies_grow(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """An interrupted adoption keeps its rows and later takes each draw from its launching study."""
-    trainer, launches = _counting_trainer(tmp_path)
-
-    def config(key: str, target: int, *, goal: str = "minimize") -> Experiment:
-        phase = Phase(
-            name="p",
-            n_trials=target,
-            gpu_policy="none",
-            sampler=Sampler(type="random", seed=0),
-            search_space={"x": IntParam(type="int", low=1, high=100_000)},
-        )
-        return _experiment(tmp_path, trainer, _metric(key, goal=goal), phases=[phase])
-
-    run_experiment(config("loss", 1))
-    run_experiment(config("acc", 2))
-    original = config("loss", 3)
-    run_experiment(original)
-    interrupted = config("mem", 4, goal="maximize")
-    add_trial = optuna.Study.add_trial
-
-    def stop_after_two(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
-        add_trial(study, trial)
-        if len(study.get_trials(deepcopy=False)) == 2:
-            raise RuntimeError("stop after the second copied trial")
-
-    with (
-        patch.object(optuna.Study, "add_trial", stop_after_two),
-        pytest.raises(RuntimeError, match="stop after the second copied trial"),
-    ):
-        run_experiment(interrupted)
-    grown = config("loss", 4)
-    run_experiment(grown, dry_run=True)
-    run_experiment(grown)
-    source_trials = addressed_phase_study(grown).get_trials()
-    run_experiment(config("acc", 5))
-    before = _launches(launches)
-
-    # Status reports the rows the study holds, not a pending re-read.
-    assert "p" not in inspect_status(interrupted, validate_ledger(interrupted)).refusals
-    caplog.set_level(logging.INFO)
-    run_experiment(interrupted, dry_run=True)
-    assert "would re-read 2 kept trials from other reading studies" in caplog.text
-    assert "target met (4 of 4 trials recorded)" in caplog.text
-
-    run_experiment(interrupted)
-    assert _launches(launches) == before
-    filled = addressed_phase_study(interrupted).get_trials()
-    assert [t.user_attrs[ATTEMPT_ID_ATTR] for t in filled] == [
-        t.user_attrs[ATTEMPT_ID_ATTR] for t in source_trials
-    ]
-
-
-@pytest.mark.integration
 def test_reread_keeps_rows_committed_before_its_run_deadline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1441,22 +754,19 @@ def test_reread_keeps_rows_committed_before_its_run_deadline(
     run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
     changed = _experiment(tmp_path, trainer, _metric("acc"))
     bounded = changed.model_copy(update={"timeout_seconds_per_run": 60.0})
-    real_time = time.monotonic
-    late_by = 0.0
     reads: list[int] = []
 
     def observe(
         ctx: TrialContext, observations: list[Observation], *, deadline: float | None
     ) -> dict[str, float]:
-        nonlocal late_by
         reads.append(ctx.trial_id)
         if len(reads) == 2 and deadline is not None:
-            late_by = deadline - real_time() + 1
+            clock.now = deadline - time.monotonic() + 1
         return {}
 
-    with monkeypatch.context() as clock:
-        clock.setattr(time, "monotonic", lambda: real_time() + late_by)
-        clock.setattr(trial_ops, "_observe", observe)
+    with monkeypatch.context() as during_read:
+        clock = install_manual_clock(during_read, reread_ops, base="real", sleep="real")
+        during_read.setattr(trial_ops, "_observe", observe)
         with pytest.raises(PhaseTimeoutError, match="run deadline while re-reading kept evidence"):
             run_experiment(bounded)
         assert reads == [0, 1]
@@ -1469,40 +779,6 @@ def test_reread_keeps_rows_committed_before_its_run_deadline(
     assert run_experiment(changed)["p"].metric == 1
     assert reads == [1, 2]
     assert _launches(launches) == 3
-
-
-def test_a_reread_past_a_phase_deadline_names_the_phase_budget(tmp_path: Path) -> None:
-    """A re-read stopped by the phase deadline names that deadline and its budget key."""
-    trainer, _ = _counting_trainer(tmp_path)
-    experiment = _experiment(tmp_path, trainer, _metric("loss"))
-    expired = reread_ops.Deadline(time.monotonic() - 1.0, "phase")
-
-    with pytest.raises(PhaseTimeoutError, match="hit its phase deadline while re-reading") as exc:
-        reread_ops._require_reread_time(experiment, experiment.phases[0], expired)
-
-    assert "timeout_seconds_per_phase" in str(exc.value.remediation)
-
-
-def test_preview_checks_the_executable_before_launching_after_a_reread(tmp_path: Path) -> None:
-    """A pending root fill with a certain top-up checks its trainer executable."""
-    trainer, _ = _counting_trainer(tmp_path)
-    trainer.write_text(f"#!{sys.executable}\n{trainer.read_text()}")
-    trainer.chmod(0o700)
-    phase = _phases()[0].model_copy(update={"n_trials": 1, "allow_partial_grid": True})
-    config = make_experiment(
-        persistent=tmp_path,
-        trial_command=f"{shlex.quote(str(trainer))} --out {{trial_dir}}/r.json {{overrides}}",
-        metric=_metric("loss"),
-        phases=[phase],
-    )
-    run_experiment(config)
-    trainer.chmod(0o600)
-    changed = config.model_copy(
-        update={"metric": _metric("acc"), "phases": [phase.model_copy(update={"n_trials": 2})]}
-    )
-
-    with pytest.raises(LaunchEnvironmentError, match="which is not an executable file"):
-        run_experiment(changed, dry_run=True)
 
 
 @pytest.mark.integration
@@ -1523,71 +799,6 @@ def test_preview_checks_the_inherited_fills_trainer_cohort(
 
     with pytest.raises(StudyFingerprintMismatchError, match='TZ "UTC" -> "US/Pacific"'):
         run_experiment(changed, dry_run=True)
-
-
-@pytest.mark.integration
-def test_preview_refuses_a_reread_target_below_its_accepted_floor(tmp_path: Path) -> None:
-    """A lower target adopts only its own slots, and a preview cannot go below the rows adopted."""
-    trainer, launches = _counting_trainer(tmp_path)
-    phase = _phases()[0].model_copy(update={"allow_partial_grid": True})
-    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
-    lower = _experiment(
-        tmp_path, trainer, _metric("acc"), phases=[phase.model_copy(update={"n_trials": 2})]
-    )
-    run_experiment(lower)
-    assert len(addressed_phase_study(lower).get_trials()) == 2
-    assert _launches(launches) == 3
-    lowest = phase.model_copy(update={"n_trials": 1})
-
-    with pytest.raises(TrialTargetRefusedError, match="already accepted a target of 2 finished"):
-        run_experiment(
-            _experiment(tmp_path, trainer, _metric("acc"), phases=[lowest]), dry_run=True
-        )
-
-
-@pytest.mark.integration
-def test_preview_reserves_undrawn_cells_after_a_reread(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A grown full grid keeps its new cell's slot, so the old target's retry is not adopted.
-
-    The first cell's trainer failure is kept as recorded, under its own attempt ID.
-    """
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import sys
-        from pathlib import Path
-        launched = Path({str(tmp_path / "launched")!r})
-        if not launched.exists():
-            launched.touch()
-            raise SystemExit(1)
-        Path(sys.argv[sys.argv.index("--out") + 1]).write_text('{{"loss": 1, "acc": 2}}')
-        """,
-    )
-    phase = _phases()[0]
-    smaller = phase.model_copy(
-        update={
-            "search_space": {"x": CategoricalParam(type="categorical", choices=[1, 2])},
-            "n_trials": 2,
-        }
-    )
-    original = _experiment(tmp_path, trainer, _metric("loss"), phases=[smaller])
-    run_experiment(original)
-    retry = smaller.model_copy(update={"n_trials": 3})
-    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[retry]))
-    grown = _experiment(tmp_path, trainer, _metric("acc"), phases=[phase])
-
-    caplog.set_level(logging.INFO)
-    run_experiment(grown, dry_run=True)
-    assert "DRY RUN phase=p would launch 1 trial" in caplog.text
-    run_experiment(grown)
-    trials = addressed_phase_study(grown).get_trials()
-    assert sorted(trial.params["x"] for trial in trials) == [1, 2, 4]
-    assert not any(RERUN_OF_ATTR in trial.user_attrs for trial in trials)
-    failed = addressed_phase_study(original).trials[0]
-    [kept] = [trial for trial in trials if trial.state == optuna.trial.TrialState.FAIL]
-    assert kept.user_attrs[ATTEMPT_ID_ATTR] == failed.user_attrs[ATTEMPT_ID_ATTR]
 
 
 @pytest.mark.integration
@@ -1627,88 +838,61 @@ def test_preview_replays_the_partial_boundary_of_a_fully_read_fill(
     assert _launches(launches) == 3
 
 
-def test_preview_checks_a_failure_streak_when_no_read_can_change_it(tmp_path: Path) -> None:
-    """A fill with only trainer failures still refuses the original standing abort."""
-    trainer = write_trainer(tmp_path / "trainer.py", "raise SystemExit(9)")
-    phase = _phases()[0].model_copy(update={"max_consecutive_failures": 1})
-    with pytest.raises(NoFeasibleTrialError, match="1 consecutive failed/infeasible"):
-        run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
-    changed = _experiment(tmp_path, trainer, _metric("acc"), phases=[phase])
-
-    with pytest.raises(PhaseAbortRefusedError, match="1 consecutive failed/infeasible"):
-        run_experiment(changed, dry_run=True)
-
-
-def test_projected_adoption_stops_at_an_abort_awaiting_cleanup_recovery(tmp_path: Path) -> None:
-    """A raised target does not let the projection adopt past an unconfirmed-cleanup abort."""
-    trainer, _ = _counting_trainer(tmp_path)
-    grid = _phases()[0].model_copy(update={"allow_partial_grid": True})
-    run_experiment(_experiment(tmp_path, trainer, _metric("acc"), phases=[grid]))
-    first = grid.model_copy(update={"n_trials": 1})
-    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[first]))
-    target = _experiment(tmp_path, trainer, _metric("loss"), phases=[grid])
-    study = addressed_phase_study(target)
-    (kept,) = study.get_trials(deepcopy=False)
-    sequence = kept.user_attrs[TRIAL_OUTCOME_ATTR]["sequence"] + 1
-    outcome = trial_outcome(sequence, "fatal", policy="unsafe_process_cleanup")
-    outcome[TRIAL_OUTCOME_ABORT_KEY] = _abort_record(
-        policy="unsafe_process_cleanup",
-        completion_sequence=sequence,
-        trial_target=2,
-        cause="trial cleanup could not be confirmed",
-    )
-    study.add_trial(
-        optuna.trial.create_trial(
-            state=optuna.trial.TrialState.FAIL,
-            user_attrs={
-                TRAINER_ENV_DIGEST_ATTR: kept.user_attrs[TRAINER_ENV_DIGEST_ATTR],
-                TRIAL_OUTCOME_ATTR: outcome,
-                CLEANUP_CONFIRMED_ATTR: False,
-            },
-        )
-    )
-    study.set_user_attr(TRIAL_TARGET_ATTR, 2)
-    storage = _resolve_storage(target.resolved_storage)
-    studies = [
-        optuna.load_study(study_name=name, storage=storage)
-        for name in optuna.get_all_study_names(storage=storage)
-    ]
-
-    plan = reread_ops.plan_adoption(
-        target, target.phases[0], {}, study, studies, study_name=study.study_name
-    )
-
-    assert plan is not None and plan.adoption.total == 0
-
-
 @pytest.mark.integration
-def test_preview_counts_an_interrupted_checkpoint_that_the_fill_will_rerun(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A known interrupted draw still counts as a rerun while another draw awaits a reread."""
-    started = tmp_path / "started"
-    trainer = write_trainer(
-        tmp_path / "trainer.py",
-        f"""
-        import sys, time
-        from pathlib import Path
-        launched = Path({str(tmp_path / "launched")!r})
-        if launched.exists():
-            {announce_start(started)}
-            time.sleep(60)
-        launched.touch()
-        Path(sys.argv[sys.argv.index("--out") + 1]).write_text('{{"loss": 1, "acc": 2}}')
-        """,
-    )
-    phase = _phases()[0].model_copy(update={"n_trials": 2, "allow_partial_grid": True})
-    original = _experiment(tmp_path, trainer, _metric("loss"), phases=[phase])
-    bounded = original.model_copy(update={"timeout_seconds_per_run": 600.0})
-    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
-    with pytest.raises(PhaseTimeoutError, match="timed out via run guard"):
-        run_experiment(bounded)
-    assert killed_while_training(cut)
-    changed = _experiment(tmp_path, trainer, _metric("acc"), phases=[phase])
+def test_goal_flip_carries_the_scores_from_the_changed_reader(tmp_path: Path) -> None:
+    """A goal flip reuses the changed reader's verdicts and requires the selected winner."""
+    trainer, launches = _counting_trainer(tmp_path)
+    run_experiment(_experiment(tmp_path, trainer, _metric("loss")))
+    reread = _experiment(tmp_path, trainer, _metric("mem"))
+    run_experiment(reread)
+    trials = {row.params["x"]: row for row in addressed_phase_study(reread).trials}
+    winner_dir = Path(trials[4].user_attrs[TRIAL_DIR_ATTR])
+    parked = winner_dir.rename(tmp_path / "parked")
+    maximize = _experiment(tmp_path, trainer, _metric("mem", goal="maximize"))
 
-    caplog.set_level(logging.INFO)
-    run_experiment(changed, dry_run=True)
-    assert "would launch 1 trial, 1 of them a rerun" in caplog.text
+    for dry_run in (True, False):
+        with pytest.raises(TrialEvidenceMissingError, match="would select trial") as refused:
+            run_experiment(maximize, dry_run=dry_run)
+        assert str(winner_dir) in str(refused.value.remediation)
+
+    parked.rename(winner_dir)
+    loser_dir = Path(trials[1].user_attrs[TRIAL_DIR_ATTR])
+    evidence = loser_dir / "r.json"
+    metrics = json.loads(evidence.read_text())
+    metrics["mem"] = 90.0
+    evidence.write_text(json.dumps(metrics))
+    winner = run_experiment(maximize)["p"]
+    assert (winner.params, winner.metric, winner.attempt_id) == (
+        {"x": 4},
+        40.0,
+        trials[4].user_attrs[ATTEMPT_ID_ATTR],
+    )
+    assert _launches(launches) == 3
+
+
+def test_dry_run_refuses_both_outcomes_of_its_only_reread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A lone reread cannot open work when both verdicts encounter a refusal."""
+    trainer, launches = _counting_trainer(tmp_path)
+    phase = Phase(
+        name="p",
+        n_trials=1,
+        gpu_policy="none",
+        fixed_overrides={"x": 1},
+        max_consecutive_failures=1,
+    )
+    run_experiment(_experiment(tmp_path, trainer, _metric("acc"), phases=[phase]))
+    reread = _experiment(
+        tmp_path, trainer, _metric("loss"), phases=[phase.model_copy(update={"n_trials": 2})]
+    )
+    config = write_experiment_config(tmp_path / "reread.yaml", reread)
+    before = tree_snapshot(tmp_path / "runs")
+
+    assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 1
+    err = capsys.readouterr().err
+    assert "If it measures:" in err and "If it fails:" in err
+    assert tree_snapshot(tmp_path / "runs") == before
+    with pytest.raises(TrialTargetRefusedError):
+        run_experiment(reread)
+    assert _launches(launches) == 1

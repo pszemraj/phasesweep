@@ -40,6 +40,7 @@ from phasesweep.engine.read import read_result
 from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart
 from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger
 from phasesweep.mcp.errors import (
+    CHECK_CATALOG_COMMAND,
     CatalogEntryInvalidError,
     CatalogError,
     CatalogReloadRefusal,
@@ -58,12 +59,10 @@ from phasesweep.mcp.errors import (
     RunNamespaceMismatchError,
     RunnerExitedBeforeReceiptError,
     RunPersistentStateUnavailableError,
-    RunResultSnapshotUnavailableError,
     RunSnapshotUnavailableError,
     StateDirChangedError,
     UnknownExperimentError,
     UnknownRunError,
-    UnreadableRunRecordError,
     live_runner_step,
     recover_run_step,
     relaunch_step,
@@ -97,6 +96,7 @@ from phasesweep.mcp.runs import (
     PreparedRun,
     RunHandle,
     RunnerView,
+    RunObservation,
     RunState,
     RunStore,
     write_status_file_if_absent,
@@ -134,20 +134,6 @@ AWAIT_DEFAULT_TIMEOUT_SECONDS = 20
 AWAIT_MIN_TIMEOUT_SECONDS = 5
 AWAIT_MAX_TIMEOUT_SECONDS = 600
 AWAIT_RECHECK_SECONDS = 5
-
-
-class _SpawnBookkeepingError(Exception):
-    """A failure after the runner process was created, with whether its group is gone."""
-
-    def __init__(self, original_error: BaseException, *, cleanup_confirmed: bool) -> None:
-        """Wrap the failure.
-
-        :param BaseException original_error: Failure raised after ``Popen`` succeeded.
-        :param bool cleanup_confirmed: Whether the spawned process group is confirmed gone.
-        """
-        super().__init__("runner bookkeeping failed after process creation")
-        self.original_error = original_error
-        self.cleanup_confirmed = cleanup_confirmed
 
 
 def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int | None:
@@ -256,9 +242,7 @@ class PhaseSweepMCP:
                 return registry, None
             error: Exception | None = None
             try:
-                reloaded = Registry.load(
-                    registry.catalog_path, bound_state_dir=self._state_dir, collect_errors=True
-                )
+                reloaded = Registry.load(registry.catalog_path, bound_state_dir=self._state_dir)
             except Exception as exc:
                 error = exc
                 refusal = _CatalogReloadRefusal(
@@ -305,43 +289,6 @@ class PhaseSweepMCP:
             "reload_refusal": refusal.reason if refusal is not None else None,
             "remediation": str(refusal.error()) if refusal is not None else None,
         }
-
-    def _record_audit(
-        self,
-        tool: str,
-        args: JsonObject,
-        resolved: JsonObject,
-        state_before: JsonObject | None,
-        *,
-        state_after: JsonObject | None = None,
-        error: Exception | None = None,
-    ) -> None:
-        """Record one launch or cancel call, successful when ``error`` is ``None``.
-
-        :param str tool: MCP tool name.
-        :param JsonObject args: Agent-supplied arguments.
-        :param JsonObject resolved: Server-resolved identifiers.
-        :param JsonObject | None state_before: State summary before the call, once known.
-        :param JsonObject | None state_after: State summary after a successful call.
-        :param Exception | None error: The failure the call raises, if any.
-        """
-        self._audit.record(
-            tool=tool,
-            args=args,
-            outcome="success" if error is None else "error",
-            resolved=resolved,
-            state_before=state_before,
-            state_after=state_after,
-            result_counts={"runs": 1} if error is None else None,
-            error_type=None if error is None else type(error).__name__,
-            error=(
-                None
-                if error is None
-                else str(error)
-                if isinstance(error, McpToolError)
-                else "internal error"
-            ),
-        )
 
     def list_experiments(
         self,
@@ -616,13 +563,16 @@ class PhaseSweepMCP:
 
         :param str run_id: Run id.
         :raises UnknownRunError: The run has no records.
-        :raises UnreadableRunRecordError: Records exist but no handle can be read.
+        :raises McpToolError: Records exist but no handle can be read.
         :return RunHandle: The handle.
         """
         handle = self._runs.get(run_id)
         if handle is None:
             if self._runs.has_run_records(run_id):
-                raise UnreadableRunRecordError(run_id)
+                raise McpToolError(
+                    f"MCP state has an unreadable or orphaned record for run {run_id!r}. "
+                    f"Ask the operator to run {CHECK_CATALOG_COMMAND} and resolve it."
+                )
             raise UnknownRunError(run_id)
         return handle
 
@@ -631,7 +581,7 @@ class PhaseSweepMCP:
 
         :param str run_id: Run id.
         :raises UnknownRunError: The run has no records.
-        :raises UnreadableRunRecordError: The run has no readable handle.
+        :raises McpToolError: The run has no readable handle.
         :raises RunSnapshotUnavailableError: The read needs the run's config snapshot and it
             is unusable.
         :raises RunPersistentStateUnavailableError: The live study read failed.
@@ -645,12 +595,8 @@ class PhaseSweepMCP:
         except UnknownExperimentError:
             comparison = None
         experiment: Experiment | None = None
-        source: ResultSource
-        try:
-            snapshot = self._terminal_result_snapshot(handle, view)
-            source = "frozen_run_snapshot" if snapshot is not None else "current_shared_study"
-        except RunResultSnapshotUnavailableError:
-            snapshot, source = None, "terminal_snapshot_unavailable"
+        observation = self._runs.observe(handle, view=view)
+        snapshot, source = self._result_source(handle, observation)
         if snapshot is None:
             experiment = self._load_run_experiment(handle)
             if source == "current_shared_study":
@@ -667,20 +613,14 @@ class PhaseSweepMCP:
                     log.info("persistent state read failed for run=%s: %s", handle.run_id, exc)
                     raise RunPersistentStateUnavailableError(handle.run_id) from None
                 # A live read may span the runner's final snapshot write; a durable one wins.
-                try:
-                    snapshot = self._terminal_result_snapshot(handle, view)
-                    stopped = snapshot is None and (
-                        self._runs.observe(handle, view=view).recovery_required
-                        or not self._runs.runner_may_be_alive(handle, view=view)
-                    )
-                except RunResultSnapshotUnavailableError:
-                    stopped = True
-                if snapshot is not None:
-                    source = "frozen_run_snapshot"
-                elif stopped:
+                observation = self._runs.observe(handle, view=view)
+                snapshot, source = self._result_source(handle, observation)
+                if source == "current_shared_study" and (
+                    observation.recovery_required or not observation.runner_awaiting_terminal_status
+                ):
                     # Nothing keeps the shared study this run's once its runner stopped.
                     source = "terminal_snapshot_unavailable"
-                else:
+                if source == "current_shared_study":
                     if comparison is None:
                         live_status["published_config_matches_current"] = None
                     snapshot = run_result_snapshot(
@@ -753,54 +693,31 @@ class PhaseSweepMCP:
         result["catalog_status"] = self._catalog_status()
         return result
 
-    def _terminal_result_snapshot(
-        self, handle: RunHandle, view: RunnerView
-    ) -> RunResultSnapshot | None:
-        """Return a run's frozen result snapshot, or ``None`` while the run may still be live.
+    def _result_source(
+        self,
+        handle: RunHandle,
+        observation: RunObservation,
+    ) -> tuple[RunResultSnapshot | None, ResultSource]:
+        """Decide whether a run's results come from its frozen or live study.
 
-        Each "unavailable" verdict rereads the status after its liveness probe, since the
-        runner may finish its write in between.
-
-        :param RunHandle handle: The run.
-        :param RunnerView view: The read's runner view.
-        :raises RunResultSnapshotUnavailableError: The run ended with no terminal status, or
-            its snapshot is pending, absent or invalid.
-        :return RunResultSnapshot | None: The snapshot, or ``None`` for a live run.
+        :param RunHandle handle: Run whose terminal status may have changed.
+        :param RunObservation observation: Terminal status and liveness from one observation.
+        :return tuple[RunResultSnapshot | None, ResultSource]: Frozen snapshot and result source.
         """
-        terminal_status = self._runs.recorded_terminal_status(handle)
-        if terminal_status is None:
-            if self._runs.runner_may_be_alive(handle, view=view):
-                return None
-            terminal_status = self._runs.recorded_terminal_status(handle)
-            if terminal_status is None:
-                raise RunResultSnapshotUnavailableError(handle.run_id)
-        if terminal_status.get("result_snapshot_state") == "pending":
-            if self._runs.runner_may_be_alive(handle, view=view):
-                return None
-            latest_status = self._runs.recorded_terminal_status(handle)
-            if latest_status is None or latest_status.get("result_snapshot_state") == "pending":
-                raise RunResultSnapshotUnavailableError(handle.run_id, "pending")
-            terminal_status = latest_status
-        snapshot = parse_result_snapshot(terminal_status)
-        if snapshot is not None:
-            return snapshot
-        if self._runs.observe(handle, view=view).state == "running":
-            return None
-        latest_status = self._runs.recorded_terminal_status(handle)
-        if latest_status is not None:
-            terminal_status = latest_status
-            snapshot = (
-                None
-                if terminal_status.get("result_snapshot_state") == "pending"
-                else parse_result_snapshot(terminal_status)
-            )
+        terminal = observation.terminal_status
+        if terminal is None or terminal.get("result_snapshot_state") == "pending":
+            live = observation.runner_awaiting_terminal_status
+        else:
+            snapshot = parse_result_snapshot(terminal)
+            live = observation.state == "running"
+            if snapshot is None and not live:
+                # Recovery may have persisted the final snapshot since this observation.
+                latest = self._runs.recorded_terminal_status(handle)
+                if latest is not None and latest.get("result_snapshot_state") != "pending":
+                    snapshot = parse_result_snapshot(latest)
             if snapshot is not None:
-                return snapshot
-        finalization_state = terminal_status.get("result_snapshot_state")
-        raise RunResultSnapshotUnavailableError(
-            handle.run_id,
-            finalization_state if isinstance(finalization_state, str) else None,
-        )
+                return snapshot, "frozen_run_snapshot"
+        return None, "current_shared_study" if live else "terminal_snapshot_unavailable"
 
     def launch(self, experiment_id: str, from_phase: str | None = None) -> JsonObject:
         """Start an experiment as a detached run.
@@ -932,36 +849,14 @@ class PhaseSweepMCP:
                 else:
                     raise RuntimeError("failed to mint an unused MCP run id")
                 resolved["run_id"] = pending.run_id
-                handle: RunHandle | None = None
                 try:
                     handle = self._spawn(reg, from_phase, preparation)
-                    self._runs.update(handle)
-                except _SpawnBookkeepingError as spawn_exc:
-                    self._record_launch_failure(
-                        pending,
-                        cleanup_confirmed=spawn_exc.cleanup_confirmed,
-                        error_class=type(spawn_exc.original_error).__name__,
-                    )
-                    raise spawn_exc.original_error from None
-                except BaseException as launch_exc:
-                    cleanup_confirmed = (
-                        True
-                        if handle is None
-                        else self._terminate_failed_spawn(handle, launch_exc, acknowledged=True)
-                    )
-                    self._record_launch_failure(
-                        pending,
-                        cleanup_confirmed=cleanup_confirmed,
-                        error_class=type(launch_exc).__name__,
-                    )
-                    raise
                 finally:
                     self._runs.finish_launch_preparation(preparation)
-                assert handle is not None
         except Exception as exc:
-            self._record_audit(TOOL_LAUNCH_RUN, args, resolved, state_before, error=exc)
+            self._audit.record(TOOL_LAUNCH_RUN, args, resolved, state_before, error=exc)
             raise
-        self._record_audit(
+        self._audit.record(
             TOOL_LAUNCH_RUN,
             args,
             resolved,
@@ -978,7 +873,7 @@ class PhaseSweepMCP:
 
         :param str run_id: Run id.
         :raises UnknownRunError: The run has no records.
-        :raises UnreadableRunRecordError: Records exist but no handle can be read.
+        :raises McpToolError: Records exist but no handle can be read.
         :raises PermissionDeniedError: Cancel was not allowed at launch or is not allowed now.
         :raises RunLaunchUnsettledError: The launch has no process identity yet.
         :raises RunNamespaceMismatchError: The runner is in another PID namespace.
@@ -1111,12 +1006,12 @@ class PhaseSweepMCP:
                     self._runs, handle, view=view, observation=observation
                 )
         except Exception as exc:
-            self._record_audit(TOOL_CANCEL_RUN, args, resolved, state_before, error=exc)
+            self._audit.record(TOOL_CANCEL_RUN, args, resolved, state_before, error=exc)
             raise
         state_after: JsonObject = {"run_state": after, "recovery_required": recovery_required}
         if confirmed is not None:
             state_after["cleanup_confirmed"] = confirmed
-        self._record_audit(TOOL_CANCEL_RUN, args, resolved, state_before, state_after=state_after)
+        self._audit.record(TOOL_CANCEL_RUN, args, resolved, state_before, state_after=state_after)
         return result
 
     def _require_resume_ready(self, reg: RegisteredExperiment, from_phase: str) -> None:
@@ -1313,46 +1208,46 @@ class PhaseSweepMCP:
         :param PreparedRun preparation: The launch's preparation and inherited lease.
         :raises OSError: The log or the runner cannot be opened.
         :raises RuntimeError: This process's PID namespace is unreadable.
-        :raises _SpawnBookkeepingError: A step after the spawn failed.
         :return RunHandle: The spawned run's handle, as the runner persisted it.
         """
         pending = preparation.handle
         run_id = pending.run_id
-        pid_namespace = read_pid_namespace()
-        if pid_namespace is None:
-            raise RuntimeError("cannot read this process's PID namespace; launch refused")
-        ready_read, ready_write = os.pipe()
-        ack_read, ack_write = os.pipe()
-        cmd = [
-            sys.executable,
-            # The runner must import the PhaseSweep this server imported, so it keeps or drops
-            # the user site as this server does.
-            *(["-s"] if sys.flags.no_user_site else []),
-            # Keep the script's own directory off sys.path during interpreter startup.
-            "-P",
-            str(RUNNER_SCRIPT_PATH),
-            "--run-id",
-            run_id,
-            "--state-dir",
-            str(self._state_dir),
-            "--launch-ready-fd",
-            str(ready_write),
-            "--launch-ack-fd",
-            str(ack_read),
-            "--launch-lease-fd",
-            str(preparation.lease_fd),
-            "--cwd",
-            str(reg.cwd),
-        ]
-        if from_phase is not None:
-            cmd += ["--from-phase", from_phase]
-        ensure_private_dir(self._state_dir)
-        # Once Popen returns, interrupts also require cleanup of the owned child.
+        ready_read = ready_write = ack_read = ack_write = -1
         proc: subprocess.Popen[bytes] | None = None
         pid_starttime: int | None = None
         boot_id: str | None = None
+        pid_namespace: str | None = None
         runner_acknowledged = False
         try:
+            pid_namespace = read_pid_namespace()
+            if pid_namespace is None:
+                raise RuntimeError("cannot read this process's PID namespace; launch refused")
+            ready_read, ready_write = os.pipe()
+            ack_read, ack_write = os.pipe()
+            cmd = [
+                sys.executable,
+                # The runner must import the PhaseSweep this server imported, so it keeps or drops
+                # the user site as this server does.
+                *(["-s"] if sys.flags.no_user_site else []),
+                # Keep the script's own directory off sys.path during interpreter startup.
+                "-P",
+                str(RUNNER_SCRIPT_PATH),
+                "--run-id",
+                run_id,
+                "--state-dir",
+                str(self._state_dir),
+                "--launch-ready-fd",
+                str(ready_write),
+                "--launch-ack-fd",
+                str(ack_read),
+                "--launch-lease-fd",
+                str(preparation.lease_fd),
+                "--cwd",
+                str(reg.cwd),
+            ]
+            if from_phase is not None:
+                cmd += ["--from-phase", from_phase]
+            ensure_private_dir(self._state_dir)
             with open_private_text(self._runs.log_path(run_id), "w") as log_file:
                 proc = subprocess.Popen(  # argv list, no shell, server-controlled
                     cmd,
@@ -1418,22 +1313,24 @@ class PhaseSweepMCP:
                 os.close(acknowledged_fd)
             return handle
         except BaseException as exc:
-            if proc is None:
-                # Opening the log or Popen itself failed: no child exists.
-                raise
-            cleanup_handle = replace(
-                pending,
-                pid=proc.pid,
-                pgid=proc.pid,
-                pid_starttime=pid_starttime,
-                launch_state="spawned",
-                boot_id=boot_id,
-                pid_namespace=pid_namespace,
+            cleanup_confirmed = True
+            if proc is not None:
+                cleanup_handle = replace(
+                    pending,
+                    pid=proc.pid,
+                    pgid=proc.pid,
+                    pid_starttime=pid_starttime,
+                    launch_state="spawned",
+                    boot_id=boot_id,
+                    pid_namespace=pid_namespace,
+                )
+                cleanup_confirmed = self._terminate_failed_spawn(
+                    cleanup_handle, exc, acknowledged=runner_acknowledged
+                )
+            self._record_launch_failure(
+                pending, cleanup_confirmed=cleanup_confirmed, error_class=type(exc).__name__
             )
-            cleanup_confirmed = self._terminate_failed_spawn(
-                cleanup_handle, exc, acknowledged=runner_acknowledged
-            )
-            raise _SpawnBookkeepingError(exc, cleanup_confirmed=cleanup_confirmed) from exc
+            raise
         finally:
             for fd in (ready_read, ready_write, ack_read, ack_write):
                 if fd >= 0:

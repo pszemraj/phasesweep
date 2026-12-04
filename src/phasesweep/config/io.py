@@ -34,22 +34,17 @@ def _construct_mapping_strict(
     :raises yaml.constructor.ConstructorError: A key is unhashable or duplicated.
     :return dict[Hashable, object]: Constructed mapping.
     """
-    literal_keys: dict[Hashable, None] = {}
-    merge_key_seen = False
-    for key_node, _value_node in node.value:
-        if key_node.tag == "tag:yaml.org,2002:merge":
-            if merge_key_seen:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping",
-                    node.start_mark,
-                    "found duplicate key '<<'",
-                    key_node.start_mark,
-                )
-            merge_key_seen = True
-            continue
-        key = loader.construct_object(key_node, deep=deep)
+    literal_keys: set[object] = set()
+    merge = object()
+    for key_node, _ in node.value:
+        key = (
+            merge
+            if key_node.tag == "tag:yaml.org,2002:merge"
+            else loader.construct_object(key_node, deep=deep)
+        )
         try:
-            hash(key)
+            duplicate = key in literal_keys
+            literal_keys.add(key)
         except TypeError as exc:
             raise yaml.constructor.ConstructorError(
                 "while constructing a mapping",
@@ -57,14 +52,14 @@ def _construct_mapping_strict(
                 f"found unhashable key: {exc}",
                 key_node.start_mark,
             ) from None
-        if key in literal_keys:
+        if duplicate:
+            shown = "'<<'" if key is merge else repr(key)
             raise yaml.constructor.ConstructorError(
                 "while constructing a mapping",
                 node.start_mark,
-                f"found duplicate key {key!r}",
+                f"found duplicate key {shown}",
                 key_node.start_mark,
             )
-        literal_keys[key] = None
 
     return yaml.constructor.SafeConstructor.construct_mapping(loader, node, deep=deep)
 

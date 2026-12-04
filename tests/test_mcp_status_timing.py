@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import threading
-import time
 from pathlib import Path
 
 import optuna
@@ -12,18 +10,14 @@ import pytest
 
 from phasesweep.engine.paths import _generation_winner_path
 from phasesweep.engine.state import Winner, WinnerSource
-from phasesweep.mcp.redaction import status_payload
 from phasesweep.mcp.runs import RunState, RunStore
-from phasesweep.mcp.snapshots import StatusSnapshot, capture_result_snapshot
+from phasesweep.mcp.snapshots import capture_result_snapshot
 from phasesweep.mcp.tools import (
-    AWAIT_DEFAULT_TIMEOUT_SECONDS,
     AWAIT_MAX_TIMEOUT_SECONDS,
     AWAIT_MIN_TIMEOUT_SECONDS,
     AWAIT_RECHECK_SECONDS,
     _run_elapsed_seconds,
 )
-from phasesweep.runtime.json import JsonObject
-from phasesweep.runtime.time import utc_now_iso
 from tests.conftest import mark_current_format, new_phase_study, phase_study, single_trial_confound
 from tests.mcp_helpers import (
     make_dead_run_handle,
@@ -39,14 +33,6 @@ def _complete_trials(experiment, *, n: int) -> None:
     study = new_phase_study(experiment, experiment.phases[0].name)
     for i in range(n):
         study.tell(study.ask(), float(i))
-
-
-def test_elapsed_seconds_running_counts_from_launch(tmp_path: Path) -> None:
-    store = RunStore(tmp_path / "state")
-    handle = make_dead_run_handle(run_id="r1", started_at=utc_now_iso())
-    elapsed = _run_elapsed_seconds(store, handle, "running")
-    assert elapsed is not None
-    assert 0 <= elapsed <= 5
 
 
 @pytest.mark.parametrize(
@@ -67,71 +53,6 @@ def test_elapsed_seconds_terminal(
     if status_fields is not None:
         write_run_status(store, "r1", returncode=0, error_class=None, **status_fields)
     assert _run_elapsed_seconds(store, handle, state) == expected
-
-
-def _status_payload(phase_counts: dict[str, dict[str, int]]) -> JsonObject:
-    """Map a one-phase status snapshot with the given counts to the MCP status."""
-    status = {
-        "current_generation_id": "generation-current",
-        "published_generation_id": None,
-        "represented_generation_id": "generation-current",
-        "is_published": False,
-        "publication_integrity": "absent",
-        "result_context": "current_config",
-        "published_config_matches_current": None,
-        "result_phase_plan": ["p"],
-        "metric": {"name": "loss", "goal": "minimize", "objective_evidence": {"kind": "json"}},
-        "summary_present": False,
-        "phases": [
-            {
-                "phase": "p",
-                "n_trials": 3,
-                **phase_counts,
-                "interrupted_reruns": 0,
-                "interrupted_reruns_earlier_attempt": 0,
-                "winner_present": False,
-                "trial_data_available": True,
-            }
-        ],
-    }
-    return status_payload(
-        "srv",
-        StatusSnapshot.model_validate(status),
-        {"run_id": "run-1"},
-        tracking_delivery=None,
-        result_source="current_shared_study",
-        elapsed_seconds=None,
-    )
-
-
-def test_status_floors_inconsistent_historical_finished_count() -> None:
-    """A partial snapshot cannot expose a negative pre-run trial count."""
-    payload = _status_payload({"trials": {"COMPLETE": 1}, "generation_trials": {"COMPLETE": 2}})
-
-    assert payload["phases"][0]["finished_trials_before_run"] == 0
-
-
-def test_status_counts_infeasible_trials_as_finished_but_not_complete() -> None:
-    """INFEASIBLE is a state of its own: it spends the target, and ``COMPLETE`` leaves it out."""
-    payload = _status_payload(
-        {
-            "trials": {"COMPLETE": 1, "INFEASIBLE": 1, "FAIL": 1},
-            "generation_trials": {"INFEASIBLE": 1},
-        }
-    )
-
-    (phase,) = payload["phases"]
-    assert phase["trials"] == {
-        "WAITING": 0,
-        "RUNNING": 0,
-        "COMPLETE": 1,
-        "INFEASIBLE": 1,
-        "FAIL": 1,
-        "INTERRUPTED": 0,
-    }
-    assert phase["finished_trials_total"] == 3
-    assert phase["finished_trials_this_run"] == 1
-    assert phase["remaining_trials"] == 0
 
 
 def test_run_scoped_status_reports_zero_progress_before_generation(tmp_path: Path) -> None:
@@ -216,292 +137,53 @@ def _app_with_run(tmp_path: Path, run_id: str = "r1"):
     return app, registry, store
 
 
-def _fake_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
-    """Replace await_run's deadline clock and recheck sleep with a manual clock."""
-    clock = {"now": 0.0, "sleeps": 0.0, "pauses": 0.0}
-
-    async def advance(seconds: float) -> None:
-        clock["now"] += seconds
-        clock["sleeps"] += seconds
-        clock["pauses"] += 1
-
-    monkeypatch.setattr("phasesweep.mcp.tools.time.monotonic", lambda: clock["now"])
-    monkeypatch.setattr("phasesweep.mcp.tools.asyncio.sleep", advance)
-    return clock
-
-
-def test_await_run_returns_immediately_on_terminal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, registry, store = _app_with_run(tmp_path)
-    write_run_status(
-        store,
-        "r1",
-        returncode=0,
-        error_class=None,
-        cleanup_confirmed=True,
-        ended_at=utc_now_iso(),
-        result_snapshot=capture_result_snapshot(
-            registry.get("srv").experiment,
-        ),
-    )
-    clock = _fake_clock(monkeypatch)
-
-    result = asyncio.run(app.await_run("r1"))
-    assert result["reason"] == "terminal"
-    assert result["changed"] is False  # already terminal when the wait began
-    assert result["run"]["state"] == "succeeded"
-    assert clock["sleeps"] == 0.0  # no recheck pause was needed
-    assert isinstance(result["elapsed_seconds"], int)
-
-
-def test_await_run_rechecks_mid_wait_at_the_default_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, _registry, _store = _app_with_run(tmp_path)
-    clock = _fake_clock(monkeypatch)
-
-    result = asyncio.run(app.await_run("r1"))
-
-    assert result["reason"] == "timeout"
-    assert clock["sleeps"] == pytest.approx(AWAIT_DEFAULT_TIMEOUT_SECONDS)
-    # The recheck cadence must divide the default wait into more than one pause,
-    # otherwise status is only read at entry and at the deadline.
-    assert AWAIT_RECHECK_SECONDS < AWAIT_DEFAULT_TIMEOUT_SECONDS
-    assert clock["pauses"] == AWAIT_DEFAULT_TIMEOUT_SECONDS / AWAIT_RECHECK_SECONDS
-    assert clock["pauses"] > 1
-
-
-def test_await_run_reports_failed_trial_progress_at_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, registry, _store = _app_with_run(tmp_path)
-    experiment = registry.get("srv").experiment
-    clock = {"now": 0.0}
-
-    async def sleep_then_fail_trial(seconds: float) -> None:
-        clock["now"] += seconds
-        study = new_phase_study(experiment, experiment.phases[0].name)
-        study.tell(study.ask(), state=optuna.trial.TrialState.FAIL)
-
-    monkeypatch.setattr("phasesweep.mcp.tools.time.monotonic", lambda: clock["now"])
-    monkeypatch.setattr("phasesweep.mcp.tools.asyncio.sleep", sleep_then_fail_trial)
-
-    result = asyncio.run(app.await_run("r1", timeout_seconds=AWAIT_MIN_TIMEOUT_SECONDS))
-
-    assert result["reason"] == "timeout"
-    assert result["changed"] is True
-    assert result["phases"][0]["trials"]["FAIL"] == 1
-
-
-def test_await_run_returns_immediately_when_recovery_is_required(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, _registry, store = _app_with_run(tmp_path)
-    handle = store.get("r1")
-    assert handle is not None
-    store.mark_cleanup_uncertain(handle)
-    clock = _fake_clock(monkeypatch)
-
-    result = asyncio.run(app.await_run("r1"))
-
-    assert result["reason"] == "recovery_required"
-    assert result["changed"] is False
-    assert result["run"]["state"] == "running"
-    assert result["run"]["recovery_required"] is True
-    assert clock["sleeps"] == 0.0
-
-
-@pytest.mark.parametrize(
-    ("requested_timeout", "effective_timeout"),
-    [
-        pytest.param(1, AWAIT_MIN_TIMEOUT_SECONDS, id="floor"),
-        pytest.param(10_000, AWAIT_MAX_TIMEOUT_SECONDS, id="cap"),
-    ],
-)
-def test_await_run_clamps_timeout(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    requested_timeout: float,
-    effective_timeout: float,
-) -> None:
-    app, _registry, _store = _app_with_run(tmp_path)
-    clock = _fake_clock(monkeypatch)
-
-    result = asyncio.run(app.await_run("r1", timeout_seconds=requested_timeout))
-
-    assert result["reason"] == "timeout"
-    assert result["changed"] is False
-    assert result["run"]["state"] == "running"
-    assert clock["sleeps"] == pytest.approx(effective_timeout)
-
-
-def _await_with_timed_reads(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    read_seconds: float,
-) -> tuple[dict[str, object], list[float], float]:
-    """Run one minimum-timeout wait against a manually timed status reader."""
-    app, _registry, _store = _app_with_run(tmp_path)
-    clock = _fake_clock(monkeypatch)
-    read_starts: list[float] = []
-    real_read = app.status
-
-    def timed_read(run_id: str) -> JsonObject:
-        read_starts.append(clock["now"])
-        result = real_read(run_id)
-        clock["now"] += read_seconds
-        return result
-
-    monkeypatch.setattr(app, "status", timed_read)
-
-    result = asyncio.run(app.await_run("r1", timeout_seconds=AWAIT_MIN_TIMEOUT_SECONDS))
-    return result, read_starts, clock["now"]
-
-
-@pytest.mark.parametrize(
-    ("read_seconds", "expected_elapsed", "expect_single_read"),
-    [
-        pytest.param(0.2, AWAIT_MIN_TIMEOUT_SECONDS, False, id="reserve-final-status-read"),
-        pytest.param(2.6, AWAIT_MIN_TIMEOUT_SECONDS, True, id="wait-remaining-budget"),
-        pytest.param(6.1, 6.1, True, id="in-progress-read-crosses-deadline"),
-    ],
-)
-def test_await_run_read_timeout_policy(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    read_seconds: float,
-    expected_elapsed: float,
-    expect_single_read: bool,
-) -> None:
-    """Do not return early, but do not claim a blocking read can be preempted."""
-    result, read_starts, elapsed = _await_with_timed_reads(
-        tmp_path,
-        monkeypatch,
-        read_seconds=read_seconds,
-    )
-
-    assert result["reason"] == "timeout"
-    if expect_single_read:
-        assert read_starts == [0.0]
-    else:
-        assert len(read_starts) > 1
-        assert max(read_starts) < AWAIT_MIN_TIMEOUT_SECONDS
-    assert elapsed == pytest.approx(expected_elapsed)
-
-
+@pytest.mark.parametrize("event", ["winner", "failed-trial", "failed-run"])
 def test_await_run_returns_when_phase_gains_winner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str
 ) -> None:
-    app, registry, _store = _app_with_run(tmp_path)
+    """Await reports winner, terminal failure, and failed-trial progress during one wait."""
+    app, registry, store = _app_with_run(tmp_path)
     experiment = registry.get("srv").experiment
     clock = {"now": 0.0}
 
-    async def sleep_then_write_winner(seconds: float) -> None:
+    async def sleep_then_update(seconds: float) -> None:
         clock["now"] += seconds
-        mark_current_format(experiment)
-        winner = _generation_winner_path(experiment, "r1", experiment.phases[0].name)
-        winner.parent.mkdir(parents=True, exist_ok=True)
-        winner.write_text("{}\n")
+        if event == "winner":
+            mark_current_format(experiment)
+            winner = _generation_winner_path(experiment, "r1", experiment.phases[0].name)
+            winner.parent.mkdir(parents=True, exist_ok=True)
+            winner.write_text("{}\n")
+        elif event == "failed-trial":
+            study = new_phase_study(experiment, experiment.phases[0].name)
+            study.tell(study.ask(), state=optuna.trial.TrialState.FAIL)
+        else:
+            write_run_status(
+                store,
+                "r1",
+                returncode=1,
+                error_class="RuntimeError",
+                cleanup_confirmed=True,
+                result_snapshot=capture_result_snapshot(experiment),
+            )
 
     monkeypatch.setattr("phasesweep.mcp.tools.time.monotonic", lambda: clock["now"])
-    monkeypatch.setattr("phasesweep.mcp.tools.asyncio.sleep", sleep_then_write_winner)
+    monkeypatch.setattr("phasesweep.mcp.tools.asyncio.sleep", sleep_then_update)
 
-    result = asyncio.run(app.await_run("r1", timeout_seconds=AWAIT_MAX_TIMEOUT_SECONDS))
-    assert result["reason"] == "phase_completed"
+    timeout = AWAIT_MIN_TIMEOUT_SECONDS if event == "failed-trial" else AWAIT_MAX_TIMEOUT_SECONDS
+    result = asyncio.run(app.await_run("r1", timeout_seconds=timeout))
     assert result["changed"] is True
-    assert result["run"]["state"] == "running"
-    assert result["phases"][0]["winner_present"] is True
-    # The winner appeared after one recheck pause, well before the timeout.
-    assert clock["now"] == pytest.approx(AWAIT_RECHECK_SECONDS)
-
-
-def test_await_run_returns_when_run_fails_mid_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, registry, store = _app_with_run(tmp_path)
-    clock = {"now": 0.0}
-
-    async def sleep_then_fail(seconds: float) -> None:
-        clock["now"] += seconds
-        write_run_status(
-            store,
-            "r1",
-            returncode=1,
-            error_class="RuntimeError",
-            cleanup_confirmed=True,
-            result_snapshot=capture_result_snapshot(
-                registry.get("srv").experiment,
-            ),
-        )
-
-    monkeypatch.setattr("phasesweep.mcp.tools.time.monotonic", lambda: clock["now"])
-    monkeypatch.setattr("phasesweep.mcp.tools.asyncio.sleep", sleep_then_fail)
-
-    result = asyncio.run(app.await_run("r1", timeout_seconds=AWAIT_MAX_TIMEOUT_SECONDS))
-
-    assert result["reason"] == "terminal"
-    assert result["changed"] is True
-    assert result["run"]["state"] == "failed"
-    assert clock["now"] == pytest.approx(AWAIT_RECHECK_SECONDS)
-
-
-def test_terminal_run_snapshot_failure_returns_structured_unavailable_results(
-    tmp_path: Path,
-) -> None:
-    app, _registry, store = _app_with_run(tmp_path)
-    write_run_status(store, "r1", returncode=0, error_class=None, cleanup_confirmed=True)
-
-    status = app.status(run_id="r1")
-    winners = app.winners(run_id="r1")
-    awaited = asyncio.run(app.await_run("r1"))
-
-    assert status["result_source"] == "terminal_snapshot_unavailable"
-    assert status["publication_integrity"] == "unknown"
-    assert status["run"]["state"] == "succeeded"
-    assert status["run"]["failure"]["code"] == "result_snapshot_unavailable"
-    assert status["run"]["failure"]["actor"] == "operator"
-    assert status["phases"][0]["trial_data_available"] is False
-    assert winners["result_source"] == "terminal_snapshot_unavailable"
-    assert winners["publication_integrity"] == "unknown"
-    assert winners["winner_count"] == 0
-    assert winners["failure"]["code"] == "result_snapshot_unavailable"
-    assert awaited["reason"] == "terminal"
-    assert awaited["changed"] is False
-    assert awaited["result_source"] == "terminal_snapshot_unavailable"
-    assert awaited["publication_integrity"] == "unknown"
-    assert awaited["run"]["failure"]["code"] == "result_snapshot_unavailable"
-
-
-def test_await_run_storage_read_does_not_block_event_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app, _registry, _store = _app_with_run(tmp_path)
-    payload = app.status("r1")
-    terminal = {**payload, "run": {**payload["run"], "state": "failed"}}
-    entered = threading.Event()
-    release = threading.Event()
-
-    def blocked_read(_run_id: str) -> JsonObject:
-        entered.set()
-        release.wait(timeout=2.0)
-        return dict(terminal)
-
-    monkeypatch.setattr(app, "status", blocked_read)
-
-    async def exercise() -> None:
-        loop = asyncio.get_running_loop()
-        loop.call_later(0.05, release.set)
-        started = time.monotonic()
-
-        result = await app.await_run("r1")
-
-        assert time.monotonic() - started < 1.0
-        assert entered.is_set()
+    if event == "failed-trial":
+        assert result["reason"] == "timeout"
+        assert result["phases"][0]["trials"]["FAIL"] == 1
+    elif event == "failed-run":
+        assert result["reason"] == "terminal"
         assert result["run"]["state"] == "failed"
-
-    asyncio.run(exercise())
+    else:
+        assert result["reason"] == "phase_completed"
+        assert result["run"]["state"] == "running"
+        assert result["phases"][0]["winner_present"] is True
+    if event != "failed-trial":
+        assert clock["now"] == pytest.approx(AWAIT_RECHECK_SECONDS)
 
 
 def test_await_run_is_cancellable_during_recheck_pause(

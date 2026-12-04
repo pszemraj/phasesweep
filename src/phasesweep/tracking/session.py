@@ -804,19 +804,6 @@ def recorded_target(experiment: Experiment) -> JsonObject | None:
     return recorded
 
 
-def target_recorded(experiment: Experiment) -> bool:
-    """Report whether the configured MLflow target is the one the tree's bound runs live in.
-
-    :param Experiment experiment: MLflow-backed experiment.
-    :raises OSError: ``source.json`` cannot be read.
-    :raises ValueError: ``source.json`` does not use the current format.
-    :return bool: Whether ``source.json`` is absent or records the configured target.
-    """
-    assert experiment.mlflow is not None
-    recorded = recorded_target(experiment)
-    return recorded is None or recorded == experiment.mlflow.evidence_identity()
-
-
 def prepare_generation(
     experiment: Experiment,
     *,

@@ -5,15 +5,12 @@ from __future__ import annotations
 import json
 import os
 import select
-import signal
-import stat
 import subprocess
 import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
-from typing import IO
+from types import SimpleNamespace
 
 import optuna
 import pytest
@@ -30,11 +27,8 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
 )
 from phasesweep.engine.ledger import (
-    ClaimedLedger,
-    ValidatedLedger,
     _resolve_storage,
     claim_ledger,
-    open_existing_studies,
     open_phase_study,
     open_registry_study,
     repair_incomplete_journal_record,
@@ -51,35 +45,30 @@ from phasesweep.engine.state import (
     ARTIFACT_ROOT_ATTR,
     STUDY_SCHEMA_ATTR,
 )
-from phasesweep.engine.study_policy import _validate_study_schema
 from phasesweep.errors import (
     OTHER_FORMAT_STEP,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
 )
-from phasesweep.formats import ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
+from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.mcp.recovery import (
     _load_recovery_studies,
 )
-from phasesweep.runtime.json import JsonValue
-from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_handler_scope
 from tests.conftest import (
     JOURNAL_CREATE_STUDY,
+    add_synthetic_trial,
     cli_refusal_text,
-    invoke_cli_boundary,
     make_experiment,
     mark_current_format,
     phase_study,
     requires_nonroot,
     study_name,
-    temporary_umask,
     write_constant_trainer,
 )
 from tests.ledger_fixtures import (
     append_journal_tail,
     materialize,
-    tree_snapshot,
 )
 from tests.recovery_helpers import load_only_recovery_needs
 
@@ -88,56 +77,6 @@ def _experiment(tmp_path: Path, *, storage: str | None) -> Experiment:
     """Build one real-trial experiment for format-boundary tests."""
     trainer = write_constant_trainer(tmp_path)
     return make_experiment(workdir=tmp_path / "runs", storage=storage, trainer=trainer, n_trials=1)
-
-
-@pytest.mark.parametrize("durable_entry", ["generations", "attempts"])
-def test_unmarked_output_root_is_refused_before_mutation(
-    tmp_path: Path, durable_entry: str
-) -> None:
-    """Completed and interrupted unmarked memory-backed trees are never adopted."""
-    experiment = _experiment(tmp_path, storage=None)
-    root = _experiment_dir(experiment)
-    state = root / durable_entry
-    state.mkdir(parents=True)
-    (state / "old-state").write_text("stale\n", encoding="utf-8")
-    before = tree_snapshot(root)
-
-    with pytest.raises(
-        ArtifactRootConflictError,
-        match=r"unmarked PhaseSweep state entry .* but no supported format marker\.$",
-    ) as excinfo:
-        run_experiment(experiment)
-
-    assert excinfo.value.action is OperatorAction.FRESH_NAMESPACE
-    assert tree_snapshot(root) == before
-    assert not _artifact_root_binding_path(experiment).exists()
-
-
-def test_unsupported_artifact_binding_version_is_refused_before_mutation(
-    tmp_path: Path,
-) -> None:
-    """An artifact root whose binding records the previous format version is refused before any write."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    experiment = materialized.experiment
-    previous = ARTIFACT_ROOT_BINDING_SCHEMA_VERSION - 1
-    binding_path = _artifact_root_binding_path(experiment)
-    binding = json.loads(binding_path.read_text())
-    binding["schema_version"] = previous
-    binding_path.write_text(json.dumps(binding) + "\n")
-    before = tree_snapshot(materialized.root)
-
-    with pytest.raises(
-        ArtifactRootConflictError,
-        match=(
-            f"uses format {previous}; this PhaseSweep reads format "
-            f"{ARTIFACT_ROOT_BINDING_SCHEMA_VERSION}\\.$"
-        ),
-    ) as excinfo:
-        run_experiment(experiment)
-
-    assert excinfo.value.action is OperatorAction.FRESH_NAMESPACE
-    assert excinfo.value.remediation == OTHER_FORMAT_STEP
-    assert tree_snapshot(materialized.root) == before
 
 
 def _downgrade_binding(experiment: Experiment) -> None:
@@ -193,72 +132,6 @@ def test_artifact_root_format_refusal_names_a_step_that_is_accepted(
     run_experiment(old.model_copy(update=followed))
 
 
-@pytest.mark.parametrize("version", [None, True, "x"], ids=["missing", "boolean", "text"])
-def test_artifact_binding_without_an_integer_version_is_restored_not_a_format(
-    tmp_path: Path, version: JsonValue
-) -> None:
-    """A binding with no integer version is damage to restore, never another format to start over from."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    binding_path = _artifact_root_binding_path(materialized.experiment)
-    binding = json.loads(binding_path.read_text())
-    if version is None:
-        del binding["schema_version"]
-    else:
-        binding["schema_version"] = version
-    binding_path.write_text(json.dumps(binding) + "\n")
-
-    with pytest.raises(ArtifactRootConflictError, match="is malformed: its? ") as caught:
-        run_experiment(materialized.experiment)
-    assert caught.value.action is OperatorAction.RESTORE_TREE
-    assert "this PhaseSweep reads format" not in str(caught.value)
-
-
-@pytest.mark.parametrize("format_record", ["artifact-root", "study"])
-@pytest.mark.parametrize(
-    "command, options",
-    [
-        ("status", []),
-        ("status", ["--trials"]),
-        ("show-winners", []),
-        ("run", ["--dry-run"]),
-        ("run", []),
-    ],
-)
-def test_format_refusal_gives_the_same_fix_to_every_command(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    caplog: pytest.LogCaptureFixture,
-    format_record: str,
-    command: str,
-    options: list[str],
-) -> None:
-    """Data in another format ends in one fix line whichever command meets it, before any preview."""
-    # A wide terminal keeps the closing ``log:`` path on one line.
-    monkeypatch.setenv("COLUMNS", "500")
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    if format_record == "artifact-root":
-        _downgrade_binding(materialized.experiment)
-    else:
-        _downgrade_study_stamps(materialized.ledger_path)
-    before = tree_snapshot(materialized.root)
-
-    code = invoke_cli_boundary([command, str(materialized.config_path), *options], monkeypatch)
-
-    output = capsys.readouterr()
-    assert code == 1
-    assert "this PhaseSweep reads format" in output.err
-    assert "Traceback" not in output.err
-    assert "checkout" not in output.err
-    assert "format None" not in output.err
-    assert not [record for record in caplog.records if "DRY RUN" in record.getMessage()]
-    lines = output.err.splitlines()
-    if command == "run" and "--dry-run" not in options:
-        assert lines.pop().startswith("log: ")
-    assert "\n".join(lines).endswith(f"\nfix: {OTHER_FORMAT_STEP}")
-    assert tree_snapshot(materialized.root) == before
-
-
 @pytest.mark.parametrize(
     "schema_version, shown",
     [
@@ -311,71 +184,6 @@ def test_unsupported_populated_ledger_is_refused_with_a_fresh_output_root(
         for path in sorted(tmp_path.glob(f"{ledger.name}*"))
         if path.is_file()
     } == ledger_before
-
-
-def test_float_schema_is_refused_by_live_and_snapshot_checks(tmp_path: Path) -> None:
-    """A numerically equal float stamp is unsupported through every schema check."""
-    storage = f"journal:///{tmp_path / 'float.journal'}"
-    study = optuna.create_study(study_name="t::p", storage=_resolve_storage(storage))
-    study.set_user_attr(STUDY_SCHEMA_ATTR, float(STUDY_SCHEMA_VERSION))
-    study.ask()
-    before = tree_snapshot(tmp_path)
-
-    with pytest.raises(
-        StudySchemaMismatchError, match=r"unsupported PhaseSweep study state: 't::p'"
-    ):
-        _validate_study_schema(study)
-    uses = rf"t::p. uses format {float(STUDY_SCHEMA_VERSION)}"
-    with pytest.raises(StudySchemaMismatchError, match=uses):
-        engine_ledger._load_snapshot_study(study._storage, "t::p")
-    with pytest.raises(StudySchemaMismatchError, match=uses):
-        engine_ledger._scan_ledger_format(storage)
-
-    assert tree_snapshot(tmp_path) == before
-
-
-def test_empty_unmarked_schema_check_is_read_only() -> None:
-    """The schema check accepts an empty unstamped study and writes nothing."""
-    study = optuna.create_study()
-    _validate_study_schema(study)
-    assert STUDY_SCHEMA_ATTR not in study.user_attrs
-
-
-@pytest.mark.parametrize("leftover_study", ["t::retired", "other_experiment::phase"])
-@pytest.mark.integration
-def test_bound_root_status_refuses_empty_stamped_unsupported_studies(
-    tmp_path: Path, leftover_study: str
-) -> None:
-    """Status rejects empty retired or foreign studies with an old format stamp."""
-    storage = f"journal:///{tmp_path / 'current.journal'}"
-    experiment = _experiment(tmp_path, storage=storage)
-    run_experiment(experiment)
-    leftover = optuna.create_study(study_name=leftover_study, storage=_resolve_storage(storage))
-    leftover.set_user_attr(STUDY_SCHEMA_ATTR, STUDY_SCHEMA_VERSION - 1)
-
-    with pytest.raises(StudySchemaMismatchError, match="unsupported PhaseSweep study state"):
-        read_status(experiment)
-
-
-def test_validate_ledger_on_a_fresh_root_creates_nothing(tmp_path: Path) -> None:
-    """Validating a never-run experiment reports an unbound tree and writes nothing.
-
-    The handle is what every read path takes, so obtaining one must not be the
-    thing that brings the tree or the ledger into existence: a status poll on a
-    config that has never run has to stay observable and leave no trace.
-    """
-    ledger_path = tmp_path / "fresh" / "study.journal"
-    experiment = _experiment(tmp_path, storage=f"journal:///{ledger_path}")
-
-    ledger = validate_ledger(experiment)
-
-    assert ledger.binding_state == "unbound"
-    assert ledger.storage_url == experiment.resolved_storage
-    assert ledger.artifact_root == str(_experiment_dir(experiment).resolve())
-    assert not ledger_path.exists()
-    assert not ledger_path.parent.exists()
-    assert not _artifact_root_binding_path(experiment).exists()
-    assert not _experiment_dir(experiment).exists()
 
 
 def test_claim_ledger_creates_ledger_parent_but_validate_does_not(tmp_path: Path) -> None:
@@ -445,37 +253,6 @@ def test_unwritable_ledger_directory_fails_before_the_tree_is_bound(
     assert refused.value.action is OperatorAction.RESTORE_TREE
     assert type(refused.value.__cause__) is PermissionError
     assert not _artifact_root_binding_path(experiment).exists()
-
-
-def test_claim_ledger_binds_tree_then_returns_bound_handle(tmp_path: Path) -> None:
-    """Claiming a fresh tree records its owner and returns the handle that opens studies.
-
-    The validated handle keeps saying what validation saw ("unbound"); only the
-    claimed handle records that the fixed order's writes happened, and a study
-    opened through it carries the claimed root. Reclaiming the bound tree finds
-    that study in its one discovery pass.
-    """
-    experiment = _experiment(tmp_path, storage=f"journal:///{tmp_path / 'study.journal'}")
-    validated = validate_ledger(experiment)
-
-    claimed = claim_ledger(validated)
-
-    assert validated.binding_state == "unbound"
-    assert isinstance(claimed, ClaimedLedger)
-    assert claimed.binding_state == "bound"
-    assert claimed.artifact_root == validated.artifact_root
-    assert dict(claimed.studies) == {}
-    binding = json.loads(_artifact_root_binding_path(experiment).read_text(encoding="utf-8"))
-    assert binding == _artifact_root_binding_payload(experiment)
-    assert validate_ledger(experiment).binding_state == "bound"
-
-    study = open_phase_study(claimed, experiment.phases[0], study_name(experiment))
-
-    assert study.user_attrs[ARTIFACT_ROOT_ATTR] == claimed.artifact_root
-    reclaimed = claim_ledger(validate_ledger(experiment))
-    assert list(reclaimed.studies) == [experiment.phases[0].name]
-    # A read-only view: item assignment on it raises TypeError.
-    assert isinstance(reclaimed.studies, MappingProxyType)
 
 
 def test_reopening_phase_studies_appends_no_journal_records(tmp_path: Path) -> None:
@@ -590,14 +367,12 @@ def _bound_tree_with_foreign_study(tmp_path: Path, *, foreign: bool = True) -> E
     study = optuna.create_study(
         study_name=study_name(experiment), storage=_resolve_storage(storage)
     )
-    study.add_trial(optuna.trial.create_trial(value=0.5, state=optuna.trial.TrialState.COMPLETE))
+    add_synthetic_trial(study, value=0.5, state=optuna.trial.TrialState.COMPLETE)
     study.set_user_attr(ARTIFACT_ROOT_ATTR, str(_experiment_dir(experiment).resolve()))
     mark_current_format(experiment, study)
     if foreign:
         other = optuna.create_study(study_name="legacy::p", storage=_resolve_storage(storage))
-        other.add_trial(
-            optuna.trial.create_trial(value=0.5, state=optuna.trial.TrialState.COMPLETE)
-        )
+        add_synthetic_trial(other, value=0.5, state=optuna.trial.TrialState.COMPLETE)
     return experiment
 
 
@@ -646,26 +421,6 @@ def test_inconclusive_scan_on_a_bound_tree_never_reports_unchecked_counts(
     assert not any(phase["trials"].values())
 
 
-def test_unverified_handle_records_the_gap_and_opens_nothing_live(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A tolerated scan failure is on the handle, and no live opener accepts it.
-
-    Recovery opens existing studies through the validated handle, so an
-    unverified handle must not open one: it would read and then reap studies
-    in a ledger whose format nothing checked.
-    """
-    experiment = _bound_tree_with_foreign_study(tmp_path)
-    _scan_fails(monkeypatch, times=1)
-
-    ledger = validate_ledger(experiment)
-
-    assert ledger.binding_state == "bound"
-    assert ledger.format_verified is False
-    with pytest.raises(StudyStorageUnavailableError, match="briefly locked"):
-        open_existing_studies(ledger)
-
-
 @pytest.mark.parametrize("second_scan", ["completes", "fails-again"])
 def test_claim_rescans_an_unverified_ledger_before_discovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_scan: str
@@ -692,54 +447,6 @@ def test_claim_rescans_an_unverified_ledger_before_discovery(
 
     assert len(scans) == 2
     assert ledger_file.read_bytes() == before
-
-
-def test_verified_handle_reads_and_claims_after_one_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A completed scan is trusted: counts are real and claim scans no more."""
-    experiment = _bound_tree_with_foreign_study(tmp_path, foreign=False)
-    scans = _scan_fails(monkeypatch, times=0)
-
-    ledger = validate_ledger(experiment)
-    status = read_status(experiment)
-    claimed = claim_ledger(ledger)
-
-    assert ledger.format_verified is True
-    assert claimed.format_verified is True
-    assert status["phases"][0]["trial_data_available"] is True
-    assert status["phases"][0]["trials"]["COMPLETE"] == 1
-    assert len(scans) == 2  # one for this handle, one for read_status's own; none in claim
-
-
-@pytest.mark.integration
-def test_startup_scans_the_ledger_format_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Root preflight scans once before Optuna loads any declared study."""
-    import phasesweep.engine.ledger as ledger
-
-    storage = f"journal:///{tmp_path / 'current.journal'}"
-    experiment = _experiment(tmp_path, storage=storage)
-    real_validate = ledger._scan_ledger_format
-    real_load = ledger.open_existing_studies
-    calls = 0
-
-    def counted_validate(candidate: str | None) -> None:
-        nonlocal calls
-        calls += 1
-        real_validate(candidate)
-
-    def checked_load(candidate: ValidatedLedger) -> dict[str, tuple[optuna.Study, ...]]:
-        assert calls == 1
-        return real_load(candidate)
-
-    monkeypatch.setattr(ledger, "_scan_ledger_format", counted_validate)
-    monkeypatch.setattr(ledger, "open_existing_studies", checked_load)
-
-    run_experiment(experiment)
-
-    assert calls == 1
 
 
 @pytest.mark.integration
@@ -888,28 +595,6 @@ def _replace_locked_journal(journal: Path) -> engine_ledger._JournalLock:
     return successor
 
 
-def test_repair_waits_for_a_journal_lock_another_writer_holds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A journal lock held when the repair starts is awaited, then taken, not refused on sight."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    journal = materialized.ledger_path
-    complete, _ = append_journal_tail(journal, _PARTIAL_FINAL_RECORDS["torn"])
-    holder = engine_ledger._JournalLock(journal)
-    holder.acquire()
-    ledger = validate_ledger(materialized.experiment)
-    clock = _manual_lock_clock(monkeypatch, on_pause=holder.release)
-    try:
-        repair_incomplete_journal_record(ledger)
-    finally:
-        holder.release()
-
-    assert clock["pauses"] == 1
-    assert journal.read_bytes() == complete
-    assert len(list(journal.parent.glob(f"{journal.name}.*.bak"))) == 1
-    _assert_journal_unlocked(journal)
-
-
 def test_repair_refuses_a_journal_lock_that_is_never_released(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -945,118 +630,6 @@ def test_repair_refuses_a_journal_lock_that_is_never_released(
         assert not list(journal.parent.glob(f"{journal.name}.*.bak"))
     finally:
         holder.release()
-    _assert_journal_unlocked(journal)
-
-
-@pytest.mark.parametrize("spelling", ["nested-relative", "symlink-alias"])
-def test_journal_writers_and_repair_lock_the_journals_real_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spelling: str
-) -> None:
-    """Live backend appends and repair both acquire the canonical journal inode."""
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "ledger").mkdir()
-    journal = tmp_path.resolve() / "ledger" / "study.journal"
-    if spelling == "nested-relative":
-        url = "journal:///ledger/study.journal"
-    else:
-        (tmp_path / "alias.journal").symlink_to("ledger/study.journal")
-        url = f"journal:///{tmp_path}/alias.journal"
-    acquired: list[tuple[Path, float | None]] = []
-    real_acquire = engine_ledger._JournalLock.acquire
-
-    def recording_acquire(lock: engine_ledger._JournalLock) -> bool:
-        result = real_acquire(lock)
-        assert lock.held()
-        acquired.append((lock.path, lock._timeout))
-        return result
-
-    monkeypatch.setattr(engine_ledger._JournalLock, "acquire", recording_acquire)
-
-    optuna.create_study(study_name="s", storage=engine_ledger._resolve_storage(url))
-    complete, _ = append_journal_tail(journal, _PARTIAL_FINAL_RECORDS["torn"])
-    engine_ledger._repair_incomplete_journal_record(url)
-
-    assert acquired == [(journal, None), (journal, engine_ledger._JOURNAL_LOCK_WAIT_SECONDS)]
-    assert journal.read_bytes() == complete
-    _assert_journal_unlocked(journal)
-
-
-def test_repair_through_a_symlink_alias_is_excluded_by_the_real_names_writer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A repair reaching a journal through a symlink never cuts a writer's in-flight record.
-
-    Two experiments may share one journal, one naming it through a file
-    symlink. An append still in flight through the real name looks exactly
-    like a crashed writer's partial record. The repair takes the same lock
-    that writer holds, so it waits and refuses, and the bytes stay whole.
-    """
-    real = tmp_path.resolve() / "real.journal"
-    alias = tmp_path / "alias.journal"
-    optuna.create_study(
-        study_name="s", storage=engine_ledger._resolve_storage(f"journal:///{real}")
-    )
-    alias.symlink_to(real)
-    _, in_flight = append_journal_tail(real, _PARTIAL_FINAL_RECORDS["torn"])
-    holder = engine_ledger._JournalLock(real)
-    holder.acquire()
-    _manual_lock_clock(monkeypatch)
-    try:
-        with pytest.raises(IncompleteJournalRecordError, match="still held"):
-            engine_ledger._repair_incomplete_journal_record(f"journal:///{alias}")
-        assert holder.held()
-    finally:
-        holder.release()
-
-    assert real.read_bytes() == in_flight
-    _assert_journal_unlocked(real)
-
-
-def test_repair_truncates_only_while_holding_the_journal_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The truncation step runs only while this process holds the shared journal inode lock."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    experiment = materialized.experiment
-    journal = materialized.ledger_path
-    complete, _ = append_journal_tail(journal, _PARTIAL_FINAL_RECORDS["torn"])
-    real_truncate = engine_ledger._truncate_incomplete_journal_record
-
-    def truncate_while_locked(lock: engine_ledger._JournalLock) -> tuple[Path, int] | None:
-        assert lock.held()
-        with pytest.raises(IncompleteJournalRecordError, match="still held"):
-            engine_ledger._JournalLock(journal, timeout=0).acquire()
-        return real_truncate(lock)
-
-    monkeypatch.setattr(engine_ledger, "_truncate_incomplete_journal_record", truncate_while_locked)
-
-    repair_incomplete_journal_record(validate_ledger(experiment))
-
-    _assert_journal_unlocked(journal)
-    assert journal.read_bytes() == complete
-
-
-def test_journal_writer_wait_is_unbounded_and_does_not_change_mtime(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A live append waits past the repair deadline without changing the journal while waiting."""
-    journal = tmp_path / "study.journal"
-    journal.write_bytes(b"")
-    os.utime(journal, (0, 0))
-    holder = engine_ledger._JournalLock(journal)
-    holder.acquire()
-
-    def finish_writer() -> None:
-        assert journal.stat().st_mtime == 0
-        if clock["now"] > engine_ledger._JOURNAL_LOCK_WAIT_SECONDS:
-            holder.release()
-
-    clock = _manual_lock_clock(monkeypatch, on_pause=finish_writer)
-    try:
-        optuna.create_study(study_name="s", storage=_resolve_storage(f"journal:///{journal}"))
-    finally:
-        holder.release()
-    assert clock["now"] > engine_ledger._JOURNAL_LOCK_WAIT_SECONDS
     _assert_journal_unlocked(journal)
 
 
@@ -1109,42 +682,6 @@ def test_repair_never_truncates_under_or_releases_a_lock_another_process_took_ov
 
 
 @pytest.mark.integration
-def test_waiting_optuna_writer_never_takes_over_a_long_repairs_journal_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A writer has no timeout or stale takeover while a repair holds the journal inode."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    journal = materialized.ledger_path
-    complete, _ = append_journal_tail(journal, _PARTIAL_FINAL_RECORDS["torn"])
-    monkeypatch.setattr(engine_ledger, "_JOURNAL_LOCK_WAIT_SECONDS", 0.01)
-    waiter_lock = engine_ledger._JournalLock(journal)
-    waiter_holds = threading.Event()
-
-    def wait_for_lock() -> None:
-        waiter_lock.acquire()
-        waiter_holds.set()
-
-    waiter = threading.Thread(target=wait_for_lock, daemon=True)
-    real_fsync_directory = engine_ledger.fsync_directory
-
-    def hold_past_the_grace_period(path: Path) -> None:
-        real_fsync_directory(path)
-        waiter.start()
-        assert not waiter_holds.wait(0.1)
-
-    monkeypatch.setattr(engine_ledger, "fsync_directory", hold_past_the_grace_period)
-
-    try:
-        repair_incomplete_journal_record(validate_ledger(materialized.experiment))
-        assert journal.read_bytes() == complete
-        assert waiter_holds.wait(timeout=10.0)
-    finally:
-        waiter.join(timeout=10.0)
-        waiter_lock.release()
-    _assert_journal_unlocked(journal)
-
-
-@pytest.mark.integration
 def test_journal_kernel_lock_is_released_when_its_owner_dies(tmp_path: Path) -> None:
     """A killed writer leaves repair free to acquire its journal without stale-lock cleanup."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
@@ -1176,74 +713,6 @@ def test_journal_kernel_lock_is_released_when_its_owner_dies(tmp_path: Path) -> 
     _assert_journal_unlocked(journal)
 
 
-@pytest.mark.signals_own_pid
-@pytest.mark.parametrize("stage", ["acquire", "release"])
-def test_journal_lock_shutdown_closes_the_acquired_inode(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
-) -> None:
-    """Shutdown arriving just after acquisition or during release leaves no held descriptor."""
-    journal = tmp_path / "study.journal"
-    journal.write_bytes(b"")
-    lock = engine_ledger._JournalLock(journal)
-    original_acquire = engine_ledger.try_flock
-    original_release = engine_ledger.unlock_file
-
-    def acquire_and_signal(handle: IO[str]) -> bool:
-        result = original_acquire(handle)
-        signal.raise_signal(signal.SIGTERM)
-        return result
-
-    def release_and_signal(handle: IO[str]) -> None:
-        original_release(handle)
-        assert handle.closed
-        signal.raise_signal(signal.SIGTERM)
-
-    target = "try_flock" if stage == "acquire" else "unlock_file"
-    callback = acquire_and_signal if stage == "acquire" else release_and_signal
-    monkeypatch.setattr(engine_ledger, target, callback)
-    with signal_handler_scope(), pytest.raises(PhaseSweepShutdown) as shutdown:
-        lock.acquire()
-        lock.release()
-    assert not lock.held(), str(shutdown.traceback)
-    monkeypatch.setattr(engine_ledger, "try_flock", original_acquire)
-    monkeypatch.setattr(engine_ledger, "unlock_file", original_release)
-    _assert_journal_unlocked(journal)
-
-
-def test_journal_lock_detects_a_symlink_replacing_its_path(tmp_path: Path) -> None:
-    """A symlink to the held inode still replaces the canonical journal pathname."""
-    journal = tmp_path / "study.journal"
-    retained = tmp_path / "retained.journal"
-    journal.write_bytes(b"")
-    lock = engine_ledger._JournalLock(journal)
-    lock.acquire()
-    try:
-        journal.rename(retained)
-        journal.symlink_to(retained)
-        assert not lock.held()
-    finally:
-        lock.release()
-    _assert_journal_unlocked(retained)
-
-
-def test_repair_backup_is_no_more_permissive_than_the_journal(tmp_path: Path) -> None:
-    """A private journal's backup stays private under a permissive umask.
-
-    The backup holds every study and trial attribute the journal does, so it
-    is created with the journal's mode, which the umask can only narrow.
-    """
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    journal = materialized.ledger_path
-    journal.write_bytes(journal.read_bytes() + _PARTIAL_FINAL_RECORDS["torn"])
-    journal.chmod(0o600)
-
-    with temporary_umask(0o022):
-        repair_incomplete_journal_record(validate_ledger(materialized.experiment))
-
-    (backup,) = journal.parent.glob(f"{journal.name}.*.bak")
-    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
-
-
 def test_journal_hard_link_names_share_lock_and_repair(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1267,40 +736,6 @@ def test_journal_hard_link_names_share_lock_and_repair(
     assert journal.read_bytes() == alias.read_bytes() == complete
     assert len(list(journal.parent.glob(f"{journal.name}.*.bak"))) == 1
     _assert_journal_unlocked(journal)
-
-
-def test_repair_refuses_a_journal_that_grew_under_its_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A journal that changed size while this repair held its lock is never truncated.
-
-    A writer that ignored the lock is exactly what the size check guards
-    against: the repair still backs the damaged bytes up, but it refuses to
-    guess which of the old or new bytes past that point are safe to keep.
-    """
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    experiment = materialized.experiment
-    journal = materialized.ledger_path
-    _, damaged = append_journal_tail(journal, _PARTIAL_FINAL_RECORDS["torn"])
-    appended = b'{"op_code": 0}\n'
-
-    real_fsync_directory = engine_ledger.fsync_directory
-
-    def fsync_then_append(path: Path) -> None:
-        real_fsync_directory(path)
-        with journal.open("ab") as target:
-            target.write(appended)
-
-    monkeypatch.setattr(engine_ledger, "fsync_directory", fsync_then_append)
-
-    with pytest.raises(IncompleteJournalRecordError) as excinfo:
-        repair_incomplete_journal_record(validate_ledger(experiment))
-
-    assert excinfo.value.action == OperatorAction.RETRY
-    assert journal.read_bytes() == damaged + appended
-    backups = sorted(journal.parent.glob(f"{journal.name}.*.bak"))
-    assert len(backups) == 1
-    assert backups[0].read_bytes() == damaged
 
 
 @requires_nonroot

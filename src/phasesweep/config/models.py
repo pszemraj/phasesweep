@@ -1113,7 +1113,7 @@ class Experiment(_Frozen):
         :return Experiment: Self, unchanged.
         """
         fmt = self.override_format
-        if fmt in ("yaml_file", "json_file"):
+        if fmt == "yaml_file" or fmt == "json_file":
             # A yaml_file base is checked as composed per phase, so an override may replace a bad leaf.
             if fmt == "json_file":
                 _validate_file_config_value(self.trainer_config, position="trainer_config")
@@ -1123,43 +1123,40 @@ class Experiment(_Frozen):
                         value, position=f"phases[{phase.name}].fixed_overrides.{key}"
                     )
             return self
-        cli: Literal["argparse", "hydra"] = "hydra" if fmt == "hydra" else "argparse"
+
+        def render_value(path: str, value: object) -> str:
+            try:
+                return _render_override_value(value, fmt)
+            except _OverrideValueError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+
         try:
             flat = flatten_trainer_config(self.trainer_config)
         except (TypeError, ValueError) as exc:
             raise ValueError(f"trainer_config cannot be flattened for {fmt}: {exc}") from exc
-        # Each entry is (path, value, the choice list whose values must render apart).
-        entries: list[tuple[str, JsonValue, str | None]] = [
-            (f"trainer_config.{key}", value, None) for key, value in flat.items()
-        ]
+        for key, value in flat.items():
+            render_value(f"trainer_config.{key}", value)
         for phase in self.phases:
             prefix = f"phases[{phase.name}]"
-            entries += [
-                (f"{prefix}.fixed_overrides.{key}", value, None)
-                for key, value in phase.fixed_overrides.items()
-            ]
+            for key, value in phase.fixed_overrides.items():
+                render_value(f"{prefix}.fixed_overrides.{key}", value)
             for key, param in sampler_search_space(phase.search_space, phase.repeats).items():
-                if isinstance(param, CategoricalParam):
-                    field = (
-                        "repeats.values"
-                        if phase.repeats is not None and key == phase.repeats.key
-                        else f"search_space.{key}.choices"
-                    )
-                    entries += [
-                        (f"{prefix}.{field}[{index}]", choice, f"{prefix}.{field}")
-                        for index, choice in enumerate(param.choices)
-                    ]
-        rendered: dict[tuple[str, str], str] = {}
-        for path, value, group in entries:
-            try:
-                wire = _render_override_value(value, cli)
-            except _OverrideValueError as exc:
-                raise ValueError(f"{path}: {exc}") from exc
-            if group is not None and (earlier := rendered.setdefault((group, wire), path)) != path:
-                raise ValueError(
-                    f"{earlier} and {path} both render as {wire!r} under override_format {fmt}; "
-                    "use choices that render differently."
+                if not isinstance(param, CategoricalParam):
+                    continue
+                field = (
+                    "repeats.values"
+                    if phase.repeats is not None and key == phase.repeats.key
+                    else f"search_space.{key}.choices"
                 )
+                rendered: dict[str, str] = {}
+                for index, choice in enumerate(param.choices):
+                    path = f"{prefix}.{field}[{index}]"
+                    wire = render_value(path, choice)
+                    if (earlier := rendered.setdefault(wire, path)) != path:
+                        raise ValueError(
+                            f"{earlier} and {path} both render as {wire!r} under override_format {fmt}; "
+                            "use choices that render differently."
+                        )
         return self
 
     @model_validator(mode="after")
@@ -1186,7 +1183,7 @@ class Experiment(_Frozen):
                 rule = "characters outside alphanumerics, underscores, periods, dashes, slashes, colons and spaces"
             elif len(key) > 250:
                 rule = f"length {len(key)}, exceeding the 250-character limit"
-            elif posixpath.normpath(key) != key or key == "." or key.startswith(("..", "/")):
+            elif posixpath.normpath(key) != key:
                 rule = "path form that is not a normalized relative path"
             else:
                 continue

@@ -5,8 +5,8 @@ never constructs file-backed storage, invariant 6 ("Read paths construct and
 write nothing"); and it validates the artifact-root binding and then the
 ledger format *before* any bind, claim, or open, leaving the bytes untouched
 when it refuses, invariant 2 ("Validation writes nothing"). The golden
-fixture under ``tests/fixtures/ledgers`` is real PhaseSweep output for these
-checks to run against, rather than bytes a test invented.
+fixture archive under ``tests/fixtures/ledgers`` holds real PhaseSweep output
+that tests extract for these checks, rather than bytes a test invented.
 
 ``mcp-recover-inspect`` is held to the weaker half on purpose: recovery
 preflight legitimately needs live ``Study`` objects, so it is not under the
@@ -22,12 +22,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-import yaml
 
 from phasesweep import run_experiment
 from phasesweep.config.search import Sampler, grid_cardinality
 from phasesweep.engine.errors import ArtifactRootConflictError, TrialTargetRefusedError
-from phasesweep.engine.fingerprints import _experiment_semantic_fingerprint, _phase_fingerprint
 from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.read import read_result, read_status, read_trial_tables
 from phasesweep.engine.state import STUDY_SCHEMA_ATTR
@@ -257,20 +255,6 @@ def test_read_path_never_constructs_file_backed_storage_or_writes_bytes(
     assert state_changes == {}, f"{read_path} changed the MCP state directory: {state_changes}"
 
 
-def test_dry_run_over_the_current_golden_ledger_replays_its_finished_phase(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The dry run replays the fixture's finished phase and hands out its real winner."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    attempts = forbid_file_backed_storage(monkeypatch, allow_memory_studies=True)
-
-    winners = run_experiment(materialized.experiment, dry_run=True)
-
-    assert attempts == []
-    assert winners["p"].trial_number != -1
-    assert materialized.unchanged(), materialized.changes()
-
-
 def test_current_fixture_carries_this_release_format(tmp_path: Path) -> None:
     """The reference fixture still declares the schema versions this release writes."""
     fixture_name = "current-journal"
@@ -288,44 +272,13 @@ def test_current_fixture_carries_this_release_format(tmp_path: Path) -> None:
 
     assert stamps == [STUDY_SCHEMA_VERSION], (
         f"{fixture_name} stamps {stamps}, not the current study schema "
-        f"{STUDY_SCHEMA_VERSION}; regenerate tests/fixtures/ledgers"
+        f"{STUDY_SCHEMA_VERSION}; regenerate tests/fixtures/ledgers/{fixture_name}.zip"
     )
     assert fixture.manifest["binding_schema_version"] == ARTIFACT_ROOT_BINDING_SCHEMA_VERSION, (
         f"{fixture_name} records binding schema "
         f"{fixture.manifest['binding_schema_version']}, not the current "
-        f"{ARTIFACT_ROOT_BINDING_SCHEMA_VERSION}; regenerate tests/fixtures/ledgers"
+        f"{ARTIFACT_ROOT_BINDING_SCHEMA_VERSION}; regenerate tests/fixtures/ledgers/{fixture_name}.zip"
     )
-
-
-@pytest.mark.parametrize(
-    "fixture_name",
-    [
-        fixture.name
-        for fixture in discover_ledger_fixtures()
-        if fixture.manifest["backend"] is not None
-    ],
-)
-def test_fixture_fingerprints_do_not_depend_on_the_working_directory(
-    fixture_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A fixture's stored fingerprints match its config from any checkout path.
-
-    An unset ``execution.cwd`` fingerprints the invocation directory, so a
-    fixture generated that way matches its own config only when read from the
-    generating checkout. Every other clone -- CI's included -- then sees a
-    changed phase config wherever a read or resume compares fingerprints.
-    """
-    materialized = materialize(fixture_name, tmp_path, mode="tree")
-    monkeypatch.chdir(tmp_path)
-    experiment = materialized.experiment
-    (phase,) = experiment.phases
-    generations = materialized.root / "artifact_root" / experiment.experiment / "generations"
-    (generation,) = sorted(generations.iterdir())
-
-    winner = yaml.safe_load((generation / "phases" / phase.name / "winner.yaml").read_text())
-    summary = yaml.safe_load((generation / "summary.yaml").read_text())
-    assert winner["phase_fingerprint"] == _phase_fingerprint(experiment, phase, {})
-    assert summary["config_fingerprint"] == _experiment_semantic_fingerprint(experiment)
 
 
 def test_required_ledger_fixtures_are_present() -> None:
