@@ -6,16 +6,18 @@ be cancelled in-process, so only killing the process enforces the absolute deadl
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shlex
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
+from phasesweep.runtime.files import cache_dir, private_atomic_write_text
 from phasesweep.runtime.json import json_object
 
 if TYPE_CHECKING:
@@ -27,6 +29,64 @@ if TYPE_CHECKING:
 _TELEMETRY_OPT_OUTS = ("DO_NOT_TRACK", "MLFLOW_DISABLE_TELEMETRY")
 # How the interrupt line names each backend's running worker, which is no trial.
 _BACKEND_NAMES = {"mlflow": "MLflow", "wandb": "W&B"}
+
+
+def serve_worker(
+    description: str | None,
+    respond: Callable[[Path], Mapping[str, object]],
+    argv: list[str] | None = None,
+) -> int:
+    """Answer one private request file by writing a response file.
+
+    :param str | None description: The backend module's docstring, shown by ``--help``.
+    :param Callable[[Path], Mapping[str, object]] respond: Reads the request file and returns the response.
+    :param list[str] | None argv: Request and response paths, defaults to ``sys.argv``.
+    :return int: Zero once the response file is written, 130 on interruption.
+    """
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("request", type=Path)
+    parser.add_argument("response", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        response = respond(args.request)
+    except KeyboardInterrupt:
+        return 130
+    private_atomic_write_text(args.response, json.dumps(response, allow_nan=False))
+    return 0
+
+
+def error_chain(exc: BaseException) -> Iterator[BaseException]:
+    """Walk active SDK causes, including the public CommError wrapper.
+
+    :param BaseException exc: Outermost error raised by the SDK or transport.
+    :return Iterator[BaseException]: ``exc`` and each distinct cause, context, or wrapped ``exc``
+        attribute behind it, outermost first.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        if current.__cause__ is not None:
+            current = current.__cause__
+        elif current.__context__ is not None and not current.__suppress_context__:
+            current = current.__context__
+        else:
+            wrapped = getattr(current, "exc", None)
+            current = wrapped if isinstance(wrapped, BaseException) else None
+
+
+def http_status(exc: BaseException) -> int | None:
+    """Read requests or SDK transport response status without private imports.
+
+    :param BaseException exc: Error that may carry a transport ``response``.
+    :return int | None: HTTP status code, or ``None`` when none is attached.
+    """
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(response, "http_status", None)
+    return status if isinstance(status, int) else None
 
 
 def report_reserve(budget_seconds: float, report_seconds: float) -> float:
@@ -90,7 +150,6 @@ def run_worker(
     :raises ValueError: when the worker's response is not a JSON object.
     """
     from phasesweep.errors import UnsafeProcessCleanupError
-    from phasesweep.runtime.files import cache_dir, private_atomic_write_text
     from phasesweep.runtime.process import run_supervised
     from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 

@@ -34,6 +34,7 @@ from phasesweep.evidence.mlflow import compile_query
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
 from phasesweep.runtime import process, shutdown
 from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.remote_worker import serve_worker
 from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationOutcomeUnknownError, _capture
@@ -146,7 +147,7 @@ def run_mlflow_worker_in_process(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def run_in_process(command, **kwargs):
         request_path, response_path = shlex.split(command)[-2:]
-        assert worker.main([request_path, response_path]) == 0
+        assert serve_worker(worker.__doc__, worker.respond, [request_path, response_path]) == 0
         return process.ProcessResult(return_code=0, timed_out=False, pid=0, duration_seconds=0)
 
     monkeypatch.setattr(process, "run_supervised", run_in_process)
