@@ -58,6 +58,7 @@ from phasesweep.engine import trial
 from phasesweep.evidence.evaluation import _capture_mlflow
 from phasesweep.evidence.mlflow import compile_query
 from phasesweep.evidence.models import MlflowExtractor
+from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
 from phasesweep.runtime import process
 from phasesweep.tracking import session
 from phasesweep.tracking.models import MlflowSettings
@@ -85,7 +86,7 @@ def write_identity(*args, **kwargs):
 def extract_with_worker(ctx, cfg, **kwargs):
     settings = MlflowSettings(tracking_uri="http://localhost:5000", experiment_id="1")
     binding = {
-        "schema_version": 1,
+        "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
         "tracking_uri": settings.tracking_uri,
         "experiment_id": "1",
         "run_id": "native-id",
