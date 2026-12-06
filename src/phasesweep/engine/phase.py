@@ -910,11 +910,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             raise left_running
 
     with _persist_trial_evidence(run, trial):
-        for key, value in record_trial_result(
-            trial.user_attrs,
-            result,
-            overrides_json=json.dumps(overrides, default=str, sort_keys=True),
-        ).items():
+        for key, value in record_trial_result(trial.user_attrs, result).items():
             trial.set_user_attr(key, value)
 
     if result.failure_reason:

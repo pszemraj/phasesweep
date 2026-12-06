@@ -37,7 +37,6 @@ from phasesweep.engine.state import (
     METRIC_EXTRACTOR_LABEL,
     OBJECTIVE_PROVENANCE_ATTR,
     OBSERVED_PREFIX,
-    OVERRIDES_ATTR,
     RETURN_CODE_ATTR,
     constraint_attr,
     observed_attr,
@@ -157,20 +156,21 @@ def _fresh_rerun_reason(reason: str) -> str:
     )
 
 
-def record_trial_result(
-    previous: Mapping[str, object], result: TrialResult, *, overrides_json: str
-) -> JsonObject:
-    """Return extracted evidence attributes, replacing an earlier extraction's optional values.
+def record_trial_result(previous: Mapping[str, object], result: TrialResult) -> JsonObject:
+    """Return the extracted evidence attributes that differ from what the trial already records.
+
+    Each attribute set is a journal record taken under the journal lock, and the launch (or the
+    recovery that settles it) records the return code and duration as soon as the trainer exits,
+    so only a changed value is written again. An earlier extraction's optional values that this
+    one lacks are cleared.
 
     :param Mapping[str, object] previous: The trial's attributes recorded so far.
     :param TrialResult result: Canonical extraction result.
-    :param str overrides_json: Fully composed trainer overrides serialized as JSON.
     :return JsonObject: Attributes to set, in recording order, before the terminal outcome.
     """
     attrs: JsonObject = {
         RETURN_CODE_ATTR: result.return_code,
         DURATION_ATTR: result.duration_seconds,
-        OVERRIDES_ATTR: overrides_json,
     }
     optional: dict[str, str | float | None] = {}
     if result.objective_provenance is not None:
@@ -211,7 +211,9 @@ def record_trial_result(
         ):
             optional[key] = None
     attrs.update(optional)
-    return attrs
+    return {
+        key: value for key, value in attrs.items() if key not in previous or previous[key] != value
+    }
 
 
 # How far back from the end of ``stderr.log`` a failed trial's reason reads.

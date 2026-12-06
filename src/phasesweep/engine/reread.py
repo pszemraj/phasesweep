@@ -926,9 +926,12 @@ def _evidence_reader(
         physical = trial if owner is None else owner.trial
         seconds = _trainer_seconds(physical)
         outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-        overrides_json = physical.user_attrs.get(OVERRIDES_ATTR)
         # A trainer that failed or timed out holds no result for any reading.
-        if seconds is None or outcome is None or not isinstance(overrides_json, str):
+        if (
+            seconds is None
+            or outcome is None
+            or not isinstance(physical.user_attrs.get(OVERRIDES_ATTR), str)
+        ):
             _require_reread_time(experiment, phase, deadline)
             return trial
         record = None
@@ -950,7 +953,7 @@ def _evidence_reader(
             launched = producing[record.generation_id]
             if isinstance(launched, WinnerIntegrityError):
                 raise ValueError(str(launched))
-            result, _ = read_finished_attempt(
+            result = read_finished_attempt(
                 directory_history(
                     launches,
                     record.trial_dir,
@@ -985,7 +988,7 @@ def _evidence_reader(
         # A re-read launches nothing, so a row whose wanted evidence does not exist fails and owes
         # no rerun; a later retry continues the directory, where the trainer can write it.
         result = replace(result, nothing_to_score=False)
-        attrs.update(record_trial_result(attrs, result, overrides_json=overrides_json))
+        attrs.update(record_trial_result(attrs, result))
         failure = result.failure_reason
         if failure is None:
             attrs.pop(FAILURE_REASON_ATTR, None)

@@ -1002,7 +1002,7 @@ def read_finished_attempt(
     baseline: EvidenceBaseline,
     deadline: float | None = None,
     reader_generation_id: str | None = None,
-) -> tuple[TrialResult, str]:
+) -> TrialResult:
     """Read a finished attempt's kept evidence after the fact, through the live extraction path.
 
     :param DirectoryHistory history: Physical launches, and the next launch's baseline, of the
@@ -1019,7 +1019,7 @@ def read_finished_attempt(
     :param str | None reader_generation_id: Generation re-reading a terminal trial, which
         registers its own remote reader. Recovery of a RUNNING trial already owns the attempt slot.
     :raises StudyStorageUnavailableError: The trial lacks its recorded trainer input or overrides.
-    :return tuple[TrialResult, str]: The extraction result and the trial's recorded overrides.
+    :return TrialResult: The extraction result.
     """
     from phasesweep.config.models import _wandb_query
     from phasesweep.engine.trial import (
@@ -1044,11 +1044,10 @@ def read_finished_attempt(
         environment.update(baseline.wandb_destination.environment())
     producing_extractor = producing.metric.extractor
     trainer_input = trial.user_attrs.get(TRAINER_INPUT_ATTR)
-    overrides_json = trial.user_attrs.get(OVERRIDES_ATTR)
     if (
         not isinstance(trainer_input, dict)
         or not isinstance(trainer_input.get("sha256"), str)
-        or not isinstance(overrides_json, str)
+        or not isinstance(trial.user_attrs.get(OVERRIDES_ATTR), str)
     ):
         raise StudyStorageUnavailableError(
             f"Completed attempt {record.attempt_id} lacks its recorded trainer input or overrides."
@@ -1089,7 +1088,7 @@ def read_finished_attempt(
             gates=gates,
             deadline=deadline,
         )
-    return result, overrides_json
+    return result
 
 
 class _FinishedTraining(NamedTuple):
@@ -1244,7 +1243,7 @@ def _recover_completed_trial(
             baseline=finished.baseline,
         )
     try:
-        result, overrides_json = read_finished_attempt(
+        result = read_finished_attempt(
             history,
             trial,
             record,
@@ -1279,9 +1278,7 @@ def _recover_completed_trial(
     elif result.nothing_to_score:
         cause = _fresh_rerun_reason(cause)
     try:
-        for key, value in record_trial_result(
-            active_trial.user_attrs, result, overrides_json=overrides_json
-        ).items():
+        for key, value in record_trial_result(active_trial.user_attrs, result).items():
             active_trial.set_user_attr(key, value)
         _record_stale_trial_outcome(
             study,

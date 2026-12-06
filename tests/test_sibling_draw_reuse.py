@@ -355,16 +355,13 @@ def test_mid_phase_adoption_deadline_preserves_new_training_on_restart(
         patch.object(
             reread_ops,
             "read_finished_attempt",
-            return_value=(
-                TrialResult(
-                    metric=None,
-                    constraints={},
-                    return_code=0,
-                    duration_seconds=1.0,
-                    failure_reason="deadline",
-                    deadline_exhausted=True,
-                ),
-                None,
+            return_value=TrialResult(
+                metric=None,
+                constraints={},
+                return_code=0,
+                duration_seconds=1.0,
+                failure_reason="deadline",
+                deadline_exhausted=True,
             ),
         ) as read,
         pytest.raises(PhaseTimeoutError, match=scope + " deadline") as exc,

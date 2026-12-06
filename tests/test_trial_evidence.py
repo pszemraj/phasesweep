@@ -29,7 +29,10 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.read import inspect_status, read_result, read_status, read_trial_tables
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
+    DURATION_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,
+    OVERRIDES_ATTR,
+    RETURN_CODE_ATTR,
     TRAINER_INPUT_ATTR,
     _trial_attempt_dir,
 )
@@ -43,6 +46,27 @@ from tests.conftest import (
 from tests.ledger_fixtures import published_generation_id, winner_payload
 
 pytestmark = pytest.mark.integration
+
+
+def test_a_live_trial_journals_each_unchanged_launch_record_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A trial's return code, duration and overrides are journaled once, not again with its result."""
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), n_trials=1
+    )
+    written: list[str] = []
+    real_set_user_attr = optuna.Trial.set_user_attr
+
+    def counting(trial: optuna.Trial, key: str, value: object) -> None:
+        written.append(key)
+        real_set_user_attr(trial, key, value)
+
+    monkeypatch.setattr(optuna.Trial, "set_user_attr", counting)
+    run_experiment(experiment)
+
+    keys = (RETURN_CODE_ATTR, DURATION_ATTR, OVERRIDES_ATTR)
+    assert [written.count(key) for key in keys] == [1, 1, 1]
 
 
 @pytest.mark.parametrize("mutation", ["changed", "deleted"])
