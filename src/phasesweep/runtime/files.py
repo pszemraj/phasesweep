@@ -283,7 +283,7 @@ def _open_lock_dir(path: Path) -> tuple[int, _LockPolicy]:
     info = os.fstat(fd)
     mode = stat.S_IMODE(info.st_mode)
     euid = os.geteuid()
-    if info.st_uid == euid and mode == PRIVATE_DIR_MODE:
+    if info.st_uid == euid and info.st_mode & 0o777 == PRIVATE_DIR_MODE:
         return fd, _LockPolicy(False, info.st_uid, info.st_gid, PRIVATE_FILE_MODE)
     if (
         info.st_uid == 0
@@ -468,14 +468,14 @@ def leaf_name(path: Path) -> str:
 
 
 def _require_private(path: Path, info: os.stat_result, *, directory: bool) -> None:
-    """Refuse an entry that is not ours with mode ``0700`` (directory) or ``0600`` (file).
+    """Refuse an entry that is not ours with permission bits ``0700`` (directory) or ``0600`` (file).
 
-    A private file must be a regular file with one link, so no other path reaches it.
+    Only the permission bits count: a directory that inherited setgid from its parent is as private as one without it. A private file must be a regular file with one link, so no other path reaches it.
 
     :param Path path: The entry, for the message.
     :param os.stat_result info: Metadata of the open entry.
     :param bool directory: Whether the entry must be a directory rather than a file.
-    :raises UnsafePrivatePathError: The entry is the wrong kind, owner or mode.
+    :raises UnsafePrivatePathError: The entry is the wrong kind, owner or permission bits; one we own carries the ``chmod`` that fixes it.
     """
     kind, expected_mode = (
         ("directory", PRIVATE_DIR_MODE) if directory else ("file", PRIVATE_FILE_MODE)
@@ -486,12 +486,17 @@ def _require_private(path: Path, info: os.stat_result, *, directory: bool) -> No
         else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
     ):
         raise UnsafePrivatePathError(f"Private {kind} {path} must be one real {kind}.")
-    mode = stat.S_IMODE(info.st_mode)
+    mode = info.st_mode & 0o777
     euid = os.geteuid()
     if info.st_uid != euid or mode != expected_mode:
         raise UnsafePrivatePathError(
             f"Private {kind} {path} must be owned by uid {euid} with mode "
-            f"{expected_mode:04o}; found uid {info.st_uid} and mode {mode:04o}."
+            f"{expected_mode:04o}; found uid {info.st_uid} and mode {mode:04o}.",
+            remediation=(
+                f"Run `chmod {expected_mode:o} {shell_word(str(path))}`, then retry."
+                if info.st_uid == euid
+                else None
+            ),
         )
 
 

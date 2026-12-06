@@ -152,6 +152,21 @@ def test_home_override_refuses_symlinked_ancestor_without_creating_the_root(
     assert list(target.iterdir()) == []
 
 
+def test_private_dir_check_reads_permission_bits_and_names_the_chmod(tmp_path: Path) -> None:
+    """A setgid directory with owner-only permissions passes; a wider one is refused with the exact chmod."""
+    inherited = tmp_path / "inherited"
+    inherited.mkdir(mode=0o700)
+    inherited.chmod(0o2700)
+    runtime_files.ensure_private_dir(inherited, create=False)
+
+    wide = tmp_path / "wide"
+    wide.mkdir()
+    wide.chmod(0o750)
+    with pytest.raises(runtime_files.UnsafePrivatePathError, match="mode 0750") as caught:
+        runtime_files.ensure_private_dir(wide, create=False)
+    assert caught.value.remediation == f"Run `chmod 700 {wide}`, then retry."
+
+
 def test_lock_dir_accepts_admin_shared_directory_and_creates_group_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

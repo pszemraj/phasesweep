@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -54,10 +53,12 @@ from phasesweep.runtime.files import (
 )
 from phasesweep.runtime.json import JsonObject, JsonValue
 from phasesweep.runtime.reaper import read_pid_namespace, read_proc_starttime
-from phasesweep.runtime.terminal import command_line, shell_word
+from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
 VisibleParamsPolicy: TypeAlias = Literal["none", "all"] | list[str]
+
+_STATE_DIR_STEP = "set state_dir to a writable directory path (owner-only; not a file or symlink)"
 
 
 def require_supported_mcp_host() -> None:
@@ -285,36 +286,13 @@ def _prepare_state_dir(base: Path, path: Path, *, check_runs: bool = False) -> P
         # These name their own path, and a damaged layout carries its restore step.
         raise CatalogError(
             f"state_dir is not usable: {exc}",
-            suggestion=exc.remediation or _state_dir_remediation(resolved),
+            suggestion=exc.remediation or _STATE_DIR_STEP,
         ) from exc
     except OSError as exc:
         raise CatalogError(
-            f"state_dir is not usable: {resolved}: {exc}",
-            suggestion=_state_dir_remediation(resolved),
+            f"state_dir is not usable: {resolved}: {exc}", suggestion=_STATE_DIR_STEP
         ) from exc
     return resolved
-
-
-def _state_dir_remediation(state_dir: Path) -> str:
-    """Suggest an exact ``chmod`` for an owned state, runs or logs directory with a wrong mode.
-
-    Return generic remediation for missing paths, other owners or non-permission failures.
-
-    :param Path state_dir: Operator-configured MCP state directory root.
-    :return str: Operator-facing suggestion for ``phasesweep mcp check``.
-    """
-    for directory in (state_dir, state_dir / "runs", state_dir / "logs"):
-        try:
-            info = os.stat(directory, follow_symlinks=False)
-        except OSError:
-            continue
-        mode = stat.S_IMODE(info.st_mode)
-        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and mode != 0o700:
-            return (
-                f"run chmod 700 {shell_word(str(directory))}, then retry "
-                f"(found uid {info.st_uid} and mode {mode:04o})"
-            )
-    return "set state_dir to a writable directory path (owner-only; not a file or symlink)"
 
 
 def _parse_catalog(catalog_path: Path) -> tuple[_Catalog, Path, str]:
