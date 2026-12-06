@@ -333,6 +333,7 @@ def test_failed_trainer_http_summary_delivery_and_sync(local_server, tmp_path, m
     """A real failed trainer leaves no score and a retryable failed summary projection."""
     from phasesweep.engine.errors import NoFeasibleTrialError
     from phasesweep.engine.paths import _attempts_dir
+    from phasesweep.runtime.process import read_attempt_lifecycle
     from phasesweep.tracking import publication
     from phasesweep.tracking.session import read_record, tracking_root
 
@@ -381,6 +382,10 @@ def test_failed_trainer_http_summary_delivery_and_sync(local_server, tmp_path, m
     assert status["phases"][0]["trials"]["FAIL"] == 1
     assert status["phases"][0]["trials"].get("COMPLETE", 0) == 0
     assert not list(_attempts_dir(experiment).glob("*.json"))
+    # No tracker worker runs in a failed trainer's slot, so its record keeps the guardian's verdict.
+    (attempt_dir,) = (tmp_path / "work").glob("*/depth/attempts/*")
+    lifecycle = read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt_dir.name)
+    assert lifecycle is not None and (lifecycle.ended_by, lifecycle.return_code) == ("trainer", 1)
     summaries = client.search_runs(
         [experiment_id], filter_string="tags.`phasesweep.phase` = 'generation'"
     )
