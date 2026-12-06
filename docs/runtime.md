@@ -351,7 +351,7 @@ One warning names every such parameter with the values tried and says whether th
 
 In simulated random sweeps over three parameters with an interior optimum and noise a fifth of the objective's rise across half the range, it fired in about a quarter of 8-trial sweeps, a few percent at 16 trials and almost never at 32, so in a sparse sweep it reports coverage rather than a fault. Silence does not show the optimum is inside the range: any worse trial beyond the winner, noise included, silences that side, and with the optimum on the bound, 32-trial simulated sweeps fired roughly one time in five under random sampling and under one in ten under TPE, whose draws cluster near it.
 
-The warning is not stored and does not repeat on replay; `show-winners` and MCP results recompute it from the ledger as `edge_advisory` over the finished trials the phase held at selection, with `edge_advisory_status` `available`, `not_at_edge`, or `unavailable` when those trials or the producing config cannot be read. Cells left without a result, failed or never tried, are reported by the [`survivorship` check](#confound-verdicts).
+The warning is not stored and does not repeat on replay; `show-winners` and MCP results recompute it from the ledger as `edge_advisory` over the finished trials the phase held at selection, with `edge_advisory_status` `available`, `not_at_edge`, or `unavailable` when those trials or the producing config cannot be read. Cells whose every attempt failed are reported by the [`survivorship` check](#confound-verdicts); it looks only at configurations that have trials.
 
 ### Interrupted trials rerun
 

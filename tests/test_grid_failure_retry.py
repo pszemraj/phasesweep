@@ -1,7 +1,7 @@
 """Raised persistent grid targets retry failed cells without repeating completed cells.
 
 Recovery messages name the target that retries every failed cell, and a winner chosen while
-some cell has no result, failed or never tried, says so through its survivorship check.
+some cell failed, says so through its survivorship check.
 """
 
 from __future__ import annotations

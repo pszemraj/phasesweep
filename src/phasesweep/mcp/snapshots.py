@@ -174,16 +174,16 @@ class EvaluationPointSummary(_SnapshotModel):
 
 
 class SurvivorshipSummary(_SnapshotModel):
-    """How the configurations the phase tried ended: ranked, infeasible, failed or never tried.
+    """How the configurations the phase tried ended: ranked, infeasible or failed.
 
     A configuration is a trial's params, or a repeat group in a repeats phase.
     """
 
     verdict: ConfoundVerdict = Field(
         description=(
-            f"{_VERDICT_DESCRIPTION} Heterogeneous when any configuration failed or a grid "
-            "cell was never tried, so the winner was chosen without them; infeasible "
-            "configurations never flag."
+            f"{_VERDICT_DESCRIPTION} Heterogeneous when any configuration failed, so the winner was chosen without "
+            "it; infeasible configurations never flag, and a configuration with no trial "
+            "is not counted."
         )
     )
     remedy: str | None = Field(
