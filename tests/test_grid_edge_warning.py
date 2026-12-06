@@ -411,7 +411,7 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
         winners = run_experiment(experiment)
     depth, lr = winners["depth"], winners["lr"]
     expected = (
-        f"no trial beat the configuration it inherited: winner objective={lr.metric:g}, depth "
+        f"no trial beat the configuration it inherited: winner objective {lr.metric:g}, depth "
         f"winner trial {depth.trial_number} measured {depth.metric:g} at lr=3; add values to "
         "search_space and raise n_trials to cover the enlarged grid (the study keeps its "
         "finished trials), or remove lr from search_space so later phases keep the inherited "

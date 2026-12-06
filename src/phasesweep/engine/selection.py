@@ -610,7 +610,7 @@ def _inherited_advisory(
     )
     name = experiment.metric.name
     return (
-        f"no trial beat the configuration it inherited: winner {name}={objective_text(metric)}, "
+        f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}, "
         f"{parent} winner trial {measured.trial_number} measured "
         f"{objective_text(measured.metric)} at {' '.join(param_facts(baselines))}; {search} "
         f"({kept}), or remove {', '.join(phase.search_space)} from search_space so later "
