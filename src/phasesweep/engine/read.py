@@ -505,6 +505,7 @@ def phase_winner_view(
             studies = read_every_phase_study(ledger, [phase_name])[phase_name]
     study = study_named(studies, winner.study_name)
     trials = None if study is None else study.get_trials(deepcopy=False)
+    producers = producing_attempts(studies)
     standing = _winning_trials(
         winner.trial_number,
         None if winner.source is None else winner.source.attempt_id,
@@ -581,8 +582,8 @@ def phase_winner_view(
         tie_groups=tie_groups,
         edge_advisory=edge,
         edge_advisory_status=edge_status,
-        checkpoint_warnings=reused_checkpoint_warnings(studies, standing),
-        reruns=_interrupted_reruns(trials or (), standing, producers=producing_attempts(studies)),
+        checkpoint_warnings=reused_checkpoint_warnings(producers, standing),
+        reruns=_interrupted_reruns(trials or (), standing, producers=producers),
     )
 
 

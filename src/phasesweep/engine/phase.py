@@ -540,6 +540,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     attempt_id = uuid4().hex
     try:
         trials = {frozen.number: frozen for frozen in run.study.get_trials(deepcopy=False)}
+        attempts = producing_attempts((run.study, *run.other_studies))
         directory = _trial_dir_for_attempt(
             experiment,
             phase.name,
@@ -547,12 +548,11 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             trials[trial.number],
             attempt_id=attempt_id,
             recovered=frozenset(_cleanup_recovered_trial_numbers(run.study)),
-            studies=(run.study, *run.other_studies),
+            attempts=attempts,
         )
         reusing_directory = directory.opener_attempt_id != attempt_id
         earlier_attempts: tuple[tuple[str, str], ...] = ()
         if reusing_directory:
-            attempts = producing_attempts((run.study, *run.other_studies))
             earlier_attempts = directory_history(
                 directory_launches(attempts, directory=directory.path),
                 directory.path,

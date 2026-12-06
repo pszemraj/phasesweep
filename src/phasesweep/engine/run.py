@@ -490,7 +490,7 @@ def _phase_counts(
         study = study_named(studies, study_name)
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
         producers = producing_attempts(studies)
-        for warning in reused_checkpoint_warnings(studies, standing):
+        for warning in reused_checkpoint_warnings(producers, standing):
             log.warning("[%s] %s", phase.name, warning)
     except (PhaseSweepError, OSError) as exc:
         log.warning("Could not count phase %r's trials for the run summary: %s", phase.name, exc)

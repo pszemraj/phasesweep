@@ -242,11 +242,12 @@ def overwritable_results(
 
 
 def reused_checkpoint_warnings(
-    studies: Sequence[Study], winning_trials: Mapping[int, str | None]
+    attempts: Mapping[str, ProducingAttempt], winning_trials: Mapping[int, str | None]
 ) -> tuple[str, ...]:
     """Name winning attempts whose trainer directory a later physical launch could have changed.
 
-    :param Sequence[Study] studies: Studies of the phase from the same ledger capture.
+    :param Mapping[str, ProducingAttempt] attempts: Producers across the phase's studies from
+        one ledger capture, from :func:`producing_attempts`.
     :param Mapping[int, str | None] winning_trials: Selected trial numbers and physical attempt IDs, including repeat members.
     :return tuple[str, ...]: One checkpoint warning per affected member, in trial order.
     """
@@ -254,7 +255,7 @@ def reused_checkpoint_warnings(
     if not numbers:
         return ()
     warnings: dict[int, str] = {}
-    for directory, launches in directory_launches(producing_attempts(studies)).items():
+    for directory, launches in directory_launches(attempts).items():
         for item in overwritable_results(launches, numbers, launching=False):
             number = numbers[item.attempt_id]
             warnings[number] = (
@@ -514,7 +515,7 @@ def _trial_dir_for_attempt(
     *,
     attempt_id: str,
     recovered: frozenset[int] = frozenset(),
-    studies: Sequence[Study] = (),
+    attempts: Mapping[str, ProducingAttempt] | None = None,
 ) -> TrialDirectory:
     """Under the experiment lock, reuse an available training directory once its last attempt is provably gone, or open a fresh one.
 
@@ -525,7 +526,8 @@ def _trial_dir_for_attempt(
     :param str attempt_id: The new attempt, which names a directory it opens itself.
     :param frozenset[int] recovered: Trial numbers whose cleanup recovery recorded, from
         :func:`phasesweep.engine.attempts._cleanup_recovered_trial_numbers`.
-    :param Sequence[Study] studies: Studies that may supply a continuation's physical opener.
+    :param Mapping[str, ProducingAttempt] | None attempts: Producers across the phase's
+        studies, which may supply a continuation's physical opener, defaults to None.
     :raises ProcessCleanupUncertainError: The directory's last attempt may still be running,
         or the recorded directory is unusable.
     :raises PhaseSweepError: The directory path could not be inspected.
@@ -571,10 +573,8 @@ def _trial_dir_for_attempt(
                 action=OperatorAction.INSPECT_LOGS,
             )
     opener = sources[-1]
-    if studies and _required_trial_dir(source).name != _own_directory_name(opener):
-        opener = list(
-            _rerun_directory_sources(trials, trial, attempts=producing_attempts(studies))
-        )[-1]
+    if attempts is not None and _required_trial_dir(source).name != _own_directory_name(opener):
+        opener = list(_rerun_directory_sources(trials, trial, attempts=attempts))[-1]
     try:
         name = _required_trial_dir(opener).name
         _, _, opener_attempt = _parse_trial_dir_name(name)
