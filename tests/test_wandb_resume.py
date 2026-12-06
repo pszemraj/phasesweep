@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -36,6 +37,7 @@ from tests.conftest import (
 )
 from tests.recovery_helpers import runner_once
 from tests.tracking_helpers import serve_wandb_runs as _serve
+from tests.tracking_helpers import wandb_objective_experiment
 from tests.tracking_helpers import wandb_run as _run
 
 _BASE_URL = "https://example.test"
@@ -530,7 +532,7 @@ def test_an_ordinary_failure_of_the_position_read_records_no_position(
     ctx = make_trial_context(tmp_path, wandb=extractor)
     provenance: dict[str, object] = {}
     assert run_extractor(ctx, extractor, provenance=provenance) == 0.5
-    locate_objective_position(ctx, extractor, provenance, 0.5)
+    assert locate_objective_position(ctx, extractor, provenance, 0.5) == str(failure)
     source = provenance["source"]
     assert isinstance(source, dict)
     assert source["evaluation"] == {"progress": {"axis": "_step", "value": None}}
@@ -541,6 +543,38 @@ def test_an_ordinary_failure_of_the_position_read_records_no_position(
     monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", unsafe)
     with pytest.raises(UnsafeProcessCleanupError):
         locate_objective_position(ctx, extractor, provenance, 0.5)
+
+
+def test_an_unlocated_objective_position_warns_in_the_phase_column_and_keeps_the_measurement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The engine reports why a position was not recorded as a phase warning, and the trial still scores.
+
+    :param Path tmp_path: Scratch directory holding the sweep.
+    :param pytest.MonkeyPatch monkeypatch: Fixture replacing the tracker reads.
+    :param pytest.LogCaptureFixture caplog: Fixture collecting the warning.
+    """
+    from phasesweep.run_report import PhaseWarning
+    from phasesweep.runtime.time import utc_now_iso
+
+    experiment, _ = wandb_objective_experiment(tmp_path, n_trials=1)
+
+    def poll(**_: object) -> dict[str, object]:
+        return {"values": {"x": 0.5}, "present_keys": [], "retrieved_at": utc_now_iso()}
+
+    def locate(**_: object) -> int:
+        raise OSError("cache not writable")
+
+    monkeypatch.setattr("phasesweep.evidence.wandb.require_wandb_sdk", lambda: None)
+    monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", poll)
+    monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", locate)
+    caplog.set_level(logging.WARNING, logger="phasesweep")
+    assert run_experiment(experiment)["p"].metric == 0.5
+    [warning] = [r.msg for r in caplog.records if "position not recorded" in r.getMessage()]
+    assert isinstance(warning, PhaseWarning)
+    assert warning.render(100, color=False) == [
+        "p  warning: trial 0: objective position not recorded: cache not writable"
+    ]
 
 
 def _fake_wandb(install_sdk: Callable[[str], None], root: Path) -> SimpleNamespace:

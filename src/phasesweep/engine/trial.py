@@ -24,7 +24,7 @@ from typing import NamedTuple, TypedDict
 import optuna
 from optuna.trial import FrozenTrial
 
-from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment, Observation
+from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment
 from phasesweep.engine.errors import LaunchEnvironmentError
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.state import (
@@ -1027,51 +1027,56 @@ def extract_trial_result(
     # only now and can never spend the budget acceptance needed. Report-only observations
     # read afterwards never mark the result as an earlier attempt's.
     earlier = bool(ctx.earlier_files)
-    locate_objective_position(
+    unlocated = locate_objective_position(
         ctx,
         experiment.metric.extractor,
         objective_provenance,
         metric_value,
         deadline=deadline,
     )
+    if unlocated is not None:
+        log.warning(
+            phase_warning(
+                experiment,
+                ctx.phase,
+                f"objective position not recorded: {unlocated}",
+                trial=ctx.trial_id,
+            )
+        )
     result.metric = metric_value
     result.objective_provenance = objective_provenance
-    result.observed = _observe(ctx, experiment.observe, deadline=deadline)
+    result.observed = _observe(experiment, ctx, deadline=deadline)
     result.earlier_attempt_result = earlier
     return result
 
 
 def _observe(
-    ctx: TrialContext, observations: list[Observation], *, deadline: float | None
+    experiment: Experiment, ctx: TrialContext, *, deadline: float | None
 ) -> dict[str, float]:
     """Read the advisory observations of an accepted trial, warning on and omitting any unreadable one.
 
+    :param Experiment experiment: Config naming the report-only observations to read.
     :param TrialContext ctx: Trial context of the accepted attempt.
-    :param list[Observation] observations: Configured report-only observations.
     :param float | None deadline: Optional absolute ``time.monotonic()`` deadline.
     :return dict[str, float]: Finite value of each observation that was read.
     """
     observed: dict[str, float] = {}
-    for observation in observations:
+    for observation in experiment.observe:
         try:
             value = run_extractor(ctx, observation.extractor, deadline=deadline)
         except ExtractorError as exc:
-            log.warning(
-                "[%s/trial_%d] observation %s not recorded: %s",
+            cause = str(exc)
+        else:
+            if math.isfinite(value):
+                observed[observation.name] = value
+                continue
+            cause = f"extractor returned non-finite value {value!r}"
+        log.warning(
+            phase_warning(
+                experiment,
                 ctx.phase,
-                ctx.trial_id,
-                observation.name,
-                exc,
+                f"observation {observation.name} not recorded: {cause}",
+                trial=ctx.trial_id,
             )
-            continue
-        if not math.isfinite(value):
-            log.warning(
-                "[%s/trial_%d] observation %s not recorded: extractor returned non-finite value %r",
-                ctx.phase,
-                ctx.trial_id,
-                observation.name,
-                value,
-            )
-            continue
-        observed[observation.name] = value
+        )
     return observed

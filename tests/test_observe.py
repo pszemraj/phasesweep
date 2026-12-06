@@ -33,6 +33,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.trial import TrialResult, record_trial_result
 from phasesweep.evidence.evaluation import GateResult
 from phasesweep.evidence.models import JsonEnvelopeExtractor, JsonExtractor, LogRegexExtractor
+from phasesweep.run_report import PhaseWarning
 from phasesweep.tracking.publication import _accepted_projection
 from tests.conftest import (
     invoke_cli,
@@ -172,6 +173,17 @@ def test_observe_failure_records_nothing_and_keeps_trial_complete(
     for name in ("absent", "unbounded"):
         assert sum(f"observation {name} not recorded" in m for m in messages) == 3
     assert sum("observation mem not recorded" in m for m in messages) == 1
+    # Each warning is a block the console draws in the phase column, led by its trial.
+    blocks = [r.msg for r in caplog.records if "observation" in r.getMessage()]
+    assert all(isinstance(block, PhaseWarning) for block in blocks)
+    heads = [
+        block.render(100, color=False)[0].partition(" not recorded")[0]
+        for block in blocks
+        if isinstance(block, PhaseWarning)
+    ]
+    observed = [(0, "absent"), (0, "unbounded"), (1, "mem"), (1, "absent"), (1, "unbounded")]
+    observed += [(2, "absent"), (2, "unbounded")]
+    assert heads == [f"p  warning: trial {trial}: observation {name}" for trial, name in observed]
 
     # The best metric wins whatever was observed, and its own values are published.
     assert winners["p"].trial_number == 0

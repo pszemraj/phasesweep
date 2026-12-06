@@ -1110,11 +1110,12 @@ def locate_objective_position(
     value: float,
     *,
     deadline: float | None = None,
-) -> None:
+) -> str | None:
     """Add an accepted W&B objective's evaluation position, left unset when history gives none.
 
     A read that fails to start or to decode its response leaves the position unset like one
-    that finds no row, so it never voids the accepted measurement.
+    that finds no row, so it never voids the accepted measurement. The caller owns the experiment
+    and reports why the position is unknown.
 
     :param TrialContext ctx: Accepted attempt.
     :param ObjectiveExtractor cfg: Objective extractor.
@@ -1122,9 +1123,11 @@ def locate_objective_position(
     :param float value: Objective accepted from the scoring run's summary.
     :param float | None deadline: Remaining absolute monotonic execution deadline.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
+    :return str | None: Why the position was left unset, or ``None`` when the read succeeded or
+        the objective is not a W&B one.
     """
     if not isinstance(cfg, WandbExtractor):
-        return
+        return None
     progress = json_path(provenance, "source", "evaluation", "progress")
     accepted = ctx.wandb_capture
     assert isinstance(accepted, tuple) and isinstance(progress, dict)
@@ -1144,10 +1147,9 @@ def locate_objective_position(
             deadline=deadline,
         )
     except (OSError, ValueError) as exc:
-        log.warning(
-            "[%s/trial_%d] objective position not recorded: %s", ctx.phase, ctx.trial_id, exc
-        )
         progress["value"] = None
+        return str(exc)
+    return None
 
 
 def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[RunBinding]:

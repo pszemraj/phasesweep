@@ -18,7 +18,7 @@ import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Constraint, Experiment, Metric, Observation, Phase
+from phasesweep.config.models import Constraint, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
 from phasesweep.engine import preview as preview_ops
 from phasesweep.engine import reread as reread_ops
@@ -766,7 +766,7 @@ def test_reread_keeps_rows_committed_before_its_deadline(
     reads: list[int] = []
 
     def observe(
-        ctx: TrialContext, observations: list[Observation], *, deadline: float | None
+        experiment: Experiment, ctx: TrialContext, *, deadline: float | None
     ) -> dict[str, float]:
         reads.append(ctx.trial_id)
         if len(reads) == 2 and deadline is not None:
