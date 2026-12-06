@@ -29,6 +29,7 @@ from phasesweep.runtime.terminal import (
     pack,
     paint,
     paint_word,
+    path_lines,
     plural,
     wrap,
 )
@@ -101,7 +102,7 @@ def _sampler_text(phase: Phase) -> str:
 
 
 def _fact_lines(facts: Sequence[Fact], width: int, *, color: bool) -> list[str]:
-    """Draw labelled facts, the label column sized from the labels, a path whole on a line.
+    """Draw labelled facts, the label column sized from the labels, a path never split.
 
     :param Sequence[Fact] facts: The facts; an empty label continues the fact above it.
     :param int width: Columns available to each line.
@@ -115,13 +116,12 @@ def _fact_lines(facts: Sequence[Fact], width: int, *, color: bool) -> list[str]:
     for fact in facts:
         label = paint(fact.label, "label", color=color) + " " * (label_width - len(fact.label))
         lead = INDENT + label + GAP
-        if not fact.is_path:
-            lines.extend(hang(lead, wrap(fact.text, room), visible=column))
-        elif len(fact.text) <= room:
-            lines.append(lead + paint(fact.text, "path", color=color))
+        if fact.is_path:
+            lines.extend(
+                path_lines(lead, fact.text, width, visible=column, under=INDENT, color=color)
+            )
         else:
-            lines.extend([lead.rstrip()] if fact.label else [])
-            lines.append(" " * column + paint(fact.text, "path", color=color))
+            lines.extend(hang(lead, wrap(fact.text, room), visible=column))
     return lines
 
 

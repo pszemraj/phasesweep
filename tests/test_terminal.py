@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from phasesweep.runtime.terminal import directory_lines, display_path, terminal_width
+from phasesweep.runtime.terminal import display_path, path_lines, terminal_width
 
 
 @pytest.fixture(autouse=True)
@@ -62,35 +62,19 @@ def test_a_refusal_without_a_label_keeps_its_own_line_breaks() -> None:
     ]
 
 
-def test_directory_lines_name_a_shared_parent_once_and_fit_or_keep_whole() -> None:
-    """Directory lines fit the width, share a parent when possible, and dim only their text."""
-    parent = "/data/sweeps/phasesweep_starter/runs/phasesweep_starter/depth"
-    members = [f"{parent}/trial_0000{number}__attempt_{'f' * 40}" for number in (4, 5)]
+def test_path_lines_keep_a_path_whole_after_its_lead_or_alone_on_the_next_line() -> None:
+    """A path stays on the lead's line when it fits and runs past the width on its own otherwise."""
+    long = "/data/sweeps/phasesweep_starter/runs/phasesweep_starter/run.log"
 
-    assert directory_lines(members, width=80, color=False) == [
-        f"{parent}/",
-        f"  {members[0].rsplit('/', 1)[1]}",
-        f"  {members[1].rsplit('/', 1)[1]}",
+    assert path_lines("log  ", "/a/run.log", 20, visible=5, under="", color=False) == [
+        "log  /a/run.log"
     ]
-    assert directory_lines(members, width=40, color=False)[:2] == [
-        "/data/sweeps/phasesweep_starter/runs/",
-        "phasesweep_starter/depth/",
+    assert path_lines("log  ", long, 40, visible=5, under="", color=False) == ["log", long]
+    assert path_lines("  ", long, 40, visible=2, under="  ", color=False) == [f"  {long}"]
+    assert path_lines("  \x1b[1mlog\x1b[0m  ", long, 40, visible=7, under="  ", color=True) == [
+        "  \x1b[1mlog\x1b[0m",
+        f"  \x1b[2m{long}\x1b[0m",
     ]
-    assert directory_lines(members[:1], width=None, color=False) == members[:1]
-    assert directory_lines(members, width=None, color=False)[0] == f"{parent}/"
-    assert directory_lines([], width=80, color=False) == []
-
-    assert directory_lines(["/a/trial_1", "/a/trial_2"], width=40, color=True) == [
-        "\x1b[2m/a/\x1b[0m",
-        "  \x1b[2mtrial_1\x1b[0m",
-        "  \x1b[2mtrial_2\x1b[0m",
-    ]
-    assert directory_lines(["a/trial_1", "b/trial_2"], width=40, color=False) == [
-        "a/trial_1",
-        "b/trial_2",
-    ]
-    assert directory_lines(["/a/trial_1"], width=40, color=False) == ["/a/trial_1"]
-    assert directory_lines(["trial_1", "trial_2"], width=40, color=False) == ["trial_1", "trial_2"]
 
 
 def test_display_path_prefers_the_working_directory_then_home_then_absolute(

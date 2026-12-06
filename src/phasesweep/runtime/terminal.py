@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Literal, TextIO
 
 #: Name of the logger whose records are a run's report: the lines a person reads on the console.
@@ -294,51 +294,26 @@ def pack(
     return lines
 
 
-def break_path(text: str, width: int, *, indent: str = "") -> list[str]:
-    """Break a path or URL after a ``/`` so every component stays whole and readable.
+def path_lines(
+    lead: str, path: str, width: int, *, visible: int, under: str, color: bool
+) -> list[str]:
+    """Draw a path whole, never split: after ``lead`` when it fits, else alone on the next line.
 
-    :param str text: The path, absolute or relative.
-    :param int width: Maximum visible width of each line, indent included.
-    :param str indent: Prefix of every line.
-    :return list[str]: The lines, each but the last ending in ``/``.
+    A path that does not fit even alone runs past ``width``, so a person can copy it from the
+    terminal even where it soft-wraps.
+
+    :param str lead: Text before the path, possibly styled; a blank lead is not drawn on its own.
+    :param str path: The path, a journal location or a URI.
+    :param int width: Columns available to each line.
+    :param int visible: Columns ``lead`` takes on screen.
+    :param str under: Prefix of the path when it goes on a line of its own.
+    :param bool color: Whether to style the path.
+    :return list[str]: One line, or the lead and then the path.
     """
-    parts = text.split("/")
-    if text.startswith("/") and len(parts) > 1:
-        parts = ["/" + parts[1], *parts[2:]]
-    return pack(parts, width, indent=indent, separator="/")
-
-
-def directory_lines(directories: Sequence[str], *, width: int | None, color: bool) -> list[str]:
-    """Lay out directory paths dim, each on a line of its own, with a shared parent named once.
-
-    :param Sequence[str] directories: Display paths, as :func:`display_path` spells them.
-    :param int | None width: Columns each line must fit, or ``None`` to keep each path whole.
-    :param bool color: Whether to style the paths.
-    :return list[str]: The lines, without any indent in front of the first column.
-    """
-
-    def drawn(text: str, *, indent: str = "") -> list[str]:
-        """Break text to fit when a width is given and style it.
-
-        :param str text: Path to draw.
-        :param str indent: Prefix for each line.
-        :return list[str]: Indented and styled lines.
-        """
-        fitted = [text] if width is None else break_path(text, max(width - len(indent), 1))
-        return [indent + paint(line, "path", color=color) for line in fitted]
-
-    parents = {PurePosixPath(directory).parent for directory in directories}
-    if len(directories) < 2 or len(parents) != 1 or parents == {PurePosixPath(".")}:
-        return [line for directory in directories for line in drawn(directory)]
-    shared = parents.pop().as_posix().rstrip("/") + "/"
-    return [
-        *drawn(shared),
-        *(
-            line
-            for directory in directories
-            for line in drawn(PurePosixPath(directory).name, indent=INDENT)
-        ),
-    ]
+    shown = paint(path, "path", color=color)
+    if visible + len(path) <= width:
+        return [lead + shown]
+    return [*([lead.rstrip()] if lead.strip() else []), under + shown]
 
 
 class ReportBlock(ABC):

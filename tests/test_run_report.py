@@ -483,6 +483,33 @@ def test_the_summary_without_advisories_has_no_notes_and_no_ways_out_line(
     assert lines[-1] == "Next: phasesweep status c.yaml --trials"
 
 
+def test_the_summary_prints_a_winner_directory_and_the_written_root_whole(
+    experiment: Experiment,
+) -> None:
+    """A path wider than the terminal runs past it on a line of its own instead of breaking."""
+    trial_dir = (
+        "/srv/sweeps/phasesweep_starter/runs/phasesweep_starter/depth/trial_00004__" + "f" * 32
+    )
+    root = "/srv/sweeps/phasesweep_starter/runs/phasesweep_starter"
+    winner = Winner(trial_number=4, params={}, effective_overrides={}, metric=0.3)
+    lines = summary(
+        experiment,
+        elapsed=3.0,
+        counts={"depth": PhaseCounts(complete=4, winner_dirs=(Path(trial_dir),))},
+        winners={"depth": winner},
+        from_phase=None,
+        written_root=root,
+        written=["generations/summary.yaml"],
+        next_command="phasesweep status c.yaml --trials",
+        show_winners_command="phasesweep show-winners c.yaml",
+        width=60,
+        color=False,
+    )
+    assert any(line.strip() == trial_dir for line in lines)
+    assert "Written under" in lines
+    assert f"  {root}" in lines
+
+
 def _run_config(tmp_path: Path, name: str) -> Path:
     """Write a one-phase, two-trial config whose trials succeed, with its own workdir."""
     experiment = make_experiment(
@@ -670,8 +697,8 @@ def test_banner_shows_the_journal_as_a_path_and_in_memory_storage_as_words() -> 
         assert not any("journal:" in line for line in shown)
 
 
-def test_banner_breaks_a_long_path_at_slashes_and_never_shows_the_environment() -> None:
-    """A path wider than the terminal breaks after a slash; env values and passthrough stay out."""
+def test_banner_keeps_a_long_path_whole_and_never_shows_the_environment() -> None:
+    """A path wider than the terminal goes whole under its label; env values and passthrough stay out."""
     experiment = grid_experiment().model_copy(
         update={
             "env": {"API_TOKEN": "hunter2"},
@@ -687,11 +714,10 @@ def test_banner_breaks_a_long_path_at_slashes_and_never_shows_the_environment() 
         width=50,
         color=False,
     )
-    assert block[-5:] == [
+    assert block[-4:] == [
         "  workdir   runs/phasesweep_starter",
-        "  log       /home/someone/projects/",
-        "            a-long-project-name/runs/",
-        "            phasesweep_starter/run.log",
+        "  log",
+        "  /home/someone/projects/a-long-project-name/runs/phasesweep_starter/run.log",
         "",
     ]
     shown = "".join(block)
@@ -750,10 +776,10 @@ def test_the_stop_hint_repeats_the_command_quoted_with_its_settings(
 
 
 @pytest.mark.integration
-def test_a_repeats_run_summary_lists_each_winning_member_under_one_parent(
+def test_a_repeats_run_summary_lists_each_winning_member_by_its_whole_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A real repeats phase names every member of its winning group, in trial order, under one parent."""
+    """A real repeats phase names every member of its winning group, in trial order, by its whole path."""
     monkeypatch.setenv("COLUMNS", "500")
     experiment = make_experiment(
         persistent=tmp_path,
@@ -781,12 +807,11 @@ def test_a_repeats_run_summary_lists_each_winning_member_under_one_parent(
     assert len(members) == 2
     written = next(i for i, line in enumerate(lines) if line.startswith("Written under"))
     summary_lines = lines[lines.index("  p  4 complete") : written - 1]
-    names = [line for line in summary_lines if re.match(r"\s+trial_\d{5}__", line)]
-    assert [int(name.strip().split("__")[0].removeprefix("trial_")) for name in names] == members
-    assert all(re.fullmatch(r"\s+trial_\d{5}__\w{32}", n) for n in names)
-    parent = str(_phase_dir(experiment, "p")) + "/"
-    assert summary_lines.count(f"     {parent}") == 1
-    assert not any(parent + "trial_" in line for line in summary_lines)
+    parent = re.escape(str(_phase_dir(experiment, "p")))
+    shown = [
+        re.fullmatch(rf"\s+{parent}/trial_(\d{{5}})__\w{{32}}", line) for line in summary_lines
+    ]
+    assert [int(match[1]) for match in shown if match] == members
 
 
 def test_a_live_run_opens_with_the_banner_and_closes_with_summary_then_log(

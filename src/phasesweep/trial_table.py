@@ -38,6 +38,7 @@ from phasesweep.runtime.terminal import (
     objective_text,
     paint,
     param_text,
+    path_lines,
     plural,
     wrap,
 )
@@ -241,12 +242,16 @@ def _winner_dir_lines(rows: Sequence[JsonObject], *, width: int, color: bool) ->
         if row["winner"] != "*" or not isinstance(directory, str):
             continue
         label = f"{INDENT}winner trial {row['trial']} directory:"
-        shown = display_path(Path(directory))
-        drawn = paint(shown, "path", color=color)
-        if len(label) + 1 + len(shown) <= width:
-            lines.append(f"{label} {drawn}")
-        else:
-            lines.extend([label, f"{INDENT}{INDENT}{drawn}"])
+        lines.extend(
+            path_lines(
+                f"{label} ",
+                display_path(Path(directory)),
+                width,
+                visible=len(label) + 1,
+                under=INDENT * 2,
+                color=color,
+            )
+        )
     return lines
 
 

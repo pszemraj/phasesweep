@@ -256,7 +256,7 @@ def test_a_run_with_nothing_to_run_still_names_the_command_that_reads_the_result
     assert "nothing to run" in lines[closing]
     after = lines[closing + 1 :]
     assert after[after.index("") + 1] == next_line
-    assert after[after.index("") + 2].startswith("log: ")
+    assert after[after.index("") + 2].startswith("log:")
 
 
 @pytest.mark.integration

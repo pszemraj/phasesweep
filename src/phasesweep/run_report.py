@@ -24,8 +24,6 @@ from phasesweep.runtime.terminal import (
     REPORT_LOGGER,
     ReportBlock,
     Style,
-    break_path,
-    directory_lines,
     display_path,
     fit_lines,
     hang,
@@ -34,6 +32,7 @@ from phasesweep.runtime.terminal import (
     paint,
     paint_word,
     param_facts,
+    path_lines,
     plural,
     significant,
     wrap,
@@ -304,23 +303,21 @@ def _labelled(
 
     :param str label: The label text.
     :param str | list[str] value: Text to fit, or lines already drawn.
-    :param bool is_path: Whether the text is a path, dim and broken only at slashes.
+    :param bool is_path: Whether the text is a path, dim and never split: on its own line under
+        the label when it does not fit after it.
     :param str indent: Prefix before the label.
     :param int column: Columns the indent and padded label take.
     :param int width: Columns available to each line.
     :param bool color: Whether to style the label and a path.
     :return list[str]: The lines, the label on the first only.
     """
-    lines = value
-    room = max(width - column, MIN_TEXT_WIDTH)
-    if isinstance(value, str) and len(value) > room:
-        lines = break_path(value, room) if is_path else wrap(value, room)
-    elif isinstance(value, str):
-        lines = [value]
-    if is_path:
-        lines = [paint(line, "path", color=color) for line in lines]
     lead = indent + paint(label, "label", color=color) + " " * (column - len(indent) - len(label))
-    return hang(lead, lines, visible=column)
+    if isinstance(value, list):
+        return hang(lead, value, visible=column)
+    if is_path:
+        return path_lines(lead, value, width, visible=column, under=indent, color=color)
+    room = max(width - column, MIN_TEXT_WIDTH)
+    return hang(lead, wrap(value, room) if len(value) > room else [value], visible=column)
 
 
 def _trackers(experiment: Experiment) -> str:
@@ -491,12 +488,12 @@ def interrupted_clause(reruns: InterruptedReruns) -> str | None:
 
 
 def log_path_lines(path: str, width: int, *, color: bool) -> list[str]:
-    """Draw the run log's path, breaking it at slashes to fit the terminal.
+    """Draw the run log's path whole, on its own line under ``log:`` when it does not fit after it.
 
     :param str path: Absolute path to the run log.
     :param int width: Columns available to each line.
     :param bool color: Whether to style the label and path.
-    :return list[str]: Label and path, with later lines indented under the path.
+    :return list[str]: The label and the path.
     """
     return _labelled(
         "log:", path, is_path=True, indent="", column=len("log: "), width=width, color=color
@@ -614,18 +611,15 @@ def summary(
         if counted is not None:
             if (interrupted := interrupted_clause(counted.reruns)) is not None:
                 lines.extend(note(INTERRUPTED_LABEL, interrupted, "label"))
-            directories = [display_path(path) for path in counted.winner_dirs]
-            directory_notes = directory_lines(directories, width=width - len(pad), color=color)
-            lines.extend(pad + line for line in directory_notes)
+            lines.extend(
+                pad + paint(display_path(path), "path", color=color) for path in counted.winner_dirs
+            )
     if written:
-        written_heading = f"Written under {written_root}"
-        drawn = (
-            [written_heading]
-            if len(written_heading) <= width
-            else ["Written under", *break_path(written_root, width, indent=INDENT)]
+        heading = paint("Written under", "label", color=color) + " "
+        root = path_lines(
+            heading, written_root, width, visible=len("Written under "), under=INDENT, color=color
         )
-        drawn[0] = paint_word(drawn[0], "Written under", "label", color=color)
-        lines.extend(["", *drawn, *(INDENT + paint(path, "path", color=color) for path in written)])
+        lines.extend(["", *root, *(INDENT + paint(path, "path", color=color) for path in written)])
     lines.extend(["", next_line])
     if any(winner.advisory_facts for winner in winners.values()):
         lines.append(f"{paint('Ways out:', 'label', color=color)} {show_winners_command}")
