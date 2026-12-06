@@ -11,10 +11,10 @@ import pytest
 
 from phasesweep.config.models import Metric
 from phasesweep.config.search import FloatParam
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_status
 from phasesweep.engine.run import run_experiment
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.mcp.redaction import (
     status_payload,

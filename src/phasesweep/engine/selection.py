@@ -11,7 +11,6 @@ import typing
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
 
 import optuna
 
@@ -20,7 +19,12 @@ from phasesweep.config.search import CategoricalParam, SearchParam
 from phasesweep.engine.artifacts import _warn_environment_drift
 from phasesweep.engine.bounds import trial_bound_violations
 from phasesweep.engine.confound import _assess_population, _describe_flagged
-from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.engine.errors import (
+    PhaseAbortRefusedError,
+    PhaseTrialsFailedError,
+    PhaseTrialsInfeasibleError,
+    TrialEvidenceMissingError,
+)
 from phasesweep.engine.evidence import (
     _selection_candidate_identity,
     _trial_objective_provenance,
@@ -86,7 +90,6 @@ from phasesweep.errors import (
     REJUDGE_BOUNDS_STEP,
     STORAGE_NULL_KEEPS_NOTHING,
     OperatorAction,
-    PhaseSweepError,
     ProcessCleanupUncertainError,
     as_sentence,
     unreadable_objective_step,
@@ -131,36 +134,6 @@ def _no_feasible_remedy(
         else _failure_advice(trials, phase.name, _raised_target_step(phase, trials))
     )
     return f"{evidence} {advice}"
-
-
-class NoFeasibleTrialError(PhaseSweepError):
-    """Raised when no trial in a completed phase satisfies all constraints."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
-
-
-class PhaseTrialsFailedError(NoFeasibleTrialError):
-    """A counted trial failed, so the phase holds no winner."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
-
-
-class PhaseTrialsInfeasibleError(NoFeasibleTrialError):
-    """Only infeasible trials kept the phase from a winner."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
-
-
-class ReplayWithoutFeasibleTrialError(NoFeasibleTrialError):
-    """The run launched no trial and the recorded trials it replayed hold no feasible one."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
-
-
-class PhaseAbortRefusedError(PhaseSweepError):
-    """Raised when a phase's recorded abort or failure streak stops a run before any trial."""
-
-    default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
 
 
 def _phase_refusal(

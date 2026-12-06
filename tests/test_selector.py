@@ -10,7 +10,8 @@ from phasesweep.config.search import (
     Repeats,
     Sampler,
 )
-from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
+from phasesweep.engine.errors import NoFeasibleTrialError
+from phasesweep.engine.selection import select_winner
 from phasesweep.engine.state import RERUN_OF_ATTR
 from phasesweep.evidence.models import JsonExtractor
 from tests.conftest import (

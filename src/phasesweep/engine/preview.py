@@ -28,6 +28,8 @@ from phasesweep.engine.artifact_roots import (
 )
 from phasesweep.engine.cleanup import project_stale_trials
 from phasesweep.engine.errors import (
+    PhaseAbortRefusedError,
+    ReplayWithoutFeasibleTrialError,
     StudyStorageUnavailableError,
     TrialEvidenceMissingError,
     TrialTargetRefusedError,
@@ -62,7 +64,6 @@ from phasesweep.engine.phase import (
     _winner_completion,
 )
 from phasesweep.engine.reread import AdoptionPlan, plan_adoption
-from phasesweep.engine.selection import PhaseAbortRefusedError, ReplayWithoutFeasibleTrialError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     Winner,

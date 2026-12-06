@@ -19,6 +19,8 @@ from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
+    PhaseAbortRefusedError,
     PhaseTimeoutError,
     StudyFingerprintMismatchError,
     TrialEvidenceMissingError,
@@ -32,7 +34,6 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import _attempt_dir, _trial_dir_for
 from phasesweep.engine.preview import _placeholder_winner, validate_trial_targets
-from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,

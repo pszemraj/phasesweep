@@ -14,9 +14,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from phasesweep.config.io import load_experiment
     from phasesweep.config.models import Experiment
+    from phasesweep.engine.errors import NoFeasibleTrialError
     from phasesweep.engine.read import experiment_status
     from phasesweep.engine.run import run_experiment
-    from phasesweep.engine.selection import NoFeasibleTrialError
     from phasesweep.engine.state import Winner
     from phasesweep.errors import ProcessCleanupUncertainError, UnsafeProcessCleanupError
     from phasesweep.reporting import report_objective
@@ -37,7 +37,7 @@ __all__ = [
 #: The module that defines each public name loaded on first use.
 _DEFINED_IN = {
     "Experiment": "phasesweep.config.models",
-    "NoFeasibleTrialError": "phasesweep.engine.selection",
+    "NoFeasibleTrialError": "phasesweep.engine.errors",
     "ProcessCleanupUncertainError": "phasesweep.errors",
     "UnsafeProcessCleanupError": "phasesweep.errors",
     "Winner": "phasesweep.engine.state",

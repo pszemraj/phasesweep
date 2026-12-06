@@ -13,12 +13,15 @@ from optuna.samplers._tpe.sampler import _split_trials
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Phase
 from phasesweep.config.search import Sampler
-from phasesweep.engine.errors import ResumeBoundsChangedError
+from phasesweep.engine.errors import (
+    PhaseAbortRefusedError,
+    PhaseTrialsInfeasibleError,
+    ResumeBoundsChangedError,
+)
 from phasesweep.engine.optuna import _suggest_all
 from phasesweep.engine.paths import _experiment_dir, _generations_dir
 from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.reread import mirror_study
-from phasesweep.engine.selection import PhaseAbortRefusedError, PhaseTrialsInfeasibleError
 from phasesweep.evidence.models import LogRegexExtractor
 from tests.conftest import (
     addressed_phase_study,

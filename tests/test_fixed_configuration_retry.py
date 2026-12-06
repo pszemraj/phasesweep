@@ -16,12 +16,12 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.errors import TrialTargetRefusedError
-from phasesweep.engine.preview import validate_trial_targets
-from phasesweep.engine.selection import (
+from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
+    TrialTargetRefusedError,
 )
+from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.state import RERUN_OF_ATTR, TRIAL_DIR_ATTR
 from phasesweep.errors import REJUDGE_BOUNDS_STEP
 from phasesweep.evidence.models import LogRegexExtractor

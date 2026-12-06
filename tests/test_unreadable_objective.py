@@ -10,7 +10,7 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
-from phasesweep.engine.selection import NoFeasibleTrialError
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.evidence.evaluation import ExtractorError, run_extractor
 from phasesweep.evidence.models import JsonEnvelopeExtractor, JsonExtractor
 from tests.conftest import (

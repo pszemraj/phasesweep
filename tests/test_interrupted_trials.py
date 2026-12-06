@@ -33,6 +33,8 @@ from phasesweep.engine.attempts import (
 )
 from phasesweep.engine.errors import (
     TRACKER_UNREADABLE_STEP,
+    NoFeasibleTrialError,
+    PhaseAbortRefusedError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
     TrackingTargetUnavailableError,
@@ -48,7 +50,6 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.run import TerminalReport
-from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     DURATION_ATTR,

@@ -15,11 +15,11 @@ import phasesweep.engine.phase as phase_ops
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
-from phasesweep.engine.errors import TrialTargetRefusedError
-from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
-from phasesweep.engine.selection import (
+from phasesweep.engine.errors import (
     NoFeasibleTrialError,
+    TrialTargetRefusedError,
 )
+from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
 from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR
 from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.errors import REJUDGE_BOUNDS_STEP

@@ -12,7 +12,11 @@ import phasesweep.cli as cli_module
 import phasesweep.engine.read as read_module
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.engine.errors import StudyFingerprintMismatchError, StudyStorageUnavailableError
+from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
+    StudyFingerprintMismatchError,
+    StudyStorageUnavailableError,
+)
 from phasesweep.engine.ledger import ValidatedLedger
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
@@ -24,7 +28,6 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.read import experiment_status, read_result
 from phasesweep.engine.run import TerminalReport
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import PHASE_DECISION_ATTR, PHASE_RECOVERY_ATTR, Winner
 from phasesweep.runtime.files import file_sha256
 from tests.conftest import (

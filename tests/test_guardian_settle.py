@@ -28,8 +28,8 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Phase
 from phasesweep.config.search import CategoricalParam, Sampler
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _run_log_path
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial_attempt_dir
 from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime import process, reaper, supervisor

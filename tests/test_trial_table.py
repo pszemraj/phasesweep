@@ -9,8 +9,8 @@ import pytest
 
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
+from phasesweep.engine.errors import PhaseAbortRefusedError
 from phasesweep.engine.read import RepeatGroupView, TrialTable, TrialTables
-from phasesweep.engine.selection import PhaseAbortRefusedError
 from phasesweep.engine.status_refusals import PhaseRefusal
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, JsonValue

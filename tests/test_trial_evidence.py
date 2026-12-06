@@ -15,7 +15,7 @@ import yaml
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
-from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.engine.errors import NoFeasibleTrialError, TrialEvidenceMissingError
 from phasesweep.engine.fingerprints import phase_study_name
 from phasesweep.engine.ledger import _resolve_storage, validate_ledger
 from phasesweep.engine.paths import (
@@ -27,7 +27,6 @@ from phasesweep.engine.paths import (
     _trial_dir_for,
 )
 from phasesweep.engine.read import inspect_status, read_result, read_status, read_trial_tables
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     DURATION_ATTR,
     OBJECTIVE_PROVENANCE_ATTR,

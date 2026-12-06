@@ -19,9 +19,10 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Observation, Phase
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.evidence import _verify_winner_evidence
 from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trial_dir_for
-from phasesweep.engine.selection import NoFeasibleTrialError, _ranked_revision_sources
+from phasesweep.engine.selection import _ranked_revision_sources
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     EARLIER_ATTEMPT_RESULT_ATTR,

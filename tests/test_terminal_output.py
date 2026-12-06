@@ -16,8 +16,8 @@ import pytest
 from phasesweep import load_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.config.search import CategoricalParam, Sampler
+from phasesweep.engine.errors import PhaseTrialsFailedError
 from phasesweep.engine.publication import _resolve_publication_pointer
-from phasesweep.engine.selection import PhaseTrialsFailedError
 from tests.conftest import (
     console_script,
     invoke_cli_boundary,

@@ -429,8 +429,8 @@ def test_blocked_tracking_worker_is_cleaned(tmp_path, monkeypatch):
 @pytest.mark.parametrize("outage", ["none", "before_upload", "lost_ack"])
 def test_failed_trainer_http_summary_delivery_and_sync(local_server, tmp_path, monkeypatch, outage):
     """A real failed trainer leaves no score and a retryable failed summary projection."""
+    from phasesweep.engine.errors import NoFeasibleTrialError
     from phasesweep.engine.paths import _attempts_dir
-    from phasesweep.engine.selection import NoFeasibleTrialError
     from phasesweep.tracking import publication
     from phasesweep.tracking.session import read_record, tracking_root
 
@@ -705,8 +705,8 @@ def test_managed_failed_trial_overrides_the_trainer_run_status(
     """A failed managed trial closes its bound run as FAILED, including a trainer's FINISHED run."""
     import csv
 
+    from phasesweep.engine.errors import NoFeasibleTrialError
     from phasesweep.engine.paths import _experiment_dir
-    from phasesweep.engine.selection import NoFeasibleTrialError
     from phasesweep.engine.state import FAILURE_REASON_ATTR
     from phasesweep.tracking.session import BINDING_FILE, attempt_tracking_records, read_binding
     from tests.conftest import invoke_cli, phase_trials, write_experiment_config
@@ -754,7 +754,7 @@ def test_managed_failed_trial_overrides_the_trainer_run_status(
 
 def test_corrected_key_reads_the_managed_run_after_failed_delivery(local_server, tmp_path):
     """A corrected key reads the original successful trainer, and its publication finishes the run PhaseSweep had failed."""
-    from phasesweep.engine.selection import NoFeasibleTrialError
+    from phasesweep.engine.errors import NoFeasibleTrialError
     from phasesweep.evidence.models import MlflowExtractor
     from phasesweep.tracking.session import BINDING_FILE, attempt_tracking_records, read_binding
 

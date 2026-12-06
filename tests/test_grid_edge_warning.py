@@ -19,12 +19,12 @@ from phasesweep.config.search import (
     Sampler,
     SearchParam,
 )
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _generation_winner_path, _last_successful_generation_path
 from phasesweep.engine.read import read_result
 from phasesweep.engine.repeats import ranked_group, repeat_axis
 from phasesweep.engine.selection import (
-    NoFeasibleTrialError,
     _cost_advisory,
     _rank_groups,
     select_winner,

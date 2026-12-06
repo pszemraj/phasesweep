@@ -11,10 +11,13 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
-from phasesweep.engine.errors import TrialTargetRefusedError
+from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
+    PhaseAbortRefusedError,
+    TrialTargetRefusedError,
+)
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _last_successful_generation_path
-from phasesweep.engine.selection import NoFeasibleTrialError, PhaseAbortRefusedError
 from phasesweep.engine.state import (
     PHASE_RECOVERY_ATTR,
     TRIAL_OUTCOME_ATTR,

@@ -12,12 +12,11 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
-from phasesweep.engine.errors import WinnerIntegrityError
+from phasesweep.engine.errors import NoFeasibleTrialError, WinnerIntegrityError
 from phasesweep.engine.paths import _last_successful_generation_path
 from phasesweep.engine.publication import usable_publication
 from phasesweep.engine.read import read_status
 from phasesweep.engine.resume import _load_winner
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import PHASE_DECISION_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
 from phasesweep.evidence.evaluation import TrialContext

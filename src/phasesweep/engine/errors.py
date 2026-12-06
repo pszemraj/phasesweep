@@ -88,6 +88,36 @@ class TrialEvidenceMissingError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_TREE
 
 
+class NoFeasibleTrialError(PhaseSweepError):
+    """Raised when no trial in a completed phase satisfies all constraints."""
+
+    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
+
+
+class PhaseTrialsFailedError(NoFeasibleTrialError):
+    """A counted trial failed, so the phase holds no winner."""
+
+    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
+
+
+class PhaseTrialsInfeasibleError(NoFeasibleTrialError):
+    """Only infeasible trials kept the phase from a winner."""
+
+    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
+
+
+class ReplayWithoutFeasibleTrialError(NoFeasibleTrialError):
+    """The run launched no trial and the recorded trials it replayed hold no feasible one."""
+
+    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
+
+
+class PhaseAbortRefusedError(PhaseSweepError):
+    """Raised when a phase's recorded abort or failure streak stops a run before any trial."""
+
+    default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
+
+
 class StudyStorageUnavailableError(PhaseSweepError):
     """Persistent study state could not be read or written."""
 

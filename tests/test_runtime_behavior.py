@@ -21,7 +21,12 @@ from phasesweep.config.search import (
     Sampler,
 )
 from phasesweep.engine import phase as phase_module
-from phasesweep.engine.errors import StudyStorageUnavailableError
+from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
+    PhaseAbortRefusedError,
+    PhaseTrialsFailedError,
+    StudyStorageUnavailableError,
+)
 from phasesweep.engine.ledger import (
     _resolve_storage,
 )
@@ -38,11 +43,6 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.read import read_result, read_status
 from phasesweep.engine.run import TerminalReport
-from phasesweep.engine.selection import (
-    NoFeasibleTrialError,
-    PhaseAbortRefusedError,
-    PhaseTrialsFailedError,
-)
 from phasesweep.engine.state import (
     CLEANUP_CONFIRMED_ATTR,
     CLEANUP_RECOVERED_TRIALS_ATTR,

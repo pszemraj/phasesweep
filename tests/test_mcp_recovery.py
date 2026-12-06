@@ -26,6 +26,7 @@ from phasesweep.engine.attempts import (
     _register_tracking_operation,
     _tracking_cleanup_receipts,
 )
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _attempt_dir,
@@ -35,7 +36,6 @@ from phasesweep.engine.paths import (
     _trials_csv_path,
 )
 from phasesweep.engine.run import run_experiment
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     CLEANUP_RECOVERED_TRIALS_ATTR,
 )

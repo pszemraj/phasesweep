@@ -14,21 +14,19 @@ from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     ExperimentLockBusyError,
     LaunchEnvironmentError,
+    PhaseAbortRefusedError,
     PhaseTimeoutError,
+    PhaseTrialsFailedError,
+    PhaseTrialsInfeasibleError,
     PublicationAccessError,
     PublicationIntegrityError,
     PublishedStudyMissingError,
+    ReplayWithoutFeasibleTrialError,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
     TrackingTargetUnavailableError,
     TrialTargetRefusedError,
-)
-from phasesweep.engine.selection import (
-    PhaseAbortRefusedError,
-    PhaseTrialsFailedError,
-    PhaseTrialsInfeasibleError,
-    ReplayWithoutFeasibleTrialError,
 )
 from phasesweep.errors import (
     OPERATOR_STEPS,

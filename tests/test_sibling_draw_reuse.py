@@ -17,16 +17,14 @@ from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sam
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
+    PhaseAbortRefusedError,
     PhaseTimeoutError,
+    PhaseTrialsFailedError,
     TrialTargetRefusedError,
     phase_timeout,
 )
 from phasesweep.engine.paths import _generation_config_snapshot_path
 from phasesweep.engine.read import read_status
-from phasesweep.engine.selection import (
-    PhaseAbortRefusedError,
-    PhaseTrialsFailedError,
-)
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,

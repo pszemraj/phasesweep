@@ -24,6 +24,7 @@ from phasesweep.engine import preview as preview_ops
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine import trial as trial_ops
 from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
     PhaseTimeoutError,
     StudyFingerprintMismatchError,
     TrialEvidenceMissingError,
@@ -34,7 +35,6 @@ from phasesweep.engine.optuna import _PositionCmaEsSampler
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.read import inspect_status, read_trial_tables
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     FAILURE_REASON_ATTR,

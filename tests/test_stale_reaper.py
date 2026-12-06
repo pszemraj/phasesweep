@@ -29,6 +29,7 @@ from phasesweep.engine.cleanup import _recover_study_trials
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     ArtifactRootConflictError,
+    PhaseAbortRefusedError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
 )
@@ -36,7 +37,6 @@ from phasesweep.engine.fingerprints import _stamp_identity
 from phasesweep.engine.guards import _preflight_existing_studies
 from phasesweep.engine.paths import _attempts_dir, _experiment_dir
 from phasesweep.engine.run import run_experiment
-from phasesweep.engine.selection import PhaseAbortRefusedError
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     CLEANUP_CONFIRMED_ATTR,

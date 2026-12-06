@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.engine.selection import NoFeasibleTrialError
+from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.runtime import shutdown as runtime_shutdown
 from phasesweep.runtime.process import ATTEMPT_LIFECYCLE_FILE, fd_ready, run_supervised
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE

@@ -29,6 +29,10 @@ from phasesweep.engine.attempts import (
 from phasesweep.engine.bounds import bound_violations
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
+    NoFeasibleTrialError,
+    PhaseTrialsFailedError,
+    PhaseTrialsInfeasibleError,
+    ReplayWithoutFeasibleTrialError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
     phase_timeout,
@@ -68,14 +72,7 @@ from phasesweep.engine.reread import (
     adoption_identity,
     launch_batch,
 )
-from phasesweep.engine.selection import (
-    NoFeasibleTrialError,
-    PhaseTrialsFailedError,
-    PhaseTrialsInfeasibleError,
-    ReplayWithoutFeasibleTrialError,
-    _phase_refusal,
-    select_winner,
-)
+from phasesweep.engine.selection import _phase_refusal, select_winner
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     CLEANUP_CONFIRMED_ATTR,

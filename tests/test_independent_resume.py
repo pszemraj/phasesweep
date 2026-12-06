@@ -8,9 +8,9 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
     StudyFingerprintMismatchError,
 )
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.evidence.models import LogRegexExtractor, RequiredFileGate
 from tests.conftest import after_banner, cli_refusal_text, invoke_cli_boundary, make_experiment
 from tests.experiments import phase_payload, write_experiment

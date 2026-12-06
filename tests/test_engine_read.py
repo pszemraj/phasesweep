@@ -14,7 +14,7 @@ import phasesweep.engine.read as engine_read
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
-from phasesweep.engine.errors import PublishedStudyMissingError
+from phasesweep.engine.errors import NoFeasibleTrialError, PublishedStudyMissingError
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_path,
@@ -29,7 +29,6 @@ from phasesweep.engine.read import (
     read_status,
     read_trial_tables,
 )
-from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.evidence.models import JsonExtractor, LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, json_object
 from tests.conftest import (
