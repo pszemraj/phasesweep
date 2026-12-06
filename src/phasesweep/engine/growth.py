@@ -10,7 +10,6 @@ from __future__ import annotations
 import itertools
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from fractions import Fraction
 
 from phasesweep.config.search import (
     CategoricalParam,
@@ -19,6 +18,7 @@ from phasesweep.config.search import (
     Sampler,
     SearchParam,
     grid_search_space,
+    lattice_steps,
 )
 from phasesweep.engine.grid_order import _SEARCH_PARAM, _json_text
 from phasesweep.engine.optuna import _grid_axis_kind
@@ -83,17 +83,6 @@ def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     return _GrowthVerdict(gained=tuple(value for value in new_values if value not in old_values))
 
 
-def _on_lattice(value: float, origin: float, step: float) -> bool:
-    """Say whether ``value`` lies on the lattice ``origin + k * step``.
-
-    :param float value: The value to place.
-    :param float origin: The lattice's origin.
-    :param float step: The lattice's spacing.
-    :return bool: Whether the distance from ``origin`` is a whole number of steps.
-    """
-    return ((Fraction(str(value)) - Fraction(str(origin))) / Fraction(str(step))).denominator == 1
-
-
 def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     """Judge a seeded random or TPE parameter.
 
@@ -119,13 +108,13 @@ def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     if new.high < old.high:
         dropped.append(f"high {_json_text(old.high)}")
     if new.step is not None:
-        aligned = _on_lattice(old.low, new.low, new.step)
+        aligned = lattice_steps(old.low, new.low, new.step) is not None
         if old.low == old.high:
             if not dropped and not aligned:
                 dropped.append(_json_text(old.low))
         elif old.step is None:
             dropped.append("its continuous values")
-        elif not aligned or not _on_lattice(old.step, 0, new.step):
+        elif not aligned or lattice_steps(old.step, 0, new.step) is None:
             dropped.append(f"step {_json_text(old.step)} lattice")
     if dropped:
         return _GrowthVerdict(dropped=tuple(dropped))

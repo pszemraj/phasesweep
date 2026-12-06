@@ -30,8 +30,20 @@ _OPTUNA_EXACT_INT_LIMIT = 1 << 53
 _MAX_GRID_CARDINALITY = 4_096
 
 
+def lattice_steps(value: float, origin: float, step: float) -> int | None:
+    """Count the steps from ``origin`` to ``value``, compared on Python's shortest decimal spelling.
+
+    :param float value: The value to place.
+    :param float origin: The lattice's origin.
+    :param float step: Positive spacing.
+    :return int | None: Steps from ``origin`` to ``value``, or ``None`` when ``value`` is off the lattice.
+    """
+    ratio = (Fraction(str(value)) - Fraction(str(origin))) / Fraction(str(step))
+    return ratio.numerator if ratio.denominator == 1 else None
+
+
 def _step_count(low: float, high: float, step: float) -> int:
-    """Count the steps from ``low`` to ``high``, compared on Python's shortest decimal spelling.
+    """Count the steps from ``low`` to ``high``.
 
     :param float low: Inclusive lower bound.
     :param float high: Inclusive upper bound.
@@ -39,12 +51,11 @@ def _step_count(low: float, high: float, step: float) -> int:
     :raises ValueError: ``high - low`` is not a whole number of steps.
     :return int: Number of steps between the bounds.
     """
-    ratio = (Fraction(str(high)) - Fraction(str(low))) / Fraction(str(step))
-    if ratio.denominator != 1:
+    if (steps := lattice_steps(high, low, step)) is None:
         raise ValueError(
             f"step {step} does not divide high - low ({high} - {low}); choose a step that does."
         )
-    return ratio.numerator
+    return steps
 
 
 class _RangeParam(_Frozen):
