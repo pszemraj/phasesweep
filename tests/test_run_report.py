@@ -386,7 +386,13 @@ def test_the_console_prints_a_phase_warning_beside_its_phase_and_styles_its_labe
     assert styled.getvalue().startswith("12:00:00  depth          \x1b[33mwarning:\x1b[0m no trial")
 
 
-def _closing(experiment: Experiment, noted: tuple[str, ...], width: int) -> list[str]:
+def _closing(
+    experiment: Experiment,
+    noted: tuple[str, ...],
+    width: int,
+    *,
+    replayed_generation_id: str | None = None,
+) -> list[str]:
     """Draw the summary of two finished phases, the second's winner carrying ``noted`` advisories."""
     first = Winner(trial_number=2, params={"model.n_layers": 8}, effective_overrides={}, metric=0.3)
     second = Winner(
@@ -408,6 +414,7 @@ def _closing(experiment: Experiment, noted: tuple[str, ...], width: int) -> list
         show_winners_command="phasesweep show-winners c.yaml",
         width=width,
         color=False,
+        replayed_generation_id=replayed_generation_id,
     )
 
 
@@ -482,6 +489,24 @@ def test_the_summary_without_advisories_has_no_notes_and_no_ways_out_line(
     lines = _closing(experiment, (), 80)
     assert not any("note:" in line or "Ways out:" in line for line in lines)
     assert lines[-1] == "Next: phasesweep status c.yaml --trials"
+
+
+def test_the_replay_only_summary_has_no_phase_block_but_the_ways_out_line(
+    experiment: Experiment,
+) -> None:
+    """A run that only replays prints its advisories as it goes, so its short summary ends with the pointer to them."""
+    noted = ("no trial ran below the winner's optimizer.lr=0.0003",)
+    assert _closing(experiment, noted, 120, replayed_generation_id="g1") == [
+        "",
+        "Finished in 3.0s: nothing to run, 8 trials already finished, and generation g1 already "
+        "publishes these winners.",
+        "",
+        "Next: phasesweep status c.yaml --trials",
+        "Ways out: phasesweep show-winners c.yaml",
+    ]
+    assert _closing(experiment, (), 120, replayed_generation_id="g1")[-1] == (
+        "Next: phasesweep status c.yaml --trials"
+    )
 
 
 def test_the_summary_prints_a_winner_directory_and_the_written_root_whole(
@@ -946,6 +971,74 @@ def test_a_resumed_run_counts_the_trials_a_previous_run_recorded(
     # directory is no git work tree, so neither generation records a revision to compare.
     assert "flagged: tie\n" in err
     assert f"details: phasesweep show-winners {config} --set 'phases[p].n_trials=4'\n" in err
+
+
+def _advised_config(tmp_path: Path) -> Path:
+    """Write two persistent phases whose first winner no trial ran below, a grid over ``x``."""
+    first = Phase(
+        name="a",
+        n_trials=3,
+        gpu_policy="none",
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2, 3])},
+    )
+    second = Phase(
+        name="b",
+        n_trials=2,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"y": IntParam(type="int", low=0, high=10)},
+    )
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=write_param_echo_trainer(tmp_path), phases=[first, second]
+    )
+    return write_experiment_config(tmp_path / "advised.yaml", experiment)
+
+
+_EDGE = "no trial ran below the winner's x=1 (tried 1..3, at the configured lower bound)"
+
+
+@pytest.mark.integration
+def test_a_replay_only_run_prints_its_winners_advisory_under_the_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A phase whose target is met warns about its winner before the winner line, as when it ran, and the short summary points to the same advisories."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    config = _advised_config(tmp_path)
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    assert f"warning: {_EDGE}" in capsys.readouterr().err
+
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    lines = capsys.readouterr().err.splitlines()
+    warning = next(i for i, line in enumerate(lines) if f"a  warning: {_EDGE}" in line)
+    assert re.match(r"\d\d:\d\d:\d\d  a  warning: ", lines[warning])
+    assert "a  winner: trial " in lines[warning + 1]
+    assert not any("note:" in line for line in lines)
+    assert lines[-3:-1] == [
+        f"Next: phasesweep status {config} --trials",
+        f"Ways out: phasesweep show-winners {config}",
+    ]
+
+
+@pytest.mark.integration
+def test_a_resumed_run_notes_the_advisory_of_a_phase_it_replays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Growing the second phase replays the first, whose summary block keeps its advisory note."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    config = _advised_config(tmp_path)
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    capsys.readouterr()
+
+    grow = ["run", str(config), "--set", "phases[b].n_trials=4"]
+    assert invoke_cli_boundary(grow, monkeypatch) == 0
+    lines = capsys.readouterr().err.splitlines()
+    summary_b = next(i for i, line in enumerate(lines) if line.startswith("  b  "))
+    block = lines[lines.index("  a  3 complete") : summary_b]
+    assert f"             note: {_EDGE}" in block
+    assert lines[-2].startswith("Ways out: ")
 
 
 def test_the_summary_says_how_many_results_reran_an_interrupted_trial(

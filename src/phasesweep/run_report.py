@@ -535,7 +535,8 @@ def summary(
     :param float elapsed: Wall-clock seconds the engine took.
     :param Mapping[str, PhaseCounts] counts: Trial counts of each phase the run executed.
     :param Mapping[str, Winner] winners: Every phase's winner; the advisories its selection
-        logged (:attr:`Winner.advisory_facts`) are repeated as notes under it.
+        logged (:attr:`Winner.advisory_facts`) are repeated as notes under it, and a replay-only
+        summary, which draws no phase block, still ends with the ways-out line when any carried one.
     :param str | None from_phase: The phase ``--from-phase`` started at; earlier phases are
         reported as skipped.
     :param str written_root: The directory the written files are under, as shown.
@@ -567,8 +568,13 @@ def summary(
     lines = ["", *wrap(headline, width)]
     lines[1] = paint_word(lines[1], finish, "label", color=color)
     next_line = f"{paint('Next:', 'label', color=color)} {next_command}"
+    ways_out = (
+        [f"{paint('Ways out:', 'label', color=color)} {show_winners_command}"]
+        if any(winner.advisory_facts for winner in winners.values())
+        else []
+    )
     if replayed_generation_id is not None:
-        return [*lines, "", next_line]
+        return [*lines, "", next_line, *ways_out]
 
     name_width = max((len(phase.name) for phase in experiment.phases), default=0)
     pad = INDENT + " " * (name_width + len(GAP))
@@ -633,10 +639,7 @@ def summary(
             heading, written_root, width, visible=len("Written under "), under=INDENT, color=color
         )
         lines.extend(["", *root, *(INDENT + paint(path, "path", color=color) for path in written)])
-    lines.extend(["", next_line])
-    if any(winner.advisory_facts for winner in winners.values()):
-        lines.append(f"{paint('Ways out:', 'label', color=color)} {show_winners_command}")
-    return lines
+    return [*lines, "", next_line, *ways_out]
 
 
 def run_totals(counts: Mapping[str, PhaseCounts]) -> str:

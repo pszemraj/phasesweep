@@ -407,7 +407,6 @@ def _select_phase_winner(
     study_outcome_sequence: int,
     deadline_scope: str | None,
     verify_evidence: bool = True,
-    emit_advisories: bool = True,
 ) -> Winner:
     """Select the phase winner and preserve its execution identity.
 
@@ -419,8 +418,7 @@ def _select_phase_winner(
     :param JsonObject completion: Completion metadata persisted with the winner.
     :param int study_outcome_sequence: Last durable outcome sequence that stood at selection.
     :param str | None deadline_scope: The deadline that cut the phase short, if one did.
-    :param bool verify_evidence: Whether to verify the winner's evidence and environment.
-    :param bool emit_advisories: Whether to log fresh selection diagnostics.
+    :param bool verify_evidence: Whether this is the run's own selection, which verifies the winner's evidence and environment and reports its advisories, rather than a preview's or a read's.
     :raises NoFeasibleTrialError: No trial is complete, feasible and inside the metric's bounds.
     :raises PhaseTimeoutError: No trial is feasible and ``deadline_scope`` is set.
     :raises TrialEvidenceMissingError: The selected trial's evidence is missing or altered.
@@ -432,7 +430,7 @@ def _select_phase_winner(
             experiment,
             phase_name=phase.name,
             inherited=inherited_winners,
-            emit_advisories=emit_advisories,
+            emit_advisories=verify_evidence,
             verify_evidence=verify_evidence,
         )
     except NoFeasibleTrialError as exc:
@@ -484,7 +482,6 @@ def _judge_recorded_phase(
     policy_state: _PhasePolicyState,
     phase_fingerprint: str,
     verify_evidence: bool,
-    emit_advisories: bool = True,
 ) -> _PhaseResume | Winner:
     """Apply the trial-target, partial-decision and abort rules to a phase's recorded study.
 
@@ -494,8 +491,7 @@ def _judge_recorded_phase(
     :param optuna.Study study: The phase's study, live or a read-only snapshot.
     :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
     :param str phase_fingerprint: Fingerprint carried on a replayed winner.
-    :param bool verify_evidence: Whether a replayed winner's evidence is re-proved.
-    :param bool emit_advisories: Whether a replayed partial result logs selection diagnostics.
+    :param bool verify_evidence: Whether this is the run's own judgement, which re-proves a replayed winner's evidence and reports its advisories, rather than a preview's.
     :raises TrialTargetRefusedError: ``phase.n_trials`` is below the accepted target.
     :raises PhaseAbortRefusedError: A recorded abort or failure streak still stops the phase.
     :raises TimeoutError: An accepted partial-timeout decision replays with no feasible trial.
@@ -533,7 +529,6 @@ def _judge_recorded_phase(
             study_outcome_sequence=policy_state.max_sequence,
             deadline_scope=partial_decision.timeout_scope,
             verify_evidence=verify_evidence,
-            emit_advisories=emit_advisories,
         )
     refusal = _phase_refusal(experiment, phase, study, policy_state)
     if refusal is not None:
@@ -562,7 +557,7 @@ def _replay_met_target(
     :param dict[str, Winner] inherited_winners: Winners from earlier phases in the chain.
     :param optuna.Study study: The phase's study, live or a read-only snapshot.
     :param _PhaseResume resume: The phase's validated durable state.
-    :param bool verify_evidence: Whether the winner's evidence is re-proved.
+    :param bool verify_evidence: Whether this is the run's own replay, which re-proves the winner's evidence and reports its advisories like a fresh selection, rather than a preview's.
     :raises StudySchemaMismatchError: An abort recovery target was accepted with no slots left.
     :raises ReplayWithoutFeasibleTrialError: No recorded trial is complete, feasible and in bounds.
     :raises TrialEvidenceMissingError: The selected winner's evidence is missing or altered.
@@ -592,7 +587,6 @@ def _replay_met_target(
             study_outcome_sequence=resume.policy_state.max_sequence,
             deadline_scope=None,
             verify_evidence=verify_evidence,
-            emit_advisories=False,
         )
     except NoFeasibleTrialError as exc:
         raise ReplayWithoutFeasibleTrialError(

@@ -720,7 +720,6 @@ def replay_study_names(
                     inherited,
                 ).fingerprint,
                 verify_evidence=False,
-                emit_advisories=False,
             )
             if isinstance(resumed, Winner):
                 winners[phase.name] = resumed

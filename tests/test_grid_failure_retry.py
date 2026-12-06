@@ -378,7 +378,8 @@ def test_winner_from_a_partly_failed_grid_names_the_cell_that_never_succeeded(
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
         assert run_experiment(raised)["p"].metric == 1.0
-    assert _survivorship_warnings(caplog) == []
+    # A replay selects the same winner and logs the same warning as the run that published it.
+    assert _survivorship_warnings(caplog) == [warning]
 
 
 @pytest.mark.integration
