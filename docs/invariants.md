@@ -100,7 +100,7 @@ Numeric metadata follows each consumer's error contract even when a JSON integer
 
 Recovery applies the same boundary to elapsed time: `runtime.process.read_attempt_lifecycle` reports an unrepresentable duration through its malformed-record `ValueError`, while `engine.state._completed_trainer_duration` treats unusable recorded trainer time as incomplete completion evidence. `tests/test_attempt_lifecycle.py::test_read_attempt_lifecycle_rejects_unrepresentable_duration` and `tests/test_engine_state.py::test_completed_trainer_duration_requires_representable_time` cover the lifecycle file and reopened trial metadata.
 
-**Held by:** `engine.ledger.validate_ledger` checks format and ownership. `engine.ledger.read_every_phase_study` captures the ledger for `engine.read.read_status`, `engine.read.read_result`, `mcp.snapshots.capture_result_snapshot`, trial tables, `engine.preview._read_recorded_phases` for dry runs, and `engine.preview.validate_trial_targets` for CLI validation.
+**Held by:** `engine.ledger.validate_ledger` checks format and ownership and keeps the journal replay its scan checked. `engine.ledger.read_every_phase_study` reuses that replay through `engine.ledger._journal_snapshot` only while the journal's device, inode, size and modification time are unchanged, so a read after any append or repair replays the file again. It captures the ledger for `engine.read.read_status`, `engine.read.read_result`, `mcp.snapshots.capture_result_snapshot`, trial tables, `engine.preview._read_recorded_phases` for dry runs, and `engine.preview.validate_trial_targets` for CLI validation.
 
 **Tests:** `tests/test_ledger_read_paths.py::test_read_path_never_constructs_file_backed_storage_or_writes_bytes`
 

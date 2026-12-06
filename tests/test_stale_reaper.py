@@ -108,6 +108,7 @@ def _claimed_over(
         artifact_root=validated.artifact_root,
         binding_state="bound",
         format_scan_failure=None,
+        journal=None,
         studies=MappingProxyType({name: (study,) for name, study in studies.items()}),
         memory_storage=None,
     )

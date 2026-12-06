@@ -85,6 +85,17 @@ class ValidatedLedger:
     binding_state: BindingState
     #: Why a bound tree's format scan could not read the ledger, or ``None`` when it completed.
     format_scan_failure: StudyStorageUnavailableError | None
+    #: The journal the format scan replayed, which a read reuses while the file is unchanged.
+    journal: JournalCapture | None
+
+
+@dataclass(frozen=True, slots=True)
+class JournalCapture:
+    """A journal's complete records, replayed once, and the file state they were read at."""
+
+    #: ``(st_dev, st_ino, st_size, st_mtime_ns)`` taken before the read; any write changes it.
+    stamp: tuple[int, int, int, int] | None
+    storage: JournalStorage
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,19 +231,35 @@ def _read_journal(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
     return data, records, end
 
 
-def _journal_snapshot(storage_url: str) -> JournalStorage | None:
-    """Replay a journal's complete records as read-only storage.
+def _journal_snapshot(
+    storage_url: str, reuse: JournalCapture | None = None
+) -> JournalCapture | None:
+    """Replay a journal's complete records as read-only storage, or reuse an unchanged replay.
 
     :param str storage_url: Journal URL.
-    :return JournalStorage | None: The snapshot, or ``None`` when no journal exists.
+    :param JournalCapture | None reuse: An earlier replay of the same journal, returned as is
+        while the file's identity, size and modification time are unchanged.
+    :return JournalCapture | None: The snapshot, or ``None`` when no journal exists.
     :raises StudyStorageUnavailableError: The journal could not be read or replayed.
     """
     path = journal_file_path(storage_url)
+    try:
+        found = path.stat()
+        stamp: tuple[int, int, int, int] | None = (
+            found.st_dev,
+            found.st_ino,
+            found.st_size,
+            found.st_mtime_ns,
+        )
+    except OSError:
+        stamp = None
+    if reuse is not None and stamp is not None and reuse.stamp == stamp:
+        return reuse
     journal = _read_journal(path)
     if journal is None:
         return None
     try:
-        return JournalStorage(_JournalSnapshot(journal[1]))
+        return JournalCapture(stamp, JournalStorage(_JournalSnapshot(journal[1])))
     except Exception as exc:
         raise StudyStorageUnavailableError(
             f"Journal storage {path} could not be replayed."
@@ -478,7 +505,7 @@ def refuse_unsupported_schemas(studies: Iterable[tuple[str, object, bool]]) -> N
         )
 
 
-def _scan_ledger_format(storage_url: str) -> None:
+def _scan_ledger_format(storage_url: str) -> JournalCapture | None:
     """Refuse a journal holding any PhaseSweep study of another format, without writing.
 
     Every PhaseSweep-shaped study counts, including other experiments'.
@@ -486,10 +513,12 @@ def _scan_ledger_format(storage_url: str) -> None:
     :param str storage_url: Journal URL.
     :raises StudyStorageUnavailableError: The journal could not be read or replayed.
     :raises StudySchemaMismatchError: A PhaseSweep study has another format.
+    :return JournalCapture | None: The replay the scan checked, or ``None`` without a journal.
     """
-    snapshot = _journal_snapshot(storage_url)
-    if snapshot is None:
-        return
+    capture = _journal_snapshot(storage_url)
+    if capture is None:
+        return None
+    snapshot = capture.storage
     refuse_unsupported_schemas(
         (
             study.study_name,
@@ -499,6 +528,7 @@ def _scan_ledger_format(storage_url: str) -> None:
         for study in snapshot.get_all_studies()
         if "::" in study.study_name
     )
+    return capture
 
 
 def _load_snapshot_study(
@@ -654,7 +684,7 @@ def open_registry_study(locator: str, study_name: str) -> optuna.Study | None:
     _scan_ledger_format(locator)
     _repair_incomplete_journal_record(locator)
     snapshot = _journal_snapshot(locator)
-    study = None if snapshot is None else _load_snapshot_study(snapshot, study_name)
+    study = None if snapshot is None else _load_snapshot_study(snapshot.storage, study_name)
     return None if study is None else _open_live(locator, [study])[0]
 
 
@@ -764,7 +794,8 @@ def read_every_phase_study(
             raise type(failure).rewrap(failure, str(failure)) from failure
         snapshot: optuna.storages.BaseStorage | None
         if ledger.storage_url is not None:
-            snapshot = _journal_snapshot(ledger.storage_url)
+            capture = _journal_snapshot(ledger.storage_url, ledger.journal)
+            snapshot = None if capture is None else capture.storage
         elif isinstance(ledger, ClaimedLedger):
             snapshot = ledger.memory_storage
         else:
@@ -825,11 +856,12 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
         artifact_root=_artifact_root_identity(experiment),
         binding_state=binding_state,
         format_scan_failure=None,
+        journal=None,
     )
     if ledger.storage_url is None:
         return ledger
     try:
-        _scan_ledger_format(ledger.storage_url)
+        return replace(ledger, journal=_scan_ledger_format(ledger.storage_url))
     except StudyStorageUnavailableError as exc:
         if binding_state == "unbound":
             raise
@@ -842,7 +874,6 @@ def validate_ledger(experiment: Experiment) -> ValidatedLedger:
             cause,
         )
         return replace(ledger, format_scan_failure=exc)
-    return ledger
 
 
 # mkdir fails with these when the configured path itself is unusable.
@@ -870,8 +901,8 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
     """
     if ledger.format_scan_failure is not None:
         assert ledger.storage_url is not None
-        _scan_ledger_format(ledger.storage_url)
-        ledger = replace(ledger, format_scan_failure=None)
+        journal = _scan_ledger_format(ledger.storage_url)
+        ledger = replace(ledger, format_scan_failure=None, journal=journal)
     repair_incomplete_journal_record(ledger)
     experiment = ledger.experiment
     try:
@@ -922,6 +953,7 @@ def claim_ledger(ledger: ValidatedLedger, *, from_phase: str | None = None) -> C
         artifact_root=ledger.artifact_root,
         binding_state="bound",
         format_scan_failure=None,
+        journal=ledger.journal,
         studies=MappingProxyType(loaded),
         memory_storage=optuna.storages.InMemoryStorage() if ledger.storage_url is None else None,
     )
