@@ -17,6 +17,7 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
 from phasesweep.config.search import (
+    FloatParam,
     IntParam,
     Sampler,
 )
@@ -409,6 +410,8 @@ def _outcome_write_experiment(
         n_trials=2,
         constraints=constraints,
         max_consecutive_failures=5,
+        # A continuous space draws a distinct configuration for each trial, so both launch.
+        search_space={"x": FloatParam(type="float", low=0.0, high=10.0)},
         sampler={"type": "random", "seed": 7},
         **extra,
     )
@@ -607,6 +610,8 @@ def test_unsafe_cleanup_blocks_topup_until_recovery(
             # This fixture must produce no metric, regardless of override rendering.
             trial_command="true {overrides}",
             n_trials=n_trials,
+            # A continuous space draws a distinct configuration for each trial, so each launches.
+            search_space={"x": FloatParam(type="float", low=0.0, high=10.0)},
             sampler={"type": "random", "seed": 7},
         )
 

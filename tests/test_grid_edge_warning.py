@@ -30,6 +30,8 @@ from phasesweep.engine.selection import (
     select_winner,
 )
 from phasesweep.engine.state import (
+    ATTEMPT_ID_ATTR,
+    GENERATION_ID_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
 from phasesweep.evidence.models import JsonEnvelopeExtractor
@@ -560,11 +562,15 @@ def test_repeat_advisories_keep_the_selected_population_after_failed_top_up(tmp_
     with pytest.raises(NoFeasibleTrialError, match="aborted"):
         run_experiment(extended)
     trials = phase_trials(extended, "p1")
-    assert [
-        trial.params["width"]
+    # A later draw of a measured width takes that trial's attempt, so the attempts the extended
+    # run trained are its new groups.
+    trained = {
+        trial.user_attrs[ATTEMPT_ID_ATTR]: trial.params["width"]
         for trial in trials[6:]
         if trial.state == optuna.trial.TrialState.COMPLETE
-    ] == [1, 1, 1]
+        and trial.user_attrs[GENERATION_ID_ATTR] != generation
+    }
+    assert sorted(trained.values()) == [1, 1, 1]
     axis = repeat_axis(phase.repeats, phase.sampler.type)
     assert axis is not None
     live_groups = _rank_groups(trials, extended, axis).groups

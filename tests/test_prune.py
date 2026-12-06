@@ -89,7 +89,9 @@ def _experiment(tmp_path: Path, *, key: str = "loss", **phase: object) -> Experi
         persistent=tmp_path,
         trainer=trainer,
         metric=Metric(extractor=JsonExtractor(type="json", path="r.json", key=key)),
-        **{"n_trials": 4, **phase},
+        # The wide space draws a distinct configuration for each trial, so each launches and
+        # opens a directory of its own.
+        **{"n_trials": 4, "search_space": {"x": IntParam(type="int", low=0, high=100)}, **phase},
     )
 
 

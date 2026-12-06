@@ -878,6 +878,7 @@ def _in_memory_wandb_sweep(
     :return tuple[Experiment, Path]: The experiment and its trainer launch log.
     """
     from phasesweep.config.models import Metric
+    from phasesweep.config.search import FloatParam
     from phasesweep.evidence.models import WandbExtractor
 
     launches = tmp_path / "launches"
@@ -906,6 +907,8 @@ def _in_memory_wandb_sweep(
         trainer=trainer,
         metric=Metric(extractor=remote),
         n_trials=n_trials,
+        # A continuous space draws a distinct configuration for each trial, so each launches.
+        search_space={"x": FloatParam(type="float", low=0.0, high=10.0)},
     )
     assert not experiment.persistent
     return experiment, launches
