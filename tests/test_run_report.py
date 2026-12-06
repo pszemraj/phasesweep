@@ -103,7 +103,10 @@ def trial_block(
 ) -> ReportBlock:
     """Return the line the engine logs for a finished trial."""
     return logged_line(
-        caplog, lambda: log_trial_line(experiment, phase, trial, finished, recovered=recovered)
+        caplog,
+        lambda: log_trial_line(
+            experiment, phase, trial, finished, recovered=recovered, target=phase.n_trials
+        ),
     )
 
 

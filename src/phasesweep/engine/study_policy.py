@@ -45,6 +45,7 @@ from phasesweep.engine.optuna import (
     _retried_attempts,
     _trial_count_state,
     _trial_run_state,
+    _trial_target,
     study_named,
 )
 from phasesweep.engine.repeats import standing_repeat_attempts
@@ -740,29 +741,6 @@ def _undrawn_cells(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> 
     if cells is None:
         return 0
     return max(0, cells - len(set(_draw_positions(trials).values())))
-
-
-def _trial_target(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Return the finished trials that meet the phase's target: the one completion rule.
-
-    Seeded random with ``repeats`` draws whole groups only, so the remainder of ``n_trials``
-    counts while a failed member of a drawn group owes a retry and lapses once none does.
-    Every other target is ``n_trials``, which validation keeps within what its draws can use.
-
-    :param Phase phase: Phase whose ``n_trials`` is judged.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
-    :return int: Finished trials at which the phase is complete.
-    """
-    if not draws_whole_groups(phase):
-        return phase.n_trials
-    ceiling = retry_target_ceiling(
-        phase,
-        finished=len(_finished_trials(trials)),
-        measured=len(_measured_draw_positions(trials)),
-        retried=_retried_attempts(trials),
-    )
-    assert ceiling is not None  # seeded random with repeats draws whole groups
-    return min(phase.n_trials, ceiling)
 
 
 def _scheduled_reruns(

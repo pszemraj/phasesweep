@@ -27,6 +27,8 @@ from phasesweep.config.search import (
     Repeats,
     Sampler,
     SearchParam,
+    draws_whole_groups,
+    retry_target_ceiling,
     sampler_search_space,
 )
 from phasesweep.engine.bounds import bound_violations, recorded_constraints, trial_bound_violations
@@ -213,6 +215,29 @@ def _retried_attempts(trials: Sequence[optuna.trial.FrozenTrial]) -> int:
     positions = _draw_positions(trials)
     finished = _finished_trials(trials)
     return len(finished) - len({positions[trial.number] for trial in finished})
+
+
+def _trial_target(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
+    """Return the finished trials that meet the phase's target: the one completion rule.
+
+    Seeded random with ``repeats`` draws whole groups only, so the remainder of ``n_trials``
+    counts while a failed member of a drawn group owes a retry and lapses once none does.
+    Every other target is ``n_trials``, which validation keeps within what its draws can use.
+
+    :param Phase phase: Phase whose ``n_trials`` is judged.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :return int: Finished trials at which the phase is complete.
+    """
+    if not draws_whole_groups(phase):
+        return phase.n_trials
+    ceiling = retry_target_ceiling(
+        phase,
+        finished=len(_finished_trials(trials)),
+        measured=len(_measured_draw_positions(trials)),
+        retried=_retried_attempts(trials),
+    )
+    assert ceiling is not None  # seeded random with repeats draws whole groups
+    return min(phase.n_trials, ceiling)
 
 
 def published_history_issue(

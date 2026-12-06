@@ -50,6 +50,7 @@ from phasesweep.engine.optuna import (
     _measured_draw_positions,
     _phase_namespace,
     _suggest_all,
+    _trial_target,
     study_named,
 )
 from phasesweep.engine.paths import _phase_dir
@@ -72,7 +73,6 @@ from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _pending_rerun_count,
     _reached_study_refusals,
-    _trial_target,
     _validate_study_direction,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step

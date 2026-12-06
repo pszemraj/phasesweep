@@ -21,6 +21,7 @@ from phasesweep.config.search import (
     Sampler,
     sampler_search_space,
 )
+from phasesweep.engine.attempts import _PreflightCleanupReport, _tell_recovered_trial
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.optuna import _build_sampler, _suggest
 from phasesweep.engine.paths import (
@@ -329,6 +330,35 @@ def test_status_reports_the_target_the_engine_completes_at(
         elapsed_seconds=None,
     )["phases"]
     assert (mcp_phase["target_finished_trials"], mcp_phase["remaining_trials"]) == (3, 0)
+
+
+def test_a_recovered_trial_line_counts_against_the_effective_target(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Recovery's trial line reads 3/3 for a repeats phase whose n_trials sits one above a group."""
+    experiment = make_experiment(persistent=tmp_path, phases=[_repeats_phase(n_trials=4)])
+    phase = experiment.phases[0]
+    study = optuna.create_study()
+    for number in range(2):
+        study.add_trial(
+            optuna.trial.create_trial(
+                value=float(number),
+                params={"x": number},
+                distributions={"x": optuna.distributions.IntDistribution(0, 10)},
+            )
+        )
+    stale = study.ask().number
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=REPORT_LOGGER):
+        _tell_recovered_trial(
+            study,
+            study.get_trials(deepcopy=False)[stale],
+            1.0,
+            _PreflightCleanupReport(),
+            (phase, experiment),
+        )
+    (line,) = [str(r.msg) for r in caplog.records if r.name == REPORT_LOGGER]
+    assert "  3/3  " in line
 
 
 @pytest.mark.integration

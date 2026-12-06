@@ -46,6 +46,7 @@ from phasesweep.engine.optuna import (
     _PhaseTrialStats,
     _trial_count_state,
     _trial_run_state,
+    _trial_target,
     study_named,
 )
 from phasesweep.engine.paths import (
@@ -114,7 +115,6 @@ from phasesweep.engine.status_refusals import (
     _pending_study_notices,
     _phase_refusals,
 )
-from phasesweep.engine.study_policy import _trial_target
 from phasesweep.engine.trial_dirs import (
     producing_attempts,
     reused_checkpoint_warnings,

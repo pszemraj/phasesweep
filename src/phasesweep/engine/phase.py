@@ -54,6 +54,7 @@ from phasesweep.engine.optuna import (
     _measured_trial_count,
     _suggest_all,
     _trial_count_state,
+    _trial_target,
 )
 from phasesweep.engine.paths import _attempt_dir, _phase_dir, _trials_csv_path
 from phasesweep.engine.progress import (
@@ -115,7 +116,6 @@ from phasesweep.engine.study_policy import (
     _recovery_advice,
     _settled_trial_count,
     _streak_trials_all_infeasible,
-    _trial_target,
     _validate_study_direction,
     _validate_study_schema,
 )

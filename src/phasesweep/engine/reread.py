@@ -61,6 +61,7 @@ from phasesweep.engine.optuna import (
     _sampling_trial_for_reread,
     _suggest_all,
     _trial_run_state,
+    _trial_target,
     study_named,
     tpe_feasibility,
 )
@@ -97,7 +98,6 @@ from phasesweep.engine.study_policy import (
     _scheduled_reruns,
     _standing_abort,
     _trial_environment,
-    _trial_target,
     _undrawn_cells,
 )
 from phasesweep.engine.trial import TrialResult, record_trial_result, result_verdict
