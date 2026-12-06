@@ -19,8 +19,8 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import _verify_recorded_identity
-from phasesweep.engine.ledger import phase_studies_for
-from phasesweep.engine.optuna import _trial_target, study_named
+from phasesweep.engine.ledger import configured_studies, phase_studies_for
+from phasesweep.engine.optuna import _study_phase, _trial_target, study_named
 from phasesweep.engine.reread import PendingNotice, PendingRereadNotice, pending_reread
 from phasesweep.engine.selection import _no_feasible_remedy, _phase_refusal, rank_study
 from phasesweep.engine.state import _finished_trials
@@ -82,7 +82,17 @@ def _study_diagnostics(
         projected = study_named(recovery.studies, study.study_name)
         assert projected is not None
         recorded, study = study, projected
-        _validate_recorded_adoption_target(experiment, phase, study, recovery.studies)
+        # Other phases' studies can lend this one an attempt too.
+        namespace = (experiment.experiment, phase.name)
+        lenders = [
+            *recovery.studies,
+            *(
+                other
+                for other in configured_studies(experiment, recorded)
+                if _study_phase(other.study_name) != namespace
+            ),
+        ]
+        _validate_recorded_adoption_target(experiment, phase, study, lenders)
         policy = _load_phase_policy_state(study, experiment)
         if not _at_accepted_partial_target(_load_accepted_partial_decision(study), phase):
             refusal = _phase_refusal(experiment, phase, study, policy)

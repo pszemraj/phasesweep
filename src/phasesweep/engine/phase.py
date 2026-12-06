@@ -49,7 +49,7 @@ from phasesweep.engine.fingerprints import (
     phase_study_name,
 )
 from phasesweep.engine.generation import InvocationGeneration
-from phasesweep.engine.ledger import ClaimedLedger, open_phase_study
+from phasesweep.engine.ledger import ClaimedLedger, configured_studies, open_phase_study
 from phasesweep.engine.optuna import (
     _measured_trial_count,
     _suggest_all,
@@ -565,7 +565,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         raise _TrialLeftRunning(exc) from exc
     trial_dir = directory.path
     opened_by = (directory.opener_number, directory.opener_attempt_id)
-    attempt_dir = _attempt_dir(_phase_dir(experiment, phase.name), attempt_id)
+    # An attempt's records sit beside the directory it trains in, which can be another phase's
+    # when it continues an attempt this phase took.
+    attempt_dir = _attempt_dir(trial_dir.parent, attempt_id)
     try:
         trial_dir.mkdir(parents=True, exist_ok=True)
         attempt_dir.mkdir(parents=True, exist_ok=True)
@@ -1089,11 +1091,15 @@ def _run_phase(
             _stamp_identity(study, chosen)
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)
+    # Kept attempts and the directories they trained in can come from any configured phase.
+    lenders = [
+        other for other in configured_studies(experiment, study) if other.study_name != study_name
+    ]
     adopted = adopt_kept_attempts(
         experiment,
         phase,
         study,
-        others,
+        lenders,
         deadline,
         generation.generation_id,
         before_launch=True,
@@ -1180,7 +1186,7 @@ def _run_phase(
         gpu_pool=gpu_pool,
         optimize_deadline=optimize_deadline,
         timeout_source=None if deadline is None else deadline.scope,
-        other_studies=others,
+        other_studies=lenders,
         finished_trials=finished,
     )
     run.resume_from(resume.policy_state)
@@ -1209,7 +1215,7 @@ def _run_phase(
                 while True:
                     _log_reruns(experiment, phase, study, recorded_reruns, explain=explain_reruns)
                     settled_before = _settled_trial_count(study)
-                    batch = launch_batch(experiment, phase, study, others)
+                    batch = launch_batch(experiment, phase, study, lenders)
                     bounded = batch < remaining
                     study.optimize(
                         functools.partial(_objective, run),
@@ -1241,7 +1247,7 @@ def _run_phase(
                             experiment,
                             phase,
                             study,
-                            others,
+                            lenders,
                             deadline,
                             generation_id,
                             before_launch=False,

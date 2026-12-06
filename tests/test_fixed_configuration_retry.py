@@ -195,7 +195,8 @@ def test_fresh_persistent_fixed_configuration_refuses_a_larger_target_before_any
         phases=[searching, fixed.model_copy(update={"n_trials": 1})],
     )
     assert set(run_experiment(ok)) == {"a", "p"}
-    assert _call_count(calls) == 2
+    # ``p``'s one configuration is ``a``'s winning trial, which it takes rather than trains.
+    assert _call_count(calls) == 1
 
 
 def test_dry_run_and_validate_read_the_recorded_attempts_of_a_persistent_fixed_configuration(

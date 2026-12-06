@@ -146,12 +146,14 @@ def test_terminal_snapshot_reads_partial_winners_from_failed_generation(tmp_path
         trial_command=f"{sys.executable} {trainer} {{overrides}}",
         phases=[
             Phase(name="a", n_trials=1, sampler=SEEDED_RANDOM, search_space={}),
+            # Its own input, so it launches rather than taking ``a``'s result.
             Phase(
                 name="b",
                 n_trials=1,
                 max_consecutive_failures=1,
                 sampler=SEEDED_RANDOM,
                 search_space={},
+                fixed_overrides={"stage": "b"},
             ),
         ],
     )

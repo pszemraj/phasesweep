@@ -526,8 +526,9 @@ def _trial_dir_for_attempt(
     :raises ProcessCleanupUncertainError: The directory's last attempt may still be running,
         or the recorded directory is unusable.
     :raises PhaseSweepError: The directory path could not be inspected.
-    :return TrialDirectory: The directory, rebuilt under the current phase directory, with
-        the trial number and attempt that opened it and why it started fresh, if applicable.
+    :return TrialDirectory: The directory, rebuilt under the current directory of the phase
+        that opened it, with the trial number and attempt that opened it and why it started
+        fresh, if applicable.
     """
     sources = list(_rerun_directory_sources(trials, trial))
     if not sources:
@@ -541,8 +542,10 @@ def _trial_dir_for_attempt(
             else None
         )
         return TrialDirectory(path, trial.number, attempt_id, restart)
-    phase_dir = _phase_dir(experiment, phase_name)
     source = sources[0]
+    # The directory, and its attempts' records beside it, stay in the phase whose attempt opened
+    # it, which is another phase when this phase continues an attempt it took from there.
+    phase_dir = _phase_dir(experiment, _required_trial_dir(source).parent.name)
     source_attempt = source.user_attrs.get(ATTEMPT_ID_ATTR)
     # Without this study's cleanup record, as for an attempt another study launched, the
     # lifecycle decides, so two live processes never write one directory.

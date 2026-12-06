@@ -543,7 +543,7 @@ def test_a_killed_runs_trial_resumes_its_checkpoint_in_the_next_run(
     assert rerun.user_attrs[RERUN_OF_ATTR] == first.number == 0
     trial_dir = Path(first.user_attrs[TRIAL_DIR_ATTR])
     assert Path(rerun.user_attrs[TRIAL_DIR_ATTR]) == trial_dir
-    assert winner.trial_dir == trial_dir.name
+    assert winner.trial_dir == f"p/{trial_dir.name}"
     assert (trial_dir / "ckpt.txt").read_text() == "8"
     first_attempt = _attempt_dir(trial_dir.parent, first.user_attrs[ATTEMPT_ID_ATTR])
     rerun_attempt = _attempt_dir(trial_dir.parent, rerun.user_attrs[ATTEMPT_ID_ATTR])
@@ -781,9 +781,9 @@ def test_tracking_and_code_revision_ancestry_stop_at_the_directory_opener(tmp_pa
         ("g1", "a1"),
         ("g2", "a2"),
     )
-    assert _ranked_revision_sources(study, list(trials.values()), [trials[1], trials[2]]) == {
-        2: ["g1"]
-    }
+    assert _ranked_revision_sources(
+        experiment, study, list(trials.values()), [trials[1], trials[2]]
+    ) == {2: ["g1"]}
     assert _trial_dir_for_attempt(
         experiment, "p", trials, trials[4], attempt_id="a4", recovered=frozenset({2})
     ) == TrialDirectory(fresh, 1, "a1")

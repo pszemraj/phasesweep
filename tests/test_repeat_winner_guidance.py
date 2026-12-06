@@ -53,7 +53,7 @@ def _assert_member_directories(experiment: Experiment, saved: bytes) -> None:
         assert directory.is_dir()
         assert (_attempt_dir(directory.parent, member["attempt_id"]) / "stdout.log").is_file()
         assert row["param:seed"] == str(member["repeat"])
-        assert directory.name == member["trial_dir"]
+        assert f"{directory.parent.name}/{directory.name}" == member["trial_dir"]
         assert member["attempt_id"] in directory.name
 
 
@@ -86,7 +86,7 @@ def _assert_repeat_summary(saved: bytes, output: str) -> None:
         assert member["repeat"] == expected["repeat"]
         directory = Path(member["trial_dir"])
         assert directory.is_dir()
-        assert directory.name == expected["trial_dir"]
+        assert directory.parent.name + "/" + directory.name == expected["trial_dir"]
         assert expected["attempt_id"] in directory.name
     assert (
         f"# metric is the {repeats['reduce']} over {repeats['spread']['n']} repeats."

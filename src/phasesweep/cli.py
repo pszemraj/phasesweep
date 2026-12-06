@@ -1030,7 +1030,7 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                         {
                             "trial_number": member["trial_number"],
                             "repeat": member["repeat"],
-                            "trial_dir": str(phase.phase_dir / member["trial_dir"]),
+                            "trial_dir": str(phase.trial_root / member["trial_dir"]),
                         }
                         for member in detail["members"]
                     ]

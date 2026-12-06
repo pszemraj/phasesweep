@@ -31,7 +31,7 @@ from phasesweep.engine.evidence import (
     _verify_winner_evidence,
 )
 from phasesweep.engine.growth import INHERITING_PHASE
-from phasesweep.engine.ledger import phase_studies_for
+from phasesweep.engine.ledger import configured_studies
 from phasesweep.engine.optuna import (
     _draw_positions,
     _grid_axis_kind,
@@ -41,6 +41,7 @@ from phasesweep.engine.optuna import (
 from phasesweep.engine.paths import (
     TRIALS_CSV_FILENAME,
     _experiment_dir,
+    _trial_dir_reference,
     _trials_csv_path,
 )
 from phasesweep.engine.provenance import _load_generation_code_revision
@@ -314,7 +315,7 @@ def select_winner(
         read_revision=functools.partial(
             _load_generation_code_revision, _experiment_dir(experiment)
         ),
-        revision_sources=_ranked_revision_sources(study, trials, survivors),
+        revision_sources=_ranked_revision_sources(experiment, study, trials, survivors),
         axis=None if ranked is None else ranked.axis,
         groups=groups,
         incomplete_group=() if ranked is None else ranked.incomplete_group,
@@ -355,7 +356,7 @@ def select_winner(
         gates=gates,
         generation_id=str(best.user_attrs[GENERATION_ID_ATTR]),
         attempt_id=str(best.user_attrs[ATTEMPT_ID_ATTR]),
-        trial_dir=Path(str(best.user_attrs[TRIAL_DIR_ATTR])).name,
+        trial_dir=_trial_dir_reference(Path(str(best.user_attrs[TRIAL_DIR_ATTR]))),
         objective_provenance=objective_provenance,
         trainer_env_digest=environment_digest,
         trainer_input=dict(best.user_attrs[TRAINER_INPUT_ATTR]),
@@ -609,7 +610,7 @@ def _repeats_record(
                 "metric": value,
                 "generation_id": str(t.user_attrs[GENERATION_ID_ATTR]),
                 "attempt_id": str(t.user_attrs[ATTEMPT_ID_ATTR]),
-                "trial_dir": Path(str(t.user_attrs[TRIAL_DIR_ATTR])).name,
+                "trial_dir": _trial_dir_reference(Path(str(t.user_attrs[TRIAL_DIR_ATTR]))),
                 "objective_provenance": _trial_objective_provenance(t),
                 "trainer_input": dict(t.user_attrs[TRAINER_INPUT_ATTR]),
                 "constraints": {
@@ -650,12 +651,14 @@ def _observed_values(trial: optuna.trial.FrozenTrial, *, subject: str) -> dict[s
 
 
 def _ranked_revision_sources(
+    experiment: Experiment,
     study: optuna.Study,
     trials: Sequence[optuna.trial.FrozenTrial],
     ranked: Sequence[optuna.trial.FrozenTrial],
 ) -> dict[int, list[str]]:
     """Find the earlier generations that may have trained in each ranked trial's directory.
 
+    :param Experiment experiment: Config naming the phases whose attempts the study can hold.
     :param optuna.Study study: The study that ranks the trials.
     :param Sequence[optuna.trial.FrozenTrial] trials: The phase's full trial history.
     :param Sequence[optuna.trial.FrozenTrial] ranked: The trials eligible for selection.
@@ -666,7 +669,7 @@ def _ranked_revision_sources(
     if len(ranked) < 2 or not reruns:
         return sources
     by_number = {trial.number: trial for trial in trials}
-    attempts = producing_attempts(phase_studies_for(study))
+    attempts = producing_attempts(configured_studies(experiment, study))
     launches = directory_launches(attempts)
     for trial in reruns:
         # A malformed ancestor must not turn a code revision advisory into a refusal.

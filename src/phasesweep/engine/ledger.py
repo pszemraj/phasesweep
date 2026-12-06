@@ -567,6 +567,28 @@ def phase_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
     return _phase_studies(study._storage, names, addressed=study)
 
 
+def configured_studies(experiment: Experiment, study: optuna.Study) -> tuple[optuna.Study, ...]:
+    """Load every study of every configured phase from the storage that holds a study.
+
+    A phase can take an attempt any of them launched, so this is the set its kept attempts, and
+    the producing rows that locate their directories, come from. It reads the storage as it is
+    now, so a phase sees the trials an earlier phase of the same run wrote.
+
+    :param Experiment experiment: Config naming the phases.
+    :param optuna.Study study: A phase study, live or captured, reused as is.
+    :raises StudyStorageUnavailableError: The storage could not be read.
+    :return tuple[optuna.Study, ...]: The studies in phase order, each phase's oldest first,
+        with ``study`` first when it addresses no configured phase.
+    """
+    names = _study_names_by_phase(study._storage, experiment.experiment)
+    loaded = tuple(
+        other
+        for phase in experiment.phases
+        for other in _phase_studies(study._storage, names.get(phase.name, ()), addressed=study)
+    )
+    return loaded if study in loaded else (study, *loaded)
+
+
 def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:
     """Open live the studies a complete snapshot of the same journal holds.
 

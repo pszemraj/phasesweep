@@ -213,13 +213,15 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
 
     winners = run_experiment(experiment)
 
-    for phase, winner in winners.items():
+    for winner in winners.values():
         assert winner.metric == 0.25 and winner.constraints == {"memory": 3.0}
         assert winner.effective_overrides == {"x": 7}
         capture = winner.objective_provenance["remote_capture"]
         assert capture["run_id"] == winner.attempt_id
         assert "private" not in json.dumps(capture)
-        (directory,) = _phase_dir(experiment, phase).glob("trial_*")
+        # ``next`` takes ``first``'s trial, whose directory stays in ``first``.
+        assert winner.attempt_id == winners["first"].attempt_id and winner.trial_dir is not None
+        directory = _experiment_dir(experiment) / winner.trial_dir
         assert json.loads((directory / "receipt.json").read_text()) == [
             7,
             winner.attempt_id,

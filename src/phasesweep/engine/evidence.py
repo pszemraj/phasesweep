@@ -21,7 +21,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
-from phasesweep.engine.paths import _attempt_dir, _phase_dir
+from phasesweep.engine.paths import _attempt_dir, _experiment_dir, _phase_dir
 from phasesweep.engine.repeats import evidence_members
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -809,9 +809,8 @@ def _selection_evidence(
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     :return tuple[int, ...]: The candidates whose directory is gone, ascending.
     """
-    from phasesweep.engine.ledger import phase_studies_for
+    from phasesweep.engine.ledger import configured_studies
 
-    phase_dir = _phase_dir(experiment, phase.name)
     verification = _EvidenceVerification(experiment, phase)
     trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
     pruned: dict[int, Path] = {}
@@ -827,25 +826,27 @@ def _selection_evidence(
             "is eligible to win selection but"
         )
         try:
-            recorded = _required_trial_dir(trial).name
+            recorded_dir = _required_trial_dir(trial)
         except ValueError:
             raise TrialEvidenceMissingError(
                 f"{subject} records an invalid {TRIAL_DIR_ATTR!r} user attribute "
                 f"{trial.user_attrs.get(TRIAL_DIR_ATTR)!r}, so its evidence cannot be "
                 "located."
             ) from None
+        recorded = recorded_dir.name
         # The directory must name its own opener, even after a fresh-directory rerun.
         expected_name = _expected_trial_dir_name(trials, trial)
         if expected_name != recorded:
             if attempts is None:
-                attempts = producing_attempts(phase_studies_for(study))
+                attempts = producing_attempts(configured_studies(experiment, study))
             expected_name = _expected_trial_dir_name(trials, trial, attempts=attempts)
         if expected_name != recorded:
             raise TrialEvidenceMissingError(
                 f"{subject} records evidence directory {recorded!r}, which does "
                 f"not name the attempt that opened it (expected {expected_name!r})."
             )
-        trial_dir = phase_dir / expected_name
+        # A taken attempt's directory stays in the phase that launched it.
+        trial_dir = _phase_dir(experiment, recorded_dir.parent.name) / expected_name
         if _unavailable_trial_directory(trial_dir) is not None:
             pruned[trial.number] = trial_dir
             continue
@@ -928,7 +929,8 @@ def _verify_winner_evidence(
         )
         _validate_objective_provenance(member.objective_provenance, subject=member_subject)
         _verify_trial_evidence_dir(
-            _phase_dir(experiment, phase_name) / member.trial_dir,
+            # The record names the directory's own phase, which a taken attempt makes another.
+            _experiment_dir(experiment) / member.trial_dir,
             subject=member_subject,
             generation_id=member.generation_id,
             attempt_id=member.attempt_id,

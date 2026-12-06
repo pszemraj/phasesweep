@@ -27,7 +27,7 @@ def _member(number: int, seed: int, metric: float, observed: dict[str, float]) -
         "metric": metric,
         "generation_id": "generation-a" if number < 4 else "generation-b",
         "attempt_id": f"attempt-{number}",
-        "trial_dir": _trial_dir_name(number, f"attempt-{number}"),
+        "trial_dir": f"p/{_trial_dir_name(number, f'attempt-{number}')}",
         "objective_provenance": {"schema_version": 1, "trial": number},
         "trainer_input": {"schema_version": 1, "sha256": f"{number:064d}"},
         "constraints": {"memory": 1.0 + number},

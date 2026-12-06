@@ -227,7 +227,9 @@ def _addressed_study(
     trials = () if study is None else study.get_trials(deepcopy=False)
     plan = recorded.plans.get(name)
     if study is None or phase.inherits:
-        plan = plan_adoption(experiment, phase, inherited, study, siblings, study_name=name)
+        # Any configured phase's study can lend the phase an attempt.
+        every = [other for studies in recorded.studies.values() for other in studies]
+        plan = plan_adoption(experiment, phase, inherited, study, every, study_name=name)
     if plan is not None:
         remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
         if plan.adoption.total or plan.partial or plan.launches != (remaining, remaining):

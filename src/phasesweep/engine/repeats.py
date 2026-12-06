@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict, get_args
 from optuna.trial import TrialState
 
 from phasesweep.engine.optuna import _draw_positions
-from phasesweep.engine.paths import _parse_trial_dir_name
+from phasesweep.engine.paths import _parse_trial_dir_reference
 from phasesweep.engine.state import (
     _recorded_identity,
     _unreplaced_attempts,
@@ -504,7 +504,9 @@ def _validate_member(data: object) -> RepeatMember:
         "metric": finite_number(data["metric"], label="repeats member metric"),
         "generation_id": nonempty_text(data["generation_id"], label="repeats member generation_id"),
         "attempt_id": nonempty_text(data["attempt_id"], label="repeats member attempt_id"),
-        "trial_dir": _parse_trial_dir_name(data["trial_dir"], label="repeats member trial_dir")[0],
+        "trial_dir": _parse_trial_dir_reference(
+            data["trial_dir"], label="repeats member trial_dir"
+        ),
         "objective_provenance": provenance,
         "trainer_input": trainer_input,
         "constraints": {
