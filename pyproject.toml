@@ -167,9 +167,10 @@ disallow_any_decorated = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q -m 'not live' --strict-markers"
+addopts = "-q -m 'not live and not reference_trainers' --strict-markers"
 markers = [
     "live: tests that use real host hardware or a live external service; explicit opt-in with -m live",
+    "reference_trainers: the reference trainers of docs/development.md under a real phasesweep run; needs the dev-trainers extra; explicit opt-in with -m reference_trainers",
     "signals_own_pid: tests that signal pytest's own PID on purpose; lifts that one target from the runner signal guard in tests/conftest.py",
     "integration: slow tests with real process management, durable recovery workflows, or backend integration; excluded from the fast review tier; classification is documented in docs/development.md",
     "contract: tests that pin a cross-module contract; the commit hook and CI run them with -m 'contract and not live'",
