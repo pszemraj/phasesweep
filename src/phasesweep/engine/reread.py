@@ -581,6 +581,54 @@ def kept_attempts(
     return _allocation_order(pool), draws
 
 
+def finished_twin(
+    experiment: Experiment,
+    phase: Phase,
+    study: optuna.Study,
+    trial: optuna.trial.FrozenTrial,
+    attempts: Mapping[str, ProducingAttempt],
+) -> _Candidate | None:
+    """Find the study's finished attempt whose trainer received what a new draw's would.
+
+    A sampler can draw a configuration the study already trained, and the draw takes it instead
+    of training it again. Every attempt of another study that a slot could take is in the study
+    before the sampler draws (:func:`walk`), so only the study's own rows can match, and within
+    one study the inputs match exactly when the parameters, repeat value included, do. A
+    measurement comes first, else a failure stands as it was. A rerun takes nothing here: it
+    continues an interrupted attempt's checkpoint or retries a failure the target asked to
+    train again. An attempt still in flight is never waited for, and a timeout this phase's
+    larger limit would not have stopped is trained again (:func:`_shares_trial_timeout`).
+
+    :param Experiment experiment: Current config.
+    :param Phase phase: The phase.
+    :param optuna.Study study: The live study.
+    :param optuna.trial.FrozenTrial trial: The drawing trial, with its parameters suggested.
+    :param Mapping[str, ProducingAttempt] attempts: Producing rows by attempt ID.
+    :return _Candidate | None: The attempt with the study's row as its content, or ``None``.
+    """
+    if RERUN_OF_ATTR in trial.user_attrs:
+        return None
+    rows = {row.number: row for row in study.get_trials(deepcopy=False)}
+    limits: dict[str, float | None] = {}
+    twins = []
+    for row in rows.values():
+        attempt_id = row.user_attrs.get(ATTEMPT_ID_ATTR)
+        outcome = _parsed_trial_outcome(row.user_attrs.get(TRIAL_OUTCOME_ATTR))
+        if (
+            row.number == trial.number
+            or row.state not in (_COMPLETE, optuna.trial.TrialState.FAIL)
+            or not isinstance(attempt_id, str)
+            or outcome is None
+            or outcome.outcome not in _REREAD_OUTCOMES
+            or not _same_value(row.params, trial.params)
+        ):
+            continue
+        owner = attempts.get(attempt_id) or ProducingAttempt(study, row, rows)
+        if _shares_trial_timeout(experiment, phase, owner, limits):
+            twins.append(_Candidate(owner, dict(row.params), None, True, None, (study, row)))
+    return min(twins, key=lambda twin: twin.content.state != _COMPLETE, default=None)
+
+
 def takeable_attempts(
     experiment: Experiment,
     studies: Sequence[optuna.Study],
@@ -808,6 +856,29 @@ def _finish_asked(
     study._storage.set_trial_state_values(trial_id, state, None if value is None else [value])
 
 
+def taken_attrs(candidate: _Candidate, content: optuna.trial.FrozenTrial) -> dict[str, object]:
+    """Return what a row taking a kept attempt carries of it, wherever the attempt was trained.
+
+    The row keeps the attempt's identity, directory, evidence and trainer environment, so every
+    reader finds the attempt through it (:func:`producing_attempts`); its outcome and rerun link
+    are the taking slot's own.
+
+    :param _Candidate candidate: The kept attempt.
+    :param optuna.trial.FrozenTrial content: The attempt's row as read under the taking study.
+    :return dict[str, object]: The user attributes, without the outcome and rerun link.
+    """
+    attrs = {
+        key: value
+        for key, value in content.user_attrs.items()
+        if key not in (TRIAL_OUTCOME_ATTR, RERUN_OF_ATTR)
+    }
+    if not attrs.get(TRAINER_ENV_DIGEST_ATTR):
+        environment = _trial_environment(candidate.owner.study, candidate.owner.trial)
+        if environment is not None:
+            attrs[TRAINER_ENV_DIGEST_ATTR] = environment
+    return attrs
+
+
 def _adopted_row(
     phase: Phase,
     study: optuna.Study,
@@ -832,23 +903,17 @@ def _adopted_row(
     :param JsonObject outcome: Serialized outcome with this study's next sequence.
     :return optuna.trial.FrozenTrial: The row.
     """
-    attrs = {**content.user_attrs, TRIAL_OUTCOME_ATTR: outcome}
-    if not attrs.get(TRAINER_ENV_DIGEST_ATTR):
-        environment = _trial_environment(candidate.owner.study, candidate.owner.trial)
-        if environment is not None:
-            attrs[TRAINER_ENV_DIGEST_ATTR] = environment
+    attrs = {**taken_attrs(candidate, content), TRIAL_OUTCOME_ATTR: outcome}
     if slot.rerun is not None:
         source = slot.waiting or slot.rerun
         attrs[RERUN_OF_ATTR] = source.number
         distributions, system_attrs = source.distributions, dict(source.system_attrs)
+    elif proposal is not None:
+        distributions, system_attrs = proposal.distributions, dict(proposal.system_attrs)
     else:
-        attrs.pop(RERUN_OF_ATTR, None)
-        if proposal is not None:
-            distributions, system_attrs = proposal.distributions, dict(proposal.system_attrs)
-        else:
-            sampled = _sampling_trial_for_reread(content, study.sampler)
-            distributions = _domain(phase)
-            system_attrs = dict(sampled.system_attrs)
+        sampled = _sampling_trial_for_reread(content, study.sampler)
+        distributions = _domain(phase)
+        system_attrs = dict(sampled.system_attrs)
     return optuna.trial.FrozenTrial(
         number=len(study.get_trials(deepcopy=False)) if proposal is None else proposal.number,
         state=content.state,

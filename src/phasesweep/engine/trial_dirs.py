@@ -63,10 +63,12 @@ def producing_attempts(studies: Sequence[Study]) -> dict[str, ProducingAttempt]:
         study.study_name: {trial.number: trial for trial in study.get_trials(deepcopy=False)}
         for study in studies
     }
+    # A later draw of the same configuration takes the attempt within its own study, so the
+    # study's first row holding it, kept by walking the rows newest first, is the one that ran it.
     rows = {
         study.study_name: {
             attempt_id: trial
-            for trial in numbered[study.study_name].values()
+            for trial in reversed(numbered[study.study_name].values())
             if isinstance(attempt_id := trial.user_attrs.get(ATTEMPT_ID_ATTR), str)
         }
         for study in studies

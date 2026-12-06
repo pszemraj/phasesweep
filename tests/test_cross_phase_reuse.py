@@ -507,3 +507,46 @@ def test_a_widened_cmaes_range_grows_under_a_new_name(tmp_path: Path) -> None:
     run_experiment(_experiment(tmp_path, trainer, [renamed]))
 
     assert len(_calls(calls)) == 5
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"sampler": Sampler(type="random", seed=0)},
+        {"sampler": Sampler(type="tpe", seed=0)},
+        {
+            "sampler": Sampler(type="random", seed=0),
+            "n_trials": 6,
+            "repeats": Repeats(key="x", values=[3, 4]),
+        },
+        {"sampler": Sampler(type="random", seed=0), "n_jobs": 2, "allow_no_gpu_isolation": True},
+    ],
+    ids=["random", "tpe", "random-repeats", "two-workers"],
+)
+def test_a_draw_of_a_configuration_its_study_finished_takes_that_result(
+    tmp_path: Path, fields: dict[str, object]
+) -> None:
+    """Draws over ``y`` choices 0 and 7, whose trainer fails, train each configuration once: each later draw of it is a trial of its own that takes the result, a failure as a failure, without a launch. Under ``repeats`` each replicate trains once, and with two workers a draw trains rather than wait for an equal one in flight."""
+    trainer, calls = _trainer(tmp_path)
+    phase = Phase.model_validate(
+        {
+            "name": "p",
+            "n_trials": 5,
+            "gpu_policy": "none",
+            "search_space": {"y": CategoricalParam(type="categorical", choices=[0, 7])},
+            **fields,
+        }
+    )
+    plan = _experiment(tmp_path, trainer, [phase])
+
+    run_experiment(plan)
+
+    rows = _rows(plan, "p")
+    configurations = {f"{row.params.get('x', 0)},{row.params['y']}" for row in rows}
+    assert len(rows) == phase.n_trials > len(configurations)
+    assert {row.state.name for row in rows if row.params["y"] == 7} == {"FAIL"}
+    if phase.n_jobs == 1:
+        assert sorted(_calls(calls)) == sorted(configurations)
+    else:
+        assert len(_calls(calls)) < len(rows)

@@ -26,7 +26,7 @@ from phasesweep.engine.attempts import (
     _stale_trial_settlement,
     _trial_requires_cleanup_recovery,
 )
-from phasesweep.engine.bounds import bound_violations
+from phasesweep.engine.bounds import bound_violations, trial_bound_violations
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     PhaseTrialsFailedError,
@@ -66,9 +66,12 @@ from phasesweep.engine.progress import (
 from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import (
     Deadline,
+    _Candidate,
     adopt_kept_attempts,
     adoption_identity,
+    finished_twin,
     launch_batch,
+    taken_attrs,
 )
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
@@ -253,6 +256,8 @@ class _PhaseExecution:
     # Trials counting toward n_trials; ``finished_ordinals`` keeps the count each trial took.
     finished_trials: int = 0
     finished_ordinals: dict[int, int] = field(default_factory=dict)
+    # Trials that took a finished attempt of the study and so launched nothing.
+    taken: set[int] = field(default_factory=set)
     aborted: bool = False
     # Set once an outcome carrying this execution's abort record is durable.
     abort_recorded: bool = False
@@ -509,8 +514,49 @@ def _persist_trial_evidence(run: _PhaseExecution, trial: optuna.Trial) -> Iterat
         raise error from exc
 
 
+def _take_twin(run: _PhaseExecution, trial: optuna.Trial, twin: _Candidate) -> float:
+    """Give a drawn trial the result of the study's finished attempt with the same inputs.
+
+    The trial launches nothing and spends its trial of the target. It carries the attempt as a
+    row taken from another study does (:func:`taken_attrs`), and its outcome takes the next
+    completion sequence like any finished trial's.
+
+    :param _PhaseExecution run: The phase execution.
+    :param optuna.Trial trial: The drawn trial.
+    :param _Candidate twin: The attempt, from :func:`finished_twin`.
+    :raises TrialExecutionError: The attempt failed, so the trial fails as it did.
+    :raises _TrialLeftRunning: The attempt or the outcome could not be persisted.
+    :return float: The attempt's measured value.
+    """
+    content = twin.content
+    with _persist_trial_evidence(run, trial):
+        for key, value in taken_attrs(twin, content).items():
+            trial.set_user_attr(key, value)
+    run.taken.add(trial.number)
+    log.info(
+        "[%s/trial_%d] takes the result of trial %d, whose trainer received the same inputs.",
+        run.phase.name,
+        trial.number,
+        content.number,
+    )
+    measured = _parsed_trial_outcome(content.user_attrs.get(TRIAL_OUTCOME_ATTR))
+    if content.value is None or measured is None or measured.outcome != "success":
+        cause = None if measured is None else measured.cause
+        raise TrialExecutionError(cause or "the trainer failed")
+    _record_outcome(
+        run,
+        trial,
+        "success",
+        metric=content.value,
+        within_bounds=not trial_bound_violations(content, run.experiment),
+    )
+    return content.value
+
+
 def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     """Sample, launch the trial subprocess, extract its result and return the metric.
+
+    A draw the study already trained takes that attempt's result instead (:func:`_take_twin`).
 
     :param _PhaseExecution run: The phase execution the trial belongs to.
     :param optuna.Trial trial: The active Optuna trial being evaluated.
@@ -533,14 +579,17 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     _refuse_launch_during_shutdown()
 
     sampled = _suggest_all(trial, phase)
+    trials = {frozen.number: frozen for frozen in run.study.get_trials(deepcopy=False)}
+    attempts = producing_attempts((run.study, *run.other_studies))
+    twin = finished_twin(experiment, phase, run.study, trials[trial.number], attempts)
+    if twin is not None:
+        return _take_twin(run, trial, twin)
     overrides = trial_overrides(
         phase, _inherited_override_payload(phase, run.inherited_winners), sampled
     )
 
     attempt_id = uuid4().hex
     try:
-        trials = {frozen.number: frozen for frozen in run.study.get_trials(deepcopy=False)}
-        attempts = producing_attempts((run.study, *run.other_studies))
         directory = _trial_dir_for_attempt(
             experiment,
             phase.name,
@@ -905,8 +954,10 @@ def _after_trial(
         if outcome is not None and outcome.abort is not None:
             log.info("phase=%s ABORTED: %s", phase.name, outcome.abort["cause"])
         cleaned = not _trial_requires_cleanup_recovery(trial)
+        # A trial that took a finished attempt launched nothing to retire or publish.
+        launched = trial.number not in run.taken
         attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-        if isinstance(attempt_id, str) and attempt_id and cleaned:
+        if isinstance(attempt_id, str) and attempt_id and cleaned and launched:
             _retire_active_attempt(experiment, attempt_id)
         with run.csv_lock:
             now = time.monotonic()
@@ -920,7 +971,7 @@ def _after_trial(
                     _snapshot_trials_csv(experiment, phase, study)
                     run.csv_snapshot = (finished, now)
         complete = trial.state == optuna.trial.TrialState.COMPLETE
-        if experiment.mlflow is not None and (complete or cleaned):
+        if experiment.mlflow is not None and launched and (complete or cleaned):
             from phasesweep.tracking.publication import publish_trial
 
             publish_trial(experiment, run.generation_id, trial, run.environment_identity.values)
