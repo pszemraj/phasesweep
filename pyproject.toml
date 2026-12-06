@@ -133,10 +133,11 @@ strict_equality = true
 extra_checks = true
 
 [[tool.mypy.overrides]]
-# numpy's bundled stubs use PEP 695 `type` statements, which mypy refuses to
-# parse for a 3.11 target. PhaseSweep never imports numpy; it arrives through
-# Optuna's stubs. Skipping it keeps the 3.11 floor checkable.
-module = ["numpy.*"]
+# numpy's and jax's bundled stubs use PEP 695 syntax, which mypy refuses to
+# parse for a 3.11 target. PhaseSweep imports neither: numpy arrives through
+# Optuna's stubs, and jax, present once the dev-trainers extra is installed,
+# through wandb and scipy. Skipping them keeps the 3.11 floor checkable.
+module = ["numpy.*", "jax.*"]
 follow_imports = "skip"
 follow_imports_for_stubs = true
 
