@@ -366,12 +366,11 @@ def _recover_pre_spawn_orphan(
             raise RunRecoveryError(LAUNCH_LOCK_BUSY, action=OperatorAction.RETRY)
         if store.is_pre_spawn_orphan(run_id):
             if not confirm:
-                log_path, archive_path = store.orphan_log(run_id)
+                orphan_log = store.orphan_log(run_id)
                 log_action = ""
-                if log_path is not None:
+                if orphan_log is not None:
+                    log_path, archive_path = orphan_log
                     log_action = f" Would preserve runner log {log_path} as {archive_path}."
-                elif archive_path is not None:
-                    log_action = f" Runner log already preserved at {archive_path}."
                 emit(
                     f"Recovery preflight for {run_id}: would remove the abandoned launch "
                     f"preparation.{log_action} Re-run with --confirm to perform that action."

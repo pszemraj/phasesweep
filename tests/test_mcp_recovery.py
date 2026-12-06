@@ -16,7 +16,6 @@ import yaml
 
 import phasesweep.engine.attempts as attempts_module
 import phasesweep.mcp.recovery as mcp_recovery
-import phasesweep.mcp.runs as mcp_runs
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.engine.attempts import (
@@ -241,11 +240,9 @@ def _stage_stale_running_recovery_scaffold(
     return app, store, handle, attempt_id, recover
 
 
-@pytest.mark.parametrize(
-    "interrupted_recovery", [False, True, None], ids=["free-lease", "interrupted", "no-lease"]
-)
+@pytest.mark.parametrize("with_lease", [True, False], ids=["free-lease", "no-lease"])
 def test_operator_recovery_clears_abandoned_transactional_preparation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted_recovery: bool | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_lease: bool
 ) -> None:
     """Only a free recorded launch lease proves a pending launch can be cleared."""
     config, app, registry, store = side_effect_app(tmp_path)
@@ -256,13 +253,13 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
         experiment_id=reg.id,
         config_sha256=reg.config_sha256,
         launch_state="launching",
-        allow_cancel=interrupted_recovery is not None,
+        allow_cancel=with_lease,
     )
     log_path = store.log_path(run_id)
     recovered_log = log_path.with_suffix(".log.recovered")
     log_bytes = b"runner failed before persisting its process identity\n"
     artifacts = [registry.state_dir / "runs" / f"{run_id}.json", store.config_snapshot_path(run_id)]
-    if interrupted_recovery is None:
+    if not with_lease:
         preparation = None
         store.create(pending)
         store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
@@ -307,29 +304,12 @@ def test_operator_recovery_clears_abandoned_transactional_preparation(
 
     preparation.close()
 
-    if interrupted_recovery:
-
-        def interrupt_unlink(_path: Path, *, require_private_dir: bool) -> None:
-            raise OSError("interrupted after archiving runner log")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(mcp_runs, "unlink_durably", interrupt_unlink)
-            with pytest.raises(OSError, match="interrupted after archiving"):
-                store.clear_pre_spawn_orphan(run_id)
-        assert recovered_log.read_bytes() == log_bytes
-        assert not log_path.exists()
-        original.pop(log_path)
-        original[recovered_log] = log_bytes
-
     preflight = recover_run_cli(registry.state_dir, run_id)
 
     assert preflight.exit_code == 0, preflight.output
     assert "would remove the abandoned launch preparation" in preflight.output
-    if interrupted_recovery:
-        assert f"Runner log already preserved at {recovered_log}." in preflight.output
-    else:
-        assert f" runner log {log_path} as {recovered_log}." in preflight.output
-        assert not recovered_log.exists()
+    assert f" runner log {log_path} as {recovered_log}." in preflight.output
+    assert not recovered_log.exists()
     assert {path: path.read_bytes() for path in original} == original
 
     confirmed = recover_run_cli(registry.state_dir, run_id, confirm=True)

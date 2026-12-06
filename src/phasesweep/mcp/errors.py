@@ -382,27 +382,13 @@ class ConcurrencyLimitError(McpToolError):
 class RunCapacityUnknownError(McpToolError):
     """Raised when persisted run records cannot prove launch capacity."""
 
-    def __init__(
-        self, unreadable: Collection[UnreadableRecord], recoverable_run_ids: Sequence[str] = ()
-    ) -> None:
+    def __init__(self, unreadable: Collection[UnreadableRecord]) -> None:
         """Create a fail-closed capacity error without exposing state paths.
 
-        :param Collection[UnreadableRecord] unreadable: Distinct malformed or orphaned records.
-        :param Sequence[str] recoverable_run_ids: Safe run ids whose only
-            evidence is a provably pre-spawn config snapshot.
+        :param Collection[UnreadableRecord] unreadable: Distinct malformed or orphaned records
+            that are not abandoned launch preparations.
         """
-        recovery = ""
-        if recoverable_run_ids:
-            ids = ", ".join(repr(run_id) for run_id in recoverable_run_ids)
-            recovery = (
-                f" Pre-spawn orphan run id(s): {ids}. Ask the operator to "
-                f"{recover_run_step('RUN_ID')} for each of them."
-            )
-        listed = sorted(
-            (record.label, record.run_id is None)
-            for record in unreadable
-            if record.run_id is None or record.run_id not in recoverable_run_ids
-        )
+        listed = sorted((record.label, record.run_id is None) for record in unreadable)
         remaining = ""
         if listed:
             shown_records = listed[:_MAX_LISTED_UNREADABLE_RECORDS]
@@ -428,7 +414,7 @@ class RunCapacityUnknownError(McpToolError):
             )
         super().__init__(
             "cannot prove launch capacity: the MCP state has "
-            f"{plural(len(unreadable), 'unreadable or orphaned run record')}.{recovery}{remaining} "
+            f"{plural(len(unreadable), 'unreadable or orphaned run record')}.{remaining} "
             "Do not retry."
         )
 

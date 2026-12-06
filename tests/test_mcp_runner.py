@@ -70,6 +70,7 @@ from tests.ledger_fixtures import published_generation_id
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     SEEDED_RANDOM,
+    acknowledged_launch,
     claim_runner_handle,
     fail_prepared_snapshot_reads,
     live_runs,
@@ -131,11 +132,13 @@ def _spawned_runner(
         experiment_id="cancel_me",
     )
     store.config_snapshot_path(run_id).write_bytes(config.read_bytes())
+    launch, launch_fds = acknowledged_launch()
     cmd = [
         sys.executable,
         "-P",
         str(mcp_runner.RUNNER_SCRIPT_PATH),
         *runner_argv(store, run_id),
+        *launch,
         "--cwd",
         str(cwd),
     ]
@@ -146,6 +149,7 @@ def _spawned_runner(
             stdout=log_file,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            pass_fds=launch_fds,
         )
     try:
         yield proc
@@ -252,12 +256,14 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
         )
         snapshot = store.config_snapshot_path(run_id)
         snapshot.write_bytes(config_path.read_bytes())
+        launch, launch_fds = acknowledged_launch()
         result = subprocess.run(
             [
                 sys.executable,
                 "-P",
                 str(mcp_runner.RUNNER_SCRIPT_PATH),
                 *runner_argv(store, run_id),
+                *launch,
                 "--cwd",
                 str(tmp_path),
                 *resume_args,
@@ -266,6 +272,7 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
             text=True,
             start_new_session=True,
             timeout=30,
+            pass_fds=launch_fds,
         )
         assert result.returncode == 1, result.stderr
         terminal_before = store.status_path(run_id).read_bytes()
@@ -722,7 +729,10 @@ def test_recover_run_reconciles_hard_exit_around_publication_pointer(
     child = os.fork()
     if child == 0:
         try:
-            os._exit(mcp_runner.main([*runner_argv(store, run_id), "--cwd", str(tmp_path)]))
+            launch = acknowledged_launch()[0]
+            os._exit(
+                mcp_runner.main([*runner_argv(store, run_id), *launch, "--cwd", str(tmp_path)])
+            )
         finally:
             # Runner exceptions belong to this child process.
             os._exit(1)

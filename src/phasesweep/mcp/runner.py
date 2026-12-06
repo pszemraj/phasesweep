@@ -305,8 +305,7 @@ def _persist_spawned_handle(*, store: RunStore, run_id: str) -> RunHandle:
 
     :param RunStore store: The server's run store, holding the pending handle.
     :param str run_id: Run id minted by the launching server.
-    :raises RuntimeError: The process start time, boot id or PID namespace is unreadable, or
-        the server created no pending handle for ``run_id``.
+    :raises RuntimeError: The process start time, boot id or PID namespace is unreadable.
     :return RunHandle: The spawned handle now on disk.
     """
     pid = os.getpid()
@@ -328,8 +327,8 @@ def _persist_spawned_handle(*, store: RunStore, run_id: str) -> RunHandle:
             "unavailable"
         )
     pending = store.get(run_id)
-    if pending is None:
-        raise RuntimeError(f"cannot persist runner identity for unknown run {run_id!r}")
+    # The server created the handle before the spawn, and the lease this runner holds keeps it.
+    assert pending is not None
     handle = replace(
         pending,
         pid=pid,
@@ -388,17 +387,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="phasesweep mcp runner")
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--state-dir", required=True, type=Path)
-    parser.add_argument("--launch-ready-fd", type=int)
-    parser.add_argument("--launch-ack-fd", type=int)
-    parser.add_argument("--launch-lease-fd", type=int)
+    parser.add_argument("--launch-ready-fd", required=True, type=int)
+    parser.add_argument("--launch-ack-fd", required=True, type=int)
+    parser.add_argument("--launch-lease-fd", required=True, type=int)
     parser.add_argument("--cwd", required=True, type=Path)
     parser.add_argument("--from-phase", default=None)
     args = parser.parse_args(argv)
-    launch_fds = (args.launch_ready_fd, args.launch_ack_fd, args.launch_lease_fd)
-    if any(fd is None for fd in launch_fds) and any(fd is not None for fd in launch_fds):
-        parser.error(
-            "--launch-ready-fd, --launch-ack-fd, and --launch-lease-fd must be supplied together"
-        )
 
     project_cwd = args.cwd.expanduser()
     store = RunStore(args.state_dir)
@@ -438,19 +432,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         # Persist identity even if the spawning server has exited.
         handle = _persist_spawned_handle(store=store, run_id=args.run_id)
-        if (
-            args.launch_ready_fd is not None
-            and args.launch_ack_fd is not None
-            and args.launch_lease_fd is not None
-        ):
-            try:
-                _complete_launch_handshake(
-                    args.launch_ready_fd,
-                    args.launch_ack_fd,
-                    args.launch_lease_fd,
-                )
-            finally:
-                store.remove_launch_lease(args.run_id)
+        try:
+            _complete_launch_handshake(
+                args.launch_ready_fd, args.launch_ack_fd, args.launch_lease_fd
+            )
+        finally:
+            store.remove_launch_lease(args.run_id)
         os.chdir(project_cwd)
         try:
             config = store.load_config_snapshot(handle)

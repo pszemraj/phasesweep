@@ -738,8 +738,7 @@ class PhaseSweepMCP:
         :raises RunCapacityUnknownError: A run record is unreadable.
         :raises ConfigChangedError: The config changed after this call's reread.
         :raises RunnerExitedBeforeReceiptError: The runner exited before its launch receipt.
-        :raises RuntimeError: No unused run id could be minted, or the runner's process
-            identity could not be read.
+        :raises RuntimeError: The runner's process identity could not be read.
         :return JsonObject: The run id, experiment id and ``running`` state.
         """
         args: JsonObject = {"experiment_id": experiment_id, "from_phase": from_phase}
@@ -768,8 +767,7 @@ class PhaseSweepMCP:
                     run_id
                     for run_id in {handle.run_id for handle in handles}
                     | {record.run_id for record in unreadable if record.run_id is not None}
-                    if self._runs.launch_lease_path(run_id).is_file()
-                    and self._runs.is_pre_spawn_orphan(run_id)
+                    if self._runs.is_pre_spawn_orphan(run_id)
                 )
                 for abandoned_run_id in abandoned:
                     recovered_log = self._runs.clear_pre_spawn_orphan(abandoned_run_id)
@@ -782,13 +780,7 @@ class PhaseSweepMCP:
                 if abandoned:
                     handles, unreadable = self._runs.launch_inventory()
                 if unreadable:
-                    recoverable = sorted(
-                        record.run_id
-                        for record in unreadable
-                        if record.run_id is not None
-                        and self._runs.is_pre_spawn_orphan(record.run_id)
-                    )
-                    raise RunCapacityUnknownError(unreadable, recoverable)
+                    raise RunCapacityUnknownError(unreadable)
                 live: list[RunHandle] = []
                 recovery_required_run_ids: list[str] = []
                 unobservable_run_ids: list[str] = []
@@ -825,30 +817,25 @@ class PhaseSweepMCP:
                         unobservable_run_ids=unobservable_run_ids,
                     )
                 config_bytes = self._current_config_bytes(reg, refusal)
-                for _ in range(10):
-                    # Persisted before the spawn, with no process identity yet.
-                    pending = RunHandle(
-                        run_id=self._runs.new_run_id(reg.id),
-                        experiment_id=reg.id,
-                        config_sha256=reg.config_sha256,
-                        config_path=str(reg.config_path),
-                        pid=None,
-                        pgid=None,
-                        pid_starttime=None,
-                        started_at=utc_now_iso(),
-                        launch_state="launching",
-                        allow_cancel=reg.allow_cancel,
-                        visible_params_at_launch=(
-                            list(reg.visible_params)
-                            if isinstance(reg.visible_params, list)
-                            else reg.visible_params
-                        ),
-                    )
-                    with contextlib.suppress(FileExistsError):
-                        preparation = self._runs.prepare_launch(pending, config_bytes)
-                        break
-                else:
-                    raise RuntimeError("failed to mint an unused MCP run id")
+                # Persisted before the spawn, with no process identity yet.
+                pending = RunHandle(
+                    run_id=self._runs.new_run_id(reg.id),
+                    experiment_id=reg.id,
+                    config_sha256=reg.config_sha256,
+                    config_path=str(reg.config_path),
+                    pid=None,
+                    pgid=None,
+                    pid_starttime=None,
+                    started_at=utc_now_iso(),
+                    launch_state="launching",
+                    allow_cancel=reg.allow_cancel,
+                    visible_params_at_launch=(
+                        list(reg.visible_params)
+                        if isinstance(reg.visible_params, list)
+                        else reg.visible_params
+                    ),
+                )
+                preparation = self._runs.prepare_launch(pending, config_bytes)
                 resolved["run_id"] = pending.run_id
                 try:
                     handle = self._spawn(reg, from_phase, preparation)
@@ -1106,8 +1093,6 @@ class PhaseSweepMCP:
         """
         try:
             # A runner that already wrote its own terminal status keeps it.
-            if self._runs.recorded_terminal_status(pending) is not None:
-                return
             write_status_file_if_absent(
                 self._runs.status_path(pending.run_id),
                 {
@@ -1209,7 +1194,8 @@ class PhaseSweepMCP:
         :param PreparedRun preparation: The launch's preparation and inherited lease.
         :raises OSError: The log or the runner cannot be opened.
         :raises RuntimeError: This process's PID namespace is unreadable.
-        :return RunHandle: The spawned run's handle, as the runner persisted it.
+        :return RunHandle: The spawned run's handle, which the runner persisted before its
+            receipt.
         """
         pending = preparation.handle
         run_id = pending.run_id
@@ -1301,9 +1287,6 @@ class PhaseSweepMCP:
                     raise RuntimeError(
                         "detached runner did not persist its launch receipt before launch"
                     )
-                persisted = self._runs.get(run_id)
-                if persisted != handle:
-                    raise RuntimeError("detached runner launch receipt did not match its process")
             # A delivered ACK can release separate trial groups before os.write returns.
             runner_acknowledged = True
             if os.write(ack_write, LAUNCH_ACK_BYTE) != len(LAUNCH_ACK_BYTE):

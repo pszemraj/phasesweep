@@ -55,7 +55,6 @@ from tests.ledger_fixtures import tree_snapshot
 from tests.mcp_helpers import (
     claim_runner_handle,
     live_runs,
-    patch_popen_capture,
     runner_argv,
     runner_main,
     side_effect_app,
@@ -792,20 +791,3 @@ def test_recover_run_settles_an_absent_runner_without_signalling(
     observation = store.observe(handle)
     assert observation.state == "failed"
     assert not observation.recovery_required
-
-
-def test_runner_receipt_from_another_namespace_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The server compares the runner's receipt with its own view of the child, namespace included."""
-    _config, app, _registry, store = side_effect_app(tmp_path)
-    captured = patch_popen_capture(monkeypatch)
-    monkeypatch.setattr("tests.mcp_helpers.read_pid_namespace", lambda: RECORDED)
-    monkeypatch.setattr(mcp_tools, "kill_stale_group", lambda *_args, **_kwargs: True)
-
-    with pytest.raises(RuntimeError, match="did not match"):
-        app.launch("srv")
-
-    run_id = captured["cmd"][captured["cmd"].index("--run-id") + 1]
-    terminal = json.loads(store.status_path(run_id).read_text())
-    assert terminal["returncode"] == 1

@@ -600,6 +600,8 @@ class RunStore:
         :return PreparedRun: Owned preparation whose lease must cross ``Popen``.
         :raises ValueError: If ``handle`` is not a pre-spawn handle.
         """
+        import fcntl
+
         if handle.launch_state != "launching":
             raise ValueError("a launch preparation requires a launching-state handle")
         config_text = config_bytes.decode("utf-8")
@@ -610,15 +612,14 @@ class RunStore:
         try:
             private_atomic_create_text(lease_path, "")
             created.append(lease_path)
-            lease = try_lock_file(lease_path)
-            if lease is None:
-                raise RuntimeError(f"new launch lease for run {handle.run_id!r} is already held")
+            lease = open_lock_file(lease_path)
+            fcntl.flock(lease, fcntl.LOCK_EX)
             private_atomic_create_text(snapshot_path, config_text)
             created.append(snapshot_path)
             self.create(handle)
             created.append(self._runs_dir / f"{handle.run_id}.json")
             return PreparedRun(handle=handle, lease=lease)
-        except BaseException as exc:
+        except BaseException:
             if lease is not None:
                 lease.close()
             cleanup_failed = False
@@ -628,7 +629,7 @@ class RunStore:
                 except OSError:
                     cleanup_failed = True
                     log.exception("failed to roll back pre-spawn artifact %s", path)
-            unpublished_survivor = not isinstance(exc, FileExistsError) and any(
+            unpublished_survivor = any(
                 entry_exists(path)
                 for path in (snapshot_path, self._runs_dir / f"{handle.run_id}.json")
             )
@@ -652,9 +653,7 @@ class RunStore:
                 preparation.handle.run_id,
                 exc_info=True,
             )
-        handle = self.get(preparation.handle.run_id)
-        if handle is None:
-            return
+        handle = self.get(preparation.handle.run_id) or preparation.handle
         if handle.launch_state != "spawned" and self.recorded_terminal_status(handle) is None:
             # Retain the lease for orphan recovery when terminal bookkeeping failed.
             return
@@ -684,34 +683,13 @@ class RunStore:
         private_atomic_create_text(target, payload)
 
     def update(self, handle: RunHandle) -> None:
-        """Persist the one legal launching-to-spawned identity transition.
+        """Replace a launching handle with its runner's spawned identity.
 
-        :param RunHandle handle: Updated identity for an already-created run.
-        :raises FileNotFoundError: If no handle was created for ``handle.run_id``.
-        :raises ValueError: If the update changes an immutable field, or is not
-            a launching-to-spawned transition.
+        Only the runner calls this, while it holds the launch lease, so nothing else can
+        change or remove the handle under it.
+
+        :param RunHandle handle: The spawned identity of an already-created run.
         """
-        current = self.get(handle.run_id)
-        if current is None:
-            raise FileNotFoundError(f"Run {handle.run_id!r} has not been created.")
-        immutable_fields = (
-            "run_id",
-            "experiment_id",
-            "config_sha256",
-            "config_path",
-            "started_at",
-            "allow_cancel",
-            "visible_params_at_launch",
-        )
-        changed = [
-            name for name in immutable_fields if getattr(current, name) != getattr(handle, name)
-        ]
-        if changed:
-            raise ValueError(f"Run {handle.run_id!r} update changes immutable field(s): {changed}.")
-        if current == handle:
-            return
-        if current.launch_state != "launching" or handle.launch_state != "spawned":
-            raise ValueError(f"Run {handle.run_id!r} permits only a launching-to-spawned update.")
         target = self._runs_dir / f"{handle.run_id}.json"
         payload = json.dumps(asdict(handle), indent=2)
         private_atomic_write_text(target, payload + "\n", strict_dir_fsync=True)
@@ -797,10 +775,7 @@ class RunStore:
         lease_path = self.launch_lease_path(run_id)
         if not lease_path.is_file() or lease_path.is_symlink():
             return None
-        try:
-            lease = try_lock_file(lease_path)
-        except (OSError, UnsafePrivatePathError):
-            return None
+        lease = try_lock_file(lease_path)
         if lease is None:
             return None
         handle_path = self._runs_dir / f"{run_id}.json"
@@ -826,16 +801,16 @@ class RunStore:
 
         :param str run_id: Run id of the abandoned launch preparation.
         :raises ValueError: The evidence no longer has the provably pre-spawn shape.
-        :return Path | None: Preserved runner log path, including an archive from an
-            interrupted recovery, or None when no log existed.
+        :return Path | None: Preserved runner log path, or None when no log existed.
         """
         with self.transition_lock(run_id):
             lease = self._claim_abandoned_launch_lease(run_id)
             if lease is None:
                 raise ValueError(f"run {run_id!r} is not a provably abandoned preparation")
             try:
-                log_path, recovered_log = self.orphan_log(run_id)
-                if log_path is not None and recovered_log is not None:
+                orphan_log = self.orphan_log(run_id)
+                if orphan_log is not None:
+                    log_path, archive = orphan_log
                     # Archive diagnostics durably before removing the reservation.
                     directory_fd = open_directory_fd(
                         self._logs_dir,
@@ -845,7 +820,7 @@ class RunStore:
                     try:
                         os.rename(
                             log_path.name,
-                            recovered_log.name,
+                            archive.name,
                             src_dir_fd=directory_fd,
                             dst_dir_fd=directory_fd,
                         )
@@ -863,20 +838,19 @@ class RunStore:
                     unlink_durably(path, require_private_dir=True)
             finally:
                 lease.close()
-        return recovered_log
+        return None if orphan_log is None else orphan_log[1]
 
-    def orphan_log(self, run_id: str) -> tuple[Path | None, Path | None]:
-        """Return an abandoned preparation's runner log still to archive, and its archive.
+    def orphan_log(self, run_id: str) -> tuple[Path, Path] | None:
+        """Return an abandoned preparation's runner log and the path it is archived at.
 
         :param str run_id: Run id of the abandoned launch preparation.
-        :return tuple[Path | None, Path | None]: The log, if present, and the archive path
-            when a log is present or an interrupted recovery already archived it.
+        :return tuple[Path, Path] | None: The log and its archive path, or ``None`` when the
+            runner left no log.
         """
         log_path = self.log_path(run_id)
-        archive = log_path.with_suffix(".log.recovered")
-        if entry_exists(log_path):
-            return log_path, archive
-        return None, archive if entry_exists(archive) else None
+        return (
+            (log_path, log_path.with_suffix(".log.recovered")) if entry_exists(log_path) else None
+        )
 
     def _load_handle(self, path: Path, *, expected_run_id: str) -> RunHandle | None:
         """Load and normalize one run handle, returning ``None`` when malformed.

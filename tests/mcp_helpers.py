@@ -28,7 +28,13 @@ from phasesweep.engine.paths import _generation_summary_path
 from phasesweep.evidence.models import LogRegexExtractor
 from phasesweep.mcp import runner as mcp_runner
 from phasesweep.mcp.registry import Registry, VisibleParamsPolicy
-from phasesweep.mcp.runs import RunHandle, RunLaunchState, RunStore, write_status_file
+from phasesweep.mcp.runs import (
+    LAUNCH_ACK_BYTE,
+    RunHandle,
+    RunLaunchState,
+    RunStore,
+    write_status_file,
+)
 from phasesweep.mcp.tools import PhaseSweepMCP
 from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
@@ -462,11 +468,30 @@ def runner_main(argv: list[str], *, cwd: Path | None = None) -> int:
     :return int: Runner process exit code.
     """
     original = Path.cwd()
+    # Launch descriptors given in ``argv`` come later, so they override these.
+    launch = acknowledged_launch()[0]
     with restored_signal_ownership():
         try:
-            return mcp_runner.main([*argv, "--cwd", str(original if cwd is None else cwd)])
+            return mcp_runner.main([*launch, *argv, "--cwd", str(original if cwd is None else cwd)])
         finally:
             os.chdir(original)
+
+
+def acknowledged_launch() -> tuple[list[str], tuple[int, int, int]]:
+    """Open the launch descriptors of a runner no server spawned.
+
+    Readiness goes to ``/dev/null`` and the acknowledgement is already written, so the
+    runner's launch handshake returns at once and closes all three.
+
+    :return tuple[list[str], tuple[int, int, int]]: The runner arguments naming the
+        descriptors, and the descriptors for a spawn's ``pass_fds``.
+    """
+    ack_read, ack_write = os.pipe()
+    os.write(ack_write, LAUNCH_ACK_BYTE)
+    os.close(ack_write)
+    fds = (os.open(os.devnull, os.O_WRONLY), ack_read, os.open(os.devnull, os.O_RDONLY))
+    names = ("--launch-ready-fd", "--launch-ack-fd", "--launch-lease-fd")
+    return [arg for name, fd in zip(names, fds, strict=True) for arg in (name, str(fd))], fds
 
 
 def runner_argv(store: RunStore, run_id: str) -> list[str]:
