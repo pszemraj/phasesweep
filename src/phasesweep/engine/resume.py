@@ -34,7 +34,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import _inherited_override_payload
 from phasesweep.engine.optuna import _measured_trial_count, study_named
-from phasesweep.engine.publication_validation import ValidatedPublication
+from phasesweep.engine.publication import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
 from phasesweep.engine.selection import _phase_refusal, select_winner
 from phasesweep.engine.state import Winner, WinnerSource, _finished_trials, _recorded_identity

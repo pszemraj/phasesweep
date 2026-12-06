@@ -17,7 +17,6 @@ import phasesweep.engine.artifacts as artifact_io
 import phasesweep.engine.paths as path_ops
 import phasesweep.engine.provenance as provenance_ops
 import phasesweep.engine.publication as publication_ops
-import phasesweep.engine.publication_validation as validation_ops
 from phasesweep._metadata import __version__
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import (
@@ -305,7 +304,7 @@ def _record_superseded_publication(experiment: Experiment, *, superseding_id: st
     :raises PublicationAccessError: The current pointer cannot be read by the current user.
     :raises OSError: The record could not be written.
     """
-    target = validation_ops._read_pointer_target(experiment)
+    target = publication_ops._read_pointer_target(experiment)
     if target is None or target.generation_id == superseding_id:
         return
     if path_ops._generation_record_path(experiment, target.generation_id).exists():
@@ -343,7 +342,7 @@ def _publish_generation(
     with absorb_shutdown_signals() as absorbed:
         try:
             try:
-                publication = validation_ops._validate_generation(experiment, generation_id)
+                publication = publication_ops._validate_generation(experiment, generation_id)
             except PublicationIntegrityError as exc:
                 # An access failure keeps its own restore step: no rerun publishes until the
                 # permission is back.

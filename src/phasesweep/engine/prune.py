@@ -51,7 +51,7 @@ from phasesweep.engine.paths import (
     _winner_paths,
 )
 from phasesweep.engine.provenance import _load_generation_experiment
-from phasesweep.engine.publication_validation import _read_pointer_target, _validate_generation
+from phasesweep.engine.publication import _read_pointer_target, _validate_generation
 from phasesweep.engine.selection import rank_study
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,

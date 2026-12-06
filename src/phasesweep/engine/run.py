@@ -21,7 +21,7 @@ import phasesweep.engine.guards as guard_ops
 import phasesweep.engine.ledger as ledger_ops
 import phasesweep.engine.locking as locking_ops
 import phasesweep.engine.paths as path_ops
-import phasesweep.engine.publication_validation as validation_ops
+import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.resume as resume_ops
 from phasesweep._metadata import __version__
 from phasesweep.config.common import _validate_safe_name
@@ -674,7 +674,7 @@ def _run_experiment_inner(
             {"name": pname, "metric": w.metric, **artifact_io._winner_common_payload(w)}
             for pname, w in winners.items()
         ],
-        "artifacts": validation_ops._generation_artifact_manifest(experiment, generation_id),
+        "artifacts": publication_ops._generation_artifact_manifest(experiment, generation_id),
     }
     if experiment.override_format == "argparse":
         summary["trainer_config"] = experiment.trainer_config

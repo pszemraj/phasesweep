@@ -26,7 +26,7 @@ import pytest
 import yaml
 
 import phasesweep.engine.generation as generation_ops
-import phasesweep.engine.publication_validation as validation_ops
+import phasesweep.engine.publication as publication_ops
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import IntParam, Sampler
@@ -154,23 +154,23 @@ def test_an_unusable_summary_is_refused_before_the_pointer_commits(
         summary_path.symlink_to(elsewhere)
 
     with pytest.raises(PublicationIntegrityError, match="the summary is missing, unreadable"):
-        validation_ops._validate_generation(experiment, generation_id)
+        publication_ops._validate_generation(experiment, generation_id)
 
 
 def _fail_precommit_validation(monkeypatch: pytest.MonkeyPatch, experiment: Experiment) -> None:
     """Make the next publication's pre-commit validation raise ``RuntimeError``."""
     del experiment
-    original = validation_ops._validate_generation
+    original = publication_ops._validate_generation
 
     def fail_validation(
-        exp: Experiment, generation_id: str, *, anchor: validation_ops._PointerTarget | None = None
-    ) -> validation_ops.ValidatedPublication:
+        exp: Experiment, generation_id: str, *, anchor: publication_ops._PointerTarget | None = None
+    ) -> publication_ops.ValidatedPublication:
         # Pointer reads pass an anchor; only the pre-commit check does not.
         if anchor is None:
             raise RuntimeError("simulated pre-commit validation failure")
         return original(exp, generation_id, anchor=anchor)
 
-    monkeypatch.setattr(validation_ops, "_validate_generation", fail_validation)
+    monkeypatch.setattr(publication_ops, "_validate_generation", fail_validation)
 
 
 @pytest.mark.integration
@@ -379,17 +379,17 @@ def test_shutdown_signal_during_publication_is_absorbed_until_committed(
     """
     experiment = _stored_experiment(tmp_path)
 
-    original_validate = validation_ops._validate_generation
+    original_validate = publication_ops._validate_generation
 
     def validate_then_signal(
-        exp: Experiment, generation_id: str, *, anchor: validation_ops._PointerTarget | None = None
-    ) -> validation_ops.ValidatedPublication:
+        exp: Experiment, generation_id: str, *, anchor: publication_ops._PointerTarget | None = None
+    ) -> publication_ops.ValidatedPublication:
         validated = original_validate(exp, generation_id, anchor=anchor)
         if anchor is None:
             os.kill(os.getpid(), signal.SIGTERM)
         return validated
 
-    monkeypatch.setattr(validation_ops, "_validate_generation", validate_then_signal)
+    monkeypatch.setattr(publication_ops, "_validate_generation", validate_then_signal)
 
     try:
         with pytest.raises(PhaseSweepShutdown) as exc_info:
@@ -570,17 +570,17 @@ def test_published_reads_consume_the_bytes_validation_read(
     swapped = yaml.safe_load(validated_bytes)
     validated_metric = swapped["metric"][experiment.metric.name]
     swapped["metric"][experiment.metric.name] = validated_metric + 1.0
-    original_validate = validation_ops._validate_generation
+    original_validate = publication_ops._validate_generation
 
     def validate_then_swap(
-        exp: Experiment, generation_id: str, *, anchor: validation_ops._PointerTarget | None = None
-    ) -> validation_ops.ValidatedPublication:
+        exp: Experiment, generation_id: str, *, anchor: publication_ops._PointerTarget | None = None
+    ) -> publication_ops.ValidatedPublication:
         winner_path.write_bytes(validated_bytes)
         validated = original_validate(exp, generation_id, anchor=anchor)
         winner_path.write_text(yaml.safe_dump(swapped, sort_keys=False))
         return validated
 
-    monkeypatch.setattr(validation_ops, "_validate_generation", validate_then_swap)
+    monkeypatch.setattr(publication_ops, "_validate_generation", validate_then_swap)
 
     _, (winner,) = read_result(experiment)
     assert winner is not None

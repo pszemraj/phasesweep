@@ -56,11 +56,12 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.preview import replay_study_names
 from phasesweep.engine.provenance import _load_generation_experiment
-from phasesweep.engine.publication import PublicationPointer, _resolve_publication_pointer
-from phasesweep.engine.publication_validation import (
+from phasesweep.engine.publication import (
+    PublicationPointer,
     ValidatedWinner,
     _parse_phase_plan,
     _read_summary,
+    _resolve_publication_pointer,
     _winner_measurements,
 )
 from phasesweep.engine.repeats import (

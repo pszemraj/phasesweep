@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
     from phasesweep.engine.generation import _RecordedGeneration
     from phasesweep.engine.ledger import ValidatedLedger
-    from phasesweep.engine.publication_validation import ValidatedPublication
+    from phasesweep.engine.publication import ValidatedPublication
     from phasesweep.engine.repeats import RepeatsRecord
     from phasesweep.tracking.records import DeliveryRecord, Projection, PublishAction, RunBinding
 
@@ -238,7 +238,7 @@ def _bind_summaries(
     :raises ProcessCleanupUncertainError: A creation worker's cleanup is uncertain.
     :raises PublicationIntegrityError: A generation's artifacts no longer validate.
     """
-    from phasesweep.engine.publication_validation import _validate_generation
+    from phasesweep.engine.publication import _validate_generation
 
     for generation_id in generation_ids:
         if not tally.sending:
@@ -745,7 +745,7 @@ def _save_reading(
     """
     from phasesweep.engine.paths import _experiment_dir
     from phasesweep.engine.provenance import _load_generation_experiment
-    from phasesweep.engine.publication_validation import _validate_generation
+    from phasesweep.engine.publication import _validate_generation
 
     publication = _validate_generation(experiment, generation_id)
     bindings = {
@@ -885,7 +885,7 @@ def _generation_publication_record(
     """
     from phasesweep.engine.generation import _recorded_generation, _RecordedGeneration
     from phasesweep.engine.paths import _generation_record_path
-    from phasesweep.engine.publication_validation import _read_pointer_target
+    from phasesweep.engine.publication import _read_pointer_target
 
     # The pointer commits first; the lifecycle record after it is best-effort.
     target = _read_pointer_target(experiment)
@@ -1085,7 +1085,7 @@ def _delivery_generations(experiment: Experiment, scope: str | None, skip: str |
     :return list[str]: Generation IDs, without ``skip``.
     """
     from phasesweep.engine.paths import _experiment_dir, _generations_dir
-    from phasesweep.engine.publication_validation import _validate_generation
+    from phasesweep.engine.publication import _validate_generation
 
     root = tracking_root(experiment)
     bound = {
