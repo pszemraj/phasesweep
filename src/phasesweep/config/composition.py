@@ -55,6 +55,27 @@ def effective_inherited(phase: Phase, layer: Mapping[str, V]) -> dict[str, V]:
     return {key: value for key, value in layer.items() if key not in shadowed}
 
 
+def inherited_baselines(
+    phase: Phase, layer: Mapping[str, V], trainer_config: Mapping[str, V]
+) -> dict[str, V]:
+    """Return what each searched key's trainer would receive if a phase with ``inherits`` did not search it.
+
+    That is the value its inherited phases ran at, so a later phase's space is expected to hold it. A root phase has no such value, and neither has a key both sources lack, whose default lives inside the trainer.
+
+    :param Phase phase: The phase.
+    :param Mapping[str, V] layer: The parent layer.
+    :param Mapping[str, V] trainer_config: ``trainer_config`` flattened to dotted keys.
+    :return dict[str, V]: The parent layer's value, else ``trainer_config``'s, by searched key.
+    """
+    if not phase.inherits:
+        return {}
+    return {
+        key: layer[key] if key in layer else trainer_config[key]
+        for key in phase.search_space
+        if key in layer or key in trainer_config
+    }
+
+
 def trial_overrides(phase: Phase, layer: Mapping[str, JsonValue], params: JsonObject) -> JsonObject:
     """Compose a trial's overrides: the parent layer, then fixed overrides, then sampled values.
 

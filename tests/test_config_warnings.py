@@ -6,7 +6,7 @@ import pytest
 
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import experiment_warnings
-from tests.conftest import invoke_cli
+from tests.conftest import REPO, invoke_cli
 from tests.experiments import json_metric, phase_payload, write_experiment
 
 
@@ -90,6 +90,86 @@ def test_a_placeholder_outside_trainer_config_warns_that_it_stays_literal(tmp_pa
     assert any("'out' in phase 'warm' fixed_overrides holds {trial_dir}" in w for w in warnings)
     assert any("'tag' in phase 'warm' search_space holds {phase}" in w for w in warnings)
     assert all("Put the value in trainer_config" in w for w in warnings)
+
+
+def _chained(child_space: dict[str, object], **parent: object) -> list[dict[str, object]]:
+    """Build a root phase ``a`` and a phase ``b`` that inherits it and searches ``child_space``."""
+    return [
+        phase_payload(name="a", **parent),
+        phase_payload(name="b", inherits=["a"], search_space=child_space),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("space", "parent", "baseline"),
+    [
+        (
+            {"lr": {"type": "categorical", "choices": [0.001, 0.003]}},
+            {"fixed_overrides": {"lr": 0.0003}},
+            "0.0003",
+        ),
+        ({"lr": {"type": "float", "low": 0.001, "high": 0.01, "log": True}}, {}, "0.0002"),
+    ],
+    ids=["grid-vs-parent-fixed", "range-vs-trainer-config"],
+)
+def test_a_space_without_the_inherited_value_warns(
+    tmp_path: Path, space: dict[str, object], parent: dict[str, object], baseline: str
+) -> None:
+    """A grid or range that excludes the value the inherited phases ran at warns once per phase."""
+    (warning,) = _warnings(
+        tmp_path, trainer_config={"lr": 0.0002}, phases=_chained(space, **parent)
+    )
+
+    assert warning == (
+        f"Phase 'b': search_space lr does not contain {baseline}, the value its inherited "
+        "phases ran at; widen the space or add that value."
+    )
+
+
+@pytest.mark.parametrize(
+    ("phases", "trainer_config"),
+    [
+        (
+            [phase_payload(search_space={"lr": {"type": "float", "low": 0.1, "high": 1.0}})],
+            {"lr": 0.0002},
+        ),
+        (_chained({"lr": {"type": "float", "low": 0.1, "high": 1.0}}), {}),
+        (_chained({"lr": {"type": "int", "low": 0, "high": 8, "step": 2}}), {"lr": 4}),
+        (
+            _chained(
+                {"lr": {"type": "categorical", "choices": [0.1, 0.3]}},
+                fixed_overrides={"lr": 0.3},
+            ),
+            {"lr": 0.0002},
+        ),
+    ],
+    ids=["root", "unknown", "contained", "ancestor-fixed-inside"],
+)
+def test_no_containment_warning_without_an_excluded_inherited_value(
+    tmp_path: Path, phases: list[dict[str, object]], trainer_config: dict[str, object]
+) -> None:
+    """A root phase, a key with no configured value, and a space holding the inherited value stay silent."""
+    assert _warnings(tmp_path, trainer_config=trainer_config, phases=phases) == []
+
+
+_PACKAGED_CONFIGS = sorted(
+    [
+        *(REPO / "examples").glob("*experiment.yaml"),
+        REPO / "examples" / "example.yaml",
+        *(REPO / "examples" / "tiny_decoder_enwik8").glob("*experiment.yaml"),
+        REPO / "examples" / "tiny_decoder_enwik8" / "repeats.yaml",
+        *(REPO / "examples" / "reference_trainers").glob("*/experiment*.yaml"),
+        *(REPO / "src" / "phasesweep" / "templates").glob("*.yaml"),
+    ]
+)
+
+
+@pytest.mark.parametrize("config", _PACKAGED_CONFIGS, ids=lambda path: str(path.relative_to(REPO)))
+def test_packaged_configs_search_the_values_their_inherited_phases_ran_at(config: Path) -> None:
+    """Every shipped config's later phases search a space that holds what they inherit."""
+    warnings = experiment_warnings(load_experiment(config))
+
+    assert not [warning for warning in warnings if "its inherited phases ran at" in warning]
 
 
 def test_cmaes_warns_when_the_metric_has_bounds(tmp_path: Path) -> None:

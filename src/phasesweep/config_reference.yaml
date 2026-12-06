@@ -100,6 +100,7 @@ phases: list[object] (required)
     # Only phases declared before this one can be listed. trainer_config is not inherited, and an inherited value keeps the phase that produced it as its origin.
     # Warning: only override values are inherited, never weights or checkpoints. Load a checkpoint explicitly through trainer_config or fixed_overrides.
     # The values this phase inherits address its study, so a changed inherited value starts another study and a returning one reuses the study recorded under it; the parents' names are not part of it.
+    # A key this phase searches is expected to keep, in its space, the value the inherited phases ran at (a parent's fixed value, else trainer_config's); validate and run --dry-run warn when the space excludes it.
     inherits: list[string] = []
 
     # Fixed trainer-defined values for every trial of the phase, keyed by dotted paths of nonempty A-Z a-z 0-9 _ - segments, for example optimizer.lr.

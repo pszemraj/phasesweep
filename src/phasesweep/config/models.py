@@ -30,6 +30,7 @@ from phasesweep.config.common import (
     check_bounds,
 )
 from phasesweep.config.composition import (
+    inherited_baselines,
     local_keys,
     override_keys,
     parent_layer,
@@ -50,6 +51,7 @@ from phasesweep.config.search import (
     sampler_search_space,
     sampler_warnings,
     search_space_warnings,
+    space_contains,
 )
 from phasesweep.evidence.models import (
     POSITIONED_EXTRACTOR_KINDS,
@@ -81,7 +83,7 @@ from phasesweep.runtime.files import (
     local_storage_url,
 )
 from phasesweep.runtime.json import JsonObject, float_or_none
-from phasesweep.runtime.terminal import ReportFields
+from phasesweep.runtime.terminal import ReportFields, param_text
 from phasesweep.tracking.models import MlflowSettings
 
 OverrideFormat = Literal["yaml_file", "argparse", "hydra", "json_file"]
@@ -234,19 +236,27 @@ _TRAINER_CONFIG_PLACEHOLDERS = tuple(trial_substitutions(Path(), 0, "", ""))
 _ConfiguredValue = tuple[str, str, str, object]
 
 
+def _flat_trainer_config(experiment: Experiment) -> JsonObject:
+    """Flatten ``trainer_config`` to dotted keys for the warnings, or return nothing.
+
+    :param Experiment experiment: Loaded experiment.
+    :return JsonObject: Dotted key to leaf value; empty when the config cannot flatten.
+    """
+    try:
+        return flatten_trainer_config(experiment.trainer_config)
+    except (TypeError, ValueError):
+        # A file format may nest a mapping beside a literal dotted key; only a command-line
+        # format refuses that, in validation.
+        return {}
+
+
 def _configured_values(experiment: Experiment) -> Iterator[_ConfiguredValue]:
     """Yield every value the trainer receives as written, with where it was configured.
 
     :param Experiment experiment: Loaded experiment.
     :return Iterator[_ConfiguredValue]: ``(kind, where, key, value)`` for each flattened ``trainer_config`` value, each ``fixed_overrides`` value and each categorical choice, repeat axis included; ``kind`` is ``trainer_config``, ``fixed_overrides`` or ``choice``, and ``where`` names the phase for the last two.
     """
-    try:
-        flat = flatten_trainer_config(experiment.trainer_config)
-    except (TypeError, ValueError):
-        # A file format may nest a mapping beside a literal dotted key; only a command-line
-        # format refuses that, in validation.
-        flat = {}
-    for key, value in flat.items():
+    for key, value in _flat_trainer_config(experiment).items():
         yield "trainer_config", "trainer_config", key, value
     for phase in experiment.phases:
         for key, value in phase.fixed_overrides.items():
@@ -290,6 +300,45 @@ def _strings(value: object) -> Iterator[str]:
     elif isinstance(value, dict):
         for item in value.values():
             yield from _strings(item)
+
+
+def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
+    """Warn per phase about searched keys whose space excludes the value its inherited phases ran at.
+
+    Those phases chose their winners at that value, so a space without it never compares against them.
+
+    :param Experiment experiment: Loaded experiment.
+    :return Iterator[str]: One sentence per phase naming every such key.
+    """
+    flat = _flat_trainer_config(experiment)
+    # Each phase's fixed exports; a sampled export has no value before a run, and validation
+    # refuses a later phase that searches it.
+    exports: dict[str, JsonObject] = {}
+    for phase in experiment.phases:
+        layer = parent_layer(phase, exports)
+        missed = {
+            key: value
+            for key, value in inherited_baselines(phase, layer, flat).items()
+            if not space_contains(phase.search_space[key], value)
+        }
+        exports[phase.name] = {
+            key: value
+            for key, value in winner_overrides(phase, layer, phase.fixed_overrides, {}).items()
+            if key not in phase.search_space
+        }
+        if missed:
+            keys = " and ".join(
+                f"{key} does not contain {param_text(value)}" for key, value in missed.items()
+            )
+            fact, remedy = (
+                ("the value", "widen the space or add that value")
+                if len(missed) == 1
+                else ("the values", "widen each space or add those values")
+            )
+            yield (
+                f"Phase {phase.name!r}: search_space {keys}, {fact} its inherited phases ran at; "
+                f"{remedy}."
+            )
 
 
 def experiment_warnings(experiment: Experiment) -> list[str]:
@@ -352,6 +401,7 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
         for phase in experiment.phases
         if bounded and phase.sampler.type == "cmaes"
     )
+    warnings.extend(_baseline_warnings(experiment))
     explicit_devices = [
         repr(phase.name)
         for phase in experiment.phases

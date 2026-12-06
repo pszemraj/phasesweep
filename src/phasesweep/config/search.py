@@ -19,6 +19,7 @@ from phasesweep.config.common import (
     _Frozen,
     check_bounds,
 )
+from phasesweep.runtime.json import canonical_json_sha256
 from phasesweep.runtime.terminal import plural
 
 if TYPE_CHECKING:
@@ -145,6 +146,25 @@ SearchParam = Annotated[
     FloatParam | IntParam | CategoricalParam,
     Field(discriminator="type"),
 ]
+
+
+def space_contains(param: SearchParam, value: object) -> bool:
+    """Say whether a search parameter can draw ``value``.
+
+    A choice matches by the canonical JSON the study identity digests, so ``8`` and ``8.0`` differ as they do on the trainer's wire; a range holds a number within its bounds and on its step lattice.
+
+    :param SearchParam param: A searched parameter.
+    :param object value: The value to look for.
+    :return bool: Whether ``param`` contains ``value``.
+    """
+    if isinstance(param, CategoricalParam):
+        wanted = canonical_json_sha256(value)
+        return any(canonical_json_sha256(choice) == wanted for choice in param.choices)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    return param.low <= value <= param.high and (
+        param.step is None or lattice_steps(value, param.low, param.step) is not None
+    )
 
 
 class Repeats(_Frozen):
