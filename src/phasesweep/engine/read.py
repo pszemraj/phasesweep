@@ -58,11 +58,11 @@ from phasesweep.engine.preview import replay_study_names
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.publication import (
     PublicationPointer,
-    ValidatedWinner,
     _parse_phase_plan,
     _read_summary,
     _resolve_publication_pointer,
     _winner_measurements,
+    published_trial_ref,
 )
 from phasesweep.engine.repeats import (
     RankedGroup,
@@ -189,7 +189,7 @@ def _phase_status_payloads(
     *,
     phase_stats: Mapping[str, _PhaseTrialStats],
     trial_scope_generation_id: str | None,
-    published_winners: Mapping[str, ValidatedWinner],
+    published_winners: Mapping[str, Winner],
     winners_present: set[str],
     pending: Mapping[str, PhaseRefusal],
 ) -> list[JsonObject]:
@@ -198,7 +198,7 @@ def _phase_status_payloads(
     :param Experiment experiment: Experiment whose phases are reported.
     :param Mapping[str, _PhaseTrialStats] phase_stats: Trial statistics by phase name.
     :param str | None trial_scope_generation_id: Generation whose counts are reported.
-    :param Mapping[str, ValidatedWinner] published_winners: Published winners by phase.
+    :param Mapping[str, Winner] published_winners: Published winners by phase.
     :param set[str] winners_present: Phases whose winner the represented generation holds.
     :param Mapping[str, PhaseRefusal] pending: Pending re-read or refusal notices by phase.
     :return list[JsonObject]: One status payload per phase in declaration order.
@@ -251,18 +251,15 @@ def _phase_status_payloads(
 def _recorded_winner(winner: object, phase_name: str) -> Winner | None:
     """Read a winner file's payload, or the publication's validated winner, as a winner.
 
-    :param object winner: A decoded winner file, or a :class:`ValidatedWinner`.
+    :param object winner: A decoded winner file, or the publication's decoded winner.
     :param str phase_name: Phase the winner is exposed under.
     :return Winner | None: The winner, or ``None`` when the payload is malformed.
     """
-    if isinstance(winner, ValidatedWinner):
-        validated: ValidatedWinner | None = winner
-        data = winner.payload
-    elif isinstance(winner, Mapping):
-        validated = None
-        data = winner
-    else:
+    if isinstance(winner, Winner):
+        return winner
+    if not isinstance(winner, Mapping):
         return None
+    data = winner
     try:
         # Read the metric under its recorded name, even if the current config renamed it.
         metric_block = data.get("metric") or {}
@@ -289,16 +286,9 @@ def _recorded_winner(winner: object, phase_name: str) -> Winner | None:
         if not isinstance(raw_trial_number, str | int | float):
             raise TypeError("trial_number is not a number")
         trial_number = int(raw_trial_number)
-        if validated is None:
-            source = _parse_winner_source(data.get("winner_source"), expected_phase=phase_name)
-            metric = float(metric_block[stored_metric_name])
-            confound_block, observed, repeats = _winner_measurements(data, trial_number, metric)
-        else:
-            source = validated.source
-            confound_block = validated.confound
-            metric = validated.metric
-            repeats = validated.repeats
-            observed = dict(validated.observed)
+        source = _parse_winner_source(data.get("winner_source"), expected_phase=phase_name)
+        metric = float(metric_block[stored_metric_name])
+        confound_block, observed, repeats = _winner_measurements(data, trial_number, metric)
         provenance = data.get("objective_provenance")
         study_name = data.get("study_name")
         return Winner(
@@ -817,7 +807,7 @@ def _read_status(
                     addressed.get(phase.name),
                     experiment,
                     every[phase.name],
-                    None if winner is None else winner.trial_ref,
+                    None if winner is None else published_trial_ref(winner),
                 )
                 continue
         except StudySchemaMismatchError:
@@ -979,7 +969,7 @@ def _latest_parent_overrides(
             overrides = loaded.get("effective_overrides") if isinstance(loaded, Mapping) else None
         if not isinstance(overrides, Mapping) and validated is not None:
             published = validated.winners.get(phase.name)
-            overrides = None if published is None else published.payload.get("effective_overrides")
+            overrides = None if published is None else published.effective_overrides
         if isinstance(overrides, Mapping):
             winners[phase.name] = {str(key): value for key, value in overrides.items()}
     return winners

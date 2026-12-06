@@ -554,6 +554,55 @@ def test_manifest_rejects_malformed_reanchored_winner_provenance(
     assert read_result(experiment)[1] == []
 
 
+@pytest.mark.parametrize(
+    ("field", "error_match"),
+    [
+        pytest.param(
+            "objective_provenance",
+            "winner for phase 'p' has malformed 'phasesweep_objective_provenance' evidence "
+            "(missing source)",
+            id="objective-provenance",
+        ),
+        pytest.param(
+            "trainer_env_digest",
+            "winner for phase 'p' has no valid trainer_env_digest",
+            id="trainer-env-digest",
+        ),
+        pytest.param(
+            "metric",
+            "winner for phase 'p' has no valid metric (metric is not a finite number)",
+            id="non-finite-metric",
+        ),
+    ],
+)
+def test_manifest_rejects_a_malformed_reanchored_winner_record(
+    tmp_path: Path, field: str, error_match: str
+) -> None:
+    """A winner field that readers take as typed is checked when the publication is validated.
+
+    The summary's metric copy is changed with the winner's, so only the winner decoding can refuse
+    a non-finite metric.
+    """
+    experiment, generation_id = golden_publication(tmp_path)
+    winner = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
+    if field == "objective_provenance":
+        del winner[field]["source"]
+    elif field == "trainer_env_digest":
+        winner[field] = "not-a-digest"
+    else:
+        winner["metric"][experiment.metric.name] = float("inf")
+        summary_path = _generation_summary_path(experiment, generation_id)
+        summary = yaml.safe_load(summary_path.read_text())
+        summary["phases"][0]["metric"] = float("inf")
+        summary_path.write_text(yaml.safe_dump(summary, sort_keys=False))
+    reseal_winner(experiment, generation_id, winner)
+
+    pointer = _resolve_publication_pointer(experiment)
+    assert pointer.state == "failed"
+    assert pointer.error is not None
+    assert error_match in pointer.error
+
+
 def test_published_reads_consume_the_bytes_validation_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

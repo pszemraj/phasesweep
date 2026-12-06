@@ -709,7 +709,8 @@ def _reading_attempts(
             _warn_unreadable_phase(phase, exc)
             continue
         study = study_named(studies, winner.study_name)
-        if study is None:
+        sequence = winner.study_outcome_sequence
+        if study is None or sequence is None:
             continue
         recovered = _cleanup_recovered_trial_numbers(study)
         for trial in study.get_trials(deepcopy=False):
@@ -717,7 +718,7 @@ def _reading_attempts(
             if not isinstance(attempt_id, str) or attempt_id not in bound or attempt_id in trials:
                 continue
             outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
-            if outcome is None or outcome.sequence > winner.study_outcome_sequence:
+            if outcome is None or outcome.sequence > sequence:
                 continue
             trials[attempt_id] = _AttemptTrial(trial, trial.number in recovered)
     directories = [bound[attempt_id] for attempt_id in trials]
@@ -749,9 +750,7 @@ def _save_reading(
 
     publication = _validate_generation(experiment, generation_id)
     bindings = {
-        name: validate_binding(
-            json_path(winner.payload, "objective_provenance", "remote_capture", "binding")
-        )
+        name: validate_binding(json_path(winner.objective_provenance, "remote_capture", "binding"))
         for name, winner in publication.winners.items()
     }
     timestamp = _generation_timestamp(experiment, generation_id) if ended else None

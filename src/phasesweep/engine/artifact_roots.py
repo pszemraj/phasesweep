@@ -23,7 +23,7 @@ from phasesweep.engine.paths import (
     _artifact_root_identity,
     _experiment_dir,
 )
-from phasesweep.engine.publication import usable_publication
+from phasesweep.engine.publication import published_trial_ref, usable_publication
 from phasesweep.engine.state import ARTIFACT_ROOT_ATTR
 from phasesweep.errors import (
     FRESH_STUDY,
@@ -308,7 +308,9 @@ def _check_published_phase_studies(
         if (winner := validated.winners.get(phase_name)) is None:
             continue
         try:
-            missing = published_history_issue(loaded.get(phase_name, ()), winner.trial_ref)
+            missing = published_history_issue(
+                loaded.get(phase_name, ()), published_trial_ref(winner)
+            )
         except Exception as exc:
             raise StudyStorageUnavailableError.rewrap(
                 exc,

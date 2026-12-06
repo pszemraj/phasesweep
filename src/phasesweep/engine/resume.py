@@ -47,7 +47,7 @@ from phasesweep.engine.study_policy import (
     _validate_trial_target,
 )
 from phasesweep.errors import OperatorAction, short_digest
-from phasesweep.runtime.json import JsonObject, json_map, json_object, json_required
+from phasesweep.runtime.json import JsonObject
 
 # The only way past a skipped phase's published winner when no study outlives the run.
 _WITHOUT_FROM_PHASE_IN_MEMORY = "without --from-phase to start every phase again"
@@ -192,11 +192,11 @@ def _load_winner(
             f"Winner file missing for phase {phase.name!r}: {absent}", remediation=step
         )
     path = path_ops._generation_winner_path(experiment, publication.generation_id, phase.name)
-    validated = publication.winners[phase.name]
-    data = validated.payload
+    winner = publication.winners[phase.name]
 
     current_fp = fingerprint_ops._phase_fingerprint(experiment, phase, inherited_winners)
-    stored_fp = validated.phase_fingerprint
+    stored_fp, stored_env_digest = winner.phase_fingerprint, winner.trainer_env_digest
+    assert stored_fp is not None and stored_env_digest is not None, "publication decoding sets both"
     if stored_fp != current_fp:
         reading_changed = False
         if experiment.persistent:
@@ -236,9 +236,7 @@ def _load_winner(
             ),
         )
 
-    completion = data["completion"]
-    assert isinstance(completion, Mapping)  # manifest validation refuses any other shape
-    if completion.get("incomplete") is True and not phase.allow_incomplete_on_timeout:
+    if winner.completion.get("incomplete") is True and not phase.allow_incomplete_on_timeout:
         # Without the opt-in, running the phase continues the work its deadline left
         # (study_policy._at_accepted_partial_target), so that step leads.
         finish = (
@@ -254,41 +252,8 @@ def _load_winner(
         )
 
     try:
-        stored_env_digest = json_required(
-            data["trainer_env_digest"], str, label="trainer_env_digest"
-        )
-        _check_repeats_axis(validated.repeats, phase.repeats)
-        constraints = json_map(data.get("constraints") or {}, int, float)
-        if constraints is None:
-            raise TypeError("constraints must map names to numbers")
-        gates = data.get("gates") or []
-        if not isinstance(gates, list):
-            raise TypeError("gates must be a list")
-        # Manifest validation proved trial_number, generation_id and attempt_id equal to the
-        # parsed winner_source's.
-        winner = Winner(
-            trial_number=validated.source.trial_number,
-            params=json_object(data["params"]),
-            effective_overrides=json_object(data["effective_overrides"]),
-            metric=validated.metric,
-            constraints={k: float(v) for k, v in constraints.items()},
-            gates=[json_object(item) for item in gates if isinstance(item, dict)],
-            completion=json_object(completion),
-            phase_fingerprint=stored_fp,
-            study_name=validated.study_name,
-            study_outcome_sequence=validated.study_outcome_sequence,
-            generation_id=validated.source.generation_id,
-            attempt_id=validated.source.attempt_id,
-            trial_dir=validated.trial_dir,
-            source=validated.source,
-            objective_provenance=json_object(data["objective_provenance"]),
-            trainer_input=json_object(data["trainer_input"]),
-            trainer_env_digest=stored_env_digest,
-            confound=validated.confound.copy(),
-            observed=dict(validated.observed),
-            repeats=validated.repeats,
-        )
-    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        _check_repeats_axis(winner.repeats, phase.repeats)
+    except ValueError as exc:
         raise WinnerIntegrityError(
             f"Winner file {path} is invalid or incomplete for skipped phase {phase.name!r}: {exc}"
         ) from exc

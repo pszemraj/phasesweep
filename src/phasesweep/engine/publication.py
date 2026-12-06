@@ -17,7 +17,11 @@ from phasesweep.config.models import Constraint, Experiment, Metric, _metric_sem
 from phasesweep.config.search import Repeats
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.confound import ConfoundBlock, _validate_confound_block
-from phasesweep.engine.errors import PublicationAccessError, PublicationIntegrityError
+from phasesweep.engine.errors import (
+    PublicationAccessError,
+    PublicationIntegrityError,
+    TrialEvidenceMissingError,
+)
 from phasesweep.engine.optuna import _study_phase, _TrialRef
 from phasesweep.engine.provenance import CodeRevision, _parse_code_revision
 from phasesweep.engine.repeats import RepeatsRecord, _check_repeats_axis, _validate_repeats_block
@@ -25,7 +29,7 @@ from phasesweep.engine.state import (
     _GENERATION_FILE_FILENAMES,
     GENERATION_CONFIG_SNAPSHOT_FILENAME,
     PublicationState,
-    WinnerSource,
+    Winner,
     _parse_winner_source,
     _validate_observed_block,
 )
@@ -39,6 +43,8 @@ from phasesweep.runtime.files import file_sha256, read_bytes_below
 from phasesweep.runtime.json import (
     JsonObject,
     RecordFormatError,
+    finite_number,
+    json_map,
     json_object,
     json_required,
     strict_json_loads,
@@ -66,23 +72,6 @@ class GenerationProvenance(NamedTuple):
 
 
 @dataclass(frozen=True)
-class ValidatedWinner:
-    """One published winner artifact exactly as manifest validation read it."""
-
-    payload: Mapping[str, object]
-    study_name: str
-    study_outcome_sequence: int
-    metric: float
-    source: WinnerSource
-    trial_ref: _TrialRef | None
-    trial_dir: str
-    phase_fingerprint: str
-    confound: ConfoundBlock
-    observed: dict[str, float]
-    repeats: RepeatsRecord | None
-
-
-@dataclass(frozen=True)
 class ValidatedPublication:
     """Everything one validation of a generation read, so no consumer rereads an artifact."""
 
@@ -96,8 +85,8 @@ class ValidatedPublication:
     metric: JsonObject
     #: The bounds under which this generation's winners were selected.
     bounds: JsonObject
-    #: Every manifest-listed winner, keyed by the phase that exposes it.
-    winners: Mapping[str, ValidatedWinner]
+    #: Every manifest-listed winner, decoded in full, keyed by the phase that exposes it.
+    winners: Mapping[str, Winner]
     argparse_trainer_config: JsonObject | None
     code_revision: CodeRevision | None
     config_snapshot: bytes
@@ -303,6 +292,147 @@ def _winner_measurements(
     return confound, observed, repeats
 
 
+def _decode_winner(
+    payload: Mapping[str, object], phase: str, *, experiment_name: str, metric_name: str | None
+) -> Winner:
+    """Decode a winner file into the complete winner it records, checking every field's shape.
+
+    :param Mapping[str, object] payload: The parsed winner file.
+    :param str phase: Phase the winner is exposed under.
+    :param str experiment_name: Experiment whose study must have selected the winner.
+    :param str | None metric_name: Name the metric is recorded under, or ``None`` to read the
+        record's one metric under whatever name it was recorded with.
+    :raises ValueError: A field is missing or malformed; the message names the phase.
+    :return Winner: The winner, with every persisted field set.
+    """
+    # Evidence imports the artifact-root checks, which import this module.
+    from phasesweep.engine.evidence import _validate_objective_provenance
+
+    def invalid(reason: str) -> ValueError:
+        return ValueError(f"winner for phase {phase!r} {reason}")
+
+    block = payload.get("metric")
+    if not isinstance(block, Mapping):
+        raise invalid("has no valid metric")
+    if metric_name is None:
+        recorded = [key for key in block if key != "goal"]
+        if len(recorded) != 1:
+            raise invalid("has no valid metric")
+        metric_name = str(recorded[0])
+    try:
+        metric = finite_number(block.get(metric_name), label="metric")
+    except ValueError as exc:
+        raise invalid(f"has no valid metric ({exc})") from exc
+    try:
+        trial_dir, _number, _attempt = path_ops._parse_trial_dir_name(
+            payload.get("trial_dir"), label="winner trial_dir"
+        )
+    except ValueError as exc:
+        raise invalid(f"has {exc}") from exc
+    # Carried winners retain their original execution identities.
+    for id_field in ("generation_id", "attempt_id"):
+        recorded_id = payload.get(id_field)
+        if (
+            not isinstance(recorded_id, str)
+            or not recorded_id
+            or (id_field == "generation_id" and not SAFE_NAME_PATTERN.fullmatch(recorded_id))
+        ):
+            raise invalid(f"has no valid {id_field}")
+    phase_fingerprint = payload.get("phase_fingerprint")
+    if not is_sha256_hex(phase_fingerprint):
+        raise invalid("has no valid phase_fingerprint")
+    study_name = payload.get("study_name")
+    if not isinstance(study_name, str) or _study_phase(study_name) != (experiment_name, phase):
+        raise invalid("has no valid study_name")
+    study_outcome_sequence = payload.get("study_outcome_sequence")
+    if type(study_outcome_sequence) is not int or study_outcome_sequence < 1:
+        raise invalid("has no valid study_outcome_sequence")
+    try:
+        source = _parse_winner_source(payload.get("winner_source"), expected_phase=phase)
+    except ValueError as exc:
+        raise invalid(f"has no valid winner_source ({exc})") from exc
+    for id_field, parsed_value in (
+        ("trial_number", source.trial_number),
+        ("generation_id", source.generation_id),
+        ("attempt_id", source.attempt_id),
+    ):
+        if parsed_value != payload.get(id_field):
+            raise invalid(f"has a winner_source that disagrees with its {id_field}")
+    if not isinstance(payload.get("completion"), Mapping):
+        raise invalid("has no completion metadata")
+    try:
+        confound, observed, repeats = _winner_measurements(payload, source.trial_number, metric)
+    except ValueError as exc:
+        raise invalid(str(exc)) from exc
+    records: dict[str, JsonObject] = {}
+    for key in ("params", "effective_overrides", "completion", "trainer_input"):
+        try:
+            records[key] = json_object(payload.get(key))
+        except ValueError as exc:
+            raise invalid(f"has no valid {key} ({exc})") from exc
+    raw_constraints = json_map(payload.get("constraints"), int, float)
+    raw_gates = payload.get("gates")
+    try:
+        if raw_constraints is None:
+            raise ValueError("constraints must map names to numbers")
+        constraints = {key: float(value) for key, value in raw_constraints.items()}
+        if not isinstance(raw_gates, list):
+            raise ValueError("gates must be a list")
+        gates = [json_object(gate) for gate in raw_gates]
+    except (ValueError, OverflowError) as exc:
+        raise invalid(f"has no valid constraints or gates ({exc})") from exc
+    try:
+        provenance = json_object(payload.get("objective_provenance"))
+        _validate_objective_provenance(provenance, subject=f"winner for phase {phase!r}")
+    except (ValueError, TrialEvidenceMissingError) as exc:
+        raise ValueError(str(exc)) from exc
+    trainer_env_digest = payload.get("trainer_env_digest")
+    if not is_sha256_hex(trainer_env_digest):
+        raise invalid("has no valid trainer_env_digest")
+    return Winner(
+        trial_number=source.trial_number,
+        params=records["params"],
+        effective_overrides=records["effective_overrides"],
+        metric=metric,
+        constraints=constraints,
+        gates=gates,
+        completion=records["completion"],
+        phase_fingerprint=phase_fingerprint,
+        study_name=study_name,
+        study_outcome_sequence=study_outcome_sequence,
+        generation_id=source.generation_id,
+        attempt_id=source.attempt_id,
+        trial_dir=trial_dir,
+        source=source,
+        objective_provenance=provenance,
+        trainer_input=records["trainer_input"],
+        trainer_env_digest=trainer_env_digest,
+        confound=confound,
+        observed=observed,
+        repeats=repeats,
+    )
+
+
+def published_trial_ref(winner: Winner) -> _TrialRef:
+    """Name a decoded published winner's trial and the counts its study held when it was selected.
+
+    :param Winner winner: A winner :func:`_decode_winner` returned.
+    :return _TrialRef: Its trial identity, study and completion counts.
+    """
+    finished, measured = (
+        count if type(count := winner.completion.get(key)) is int and count >= 0 else None
+        for key in ("finished_trials", "measured_trials")
+    )
+    return _TrialRef(
+        winner.trial_number,
+        winner.generation_id,
+        winner.attempt_id,
+        finished,
+        measured,
+        study_name=winner.study_name,
+    )
+
+
 def _validate_generation(
     experiment: Experiment, generation_id: str, *, anchor: _PointerTarget | None = None
 ) -> ValidatedPublication:
@@ -370,7 +500,7 @@ def _validate_generation(
         if name not in phase_items:
             raise fail(f"artifact manifest lists a winner for unknown phase {name!r}")
 
-    winners: dict[str, ValidatedWinner] = {}
+    winners: dict[str, Winner] = {}
     for name, entry in listed.items():
         artifact_path = path_ops._phase_winner_path(generation_dir, name)
         try:
@@ -397,19 +527,6 @@ def _validate_generation(
         metric_block = payload.get("metric")
         if not isinstance(metric_block, Mapping) or metric_block.get("goal") != metric["goal"]:
             raise fail(f"winner for phase {name!r} has a mismatched metric goal")
-        value = metric_block.get(metric_name)
-        try:
-            metric_value = float(value) if isinstance(value, (int, float)) else None
-        except OverflowError:
-            metric_value = None
-        if metric_value is None or metric_value != item.get("metric"):
-            raise fail(f"winner for phase {name!r} disagrees with the summary metric value")
-        try:
-            trial_dir, _number, _attempt = path_ops._parse_trial_dir_name(
-                payload.get("trial_dir"), label="winner trial_dir"
-            )
-        except ValueError as exc:
-            raise fail(f"winner for phase {name!r} has {exc}") from exc
         for member in (
             "params",
             "effective_overrides",
@@ -424,85 +541,21 @@ def _validate_generation(
         ):
             if (member in payload) != (member in item) or payload.get(member) != item.get(member):
                 raise fail(f"winner for phase {name!r} disagrees with the summary {member}")
-        # Carried winners retain their original execution identities.
-        for id_field in ("generation_id", "attempt_id"):
-            recorded = payload.get(id_field)
-            if (
-                not isinstance(recorded, str)
-                or not recorded
-                or (id_field == "generation_id" and not SAFE_NAME_PATTERN.fullmatch(recorded))
-            ):
-                raise fail(f"winner for phase {name!r} has no valid {id_field}")
-        phase_fingerprint = payload.get("phase_fingerprint")
-        if not is_sha256_hex(phase_fingerprint):
-            raise fail(f"winner for phase {name!r} has no valid phase_fingerprint")
-        study_name = payload.get("study_name")
-        if not isinstance(study_name, str) or _study_phase(study_name) != (
-            experiment.experiment,
-            name,
-        ):
-            raise fail(f"winner for phase {name!r} has no valid study_name")
-        study_outcome_sequence = payload.get("study_outcome_sequence")
-        if type(study_outcome_sequence) is not int or study_outcome_sequence < 1:
-            raise fail(f"winner for phase {name!r} has no valid study_outcome_sequence")
         try:
-            parsed_source = _parse_winner_source(payload.get("winner_source"), expected_phase=name)
-        except ValueError as exc:
-            raise fail(f"winner for phase {name!r} has no valid winner_source ({exc})") from exc
-        for id_field, parsed_value in (
-            ("trial_number", parsed_source.trial_number),
-            ("generation_id", parsed_source.generation_id),
-            ("attempt_id", parsed_source.attempt_id),
-        ):
-            if parsed_value != payload.get(id_field):
-                raise fail(
-                    f"winner for phase {name!r} has a winner_source "
-                    f"that disagrees with its {id_field}"
-                )
-        completion = payload.get("completion")
-        if not isinstance(completion, Mapping):
-            raise fail(f"winner for phase {name!r} has no completion metadata")
-        try:
-            confound, observed, repeats = _winner_measurements(
-                payload, parsed_source.trial_number, metric_value
+            winner = _decode_winner(
+                payload, name, experiment_name=experiment.experiment, metric_name=metric_name
             )
         except ValueError as exc:
-            raise fail(f"winner for phase {name!r} {exc}") from exc
+            raise fail(str(exc)) from exc
+        if winner.metric != item.get("metric"):
+            raise fail(f"winner for phase {name!r} disagrees with the summary metric value")
         try:
             if name not in provenance.repeats:
                 raise ValueError("the config snapshot plans no such phase")
-            _check_repeats_axis(repeats, provenance.repeats[name])
+            _check_repeats_axis(winner.repeats, provenance.repeats[name])
         except ValueError as exc:
             raise fail(f"winner for phase {name!r} has no valid repeats block ({exc})") from exc
-        finished, measured = (
-            count if type(count := completion.get(key)) is int and count >= 0 else None
-            for key in ("finished_trials", "measured_trials")
-        )
-        trial_ref = (
-            _TrialRef(
-                parsed_source.trial_number,
-                parsed_source.generation_id,
-                parsed_source.attempt_id,
-                finished,
-                measured,
-                study_name=study_name,
-            )
-            if type(item.get("trial_number")) is int
-            else None
-        )
-        winners[name] = ValidatedWinner(
-            payload=payload,
-            study_name=study_name,
-            study_outcome_sequence=study_outcome_sequence,
-            metric=metric_value,
-            source=parsed_source,
-            trial_ref=trial_ref,
-            trial_dir=trial_dir,
-            phase_fingerprint=phase_fingerprint,
-            confound=confound,
-            observed=observed,
-            repeats=repeats,
-        )
+        winners[name] = winner
     for _, phase, _ in path_ops._winner_paths(generation_dir):
         if phase not in listed:
             raise fail(f"namespace contains an unlisted winner artifact for phase {phase!r}")
