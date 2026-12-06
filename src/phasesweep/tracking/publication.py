@@ -73,6 +73,7 @@ if TYPE_CHECKING:
     from phasesweep.engine.generation import _RecordedGeneration
     from phasesweep.engine.ledger import ValidatedLedger
     from phasesweep.engine.publication_validation import ValidatedPublication
+    from phasesweep.engine.repeats import RepeatsRecord
     from phasesweep.tracking.records import DeliveryRecord, Projection, PublishAction, RunBinding
 
 log = logging.getLogger(__name__)
@@ -781,6 +782,27 @@ def _save_reading(
     _save_generation_intents(experiment, publication, bindings, superseded=superseded)
 
 
+def _repeats_reference(repeats: RepeatsRecord | None) -> dict[str, object]:
+    """Name the reducer and member runs behind a repeat group's reduced winner metric.
+
+    The reference's ``run_id`` is the last member's run, which never scored the reduced value alone.
+
+    :param RepeatsRecord | None repeats: The winner's validated ``repeats`` block, if it has one.
+    :return dict[str, object]: ``reduce`` and ``member_run_ids``, or nothing without repeats.
+    """
+    if repeats is None:
+        return {}
+    return {
+        "reduce": repeats["reduce"],
+        "member_run_ids": [
+            validate_binding(
+                json_path(member["objective_provenance"], "remote_capture", "binding")
+            )["run_id"]
+            for member in repeats["members"]
+        ],
+    }
+
+
 def _save_generation_intents(
     experiment: Experiment,
     publication: ValidatedPublication,
@@ -806,6 +828,7 @@ def _save_generation_intents(
                 "run_id": bindings[item["name"]]["run_id"],
                 "metric": item["metric"],
                 "effective_overrides": item["effective_overrides"],
+                **_repeats_reference(publication.winners[item["name"]].repeats),
             }
         )
         for item in phases

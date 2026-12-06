@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Literal, TypeAlias
 
 # Optuna ledger: study and trial attrs, guarded by STUDY_SCHEMA_VERSION.
-STUDY_SCHEMA_VERSION = 28
+STUDY_SCHEMA_VERSION = 29
 PHASE_IDENTITY_SCHEMA_VERSION = 4
 # Increment the schema versions when their fingerprint payloads change.
 FINGERPRINT_SCHEMA_VERSION = 14
@@ -28,7 +28,7 @@ MLFLOW_QUERY_REVISION = 1
 
 # Artifact root: generations, winners and trial records, guarded by
 # ARTIFACT_ROOT_BINDING_SCHEMA_VERSION.
-ARTIFACT_ROOT_BINDING_SCHEMA_VERSION = 36
+ARTIFACT_ROOT_BINDING_SCHEMA_VERSION = 37
 GENERATION_SUMMARY_SCHEMA_VERSION = 10
 PUBLICATION_POINTER_SCHEMA_VERSION = 2
 # generation_id_source records whether the caller supplied the generation ID or the engine minted it.
@@ -43,8 +43,8 @@ TRACKING_RECEIPT_SCHEMA_VERSION = 1
 SOURCE_SCHEMA_VERSION = 2
 # MLflow tracking records: run identities and bindings, pending creations, inherited runs
 # and delivery records. Identities and bindings are also copied into evidence provenance.
-MlflowRecordSchemaVersion: TypeAlias = Literal[1]
-MLFLOW_RECORD_SCHEMA_VERSION: MlflowRecordSchemaVersion = 1
+MlflowRecordSchemaVersion: TypeAlias = Literal[2]
+MLFLOW_RECORD_SCHEMA_VERSION: MlflowRecordSchemaVersion = 2
 
 # Runtime records in each attempt directory under the artifact root, guarded by
 # ARTIFACT_ROOT_BINDING_SCHEMA_VERSION. The guardian runs without the package, so the

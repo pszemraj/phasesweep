@@ -31,6 +31,7 @@ from phasesweep.engine.state import ATTEMPT_ID_ATTR, CLEANUP_CONFIRMED_ATTR
 from phasesweep.errors import ProcessCleanupUncertainError, UnsafeProcessCleanupError
 from phasesweep.evidence.evaluation import TrialContext
 from phasesweep.evidence.mlflow import compile_query
+from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
 from phasesweep.runtime import process, shutdown
 from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking import mlflow as worker
@@ -42,7 +43,7 @@ from tests.conftest import ManualClock, addressed_phase_study, install_manual_cl
 
 def mlflow_binding():
     return {
-        "schema_version": 1,
+        "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
         "tracking_uri": "http://localhost:5000",
         "experiment_id": "1",
         "run_id": "native-id",

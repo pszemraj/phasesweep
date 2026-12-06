@@ -207,7 +207,6 @@ class PendingCreation(TypedDict):
 
     schema_version: MlflowRecordSchemaVersion
     identity: RunIdentity
-    run_name: str
 
 
 class CaptureRequest(TypedDict):

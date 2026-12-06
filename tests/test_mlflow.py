@@ -356,10 +356,13 @@ _ABSENT = {"found": False}
 
 
 def _write_pending(path, identity):
+    from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
     from phasesweep.tracking import session
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    session.write_record(path, {"schema_version": 1, "identity": identity, "run_name": "r"})
+    session.write_record(
+        path, {"schema_version": MLFLOW_RECORD_SCHEMA_VERSION, "identity": identity}
+    )
     return path
 
 

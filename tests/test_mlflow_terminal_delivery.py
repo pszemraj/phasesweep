@@ -42,7 +42,11 @@ from phasesweep.engine.state import (
     _trial_interrupted,
 )
 from phasesweep.errors import ProcessCleanupUncertainError, UnsafeProcessCleanupError
-from phasesweep.formats import SOURCE_SCHEMA_VERSION, STUDY_SCHEMA_VERSION
+from phasesweep.formats import (
+    MLFLOW_RECORD_SCHEMA_VERSION,
+    SOURCE_SCHEMA_VERSION,
+    STUDY_SCHEMA_VERSION,
+)
 from phasesweep.runtime import process
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.tracking import mlflow as worker
@@ -297,7 +301,9 @@ def test_failed_invocation_leaves_a_pending_trials_managed_run_open_only_when_pe
             },
         ),
     )
-    write_record(directory / INHERITS_FILE, {"schema_version": 1, "inherits": {}})
+    write_record(
+        directory / INHERITS_FILE, {"schema_version": MLFLOW_RECORD_SCHEMA_VERSION, "inherits": {}}
+    )
     requests = []
     monkeypatch.setattr(publication, "call_tracking", lambda *args: requests.append(args[2]))
     publication.deliver_closeout(experiment, ledger, generation, error=RuntimeError("outage"))

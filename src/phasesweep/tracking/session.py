@@ -563,7 +563,6 @@ def _create_bound(
         record: PendingCreation = {
             "schema_version": MLFLOW_RECORD_SCHEMA_VERSION,
             "identity": identity,
-            "run_name": run_name,
         }
         write_record(pending, record)
         request: CreateAction = {"action": "create", "binding": identity, "run_name": run_name}

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
 from phasesweep.runtime.json import JsonObject
 from phasesweep.tracking import session
 from phasesweep.tracking.records import TrackingAction
@@ -29,7 +30,7 @@ def test_expired_creation_with_no_run_is_retired_and_created_once(
     bind, path = mlflow_binder(tmp_path, slot, experiment=experiment)
     pending = path.with_name(f"{path.stem}.pending.json")
     session.write_record(
-        pending, {"schema_version": 1, "identity": attempt_identity(), "run_name": "r"}
+        pending, {"schema_version": MLFLOW_RECORD_SCHEMA_VERSION, "identity": attempt_identity()}
     )
     expired = time.time() - experiment.mlflow.timeout_seconds - 1
     os.utime(pending, (expired, expired))
