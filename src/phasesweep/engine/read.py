@@ -105,6 +105,7 @@ from phasesweep.engine.status_refusals import (
     _pending_study_notices,
     _phase_refusals,
 )
+from phasesweep.engine.study_policy import _trial_target
 from phasesweep.engine.trial_dirs import (
     producing_attempts,
     reused_checkpoint_warnings,
@@ -189,7 +190,8 @@ class PhaseStatus:
 
     phase: str
     stats: _PhaseTrialStats
-    n_trials: int
+    #: Finished trials at which the engine completes the phase, reported as ``n_trials``.
+    target: int
     #: Counts of the trials the reported generation produced.
     generation_trials: dict[str, int]
     published_study_unavailable: bool
@@ -205,7 +207,7 @@ class PhaseStatus:
         notice = self.reread_pending
         return {
             "trials": dict(stats.counts),
-            "n_trials": self.n_trials,
+            "n_trials": self.target,
             "generation_trials": dict(self.generation_trials),
             "trial_data_available": stats.available,
             "published_study_unavailable": self.published_study_unavailable,
@@ -899,11 +901,16 @@ def _read_status(
         except Exception as exc:
             log_storage_read_failure(ledger, phase, exc)
         notice = pending.get(phase.name)
+        study = addressed.get(phase.name) if stats.available else None
         phases.append(
             PhaseStatus(
                 phase=phase.name,
                 stats=stats,
-                n_trials=phase.n_trials,
+                target=(
+                    phase.n_trials
+                    if study is None
+                    else _trial_target(phase, study.get_trials(deepcopy=False))
+                ),
                 generation_trials=(
                     dict(stats.generation_counts.get(trial_scope_generation_id, {}))
                     if trial_scope_generation_id
@@ -1007,8 +1014,10 @@ class TrialTable:
     columns: tuple[str, ...]
     #: ``state`` is ``INFEASIBLE`` for a COMPLETE trial violating a constraint or metric bound.
     rows: tuple[JsonObject, ...]
-    #: Rows counting toward the phase's ``n_trials``.
+    #: Rows counting toward the phase's target.
     finished: int
+    #: Finished trials at which the engine completes the phase.
+    target: int
     #: ``(state, count)`` of uncounted rows; ``INTERRUPTED`` counts only trials no rerun names.
     uncounted: tuple[tuple[str, int], ...]
     groups: tuple[RepeatGroupView, ...] = ()
@@ -1299,6 +1308,7 @@ def _trial_table(
         columns=columns,
         rows=tuple(rows),
         finished=len(_finished_trials(trials)),
+        target=phase.n_trials if study is None else _trial_target(phase, trials),
         uncounted=tuple(
             (state, states_counted[state])
             for state in TRIAL_STATE_NAMES

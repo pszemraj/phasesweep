@@ -401,7 +401,13 @@ class PhaseStatusPayload(_ToolPayload):
             "not finished, and WAITING counts their scheduled reruns."
         )
     )
-    target_finished_trials: int = Field(ge=0, description="Configured finished-trial target.")
+    target_finished_trials: int = Field(
+        ge=0,
+        description=(
+            "Finished trials at which the phase is complete: the configured n_trials, less the "
+            "retry headroom of a seeded random repeats phase once no failed member owes a retry."
+        ),
+    )
     finished_trials_total: int | None = Field(
         ge=0,
         description="Cumulative COMPLETE + INFEASIBLE + FAIL study rows; null when unavailable.",
@@ -425,13 +431,13 @@ class PhaseStatusPayload(_ToolPayload):
     remaining_trials: int | None = Field(
         ge=0,
         description=(
-            "Additional finished trials needed to reach the configured target, reruns of "
+            "Additional finished trials needed to reach target_finished_trials, reruns of "
             "interrupted trials included; null when counts are unavailable."
         ),
     )
     target_already_satisfied: bool | None = Field(
         description=(
-            "Whether the trials finished before this run already met the configured target; "
+            "Whether the trials finished before this run already met target_finished_trials; "
             "null when counts are unavailable."
         )
     )

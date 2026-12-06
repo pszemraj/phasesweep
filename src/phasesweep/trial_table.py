@@ -350,7 +350,7 @@ def _phase_lines(
     elif not table.rows:
         count = "no trials yet"
     else:
-        count = f"{table.finished} of {plural(phase.n_trials, 'trial')}"
+        count = f"{table.finished} of {plural(table.target, 'trial')}"
         if table.uncounted:
             others = ", ".join(f"{rows} {state.lower()}" for state, rows in table.uncounted)
             count = f"{count} ({others})"

@@ -29,10 +29,13 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.read import (
+    experiment_status,
     read_result,
     read_status,
     read_trial_tables,
 )
+from phasesweep.mcp.redaction import status_payload
+from phasesweep.mcp.snapshots import RunResultSnapshot, capture_result_snapshot
 from phasesweep.runtime.json import JsonObject
 from tests.conftest import (
     make_experiment,
@@ -294,6 +297,30 @@ def test_trial_tables_group_rows_by_the_repeat_key_the_study_recorded(tmp_path: 
     (table,) = read_trial_tables(edited).phases
 
     assert [row["repeat_group"] for row in table.rows] == [2, 2, 2, 5, 5, 5]
+
+
+@pytest.mark.integration
+def test_status_reports_the_target_the_engine_completes_at(tmp_path: Path) -> None:
+    """Retry headroom past whole repeat groups lapses in status once no failed member owes one."""
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=_seed_trainer(tmp_path), phases=[_repeats_phase(n_trials=4)]
+    )
+    run_experiment(experiment)
+
+    (cli_phase,) = experiment_status(experiment)["phases"]
+    assert (cli_phase["trials"], cli_phase["n_trials"]) == ({"COMPLETE": 3}, 3)
+    (table,) = read_trial_tables(experiment).phases
+    assert (table.finished, table.target) == (3, 3)
+    frozen = RunResultSnapshot.model_validate(capture_result_snapshot(experiment)).status
+    (mcp_phase,) = status_payload(
+        "exp",
+        frozen,
+        {"run_id": "run"},
+        tracking_delivery=None,
+        result_source="frozen_run_snapshot",
+        elapsed_seconds=None,
+    )["phases"]
+    assert (mcp_phase["target_finished_trials"], mcp_phase["remaining_trials"]) == (3, 0)
 
 
 @pytest.mark.integration
