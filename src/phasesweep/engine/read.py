@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from functools import cache, partial
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import Literal, TypeAlias
@@ -354,15 +355,7 @@ def _represented_winners(
     represents_publication = (
         validated is not None and validated.generation_id == represented_generation_id
     )
-    loaded_configs: dict[str, Experiment] = {}
-
-    def producing_config(generation_id: str) -> Experiment:
-        if generation_id not in loaded_configs:
-            loaded_configs[generation_id] = _load_generation_experiment(
-                _experiment_dir(experiment), generation_id
-            )
-        return loaded_configs[generation_id]
-
+    producing_config = cache(partial(_load_generation_experiment, _experiment_dir(experiment)))
     chosen: list[PhaseWinnerView] = []
     for name in phase_names:
         view_generation = represented_generation_id

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
+from functools import cache
 from pathlib import Path
 from stat import S_ISLNK
 from typing import NamedTuple
@@ -71,7 +72,7 @@ def producing_attempts(studies: Sequence[Study]) -> dict[str, ProducingAttempt]:
         for study in studies
     }
     owners: dict[str, list[ProducingAttempt]] = defaultdict(list)
-    snapshots: dict[tuple[Path, str], Experiment | None] = {}
+    configs = cache(_load_generation_experiment)
     generations = {
         study.study_name: {record["generation_id"] for record in _allocation_contexts(study)}
         for study in studies
@@ -92,7 +93,7 @@ def producing_attempts(studies: Sequence[Study]) -> dict[str, ProducingAttempt]:
         if len(matches) > 1:
             # Where contexts cannot tell, the frozen generation's study address does.
             launched = [
-                item for item in matches if _generation_addresses(item.study, item.trial, snapshots)
+                item for item in matches if _generation_addresses(item.study, item.trial, configs)
             ]
             if launched:
                 owners[attempt_id] = launched
@@ -100,14 +101,14 @@ def producing_attempts(studies: Sequence[Study]) -> dict[str, ProducingAttempt]:
 
 
 def _generation_addresses(
-    study: Study, trial: FrozenTrial, snapshots: dict[tuple[Path, str], Experiment | None]
+    study: Study, trial: FrozenTrial, configs: Callable[[Path, str], Experiment]
 ) -> bool:
     """Check whether retained launch settings identify a producing row.
 
     :param Study study: Possible launching study.
     :param FrozenTrial trial: Row with a physical attempt identity.
-    :param dict[tuple[Path, str], Experiment | None] snapshots: Validated generation configs
-        by artifact root and generation, reused across their trials.
+    :param Callable[[Path, str], Experiment] configs: Cached generation config loader, by
+        artifact root and generation, reused across their trials.
     :return bool: Whether the generation's configuration names this study.
     """
     generation = trial.user_attrs.get(GENERATION_ID_ATTR)
@@ -120,15 +121,9 @@ def _generation_addresses(
         return False
     if directory is None:
         return False
-    path = directory.parent.parent
-    key = path, generation
-    if key not in snapshots:
-        try:
-            snapshots[key] = _load_generation_experiment(path, generation)
-        except WinnerIntegrityError:
-            snapshots[key] = None
-    producing = snapshots[key]
-    if producing is None:
+    try:
+        producing = configs(directory.parent.parent, generation)
+    except WinnerIntegrityError:
         return False
     return any(
         phase_study_name(producing, phase, _recorded_inheritance(identity)) == study.study_name

@@ -23,6 +23,7 @@ import os
 import shutil
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import cache, partial
 from pathlib import Path
 from stat import S_ISDIR, S_ISLNK
 
@@ -584,14 +585,15 @@ def _retain_results(
     experiment: Experiment,
     phase: Phase,
     entry: PruneEntry,
-    producing_configs: dict[str, Experiment],
+    producing_config: Callable[[str], Experiment],
 ) -> None:
     """Copy into the attempts' retained evidence what a later reading reads from a directory.
 
     :param Experiment experiment: Current config, whose readers name the files.
     :param Phase phase: The phase, whose gates name files too.
     :param PruneEntry entry: A directory to delete.
-    :param dict[str, Experiment] producing_configs: Generation configs already read for this prune.
+    :param Callable[[str], Experiment] producing_config: This prune's cached loader of a
+        generation's config.
     :raises PhaseSweepError: A file the last attempt's reading reads could not be kept.
     :raises OSError: A file could not be read or copied.
     """
@@ -599,11 +601,7 @@ def _retain_results(
     launch = entry.last_measured
     if launch is None:
         return
-    if launch.generation not in producing_configs:
-        producing_configs[launch.generation] = _load_generation_experiment(
-            _experiment_dir(experiment), launch.generation
-        )
-    producing = producing_configs[launch.generation]
+    producing = producing_config(launch.generation)
     attempt_dir = _attempt_dir(entry.path.parent, launch.attempt_id)
     # Gates that test artifacts without reading a value from them stay with the directory.
     paths = read_paths(experiment, phase) | read_paths(producing, producing.phase(phase.name))
@@ -654,13 +652,13 @@ def prune_trial_directories(
             for path, size in phase.leftovers:
                 _remove_tree(path)
                 deleted(path, size)
-        producing_configs: dict[str, Experiment] = {}
+        producing_config = cache(partial(_load_generation_experiment, _experiment_dir(experiment)))
         for phase in plan.phases:
             pruning = _phase_dir(experiment, phase.phase.name) / PRUNING_DIR
             for entry in phase.entries:
                 if entry.kept is not None:
                     continue
-                _retain_results(experiment, phase.phase, entry, producing_configs)
+                _retain_results(experiment, phase.phase, entry, producing_config)
                 pruning.mkdir(exist_ok=True)
                 moved = pruning / entry.path.name
                 entry.path.rename(moved)
