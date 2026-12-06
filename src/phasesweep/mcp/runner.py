@@ -14,7 +14,6 @@ from dataclasses import replace
 from pathlib import Path
 
 from phasesweep.config.models import Experiment
-from phasesweep.engine.artifacts import LOG_FORMAT
 from phasesweep.engine.run import PublicationHook, TerminalReport, run_experiment
 from phasesweep.engine.state import Winner
 from phasesweep.errors import ProcessCleanupUncertainError
@@ -34,6 +33,7 @@ from phasesweep.mcp.snapshots import (
     finalize_result_snapshot,
     mark_result_snapshot_published,
 )
+from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.files import open_private_text
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime

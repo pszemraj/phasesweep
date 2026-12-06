@@ -35,14 +35,10 @@ from phasesweep.errors import (
     short_digest,
     with_fix,
 )
+from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.files import atomic_text_writer
 
 log = logging.getLogger(__name__)
-
-# One log line shape for every file destination. ``run.log`` and the MCP runner's captured log
-# carry the date (``%Y-%m-%d %H:%M:%S``) because those files outlive the day; the CLI console
-# prints its own clock-time layout (``phasesweep.runtime.console``).
-LOG_FORMAT = "%(asctime)s %(levelname).1s %(name)s %(message)s"
 
 
 def read_yaml_or_none(path: Path) -> object:

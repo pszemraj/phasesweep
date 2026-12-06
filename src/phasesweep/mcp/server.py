@@ -22,7 +22,6 @@ if typing.TYPE_CHECKING:
 
 from phasesweep._metadata import __version__
 from phasesweep.config.common import SAFE_NAME_PATTERN
-from phasesweep.engine.artifacts import LOG_FORMAT
 from phasesweep.engine.read import CostAdvisoryStatus, EdgeAdvisoryStatus
 from phasesweep.engine.read import ResultContext as ResultContextLiteral
 from phasesweep.engine.state import TrialStateName, WinnerSourceKind
@@ -61,6 +60,7 @@ from phasesweep.mcp.tools import (
     DEFAULT_LIST_LIMIT,
     PhaseSweepMCP,
 )
+from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.reaper import in_initial_pid_namespace
 

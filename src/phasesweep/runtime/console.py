@@ -1,4 +1,4 @@
-"""The console half of a run's logging: the report and its warnings on stderr."""
+"""A run's log shapes: the report and its warnings on stderr, and the file line format."""
 
 from __future__ import annotations
 
@@ -19,6 +19,10 @@ from phasesweep.runtime.terminal import (
 )
 
 _PACKAGE_LOGGER = "phasesweep"
+# One log line shape for every file destination. ``run.log`` and the MCP runner's captured log
+# carry the date (``%Y-%m-%d %H:%M:%S``) because those files outlive the day; the console prints
+# its own clock-time layout.
+LOG_FORMAT = "%(asctime)s %(levelname).1s %(name)s %(message)s"
 
 
 class ConsoleHandler(logging.Handler):
