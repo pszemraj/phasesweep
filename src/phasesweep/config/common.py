@@ -29,6 +29,15 @@ CONFIG_DIR_CONTEXT = "config_dir"
 TRACKER_READ_CONTROLS = frozenset({"poll_seconds", "timeout_seconds"})
 
 
+def has_userinfo(parsed: SplitResult) -> bool:
+    """Tell whether a URL has a ``user[:password]@`` part, including an empty one such as ``http://@host``.
+
+    :param SplitResult parsed: Parsed URL.
+    :return bool: Whether the authority carries credentials syntax.
+    """
+    return parsed.username is not None or parsed.password is not None
+
+
 def _normalize_http_endpoint(parsed: SplitResult) -> str | None:
     """Lowercase an HTTP(S) endpoint's scheme and authority and strip trailing path slashes.
 
@@ -38,7 +47,9 @@ def _normalize_http_endpoint(parsed: SplitResult) -> str | None:
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.hostname
-        or any((parsed.username, parsed.password, parsed.query, parsed.fragment))
+        or has_userinfo(parsed)
+        or parsed.query
+        or parsed.fragment
     ):
         return None
     return urlunsplit(

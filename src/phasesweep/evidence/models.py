@@ -223,7 +223,7 @@ class _WandbSummarySource(_Frozen):
         """
         parsed = urlsplit(value)
         endpoint = _normalize_http_endpoint(parsed)
-        if endpoint is None or parsed.username is not None or parsed.password is not None:
+        if endpoint is None:
             raise ValueError(
                 "W&B base_url requires an HTTP(S) endpoint without credentials, query, or fragment."
             )

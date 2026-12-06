@@ -92,6 +92,9 @@ def test_invalid_history(history):
         ("databricks://WorkProfile", True),
         ("http://localhost:5000", True),
         ("databricks://Work Profile", False),
+        ("http://@localhost:5000", False),
+        ("http://:@localhost:5000", False),
+        ("databricks://@WorkProfile", False),
     ],
 )
 def test_native_target_spelling(uri, accepted):

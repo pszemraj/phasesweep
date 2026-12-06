@@ -6,7 +6,12 @@ from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 
-from phasesweep.config.common import ConfigFloat, _Frozen, _normalize_http_endpoint
+from phasesweep.config.common import (
+    ConfigFloat,
+    _Frozen,
+    _normalize_http_endpoint,
+    has_userinfo,
+)
 from phasesweep.tracking.records import MlflowTarget, RunMode, SourceIdentity
 
 
@@ -37,9 +42,8 @@ class MlflowSettings(_Frozen):
             if (
                 parsed.netloc
                 and not any(c.isspace() for c in parsed.netloc)
-                and not any(
-                    (parsed.path, parsed.query, parsed.fragment, parsed.username, parsed.password)
-                )
+                and not any((parsed.path, parsed.query, parsed.fragment))
+                and not has_userinfo(parsed)
             ):
                 return value
         elif (endpoint := _normalize_http_endpoint(parsed)) is not None:
