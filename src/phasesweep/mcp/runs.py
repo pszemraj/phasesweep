@@ -276,6 +276,11 @@ class RunObservation:
     #: Whether an absent or pending terminal record still has a possibly live runner.
     runner_awaiting_terminal_status: bool
 
+    @property
+    def agent_recovery_required(self) -> bool:
+        """Whether agent-facing reports ask for recovery, which a stale heartbeat only suggests."""
+        return self.recovery_required or self.runner_heartbeat_stale
+
 
 @dataclass(frozen=True)
 class RunHandle:

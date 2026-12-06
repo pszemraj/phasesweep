@@ -445,11 +445,7 @@ class PhaseSweepMCP:
             "run_id": handle.run_id,
             "state": state,
             "started_at": handle.started_at,
-            # A stale heartbeat only asks the operator to check from a host shell;
-            # the run stays running until recover-run settles it there.
-            "recovery_required": (
-                observation.recovery_required or observation.runner_heartbeat_stale
-            ),
+            "recovery_required": observation.agent_recovery_required,
             "runner_observable": not (state == "running" and view.visibility == "unobservable"),
             "failure": response_failure(
                 self._runs,
@@ -791,7 +787,7 @@ class PhaseSweepMCP:
                         continue
                     live.append(inventory_handle)
                     # Refusal advice only: a stale heartbeat never frees the slot.
-                    if observation.recovery_required or observation.runner_heartbeat_stale:
+                    if observation.agent_recovery_required:
                         recovery_required_run_ids.append(inventory_handle.run_id)
                     if view.visibility == "unobservable":
                         unobservable_run_ids.append(inventory_handle.run_id)
@@ -911,7 +907,7 @@ class PhaseSweepMCP:
                             raise RunLaunchUnsettledError(run_id)
                         if observation.recovery_required and (
                             view.visibility != "observable"
-                            or not self._runs.runner_may_be_alive(handle, view=view)
+                            or not observation.runner_awaiting_terminal_status
                         ):
                             failure = diagnose(
                                 self._runs, handle, view=view, observation=observation
@@ -971,7 +967,7 @@ class PhaseSweepMCP:
                         ).failure
                         if failure is None:
                             failure = cleanup_uncertain_payload([], run_id=handle.run_id)
-                            if self._runs.runner_may_be_alive(handle, view=view):
+                            if observation.runner_awaiting_terminal_status:
                                 live_step = live_runner_step(
                                     identity.pid, identity.pgid, handle.run_id
                                 )
@@ -1334,14 +1330,14 @@ class PhaseSweepMCP:
         observation = self._runs.observe(handle, view=view)
         if observation.state != "running":
             return None
-        if not self._runs.runner_may_be_alive(handle, view=view):
+        if not observation.runner_awaiting_terminal_status:
             failure = response_failure(self._runs, handle, view=view, observation=observation)
             if failure is not None:
                 return str(failure["remediation"])
             return f"Its runner has exited. {stop_for_recovery(handle.run_id)}"
         if view.visibility == "observable":
             return runner_stop_step(handle.run_id, handle.pid)
-        if observation.recovery_required:
+        if observation.agent_recovery_required:
             failure = diagnose(self._runs, handle, view=view, observation=observation).failure
             if failure is not None:
                 return str(failure["remediation"])

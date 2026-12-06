@@ -450,7 +450,7 @@ def diagnose(
         and not runs.runner_may_be_alive(handle, view=view)
     )
     if runner_exited or runner_ended_with_boot or observation.runner_heartbeat_stale:
-        recovery_required = observation.recovery_required or observation.runner_heartbeat_stale
+        recovery_required = observation.agent_recovery_required
         if runner_ended_with_boot:
             remedy = (
                 "The runner ended with an earlier host boot, so no recover-run step is needed. "
