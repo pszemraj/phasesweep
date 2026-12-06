@@ -33,6 +33,7 @@ REQUIRES: dict[str, tuple[str, ...]] = {
     "flax_optax": ("flax", "optax", "jax"),
     "hf_trainer": ("torch", "transformers"),
     "torch_loop": ("torch",),
+    "trl_grpo": ("trl", "transformers", "datasets", "tokenizers"),
 }
 TRAINERS = sorted(path.parent.name for path in TRAINERS_ROOT.glob("*/train.py"))
 
