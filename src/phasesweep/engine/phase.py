@@ -123,11 +123,11 @@ from phasesweep.engine.trial import (
     _STOPPED_BY_PHASESWEEP,
     EnvironmentIdentity,
     TrialExecutionError,
-    _fresh_rerun_reason,
     extract_trial_result,
     launch_trial,
     prepare_trainer_input,
     record_trial_result,
+    result_verdict,
 )
 from phasesweep.engine.trial_dirs import (
     _trial_dir_for_attempt,
@@ -747,7 +747,8 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     except ShutdownLaunchRefusedError as exc:
         raise PhaseSweepShutdown(exc.signum, ShutdownCleanupReport(exc.signum, True, ())) from exc
     check_shutdown_after_trainer_exit()
-    if result.evidence_unreadable and not result.deadline_exhausted and experiment.persistent:
+    verdict = result_verdict(result, can_wait=experiment.persistent)
+    if verdict is None:
         _warn_deferred_extraction(attempt_id, phase.name, trial.number, persistent=True)
         left_running = _TrialLeftRunning(
             tracker_unreadable(
@@ -777,25 +778,25 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         for key, value in record_trial_result(trial.user_attrs, result).items():
             trial.set_user_attr(key, value)
 
-    if result.failure_reason:
+    if verdict.cause is not None:
         if result.deadline_exhausted:
             with _persist_trial_evidence(run, trial):
-                trial.set_user_attr(FAILURE_REASON_ATTR, result.failure_reason)
-            raise _InterruptedTrialError(result.failure_reason, report_reason=False)
-        if result.nothing_to_score:
-            raise _InterruptedTrialError(_fresh_rerun_reason(result.failure_reason))
-        raise TrialExecutionError(result.failure_reason)
+                trial.set_user_attr(FAILURE_REASON_ATTR, verdict.cause)
+            raise _InterruptedTrialError(verdict.cause, report_reason=False)
+        if verdict.outcome == "interrupted":
+            raise _InterruptedTrialError(verdict.cause)
+        raise TrialExecutionError(verdict.cause)
 
-    assert result.metric is not None  # guaranteed when failure_reason is None
+    assert verdict.metric is not None
     _record_outcome(
         run,
         trial,
         "success",
-        metric=result.metric,
-        within_bounds=not bound_violations(result.metric, result.constraints, experiment),
+        metric=verdict.metric,
+        within_bounds=not bound_violations(verdict.metric, result.constraints, experiment),
     )
 
-    return result.metric
+    return verdict.metric
 
 
 def _snapshot_trials_csv(experiment: Experiment, phase: Phase, study: optuna.Study) -> None:

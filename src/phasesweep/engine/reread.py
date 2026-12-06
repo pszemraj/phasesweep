@@ -100,7 +100,7 @@ from phasesweep.engine.study_policy import (
     _trial_target,
     _undrawn_cells,
 )
-from phasesweep.engine.trial import TrialResult, record_trial_result
+from phasesweep.engine.trial import TrialResult, record_trial_result, result_verdict
 from phasesweep.engine.trial_dirs import (
     ProducingAttempt,
     _rerun_chain,
@@ -983,29 +983,29 @@ def _evidence_reader(
                 failure_reason=str(exc),
             )
         _require_reread_time(experiment, phase, deadline, exhausted=result.deadline_exhausted)
-        if result.evidence_unreadable and result.failure_reason is not None:
-            raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
-        attrs = dict(trial.user_attrs)
         # A re-read launches nothing, so a row whose wanted evidence does not exist fails and owes
         # no rerun; a later retry continues the directory, where the trainer can write it.
         result = replace(result, nothing_to_score=False)
+        verdict = result_verdict(result)
+        if verdict is None:
+            assert result.failure_reason is not None
+            raise _pending_evidence_refusal({record.attempt_id: result.failure_reason})
+        attrs = dict(trial.user_attrs)
         attrs.update(record_trial_result(attrs, result))
-        failure = result.failure_reason
-        if failure is None:
+        if verdict.cause is None:
             attrs.pop(FAILURE_REASON_ATTR, None)
         else:
-            attrs[FAILURE_REASON_ATTR] = failure
+            attrs[FAILURE_REASON_ATTR] = verdict.cause
         attrs[TRIAL_OUTCOME_ATTR] = _trial_outcome_payload(
-            outcome.sequence,
-            "success" if failure is None else "failure",
-            metric=result.metric if failure is None else None,
-            cause=failure,
+            outcome.sequence, verdict.outcome, metric=verdict.metric, cause=verdict.cause
         )
         row = copy.copy(trial)
         row.state = (
-            optuna.trial.TrialState.COMPLETE if failure is None else optuna.trial.TrialState.FAIL
+            optuna.trial.TrialState.COMPLETE
+            if verdict.metric is not None
+            else optuna.trial.TrialState.FAIL
         )
-        row.value = result.metric if failure is None else None
+        row.value = verdict.metric
         row.user_attrs = attrs
         _require_reread_time(experiment, phase, deadline)
         return row

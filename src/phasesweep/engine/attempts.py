@@ -1276,7 +1276,7 @@ def _recover_completed_trial(
         a malformed directory.
     """
     from phasesweep.engine.ledger import phase_studies_for
-    from phasesweep.engine.trial import _fresh_rerun_reason, record_trial_result
+    from phasesweep.engine.trial import record_trial_result, result_verdict
     from phasesweep.engine.trial_dirs import (
         DirectoryHistory,
         directory_history,
@@ -1338,7 +1338,9 @@ def _recover_completed_trial(
     if servicing_shutdown_signal() is not None:
         warn_deferred()
         return False
-    if result.evidence_unreadable and result.failure_reason is not None:
+    verdict = result_verdict(result)
+    if verdict is None:
+        assert result.failure_reason is not None
         # No answer says nothing about the training; the pass refuses new work once it is done.
         report.unreadable_evidence[record.attempt_id] = result.failure_reason
         if report.unreadable_tracker is None:
@@ -1351,31 +1353,24 @@ def _recover_completed_trial(
         warn_deferred()
         return False
     # A failure is committed, so finished training is never trained again.
-    cause = result.failure_reason
-    if cause is None:
-        assert result.metric is not None
-    elif result.nothing_to_score:
-        cause = _fresh_rerun_reason(cause)
     try:
         for key, value in record_trial_result(active_trial.user_attrs, result).items():
             active_trial.set_user_attr(key, value)
         _record_stale_trial_outcome(
             study,
             trial,
-            # An attempt that left nothing to score is owed a fresh rerun, as live.
-            "success" if cause is None else "interrupted" if result.nothing_to_score else "failure",
-            # Only a success carries its measurement, as a live trial's outcome does.
-            metric=result.metric if cause is None else None,
-            cause=cause,
+            verdict.outcome,
+            metric=verdict.metric,
+            cause=verdict.cause,
             policy=(phase, experiment),
         )
-        if cause is not None:
-            active_trial.set_user_attr(FAILURE_REASON_ATTR, cause)
+        if verdict.cause is not None:
+            active_trial.set_user_attr(FAILURE_REASON_ATTR, verdict.cause)
     except (StudySchemaMismatchError, StudyStorageUnavailableError):
         raise
     except Exception as exc:
         raise _settlement_error(study, trial, "record its extracted result", exc) from exc
-    _tell_recovered_trial(study, trial, result.metric, report, (phase, experiment))
+    _tell_recovered_trial(study, trial, verdict.metric, report, (phase, experiment))
     return True
 
 

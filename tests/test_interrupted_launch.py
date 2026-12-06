@@ -13,6 +13,7 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
 from phasesweep.engine.cleanup import _recover_study_trials
+from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -33,6 +34,7 @@ from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE
 from tests.conftest import (
     addressed_phase_study,
     make_experiment,
+    patch_rejected_trial_user_attr,
     phase_trials,
     reaped_pid,
     write_experiment_config,
@@ -192,6 +194,29 @@ def test_finished_trainer_keeps_its_result_when_its_evidence_worker_never_got_a_
     assert settled_attempt_dir is not None
     lifecycle = read_attempt_lifecycle(settled_attempt_dir, expected_attempt_id=attempt)
     assert lifecycle is not None and lifecycle.state == "launching"
+
+
+@pytest.mark.integration
+def test_recovered_result_survives_an_interrupted_outcome_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recovery stopped at the outcome write of a finished trainer's measurement keeps the training, and the next pass records the same verdict."""
+    experiment, _config, launches = _strand_launch(tmp_path, slot="evidence", point="before-spawn")
+    with monkeypatch.context() as interrupted:
+        patch_rejected_trial_user_attr(interrupted, TRIAL_OUTCOME_ATTR, "outcome write stopped")
+        with pytest.raises(StudyStorageUnavailableError, match="outcome write stopped"):
+            run_experiment(experiment)
+    (kept,) = phase_trials(experiment)
+    assert kept.state == optuna.trial.TrialState.RUNNING
+    assert TRIAL_OUTCOME_ATTR not in kept.user_attrs
+
+    assert run_experiment(experiment)["p"].metric == 0.25
+
+    (settled,) = phase_trials(experiment)
+    assert settled.state == optuna.trial.TrialState.COMPLETE
+    assert settled.user_attrs[TRIAL_OUTCOME_ATTR]["outcome"] == "success"
+    assert settled.user_attrs[TRIAL_OUTCOME_ATTR]["metric"] == 0.25
+    assert launches.read_text() == "launch\n"
 
 
 @pytest.mark.integration

@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 import optuna
 from optuna.trial import FrozenTrial
@@ -217,6 +217,39 @@ def record_trial_result(previous: Mapping[str, object], result: TrialResult) -> 
     return {
         key: value for key, value in attrs.items() if key not in previous or previous[key] != value
     }
+
+
+class ResultVerdict(NamedTuple):
+    """What the ledger records for an extraction: ``success`` (COMPLETE, or INFEASIBLE out of bounds) with its metric, or ``failure`` or ``interrupted`` (FAIL) with its cause."""
+
+    outcome: str
+    metric: float | None
+    cause: str | None
+
+
+def result_verdict(result: TrialResult, *, can_wait: bool = True) -> ResultVerdict | None:
+    """Decide the verdict of a finished trainer's extraction, for a launch, its recovery and a re-read alike.
+
+    The verdict reads only the extraction: a trainer that failed carries its failure in
+    ``result`` and is never rescued into a measurement here. An attempt that left nothing to
+    score is owed a fresh rerun; a re-read, which launches nothing, clears that flag first.
+
+    :param TrialResult result: The extraction result.
+    :param bool can_wait: Whether the ledger can keep finished training while its tracker gives
+        no answer, defaults to True; an in-memory study cannot.
+    :return ResultVerdict | None: The verdict, or None while the tracker gives no answer.
+    """
+    cause = result.failure_reason
+    if cause is None:
+        assert result.metric is not None
+        return ResultVerdict("success", result.metric, None)
+    if result.evidence_unreadable and not result.deadline_exhausted and can_wait:
+        return None
+    if result.deadline_exhausted:
+        return ResultVerdict("interrupted", None, cause)
+    if result.nothing_to_score:
+        return ResultVerdict("interrupted", None, _fresh_rerun_reason(cause))
+    return ResultVerdict("failure", None, cause)
 
 
 # How far back from the end of ``stderr.log`` a failed trial's reason reads.
