@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict, get_args
 
 from optuna.trial import TrialState
 
+from phasesweep.engine.optuna import _draw_positions
 from phasesweep.engine.paths import _parse_trial_dir_name
 from phasesweep.engine.state import (
     _recorded_identity,
@@ -277,8 +278,6 @@ def group_labels_for(trials: Sequence[FrozenTrial], axis: RepeatAxis | None) -> 
     :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
     :return dict[int, int]: Group label by trial number; empty without a repeat axis.
     """
-    from phasesweep.engine.optuna import _draw_positions
-
     positions = _draw_positions(trials)
     if axis is None:
         return {}
@@ -301,8 +300,6 @@ def standing_repeat_attempts(trials: Sequence[FrozenTrial]) -> list[FrozenTrial]
     :param Sequence[FrozenTrial] trials: One study's trials in trial-number order.
     :return list[FrozenTrial]: One representative per draw with a non-interrupted attempt.
     """
-    from phasesweep.engine.optuna import _draw_positions
-
     positions = _draw_positions(trials)
     standing = {
         positions[trial.number]: trial for trial in _unreplaced_attempts(trials, interrupted=False)
@@ -322,8 +319,6 @@ def configuration_slots(
     :param RepeatAxis | None axis: Configured repeat axis, or ``None`` without repeats.
     :return dict[int, tuple[str, str]]: ``(configuration, slot)`` by trial number.
     """
-    from phasesweep.engine.optuna import _draw_positions
-
     positions = _draw_positions(trials)
     slots: dict[int, tuple[str, str]] = {}
     for trial in trials:
