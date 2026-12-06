@@ -52,7 +52,8 @@ def test_elapsed_seconds_terminal(
     handle = make_dead_run_handle(run_id="r1", started_at="2026-07-16T00:00:00+00:00")
     if status_fields is not None:
         write_run_status(store, "r1", returncode=0, error_class=None, **status_fields)
-    assert _run_elapsed_seconds(store, handle, state) == expected
+    terminal = store.recorded_terminal_status(handle)
+    assert _run_elapsed_seconds(handle, state, terminal) == expected
 
 
 def test_run_scoped_status_reports_zero_progress_before_generation(tmp_path: Path) -> None:

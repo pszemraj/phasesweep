@@ -354,7 +354,9 @@ def test_cleanup_recovered_attempt_evidence_uses_one_authorized_snapshot(
         ),
     )
 
-    attempt_ids, locations = store.cleanup_recovered_attempt_evidence(handle)
+    attempt_ids, locations = store.cleanup_recovered_attempt_evidence(
+        handle, store.recorded_terminal_status(handle)
+    )
 
     assert attempt_ids == {"runner-match", "operator-match"}
     assert locations == {"operator-match": ("p", 3, handle.run_id)}
@@ -367,7 +369,9 @@ def test_cleanup_recovered_attempt_evidence_uses_one_authorized_snapshot(
         recovered_attempt_ids=None,
         recovered_attempt_generations={"runner-match": handle.run_id},
     )
-    attempt_ids, locations = store.cleanup_recovered_attempt_evidence(handle)
+    attempt_ids, locations = store.cleanup_recovered_attempt_evidence(
+        handle, store.recorded_terminal_status(handle)
+    )
     assert attempt_ids == {"operator-match"}
     assert locations == {"operator-match": ("p", 3, handle.run_id)}
 

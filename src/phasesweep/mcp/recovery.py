@@ -62,6 +62,7 @@ from phasesweep.mcp.runs import (
     RunHandle,
     RunnerView,
     RunStore,
+    TerminalStatus,
     UnsupportedStateFormatError,
     write_status_file,
 )
@@ -92,8 +93,9 @@ class RunRecoveryError(PhaseSweepError):
 class _RecoveryNeeds:
     """Recovery decisions derived from the recorded run and its existing evidence."""
 
-    terminal_status: dict[str, object] | None
+    terminal_status: TerminalStatus | None
     stored_snapshot: RunResultSnapshot | None
+    complete_snapshot: bool
     prepared_publication_generation: str | None
     cleanup_needed: bool
     terminal_cleanup_uncertain: bool
@@ -228,11 +230,11 @@ def recover_run(
                     view=view,
                     stop_group=needs.cleanup_needed and store.cleanup_recovery(handle) is None,
                 )
-            # The runner may have written its terminal status after the initial
-            # read. Cleanup has now confirmed it is dead, so use its final status
-            # before deciding whether recovery must synthesize or repair one.
-            needs = _recovery_needs(store, handle, view)
-            terminal_status = needs.terminal_status
+                # The runner may have written its terminal status after the initial
+                # read. Cleanup has now confirmed it is dead, so use its final status
+                # before deciding whether recovery must synthesize or repair one.
+                needs = _recovery_needs(store, handle, view)
+            terminal_status = None if needs.terminal_status is None else dict(needs.terminal_status)
             publication_action, publication_summary = _publication_recovery_action(config, needs)
             evidence = _recover_trial_evidence(store, handle, config, needs, confirm=confirm)
             if not confirm:
@@ -253,8 +255,9 @@ def recover_run(
                     "result_snapshot_error": "HistoricalSnapshotUnavailable",
                 }
             delivering = config.mlflow is not None and evidence.ledger is not None
-            complete_snapshot = terminal_status.get("result_snapshot_state") == "complete"
-            keep_reservation = delivering or (needs.snapshot_finalize_needed and complete_snapshot)
+            keep_reservation = delivering or (
+                needs.snapshot_finalize_needed and needs.complete_snapshot
+            )
             if keep_reservation:
                 # Keep the recovery reservation while the prior frozen result stays readable,
                 # and while tracking workers may start: once the cleanup record below is written,
@@ -460,8 +463,9 @@ def _recovery_needs(
             remediation="No further cleanup or result repair is available for this run.",
         )
     return _RecoveryNeeds(
-        terminal_status=None if terminal is None else dict(terminal),
+        terminal_status=terminal,
         stored_snapshot=stored_snapshot,
+        complete_snapshot=complete_snapshot,
         prepared_publication_generation=prepared_publication_generation,
         cleanup_needed=cleanup_needed,
         terminal_cleanup_uncertain=cleanup_uncertain and cleanup_required,
@@ -585,9 +589,9 @@ def _load_recovery_studies(
                 loaded_studies,
                 from_phase=(
                     json_required(
-                        needs.terminal_status["from_phase"], str, type(None), label="from_phase"
+                        needs.terminal_status.get("from_phase"), str, type(None), label="from_phase"
                     )
-                    if needs.terminal_status is not None and "from_phase" in needs.terminal_status
+                    if needs.terminal_status is not None
                     else None
                 ),
             )
@@ -628,10 +632,12 @@ def _recover_trial_evidence(
         to retire.
     """
     run_id = handle.run_id
-    reaped_ids, reaped_locations = store.cleanup_recovered_attempt_evidence(handle)
+    terminal = needs.terminal_status
+    reaped_ids, reaped_locations = store.cleanup_recovered_attempt_evidence(handle, terminal)
     active_report = _PreflightCleanupReport(inspection_messages={} if not confirm else None)
     evidence = _CleanupEvidence(reaped_ids, reaped_locations, report=active_report)
-    causal_attempt_ids = store.cleanup_uncertain_attempt_ids(handle)
+    # The attempts the runner's terminal report named cleanup-uncertain.
+    causal_attempt_ids = set(terminal.get("uncertain_attempt_ids") or ()) if terminal else set()
     inspected_attempts: dict[str, _AttemptRecord] = {}
     inspected_studies = 0
     loaded_studies: dict[str, tuple[optuna.Study, ...]] = {}
@@ -707,8 +713,8 @@ def _recover_trial_evidence(
     elif (
         config.mlflow is not None
         and needs.snapshot_recovery_required
-        and needs.terminal_status is not None
-        and needs.terminal_status.get("result_publication_state") is not None
+        and terminal is not None
+        and terminal.get("result_publication_state") is not None
     ):
         # Publication records trainer cleanup before mirroring. A hard exit during the
         # mirror can leave a tracking operation registered under this run.

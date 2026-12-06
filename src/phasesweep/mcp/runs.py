@@ -1108,8 +1108,7 @@ class RunStore:
         )
 
     def cleanup_recovered_attempt_evidence(
-        self,
-        handle: RunHandle,
+        self, handle: RunHandle, status: TerminalStatus | None
     ) -> tuple[set[str], dict[str, tuple[str, int, str]]]:
         """Return recovered attempt IDs and locations from one evidence snapshot.
 
@@ -1118,10 +1117,10 @@ class RunStore:
         the locations whose IDs appear in that same recovery record.
 
         :param RunHandle handle: Run whose cleanup recovery evidence should be read.
+        :param TerminalStatus | None status: The run's terminal status, as just observed.
         :return tuple: Reaped attempt identities and operator-authorized locations.
         """
         attempt_ids: set[str] = set()
-        status = self._read_status(handle)
         if status is not None:
             generations = status.get("recovered_attempt_generations")
             recovered_ids = status.get("recovered_attempt_ids")
@@ -1142,17 +1141,6 @@ class RunStore:
             for attempt_id, raw in locations.items()
             if attempt_id in authorized
         }
-
-    def cleanup_uncertain_attempt_ids(self, handle: RunHandle) -> set[str]:
-        """Return the exact attempts named cleanup-uncertain by this run's terminal report.
-
-        :param RunHandle handle: Run whose terminal cleanup cause is read.
-        :return set[str]: Persisted uncertain attempt identities.
-        """
-        status = self._read_status(handle)
-        if status is None:
-            return set()
-        return set(status.get("uncertain_attempt_ids") or [])
 
     def runner_may_be_alive(self, handle: RunHandle, *, view: RunnerView | None = None) -> bool:
         """Return whether a spawned handle may still identify a live runner.

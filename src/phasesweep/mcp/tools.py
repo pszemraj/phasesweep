@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, NamedTuple
@@ -102,7 +102,6 @@ from phasesweep.mcp.runs import (
     write_status_file_if_absent,
 )
 from phasesweep.mcp.snapshots import (
-    McpPublicationState,
     RunResultSnapshot,
     StatusSnapshot,
     WinnerSnapshot,
@@ -136,12 +135,14 @@ AWAIT_MAX_TIMEOUT_SECONDS = 600
 AWAIT_RECHECK_SECONDS = 5
 
 
-def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int | None:
+def _run_elapsed_seconds(
+    handle: RunHandle, state: str, terminal_status: Mapping[str, object] | None
+) -> int | None:
     """Return a run's wall seconds: since launch while running, to its ``ended_at`` once ended.
 
-    :param RunStore store: Run store holding the terminal status.
     :param RunHandle handle: The run.
     :param str state: The run's derived state.
+    :param Mapping[str, object] | None terminal_status: The status that state was derived from.
     :return int | None: Whole seconds, or ``None`` when an endpoint is unreadable.
     """
     started = parse_utc_iso(handle.started_at)
@@ -151,8 +152,7 @@ def _run_elapsed_seconds(store: RunStore, handle: RunHandle, state: str) -> int 
     if state == "running":
         ended = datetime.now(UTC)
     else:
-        status = store.recorded_terminal_status(handle)
-        ended = parse_utc_iso(status.get("ended_at")) if status is not None else None
+        ended = parse_utc_iso(terminal_status.get("ended_at")) if terminal_status else None
     if ended is None:
         return None
     return max(0, round((ended - started).total_seconds()))
@@ -163,6 +163,7 @@ class _RunRead(NamedTuple):
 
     handle: RunHandle
     view: RunnerView
+    observation: RunObservation  # the observation the result source was chosen from
     experiment: Experiment | None  # the run's config snapshot, when the read loaded it
     status: StatusSnapshot
     winners: Sequence[WinnerSnapshot]
@@ -422,24 +423,21 @@ class PhaseSweepMCP:
     def _run_payload(
         self,
         handle: RunHandle,
-        view: RunnerView | None = None,
-        *,
-        force_snapshot_unavailable: bool = False,
-        publication_integrity: McpPublicationState | None = None,
+        read: _RunRead | None = None,
     ) -> JsonObject:
         """Build the agent-visible state of one run.
 
         :param RunHandle handle: The run.
-        :param RunnerView | None view: The read's runner view, or ``None`` to derive one.
-        :param bool force_snapshot_unavailable: The response reports the terminal snapshot
-            unavailable, so the failure must too.
-        :param McpPublicationState | None publication_integrity: The response's publication
-            verdict, whose step a run with no failure reports.
+        :param _RunRead | None read: The response's result read, whose observation the state
+            comes from and whose unavailable snapshot or publication verdict the failure
+            reports, or ``None`` to observe the run here.
         :return JsonObject: Run id, state, launch time, recovery flag, observability and failure.
         """
-        if view is None:
+        if read is None:
             view = self._runs.runner_view(handle)
-        observation = self._runs.observe(handle, view=view)
+            observation = self._runs.observe(handle, view=view)
+        else:
+            view, observation = read.view, read.observation
         state = observation.state
         return {
             "run_id": handle.run_id,
@@ -452,8 +450,10 @@ class PhaseSweepMCP:
                 handle,
                 view=view,
                 observation=observation,
-                force_snapshot_unavailable=force_snapshot_unavailable,
-                publication_integrity=publication_integrity,
+                force_snapshot_unavailable=(
+                    read is not None and read.source == "terminal_snapshot_unavailable"
+                ),
+                publication_integrity=None if read is None else read.status.publication_integrity,
             ),
         }
 
@@ -465,13 +465,8 @@ class PhaseSweepMCP:
         """
         read = self._read_result(run_id)
         handle = read.handle
-        # Derived after the result read, so cleanup and recovery state are at least as new.
-        run = self._run_payload(
-            handle,
-            read.view,
-            force_snapshot_unavailable=read.source == "terminal_snapshot_unavailable",
-            publication_integrity=read.status.publication_integrity,
-        )
+        # The observation that chose the result source also gives the run's state.
+        run = self._run_payload(handle, read)
         experiment = read.experiment
         if experiment is None:
             try:
@@ -495,7 +490,7 @@ class PhaseSweepMCP:
             tracking_delivery=delivery,
             result_source=read.source,
             elapsed_seconds=_run_elapsed_seconds(
-                self._runs, handle, json_required(run["state"], str, label="state")
+                handle, read.observation.state, read.observation.terminal_status
             ),
         )
         result["catalog_status"] = self._catalog_status(self._reload_refusal)
@@ -593,7 +588,7 @@ class PhaseSweepMCP:
             comparison = None
         experiment: Experiment | None = None
         observation = self._runs.observe(handle, view=view)
-        snapshot, source = self._result_source(handle, observation)
+        snapshot, source = self._result_source(observation)
         if snapshot is None:
             experiment = self._load_run_experiment(handle)
             if source == "current_shared_study":
@@ -611,7 +606,7 @@ class PhaseSweepMCP:
                     raise RunPersistentStateUnavailableError(handle.run_id) from None
                 # A live read may span the runner's final snapshot write; a durable one wins.
                 observation = self._runs.observe(handle, view=view)
-                snapshot, source = self._result_source(handle, observation)
+                snapshot, source = self._result_source(observation)
                 if source == "current_shared_study" and (
                     observation.recovery_required or not observation.runner_awaiting_terminal_status
                 ):
@@ -639,7 +634,7 @@ class PhaseSweepMCP:
             status = status.model_copy(update={"published_config_matches_current": matches})
         usable = status.publication_integrity not in {"failed", "permission_denied", "unknown"}
         winners = snapshot.winners if usable else []
-        return _RunRead(handle, view, experiment, status, winners, source)
+        return _RunRead(handle, view, observation, experiment, status, winners, source)
 
     def _load_run_experiment(self, handle: RunHandle) -> Experiment:
         """Load the config snapshot a run was launched with.
@@ -684,20 +679,19 @@ class PhaseSweepMCP:
             self._runs,
             read.handle,
             view=read.view,
+            observation=read.observation,
             force_snapshot_unavailable=read.source == "terminal_snapshot_unavailable",
             publication_integrity=status.publication_integrity,
         )
         result["catalog_status"] = self._catalog_status(self._reload_refusal)
         return result
 
+    @staticmethod
     def _result_source(
-        self,
-        handle: RunHandle,
         observation: RunObservation,
     ) -> tuple[RunResultSnapshot | None, ResultSource]:
         """Decide whether a run's results come from its frozen or live study.
 
-        :param RunHandle handle: Run whose terminal status may have changed.
         :param RunObservation observation: Terminal status and liveness from one observation.
         :return tuple[RunResultSnapshot | None, ResultSource]: Frozen snapshot and result source.
         """
@@ -707,11 +701,6 @@ class PhaseSweepMCP:
         else:
             snapshot = parse_result_snapshot(terminal)
             live = observation.state == "running"
-            if snapshot is None and not live:
-                # Recovery may have persisted the final snapshot since this observation.
-                latest = self._runs.recorded_terminal_status(handle)
-                if latest is not None and latest.get("result_snapshot_state") != "pending":
-                    snapshot = parse_result_snapshot(latest)
             if snapshot is not None:
                 return snapshot, "frozen_run_snapshot"
         return None, "current_shared_study" if live else "terminal_snapshot_unavailable"
