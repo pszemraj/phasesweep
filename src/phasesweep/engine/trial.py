@@ -24,7 +24,7 @@ from typing import TypedDict
 import optuna
 from optuna.trial import FrozenTrial
 
-from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment, Observation, _wandb_query
+from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment, Observation
 from phasesweep.engine.errors import LaunchEnvironmentError
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.state import (
@@ -60,6 +60,7 @@ from phasesweep.evidence.models import (
     Gate,
     JsonEnvelopeExtractor,
     ObjectiveExtractor,
+    compile_wandb_query,
     compose_wandb_environment,
     is_captured_stream,
 )
@@ -289,7 +290,7 @@ def _environment_identity(
     for name in TRIAL_BOUND_ENV:
         env.pop(name, None)
     phase = experiment.phase(phase_name)
-    query = _wandb_query(experiment, phase.gates)
+    query = compile_wandb_query(experiment, phase.gates)
     if query is not None:
         cohort_names.difference_update(WANDB_DESTINATION_ENV)
         try:
@@ -646,7 +647,7 @@ def launch_trial(
 
     env = dict(environment_identity.values)
     phase = experiment.phase(phase_name)
-    wandb_query = _wandb_query(experiment, phase.gates)
+    wandb_query = compile_wandb_query(experiment, phase.gates)
     wandb_destination = None
     # Every attempt logs to a new run of its own, a rerun from its trial's checkpoint
     # included; the reader assembles a rerun's result from its trial's runs. Without a W&B

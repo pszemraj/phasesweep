@@ -11,12 +11,12 @@ from collections.abc import Hashable, Mapping, Sequence
 
 import optuna
 
-from phasesweep.config.models import Experiment, Phase, _wandb_query
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.bounds import trial_reason
 from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, RERUN_OF_ATTR
-from phasesweep.evidence.models import is_extremum_key
+from phasesweep.evidence.models import compile_wandb_query, is_extremum_key
 from phasesweep.run_report import duration_text, progress_line, report
 from phasesweep.runtime.terminal import Style, objective_text, param_facts, param_text
 
@@ -217,7 +217,7 @@ def _log_reruns(
             phase.name,
             len(overwriting),
         )
-    query = _wandb_query(experiment, phase.gates)
+    query = compile_wandb_query(experiment, phase.gates)
     if query is None:
         return
     unmerged = [

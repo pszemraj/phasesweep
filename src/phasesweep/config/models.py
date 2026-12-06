@@ -53,13 +53,10 @@ from phasesweep.evidence.models import (
     MlflowExtractor,
     ObjectiveExtractor,
     WandbExtractor,
-    WandbQuery,
-    WandbSummaryRequiredGate,
-    _WandbSummarySource,
     best_value_position_reason,
+    compile_wandb_query,
     compose_wandb_environment,
     no_position_reason,
-    wandb_gate_identity,
 )
 from phasesweep.runtime.commands import (
     _OverrideValueError,
@@ -1346,7 +1343,7 @@ class Experiment(_Frozen):
             from phasesweep.evidence.mlflow import compile_query
 
             compile_query(self, phase.gates)
-            query = _wandb_query(self, phase.gates, gate_location=f"phases[{index}].gates")
+            query = compile_wandb_query(self, phase.gates, gate_location=f"phases[{index}].gates")
             if query is not None:
                 compose_wandb_environment(query, self.env, self.env)
 
@@ -1464,74 +1461,3 @@ def _export_origins(
             "rename one of each pair."
         )
     return exported
-
-
-def _wandb_query(
-    experiment: Experiment, gates: list[Gate], *, gate_location: str = "gates"
-) -> WandbQuery | None:
-    """Compile a phase's W&B readers and gates into one target and one capture.
-
-    :param Experiment experiment: Primary objective and scalar constraints.
-    :param list[Gate] gates: Current phase's gates.
-    :param str gate_location: Configuration path of the gates, for conflict errors.
-    :raises ValueError: The readers disagree on target, polling or a key's merge_attempts.
-    :return WandbQuery | None: The agreed query, or None without a W&B reader.
-    """
-    consumers: list[tuple[str, _WandbSummarySource]] = []
-    if isinstance(experiment.metric.extractor, WandbExtractor):
-        consumers.append(("metric.extractor", experiment.metric.extractor))
-    consumers.extend(
-        (f"constraints[{index}].extractor", constraint.extractor)
-        for index, constraint in enumerate(experiment.constraints)
-        if isinstance(constraint.extractor, WandbExtractor)
-    )
-    consumers.extend(
-        (f"{gate_location}[{index}]", gate)
-        for index, gate in enumerate(gates)
-        if isinstance(gate, WandbSummaryRequiredGate)
-    )
-    if not consumers:
-        return None
-    first_location, first = consumers[0]
-    for location, source in consumers[1:]:
-        for field in ("base_url", "entity", "project", "poll_seconds", "timeout_seconds"):
-            if getattr(source, field) != getattr(first, field):
-                raise ValueError(
-                    f"{location}.{field} conflicts with {first_location}.{field}; W&B consumers must share one target and polling policy."
-                )
-    numeric: dict[str, bool] = {}
-    for location, source in consumers:
-        if not isinstance(source, WandbExtractor):
-            continue
-        if numeric.setdefault(source.metric_key, source.merge_attempts) != source.merge_attempts:
-            raise ValueError(
-                f"{location}.merge_attempts conflicts with another W&B extractor for "
-                f"{source.metric_key!r}; extractors sharing a key must agree on merge_attempts."
-            )
-    presence = {
-        key
-        for _, source in consumers
-        if isinstance(source, WandbSummaryRequiredGate)
-        for key in source.keys
-    }
-    return WandbQuery(
-        first,
-        tuple(sorted(numeric)),
-        tuple(sorted(presence)),
-        tuple(
-            (constraint.name, constraint.extractor.metric_key)
-            for constraint in experiment.constraints
-            if isinstance(constraint.extractor, WandbExtractor)
-        ),
-        tuple(
-            (wandb_gate_identity(gate), tuple(sorted(set(gate.keys))))
-            for gate in gates
-            if isinstance(gate, WandbSummaryRequiredGate)
-        ),
-        objective_key=(
-            experiment.metric.extractor.metric_key
-            if isinstance(experiment.metric.extractor, WandbExtractor)
-            else None
-        ),
-        merged_keys=tuple(sorted(key for key, merge in numeric.items() if merge)),
-    )

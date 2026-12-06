@@ -17,7 +17,7 @@ from typing import NoReturn, TypeGuard
 import optuna
 
 from phasesweep.config.common import is_sha256_hex
-from phasesweep.config.models import Experiment, Phase, _wandb_query
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.errors import (
     TrialEvidenceMissingError,
 )
@@ -61,6 +61,7 @@ from phasesweep.evidence.models import (
     JsonExtractor,
     WandbExtractor,
     _WandbSummarySource,
+    compile_wandb_query,
     is_captured_stream,
     validate_trial_path,
 )
@@ -555,7 +556,7 @@ class _EvidenceVerification:
         """
         self.constraint_names = [constraint.name for constraint in experiment.constraints]
         self.extractor = experiment.metric.extractor
-        self.wandb_query = _wandb_query(experiment, phase.gates)
+        self.wandb_query = compile_wandb_query(experiment, phase.gates)
         self.mlflow_query = compile_mlflow_query(experiment, phase.gates)
         self.mlflow_target = (
             None if experiment.mlflow is None else experiment.mlflow.evidence_identity()

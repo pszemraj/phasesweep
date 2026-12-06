@@ -11,10 +11,11 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from phasesweep.config.models import Experiment, Phase, _wandb_query
+from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import phase_draws
 from phasesweep.engine.confound import _flagged_checks
 from phasesweep.engine.state import InterruptedReruns, PhaseCounts, Winner
+from phasesweep.evidence.models import compile_wandb_query
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -280,7 +281,7 @@ def _trackers(experiment: Experiment) -> str:
     if experiment.mlflow is not None:
         names.append(f"mlflow {experiment.mlflow.tracking_uri}")
     for phase in experiment.phases:
-        query = _wandb_query(experiment, phase.gates)
+        query = compile_wandb_query(experiment, phase.gates)
         if query is not None:
             name = f"wandb {query.source.entity}/{query.source.project}"
             if name not in names:

@@ -10,7 +10,7 @@ import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Experiment, Metric, Phase, _wandb_query
+from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import WinnerIntegrityError
 from phasesweep.engine.paths import _last_successful_generation_path
@@ -21,7 +21,7 @@ from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import PHASE_DECISION_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.trial import ExecutedTrial, extract_trial_result
 from phasesweep.evidence.evaluation import TrialContext
-from phasesweep.evidence.models import ObjectiveExtractor
+from phasesweep.evidence.models import ObjectiveExtractor, compile_wandb_query
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import ProcessResult
 from tests.conftest import (
@@ -568,7 +568,7 @@ def test_slow_wandb_position_read_never_costs_an_accepted_trial(
         tmp_path, ProcessResult(return_code=0, timed_out=False, pid=123, duration_seconds=0.1)
     )
     executed = replace(
-        executed, ctx=replace(executed.ctx, wandb_query=_wandb_query(experiment, []))
+        executed, ctx=replace(executed.ctx, wandb_query=compile_wandb_query(experiment, []))
     )
 
     result = extract_trial_result(experiment=experiment, executed=executed, deadline=150.0)

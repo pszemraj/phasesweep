@@ -1248,11 +1248,11 @@ def _run_phase(
 
     environment_identity = _launch_preflight(experiment, phase.name, study)
 
-    from phasesweep.config.models import _wandb_query
+    from phasesweep.evidence.models import compile_wandb_query
     from phasesweep.evidence.wandb import require_wandb_sdk
     from phasesweep.tracking.mlflow import require_mlflow_sdk
 
-    if _wandb_query(experiment, phase.gates) is not None:
+    if compile_wandb_query(experiment, phase.gates) is not None:
         require_wandb_sdk()
     if experiment.mlflow is not None:
         require_mlflow_sdk()

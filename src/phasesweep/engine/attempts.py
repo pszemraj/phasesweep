@@ -1021,7 +1021,6 @@ def read_finished_attempt(
     :raises StudyStorageUnavailableError: The trial lacks its recorded trainer input or overrides.
     :return TrialResult: The extraction result.
     """
-    from phasesweep.config.models import _wandb_query
     from phasesweep.engine.trial import (
         ExecutedTrial,
         _environment_identity,
@@ -1029,7 +1028,7 @@ def read_finished_attempt(
     )
     from phasesweep.evidence.evaluation import TrialContext
     from phasesweep.evidence.mlflow import compile_query as compile_mlflow_query
-    from phasesweep.evidence.models import JsonEnvelopeExtractor
+    from phasesweep.evidence.models import JsonEnvelopeExtractor, compile_wandb_query
     from phasesweep.runtime.process import ProcessResult
     from phasesweep.tracking.session import tracking_operation
 
@@ -1065,7 +1064,7 @@ def read_finished_attempt(
             None if producing.mlflow is None else producing.mlflow.target(polling=current.mlflow)
         ),
         mlflow_query=compile_mlflow_query(reading, gates),
-        wandb_query=_wandb_query(reading, gates),
+        wandb_query=compile_wandb_query(reading, gates),
         wandb_environment=environment,
         mlflow_environment=environment,
         baseline=baseline,
