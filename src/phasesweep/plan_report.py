@@ -17,7 +17,7 @@ from phasesweep.config.models import (
     plan_warnings,
 )
 from phasesweep.config.search import phase_capability, phase_draws
-from phasesweep.run_report import _trackers, storage_text
+from phasesweep.run_report import storage_text, trackers_text
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -283,7 +283,7 @@ class PlanReport(ReportBlock):
         facts = [
             *experiment_facts(experiment),
             Fact("storage", storage_text(experiment), is_path=experiment.persistent),
-            Fact("tracker", _trackers(experiment)),
+            Fact("tracker", trackers_text(experiment)),
             *([Fact("", _MLFLOW_UNCHECKED)] if experiment.mlflow is not None else []),
         ]
         warnings = [*plan_warnings(experiment), *(self.outlook.warnings if self.outlook else ())]

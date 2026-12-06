@@ -330,7 +330,7 @@ def storage_text(experiment: Experiment) -> str:
     return "none (in memory)" if url is None else display_path(journal_file_path(url))
 
 
-def _trackers(experiment: Experiment) -> str:
+def trackers_text(experiment: Experiment) -> str:
     """Name the services a run reads results from, MLflow and W&B, never a credential.
 
     :param Experiment experiment: The experiment; W&B is named from each phase's compiled query,
@@ -436,7 +436,7 @@ def banner(
     rows.extend(
         [
             ("storage", storage_text(experiment), experiment.persistent),
-            ("tracker", _trackers(experiment), False),
+            ("tracker", trackers_text(experiment), False),
             ("workdir", workdir, True),
             ("log", log_path, True),
         ]
