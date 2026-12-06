@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
 import time
+from collections.abc import Iterator
 
 from phasesweep.runtime.terminal import (
     GAP,
@@ -69,3 +71,62 @@ class ConsoleHandler(logging.Handler):
             stream.flush()
         except Exception:
             self.handleError(record)
+
+
+class WarningHold(logging.Handler):
+    """Collect the WARNING records logged under ``phasesweep``, for a plan that shows them itself."""
+
+    def __init__(self) -> None:
+        """Start with nothing held and no phase being previewed."""
+        super().__init__(logging.WARNING)
+        #: The phase whose preview is running, which a warning that names no phase belongs to.
+        self.phase: str | None = None
+        #: Each held record with the phase being previewed when it was logged.
+        self.held: list[tuple[str | None, logging.LogRecord]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Keep a WARNING record; an error is left to print as it is logged.
+
+        :param logging.LogRecord record: The record being handled, under the handler's lock.
+        """
+        if record.levelno == logging.WARNING:
+            self.held.append((self.phase, record))
+
+
+def _not_a_warning(record: logging.LogRecord) -> bool:
+    """Tell a console handler to skip the records a hold keeps.
+
+    :param logging.LogRecord record: The record about to be printed.
+    :return bool: ``False`` for a WARNING record.
+    """
+    return record.levelno != logging.WARNING
+
+
+@contextlib.contextmanager
+def held_warnings() -> Iterator[WarningHold]:
+    """Keep the console from printing WARNING records while a dry run previews, and collect them.
+
+    The caller puts the records in the plan it prints. When the preview ends in an exception the
+    held records print first, so a refusal never hides what was logged before it.
+
+    :return Iterator[WarningHold]: The hold the records collect in.
+    """
+    package = logging.getLogger("phasesweep")
+    consoles = [h for h in logging.getLogger().handlers if isinstance(h, ConsoleHandler)]
+    hold = WarningHold()
+    package.addHandler(hold)
+    for console in consoles:
+        console.addFilter(_not_a_warning)
+    try:
+        yield hold
+    except BaseException:
+        for console in consoles:
+            console.removeFilter(_not_a_warning)
+        for _phase, record in hold.held:
+            for console in consoles:
+                console.handle(record)
+        raise
+    finally:
+        package.removeHandler(hold)
+        for console in consoles:
+            console.removeFilter(_not_a_warning)

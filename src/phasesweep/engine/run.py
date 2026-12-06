@@ -41,6 +41,7 @@ from phasesweep.engine.preview import (
     _dry_run_total_line,
     _preview_ledger,
     _preview_phase,
+    place_held_warnings,
 )
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
@@ -71,6 +72,7 @@ from phasesweep.run_report import (
     run_totals,
     winner_line,
 )
+from phasesweep.runtime.console import WarningHold, held_warnings
 from phasesweep.runtime.files import ensure_artifact_dir, require_supported_runtime
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
@@ -171,12 +173,10 @@ def run_experiment(
     if from_phase is not None and from_phase not in {phase.name for phase in experiment.phases}:
         raise ValueError(f"Unknown --from-phase value {from_phase!r}.")
     if dry_run:
-        return _run_experiment_inner(
-            experiment,
-            from_phase=from_phase,
-            ledger=None,
-            generation=None,
-        )
+        with held_warnings() as hold:
+            return _run_experiment_inner(
+                experiment, from_phase=from_phase, ledger=None, generation=None, hold=hold
+            )
     binding_path = path_ops._artifact_root_binding_path(experiment)
     environments_preflighted = _artifact_path_mode(binding_path) == 0
     if environments_preflighted:
@@ -530,6 +530,7 @@ def _run_experiment_inner(
     run_deadline: float | None = None,
     publication_hook: PublicationHook | None = None,
     tracking: DeliveryTally | None = None,
+    hold: WarningHold | None = None,
 ) -> dict[str, Winner]:
     """Execute the phase sequence under the caller's locks and signal handlers.
 
@@ -541,6 +542,8 @@ def _run_experiment_inner(
     :param float | None run_deadline: Monotonic deadline for the whole run.
     :param PublicationHook | None publication_hook: Optional publication sidecar.
     :param DeliveryTally | None tracking: The run's MLflow delivery tally, if any.
+    :param WarningHold | None hold: A dry run's collection of the warnings the preview logs, which
+        the plan shows, or None for a live run.
     :return dict[str, Winner]: Phase winners, or dry-run placeholders and replayed winners.
     :raises TimeoutError: The run deadline expired before a phase started.
     :raises PublicationAccessError: A recorded dry-run publication is inaccessible.
@@ -613,6 +616,8 @@ def _run_experiment_inner(
 
         if ledger is None:
             outlooks.append(PhaseOutlook(phase.name))
+            if hold is not None:
+                hold.phase = phase.name
             previews.append(_preview_phase(experiment, phase, inherited, recorded, outlooks[-1]))
             winner = previews[-1].winner
         else:
@@ -640,6 +645,8 @@ def _run_experiment_inner(
         winners[phase.name] = winner
 
     if generation is None:
+        if hold is not None:
+            place_held_warnings(hold, outlooks, dry_warnings)
         total = f"{preview_context}{_dry_run_total_line(previews)}"
         outlook = DryRunOutlook(outlooks, dry_warnings, total)
         report.info(PlanReport(experiment, "run --dry-run", outlook))

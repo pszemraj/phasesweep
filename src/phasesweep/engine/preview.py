@@ -77,8 +77,9 @@ from phasesweep.engine.study_policy import (
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.plan_report import PhaseOutlook
-from phasesweep.run_report import rerun_clause
+from phasesweep.run_report import PhaseWarning, rerun_clause
 from phasesweep.runtime.commands import render_command
+from phasesweep.runtime.console import WarningHold
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.terminal import plural, shell_word
@@ -110,22 +111,25 @@ class PhasePreview:
 def _check_gpus(experiment: Experiment, phase: Phase, out: PhaseOutlook) -> None:
     """Resolve the phase's GPU pool as a launch would, and keep what it reports for the plan.
 
-    A phase without isolation reports only that, which the plan's table already says.
+    A phase without isolation reports only that, which the plan's table already says. The GPU
+    module's warnings are held with every other and land under the phase being previewed.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase that would launch trials.
-    :param PhaseOutlook out: Receives the inventory notes and warnings.
+    :param PhaseOutlook out: Receives the inventory notes.
     :raises GpuConfigurationError: The phase's isolation policy cannot be honored here.
     """
-    reported: list[logging.LogRecord] = []
+    reported: list[str] = []
 
     def keep(record: logging.LogRecord) -> bool:
-        """Take the record for the plan instead of the console.
+        """Take an INFO record for the plan instead of the logging tree; a warning passes on.
 
         :param logging.LogRecord record: A record of the GPU module.
-        :return bool: Always ``False``, which drops the record from the logging tree.
+        :return bool: ``False`` for an INFO record, which drops it from the logging tree.
         """
-        reported.append(record)
+        if record.levelno >= logging.WARNING:
+            return True
+        reported.append(record.getMessage())
         return False
 
     gpu_log = logging.getLogger(GpuPool.__module__)
@@ -136,12 +140,33 @@ def _check_gpus(experiment: Experiment, phase: Phase, out: PhaseOutlook) -> None
         )
     finally:
         gpu_log.removeFilter(keep)
-    if phase.gpu_policy == "none":
-        return
-    for record in reported:
-        (out.warnings if record.levelno >= logging.WARNING else out.notes).append(
-            record.getMessage()
+    if phase.gpu_policy != "none":
+        out.notes.extend(reported)
+
+
+def place_held_warnings(
+    hold: WarningHold, outlooks: Sequence[PhaseOutlook], unplaced: list[str]
+) -> None:
+    """Put each warning the preview logged in the plan once, under its phase when it has one.
+
+    A phase warning goes under its own phase. Any other warning goes under the phase being
+    previewed when it was logged, and the rest to the plan's warnings.
+
+    :param WarningHold hold: The WARNING records the preview logged, with their phases.
+    :param Sequence[PhaseOutlook] outlooks: The plan's entries, one per phase.
+    :param list[str] unplaced: Receives the warnings that belong to no phase.
+    """
+    entries = {item.name: item.warnings for item in outlooks}
+    for previewed, record in hold.held:
+        message = record.msg
+        name, text = (
+            (message.phase, message.body)
+            if isinstance(message, PhaseWarning)
+            else (previewed, record.getMessage())
         )
+        warnings = entries.get(name, unplaced) if name is not None else unplaced
+        if text not in warnings:
+            warnings.append(text)
 
 
 def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:

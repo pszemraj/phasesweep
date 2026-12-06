@@ -171,6 +171,14 @@ class PhaseWarning(ReportBlock):
     text: str
     trial: int | None = None
 
+    @property
+    def body(self) -> str:
+        """Return the text led by its trial, for a place that already names the phase.
+
+        :return str: For example ``trial 3: Reruns in ...``, or the text alone.
+        """
+        return self.text if self.trial is None else f"trial {self.trial}: {self.text}"
+
     def render(self, width: int, *, color: bool) -> list[str]:
         """Draw the warning beside the phase name, its continuation lines under its text.
 
@@ -179,8 +187,7 @@ class PhaseWarning(ReportBlock):
         :return list[str]: The lines of the block.
         """
         lead = f"{self.phase:<{self.label_width}}{GAP}"
-        scope = "" if self.trial is None else f"trial {self.trial}: "
-        lines = fit_lines(scope + self.text, width - len(lead), label=_WARNING_LABEL)
+        lines = fit_lines(self.body, width - len(lead), label=_WARNING_LABEL)
         lines[0] = paint_word(lines[0], _WARNING_LABEL, "warning", color=color)
         return hang(lead, lines)
 

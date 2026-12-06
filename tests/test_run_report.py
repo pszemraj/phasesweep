@@ -36,7 +36,7 @@ from phasesweep.engine.state import (
 from phasesweep.evidence.models import WandbSummaryRequiredGate
 from phasesweep.plan_report import PlanReport
 from phasesweep.run_report import banner, interrupted_clause, phase_warning, summary
-from phasesweep.runtime.console import ConsoleHandler
+from phasesweep.runtime.console import ConsoleHandler, held_warnings
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.runtime.terminal import REPORT_LOGGER, ReportBlock, command_line
 from tests.conftest import (
@@ -572,6 +572,65 @@ def test_a_dry_run_example_command_keeps_a_multiline_argument_on_one_line(
     lines = capsys.readouterr().err.splitlines()
     command = lines[lines.index("  example commands") + 2]
     assert command.strip().startswith("echo $'--note=first\\'s\\n    two  \\\\words' --x=")
+
+
+def _two_phase_config(tmp_path: Path) -> Path:
+    """Write a config of two persistent phases, ``a`` then ``b``, whose trials succeed."""
+    phases = [
+        Phase(
+            name=name,
+            n_trials=2,
+            gpu_policy="none",
+            sampler=Sampler(type="random", seed=0),
+            search_space={f"{name}_x": IntParam(type="int", low=0, high=10)},
+        )
+        for name in ("a", "b")
+    ]
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), phases=phases
+    )
+    return write_experiment_config(tmp_path / "two.yaml", experiment)
+
+
+def test_a_dry_run_prints_an_engine_warning_in_its_plan_and_nowhere_above_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A warning the engine logs while previewing sits under its phase's plan entry, once."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    config = _two_phase_config(tmp_path)
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) == 0
+    capsys.readouterr()
+
+    # The skipped phase's winner ran under another timezone, which the engine warns about.
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    dry = ["run", str(config), "--from-phase", "b", "--dry-run"]
+    assert invoke_cli_boundary(dry, monkeypatch) == 0
+    lines = capsys.readouterr().err.splitlines()
+    warned = [i for i, line in enumerate(lines) if "different trainer environment" in line]
+    assert len(warned) == 1
+    assert warned[0] > lines.index("  plan")
+    assert lines[warned[0] - 1].startswith("    a  ")
+    assert lines[warned[0]].startswith("       warning: reused winner ran under")
+
+
+def test_a_preview_that_ends_in_a_refusal_prints_the_warnings_it_held(
+    redirect_stderr: Callable[..., FakeStderr],
+) -> None:
+    """A warning held for the plan reaches the console when no plan comes, before the refusal prints."""
+    stderr = redirect_stderr()
+    handler = ConsoleHandler(dry_run=True)
+    logging.getLogger().addHandler(handler)
+    try:
+        with pytest.raises(RuntimeError), held_warnings() as hold:
+            logging.getLogger("phasesweep.engine.preview").warning("held")
+            assert stderr.getvalue() == ""
+            raise RuntimeError
+    finally:
+        logging.getLogger().removeHandler(handler)
+    assert [record.getMessage() for _phase, record in hold.held] == ["held"]
+    assert stderr.getvalue() == "warning: held\n"
 
 
 def test_banner_names_wandb_when_its_only_reader_is_a_phase_gate() -> None:
