@@ -810,6 +810,8 @@ def _save_generation_intents(
         )
         for item in phases
     }
+    # The plan lists every configured phase, but a run started from a later phase publishes
+    # winners for only some of them.
     winners = {
         phase.name: _projection(
             metrics={},
@@ -827,6 +829,7 @@ def _save_generation_intents(
             summary={"phase": phase.name, **references[phase.name]},
         )
         for phase in publication.phase_plan
+        if phase.name in bindings
     }
     for name, projection in winners.items():
         _save_intent(experiment, generation_id, f"winner-{name}", bindings[name], projection)

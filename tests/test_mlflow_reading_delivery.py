@@ -297,3 +297,18 @@ def test_an_older_distinct_reading_lost_to_a_kill_reaches_the_runs_metric_histor
     sent = len(uploads)
     assert publication.sync_tracking(restored)["pending"] == 0
     assert len(uploads) == sent
+
+
+@pytest.mark.integration
+def test_a_generation_published_from_a_later_phase_delivers_its_winners(tmp_path, monkeypatch):
+    """A phase skipped for want of a published winner owes no winner record and blocks no other."""
+    config, uploads = remote_mlflow_example(tmp_path, monkeypatch)
+    config.update(storage="auto")
+    config["phases"][1]["inherits"] = []
+    experiment = Experiment.model_validate(config)
+    reports: list[TerminalReport] = []
+    winners = run_experiment(experiment, from_phase="rate", terminal_callback=reports.append)
+    assert list(winners) == ["rate"]
+    sent = {upload["name"] for upload in uploads}
+    assert "winner-rate" in sent and "generation" in sent and "winner-depth" not in sent
+    assert publication.delivery_counts(experiment, reports[0].generation_id).pending == 0
