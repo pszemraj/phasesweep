@@ -20,7 +20,7 @@ from phasesweep.engine.paths import (
     _generation_summary_path,
     _trials_csv_path,
 )
-from phasesweep.engine.reread import PendingRereadNotice
+from phasesweep.engine.reread import PendingNotice, PendingRereadNotice
 from phasesweep.engine.run import TerminalReport
 from phasesweep.errors import PhaseSweepError, operator_step, uncounted_records, with_fix
 from phasesweep.run_report import summary
@@ -51,7 +51,7 @@ def config_command(
 
 
 def refusal_lines(
-    refusal: PhaseSweepError,
+    refusal: PhaseSweepError | PendingNotice,
     width: int | None,
     *,
     label: str = "",
@@ -60,14 +60,16 @@ def refusal_lines(
 ) -> list[str]:
     """Draw a refusal, its ``fix:`` step and the commands the step sets off, which stay whole.
 
-    :param PhaseSweepError refusal: The refusal or notice.
+    :param PhaseSweepError | PendingNotice refusal: The refusal, or a status notice that carries
+        its own step.
     :param int | None width: Columns to wrap the prose to, or None for one line per sentence.
     :param str label: Text before the diagnosis, such as ``phasesweep:``, defaults to none.
     :param str indent: Prefix of every line, defaults to none.
     :param str | None rerun: The run command a pending re-read asks for, defaults to None.
     :return list[str]: The lines.
     """
-    step, *commands = operator_step(refusal).split("\n")
+    fix = operator_step(refusal) if isinstance(refusal, PhaseSweepError) else refusal.remediation
+    step, *commands = fix.split("\n")
     if isinstance(refusal, PendingRereadNotice) and rerun is not None:
         commands.append(rerun)
     if width is None:

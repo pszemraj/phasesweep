@@ -15,7 +15,7 @@ import logging
 import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import ClassVar, NamedTuple
+from typing import NamedTuple
 
 import optuna
 
@@ -108,7 +108,7 @@ from phasesweep.engine.trial_dirs import (
     directory_launches,
     producing_attempts,
 )
-from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
+from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import read_evidence_baseline
 from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural
@@ -1623,16 +1623,31 @@ def plan_adoption(
     )
 
 
-class PendingRereadNotice(PhaseSweepError):
+@dataclass(frozen=True)
+class PendingNotice:
+    """A status notice that a run settles: its diagnosis, its ``fix:`` step, and what it waits on."""
+
+    message: str
+    remediation: str
+    #: Parents whose next winner the phase waits for.
+    parents: tuple[str, ...]
+
+    def __str__(self) -> str:
+        """Return the diagnosis, as a refusal's text reads.
+
+        :return str: :attr:`message`.
+        """
+        return self.message
+
+
+@dataclass(frozen=True)
+class PendingRereadNotice(PendingNotice):
     """A phase not started under the current reading settings, which a run re-reads, not retrains."""
 
-    default_action: ClassVar[OperatorAction] = OperatorAction.RETRY
     #: The value-free sentence the status payload carries (:func:`_pending_notice`).
-    statement: str = ""
+    statement: str
     #: Finished trials the next run re-reads or keeps as recorded, retraining none.
-    finished_trials: int = 0
-    #: Parents whose next winner the re-read waits for.
-    parents: tuple[str, ...] = ()
+    finished_trials: int
 
 
 def _pending_notice(
@@ -1671,14 +1686,13 @@ def _pending_notice(
         statement = (
             f"{opening} ({settings} changed); the next run reuses {trials} without retraining them."
         )
-    notice = PendingRereadNotice(
-        f"{opening} ({format_changed_keys(changes) or 'reading settings'}).",
+    return PendingRereadNotice(
+        message=f"{opening} ({format_changed_keys(changes) or 'reading settings'}).",
         remediation=remediation,
+        statement=statement,
+        finished_trials=rereads,
+        parents=tuple(unsettled),
     )
-    notice.statement = statement
-    notice.finished_trials = rereads
-    notice.parents = tuple(unsettled)
-    return notice
 
 
 def pending_reread(
