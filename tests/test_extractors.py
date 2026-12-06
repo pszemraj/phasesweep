@@ -350,7 +350,13 @@ def test_mlflow_capture_is_unreadable_only_when_mlflow_gave_no_answer(
                     errno.ECONNREFUSED, "private endpoint"
                 )
             except RequestsConnectionError as exc:
-                raise MlflowException("private") from (exc if server == "refused-cause" else None)
+                wrapper = exc
+            failure = MlflowException("private")
+            if server == "refused-cause":
+                raise failure from wrapper
+            # An implicit context, which a cause clause would replace and `from None` suppress.
+            failure.__context__ = wrapper
+            raise failure
         if server == "denied":
             raise MlflowException("private", error_code=databricks_pb2.PERMISSION_DENIED)
         if server == "deleted-run":
