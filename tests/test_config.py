@@ -7,6 +7,7 @@ import yaml
 from pydantic import ValidationError
 
 from phasesweep import load_experiment
+from phasesweep.config.composition import parent_layer, trial_overrides, winner_overrides
 from phasesweep.config.io import ConfigError
 from phasesweep.config.models import (
     Constraint,
@@ -94,7 +95,23 @@ def test_wandb_managed_conflicts_fail_during_config_validation(env: dict[str, st
         )
 
 
+def _winner_exports(experiment: Experiment, params: dict[str, JsonObject]) -> dict[str, JsonObject]:
+    """Compose what each phase's winner exports, given its winning values.
+
+    :param Experiment experiment: The experiment.
+    :param dict[str, JsonObject] params: Winning values by phase; a missing phase sampled nothing.
+    :return dict[str, JsonObject]: Exported overrides by phase.
+    """
+    exports: dict[str, JsonObject] = {}
+    for phase in experiment.phases:
+        layer = parent_layer(phase, exports)
+        own = params.get(phase.name, {})
+        exports[phase.name] = winner_overrides(phase, layer, phase.fixed_overrides, own)
+    return exports
+
+
 def test_phase_composition_accepts_child_fixed_resolution_as_new_origin() -> None:
+    """A child's fixed value settles parents that disagree, reaches its trainer and is the value a diamond below it carries."""
     experiment = make_experiment(
         phases=[
             Phase(name="left", n_trials=1, fixed_overrides={"learning_rate": 1e-4}),
@@ -111,7 +128,34 @@ def test_phase_composition_accepts_child_fixed_resolution_as_new_origin() -> Non
         ]
     )
 
-    assert experiment.phases[2].fixed_overrides == {"learning_rate": 5e-4}
+    exports = _winner_exports(experiment, {})
+    resolved, join = experiment.phase("resolved"), experiment.phase("join")
+    assert trial_overrides(resolved, parent_layer(resolved, exports), {}) == {"learning_rate": 5e-4}
+    assert trial_overrides(join, parent_layer(join, exports), {}) == {"learning_rate": 5e-4}
+
+
+def test_diamond_carrying_one_sampled_origin_is_valid_and_reaches_the_child() -> None:
+    """Both paths of a diamond carry the root's sampled value, so the join validates and its trainer receives that value."""
+    experiment = make_experiment(
+        phases=[
+            Phase(
+                name="root",
+                n_trials=1,
+                search_space={"model.depth": {"type": "categorical", "choices": [6, 12]}},
+            ),
+            Phase(name="left", n_trials=1, inherits=["root"], fixed_overrides={"lr": 0.1}),
+            Phase(name="right", n_trials=1, inherits=["root"], fixed_overrides={"wd": 0.01}),
+            Phase(name="join", n_trials=1, inherits=["left", "right"]),
+        ]
+    )
+
+    exports = _winner_exports(experiment, {"root": {"model.depth": 12}})
+    join = experiment.phase("join")
+    assert trial_overrides(join, parent_layer(join, exports), {}) == {
+        "model.depth": 12,
+        "lr": 0.1,
+        "wd": 0.01,
+    }
 
 
 @pytest.mark.parametrize(
@@ -569,7 +613,7 @@ def test_repeats_trial_count_covers_every_repeat(fields: JsonObject, match: str)
 
 
 def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:
-    """The repeat key settles conflicting parents, and descendants never inherit it."""
+    """The repeat key settles conflicting parents and reaches the trainer in place of their values, and descendants never inherit it."""
     parents = [
         Phase(name="a", n_trials=1, fixed_overrides={"data.shard": 1}),
         Phase(name="b", n_trials=1, fixed_overrides={"data.shard": 2}),
@@ -582,6 +626,11 @@ def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:
     grandchild = Phase(name="d", n_trials=1, inherits=["c"], fixed_overrides={"data": "full"})
     experiment = make_experiment(phases=[*parents, child, grandchild])
     assert [phase.name for phase in experiment.phases] == ["a", "b", "c", "d"]
+    repeated = experiment.phase("c")
+    layer = parent_layer(repeated, _winner_exports(experiment, {}))
+    winning: JsonObject = {"lr": 0.2, "data.shard": 1}
+    assert trial_overrides(repeated, layer, winning) == winning
+    assert winner_overrides(repeated, layer, repeated.fixed_overrides, winning) == {"lr": 0.2}
     with pytest.raises(ValidationError, match="keys that are dotted prefixes of each other"):
         make_experiment(
             phases=[*parents, grandchild.model_copy(update={"inherits": ["a"]})],

@@ -9,10 +9,17 @@ import optuna
 import pytest
 
 from phasesweep import run_experiment
+from phasesweep.config.composition import effective_inherited
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
-from phasesweep.engine.fingerprints import phase_study_name
+from phasesweep.engine.fingerprints import (
+    _inherited_override_payload,
+    _phase_fingerprint,
+    phase_study_name,
+)
 from phasesweep.engine.ledger import _resolve_storage
+from phasesweep.engine.state import Winner
+from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import make_experiment, write_trainer
 from tests.recovery_helpers import fabricate_stale_trial
@@ -122,6 +129,31 @@ def test_inheritance_order_reuses_studies_with_equivalent_trainer_inputs(
     assert phase_study_name(experiment, phase, forward) == phase_study_name(
         experiment, phase, reverse
     )
+
+
+def test_a_parent_change_to_a_key_the_child_replaces_keeps_the_child_study() -> None:
+    """A parent winner that differs only in a key the child fixes leaves the child's effective inherited values, study name and fingerprint as they were."""
+    space = {"type": "categorical", "choices": [1, 2, 3, 5]}
+    parent = Phase(name="parent", n_trials=1, search_space={"x": space, "y": space})
+    child = Phase(name="child", n_trials=1, inherits=["parent"], fixed_overrides={"y": 0})
+    experiment = make_experiment(phases=[parent, child])
+    child = experiment.phase("child")
+
+    def address(x: int, y: int) -> tuple[JsonObject, str, str]:
+        params: JsonObject = {"x": x, "y": y}
+        winners = {
+            "parent": Winner(trial_number=0, params=params, effective_overrides=params, metric=0.0)
+        }
+        layer = _inherited_override_payload(child, winners)
+        return (
+            effective_inherited(child, layer),
+            phase_study_name(experiment, child, layer),
+            _phase_fingerprint(experiment, child, winners),
+        )
+
+    assert address(3, 1) == address(3, 2)
+    assert address(3, 1)[0] == {"x": 3}
+    assert address(5, 1)[1:] != address(3, 1)[1:]
 
 
 @pytest.mark.integration
