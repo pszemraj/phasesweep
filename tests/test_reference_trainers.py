@@ -33,8 +33,12 @@ REQUIRES: dict[str, tuple[str, ...]] = {
     "flax_optax": ("flax", "optax", "jax"),
     "hf_trainer": ("torch", "transformers"),
     "torch_loop": ("torch",),
+    "torchtitan": ("torch", "torchtitan"),
     "trl_grpo": ("trl", "transformers", "datasets", "tokenizers"),
 }
+#: Free memory, in GiB, that a trainer leasing CUDA device 0 (``gpu_ids: [0]``) needs there: its
+#: measured peak plus a margin. These trainers run only on a host whose GPU the test can see.
+GPU_FREE_GIB: dict[str, float] = {"torchtitan": 3.0}
 TRAINERS = sorted(path.parent.name for path in TRAINERS_ROOT.glob("*/train.py"))
 
 
@@ -125,9 +129,37 @@ def trial_python(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def require(trainer: str) -> None:
-    """Skip unless ``trainer``'s libraries are installed."""
+    """Skip unless ``trainer``'s libraries are installed and, for a GPU trainer, its device has room."""
     for module in REQUIRES[trainer]:
         pytest.importorskip(module)
+    if trainer in GPU_FREE_GIB:
+        require_free_gpu(GPU_FREE_GIB[trainer])
+
+
+def require_free_gpu(needed_gib: float) -> None:
+    """Skip unless CUDA device 0 has ``needed_gib`` free.
+
+    NVML reads the device through the driver: the suite hides GPUs from this process with an
+    empty ``CUDA_VISIBLE_DEVICES``, and a CUDA context here would hold device memory for the
+    whole session. The spawned ``phasesweep run`` still leases the device, because a phase's
+    explicit ``gpu_ids`` win over that ambient value.
+    """
+    nvml = pytest.importorskip("cuda.bindings.nvml")
+    try:
+        nvml.init_v2()
+    except nvml.NvmlError as error:
+        pytest.skip(f"NVML cannot reach an NVIDIA driver ({error}); this trainer needs a GPU")
+    try:
+        if nvml.device_get_count_v2() == 0:
+            pytest.skip("the NVIDIA driver reports no device; this trainer needs a GPU")
+        memory = nvml.device_get_memory_info_v2(nvml.device_get_handle_by_index_v2(0))
+    finally:
+        nvml.shutdown()
+    free_gib = memory.free / 2**30
+    if free_gib < needed_gib:
+        pytest.skip(
+            f"CUDA device 0 has {free_gib:.1f} GiB free; this trainer needs {needed_gib} GiB"
+        )
 
 
 @pytest.mark.parametrize("trainer", TRAINERS)
