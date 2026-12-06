@@ -330,6 +330,25 @@ def test_mlflow_published_keys_validated_only_with_target(
         assert "depth" in message
 
 
+@pytest.mark.parametrize("field", ["objective", "constraint", "metrics", "params", "tags"])
+def test_mlflow_reads_refuse_the_phasesweep_namespace(tmp_path, field):
+    """Every MLflow read spec refuses a name PhaseSweep itself writes onto the run."""
+    key = "phasesweep.objective"
+    config = native_experiment(tmp_path).model_dump()
+    gate = {"type": "mlflow_required", field: [key]}
+    if field == "objective":
+        config["metric"]["extractor"]["metric_key"] = key
+    elif field == "constraint":
+        config["constraints"][0]["extractor"]["metric_key"] = key
+    else:
+        config["phases"][0]["gates"] = [gate]
+    with pytest.raises(ValidationError) as caught:
+        Experiment.model_validate(config)
+    message = str(caught.value)
+    assert repr(key) in message
+    assert "written by PhaseSweep" in message
+
+
 _ABSENT = {"found": False}
 
 

@@ -69,8 +69,26 @@ def _validate_json_key(value: str) -> str:
     return value
 
 
+def _validate_mlflow_read_key(value: str) -> str:
+    """Refuse an MLflow metric, param or tag name inside the ``phasesweep.`` namespace.
+
+    :param str value: Candidate MLflow name to read from the trainer's run.
+    :raises ValueError: If ``value`` starts with ``phasesweep.``.
+    :return str: The unchanged name.
+    """
+    if value.startswith("phasesweep."):
+        raise ValueError(
+            f"MLflow key {value!r} is in the reserved phasesweep. namespace, which is written "
+            "by PhaseSweep onto the run; read a name the trainer logs."
+        )
+    return value
+
+
 _TrialFilePath: TypeAlias = Annotated[str, AfterValidator(validate_trial_path)]
 _JsonKey: TypeAlias = Annotated[str, AfterValidator(_validate_json_key)]
+_MlflowReadKey: TypeAlias = Annotated[
+    str, Field(min_length=1), AfterValidator(_validate_mlflow_read_key)
+]
 
 
 class JsonExtractor(_Frozen):
@@ -267,7 +285,7 @@ class MlflowExtractor(_Frozen):
     """Select a native metric-history observation from the attempt's MLflow run."""
 
     type: Literal["mlflow"]
-    metric_key: str = Field(min_length=1)
+    metric_key: _MlflowReadKey
     select: Literal["last", "min", "max", "step"]
     step: ConfigInt | None = Field(default=None, ge=0)
 
@@ -287,9 +305,9 @@ class MlflowRequiredGate(_Frozen):
     """Require finite metrics and named metadata on the bound MLflow run."""
 
     type: Literal["mlflow_required"]
-    metrics: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
-    params: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
-    tags: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+    metrics: list[_MlflowReadKey] = Field(default_factory=list)
+    params: list[_MlflowReadKey] = Field(default_factory=list)
+    tags: list[_MlflowReadKey] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _requirements(self) -> MlflowRequiredGate:
