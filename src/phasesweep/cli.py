@@ -1021,6 +1021,7 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 ),
                 "edge_advisory": winner.edge_advisory,
                 "edge_advisory_status": winner.edge_advisory_status,
+                "inherited_advisory": winner.inherited_advisory,
             }
             if winner.repeats_detail is not None:
                 detail = winner.repeats_detail

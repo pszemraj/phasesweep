@@ -90,6 +90,7 @@ from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.selection import (
     _cost_advisory,
     _edge_advisory,
+    _inherited_advisory,
     _rank_groups,
 )
 from phasesweep.engine.state import (
@@ -190,6 +191,8 @@ class PhaseWinnerView:
     tie_groups: list[TieGroupComparison] | None = None
     edge_advisory: str | None = None
     edge_advisory_status: EdgeAdvisoryStatus = "unavailable"
+    # Set when a parent measured the configuration the phase started from and beat or tied it.
+    inherited_advisory: str | None = None
     reruns: InterruptedReruns = InterruptedReruns()
 
 
@@ -357,6 +360,7 @@ def _represented_winners(
     )
     producing_config = cache(partial(_load_generation_experiment, _experiment_dir(experiment)))
     chosen: list[PhaseWinnerView] = []
+    decoded: dict[str, Winner] = {}
     for name in phase_names:
         view_generation = represented_generation_id
         if validated is not None and represents_publication:
@@ -374,6 +378,7 @@ def _represented_winners(
             view_generation = validated.generation_id
         if winner is None:
             continue
+        decoded[name] = winner
         is_published = validated is not None and view_generation == validated.generation_id
         if is_published and validated is not None:
             config_matches = _recorded_config_matches(
@@ -401,6 +406,7 @@ def _represented_winners(
             config_matches=advice_matches is True,
             ledger=ledger,
             captured=captured,
+            inherited=decoded,
         )
         cost_status = view.cost_advisory_status
         if advice_matches is not True and cost_status == "not_configured":
@@ -475,6 +481,7 @@ def phase_winner_view(
     config_matches: bool,
     ledger: ValidatedLedger,
     captured: Mapping[str, Sequence[optuna.Study]] | None = None,
+    inherited: Mapping[str, Winner] | None = None,
 ) -> PhaseWinnerView:
     """Describe a winner with the advice and rerun counts its phase's retained trials give.
 
@@ -484,6 +491,7 @@ def phase_winner_view(
     :param bool config_matches: Whether ``experiment`` is the producing config.
     :param ValidatedLedger ledger: Ledger the phase's trials are read from.
     :param Mapping[str, Sequence[optuna.Study]] | None captured: Captured studies by phase.
+    :param Mapping[str, Winner] | None inherited: Winners of the same read by phase, which supply the parents' measurements, defaults to None.
     :raises RuntimeError: The winner carries no confound verdicts.
     :return PhaseWinnerView: The view, without generation identity.
     """
@@ -575,6 +583,11 @@ def phase_winner_view(
         tie_groups=tie_groups,
         edge_advisory=edge,
         edge_advisory_status=edge_status,
+        inherited_advisory=(
+            _inherited_advisory(experiment, phase, winner.metric, inherited or {})
+            if config_matches and phase is not None
+            else None
+        ),
         checkpoint_warnings=reused_checkpoint_warnings(producers, standing),
         reruns=_interrupted_reruns(trials or (), standing, producers=producers),
     )

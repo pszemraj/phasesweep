@@ -14,6 +14,7 @@ from pathlib import Path
 
 import optuna
 
+from phasesweep.config.composition import inherited_baselines, winner_overrides
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, SearchParam
 from phasesweep.engine.artifacts import _warn_environment_drift
@@ -30,6 +31,7 @@ from phasesweep.engine.evidence import (
     _trial_objective_provenance,
     _verify_winner_evidence,
 )
+from phasesweep.engine.fingerprints import _inherited_override_payload
 from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
@@ -95,7 +97,8 @@ from phasesweep.errors import (
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
-from phasesweep.runtime.json import float_or_none, json_map
+from phasesweep.runtime.commands import compose_trainer_input, flatten_trainer_config
+from phasesweep.runtime.json import canonical_json_sha256, float_or_none, json_map
 from phasesweep.runtime.terminal import (
     display_path,
     objective_text,
@@ -239,6 +242,7 @@ def select_winner(
     experiment: Experiment,
     *,
     phase_name: str | None = None,
+    inherited: Mapping[str, Winner] | None = None,
     emit_advisories: bool = True,
     verify_evidence: bool = False,
 ) -> Winner:
@@ -248,7 +252,9 @@ def select_winner(
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
     :param str | None phase_name: Phase supplying repeat axis, advisories and retry step, or
         ``None`` for none of them.
-    :param bool emit_advisories: Whether to log the confound, edge and cost advisories.
+    :param Mapping[str, Winner] | None inherited: The phase's parents' winners, for the
+        inherited-configuration advisory, defaults to None.
+    :param bool emit_advisories: Whether to log the confound, edge, cost and inherited-configuration advisories.
     :param bool verify_evidence: Whether to verify the selected files and warn on environment drift.
     :raises NoFeasibleTrialError: No COMPLETE trial within every bound, or no complete group.
     :raises TrialEvidenceMissingError: A winning trial's gates, provenance or observed values
@@ -335,7 +341,8 @@ def select_winner(
             if winning is None or groups is None
             else _cost_advisory(phase, winning, groups, goal=experiment.metric.goal)
         )
-        for advisory in (edge, cost):
+        start = _inherited_advisory(experiment, phase, metric, inherited or {})
+        for advisory in (edge, cost, start):
             if advisory is not None:
                 log.warning("[%s] %s", phase.name, advisory)
 
@@ -534,6 +541,80 @@ def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
             phase=phase.name
         )
     return f"widen the range in search_space and raise n_trials{kept}"
+
+
+def _inherited_advisory(
+    experiment: Experiment, phase: Phase, metric: float, inherited: Mapping[str, Winner]
+) -> str | None:
+    """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
+
+    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats``. Without such a parent, a fixed override that changes the input, or a baseline the trainer keeps as its own default, there is nothing to compare and nothing is said.
+
+    :param Experiment experiment: The winner's producing config.
+    :param Phase phase: The phase whose winner is judged.
+    :param float metric: The winner's metric, its group's reduced value under repeats.
+    :param Mapping[str, Winner] inherited: The parents' winners by phase name.
+    :return str | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
+    """
+    if not phase.search_space or any(name not in inherited for name in phase.inherits):
+        return None
+    layer = _inherited_override_payload(phase, inherited)
+    try:
+        trainer_config = flatten_trainer_config(experiment.trainer_config)
+    except (TypeError, ValueError):
+        return None
+    baselines = inherited_baselines(phase, layer, trainer_config)
+    if len(baselines) != len(phase.search_space):
+        return None
+    started = winner_overrides(phase, layer, phase.fixed_overrides, baselines)
+    fmt = experiment.override_format
+    phases = {configured.name: configured for configured in experiment.phases}
+    try:
+        wanted = canonical_json_sha256(
+            compose_trainer_input(experiment.trainer_config, started, fmt)
+        )
+        found = next(
+            (
+                (name, winner)
+                for name in phase.inherits
+                if (winner := inherited[name]).trial_number >= 0
+                and math.isfinite(winner.metric)
+                and phases[name].repeats == phase.repeats
+                and canonical_json_sha256(
+                    compose_trainer_input(
+                        experiment.trainer_config, winner.effective_overrides, fmt
+                    )
+                )
+                == wanted
+            ),
+            None,
+        )
+    except (TypeError, ValueError):
+        return None
+    if found is None:
+        return None
+    parent, measured = found
+    sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
+    if sign * metric < sign * measured.metric:
+        return None
+    search = (
+        "add values to search_space and raise n_trials to cover the enlarged grid"
+        if phase.sampler.type == "grid"
+        else "raise n_trials to search further"
+    )
+    kept = (
+        "the study keeps its finished trials"
+        if experiment.persistent
+        else STORAGE_NULL_KEEPS_NOTHING
+    )
+    name = experiment.metric.name
+    return (
+        f"no trial beat the configuration it inherited: winner {name}={objective_text(metric)}, "
+        f"{parent} winner trial {measured.trial_number} measured "
+        f"{objective_text(measured.metric)} at {' '.join(param_facts(baselines))}; {search} "
+        f"({kept}), or remove {', '.join(phase.search_space)} from search_space so later "
+        "phases keep the inherited value"
+    )
 
 
 def _rank_groups(

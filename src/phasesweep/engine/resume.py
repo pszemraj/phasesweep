@@ -431,6 +431,7 @@ def _select_phase_winner(
             study,
             experiment,
             phase_name=phase.name,
+            inherited=inherited_winners,
             emit_advisories=emit_advisories,
             verify_evidence=verify_evidence,
         )

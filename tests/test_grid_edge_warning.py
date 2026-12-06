@@ -348,6 +348,85 @@ def test_edge_advisory_is_recomputed_at_read_over_the_trials_selection_saw(
     )
 
 
+def _grid(key: str, choices: list[JsonValue], **fields: object) -> Phase:
+    """Build a CPU grid phase over one key's choices."""
+    return Phase.model_validate(
+        {
+            "name": key,
+            "n_trials": len(choices),
+            "gpu_policy": "none",
+            "sampler": {"type": "grid"},
+            "search_space": {key: {"type": "categorical", "choices": choices}},
+            **fields,
+        }
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("target", "choices", "parents", "fixed", "advises"),
+    [
+        (3, [1, 5], ["depth"], {}, True),
+        (3, [3, 5], ["depth"], {}, True),
+        (4, [4, 5], ["depth"], {}, False),
+        (3, [1, 5], ["depth"], {"target": 4}, False),
+        (3, [1, 5], ["depth", "width"], {}, False),
+    ],
+    ids=["worse", "equal", "better", "fixed-override", "unrelated-parents"],
+)
+def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    target: int,
+    choices: list[JsonValue],
+    parents: list[str],
+    fixed: dict[str, JsonValue],
+    advises: bool,
+) -> None:
+    """The run and show-winners report a child winner that does not beat the parent's measurement of the configuration the child started from; selection is unchanged."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse
+        parser = argparse.ArgumentParser()
+        for name in ("out", "depth", "width", "lr", "target"):
+            parser.add_argument(f"--{name}", default="0")
+        args, _ = parser.parse_known_args()
+        depth, width, lr, target = (float(v) for v in (args.depth, args.width, args.lr, args.target))
+        print(f"x={(depth - 2) ** 2 + width ** 2 + abs(lr - target)}")
+        """,
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config={"lr": 3, "target": target},
+        phases=[
+            _grid("depth", [1, 2]),
+            _grid("width", [0, 1]),
+            _grid("lr", choices, inherits=parents, fixed_overrides=fixed),
+        ],
+    )
+    with caplog.at_level(logging.WARNING, logger="phasesweep.engine.selection"):
+        winners = run_experiment(experiment)
+    depth, lr = winners["depth"], winners["lr"]
+    expected = (
+        f"no trial beat the configuration it inherited: winner objective={lr.metric:g}, depth "
+        f"winner trial {depth.trial_number} measured {depth.metric:g} at lr=3; add values to "
+        "search_space and raise n_trials to cover the enlarged grid (the study keeps its "
+        "finished trials), or remove lr from search_space so later phases keep the inherited "
+        "value"
+        if advises
+        else None
+    )
+    logged = [r.getMessage() for r in caplog.records if "no trial beat" in r.getMessage()]
+    assert logged == ([] if expected is None else [f"[lr] {expected}"])
+    _, views = read_result(experiment)
+    assert {view.phase: view.inherited_advisory for view in views}["lr"] == expected
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+    shown = yaml.safe_load(invoke_cli(["show-winners", str(config)]).output.split("=== lr ===")[1])
+    assert shown["inherited_advisory"] == expected
+
+
 @pytest.mark.parametrize(
     ("gap", "half_range", "standard_error"),
     [(0.005, 0.02, "0.02"), (0.025, 0.02, None), (0.05, 0.1, "0.072111")],
