@@ -468,7 +468,7 @@ A changed reading setting may turn a trial that failed at extraction into a meas
 
 **Tests:** `tests/test_guardian_settle.py::test_a_reading_change_never_rescues_a_trainer_that_needed_forced_cleanup`
 
-#### 41. A trial's directory is found through its producing attempt
+#### 42. A trial's directory is found through its producing attempt
 
 A study can hold an attempt another phase launched ([invariant 36](#36-a-changed-reading-setting-re-reads-kept-evidence-and-never-retrains)). The attempt's trial directory and its `attempts/<id>` records stay in the launching phase's directory and are never copied, moved or linked. Every reader locates them from the directory the producing row recorded, re-rooted under the current experiment directory by that directory's own phase component, never from the reading study's phase: selection evidence, a rerun's continued directory and the records beside it, the winner record, whose `trial_dir` (and each repeat member's) is `<phase>/<trial directory>` under the experiment directory, `show-winners`, `status --trials` and `prune`. Prune judges each directory by every row of every configured phase's studies that names it, keeps a winner a phase took from another phase, and keeps a measured attempt that a grid, fixed or discrete seeded-random phase could take on its next run.
 
