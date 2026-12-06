@@ -472,6 +472,7 @@ mlflow: object | null = null
   # Who creates and ends each attempt's run. managed: PhaseSweep supplies MLFLOW_RUN_ID; the trainer's first mlflow.start_run() or mlflow.log_* resumes it.
   # Log everything into that one run. To close and reopen it, save mlflow.active_run().info.run_id and pass the saved ID to mlflow.start_run(run_id=...).
   # Warning: MLflow consumes the environment ID on resume. Do not call mlflow.set_experiment() with another name or log into a separate run.
+  # Transformers' MLflow callback ends the run when training ends, before trainer.evaluate() logs, so call mlflow.start_run() before building the Trainer.
   # trainer: the trainer creates and ends its own run and calls phasesweep.tracking.bind_mlflow_run(run_id) inside it.
   # See: https://github.com/pszemraj/phasesweep/blob/main/docs/mlflow.md#choose-run-ownership
   run_mode: "managed" | "trainer" = "managed"
