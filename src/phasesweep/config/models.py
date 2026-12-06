@@ -29,6 +29,7 @@ from phasesweep.config.common import (
     anchor_relative_path,
     check_bounds,
 )
+from phasesweep.config.composition import local_keys, override_keys, parent_layer, winner_overrides
 from phasesweep.config.search import (
     CategoricalParam,
     Repeats,
@@ -760,16 +761,6 @@ class Phase(_Frozen):
                 )
         return self
 
-    def _override_keys(self) -> Iterator[tuple[str, str]]:
-        """Yield each trainer key the phase sets, with the field that sets it.
-
-        :return Iterator[tuple[str, str]]: ``(field, key)`` pairs for ``fixed_overrides``, ``search_space`` and ``repeats.key``.
-        """
-        yield from (("fixed_overrides", key) for key in self.fixed_overrides)
-        yield from (("search_space", key) for key in self.search_space)
-        if self.repeats is not None:
-            yield "repeats.key", self.repeats.key
-
     @model_validator(mode="after")
     def _validate_override_keys(self) -> Phase:
         """Require dotted keys, each set by one field, and no searched seed.
@@ -778,7 +769,7 @@ class Phase(_Frozen):
         :return Phase: Self, unchanged.
         """
         seen: dict[str, str] = {}
-        for field, key in self._override_keys():
+        for field, key in override_keys(self):
             if not _OVERRIDE_KEY.fullmatch(key):
                 raise ValueError(
                     f"{field} key {key!r} must be dotted segments of A-Z a-z 0-9 _ and -, "
@@ -1280,7 +1271,7 @@ class Experiment(_Frozen):
             *(
                 (f"phases[{phase.name}].{field}", "phasesweep.override.", key)
                 for phase in self.phases
-                for field, key in phase._override_keys()
+                for field, key in override_keys(phase)
             ),
         ]
         for source, prefix, name in published:
@@ -1428,13 +1419,13 @@ def _export_origins(
     for parent in phase.inherits:
         for key, origin in origins_by_phase[parent].items():
             inherited.setdefault(key, set()).add(origin)
-    repeat_key = None if phase.repeats is None else phase.repeats.key
-    kept = {
-        key: origins
+    # Only a fixed or repeat value settles parents that disagree; a searched key cannot.
+    settled = local_keys(phase) - phase.search_space.keys()
+    unresolved = sorted(
+        (key, sorted(origins))
         for key, origins in inherited.items()
-        if key not in phase.fixed_overrides and key != repeat_key
-    }
-    unresolved = sorted((key, sorted(origins)) for key, origins in kept.items() if len(origins) > 1)
+        if len(origins) > 1 and key not in settled
+    )
     if unresolved:
         details = ", ".join(f"{key!r} from {origins}" for key, origins in unresolved)
         raise ValueError(
@@ -1455,10 +1446,13 @@ def _export_origins(
             f"phases[{phase.name}].search_space re-samples {details}, which an inherited phase "
             "already sampled; remove the key from search_space or drop the inherit."
         )
-    exported = {key: next(iter(origins)) for key, origins in kept.items()}
-    exported.update({key: f"{phase.name}:fixed" for key in phase.fixed_overrides})
-    exported.update({key: f"{phase.name}:sampled" for key in phase.search_space})
-    collisions = _find_prefix_collisions(set(exported) | ({repeat_key} if repeat_key else set()))
+    exported = winner_overrides(
+        phase,
+        parent_layer(phase, origins_by_phase),
+        dict.fromkeys(phase.fixed_overrides, f"{phase.name}:fixed"),
+        dict.fromkeys(phase.search_space, f"{phase.name}:sampled"),
+    )
+    collisions = _find_prefix_collisions(set(exported) | local_keys(phase))
     if collisions:
         owner = {key: origin.rpartition(":")[0] for key, origin in exported.items()}
         pairs = ", ".join(

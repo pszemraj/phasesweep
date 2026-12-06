@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import optuna
 
+from phasesweep.config.composition import trial_overrides, winner_overrides
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.artifacts import _write_trials_csv
 from phasesweep.engine.attempts import (
@@ -229,28 +230,6 @@ class _TrialLeftRunning(BaseException):
 
 _OUTCOME_WRITE_RETRY_DELAYS = (0.05, 0.25)
 _OUTCOME_WRITE_ATTEMPTS = len(_OUTCOME_WRITE_RETRY_DELAYS) + 1
-
-
-def _composed_overrides(
-    phase: Phase, params: JsonObject, inherited_winners: dict[str, Winner], *, winner: bool
-) -> JsonObject:
-    """Merge inherited winners, fixed overrides and params, each layer replacing the one before.
-
-    :param Phase phase: The phase whose ``fixed_overrides`` and inheritance list apply.
-    :param JsonObject params: A trial's sampled values, or a winner's params.
-    :param dict[str, Winner] inherited_winners: Parent-phase winners.
-    :param bool winner: Whether the overrides are a winner's.
-    :return JsonObject: The composed overrides.
-    """
-    out = _inherited_override_payload(phase, inherited_winners)
-    out.update(phase.fixed_overrides)
-    if not winner:
-        out.update(params)
-        return out
-    out.update({key: params[key] for key in phase.search_space if key in params})
-    if phase.repeats is not None:
-        out.pop(phase.repeats.key, None)
-    return out
 
 
 @dataclass(frozen=True)
@@ -670,7 +649,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     _refuse_launch_during_shutdown()
 
     sampled = _suggest_all(trial, phase)
-    overrides = _composed_overrides(phase, sampled, run.inherited_winners, winner=False)
+    overrides = trial_overrides(
+        phase, _inherited_override_payload(phase, run.inherited_winners), sampled
+    )
 
     attempt_id = uuid4().hex
     try:
@@ -1518,8 +1499,11 @@ def _select_phase_winner(
             scope=deadline_scope,
             experiment=experiment,
         ) from exc
-    winner.effective_overrides = _composed_overrides(
-        phase, winner.params, inherited_winners, winner=True
+    winner.effective_overrides = winner_overrides(
+        phase,
+        _inherited_override_payload(phase, inherited_winners),
+        phase.fixed_overrides,
+        winner.params,
     )
     winner.completion = completion
     winner.phase_fingerprint = phase_fingerprint

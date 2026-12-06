@@ -15,6 +15,7 @@ import optuna
 from pydantic.main import IncEx
 
 from phasesweep.config.common import TRACKER_READ_CONTROLS
+from phasesweep.config.composition import effective_inherited, parent_layer
 from phasesweep.config.models import Experiment, Phase, _wandb_query
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import StudyFingerprintMismatchError
@@ -269,35 +270,18 @@ def _semantic_phase_dump(phase: Phase) -> JsonObject:
     return dump
 
 
-def _inherited_override_suppliers(
-    phase: Phase, inherited_winners: Mapping[str, Winner]
-) -> dict[str, str]:
-    """Name the last parent supplying each key.
-
-    :param Phase phase: The phase whose inheritance order applies.
-    :param Mapping[str, Winner] inherited_winners: Parent winners supplying overrides.
-    :return dict[str, str]: Parent by override key.
-    """
-    return {
-        key: parent
-        for parent in phase.inherits
-        for key in inherited_winners[parent].effective_overrides
-    }
-
-
 def _inherited_override_payload(
     phase: Phase, inherited_winners: Mapping[str, Winner]
 ) -> JsonObject:
-    """Return the parent layer of a trial's composed overrides.
+    """Return the parent layer of a trial's composed overrides from the parents' winners.
 
-    :param Phase phase: The phase whose local keys and inheritance precedence apply.
+    :param Phase phase: The phase whose inheritance precedence applies.
     :param Mapping[str, Winner] inherited_winners: Parent winners supplying overrides.
     :return JsonObject: Parent values, including keys the phase replaces.
     """
-    return {
-        key: inherited_winners[parent].effective_overrides[key]
-        for key, parent in _inherited_override_suppliers(phase, inherited_winners).items()
-    }
+    return parent_layer(
+        phase, {name: winner.effective_overrides for name, winner in inherited_winners.items()}
+    )
 
 
 def _inherited_values(phase: Phase, inherited: Mapping[str, object]) -> JsonObject:
@@ -307,21 +291,8 @@ def _inherited_values(phase: Phase, inherited: Mapping[str, object]) -> JsonObje
     :param Mapping[str, object] inherited: The parent layer before local overrides.
     :return JsonObject: Effective inherited values by key, in JSON representation.
     """
-    local_keys = _local_keys(phase)
-    values = {key: value for key, value in inherited.items() if key not in local_keys}
+    values = effective_inherited(phase, inherited)
     return json_object(json.loads(json.dumps(values, default=str)))
-
-
-def _local_keys(phase: Phase) -> set[str]:
-    """Return the trainer keys a phase sets itself, which no parent's value reaches.
-
-    :param Phase phase: The phase.
-    :return set[str]: Its fixed, searched and repeat keys.
-    """
-    local_keys = set(phase.fixed_overrides) | phase.search_space.keys()
-    if phase.repeats is not None:
-        local_keys.add(phase.repeats.key)
-    return local_keys
 
 
 #: Hex digits of the address digest in a study name.

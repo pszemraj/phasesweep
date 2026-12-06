@@ -9,6 +9,12 @@ from dataclasses import dataclass, replace
 import optuna
 
 import phasesweep.engine.resume as resume_ops
+from phasesweep.config.composition import (
+    effective_inherited,
+    parent_layer,
+    trial_overrides,
+    winner_overrides,
+)
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     _placeholder_values_for,
@@ -28,9 +34,7 @@ from phasesweep.engine.errors import (
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
     _inherited_override_payload,
-    _inherited_override_suppliers,
     _judge_record,
-    _local_keys,
     _phase_fingerprint,
     new_study_note,
     phase_study_name,
@@ -51,7 +55,6 @@ from phasesweep.engine.optuna import (
 )
 from phasesweep.engine.paths import _phase_dir
 from phasesweep.engine.phase import (
-    _composed_overrides,
     _judge_recorded_phase,
     _PhaseResume,
     _replay_met_target,
@@ -753,16 +756,16 @@ def _inherited_placeholder_keys(
     :param dict[str, Winner] inherited_winners: Parent-phase winners, or stand-ins for them.
     :return dict[str, list[str]]: Sorted stand-in keys per supplying parent, in inheritance order.
     """
-    suppliers = _inherited_override_suppliers(phase, inherited_winners)
-    inherited = suppliers.keys() - _local_keys(phase)
+    exports = {p: dict.fromkeys(w.effective_overrides, p) for p, w in inherited_winners.items()}
+    suppliers = effective_inherited(phase, parent_layer(phase, exports))
     return {
         parent: sorted(keys)
         for parent in phase.inherits
         if (
             keys := {
                 key
-                for key in inherited_winners[parent].placeholder_keys & inherited
-                if suppliers[key] == parent
+                for key in inherited_winners[parent].placeholder_keys
+                if suppliers.get(key) == parent
             }
         )
     }
@@ -803,7 +806,12 @@ def _placeholder_winner(
         if sampled_params is None
         else {name: value for name, value in sampled_params.items() if name in phase.search_space}
     )
-    effective = _composed_overrides(phase, placeholder_params, inherited_winners, winner=True)
+    effective = winner_overrides(
+        phase,
+        _inherited_override_payload(phase, inherited_winners),
+        phase.fixed_overrides,
+        placeholder_params,
+    )
     carried = _inherited_placeholder_keys(phase, inherited_winners)
     stand_ins = set(placeholder_params).union(*carried.values())
     return Winner(
@@ -837,7 +845,9 @@ def _preview_trial_command(
     """
     sample_trial = open_preview_study(experiment, phase).ask()
     sampled = _suggest_all(sample_trial, phase)
-    overrides = _composed_overrides(phase, sampled, inherited_winners, winner=False)
+    overrides = trial_overrides(
+        phase, _inherited_override_payload(phase, inherited_winners), sampled
+    )
     preview_dir = _phase_dir(experiment, phase.name) / "trial_dryrun"
     cmd, _ = render_command(
         experiment.trial_command,
