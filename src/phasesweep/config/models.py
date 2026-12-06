@@ -6,7 +6,7 @@ import posixpath
 import re
 import string
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Annotated, Literal, Self
 
@@ -34,6 +34,8 @@ from phasesweep.config.search import (
     Repeats,
     Sampler,
     SearchParam,
+    _is_numeric_string,
+    _numeric_spellings,
     _placeholder_values_for,
     _validate_sampler_search_space,
     phase_draws,
@@ -64,6 +66,7 @@ from phasesweep.runtime.commands import (
     _validate_file_config_value,
     flatten_trainer_config,
     render_command,
+    trial_substitutions,
 )
 from phasesweep.runtime.files import (
     artifact_root_path,
@@ -227,6 +230,70 @@ def experiment_contract_lines(experiment: Experiment) -> list[str | ReportFields
     return lines
 
 
+#: The runtime placeholders a ``trainer_config`` string expands; no other override value does.
+_TRAINER_CONFIG_PLACEHOLDERS = tuple(trial_substitutions(Path(), 0, "", ""))
+
+_ConfiguredValue = tuple[str, str, str, object]
+
+
+def _configured_values(experiment: Experiment) -> Iterator[_ConfiguredValue]:
+    """Yield every value the trainer receives as written, with where it was configured.
+
+    :param Experiment experiment: Loaded experiment.
+    :return Iterator[_ConfiguredValue]: ``(kind, where, key, value)`` for each flattened ``trainer_config`` value, each ``fixed_overrides`` value and each categorical choice, repeat axis included; ``kind`` is ``trainer_config``, ``fixed_overrides`` or ``choice``, and ``where`` names the phase for the last two.
+    """
+    try:
+        flat = flatten_trainer_config(experiment.trainer_config)
+    except (TypeError, ValueError):
+        # A file format may nest a mapping beside a literal dotted key; only a command-line
+        # format refuses that, in validation.
+        flat = {}
+    for key, value in flat.items():
+        yield "trainer_config", "trainer_config", key, value
+    for phase in experiment.phases:
+        for key, value in phase.fixed_overrides.items():
+            yield "fixed_overrides", f"phase {phase.name!r} fixed_overrides", key, value
+        for key, param in sampler_search_space(phase.search_space, phase.repeats).items():
+            if isinstance(param, CategoricalParam):
+                axis = (
+                    "repeats"
+                    if phase.repeats is not None and key == phase.repeats.key
+                    else "search_space"
+                )
+                for choice in param.choices:
+                    yield "choice", f"phase {phase.name!r} {axis}", key, choice
+
+
+def _argparse_flags(
+    values: list[_ConfiguredValue], predicate: Callable[[object], bool]
+) -> list[str]:
+    """Name each configured key whose value satisfies ``predicate``, once, as the flag argparse would get.
+
+    :param list[_ConfiguredValue] values: The experiment's configured values.
+    :param Callable[[object], bool] predicate: Tells whether a value renders badly.
+    :return list[str]: ``--key (where)`` labels in configuration order.
+    """
+    return list(
+        dict.fromkeys(f"--{key} ({where})" for _, where, key, value in values if predicate(value))
+    )
+
+
+def _strings(value: object) -> Iterator[str]:
+    """Yield the strings in a configured value, looking inside lists and mappings.
+
+    :param object value: A configured override value.
+    :return Iterator[str]: Each string it holds.
+    """
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+
+
 def experiment_warnings(experiment: Experiment) -> list[str]:
     """List experiment-wide advisory warnings; none blocks a run.
 
@@ -234,31 +301,59 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
     :return list[str]: One sentence per warning.
     """
     warnings: list[str] = []
-    flags: list[str] = []
+    values = list(_configured_values(experiment))
     if experiment.override_format == "argparse":
-        flags += [
-            f"--{key} (trainer_config)"
-            for key, value in flatten_trainer_config(experiment.trainer_config).items()
-            if isinstance(value, bool)
-        ]
-        for phase in experiment.phases:
-            flags += [
-                f"--{key} (phase {phase.name!r} fixed_overrides)"
-                for key, value in phase.fixed_overrides.items()
-                if isinstance(value, bool)
-            ]
-            flags += [
-                f"--{key} (phase {phase.name!r} "
-                f"{'repeats' if phase.repeats is not None and key == phase.repeats.key else 'search_space'})"
-                for key, param in sampler_search_space(phase.search_space, phase.repeats).items()
-                if isinstance(param, CategoricalParam)
-                and any(isinstance(choice, bool) for choice in param.choices)
-            ]
-    if flags:
-        warnings.append(
-            "argparse renders booleans as --key=true/--key=false, which a store_true flag "
-            f"rejects: {', '.join(flags)}. Set them in trial_command."
+        if flags := _argparse_flags(values, lambda value: isinstance(value, bool)):
+            warnings.append(
+                "argparse renders booleans as --key=true/--key=false, which a store_true flag "
+                f"rejects: {', '.join(flags)}. Set them in trial_command."
+            )
+        if flags := _argparse_flags(values, lambda value: value is None or isinstance(value, list)):
+            warnings.append(
+                "argparse renders a list or null as --key=[a,b] or --key=None, which an nargs or "
+                f"typed parser does not read as a list or as None: {', '.join(flags)}. Set them "
+                "in trial_command."
+            )
+    for kind, where, key, value in values:
+        if kind != "choice":
+            text = next((text for text in _strings(value) if _is_numeric_string(text)), None)
+            if text is not None:
+                warnings.append(
+                    f"{key!r} in {where} is the string {text!r}, not a number (YAML 1.1 reads an "
+                    f"exponent without a decimal point and sign as text). Write {text.strip()} as "
+                    f"{_numeric_spellings(text)}."
+                )
+    placeholders = {
+        (where, key, placeholder)
+        for kind, where, key, value in values
+        if kind != "trainer_config"
+        for text in _strings(value)
+        for placeholder in _TRAINER_CONFIG_PLACEHOLDERS
+        if placeholder in text
+    }
+    warnings.extend(
+        f"{key!r} in {where} holds {placeholder}, which stays literal there: only trainer_config "
+        "is substituted. Put the value in trainer_config."
+        for where, key, placeholder in sorted(placeholders)
+    )
+    bounded = [
+        name
+        for name, present in (
+            ("constraints", bool(experiment.constraints)),
+            (
+                "metric.min/metric.max",
+                experiment.metric.min is not None or experiment.metric.max is not None,
+            ),
         )
+        if present
+    ]
+    warnings.extend(
+        f"Phase {phase.name!r}: sampler cmaes does not use feasibility, so it can keep sampling "
+        f"toward a region that breaks {' and '.join(bounded)}; tpe steers away from infeasible "
+        "trials and cmaes does not."
+        for phase in experiment.phases
+        if bounded and phase.sampler.type == "cmaes"
+    )
     explicit_devices = [
         repr(phase.name)
         for phase in experiment.phases
