@@ -34,6 +34,7 @@ from phasesweep.engine.state import (
     Winner,
 )
 from phasesweep.evidence.models import WandbSummaryRequiredGate
+from phasesweep.plan_report import PlanReport
 from phasesweep.run_report import banner, interrupted_clause, phase_warning, summary
 from phasesweep.runtime.console import ConsoleHandler
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
@@ -678,14 +679,15 @@ def test_banner_sizes_the_phase_columns_from_the_displayed_data(
 
 
 def test_banner_shows_the_journal_as_a_path_and_in_memory_storage_as_words() -> None:
-    """The storage row is the journal file in the form the other paths take, not its URL."""
+    """The storage row, in the banner and in the plan ``validate`` prints, is the journal file, not its URL."""
     experiment = _banner_experiment()
-    for storage, row in (
-        (experiment.storage, "  storage   /srv/runs/phases.journal"),
-        (None, "  storage   none (in memory)"),
+    for storage, value in (
+        (experiment.storage, "/srv/runs/phases.journal"),
+        (None, "none (in memory)"),
     ):
+        configured = experiment.model_copy(update={"storage": storage})
         shown = banner(
-            experiment.model_copy(update={"storage": storage}),
+            configured,
             config_path="a.yaml",
             workdir="runs/t",
             log_path="/srv/runs/t/run.log",
@@ -693,8 +695,12 @@ def test_banner_shows_the_journal_as_a_path_and_in_memory_storage_as_words() -> 
             width=100,
             color=False,
         )
-        assert row in shown
-        assert not any("journal:" in line for line in shown)
+        plan = PlanReport(configured, "validate").render(100, color=False)
+        for lines in (shown, plan):
+            assert [
+                line.split(maxsplit=1)[1] for line in lines if line.startswith("  storage")
+            ] == [value]
+            assert not any("journal:" in line for line in lines)
 
 
 def test_banner_keeps_a_long_path_whole_and_never_shows_the_environment() -> None:

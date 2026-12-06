@@ -320,6 +320,16 @@ def _labelled(
     return hang(lead, wrap(value, room) if len(value) > room else [value], visible=column)
 
 
+def storage_text(experiment: Experiment) -> str:
+    """Name where a run records its trials: the journal file, or ``none (in memory)``.
+
+    :param Experiment experiment: The experiment; ``auto`` storage resolves under its artifact root.
+    :return str: The journal file as :func:`display_path` spells it, or that none is kept.
+    """
+    url = experiment.resolved_storage
+    return "none (in memory)" if url is None else display_path(journal_file_path(url))
+
+
 def _trackers(experiment: Experiment) -> str:
     """Name the services a run reads results from, MLflow and W&B, never a credential.
 
@@ -417,10 +427,6 @@ def banner(
     """
     column = len(INDENT) + _BANNER_LABEL_WIDTH
     room = max(width - column, MIN_TEXT_WIDTH)
-    url = experiment.resolved_storage
-    storage = (
-        ("none (in memory)", False) if url is None else (display_path(journal_file_path(url)), True)
-    )
     rows: list[tuple[str, str | list[str], bool]] = [
         ("config", config_path, True),
         ("phases", _phase_plans(experiment, room), False),
@@ -429,7 +435,7 @@ def banner(
         rows.append(("from", from_phase, False))
     rows.extend(
         [
-            ("storage", *storage),
+            ("storage", storage_text(experiment), experiment.persistent),
             ("tracker", _trackers(experiment), False),
             ("workdir", workdir, True),
             ("log", log_path, True),

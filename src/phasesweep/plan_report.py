@@ -17,7 +17,7 @@ from phasesweep.config.models import (
     plan_warnings,
 )
 from phasesweep.config.search import phase_capability, phase_draws
-from phasesweep.run_report import _trackers
+from phasesweep.run_report import _trackers, storage_text
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -282,11 +282,7 @@ class PlanReport(ReportBlock):
         experiment = self.experiment
         facts = [
             *experiment_facts(experiment),
-            Fact(
-                "storage",
-                "none (in memory)" if experiment.storage is None else experiment.storage,
-                is_path=experiment.storage is not None,
-            ),
+            Fact("storage", storage_text(experiment), is_path=experiment.persistent),
             Fact("tracker", _trackers(experiment)),
             *([Fact("", _MLFLOW_UNCHECKED)] if experiment.mlflow is not None else []),
         ]
