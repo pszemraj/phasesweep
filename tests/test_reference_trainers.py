@@ -29,6 +29,7 @@ pytestmark = [pytest.mark.reference_trainers, pytest.mark.integration]
 TRAINERS_ROOT = REPO / "examples" / "reference_trainers"
 #: The modules each trainer needs from the ``dev-trainers`` extra or the host's own install.
 REQUIRES: dict[str, tuple[str, ...]] = {
+    "accelerate_loop": ("torch", "accelerate"),
     "torch_loop": ("torch",),
 }
 TRAINERS = sorted(path.parent.name for path in TRAINERS_ROOT.glob("*/train.py"))
