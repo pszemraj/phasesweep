@@ -594,7 +594,8 @@ def test_validate_counts_pending_evidence_as_the_failure_a_run_may_record(tmp_pa
     failure = mcp_failures.terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
-    assert failure["remediation"].startswith(f"Ask the operator: {advice} ")
+    assert advice not in failure["remediation"]
+    assert "mcp recover-run" in failure["remediation"]
 
 
 def test_dry_run_during_a_live_read_asks_to_retry_instead_of_starting_a_run(

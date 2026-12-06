@@ -63,7 +63,7 @@ codex mcp list
 
 To keep a client from connecting the server at all, disable it in that client's own MCP settings.
 
-The client supplies the server's environment. If a `trial_command` program is missing from its `PATH`, set `PATH` in the client's server entry or follow the [trainer contract](config.md#trainer-contract) to set it in the experiment. You can also give the program as an absolute path, such as `/absolute/path/to/python train.py --config {config_path}`. The run's `failure.remediation` gives the fix, and its runner log, `<run-id>.log` under `state_dir/logs/`, names the program. For a study started from a shell, compare the [tracked trainer environment](runtime.md#resolve-a-changed-study-or-trainer-environment) before continuing from the client.
+The client supplies the server's environment. If a `trial_command` program is missing from its `PATH`, set `PATH` in the client's server entry or follow the [trainer contract](config.md#trainer-contract) to set it in the experiment. You can also give the program as an absolute path, such as `/absolute/path/to/python train.py --config {config_path}`. The run's `failure.remediation` sends the operator to its runner log, `<run-id>.log` under `state_dir/logs/`, which names the program and the fix. For a study started from a shell, compare the [tracked trainer environment](runtime.md#resolve-a-changed-study-or-trainer-environment) before continuing from the client.
 
 #### Over SSH
 

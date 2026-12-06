@@ -33,7 +33,6 @@ from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
-    operator_step,
 )
 from phasesweep.mcp.errors import (
     NEW_RUN_RESUMES,
@@ -177,7 +176,11 @@ _FAILURE_CODES: tuple[tuple[type[PhaseSweepError], FailureCode], ...] = (
 
 
 def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> JsonObject:
-    """Map one exception to its failure; a routed error supplies its own step.
+    """Map one exception to its failure, worded only from its code and routed action.
+
+    The exception's message and remediation can name host paths, so neither is forwarded: the
+    agent reads the fixed step of the error's action and the run's log reference, and the
+    operator reads the detail in that log.
 
     :param BaseException error: Exception whose type selects the code.
     :param str run_id: Run whose log and recover-run step the remediation names.
@@ -213,13 +216,13 @@ def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> J
     if code == "cleanup_uncertain":
         return cleanup_uncertain_payload([error.action], run_id=run_id)
     if error.action is OperatorAction.RETRY:
-        failure = failure_payload(code, failure_stage, operator_step(error), agent_retries=True)
-    elif error.remediation is not None:
-        failure = failure_payload(
-            code,
-            failure_stage,
-            f"Ask the operator: {operator_step(error)} Details: {run_log_reference(run_id)}.",
+        # A tracker outage keeps the finished training, which tells the agent a retry is cheap.
+        step = (
+            "Launch again once the tracker answers; finished training is kept."
+            if code == "tracking_unavailable"
+            else f"{OPERATOR_STEPS[OperatorAction.RETRY].capitalize()}."
         )
+        failure = failure_payload(code, failure_stage, step, agent_retries=True)
     else:
         failure = failure_payload(
             code, failure_stage, _operator_remediation([error.action], run_id=run_id)

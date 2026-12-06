@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from phasesweep import run_experiment
+from phasesweep.config.models import ExecutionContext
 from phasesweep.engine.attempts import (
     _preflight_active_attempts,
     _PreflightCleanupReport,
@@ -39,7 +41,8 @@ def test_mixed_refusals_keep_each_operator_step_once() -> None:
     failure = terminal_failure_payload(
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
-    assert step in failure["remediation"]
+    assert step not in failure["remediation"]
+    assert failure["remediation"].startswith("Ask the operator to inspect `logs/r0.log`")
 
 
 def test_unusable_attempt_entry_gets_the_process_check_and_the_deletion(tmp_path: Path) -> None:
@@ -87,3 +90,29 @@ def test_runner_cleanup_keeps_repairs_in_recovery_order() -> None:
         step.index("storage ledger") < step.index("restore the files") < step.index("recover-run")
     )
     assert "--confirm" in step
+
+
+def test_agent_failure_carries_no_path_from_an_engine_refusal(tmp_path: Path) -> None:
+    """A trainer directory deleted after the catalog loaded never reaches the agent, primary or cause."""
+    experiment = make_experiment(
+        persistent=tmp_path, execution=ExecutionContext(cwd=str(tmp_path / "gone-trainer"))
+    )
+    with pytest.raises(PhaseSweepError) as refused:
+        run_experiment(experiment)
+    assert "gone-trainer" in (refused.value.remediation or "")
+
+    primary = terminal_failure_payload(
+        refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    with_cause = terminal_failure_payload(
+        refused.value,
+        run_id="r0",
+        stage="preflight",
+        cleanup_confirmed=False,
+        cleanup_error=ProcessCleanupUncertainError("trial group alive"),
+    )
+
+    assert primary["code"] == with_cause["cause"]["code"] == "launch_environment_invalid"
+    for text in (str(primary), str(with_cause)):
+        assert str(tmp_path) not in text
+        assert "gone-trainer" not in text
