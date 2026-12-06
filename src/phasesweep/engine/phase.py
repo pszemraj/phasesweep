@@ -103,7 +103,6 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
-    _abort_sequence,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
     _launch_preflight,
@@ -1128,9 +1127,6 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     current_policy_state = _load_phase_policy_state(study, experiment)
     recorded_abort = current_policy_state.abort
     if accepted_partial_timeout:
-        recovered_abort_sequence = (
-            _abort_sequence(recorded_abort) if recorded_abort is not None else None
-        )
         assert run.timeout_source is not None  # Only a deadline accepts a partial result.
         _record_accepted_partial_decision(
             study,
@@ -1139,10 +1135,9 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             finished_trials=finished_after,
             measured_trials=measured_after,
             timeout_scope=run.timeout_source,
-            recovered_abort_sequence=recovered_abort_sequence,
         )
     if recorded_abort is not None and timed_out_incomplete:
-        _record_recovery_boundary(study, phase, _abort_sequence(recorded_abort))
+        _record_recovery_boundary(study, phase)
     if timed_out_incomplete and not phase.allow_incomplete_on_timeout:
         completed_after = sum(
             _trial_count_state(trial, experiment) == "COMPLETE" for trial in trials_after
@@ -1320,7 +1315,7 @@ def _run_phase(
     )
     run.resume_from(resume.policy_state)
     if resume.recovery_abort is not None:
-        _record_recovery_boundary(study, phase, _abort_sequence(resume.recovery_abort))
+        _record_recovery_boundary(study, phase)
         run.resume_from(_load_phase_policy_state(study, experiment))
     if phase.n_trials != study.user_attrs.get(TRIAL_TARGET_ATTR):
         study.set_user_attr(TRIAL_TARGET_ATTR, phase.n_trials)

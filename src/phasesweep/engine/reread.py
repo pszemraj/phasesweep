@@ -87,7 +87,6 @@ from phasesweep.engine.state import (
 )
 from phasesweep.engine.study_policy import (
     _abort_decision,
-    _abort_sequence,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
     _load_accepted_partial_decision,
@@ -1248,7 +1247,6 @@ def carry_partial_decision(study: optuna.Study, replay: _PartialReplay) -> bool:
         finished_trials=finished,
         measured_trials=_measured_trial_count(trials),
         timeout_scope=replay.decision.timeout_scope,
-        recovered_abort_sequence=None,
     )
     return True
 
@@ -1347,7 +1345,7 @@ def adopt_kept_attempts(
         if not retired or not isinstance(first, Adopt):
             pool = []
         else:
-            _record_recovery_boundary(study, phase, _abort_sequence(abort))
+            _record_recovery_boundary(study, phase)
     if pool:
         mirror = mirror_study(experiment, phase, study, study_name=study.study_name)
         read = _evidence_reader(experiment, phase, study, others, deadline, reader_generation_id)

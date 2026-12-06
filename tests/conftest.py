@@ -520,7 +520,6 @@ def record_accepted_partial_timeout(study: optuna.Study, target: int) -> None:
             "finished_trials": len(_finished_trials(trials)),
             "measured_trials": _measured_trial_count(trials),
             "timeout_scope": "phase",
-            "recovered_abort_sequence": None,
         },
     )
 

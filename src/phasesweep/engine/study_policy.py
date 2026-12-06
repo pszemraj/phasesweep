@@ -42,6 +42,7 @@ from phasesweep.engine.optuna import (
     _trial_count_state,
     _trial_run_state,
 )
+from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
@@ -322,7 +323,6 @@ def _load_accepted_partial_decision(
     finished_trials = fields.get("finished_trials")
     measured_trials = fields.get("measured_trials")
     timeout_scope = fields.get("timeout_scope")
-    recovered_abort_sequence = fields.get("recovered_abort_sequence")
     if (
         fields.get("decision") != "accepted_partial_timeout"
         or type(trial_target) is not int
@@ -336,14 +336,6 @@ def _load_accepted_partial_decision(
         or measured_trials < 0
         or measured_trials > finished_trials
         or timeout_scope not in ("phase", "run")
-        or (
-            recovered_abort_sequence is not None
-            and (
-                type(recovered_abort_sequence) is not int
-                or recovered_abort_sequence < 1
-                or recovered_abort_sequence > outcome_sequence
-            )
-        )
     ):
         raise _malformed_record(study, PHASE_DECISION_ATTR, raw)
     return _AcceptedPartialDecision(
@@ -363,7 +355,6 @@ def _record_accepted_partial_decision(
     finished_trials: int,
     measured_trials: int,
     timeout_scope: str,
-    recovered_abort_sequence: int | None,
 ) -> None:
     """Write the accepted timeout boundary.
 
@@ -373,7 +364,6 @@ def _record_accepted_partial_decision(
     :param int finished_trials: Finished trials inside the boundary.
     :param int measured_trials: COMPLETE trials inside the boundary.
     :param str timeout_scope: ``"phase"`` or ``"run"``, the deadline that stopped the phase.
-    :param int | None recovered_abort_sequence: Sequence of the abort the run recovered from.
     """
     study.set_user_attr(
         PHASE_DECISION_ATTR,
@@ -385,7 +375,6 @@ def _record_accepted_partial_decision(
             "finished_trials": finished_trials,
             "measured_trials": measured_trials,
             "timeout_scope": timeout_scope,
-            "recovered_abort_sequence": recovered_abort_sequence,
         },
     )
 
@@ -414,14 +403,10 @@ def _load_recovery_record(study: optuna.Study) -> _RecoveryRecord | None:
     except ValueError as exc:
         raise _malformed_record(study, PHASE_RECOVERY_ATTR, str(exc)) from exc
     start_after_sequence = fields.get("start_after_sequence")
-    recovered_abort_sequence = fields.get("recovered_abort_sequence")
     trial_target = fields.get("trial_target")
     if (
         type(start_after_sequence) is not int
         or start_after_sequence < 1
-        or type(recovered_abort_sequence) is not int
-        or recovered_abort_sequence < 1
-        or recovered_abort_sequence > start_after_sequence
         or type(trial_target) is not int
         or trial_target < 1
     ):
@@ -521,29 +506,11 @@ def _load_phase_policy_state(study: optuna.Study, experiment: Experiment) -> _Ph
     )
 
 
-def _abort_sequence(abort: Mapping[str, object]) -> int:
-    """Return the completion sequence of the outcome that tripped a recorded abort.
-
-    :param Mapping[str, object] abort: A recorded abort.
-    :raises ValueError: The record carries no integer sequence.
-    :return int: The tripping outcome's completion sequence.
-    """
-    sequence = abort["completion_sequence"]
-    if type(sequence) is not int:
-        raise ValueError(f"abort record has a non-integer completion_sequence {sequence!r}")
-    return sequence
-
-
-def _record_recovery_boundary(
-    study: optuna.Study,
-    phase: Phase,
-    recovered_abort_sequence: int,
-) -> None:
-    """Record the recovered abort and the raised ``phase.n_trials`` in one write.
+def _record_recovery_boundary(study: optuna.Study, phase: Phase) -> None:
+    """Record the boundary past a recovered abort and the raised ``phase.n_trials`` in one write.
 
     :param optuna.Study study: Study whose recovery boundary is written.
     :param Phase phase: Phase whose ``n_trials`` the recovery runs toward.
-    :param int recovered_abort_sequence: Completion sequence of the abort being acknowledged.
     :raises StudySchemaMismatchError: The study's durable failure-policy state is malformed.
     """
     max_sequence = _recorded_outcome_sequence(study)
@@ -551,7 +518,6 @@ def _record_recovery_boundary(
         PHASE_RECOVERY_ATTR,
         {
             "schema_version": PHASE_RECOVERY_SCHEMA_VERSION,
-            "recovered_abort_sequence": recovered_abort_sequence,
             "start_after_sequence": max_sequence,
             "trial_target": phase.n_trials,
         },
@@ -776,11 +742,12 @@ def _scheduled_reruns(
     """Return the trials a run reruns before any new draw and has not yet queued.
 
     Interrupted trials whose draw nothing measured come first, then retried failures, each in
-    trial-number order.
+    trial-number order. A failure is retried in its draw position, so under seeded random with
+    ``repeats`` the retry takes the failed member's place in its incomplete group.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :param Phase | None phase: Phase whose target may retry a failed fixed trial or grid cell,
-        or ``None`` for interrupted trials only.
+    :param Phase | None phase: Phase whose target may retry a failed fixed trial, grid cell or
+        seeded random repeat member, or ``None`` for interrupted trials only.
     :param bool after_undrawn: Also count the grid retries that wait for undrawn cells.
     :return list[optuna.trial.FrozenTrial]: The trials to rerun, in scheduling order.
     """
@@ -800,15 +767,15 @@ def _scheduled_reruns(
             sources.append(trials[-1])
         return sources
     undrawn = _undrawn_grid_cells(phase, trials)
-    if (
-        phase.sampler.type != "grid"
-        or phase.n_trials <= grid_cardinality(phase)
-        or (undrawn and not after_undrawn)
-    ):
+    if phase.sampler.type == "grid":
+        retries = phase.n_trials > grid_cardinality(phase)
+    else:
+        retries = phase.sampler.type == "random" and phase.repeats is not None
+    if not retries or (undrawn and not after_undrawn):
         return sources
     waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
     slots = max(0, phase.n_trials - finished - len(sources) - waiting - undrawn)
-    return [*sources, *_failed_grid_cells(trials)[:slots]]
+    return [*sources, *_failed_draws(trials)[:slots]]
 
 
 def _pending_rerun_count(study: optuna.Study, phase: Phase | None) -> int:
@@ -840,23 +807,19 @@ def _settled_trial_count(study: optuna.Study) -> int:
     )
 
 
-def _failed_grid_cells(
+def _failed_draws(
     trials: Sequence[optuna.trial.FrozenTrial],
 ) -> list[optuna.trial.FrozenTrial]:
-    """Return the latest failure of each grid cell still eligible for retry.
+    """Return each draw position's standing attempt when it failed, the retries a target owes.
+
+    A grid cell's position is its ``grid_id``; a seeded random repeat member's position fixes
+    its configuration slot and repeat value.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :return list[optuna.trial.FrozenTrial]: The latest failed attempt of each failed cell.
+    :return list[optuna.trial.FrozenTrial]: The failed standing attempts, by trial number.
     """
-    latest: dict[int, optuna.trial.FrozenTrial] = {}
-    for trial in trials:
-        grid_id = trial.system_attrs.get("grid_id")
-        if grid_id is not None and (
-            grid_id not in latest or latest[grid_id].state != optuna.trial.TrialState.COMPLETE
-        ):
-            latest[grid_id] = trial
     return sorted(
-        (trial for trial in latest.values() if _trial_run_state(trial) == "FAIL"),
+        (t for t in standing_repeat_attempts(trials) if _trial_run_state(t) == "FAIL"),
         key=lambda trial: trial.number,
     )
 
@@ -935,7 +898,7 @@ def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
     raise_to = f"raise phases[{name}].n_trials from {target} to {ceiling} and rerun to"
     if not phase_draws(phase):
         return f"{raise_to} retry its failed attempt."
-    failed = len(_failed_grid_cells(trials))
+    failed = len(_failed_draws(trials))
     remaining = ceiling - finished - failed
     actions = []
     if failed:
