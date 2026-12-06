@@ -137,7 +137,7 @@ def _experiment_reading(experiment: Experiment) -> JsonObject:
     reading = experiment.model_dump(
         mode="json", include=set(_EXPERIMENT_READING), exclude=_EXPERIMENT_READING
     )
-    return json_object(json.loads(json.dumps(reading, default=str)))
+    return json_object(reading)
 
 
 def reading_settings(experiment: Experiment, phase: Phase) -> JsonObject:
@@ -333,7 +333,7 @@ def _identity_payload(
     :param Mapping[str, object] inherited: The parent layer of the phase's overrides.
     :return JsonObject: The payload in its hashed JSON form.
     """
-    payload = {
+    payload: JsonObject = {
         "fingerprint_schema_version": FINGERPRINT_SCHEMA_VERSION,
         **_trainer_core(experiment),
         "phase": {
@@ -343,12 +343,9 @@ def _identity_payload(
         READING_KEY: reading_settings(experiment, phase),
     }
     if compile_wandb_query(experiment, phase.gates) is not None:
-        payload["env"] = {
-            name: value
-            for name, value in experiment.env.items()
-            if name not in WANDB_DESTINATION_ENV
-        }
-    return json_object(json.loads(json.dumps(payload, default=str)))
+        env = experiment.env.items()
+        payload["env"] = {name: value for name, value in env if name not in WANDB_DESTINATION_ENV}
+    return payload
 
 
 def _phase_fingerprint(
