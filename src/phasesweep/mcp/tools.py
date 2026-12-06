@@ -515,13 +515,11 @@ class PhaseSweepMCP:
         A read already running when the deadline passes is not interrupted.
 
         :param str run_id: Run id.
-        :param int timeout_seconds: Requested wait, clamped to the ``AWAIT_*`` bounds.
+        :param int timeout_seconds: Longest wait; the tool's input schema bounds it to the
+            ``AWAIT_*`` range.
         :return JsonObject: The status payload plus ``changed`` and ``reason``.
         """
-        timeout = min(
-            AWAIT_MAX_TIMEOUT_SECONDS, max(AWAIT_MIN_TIMEOUT_SECONDS, int(timeout_seconds))
-        )
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + timeout_seconds
         baseline: tuple[JsonValue, JsonValue] | None = None
         won_before: set[str] = set()
         while True:

@@ -399,7 +399,6 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
 
 def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A rebooted no-status run frees capacity without borrowing later results."""
     config, app, registry, store = side_effect_app(tmp_path)
@@ -421,7 +420,6 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
     assert not observation.recovery_required
     assert live_runs(store) == []
 
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
     status = app.status(run_id=run_id)
     winners = app.winners(run_id=run_id)
     awaited = asyncio.run(app.await_run(run_id, timeout_seconds=0))

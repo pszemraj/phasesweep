@@ -201,7 +201,6 @@ def _read_run_tool(app: PhaseSweepMCP, read_tool: str, run_id: str) -> dict[str,
 @pytest.mark.parametrize("snapshot_unavailable", [False, True], ids=["known-empty", "unavailable"])
 def test_run_status_distinguishes_unknown_trial_counts_from_known_zero(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     read_tool: str,
     snapshot_unavailable: bool,
 ) -> None:
@@ -219,7 +218,6 @@ def test_run_status_distinguishes_unknown_trial_counts_from_known_zero(
         )
     else:
         stage_live_run(store, run_id, config, "srv")
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
 
     payload = _read_run_tool(app, read_tool, run_id)
 
@@ -443,7 +441,6 @@ _PUBLICATION_FAILURES = {
 @pytest.mark.parametrize("integrity", ["failed", "permission_denied"])
 def test_unusable_publication_carries_the_operators_step(
     published_run: PublishedRunTerminal,
-    monkeypatch: pytest.MonkeyPatch,
     integrity: str,
     read_tool: str,
 ) -> None:
@@ -452,7 +449,6 @@ def test_unusable_publication_carries_the_operators_step(
     snapshot = json.loads(json.dumps(complete["result_snapshot"]))
     snapshot["status"]["publication_integrity"] = integrity
     write_run_status(store, **{**complete, "result_snapshot": snapshot})
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
 
     payload = _read_run_tool(app, read_tool, handle.run_id)
 
@@ -593,7 +589,7 @@ def test_run_scoped_snapshot_survives_artifact_tree_relocation(
 
 @pytest.mark.parametrize("read_tool", ["status", "winners", "await_run"])
 def test_a_stopped_run_awaiting_cleanup_recovery_gives_no_read_tool_live_results(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_tool: str
+    tmp_path: Path, read_tool: str
 ) -> None:
     """A runner that exited without a result snapshot, and whose cleanup marker keeps the run ``running``, reads as an unavailable snapshot in every run-scoped tool, with no live counts or winners."""
     config, app, registry, store = side_effect_app(tmp_path)
@@ -608,7 +604,6 @@ def test_a_stopped_run_awaiting_cleanup_recovery_gives_no_read_tool_live_results
         cleanup_confirmed=False,
         result_snapshot_state="failed",
     )
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
     observed = store.observe(handle)
     assert (observed.state, observed.recovery_required) == ("running", True)
 
@@ -641,7 +636,6 @@ def test_run_scoped_read_rereads_pending_snapshot_after_runner_exit(
         return False
 
     monkeypatch.setattr(store, "runner_may_be_alive", finish_before_reporting_exit)
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
 
     payload = _read_run_tool(app, read_tool, run_id)
 
@@ -707,7 +701,6 @@ def test_run_scoped_live_read_uses_snapshot_completed_during_read(
         return result
 
     monkeypatch.setattr("phasesweep.mcp.tools.read_result", finish_during_live_read)
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
 
     lock = (
         store.transition_lock(handle)

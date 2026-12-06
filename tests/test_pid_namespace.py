@@ -592,7 +592,6 @@ def test_a_stale_heartbeat_asks_for_recovery_without_settling_the_run(
     app, registry, store, handle = _stage_foreign_run(
         tmp_path, monkeypatch, heartbeat_age=heartbeat_age
     )
-    monkeypatch.setattr("phasesweep.mcp.tools.AWAIT_MIN_TIMEOUT_SECONDS", 0)
     _forbid_reaping(monkeypatch)
     _forbid_run_signals(monkeypatch, mcp_recovery, mcp_tools, reaper)
     before = tree_snapshot(registry.state_dir)
