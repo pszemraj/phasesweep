@@ -29,7 +29,13 @@ from phasesweep.config.common import (
     anchor_relative_path,
     check_bounds,
 )
-from phasesweep.config.composition import local_keys, override_keys, parent_layer, winner_overrides
+from phasesweep.config.composition import (
+    local_keys,
+    override_keys,
+    parent_layer,
+    trial_overrides,
+    winner_overrides,
+)
 from phasesweep.config.search import (
     CategoricalParam,
     Repeats,
@@ -1314,10 +1320,10 @@ class Experiment(_Frozen):
             exported = _export_origins(phase, origins_by_phase)
             _validate_sampler_search_space(phase, persistent=self.persistent)
 
-            overrides: JsonObject = {key: "<inherited>" for key in exported}
-            overrides.update(phase.fixed_overrides)
-            overrides.update(
-                _placeholder_values_for(sampler_search_space(phase.search_space, phase.repeats))
+            overrides = trial_overrides(
+                phase,
+                dict.fromkeys(exported, "<inherited>"),
+                _placeholder_values_for(sampler_search_space(phase.search_space, phase.repeats)),
             )
             try:
                 render_command(
