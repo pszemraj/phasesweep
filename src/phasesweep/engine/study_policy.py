@@ -35,6 +35,7 @@ from phasesweep.engine.fingerprints import (
     _render_value,
     _verify_recorded_identity,
     capped_listing,
+    phase_study_name,
 )
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
@@ -44,6 +45,7 @@ from phasesweep.engine.optuna import (
     _retried_attempts,
     _trial_count_state,
     _trial_run_state,
+    study_named,
 )
 from phasesweep.engine.repeats import standing_repeat_attempts
 from phasesweep.engine.state import (
@@ -1435,18 +1437,12 @@ def _launch_preflight(
     return identity
 
 
-class ReachedStudy(NamedTuple):
-    """A reached phase's existing study and its sibling studies."""
-
-    phase: Phase
-    study: optuna.Study
-    siblings: Sequence[optuna.Study] = ()
-
-
 def _reached_study_refusals(
     experiment: Experiment,
-    reached: Sequence[ReachedStudy],
+    checked: Mapping[str, Sequence[optuna.Study]],
     *,
+    siblings: Mapping[str, Sequence[optuna.Study]] | None = None,
+    from_phase: str | None,
     preview_plans: dict[str, AdoptionPlan] | None = None,
 ) -> list[Exception]:
     """Check each reached study before any phase runs: identity, target, launch, then evidence.
@@ -1454,20 +1450,33 @@ def _reached_study_refusals(
     A changed config is returned alone, for the first study in phase order that recorded another.
 
     :param Experiment experiment: Current experiment config.
-    :param Sequence[ReachedStudy] reached: The reached phases' studies, in phase order.
+    :param Mapping[str, Sequence[optuna.Study]] checked: Every study of each phase that passed the
+        direction and schema checks; only phases that inherit nothing have a study known up front.
+    :param Mapping[str, Sequence[optuna.Study]] | None siblings: Every study each phase holds, for
+        adoption, defaults to ``checked``.
+    :param str | None from_phase: Optional first phase a launch would execute.
     :param dict[str, AdoptionPlan] | None preview_plans: If given, receives plans by study name.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
-    for item in reached:
+    siblings = checked if siblings is None else siblings
+    reached: list[tuple[Phase, optuna.Study]] = []
+    for _, phase in experiment.phases_from(from_phase):
+        if phase.inherits:
+            continue
+        name = phase_study_name(experiment, phase, {})
+        if (study := study_named(checked.get(phase.name, ()), name)) is not None:
+            reached.append((phase, study))
+    for phase, study in reached:
         try:
-            _verify_recorded_identity(item.study, experiment, item.phase)
+            _verify_recorded_identity(study, experiment, phase)
         except StudyFingerprintMismatchError as exc:
             return [exc]
     errors: list[Exception] = []
-    for item in reached:
-        phase, study = item.phase, item.study
+    for phase, study in reached:
         try:
-            plan = _validate_recorded_adoption_target(experiment, phase, study, item.siblings)
+            plan = _validate_recorded_adoption_target(
+                experiment, phase, study, siblings[phase.name]
+            )
             judged = study if plan is None else plan.failed
             partial = _load_accepted_partial_decision(judged)
             judged_trials = judged.get_trials(deepcopy=False)

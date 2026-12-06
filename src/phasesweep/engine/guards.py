@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 
 import optuna
@@ -30,9 +30,7 @@ from phasesweep.engine.ledger import (
     read_every_phase_study,
     validate_ledger,
 )
-from phasesweep.engine.optuna import study_named
 from phasesweep.engine.study_policy import (
-    ReachedStudy,
     _reached_study_refusals,
     _validate_study_direction,
     _validate_study_schema,
@@ -129,7 +127,6 @@ def _preflight_existing_studies(
         ledger = fresh
     experiment = ledger.experiment
     loaded = ledger.studies
-    studies: dict[str, tuple[optuna.Study, ...]] = {}
     errors: list[Exception] = []
     # The registry scan runs FIRST and is independent of the declared phase
     # list, so attempts from renamed/removed phases or changed storage URLs
@@ -140,8 +137,8 @@ def _preflight_existing_studies(
         if isinstance(exc, (ProcessCleanupUncertainError, StudyStorageUnavailableError)):
             report.mark_uncertain(exc)
         errors.append(exc)
-    every = [(each, study) for each in experiment.phases for study in loaded.get(each.name, ())]
-    for phase, study in every:
+
+    def settle(phase: Phase, study: optuna.Study) -> bool:
         recovered: dict[str, _AttemptRecord] = {}
         try:
             _recover_study_trials(
@@ -156,57 +153,54 @@ def _preflight_existing_studies(
             if isinstance(exc, (ProcessCleanupUncertainError, StudyStorageUnavailableError)):
                 report.mark_uncertain(exc)
             errors.append(exc)
-            continue
+            return False
         finally:
             # A later trial's refusal keeps the evidence of the trials already settled.
             report.recovered_attempt_ids.update(recovered)
             report.record_generations(recovered)
             for attempt_id in recovered:
                 _retire_active_attempt(experiment, attempt_id)
-        try:
-            _validate_known_study_direction(experiment, phase, study)
-            _validate_study_schema(study)
-        except Exception as exc:
-            errors.append(exc)
-        else:
-            studies[phase.name] = (*studies.get(phase.name, ()), study)
+        return True
+
+    studies = _checked_studies(experiment, loaded, errors, settle=settle)
     _refresh_recovered_trials_csv(loaded, experiment, settled=report.settled_studies.values())
     # An unreadable tracker leaves finished training pending. Until it answers, neither the
     # retry ceiling nor the need for a trainer is known, and the run reports pending evidence.
     if not report.unreadable_evidence:
-        known = known_studies(experiment, studies)
-        errors.extend(
-            _reached_study_refusals(
-                experiment,
-                [
-                    ReachedStudy(phase, known[phase.name], siblings=studies[phase.name])
-                    for _, phase in experiment.phases_from(from_phase)
-                    if phase.name in known
-                ],
-            )
-        )
+        errors.extend(_reached_study_refusals(experiment, studies, from_phase=from_phase))
     _raise_collected_errors(errors)
     return studies
 
 
-def known_studies(
-    experiment: Experiment, studies: Mapping[str, Sequence[optuna.Study]]
-) -> dict[str, optuna.Study]:
-    """Return the studies a launch can name before any phase runs: those of phases that inherit nothing.
+def _checked_studies(
+    experiment: Experiment,
+    loaded: Mapping[str, Sequence[optuna.Study]],
+    errors: list[Exception],
+    *,
+    settle: Callable[[Phase, optuna.Study], bool] | None = None,
+) -> dict[str, tuple[optuna.Study, ...]]:
+    """Check the direction and schema of every existing study, in phase order.
 
     :param Experiment experiment: Current experiment config.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each phase.
-    :return dict[str, optuna.Study]: The study of each phase that inherits nothing and has one,
-        by phase name.
+    :param Mapping[str, Sequence[optuna.Study]] loaded: Every existing study of each phase.
+    :param list[Exception] errors: Receives each refusal, in study order.
+    :param Callable[[Phase, optuna.Study], bool] | None settle: Runs first on each study and
+        returns False, after recording its own refusal, to skip the checks, defaults to None.
+    :return dict[str, tuple[optuna.Study, ...]]: The studies that passed, by phase name.
     """
-    known: dict[str, optuna.Study] = {}
+    checked: dict[str, tuple[optuna.Study, ...]] = {}
     for phase in experiment.phases:
-        if phase.inherits:
-            continue
-        study = study_named(studies.get(phase.name, ()), phase_study_name(experiment, phase, {}))
-        if study is not None:
-            known[phase.name] = study
-    return known
+        for study in loaded.get(phase.name, ()):
+            if settle is not None and not settle(phase, study):
+                continue
+            try:
+                _validate_known_study_direction(experiment, phase, study)
+                _validate_study_schema(study)
+            except Exception as exc:
+                errors.append(exc)
+            else:
+                checked[phase.name] = (*checked.get(phase.name, ()), study)
+    return checked
 
 
 def _raise_collected_errors(errors: Sequence[Exception]) -> None:

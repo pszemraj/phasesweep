@@ -44,11 +44,7 @@ from phasesweep.engine.fingerprints import (
     reading_settings,
 )
 from phasesweep.engine.growth import describe_gains
-from phasesweep.engine.guards import (
-    _raise_collected_errors,
-    _validate_known_study_direction,
-    known_studies,
-)
+from phasesweep.engine.guards import _checked_studies, _raise_collected_errors
 from phasesweep.engine.ledger import open_preview_study, read_every_phase_study, validate_ledger
 from phasesweep.engine.optuna import (
     _measured_draw_positions,
@@ -71,7 +67,6 @@ from phasesweep.engine.state import (
     _recorded_identity,
 )
 from phasesweep.engine.study_policy import (
-    ReachedStudy,
     _accepted_trial_target,
     _launch_preflight,
     _load_phase_policy_state,
@@ -79,7 +74,6 @@ from phasesweep.engine.study_policy import (
     _reached_study_refusals,
     _trial_target,
     _validate_study_direction,
-    _validate_study_schema,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.run_report import phase_start, rerun_clause
@@ -311,25 +305,13 @@ def _preview_ledger(
         experiment, studies, from_phase=from_phase
     )
     errors: list[Exception] = []
-    checked: dict[str, tuple[optuna.Study, ...]] = {}
-    for phase in experiment.phases:
-        for study in studies.get(phase.name, ()):
-            try:
-                _validate_known_study_direction(experiment, phase, study)
-                _validate_study_schema(study)
-            except Exception as exc:
-                errors.append(exc)
-            else:
-                checked[phase.name] = (*checked.get(phase.name, ()), study)
-    known = known_studies(experiment, checked)
-    reached: list[ReachedStudy] = []
-    for _index, phase in experiment.phases_from(from_phase):
-        known_study = known.get(phase.name)
-        if known_study is None:
-            continue
-        reached.append(ReachedStudy(phase, known_study, siblings=studies[phase.name]))
+    checked = _checked_studies(experiment, studies, errors)
     plans: dict[str, AdoptionPlan] = {}
-    errors.extend(_reached_study_refusals(experiment, reached, preview_plans=plans))
+    errors.extend(
+        _reached_study_refusals(
+            experiment, checked, siblings=studies, from_phase=from_phase, preview_plans=plans
+        )
+    )
     _raise_collected_errors(errors)
     resume_ops._reject_fixed_targets_without_study(
         experiment, from_phase=from_phase, existing_studies=studies
