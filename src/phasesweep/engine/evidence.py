@@ -878,7 +878,9 @@ def _selection_evidence(
                 f"{member.number}, whose directory {str(gone)!r} is gone; only a "
                 "winner needs its directory.",
                 remediation=(
-                    f"Restore {gone}, or rename phase {phase.name!r} to retrain its trials "
+                    f"Restore {gone} if it was moved. `prune` deletes for good: if an edited "
+                    "bound or constraint made this trial the selection, restore the earlier "
+                    f"bounds. Otherwise rename phase {phase.name!r} to retrain its trials "
                     "in a new study (later phases keep theirs if it selects the same values)."
                 ),
             )

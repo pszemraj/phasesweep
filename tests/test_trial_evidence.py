@@ -511,7 +511,11 @@ def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> 
     shutil.rmtree(pruned)
     pointer_before = _pointer_bytes(experiment)
     expected = f"phase 'p' would select trial 0, whose directory {str(pruned)!r} is gone"
-    fix = f"Restore {pruned}, or rename phase 'p' to retrain its trials in a new study"
+    fix = (
+        f"Restore {pruned} if it was moved. `prune` deletes for good: if an edited bound or "
+        "constraint made this trial the selection, restore the earlier bounds. Otherwise "
+        "rename phase 'p' to retrain its trials in a new study"
+    )
 
     for dry_run in (True, False):
         with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)) as excinfo:
