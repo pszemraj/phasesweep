@@ -1,10 +1,13 @@
 """Operator remediation for mixed refusals and uncertain attempt cleanup, and the agent's failure codes."""
 
+import importlib
+import pkgutil
 import re
 from pathlib import Path
 
 import pytest
 
+import phasesweep
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext
 from phasesweep.config.search import IntParam
@@ -17,17 +20,22 @@ from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
     PhaseTimeoutError,
+    RunRequestError,
     StudyStorageUnavailableError,
+    TrackingSyncRefusedError,
     TrialTargetRefusedError,
 )
 from phasesweep.engine.guards import _raise_collected_errors
 from phasesweep.engine.paths import _attempts_dir
+from phasesweep.engine.prune import PruneRefusedError
 from phasesweep.errors import (
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
 )
 from phasesweep.mcp.failures import _FAILURE_CODES, terminal_failure_payload
+from phasesweep.mcp.recovery import RunRecoveryError
+from phasesweep.runtime.files import PlatformCapabilityError
 from tests.conftest import cli_refusal_text, make_experiment
 
 
@@ -54,7 +62,7 @@ def test_mixed_refusals_keep_each_operator_step_once() -> None:
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
     assert step not in failure["remediation"]
-    assert failure["code"] == "internal_error"
+    assert failure["code"] == "run_stopped"
     assert failure["remediation"].startswith("Ask the operator to read `logs/r0.log`")
 
 
@@ -129,6 +137,41 @@ def test_agent_failure_carries_no_path_from_an_engine_refusal(tmp_path: Path) ->
     for text in (str(primary), str(with_cause)):
         assert str(tmp_path) not in text
         assert "gone-trainer" not in text
+
+
+#: PhaseSweepError subclasses no MCP run, launch, read or recovery can raise, with the reason.
+_UNREACHABLE_FROM_MCP: dict[type[PhaseSweepError], str] = {
+    NoFeasibleTrialError: "never raised itself; its three subclasses are",
+    PlatformCapabilityError: "the MCP server refuses to start on such a host",
+    PruneRefusedError: "raised only by the `prune` command",
+    RunRecoveryError: "raised only by the `mcp recover-run` command",
+    RunRequestError: "a generation id collision, and each MCP run id is freshly minted",
+    TrackingSyncRefusedError: "raised only by `sync-tracking`; a run's closeout logs it",
+}
+
+
+def _subclasses(base: type[PhaseSweepError]) -> set[type[PhaseSweepError]]:
+    """Collect every subclass of ``base``, at any depth.
+
+    :param type[PhaseSweepError] base: The class to search below.
+    :return set[type[PhaseSweepError]]: The subclasses.
+    """
+    found: set[type[PhaseSweepError]] = set()
+    for subclass in base.__subclasses__():
+        found |= {subclass, *_subclasses(subclass)}
+    return found
+
+
+@pytest.mark.contract
+def test_every_phasesweep_error_has_a_failure_code_or_a_reason_it_cannot_reach_mcp() -> None:
+    """A new error class is mapped on purpose instead of reading as the base class's code."""
+    for module in pkgutil.walk_packages(phasesweep.__path__, "phasesweep."):
+        importlib.import_module(module.name)
+    mapped = {error_type for error_type, _code, _wording in _FAILURE_CODES}
+    ours = {cls for cls in _subclasses(PhaseSweepError) if cls.__module__.startswith("phasesweep.")}
+
+    assert ours - mapped - _UNREACHABLE_FROM_MCP.keys() == set()
+    assert mapped & _UNREACHABLE_FROM_MCP.keys() == set()
 
 
 def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(

@@ -21,14 +21,19 @@ from phasesweep.engine.errors import (
     PhaseTrialsFailedError,
     PhaseTrialsInfeasibleError,
     PublicationAccessError,
+    PublicationCommitError,
     PublicationIntegrityError,
     PublishedStudyMissingError,
     ReplayWithoutFeasibleTrialError,
+    ResumeBoundsChangedError,
+    ResumeWinnerMissingError,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
     TrackingTargetUnavailableError,
+    TrialEvidenceMissingError,
     TrialTargetRefusedError,
+    WinnerIntegrityError,
 )
 from phasesweep.errors import (
     OPERATOR_STEPS,
@@ -72,6 +77,10 @@ FailureCode: TypeAlias = Literal[
     "publication_not_committed",
     "publication_corrupt",
     "publication_unreadable",
+    "resume_refused",
+    "winner_unusable",
+    "trial_evidence_missing",
+    "run_stopped",
     "internal_error",
 ]
 
@@ -286,6 +295,24 @@ def _fingerprint_wording(error: PhaseSweepError, run_id: str) -> str:
     )
 
 
+def _resume_wording(error: PhaseSweepError, _run_id: str) -> str:
+    """Name the launch that runs a skipped phase whose winner cannot be reused.
+
+    :param PhaseSweepError error: A missing winner, or one selected under other bounds.
+    :param str _run_id: Unused.
+    :return str: The remediation.
+    """
+    why = (
+        "was selected under other metric or constraint bounds"
+        if isinstance(error, ResumeBoundsChangedError)
+        else "has no published winner"
+    )
+    return (
+        f"A phase this launch skipped {why}. Launch again without from_phase, or with the "
+        "from_phase a refused launch names, so that phase runs or reselects first."
+    )
+
+
 def _schema_wording(_error: PhaseSweepError, _run_id: str) -> str:
     """Offer restoring the recorded goal or ledger, or a fresh study.
 
@@ -362,6 +389,56 @@ def _publication_wording(state: Literal["failed", "permission_denied"]) -> str:
         "This server cannot read the experiment's published result (not necessarily corrupt), "
         "so every launch fails before its first trial. "
         + _relaunch(PUBLICATION_STEPS["permission_denied"])
+    )
+
+
+def _commit_wording(_error: PhaseSweepError, run_id: str) -> str:
+    """Offer a new launch for a generation that failed validation before it was published.
+
+    :param PhaseSweepError _error: Unused.
+    :param str run_id: Run whose log holds the validation failure.
+    :return str: The remediation.
+    """
+    return (
+        "This run's result failed validation before publication, so the earlier published "
+        "result stands. Launch again, which keeps finished trials; if it fails the same way, "
+        f"ask the operator to inspect {run_log_reference(run_id)}."
+    )
+
+
+def _winner_wording(error: PhaseSweepError, run_id: str) -> str:
+    """Separate a partial winner a resume cannot reuse from an unreadable winner record.
+
+    :param PhaseSweepError error: The winner failure; ``FIX_CONFIG`` marks a partial winner.
+    :param str run_id: Run whose log names the unreadable record.
+    :return str: The remediation.
+    """
+    if error.action is OperatorAction.FIX_CONFIG:
+        return (
+            "A skipped phase's winner came from a phase its timeout left partial. Launch again "
+            "with from_phase at that phase to finish its interrupted trials, or ask the operator "
+            "to set its `allow_incomplete_on_timeout: true`."
+        )
+    return "A saved winner or generation record this run needs is unreadable or malformed. " + (
+        _relaunch(f"restore it {_logged(run_id)}, or set a new `experiment` name")
+    )
+
+
+def _evidence_wording(_error: PhaseSweepError, run_id: str) -> str:
+    """Offer restoring a trial's evidence, retraining its phase, or a fresh study.
+
+    :param PhaseSweepError _error: Unused.
+    :param str run_id: Run whose log names the trial.
+    :return str: The remediation.
+    """
+    return (
+        "A recorded trial's evidence (its files, provenance or trainer input) is missing or changed. "
+        + (
+            _relaunch(
+                f"restore the trial's directory {_logged(run_id)}, give its phase a new `name` so "
+                "it retrains, or set a new `experiment` name"
+            )
+        )
     )
 
 
@@ -480,7 +557,7 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
 
 
 def _logged_action_wording(error: PhaseSweepError, run_id: str) -> str:
-    """Word a failure no row describes by its action, pointing at the run's log.
+    """Word a failure no narrower type describes by its action, pointing at the run's log.
 
     :param PhaseSweepError error: The failure.
     :param str run_id: Run whose log names the cause and its fix.
@@ -495,7 +572,9 @@ def _logged_action_wording(error: PhaseSweepError, run_id: str) -> str:
     return _relaunch(f"{OPERATOR_STEPS[error.action]} {_logged(run_id)}")
 
 
-# First matching exception type determines the durable failure code and its wording.
+# First matching exception type determines the durable failure code and its wording. Every
+# PhaseSweepError subclass a run, launch, read or recovery can raise has its own row, so a new
+# class is mapped on purpose; the last row words the base class's direct raises.
 _FAILURE_CODES: tuple[tuple[type[PhaseSweepError], FailureCode, Wording], ...] = (
     (PhaseTimeoutError, "timeout", _timeout_wording),
     (ForeignPidNamespaceError, "cleanup_uncertain", _cleanup_wording),
@@ -503,6 +582,8 @@ _FAILURE_CODES: tuple[tuple[type[PhaseSweepError], FailureCode, Wording], ...] =
     (ProcessCleanupUncertainError, "cleanup_uncertain", _cleanup_wording),
     (ExperimentLockBusyError, "experiment_busy", _busy_wording),
     (ArtifactRootConflictError, "artifact_root_conflict", _artifact_root_wording),
+    (ResumeBoundsChangedError, "resume_refused", _resume_wording),
+    (ResumeWinnerMissingError, "resume_refused", _resume_wording),
     (StudyFingerprintMismatchError, "fingerprint_mismatch", _fingerprint_wording),
     (StudySchemaMismatchError, "study_schema_mismatch", _schema_wording),
     (PublishedStudyMissingError, "published_study_missing", _published_study_wording),
@@ -521,6 +602,9 @@ _FAILURE_CODES: tuple[tuple[type[PhaseSweepError], FailureCode, Wording], ...] =
         "publication_unreadable",
         lambda _e, _r: _publication_wording("permission_denied"),
     ),
+    (PublicationCommitError, "publication_not_committed", _commit_wording),
+    (WinnerIntegrityError, "winner_unusable", _winner_wording),
+    (TrialEvidenceMissingError, "trial_evidence_missing", _evidence_wording),
     (TrackingTargetUnavailableError, "tracking_unavailable", _tracking_wording),
     (TrialTargetRefusedError, "trial_target_refused", _target_wording),
     (PhaseAbortRefusedError, "trial_target_refused", _target_wording),
@@ -529,6 +613,7 @@ _FAILURE_CODES: tuple[tuple[type[PhaseSweepError], FailureCode, Wording], ...] =
     (PhaseTrialsFailedError, "trials_failed", _no_feasible_wording),
     (PhaseTrialsInfeasibleError, "trials_infeasible", _no_feasible_wording),
     (ReplayWithoutFeasibleTrialError, "replay_without_feasible_trial", _no_feasible_wording),
+    (PhaseSweepError, "run_stopped", _logged_action_wording),
 )
 
 
@@ -559,12 +644,9 @@ def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> J
             _relaunch(f"read {run_log_reference(run_id)}, which names the cause"),
         )
     code, wording = next(
-        (
-            (code, wording)
-            for error_type, code, wording in _FAILURE_CODES
-            if isinstance(error, error_type)
-        ),
-        ("internal_error", _logged_action_wording),
+        (code, wording)
+        for error_type, code, wording in _FAILURE_CODES
+        if isinstance(error, error_type)
     )
     cleanup = code == "cleanup_uncertain"
     return failure_payload(
