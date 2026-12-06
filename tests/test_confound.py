@@ -590,9 +590,9 @@ def test_summary_exposes_the_evaluation_axis_without_checkpoint_paths() -> None:
         "survivorship": {
             "verdict": "heterogeneous",
             "remedy": (
-                "Fix the failure, then raise the phase's n_trials and rerun: a grid or fixed "
-                "configuration retries its failed cells, and another sampler draws new "
-                "configurations."
+                "Fix the failure, then raise the phase's n_trials and rerun: a grid, a fixed "
+                "configuration and seeded random repeats retry their failed attempts, and "
+                "another sampler draws new configurations."
             ),
             "ranked": 2,
             "infeasible": 0,
