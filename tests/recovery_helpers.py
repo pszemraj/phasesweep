@@ -252,6 +252,7 @@ def load_only_recovery_needs(*, ownership_storage_unavailable: bool = False) -> 
     """Return recovery decisions that load the phase studies and nothing else."""
     return _RecoveryNeeds(
         terminal_status=None,
+        complete_snapshot=False,
         stored_snapshot=None,
         prepared_publication_generation=None,
         cleanup_needed=False,
