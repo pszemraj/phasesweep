@@ -3,7 +3,8 @@
 A helper that exits by itself within the settle, as CPython's resource tracker or an orphaned
 DataLoader worker does, costs nothing: the trial keeps its root's exit code and its objective.
 A member still running when the settle ends is terminated, named in the failure reason, and
-fails the trial even after a zero exit. Once the root has exited, a cancellation request no
+fails the trial even after a zero exit, with return code 1, so a later change of reading
+settings cannot turn it into a measurement. Once the root has exited, a cancellation request no
 longer cuts the settle short, and every wait that covers the guardian grows by the settle.
 On Linux the guardian adopts descendants that left the root's group, such as ranks torchrun
 starts in sessions of their own, reaps each one as it exits, and the same rules hold for them.
@@ -25,17 +26,23 @@ import optuna
 import pytest
 
 from phasesweep import run_experiment
+from phasesweep.config.models import Phase
+from phasesweep.config.search import CategoricalParam, Sampler
 from phasesweep.engine.paths import _run_log_path
+from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import ATTEMPT_ID_ATTR, FAILURE_REASON_ATTR, _trial_attempt_dir
 from phasesweep.errors import PhaseSweepError
 from phasesweep.runtime import process, reaper, supervisor
 from phasesweep.runtime.process import ProcessResult, read_attempt_lifecycle, run_supervised
 from phasesweep.runtime.reaper import PROCESS_IDENTITY_FILE, StaleProcessIdentity
 from tests.conftest import (
+    addressed_phase_study,
     assert_descendant_dies,
     console_script,
+    json_key_metric,
     make_experiment,
     phase_trials,
+    reading_experiment,
     use_guardian_timing,
     write_experiment_config,
     write_trainer,
@@ -228,7 +235,7 @@ def test_a_persistent_child_is_terminated_after_the_settle_and_named(
 
     child_pid = int((marks / "child_pid").read_text())
     assert_descendant_dies(child_pid, on_timeout_msg=f"child {child_pid} survived the guardian")
-    assert result.return_code == 0
+    assert result.return_code == 1
     assert result.cleanup_confirmed
     assert result.failure_reason is not None
     assert result.failure_reason.startswith(
@@ -246,6 +253,57 @@ def test_a_persistent_child_is_terminated_after_the_settle_and_named(
     assert (attempt_dir / PROCESS_IDENTITY_FILE).exists()
     root_exit = float((marks / "root_exit").read_text())
     assert float((marks / "child_sigterm").read_text()) - root_exit >= 0.5
+
+
+#: Writes the same ``r.json`` at every ``--x`` and exits 0; at ``--x 2`` it first starts a
+#: child that outlives any settle, so the guardian must terminate it.
+_LEAKING_AT_X2 = """
+import argparse, subprocess, sys
+from pathlib import Path
+ap = argparse.ArgumentParser()
+ap.add_argument("--out", required=True)
+ap.add_argument("--x", type=int, required=True)
+args, _ = ap.parse_known_args()
+Path(args.out).write_text('{"loss": 0.5}')
+if args.x == 2:
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+"""
+
+
+def test_a_reading_change_never_rescues_a_trainer_that_needed_forced_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Of two trials with identical result bytes that failed under a wrong key, a corrected key measures only the one whose trainer exited cleanly; forced descendant cleanup stays a failure."""
+    use_guardian_timing(monkeypatch, tmp_path, settle_seconds=0.3, term_grace_seconds=0.3)
+    trainer = write_trainer(tmp_path / "trainer.py", _LEAKING_AT_X2)
+    phase = Phase(
+        name="p",
+        n_trials=2,
+        gpu_policy="none",
+        max_consecutive_failures=5,
+        sampler=Sampler(type="grid"),
+        search_space={"x": CategoricalParam(type="categorical", choices=[1, 2])},
+    )
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(
+            reading_experiment(tmp_path, trainer, json_key_metric("los"), phases=[phase])
+        )
+
+    fixed = reading_experiment(tmp_path, trainer, json_key_metric("loss"), phases=[phase])
+    run_experiment(fixed)
+
+    states = {
+        trial.params["x"]: (trial.state, trial.value)
+        for trial in addressed_phase_study(fixed).get_trials()
+    }
+    assert states == {
+        1: (optuna.trial.TrialState.COMPLETE, 0.5),
+        2: (optuna.trial.TrialState.FAIL, None),
+    }
+    (leaked,) = [t for t in addressed_phase_study(fixed).get_trials() if t.params["x"] == 2]
+    assert leaked.user_attrs[FAILURE_REASON_ATTR].startswith(
+        "trainer root exited with code 0, but the trainer still had live descendants"
+    )
 
 
 @_LINUX_ADOPTION

@@ -136,6 +136,9 @@ def _guardian_return_code(proc: subprocess.Popen[bytes]) -> int:
 class ProcessResult:
     """Result of a supervised subprocess execution."""
 
+    #: The guardian's verdict, as its lifecycle record holds it: the root's exit status, but
+    #: ``LEFTOVER_DESCENDANTS_RETURN_CODE`` for a root that exited 0 and left descendants the
+    #: guardian had to terminate.
     return_code: int
     timed_out: bool
     pid: int
@@ -723,6 +726,8 @@ def run_supervised(
 
     timed_out = False
     failure_reason: str | None = None
+    # The guardian's verdict when it differs from its own exit status, which is the root's.
+    verdict_code: int | None = None
     cleanup_confirmed = True
     # How the attempt ended when the guardian left no verdict of its own.
     controller_ending: AttemptEnd = "guardian_lost"
@@ -799,6 +804,10 @@ def run_supervised(
                     survivors or "members could not be named",
                 )
                 if proc.returncode == 0:
+                    # The result carries the code the guardian's lifecycle record holds, so
+                    # nothing that reads the exit code alone, such as a re-read, sees a clean
+                    # exit; the root's zero survives only in the reason.
+                    verdict_code = _supervisor.LEFTOVER_DESCENDANTS_RETURN_CODE
                     named = f": {survivors}" if survivors else ""
                     failure_reason = (
                         "trainer root exited with code 0, but the trainer still had live "
@@ -877,7 +886,7 @@ def run_supervised(
 
     duration = (time.monotonic() if root_exited is None else root_exited) - started
     return ProcessResult(
-        return_code=_guardian_return_code(proc),
+        return_code=_guardian_return_code(proc) if verdict_code is None else verdict_code,
         timed_out=timed_out,
         pid=pgid,
         duration_seconds=duration,

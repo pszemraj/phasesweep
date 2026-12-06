@@ -447,3 +447,11 @@ An attempt's result may come from an earlier attempt's tracker run only when no 
 **Held by:** `tracking.mlflow._capture`, in the check that follows `tracking.mlflow._finished_without`, for the bound run and the stand-in alike; `evidence.wandb._poll_wandb_summary`.
 
 **Tests:** `tests/test_mlflow_resumed_objective.py::test_an_unbound_rerun_is_not_scored_past_a_newer_run_that_trained_without_the_objective`
+
+#### 40. A reading change never rescues a failed trainer execution
+
+A changed reading setting may turn a trial that failed at extraction into a measurement ([invariant 36](#36-a-changed-reading-setting-re-reads-kept-evidence-and-never-retrains)), never one whose trainer failed. Every reader of a finished trainer decides from the one recorded return code, and only a zero counts as a clean exit. That code is the guardian's verdict, not the root's own exit status: a root that exited 0 but left descendants the guardian had to terminate is recorded with return code 1 in the lifecycle record and in `phasesweep_return_code`, and the root's zero appears only in the failure reason. Live execution, stale recovery and a re-read therefore agree that the trial failed, and it stays an ordinary failure: not a signal death, a timeout or an interruption owed a rerun.
+
+**Held by:** `runtime.supervisor.LEFTOVER_DESCENDANTS_RETURN_CODE`, which the guardian writes to the lifecycle record and `runtime.process.run_supervised` returns as `ProcessResult.return_code`; `engine.phase._execute_objective`, which records it as `phasesweep_return_code`; `engine.state._completed_trainer_duration`, which accepts only a recorded zero and is the gate for `engine.reread._trainer_seconds` and `engine.attempts._stale_trial_settlement`.
+
+**Tests:** `tests/test_guardian_settle.py::test_a_reading_change_never_rescues_a_trainer_that_needed_forced_cleanup`

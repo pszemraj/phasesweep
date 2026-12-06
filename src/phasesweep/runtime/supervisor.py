@@ -48,6 +48,9 @@ ENDED_BY_TRAINER = "trainer"
 ENDED_BY_CANCELLED = "cancelled"
 ENDED_BY_TIMED_OUT = "timed_out"
 ENDED_BY_NOT_STARTED = "not_started"
+# The return code the guardian records, and the controller reports, for a root that exited 0
+# but left descendants the guardian had to terminate: the trainer did not finish cleanly.
+LEFTOVER_DESCENDANTS_RETURN_CODE = 1
 # The launch child writes ``P`` to the exec pipe once it holds the whole launch payload, and
 # ``N`` when it fails before ``execve``, so ``P`` alone means the trainer was started.
 _PAYLOAD_BYTE = b"P"
@@ -701,7 +704,7 @@ def main(argv: list[str] | None = None) -> int:
             return_code = os.waitstatus_to_exitcode(status)
             # Descendant cleanup is a failed trial even when its root returned zero.
             if survivors is not None and return_code == 0:
-                return_code = 1
+                return_code = LEFTOVER_DESCENDANTS_RETURN_CODE
         ended = time.monotonic() if root_exited is None else root_exited
         with contextlib.suppress(OSError):
             write_lifecycle_record(
