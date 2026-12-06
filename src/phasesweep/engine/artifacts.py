@@ -35,6 +35,7 @@ from phasesweep.errors import (
     short_digest,
     with_fix,
 )
+from phasesweep.run_report import phase_warning
 from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.files import atomic_text_writer
 
@@ -297,12 +298,14 @@ def _warn_environment_drift(
         if stored_environment is not None
         else ""
     )
+    changed = differences or f"{short_digest(stored_digest)} -> {short_digest(current.digest)}"
     _warn_once(
         log,
         ("environment-drift", experiment.experiment, phase_name, stored_digest),
-        "[%s] reused winner ran under a different trainer environment: %s "
-        "(execution.inherit_env=%r).",
-        phase_name,
-        differences or f"{short_digest(stored_digest)} -> {short_digest(current.digest)}",
-        experiment.execution.inherit_env,
+        phase_warning(
+            experiment,
+            phase_name,
+            f"reused winner ran under a different trainer environment: {changed} "
+            f"(execution.inherit_env={experiment.execution.inherit_env!r}).",
+        ),
     )

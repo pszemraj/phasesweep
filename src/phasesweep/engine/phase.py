@@ -145,7 +145,7 @@ from phasesweep.errors import (
     as_sentence,
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
-from phasesweep.run_report import phase_start, report
+from phasesweep.run_report import phase_start, phase_warning, report
 from phasesweep.runtime.gpu import GpuLeaseCancelledError, GpuLeaseTimeoutError, GpuPool
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
@@ -638,7 +638,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             except (OSError, ValueError, RuntimeError) as exc:
                 _refuse_launch_during_shutdown()
                 reason = f"MLflow run preparation: {exc}"
-                log.warning("[%s/trial_%d] %s", phase.name, trial.number, reason)
+                log.warning(phase_warning(experiment, phase.name, reason, trial=trial.number))
                 trial.set_user_attr(FAILURE_REASON_ATTR, reason)
                 if run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline:
                     raise _InterruptedTrialError(reason, report_reason=False) from exc

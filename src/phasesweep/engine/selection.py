@@ -97,6 +97,7 @@ from phasesweep.errors import (
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
+from phasesweep.run_report import phase_warning
 from phasesweep.runtime.commands import compose_trainer_input, flatten_trainer_config
 from phasesweep.runtime.json import canonical_json_sha256, float_or_none, json_map
 from phasesweep.runtime.terminal import (
@@ -332,7 +333,7 @@ def select_winner(
     )
     flagged = _describe_flagged(confound, winner_trial=best.number, trials=trials, groups=groups)
     if flagged and emit_advisories:
-        log.warning("[%s] %s", phase_name or study.study_name, "; ".join(flagged))
+        log.warning(phase_warning(experiment, phase_name or study.study_name, "; ".join(flagged)))
     if phase is not None and emit_advisories:
         params = best.params if winning is None else winning.params
         edge = _edge_advisory(phase, trials, params, persistent=experiment.persistent)
@@ -344,7 +345,7 @@ def select_winner(
         start = _inherited_advisory(experiment, phase, metric, inherited or {})
         for advisory in (edge, cost, start):
             if advisory is not None:
-                log.warning("[%s] %s", phase.name, advisory)
+                log.warning(phase_warning(experiment, phase.name, advisory))
 
     environment_digest = str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR])
     winner = Winner(

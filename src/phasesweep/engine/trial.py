@@ -66,6 +66,7 @@ from phasesweep.evidence.models import (
     is_captured_stream,
 )
 from phasesweep.formats import TRAINER_INPUT_SCHEMA_VERSION
+from phasesweep.run_report import phase_warning
 from phasesweep.runtime.commands import (
     TRAINER_INPUTS,
     encode_overrides_json,
@@ -739,12 +740,14 @@ def launch_trial(
         _warn_once(
             log,
             ("dropped-cuda-visibility", experiment.experiment, phase_name, ambient_devices),
-            "[%s] ambient CUDA_VISIBLE_DEVICES=%r is dropped by execution.inherit_env=%r and "
-            "this phase leases no device, so trials see every host GPU. Set a top-level "
-            "env.CUDA_VISIBLE_DEVICES to bind them.",
-            phase_name,
-            ambient_devices,
-            experiment.execution.inherit_env,
+            phase_warning(
+                experiment,
+                phase_name,
+                f"ambient CUDA_VISIBLE_DEVICES={ambient_devices!r} is dropped by "
+                f"execution.inherit_env={experiment.execution.inherit_env!r} and this phase "
+                "leases no device, so trials see every host GPU. Set a top-level "
+                "env.CUDA_VISIBLE_DEVICES to bind them.",
+            ),
         )
     _record_trainer_environment(experiment, environment_identity, env, attempt_dir)
     # Before the trainer starts: what an earlier attempt left in this directory is refused.
@@ -850,19 +853,20 @@ def extract_trial_result(
             and admitted is not None
             and (stderr_line is None or _MISSING_ENVIRONMENT_STDERR.search(stderr_line))
         ):
+            last_line = "" if stderr_line is None else f' Last stderr line: "{stderr_line}".'
             _warn_once(
                 log,
                 ("narrowed-environment-exit", experiment.experiment, ctx.phase),
-                "[%s/trial_%d] the trainer exited with code %d under execution.inherit_env=%r, "
-                "so it received only %s plus env and passthrough_env values.%s If it needs "
-                "another ambient variable, name it in execution.inherit_env: [NAME]; see "
-                "`phasesweep explain execution.inherit_env`.",
-                ctx.phase,
-                ctx.trial_id,
-                rc,
-                experiment.execution.inherit_env,
-                ", ".join(admitted),
-                "" if stderr_line is None else f' Last stderr line: "{stderr_line}".',
+                phase_warning(
+                    experiment,
+                    ctx.phase,
+                    f"the trainer exited with code {rc} under "
+                    f"execution.inherit_env={experiment.execution.inherit_env!r}, so it received "
+                    f"only {', '.join(admitted)} plus env and passthrough_env values.{last_line} "
+                    "If it needs another ambient variable, name it in execution.inherit_env: "
+                    "[NAME]; see `phasesweep explain execution.inherit_env`.",
+                    trial=ctx.trial_id,
+                ),
             )
 
     if failure_reason is not None:
@@ -899,28 +903,34 @@ def extract_trial_result(
             unreadable = isinstance(exc, EvidenceUnreadableError)
             # A failed trial prints the same cause as its ``reason:``; only a trial left
             # pending by an unreadable tracker has no progress line to carry it.
-            log.log(
-                logging.WARNING if unreadable else logging.INFO,
-                "[%s/trial_%d] %s extraction %s: %s",
-                ctx.phase,
-                ctx.trial_id,
-                log_label,
+            outcome = (
                 "exceeded deadline"
                 if exhausted
                 else "got no answer from the tracker"
                 if unreadable
-                else "failed",
-                exc,
+                else "failed"
+            )
+            log.log(
+                logging.WARNING if unreadable else logging.INFO,
+                phase_warning(
+                    experiment,
+                    ctx.phase,
+                    f"{log_label} extraction {outcome}: {exc}",
+                    trial=ctx.trial_id,
+                ),
             )
             if isinstance(exc, MlflowObjectiveMissingError):
                 _warn_once(
                     log,
                     ("mlflow-objective-missing", experiment.experiment, ctx.phase),
-                    "[%s/trial_%d] the managed MLflow run finished without the objective "
-                    "metric. Log the configured metric key into the run PhaseSweep supplies "
-                    "(MLFLOW_RUN_ID); see `phasesweep explain mlflow.run_mode`.",
-                    ctx.phase,
-                    ctx.trial_id,
+                    phase_warning(
+                        experiment,
+                        ctx.phase,
+                        "the managed MLflow run finished without the objective metric. Log the "
+                        "configured metric key into the run PhaseSweep supplies (MLFLOW_RUN_ID); "
+                        "see `phasesweep explain mlflow.run_mode`.",
+                        trial=ctx.trial_id,
+                    ),
                 )
             # Gates run only on a result that has its objective. A trial left pending by an
             # unreadable tracker meets them when a later read answers, with the same verdict.
@@ -996,10 +1006,9 @@ def extract_trial_result(
         # progress line that carries the failure.
         log.log(
             logging.WARNING if unreadable else logging.INFO,
-            "[%s/trial_%d] evidence gate(s) failed: %s",
-            ctx.phase,
-            ctx.trial_id,
-            detail,
+            phase_warning(
+                experiment, ctx.phase, f"evidence gate(s) failed: {detail}", trial=ctx.trial_id
+            ),
         )
         result.failure_reason = f"evidence gates failed: {detail}"
         result.objective_provenance = objective_provenance

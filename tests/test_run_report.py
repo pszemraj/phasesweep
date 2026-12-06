@@ -32,7 +32,7 @@ from phasesweep.engine.state import (
     InterruptedReruns,
 )
 from phasesweep.evidence.models import WandbSummaryRequiredGate
-from phasesweep.run_report import banner, interrupted_clause
+from phasesweep.run_report import banner, interrupted_clause, phase_warning
 from phasesweep.runtime.console import ConsoleHandler
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.runtime.terminal import REPORT_LOGGER, ReportBlock, command_line
@@ -295,6 +295,92 @@ def test_records_from_parallel_trials_stay_contiguous(
         assert lines[start] == f"12:00:00  {tag} first"
         assert lines[start + 1] == f"          {tag} second"
         assert lines[start + 2] == f"          {tag} third"
+
+
+ADVICE = (
+    "no trial beat the configuration it inherited: winner eval_loss 0.30251, depth winner "
+    "trial 2 measured 0.3 at optimizer.lr=0.0003; raise n_trials to search further"
+)
+
+
+@pytest.mark.parametrize(
+    ("width", "expected"),
+    [
+        pytest.param(
+            100,
+            [
+                "12:00:00  depth          warning: no trial beat the configuration it inherited: winner eval_loss",
+                "                                  0.30251, depth winner trial 2 measured 0.3 at optimizer.lr=0.0003;",
+                "                                  raise n_trials to search further",
+            ],
+            id="100",
+        ),
+        pytest.param(
+            60,
+            [
+                "12:00:00  depth          warning: no trial beat the",
+                "                                  configuration it",
+                "                                  inherited: winner",
+                "                                  eval_loss 0.30251, depth",
+                "                                  winner trial 2 measured",
+                "                                  0.3 at",
+                "                                  optimizer.lr=0.0003; raise",
+                "                                  n_trials to search further",
+            ],
+            id="60",
+        ),
+    ],
+)
+def test_a_phase_warning_sits_in_the_phase_column_of_its_phase(
+    experiment: Experiment, width: int, expected: list[str]
+) -> None:
+    """A warning about a phase reads like a trial line of it, its text hanging under ``warning:``'s."""
+    warning = phase_warning(experiment, "depth", ADVICE)
+    assert console(warning, width) == expected
+    # run.log keeps the bracketed phase tag its readers match on.
+    assert str(warning) == f"[depth] {ADVICE}"
+
+
+def test_a_trial_warning_names_its_trial_and_keeps_a_long_path_whole(
+    experiment: Experiment,
+) -> None:
+    """The trial leads the text on the console, ``run.log`` keeps ``[phase/trial_N]``, and the path never breaks."""
+    path = "/runs/lr/trial_00003__0123456789abcdef0123456789abcdef"
+    warning = phase_warning(
+        experiment,
+        "learning_rate",
+        f"Reruns in {path}, where a finished attempt is overwritten.",
+        trial=3,
+    )
+    assert console(warning, 60) == [
+        "12:00:00  learning_rate  warning: trial 3: Reruns in",
+        f"                                  {path},",
+        "                                  where a finished attempt",
+        "                                  is overwritten.",
+    ]
+    assert str(warning).startswith("[learning_rate/trial_3] Reruns in /runs/lr/")
+
+
+def test_the_console_prints_a_phase_warning_beside_its_phase_and_styles_its_label(
+    experiment: Experiment, redirect_stderr: Callable[..., FakeStderr]
+) -> None:
+    """A warning-level record carrying the block reaches stderr as the block draws itself."""
+    plain = redirect_stderr()
+    ConsoleHandler().handle(
+        record(
+            "phasesweep.engine.phase", logging.WARNING, phase_warning(experiment, "depth", ADVICE)
+        )
+    )
+    assert plain.getvalue().splitlines()[0] == (
+        "12:00:00  depth          warning: no trial beat the configuration it inherited:"
+    )
+    styled = redirect_stderr(tty=True)
+    ConsoleHandler().handle(
+        record(
+            "phasesweep.engine.phase", logging.WARNING, phase_warning(experiment, "depth", ADVICE)
+        )
+    )
+    assert styled.getvalue().startswith("12:00:00  depth          \x1b[33mwarning:\x1b[0m no trial")
 
 
 def _run_config(tmp_path: Path, name: str) -> Path:

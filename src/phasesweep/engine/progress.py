@@ -17,7 +17,7 @@ from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, RERUN_OF_ATTR
 from phasesweep.evidence.models import compile_wandb_query, is_extremum_key
-from phasesweep.run_report import duration_text, progress_line, report
+from phasesweep.run_report import duration_text, phase_warning, progress_line, report
 from phasesweep.runtime.terminal import Style, objective_text, param_facts, param_text
 
 # Warnings keep the phase channel that run.log readers match on.
@@ -28,12 +28,12 @@ _WARNED: set[Hashable] = set()
 _STATE_STYLES: dict[str, Style] = {"FAIL": "error", "INFEASIBLE": "error", "INTERRUPTED": "warning"}
 
 
-def _warn_once(logger: logging.Logger, key: Hashable, message: str, *args: object) -> None:
+def _warn_once(logger: logging.Logger, key: Hashable, message: object, *args: object) -> None:
     """Log a warning once per process for its key, which leads with the warning kind.
 
     :param logging.Logger logger: Logger that emits the warning.
     :param Hashable key: Warning kind and the identities defining its scope.
-    :param str message: Logging format string.
+    :param object message: Logging format string, or a block that draws itself.
     :param object args: Values substituted into the format string.
     """
     if key not in _WARNED:
@@ -209,18 +209,23 @@ def _log_reruns(
     if len(overwriting) == 1:
         number, name = overwriting[0]
         log.warning(
-            "[%s/trial_%d] Reruns in %s, where a finished attempt's model can be overwritten. "
-            'See docs/runtime.md ("Interrupted trials rerun").',
-            phase.name,
-            number,
-            _phase_dir(experiment, phase.name) / name,
+            phase_warning(
+                experiment,
+                phase.name,
+                f"Reruns in {_phase_dir(experiment, phase.name) / name}, where a finished "
+                "attempt's model can be overwritten. "
+                'See docs/runtime.md ("Interrupted trials rerun").',
+                trial=number,
+            )
         )
     elif overwriting:
         log.warning(
-            "[%s] %d reruns write where finished attempts' models can be overwritten. "
-            'See docs/runtime.md ("Interrupted trials rerun").',
-            phase.name,
-            len(overwriting),
+            phase_warning(
+                experiment,
+                phase.name,
+                f"{len(overwriting)} reruns write where finished attempts' models can be "
+                'overwritten. See docs/runtime.md ("Interrupted trials rerun").',
+            )
         )
     query = compile_wandb_query(experiment, phase.gates)
     if query is None:
@@ -231,13 +236,18 @@ def _log_reruns(
     if unmerged and continuing:
         # W&B computes a define_metric aggregate per run, so a resumed trainer's covers only
         # the rows it logged; a key the trainer writes itself is right as read.
-        log.warning(
-            "[%s] %s in an earlier attempt's directory. W&B %s is read from the rerun's run "
-            "alone; set merge_attempts: true if W&B computes it and the trainer resumes from "
-            'a checkpoint. See docs/config.md ("W&B evidence").',
-            phase.name,
+        rerunning = (
             f"Trial {continuing[0]} reruns"
             if len(continuing) == 1
-            else f"{len(continuing)} trials rerun",
-            ", ".join(repr(key) for key in unmerged),
+            else f"{len(continuing)} trials rerun"
+        )
+        log.warning(
+            phase_warning(
+                experiment,
+                phase.name,
+                f"{rerunning} in an earlier attempt's directory. W&B "
+                f"{', '.join(repr(key) for key in unmerged)} is read from the rerun's run "
+                "alone; set merge_attempts: true if W&B computes it and the trainer resumes from "
+                'a checkpoint. See docs/config.md ("W&B evidence").',
+            )
         )

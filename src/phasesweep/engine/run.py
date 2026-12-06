@@ -68,7 +68,14 @@ from phasesweep.errors import (
     recover_run_command,
 )
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
-from phasesweep.run_report import duration_text, progress_line, report, run_totals, winner_line
+from phasesweep.run_report import (
+    duration_text,
+    phase_warning,
+    progress_line,
+    report,
+    run_totals,
+    winner_line,
+)
 from phasesweep.runtime.files import ensure_artifact_dir, require_supported_runtime
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
@@ -491,7 +498,7 @@ def _phase_counts(
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
         producers = producing_attempts(studies)
         for warning in reused_checkpoint_warnings(producers, standing):
-            log.warning("[%s] %s", phase.name, warning)
+            log.warning(phase_warning(experiment, phase.name, warning))
     except (PhaseSweepError, OSError) as exc:
         log.warning("Could not count phase %r's trials for the run summary: %s", phase.name, exc)
         return None
