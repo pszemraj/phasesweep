@@ -58,10 +58,10 @@ from phasesweep.engine.preview import replay_study_names
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.publication import (
     PublicationPointer,
+    _decode_winner,
     _parse_phase_plan,
     _read_summary,
     _resolve_publication_pointer,
-    _winner_measurements,
     published_trial_ref,
 )
 from phasesweep.engine.repeats import (
@@ -94,7 +94,6 @@ from phasesweep.engine.state import (
     WinnerSource,
     _finished_trials,
     _interrupted_reruns,
-    _parse_winner_source,
     _recorded_identity,
     _recorded_trial_dir,
     _stands_under_winner,
@@ -248,64 +247,22 @@ def _phase_status_payloads(
     return phases
 
 
-def _recorded_winner(winner: object, phase_name: str) -> Winner | None:
-    """Read a winner file's payload, or the publication's validated winner, as a winner.
+def _recorded_winner(payload: object, phase_name: str, experiment_name: str) -> Winner | None:
+    """Decode a winner file outside the publication at best effort, as an unfinished run shows it.
 
-    :param object winner: A decoded winner file, or the publication's decoded winner.
+    :param object payload: The parsed winner file, or ``None`` when it is missing or unreadable.
     :param str phase_name: Phase the winner is exposed under.
-    :return Winner | None: The winner, or ``None`` when the payload is malformed.
+    :param str experiment_name: Experiment whose study must have selected the winner.
+    :return Winner | None: The winner, its metric read under the name it was recorded with, or
+        ``None`` when the file is missing or malformed.
     """
-    if isinstance(winner, Winner):
-        return winner
-    if not isinstance(winner, Mapping):
+    if not isinstance(payload, Mapping):
         return None
-    data = winner
     try:
-        # Read the metric under its recorded name, even if the current config renamed it.
-        metric_block = data.get("metric") or {}
-        if not isinstance(metric_block, Mapping):
-            return None
-        stored_metric_names = [key for key in metric_block if key != "goal"]
-        if len(stored_metric_names) != 1:
-            return None
-        stored_metric_name = str(stored_metric_names[0])
-        raw_gates = data.get("gates") or []
-        if not isinstance(raw_gates, Iterable):
-            raise TypeError("gates are not iterable")
-        gates = [g for g in raw_gates if isinstance(g, dict)]
-        completion = data.get("completion") or {}
-        if not isinstance(completion, Mapping):
-            return None
-        params = data.get("params") or {}
-        if not isinstance(params, Mapping):
-            return None
-        effective_overrides = data.get("effective_overrides") or {}
-        if not isinstance(effective_overrides, Mapping):
-            return None
-        raw_trial_number = data["trial_number"]
-        if not isinstance(raw_trial_number, str | int | float):
-            raise TypeError("trial_number is not a number")
-        trial_number = int(raw_trial_number)
-        source = _parse_winner_source(data.get("winner_source"), expected_phase=phase_name)
-        metric = float(metric_block[stored_metric_name])
-        confound_block, observed, repeats = _winner_measurements(data, trial_number, metric)
-        provenance = data.get("objective_provenance")
-        study_name = data.get("study_name")
-        return Winner(
-            trial_number=trial_number,
-            params=dict(params),
-            effective_overrides=dict(effective_overrides),
-            metric=metric,
-            gates=gates,
-            completion=dict(completion),
-            study_name=study_name if isinstance(study_name, str) else None,
-            source=source,
-            objective_provenance=dict(provenance) if isinstance(provenance, Mapping) else None,
-            confound=confound_block,
-            observed=observed,
-            repeats=repeats,
+        return _decode_winner(
+            payload, phase_name, experiment_name=experiment_name, metric_name=None
         )
-    except (KeyError, ValueError, TypeError, OverflowError):
+    except ValueError:
         return None
 
 
@@ -353,16 +310,17 @@ def _represented_winners(
     for name in phase_names:
         view_generation = represented_generation_id
         if validated is not None and represents_publication:
-            winner = _recorded_winner(validated.winners.get(name), name)
+            winner = validated.winners.get(name)
         else:
             winner = _recorded_winner(
                 read_yaml_or_none(
                     _generation_winner_path(experiment, represented_generation_id, name)
                 ),
                 name,
+                experiment.experiment,
             )
         if winner is None and fallback_published and validated is not None:
-            winner = _recorded_winner(validated.winners.get(name), name)
+            winner = validated.winners.get(name)
             view_generation = validated.generation_id
         if winner is None:
             continue
@@ -963,15 +921,14 @@ def _latest_parent_overrides(
     validated = publication.validated
     winners: dict[str, JsonObject] = {}
     for phase in experiment.phases:
-        overrides: object = None
+        winner: Winner | None = None
         if latest_id is not None and (validated is None or latest_id != validated.generation_id):
-            loaded = read_yaml_or_none(_generation_winner_path(experiment, latest_id, phase.name))
-            overrides = loaded.get("effective_overrides") if isinstance(loaded, Mapping) else None
-        if not isinstance(overrides, Mapping) and validated is not None:
-            published = validated.winners.get(phase.name)
-            overrides = None if published is None else published.effective_overrides
-        if isinstance(overrides, Mapping):
-            winners[phase.name] = {str(key): value for key, value in overrides.items()}
+            path = _generation_winner_path(experiment, latest_id, phase.name)
+            winner = _recorded_winner(read_yaml_or_none(path), phase.name, experiment.experiment)
+        if winner is None and validated is not None:
+            winner = validated.winners.get(phase.name)
+        if winner is not None:
+            winners[phase.name] = dict(winner.effective_overrides)
     return winners
 
 
