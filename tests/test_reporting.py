@@ -160,6 +160,27 @@ def test_report_objective_rejects_non_json_or_nonfinite_values(
     assert not reporting_environment.exists()
 
 
+def test_report_objective_names_the_conversion_for_a_zero_dimensional_value(
+    reporting_environment: Path,
+) -> None:
+    """A 0-D tensor or array is not a number; the refusal says how to make it one."""
+
+    class ZeroDimensional:
+        def item(self) -> float:
+            return 0.5
+
+    value: float = ZeroDimensional()  # the shape of a tensor an untyped trainer hands over
+    with pytest.raises(ValueError, match=r"convert a 0-D tensor or array with \.item\(\) or float"):
+        report_objective(
+            value,
+            name="loss",
+            split="validation",
+            policy="final_checkpoint",
+            checkpoint="final.pt",
+            step=1,
+        )
+
+
 _CLI_OBJECTIVE = [
     "report-objective",
     "0.25",

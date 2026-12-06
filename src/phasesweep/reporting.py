@@ -128,7 +128,10 @@ def report_objective(
     """
     number = _json_number(value)
     if number is None:
-        raise ValueError(f"value must be a real number, got {value!r}.")
+        raise ValueError(
+            f"value must be a real number, got {value!r}; convert a 0-D tensor or array "
+            "with .item() or float()."
+        )
     try:
         numeric_value = float(number)
     except OverflowError:
