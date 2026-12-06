@@ -758,29 +758,20 @@ def _stale_group_decision(
             )
         return gone
     if pid is not None and is_pid_alive(pid):
-        current_starttime = read_proc_starttime(pid)
-        if current_starttime is None:
+        info = process_info(pid)
+        if info is None:
             return StaleProcessDecision(
                 "refuse", "live PID has an unreadable start time; nothing will be signalled"
             )
-        if current_starttime == saved_starttime:
-            try:
-                target_pgid = os.getpgid(pid)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                return StaleProcessDecision(
-                    "refuse", "live PID's process group is unreadable; nothing will be signalled"
-                )
-            else:
-                if not _supervisor.group_alive(target_pgid):
-                    return gone
-                return StaleProcessDecision(
-                    "terminate",
-                    "live process group verified using matching process-birth identity",
-                    target_pgid,
-                )
-        elif pgid is None:
+        if info.starttime == saved_starttime:
+            if not _supervisor.group_alive(info.pgrp):
+                return gone
+            return StaleProcessDecision(
+                "terminate",
+                "live process group verified using matching process-birth identity",
+                info.pgrp,
+            )
+        if pgid is None:
             return StaleProcessDecision(
                 "refuse", "PID was reused and no stored PGID exists; nothing will be signalled"
             )

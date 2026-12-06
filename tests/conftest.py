@@ -725,7 +725,7 @@ def guard_runner_signals(
     A default ``make_run_handle`` names pytest's live PID, and
     ``patch_popen_capture`` names pytest's parent, each with a matching start
     time. ``kill_stale_group`` trusts such an identity and signals
-    ``os.getpgid(pid)``: pytest's real process group. Tests patch the reaper out
+    the process group of ``pid``: pytest's real process group. Tests patch the reaper out
     of those paths; this guard catches the one that forgets. A refusal also
     fails the test at teardown, in case a ``BaseException`` boundary in the code
     under test swallowed the in-call failure. A test that signals itself on

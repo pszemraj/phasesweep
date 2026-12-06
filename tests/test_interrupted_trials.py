@@ -1022,15 +1022,14 @@ def test_recovery_preview_names_trial_group_liveness(
     monkeypatch.setattr(reaper, "same_pid_namespace", lambda _: case != "foreign_absent")
     monkeypatch.setattr(reaper, "recorded_process_blocker", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(reaper, "is_pid_alive", lambda pid: pid == 12345 and case == "live")
-    monkeypatch.setattr(reaper, "read_proc_starttime", lambda _: 1)
-    monkeypatch.setattr(reaper.os, "getpgid", lambda _: 12345)
     monkeypatch.setattr(reaper._supervisor, "group_alive", lambda _: case != "group_exited")
+    starttimes = {"live": 1, "reused_group": 2}
     monkeypatch.setattr(
         reaper,
         "process_info",
         lambda pid: (
-            SimpleNamespace(pgrp=12345, starttime=2)
-            if pid == 12345 and case == "reused_group"
+            SimpleNamespace(pgrp=12345, starttime=starttimes[case])
+            if pid == 12345 and case in starttimes
             else None
         ),
     )

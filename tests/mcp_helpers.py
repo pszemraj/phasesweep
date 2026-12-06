@@ -340,7 +340,7 @@ def make_run_handle(
         # see a running handle, so the default runner is pytest itself. The
         # unused PGID keeps code that reads ``handle.pgid`` off real groups, but
         # it is no protection from ``kill_stale_group``: a live PID with a
-        # matching start time makes it signal ``os.getpgid(pid)``, pytest's real
+        # matching start time makes it signal the process group read for ``pid``, pytest's real
         # group. The autouse ``guard_runner_signals`` fixture in conftest is
         # what fails a test that reaches it. Explicit PID fixtures keep their
         # matching PGID for process-lifecycle tests.
