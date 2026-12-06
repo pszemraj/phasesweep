@@ -894,9 +894,11 @@ def _after_trial(
         if run.aborted:
             with contextlib.suppress(Exception):
                 study.stop()
-        finished = len(_finished_trials(study.get_trials(deepcopy=False)))
+        trials = study.get_trials(deepcopy=False)
+        finished = len(_finished_trials(trials))
         ordinal = run.finished_ordinals.get(trial.number, finished)
-        log_trial_line(experiment, phase, trial, ordinal, recovered=False)
+        target = _trial_target(phase, trials)
+        log_trial_line(experiment, phase, trial, ordinal, recovered=False, target=target)
         outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
         if outcome is not None and outcome.abort is not None:
             log.info("phase=%s ABORTED: %s", phase.name, outcome.abort["cause"])

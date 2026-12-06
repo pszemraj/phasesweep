@@ -86,6 +86,7 @@ def log_trial_line(
     finished: int,
     *,
     recovered: bool,
+    target: int | None = None,
 ) -> None:
     """Report one finished trial's state, objective, duration, parameters and first cause line.
 
@@ -95,6 +96,8 @@ def log_trial_line(
     :param optuna.trial.FrozenTrial trial: The finished trial.
     :param int finished: Trials of the phase's study that count toward its target now.
     :param bool recovered: Whether a later run's recovery settled the trial.
+    :param int | None target: The study's ``_trial_target``; recovery's settlement line does
+        not compute it yet and shows the configured ``n_trials``, defaults to None.
     """
     if recovered:
         # Optuna's span also covers the recovery, so the trainer's recorded time is shown.
@@ -108,7 +111,7 @@ def log_trial_line(
         state,
         None if trial.value is None else f"{experiment.metric.name} {objective_text(trial.value)}",
         None if seconds is None else duration_text(seconds),
-        f"{finished}/{phase.n_trials}",
+        f"{finished}/{phase.n_trials if target is None else target}",
     ]
     tail = _configuration_tail(phase, trial.params)
     if (rerun_of := trial.user_attrs.get(RERUN_OF_ATTR)) is not None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 import shutil
 import statistics
 from pathlib import Path
@@ -37,6 +38,7 @@ from phasesweep.engine.read import (
 from phasesweep.mcp.redaction import status_payload
 from phasesweep.mcp.snapshots import RunResultSnapshot, capture_result_snapshot
 from phasesweep.runtime.json import JsonObject
+from phasesweep.runtime.terminal import REPORT_LOGGER
 from tests.conftest import (
     make_experiment,
     write_trainer,
@@ -300,12 +302,18 @@ def test_trial_tables_group_rows_by_the_repeat_key_the_study_recorded(tmp_path: 
 
 
 @pytest.mark.integration
-def test_status_reports_the_target_the_engine_completes_at(tmp_path: Path) -> None:
+def test_status_reports_the_target_the_engine_completes_at(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Retry headroom past whole repeat groups lapses in status once no failed member owes one."""
     experiment = make_experiment(
         persistent=tmp_path, trainer=_seed_trainer(tmp_path), phases=[_repeats_phase(n_trials=4)]
     )
-    run_experiment(experiment)
+    with caplog.at_level(logging.INFO, logger=REPORT_LOGGER):
+        run_experiment(experiment)
+    lines = [str(r.msg) for r in caplog.records if r.name == REPORT_LOGGER]
+    counts = [line.split()[7] for line in lines if "COMPLETE" in line.split()]
+    assert counts == ["1/3", "2/3", "3/3"]
 
     (cli_phase,) = experiment_status(experiment)["phases"]
     assert (cli_phase["trials"], cli_phase["n_trials"]) == ({"COMPLETE": 3}, 3)
