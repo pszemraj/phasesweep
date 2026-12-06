@@ -562,6 +562,112 @@ def test_banner_names_wandb_when_its_only_reader_is_a_phase_gate() -> None:
     assert "  tracker   wandb lab/gated" in lines
 
 
+def _banner_experiment() -> Experiment:
+    """Three phases whose trial counts, samplers and job counts differ in width, on a journal."""
+    space = {"x": IntParam(type="int", low=0, high=10)}
+    choices = {"x": CategoricalParam(type="categorical", choices=[1, 2, 3, 4])}
+    experiment = make_experiment(
+        metric=FAKE_TRAIN_METRIC,
+        phases=[
+            Phase(name="depth", n_trials=4, search_space=choices, sampler=Sampler(type="grid")),
+            Phase(
+                name="learning_rate",
+                n_trials=120,
+                search_space=space,
+                sampler=Sampler(type="tpe"),
+                n_jobs=2,
+            ),
+            Phase(
+                name="wd",
+                n_trials=1,
+                search_space=space,
+                sampler=Sampler(type="random"),
+                n_jobs=10,
+            ),
+        ],
+    )
+    return experiment.model_copy(update={"storage": "journal:////srv/runs/phases.journal"})
+
+
+@pytest.mark.parametrize(
+    ("width", "expected"),
+    [
+        pytest.param(
+            100,
+            [
+                "  phases    depth            4 trials  grid     1 at a time  gpu single_per_trial",
+                "            learning_rate  120 trials  tpe      2 at a time  gpu single_per_trial",
+                "            wd               1 trial   random  10 at a time  gpu single_per_trial",
+            ],
+            id="100",
+        ),
+        pytest.param(
+            60,
+            [
+                "  phases    depth            4 trials  grid     1 at a time",
+                "                           gpu single_per_trial",
+                "            learning_rate  120 trials  tpe      2 at a time",
+                "                           gpu single_per_trial",
+                "            wd               1 trial   random  10 at a time",
+                "                           gpu single_per_trial",
+            ],
+            id="60",
+        ),
+        pytest.param(
+            50,
+            [
+                "  phases    depth          4 trials",
+                "                           grid  1 at a time",
+                "                           gpu single_per_trial",
+                "            learning_rate  120 trials",
+                "                           tpe  2 at a time",
+                "                           gpu single_per_trial",
+                "            wd             1 trial",
+                "                           random  10 at a time",
+                "                           gpu single_per_trial",
+            ],
+            id="50",
+        ),
+    ],
+)
+def test_banner_sizes_the_phase_columns_from_the_displayed_data(
+    width: int, expected: list[str]
+) -> None:
+    """Counts line up on their right edge and the columns after them start together while they fit."""
+    lines = banner(
+        _banner_experiment(),
+        config_path="a.yaml",
+        workdir="runs/t",
+        log_path="/srv/runs/t/run.log",
+        from_phase=None,
+        width=width,
+        color=False,
+    )
+    start = lines.index(expected[0])
+    assert lines[start : start + len(expected)] == expected
+    assert all(len(line) <= width for line in lines)
+
+
+def test_banner_shows_the_journal_as_a_path_and_in_memory_storage_as_words() -> None:
+    """The storage row is the journal file in the form the other paths take, not its URL."""
+    experiment = _banner_experiment()
+    for storage, row in (
+        (experiment.storage, "  storage   /srv/runs/phases.journal"),
+        (None, "  storage   none (in memory)"),
+    ):
+        shown = banner(
+            experiment.model_copy(update={"storage": storage}),
+            config_path="a.yaml",
+            workdir="runs/t",
+            log_path="/srv/runs/t/run.log",
+            from_phase=None,
+            width=100,
+            color=False,
+        )
+        assert row in shown
+        assert not any("journal:" in line for line in shown)
+
+
 def test_banner_breaks_a_long_path_at_slashes_and_never_shows_the_environment() -> None:
     """A path wider than the terminal breaks after a slash; env values and passthrough stay out."""
     experiment = grid_experiment().model_copy(

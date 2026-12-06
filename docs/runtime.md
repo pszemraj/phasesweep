@@ -78,7 +78,7 @@ The two files are owner-only while their directories keep ordinary permissions, 
 
 ## Following a run
 
-`phasesweep run` prints a report on stderr and leaves stdout empty. It opens with a banner naming the config, each phase's trial count, sampler, parallelism and GPU policy, the storage, tracker and workdir, and the absolute path of `run.log`, and it closes with a summary of each phase's trial counts and winner, the files the run wrote and the command that reads the result. In between, every phase start, trial, rerun, skipped phase and winner prints on a line of its own with the time, and so does each warning or error, wrapped to the terminal with every later line under the text after its `warning:` or `error:` label. The last line is `log: <path>`, printed after the summary, after a failure's `fix:` line and after an interrupt's resume hint whenever `run.log` exists. A path wider than the terminal, in the banner and here, breaks after a slash with the rest indented under it. The banner and the summary are printed on the console only.
+`phasesweep run` prints a report on stderr and leaves stdout empty. It opens with a banner naming the config, each phase's trial count, sampler, parallelism and GPU policy, the storage journal's path (or `none (in memory)`), tracker and workdir, and the absolute path of `run.log`, and it closes with a summary of each phase's trial counts and winner, the files the run wrote and the command that reads the result. In between, every phase start, trial, rerun, skipped phase and winner prints on a line of its own with the time, and so does each warning or error, wrapped to the terminal with every later line under the text after its `warning:` or `error:` label. A warning about a phase or one of its trials, such as a winner advisory, sits in that phase's name column like its other lines, as in `lr              warning: no trial beat the configuration it inherited: ...`; `run.log` keeps it as `[lr] ...`. The last line is `log: <path>`, printed after the summary, after a failure's `fix:` line and after an interrupt's resume hint whenever `run.log` exists. A path wider than the terminal, in the banner and here, breaks after a slash with the rest indented under it. The banner and the summary are printed on the console only.
 
 `run.log` holds every progress line, warning, error and diagnostic message with its timestamp and logger name, including what the console leaves out, such as the trainer command of each trial and GPU and storage notes. Optuna logs only errors in both. `run --verbose` records PhaseSweep's debug messages and the traceback of a failure in `run.log` and leaves the console as it is.
 
@@ -96,7 +96,7 @@ phasesweep run  phasesweep_starter
   config    starter.yaml
   phases    depth          2 trials  grid  1 at a time  gpu none
             learning_rate  2 trials  grid  1 at a time  gpu none
-  storage   auto
+  storage   runs/phasesweep_starter/study.journal
   tracker   none
   workdir   runs/phasesweep_starter
   log       /home/you/project/runs/phasesweep_starter/run.log

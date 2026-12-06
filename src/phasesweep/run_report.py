@@ -16,6 +16,7 @@ from phasesweep.config.search import phase_draws
 from phasesweep.engine.confound import _flagged_checks
 from phasesweep.engine.state import InterruptedReruns, PhaseCounts, Winner
 from phasesweep.evidence.models import compile_wandb_query
+from phasesweep.runtime.files import journal_file_path
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -341,6 +342,61 @@ def _trackers(experiment: Experiment) -> str:
     return ", ".join(names) or "none"
 
 
+def _phase_plans(experiment: Experiment, room: int) -> list[str]:
+    """Draw one line per phase, its columns sized from the displayed data.
+
+    The trial and job counts are right-aligned. When the GPU policy would overrun ``room`` on any
+    phase's line, every phase puts it on a line of its own under the counts; when even the counts
+    overrun, each phase packs its facts under its name instead.
+
+    :param Experiment experiment: The experiment about to run.
+    :param int room: Columns available to each line.
+    :return list[str]: The lines, a phase's continuation lines after its first.
+    """
+    phases = experiment.phases
+    name_width = max(len(phase.name) for phase in phases)
+    trials_width = max(len(f"{phase.n_trials:,}") for phase in phases)
+    jobs_width = max(len(f"{phase.n_jobs:,}") for phase in phases)
+    sampling: list[str] = []
+    gpus: list[str] = []
+    for phase in phases:
+        sampling.append(phase.sampler.type if phase_draws(phase) else "fixed")
+        # The GPU policy with the device list the config sets, if any.
+        gpu = f"gpu {phase.gpu_policy}"
+        if phase.gpu_ids is not None:
+            gpu += f" ids {','.join(str(index) for index in phase.gpu_ids)}"
+        elif phase.gpu_devices is not None:
+            gpu += f" devices {','.join(phase.gpu_devices)}"
+        gpus.append(gpu)
+    trials = [
+        f"{phase.n_trials:>{trials_width},} {'trial' if phase.n_trials == 1 else 'trials'}"
+        for phase in phases
+    ]
+    jobs = [f"{phase.n_jobs:>{jobs_width},} at a time" for phase in phases]
+    sizes = [max(len(cell) for cell in column) for column in (trials, sampling, jobs)]
+    heads = [
+        f"{phase.name:<{name_width}}{GAP}"
+        + GAP.join([trial.ljust(sizes[0]), draws.ljust(sizes[1]), job.ljust(sizes[2])])
+        for phase, trial, draws, job in zip(phases, trials, sampling, jobs, strict=True)
+    ]
+    if all(len(head) + len(GAP) + len(gpu) <= room for head, gpu in zip(heads, gpus, strict=True)):
+        return [head + GAP + gpu for head, gpu in zip(heads, gpus, strict=True)]
+    if all(len(head) <= room for head in heads):
+        under = " " * (name_width + len(GAP))
+        return [line for head, gpu in zip(heads, gpus, strict=True) for line in (head, under + gpu)]
+    return [
+        line
+        for phase, draws, gpu in zip(phases, sampling, gpus, strict=True)
+        for line in _lay_out(
+            phase.name,
+            name_width,
+            [plural(phase.n_trials, "trial")],
+            [draws, f"{phase.n_jobs} at a time", gpu],
+            room,
+        )
+    ]
+
+
 def banner(
     experiment: Experiment,
     *,
@@ -364,38 +420,31 @@ def banner(
     """
     column = len(INDENT) + _BANNER_LABEL_WIDTH
     room = max(width - column, MIN_TEXT_WIDTH)
-    name_width = max(len(phase.name) for phase in experiment.phases)
-    plans: list[str] = []
-    for phase in experiment.phases:
-        # The GPU policy with the device list the config sets, if any.
-        gpu = f"gpu {phase.gpu_policy}"
-        if phase.gpu_ids is not None:
-            gpu += f" ids {','.join(str(index) for index in phase.gpu_ids)}"
-        elif phase.gpu_devices is not None:
-            gpu += f" devices {','.join(phase.gpu_devices)}"
-        sampling = phase.sampler.type if phase_draws(phase) else "fixed"
-        facts = (sampling, f"{phase.n_jobs} at a time", gpu)
-        plans.extend(
-            _lay_out(phase.name, name_width, [plural(phase.n_trials, "trial")], facts, room)
-        )
-    rows: list[tuple[str, str | list[str]]] = [("config", config_path), ("phases", plans)]
+    url = experiment.resolved_storage
+    storage = (
+        ("none (in memory)", False) if url is None else (display_path(journal_file_path(url)), True)
+    )
+    rows: list[tuple[str, str | list[str], bool]] = [
+        ("config", config_path, True),
+        ("phases", _phase_plans(experiment, room), False),
+    ]
     if from_phase is not None:
-        rows.append(("from", from_phase))
+        rows.append(("from", from_phase, False))
     rows.extend(
         [
-            ("storage", "none (in memory)" if experiment.storage is None else experiment.storage),
-            ("tracker", _trackers(experiment)),
-            ("workdir", workdir),
-            ("log", log_path),
+            ("storage", *storage),
+            ("tracker", _trackers(experiment), False),
+            ("workdir", workdir, True),
+            ("log", log_path, True),
         ]
     )
     lines = [f"{paint('phasesweep run', 'label', color=color)}{GAP}{experiment.experiment}", ""]
-    for label, value in rows:
+    for label, value, is_path in rows:
         lines.extend(
             _labelled(
                 label,
                 value,
-                is_path=label in {"config", "workdir", "log"},
+                is_path=is_path,
                 indent=INDENT,
                 column=column,
                 width=width,
