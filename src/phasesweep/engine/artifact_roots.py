@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -36,6 +35,7 @@ from phasesweep.runtime.files import atomic_write_text, storage_locator
 from phasesweep.runtime.json import (
     JsonObject,
     RecordFormatError,
+    json_text,
     strict_json_loads,
     versioned_object,
 )
@@ -229,10 +229,7 @@ def _write_artifact_root_binding(experiment: Experiment) -> None:
     """
     expected = _artifact_root_binding_payload(experiment)
     try:
-        atomic_write_text(
-            _artifact_root_binding_path(experiment),
-            json.dumps(expected, sort_keys=True) + "\n",
-        )
+        atomic_write_text(_artifact_root_binding_path(experiment), json_text(expected))
     except OSError as exc:
         raise ArtifactRootConflictError(
             f"Could not bind fresh artifact root {expected['artifact_root']!r} to "

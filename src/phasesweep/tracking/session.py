@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import threading
@@ -27,6 +26,7 @@ from phasesweep.runtime.json import (
     json_map,
     json_path,
     json_required,
+    json_text,
     strict_json_loads,
     versioned_object,
 )
@@ -296,11 +296,7 @@ def write_record(path: Path, record: Mapping[str, object]) -> None:
     :param Path path: Record destination.
     :param Mapping[str, object] record: JSON-compatible payload.
     """
-    private_atomic_write_text(
-        path,
-        json.dumps(dict(record), sort_keys=True, allow_nan=False) + "\n",
-        require_private_dir=False,
-    )
+    private_atomic_write_text(path, json_text(dict(record)), require_private_dir=False)
 
 
 def read_record(path: Path, *, schema_version: int = MLFLOW_RECORD_SCHEMA_VERSION) -> JsonObject:

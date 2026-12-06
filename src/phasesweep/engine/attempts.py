@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -70,7 +69,7 @@ from phasesweep.runtime.files import (
     read_private_text_at,
     storage_locator,
 )
-from phasesweep.runtime.json import json_required, strict_json_loads, versioned_object
+from phasesweep.runtime.json import json_required, json_text, strict_json_loads, versioned_object
 from phasesweep.runtime.process import (
     AttemptLifecycle,
     _record_attempt_exited,
@@ -242,9 +241,7 @@ def _register_tracking_operation(
         "attempt_dir": str(directory),
         "generation_id": generation_id,
     }
-    private_atomic_write_text(
-        _attempts_dir(experiment) / f"{operation_id}.json", json.dumps(entry, sort_keys=True) + "\n"
-    )
+    private_atomic_write_text(_attempts_dir(experiment) / f"{operation_id}.json", json_text(entry))
 
 
 # Under the tracking root, each generation's receipts for tracking operations whose cleanup was
@@ -324,7 +321,7 @@ def _register_active_attempt(
             "attempt_dir": str(attempt_dir),
             "generation_id": generation_id,
         }
-        private_atomic_write_text(entry_path, json.dumps(entry, sort_keys=True) + "\n")
+        private_atomic_write_text(entry_path, json_text(entry))
     except (OSError, UnsafePrivatePathError) as exc:
         raise _active_attempt_persistence_error(
             "register", f"attempt {attempt_id} for phase {phase_name!r}", entry_path, exc
@@ -871,7 +868,7 @@ def _preflight_active_attempts(
                         / entry_generation
                         / _TRACKING_RECEIPTS_DIR
                         / f"{attempt_id}.json",
-                        json.dumps(receipt, sort_keys=True) + "\n",
+                        json_text(receipt),
                         require_private_dir=False,
                     )
                 except (OSError, UnsafePrivatePathError) as exc:

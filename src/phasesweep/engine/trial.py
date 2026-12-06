@@ -72,7 +72,7 @@ from phasesweep.runtime.commands import (
     render_command,
 )
 from phasesweep.runtime.files import atomic_write_text, private_atomic_write_text
-from phasesweep.runtime.json import JsonObject, JsonValue
+from phasesweep.runtime.json import JsonObject, JsonValue, json_text
 from phasesweep.runtime.process import (
     TIMEOUT_REASON_PREFIX,
     AttemptEnd,
@@ -388,9 +388,7 @@ def _record_trainer_environment(
         "env": dict(env),
     }
     private_atomic_write_text(
-        attempt_dir / "environment.json",
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        require_private_dir=False,
+        attempt_dir / "environment.json", json_text(payload, indent=2), require_private_dir=False
     )
 
 

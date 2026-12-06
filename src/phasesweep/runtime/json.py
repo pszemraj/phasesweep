@@ -221,6 +221,17 @@ def canonical_json_sha256(value: object) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def json_text(value: object, *, indent: int | None = None) -> str:
+    """Serialize a record the way PhaseSweep writes its JSON files: sorted keys and a final newline.
+
+    :param object value: JSON value.
+    :param int | None indent: Spaces per nesting level, or None for one line.
+    :raises ValueError: A number is NaN or infinite, which strict readers refuse.
+    :return str: The file's text.
+    """
+    return json.dumps(value, indent=indent, sort_keys=True, allow_nan=False) + "\n"
+
+
 def dump_json(model: BaseModel) -> JsonObject:
     """Dump a Pydantic model's fields as a JSON-mode object.
 

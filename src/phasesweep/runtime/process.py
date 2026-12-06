@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import json
 import logging
 import math
 import os
@@ -22,7 +21,12 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, UnsafeProcessClea
 from phasesweep.formats import ATTEMPT_LIFECYCLE_SCHEMA_VERSION, PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.runtime import supervisor as _supervisor
 from phasesweep.runtime.files import atomic_write_text
-from phasesweep.runtime.json import finite_nonnegative, strict_json_loads, versioned_object
+from phasesweep.runtime.json import (
+    finite_nonnegative,
+    json_text,
+    strict_json_loads,
+    versioned_object,
+)
 from phasesweep.runtime.reaper import (
     _KILL_GRACE_SECONDS,
     PROCESS_IDENTITY_FILE,
@@ -175,10 +179,7 @@ def _write_process_identity(path: Path, identity: StaleProcessIdentity) -> None:
     :param Path path: Destination ``process_identity.json`` path under the trial dir.
     :param StaleProcessIdentity identity: Complete identity record to serialize.
     """
-    atomic_write_text(
-        path,
-        json.dumps(asdict(identity), sort_keys=True) + "\n",
-    )
+    atomic_write_text(path, json_text(asdict(identity)))
 
 
 ATTEMPT_LIFECYCLE_FILE = _supervisor.ATTEMPT_LIFECYCLE_FILE
