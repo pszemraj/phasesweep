@@ -670,10 +670,7 @@ def _run_experiment_inner(
         "phase_plan": [
             {"name": phase.name, "comment": phase.comment} for phase in experiment.phases
         ],
-        "phases": [
-            {"name": pname, "metric": w.metric, **artifact_io._winner_common_payload(w)}
-            for pname, w in winners.items()
-        ],
+        "phases": [publication_ops.summary_phase_entry(pname, w) for pname, w in winners.items()],
         "artifacts": publication_ops._generation_artifact_manifest(experiment, generation_id),
     }
     if experiment.override_format == "argparse":

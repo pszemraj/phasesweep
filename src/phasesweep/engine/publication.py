@@ -433,6 +433,23 @@ def published_trial_ref(winner: Winner) -> _TrialRef:
     )
 
 
+def summary_phase_entry(phase: str, winner: Winner) -> dict[str, object]:
+    """Project a winner onto its summary entry, which run writes and validation compares.
+
+    The entry mirrors only what readers take from the summary: the phase names the MCP result
+    snapshot rebinds, and the metric and overrides of the MLflow winner references.
+
+    :param str phase: Phase the winner is exposed under.
+    :param Winner winner: The phase's winner.
+    :return dict[str, object]: The phase's ``name``, ``metric`` and ``effective_overrides``.
+    """
+    return {
+        "name": phase,
+        "metric": winner.metric,
+        "effective_overrides": winner.effective_overrides,
+    }
+
+
 def _validate_generation(
     experiment: Experiment, generation_id: str, *, anchor: _PointerTarget | None = None
 ) -> ValidatedPublication:
@@ -521,34 +538,20 @@ def _validate_generation(
             raise fail(f"winner artifact for phase {name!r} is not a mapping")
         if payload.get("phase") != name:
             raise fail(f"winner artifact for phase {name!r} names a different phase")
-        item = phase_items[name]
-        if payload.get("trial_number") != item.get("trial_number"):
-            raise fail(f"winner for phase {name!r} disagrees with the summary trial number")
         metric_block = payload.get("metric")
         if not isinstance(metric_block, Mapping) or metric_block.get("goal") != metric["goal"]:
             raise fail(f"winner for phase {name!r} has a mismatched metric goal")
-        for member in (
-            "params",
-            "effective_overrides",
-            "constraints",
-            "gates",
-            "completion",
-            "generation_id",
-            "attempt_id",
-            "trial_dir",
-            "winner_source",
-            "trainer_input",
-        ):
-            if (member in payload) != (member in item) or payload.get(member) != item.get(member):
-                raise fail(f"winner for phase {name!r} disagrees with the summary {member}")
         try:
             winner = _decode_winner(
                 payload, name, experiment_name=experiment.experiment, metric_name=metric_name
             )
         except ValueError as exc:
             raise fail(str(exc)) from exc
-        if winner.metric != item.get("metric"):
-            raise fail(f"winner for phase {name!r} disagrees with the summary metric value")
+        item, mirrored = phase_items[name], summary_phase_entry(name, winner)
+        for key in [*mirrored, *item]:
+            if (key in item) != (key in mirrored) or item.get(key) != mirrored.get(key):
+                label = "metric value" if key == "metric" else key
+                raise fail(f"winner for phase {name!r} disagrees with the summary {label}")
         try:
             if name not in provenance.repeats:
                 raise ValueError("the config snapshot plans no such phase")

@@ -29,7 +29,7 @@ MLFLOW_QUERY_REVISION = 1
 # Artifact root: generations, winners and trial records, guarded by
 # ARTIFACT_ROOT_BINDING_SCHEMA_VERSION.
 ARTIFACT_ROOT_BINDING_SCHEMA_VERSION = 37
-GENERATION_SUMMARY_SCHEMA_VERSION = 10
+GENERATION_SUMMARY_SCHEMA_VERSION = 11
 PUBLICATION_POINTER_SCHEMA_VERSION = 2
 # generation_id_source records whether the caller supplied the generation ID or the engine minted it.
 REPRODUCIBILITY_SCHEMA_VERSION = 5

@@ -246,27 +246,11 @@ def _winner_payload(experiment: Experiment, phase_name: str, winner: Winner) -> 
     :param Winner winner: The winning trial.
     :return dict[str, object]: The winner file's payload.
     """
+    source = winner.source
+    assert source is not None, "only the never-persisted dry-run placeholder has no source"
     return {
         "phase": phase_name,
         "metric": {experiment.metric.name: winner.metric, "goal": experiment.metric.goal},
-        **_winner_common_payload(winner),
-        "phase_fingerprint": winner.phase_fingerprint,
-        "study_name": winner.study_name,
-        "study_outcome_sequence": winner.study_outcome_sequence,
-        "objective_provenance": winner.objective_provenance,
-        "trainer_env_digest": winner.trainer_env_digest,
-    }
-
-
-def _winner_common_payload(winner: Winner) -> dict[str, object]:
-    """Serialize winner fields shared by persisted and summary representations.
-
-    :param Winner winner: Winner whose common fields should be serialized.
-    :return dict[str, object]: Shared trial, parameter, evidence, identity, and source fields.
-    """
-    source = winner.source
-    assert source is not None, "only the never-persisted dry-run placeholder has no source"
-    payload: dict[str, object] = {
         "trial_number": winner.trial_number,
         "params": winner.params,
         "effective_overrides": winner.effective_overrides,
@@ -281,8 +265,12 @@ def _winner_common_payload(winner: Winner) -> dict[str, object]:
         "confound": winner.confound,
         "observed": winner.observed,
         "repeats": winner.repeats,
+        "phase_fingerprint": winner.phase_fingerprint,
+        "study_name": winner.study_name,
+        "study_outcome_sequence": winner.study_outcome_sequence,
+        "objective_provenance": winner.objective_provenance,
+        "trainer_env_digest": winner.trainer_env_digest,
     }
-    return payload
 
 
 # Resume preflight and execution can read the same winner; both use the same

@@ -466,34 +466,24 @@ def test_next_publication_records_the_generation_whose_record_was_lost(
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "mirror_summary", "error_match"),
+    ("field", "value", "error_match"),
     [
-        pytest.param(
-            "kind", "unknown_source", True, "invalid winner_source kind", id="unknown-kind"
-        ),
-        pytest.param("phase", "../other", True, "winner_source phase name", id="unsafe-phase"),
-        pytest.param("phase", "other", True, "names phase 'other', expected 'p'", id="other-phase"),
+        pytest.param("kind", "unknown_source", "invalid winner_source kind", id="unknown-kind"),
+        pytest.param("phase", "../other", "winner_source phase name", id="unsafe-phase"),
+        pytest.param("phase", "other", "names phase 'other', expected 'p'", id="other-phase"),
         pytest.param(
             "trial_number",
             999,
-            True,
             "winner_source that disagrees with its trial_number",
             id="trial-number",
         ),
-        pytest.param(
-            "trial_number", True, True, "invalid winner_source trial_number", id="bool-trial"
-        ),
-        pytest.param(
-            "trial_number", 0.0, True, "invalid winner_source trial_number", id="float-trial"
-        ),
-        pytest.param(
-            "trial_number", "0", True, "invalid winner_source trial_number", id="string-trial"
-        ),
-        pytest.param("study", 999, True, "missing [], unexpected ['study']", id="extra-key"),
+        pytest.param("trial_number", True, "invalid winner_source trial_number", id="bool-trial"),
+        pytest.param("trial_number", 0.0, "invalid winner_source trial_number", id="float-trial"),
+        pytest.param("trial_number", "0", "invalid winner_source trial_number", id="string-trial"),
+        pytest.param("study", 999, "missing [], unexpected ['study']", id="extra-key"),
         pytest.param(
             "phase_fingerprint",
             999,
-            True,
             "has no valid phase_fingerprint",
             id="phase-fingerprint",
         ),
@@ -501,50 +491,28 @@ def test_next_publication_records_the_generation_whose_record_was_lost(
         pytest.param(
             "generation_id",
             "different-generation_id",
-            True,
             "winner_source that disagrees with its generation_id",
             id="source-generation-id",
         ),
         pytest.param(
             "attempt_id",
             "different-attempt_id",
-            True,
             "winner_source that disagrees with its attempt_id",
             id="source-attempt-id",
-        ),
-        # Only the winner's copy changes, so the summary's own copy disagrees with it.
-        pytest.param(
-            "generation_id",
-            "different-generation_id",
-            False,
-            "disagrees with the summary winner_source",
-            id="summary-copy-generation-id",
-        ),
-        pytest.param(
-            "attempt_id",
-            "different-attempt_id",
-            False,
-            "disagrees with the summary winner_source",
-            id="summary-copy-attempt-id",
         ),
     ],
 )
 def test_manifest_rejects_malformed_reanchored_winner_provenance(
-    tmp_path: Path, field: str, value: object, mirror_summary: bool, error_match: str
+    tmp_path: Path, field: str, value: object, error_match: str
 ) -> None:
-    """Each malformed field is refused by its own check, not by an earlier cross-check.
-
-    With ``mirror_summary`` the summary's per-phase ``winner_source`` copy agrees
-    with the mutated winner, so the summary cross-check passes and only the
-    winner's payload validation can refuse it.
-    """
+    """Each malformed field is refused by its own check, not by an earlier cross-check."""
     experiment, generation_id = golden_publication(tmp_path)
     winner = yaml.safe_load(_generation_winner_path(experiment, generation_id, "p").read_text())
     if field == "phase_fingerprint":
         winner[field] = value
     else:
         winner["winner_source"][field] = value
-    reseal_winner(experiment, generation_id, winner, mirror_summary=mirror_summary)
+    reseal_winner(experiment, generation_id, winner)
 
     pointer = _resolve_publication_pointer(experiment)
     assert pointer.state == "failed"
