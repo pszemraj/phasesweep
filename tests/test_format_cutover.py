@@ -58,7 +58,6 @@ from phasesweep.mcp.recovery import (
 from tests.conftest import (
     JOURNAL_CREATE_STUDY,
     add_synthetic_trial,
-    cli_refusal_text,
     make_experiment,
     mark_current_format,
     phase_study,
@@ -483,11 +482,11 @@ def test_writers_repair_a_partial_final_journal_record(tmp_path: Path, damage: s
     """Every path that may write repairs a bad last journal line before it proceeds.
 
     Reads skip that line as Optuna does, so the format scan passes. A write
-    does not refuse on sight: under the shared journal inode lock it backs the
-    damaged bytes up beside the journal and truncates back to the last
-    complete record, for ``claim_ledger``, ``open_registry_study``, and a
-    confirmed recovery alike. Unconfirmed inspection does not check the tail
-    at all, so it neither raises nor changes a byte.
+    does not refuse on sight: under the shared journal inode lock it truncates
+    back to the last complete record, for ``claim_ledger``,
+    ``open_registry_study``, and a confirmed recovery alike. Unconfirmed
+    inspection does not check the tail at all, so it neither raises nor
+    changes a byte.
     """
 
     def freshly_damaged(label: str) -> tuple[Experiment, Path, bytes, bytes]:
@@ -499,31 +498,27 @@ def test_writers_repair_a_partial_final_journal_record(tmp_path: Path, damage: s
         complete, damaged = append_journal_tail(journal, _PARTIAL_FINAL_RECORDS[damage])
         return experiment, journal, complete, damaged
 
-    def assert_repaired(journal: Path, complete: bytes, damaged: bytes) -> None:
+    def assert_repaired(journal: Path, complete: bytes) -> None:
         assert journal.read_bytes() == complete
-        backups = sorted(journal.parent.glob(f"{journal.name}.*.bak"))
-        assert len(backups) == 1
-        assert backups[0].read_bytes() == damaged
         _assert_journal_unlocked(journal)
 
-    experiment, journal, complete, damaged = freshly_damaged("claim")
+    experiment, journal, complete, _ = freshly_damaged("claim")
     claim_ledger(validate_ledger(experiment))
-    assert_repaired(journal, complete, damaged)
+    assert_repaired(journal, complete)
 
-    experiment, journal, complete, damaged = freshly_damaged("registry")
+    experiment, journal, complete, _ = freshly_damaged("registry")
     assert experiment.resolved_storage is not None
     assert open_registry_study(experiment.resolved_storage, study_name(experiment)) is not None
-    assert_repaired(journal, complete, damaged)
+    assert_repaired(journal, complete)
 
-    experiment, journal, complete, damaged = freshly_damaged("confirmed")
+    experiment, journal, complete, _ = freshly_damaged("confirmed")
     with _experiment_lock(experiment):
         _load_recovery_studies(experiment, load_only_recovery_needs(), confirm=True)
-    assert_repaired(journal, complete, damaged)
+    assert_repaired(journal, complete)
 
     experiment, journal, complete, damaged = freshly_damaged("inspect")
     _load_recovery_studies(experiment, load_only_recovery_needs(), confirm=False)
     assert journal.read_bytes() == damaged
-    assert not list(journal.parent.glob(f"{journal.name}.*.bak"))
 
 
 def test_repair_leaves_an_append_that_finished_while_it_awaited_the_lock(
@@ -535,7 +530,7 @@ def test_repair_leaves_an_append_that_finished_while_it_awaited_the_lock(
     is still writing. The inode lock excludes every PhaseSweep writer, so if
     that append settles the journal back to fully complete before this
     repair's rescan runs under the lock, no offset from before the lock is
-    ever used: nothing is truncated, and no backup is written.
+    ever used: nothing is truncated.
     """
     materialized = materialize("current-journal", tmp_path, mode="tree")
     experiment = materialized.experiment
@@ -553,7 +548,6 @@ def test_repair_leaves_an_append_that_finished_while_it_awaited_the_lock(
     repair_incomplete_journal_record(validate_ledger(experiment))
 
     assert journal.read_bytes() == complete
-    assert not list(journal.parent.glob(f"{journal.name}.*.bak"))
 
 
 def _manual_lock_clock(
@@ -583,16 +577,6 @@ def _assert_journal_unlocked(journal: Path) -> None:
     finally:
         lock.release()
     assert not lock.held()
-
-
-def _replace_locked_journal(journal: Path) -> engine_ledger._JournalLock:
-    """Replace the journal pathname and hold the replacement's distinct inode."""
-    replacement = journal.with_suffix(".replacement")
-    replacement.write_bytes(journal.read_bytes())
-    replacement.replace(journal)
-    successor = engine_ledger._JournalLock(journal, timeout=0)
-    successor.acquire()
-    return successor
 
 
 def test_repair_refuses_a_journal_lock_that_is_never_released(
@@ -627,57 +611,8 @@ def test_repair_refuses_a_journal_lock_that_is_never_released(
         assert "Retry when the writer finishes" in str(raised[0])
         assert journal.read_bytes() == damaged
         assert holder.held()
-        assert not list(journal.parent.glob(f"{journal.name}.*.bak"))
     finally:
         holder.release()
-    _assert_journal_unlocked(journal)
-
-
-@pytest.mark.parametrize("taken_over", ["before truncation", "after truncation"])
-def test_repair_never_truncates_under_or_releases_a_lock_another_process_took_over(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, taken_over: str
-) -> None:
-    """Repair detects pathname replacement and never releases the successor's inode lock."""
-    materialized = materialize("current-journal", tmp_path, mode="tree")
-    journal = materialized.ledger_path
-    complete, damaged = append_journal_tail(journal, _PARTIAL_FINAL_RECORDS["torn"])
-    successor: list[engine_ledger._JournalLock] = []
-
-    if taken_over == "before truncation":
-        real_fsync_directory = engine_ledger.fsync_directory
-
-        def fsync_then_take_over(path: Path) -> None:
-            real_fsync_directory(path)
-            successor.append(_replace_locked_journal(journal))
-
-        monkeypatch.setattr(engine_ledger, "fsync_directory", fsync_then_take_over)
-    else:
-        real_truncate = engine_ledger._truncate_incomplete_journal_record
-
-        def truncate_then_take_over(lock: engine_ledger._JournalLock) -> tuple[Path, int] | None:
-            repaired = real_truncate(lock)
-            successor.append(_replace_locked_journal(journal))
-            return repaired
-
-        monkeypatch.setattr(
-            engine_ledger, "_truncate_incomplete_journal_record", truncate_then_take_over
-        )
-
-    try:
-        with pytest.raises(IncompleteJournalRecordError, match="removed or replaced") as excinfo:
-            repair_incomplete_journal_record(validate_ledger(materialized.experiment))
-        assert excinfo.value.action == OperatorAction.RETRY
-        rendered = cli_refusal_text(excinfo.value)
-        assert "fix: retry once the reported blocker clears." in rendered
-        assert "start a new run" not in rendered
-        assert journal.read_bytes() == (damaged if taken_over == "before truncation" else complete)
-        assert successor[0].held()
-        with pytest.raises(IncompleteJournalRecordError, match="still held"):
-            engine_ledger._JournalLock(journal, timeout=0).acquire()
-        assert len(list(journal.parent.glob(f"{journal.name}.*.bak"))) == 1
-    finally:
-        for lock in successor:
-            lock.release()
     _assert_journal_unlocked(journal)
 
 
@@ -729,43 +664,31 @@ def test_journal_hard_link_names_share_lock_and_repair(
         with pytest.raises(IncompleteJournalRecordError, match="still held"):
             repair_incomplete_journal_record(validate_ledger(materialized.experiment))
         assert journal.read_bytes() == damaged
-        assert not list(journal.parent.glob(f"{journal.name}.*.bak"))
     finally:
         holder.release()
     repair_incomplete_journal_record(validate_ledger(materialized.experiment))
     assert journal.read_bytes() == alias.read_bytes() == complete
-    assert len(list(journal.parent.glob(f"{journal.name}.*.bak"))) == 1
     _assert_journal_unlocked(journal)
 
 
 @requires_nonroot
-@pytest.mark.parametrize("step", ["lock", "backup"])
-def test_repair_that_cannot_write_beside_the_journal_leaves_it_unchanged(
-    tmp_path: Path, step: str
+def test_repair_that_cannot_open_the_journal_for_locking_leaves_it_unchanged(
+    tmp_path: Path,
 ) -> None:
-    """Failure to open the journal for locking or create its backup preserves every byte."""
+    """Failure to open the journal for locking preserves every byte."""
     materialized = materialize("current-journal", tmp_path, mode="tree")
     journal = materialized.ledger_path
     _, damaged = append_journal_tail(journal, _PARTIAL_FINAL_RECORDS["torn"])
     ledger = validate_ledger(materialized.experiment)
-    lock = engine_ledger._JournalLock(journal)
-    if step == "backup":
-        lock.acquire()
-    denied = journal if step == "lock" else journal.parent
-    mode = denied.stat().st_mode
-    denied.chmod(0o400 if step == "lock" else 0o555)
+    mode = journal.stat().st_mode
+    journal.chmod(0o400)
     try:
         with pytest.raises(IncompleteJournalRecordError) as excinfo:
-            if step == "lock":
-                repair_incomplete_journal_record(ledger)
-            else:
-                engine_ledger._truncate_incomplete_journal_record(lock)
+            repair_incomplete_journal_record(ledger)
     finally:
-        denied.chmod(mode)
-        lock.release()
+        journal.chmod(mode)
 
     assert excinfo.value.action == OperatorAction.RESTORE_LEDGER
     assert "could not be repaired" in str(excinfo.value)
     assert journal.read_bytes() == damaged
-    assert not list(journal.parent.glob(f"{journal.name}.*.bak"))
     _assert_journal_unlocked(journal)

@@ -642,7 +642,7 @@ def test_registry_reads_its_attempt_after_repairing_a_partial_journal_record(
     """A partial final record is cut first, so the attempt is read as on a healthy journal."""
     (tmp_path / "healthy").mkdir()
     (tmp_path / "torn").mkdir()
-    healthy_experiment, healthy_ledger, healthy_entry = _fabricate_registered_journal_attempt(
+    healthy_experiment, _, healthy_entry = _fabricate_registered_journal_attempt(
         tmp_path / "healthy", attempt_id="journal-attempt"
     )
     _preflight_active_attempts(healthy_experiment, _PreflightCleanupReport(), confirm=True)
@@ -653,10 +653,7 @@ def test_registry_reads_its_attempt_after_repairing_a_partial_journal_record(
 
     _preflight_active_attempts(experiment, _PreflightCleanupReport(), confirm=True)
 
-    (backup,) = ledger.parent.glob(f"{ledger.name}.*.bak")
-    assert backup.read_bytes() == complete + tail
     assert ledger.read_bytes().startswith(complete)
-    assert not list(healthy_ledger.parent.glob(f"{healthy_ledger.name}.*.bak"))
     assert not entry_path.exists()
     assert not healthy_entry.exists()
 

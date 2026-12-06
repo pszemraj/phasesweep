@@ -127,9 +127,6 @@ def test_journal_malformed_record_before_its_end_never_means_absent(
 
     assert ledger.read_bytes() == damaged
     assert tree_snapshot(root) == before
-    # Interior corruption is never repaired automatically, so nothing about
-    # the failed attempt to write through it leaves a backup beside it.
-    assert not list(ledger.parent.glob(f"{ledger.name}.*.bak"))
 
 
 @pytest.mark.parametrize("published", [False, True], ids=["unpublished", "published"])
@@ -179,9 +176,6 @@ def test_journal_partial_final_record_reads_as_optuna_does_and_is_repaired_befor
     else:
         run_experiment(experiment)
 
-    backups = sorted(ledger.parent.glob(f"{ledger.name}.*.bak"))
-    assert len(backups) == 1
-    assert backups[0].read_bytes() == damaged
     assert ledger.read_bytes().startswith(prefix)
     assert engine_ledger.validate_ledger(experiment).format_scan_failure is None
 

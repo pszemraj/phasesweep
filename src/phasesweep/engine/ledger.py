@@ -6,12 +6,10 @@ import errno
 import json
 import logging
 import os
-import stat
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import IO
@@ -63,7 +61,7 @@ from phasesweep.errors import (
     format_reads,
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
-from phasesweep.runtime.files import fsync_directory, journal_file_path, try_flock, unlock_file
+from phasesweep.runtime.files import journal_file_path, try_flock, unlock_file
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.shutdown import defer_shutdown_signals
 
@@ -224,8 +222,7 @@ def _read_journal(path: Path) -> tuple[bytes, list[JsonObject], int] | None:
             if final and isinstance(exc, json.JSONDecodeError):
                 break
             raise StudyStorageUnavailableError(
-                f"Journal storage {path} holds a malformed record that other records follow. "
-                f"Repair backups, if present, are beside it as `{path.name}.*.bak`."
+                f"Journal storage {path} holds a malformed record that other records follow."
             ) from exc
         end += len(line) + 1
     return data, records, end
@@ -266,61 +263,28 @@ def _journal_snapshot(
         ) from exc
 
 
-def _journal_changed_error(
-    path: Path, change: str, *, backup: Path | None = None
-) -> IncompleteJournalRecordError:
-    """Refuse a repair or append because the journal changed under it.
+def _truncate_incomplete_journal_record(lock: _JournalLock) -> int | None:
+    """Cut a journal's incomplete final record; the caller holds its lock.
 
-    :param Path path: Journal file.
-    :param str change: What happened to the journal.
-    :param Path | None backup: Where the repair saved the journal, if it had, defaults to None.
-    :return IncompleteJournalRecordError: Error routed to a retry.
-    """
-    outcome = (
-        ""
-        if backup is None
-        else f", so its incomplete final record was not truncated. The journal as it was is saved at {backup}"
-    )
-    return IncompleteJournalRecordError(
-        f"Journal storage {path} {change}{outcome}.", action=OperatorAction.RETRY
-    )
-
-
-def _truncate_incomplete_journal_record(lock: _JournalLock) -> tuple[Path, int] | None:
-    """Back up a journal, then cut its incomplete final record; the caller holds its lock.
+    The cut is one ``ftruncate`` of the locked descriptor, fsynced before any append, so a
+    kill at any point leaves either the damaged journal, which the next writer repairs again,
+    or the repaired one.
 
     :param _JournalLock lock: The held journal lock.
-    :return tuple[Path, int] | None: The backup and the number of bytes removed, or ``None``
-        when the final record had completed by the time the lock was taken.
-    :raises IncompleteJournalRecordError: The backup or truncation failed, or the journal
-        was replaced or changed size while the lock was held.
-    :raises StudyStorageUnavailableError: The journal could not be read, holds a malformed
-        record before its last, or does not replay once repaired.
+    :return int | None: The number of bytes removed, or ``None`` when the final record had
+        completed by the time the lock was taken.
+    :raises IncompleteJournalRecordError: The truncation failed.
+    :raises StudyStorageUnavailableError: The journal could not be read or holds a malformed
+        record before its last.
     """
     path = lock.path
     journal = _read_journal(path)
     if journal is None or journal[2] == len(journal[0]):
         return None
     data, _records, end = journal
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-    backup = path.with_name(f"{path.name}.{stamp}.bak")
+    handle = lock._handle
+    assert handle is not None
     try:
-        handle = lock._handle
-        assert handle is not None
-        source = os.fstat(handle.fileno())
-        # The backup carries the journal's permissions, narrowed by the umask.
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
-        with os.fdopen(os.open(backup, flags, stat.S_IMODE(source.st_mode)), "wb") as copy:
-            copy.write(data)
-            copy.flush()
-            os.fsync(copy.fileno())
-        fsync_directory(path.parent)
-        if not lock.held():
-            raise _journal_changed_error(
-                path, "was removed or replaced during repair", backup=backup
-            )
-        if os.fstat(handle.fileno()).st_size != len(data):
-            raise _journal_changed_error(path, "changed during repair", backup=backup)
         handle.truncate(end)
         os.fsync(handle.fileno())
     except OSError as exc:
@@ -328,17 +292,7 @@ def _truncate_incomplete_journal_record(lock: _JournalLock) -> tuple[Path, int] 
             f"Journal storage {path} ends with an incomplete record that could not be "
             f"repaired: {exc}"
         ) from exc
-    try:
-        repaired = _read_journal(path)
-        if repaired is None or len(repaired[0]) != end or repaired[2] != end:
-            raise ValueError("the repaired journal does not end at its last complete record")
-        JournalStorage(_JournalSnapshot(repaired[1]))
-    except Exception as exc:
-        raise StudyStorageUnavailableError(
-            f"Journal storage {path} does not replay after its incomplete final record was "
-            f"removed. The journal as it was is saved at {backup}."
-        ) from exc
-    return backup, len(data) - end
+    return len(data) - end
 
 
 #: Maximum wait for the journal lock during repair, in seconds.
@@ -380,9 +334,10 @@ class _JournalLock(BaseJournalFileLock):
                     if acquired:
                         self._handle = handle
                         if not self.held():
-                            raise _journal_changed_error(
-                                self.path,
-                                "was removed or replaced while its journal lock was being taken",
+                            raise IncompleteJournalRecordError(
+                                f"Journal storage {self.path} was removed or replaced while "
+                                "its journal lock was being taken.",
+                                action=OperatorAction.RETRY,
                             )
                 if acquired:
                     return True
@@ -430,15 +385,13 @@ class _JournalLock(BaseJournalFileLock):
 
 
 def _repair_incomplete_journal_record(storage_url: str) -> None:
-    """Back up and cut a journal's incomplete final record under the journal lock.
-
-    A replacement of the journal pathname during the repair is left in place.
+    """Cut a journal's incomplete final record, which a writer killed mid-append leaves, under the journal lock.
 
     :param str storage_url: Journal URL a caller is about to write through.
-    :raises IncompleteJournalRecordError: The record could not be repaired, the lock stayed
-        held past its wait, or the journal was replaced during the repair.
-    :raises StudyStorageUnavailableError: The journal could not be read, holds a malformed
-        record before its last, or does not replay once repaired.
+    :raises IncompleteJournalRecordError: The record could not be repaired, or the lock stayed
+        held past its wait.
+    :raises StudyStorageUnavailableError: The journal could not be read or holds a malformed
+        record before its last.
     """
     path = journal_file_path(storage_url)
     journal = _read_journal(path)
@@ -451,21 +404,14 @@ def _repair_incomplete_journal_record(storage_url: str) -> None:
     lock = _JournalLock(path, timeout=_JOURNAL_LOCK_WAIT_SECONDS)
     lock.acquire()
     try:
-        repaired = _truncate_incomplete_journal_record(lock)
-        if not lock.held():
-            raise _journal_changed_error(
-                path, "was removed or replaced during repair; the replacement was left in place"
-            )
+        dropped = _truncate_incomplete_journal_record(lock)
     finally:
         lock.release()
-    if repaired is not None:
-        backup, dropped = repaired
+    if dropped is not None:
         log.warning(
-            "Repaired journal storage %s: removed an incomplete final record of %d bytes; "
-            "the journal as it was is saved at %s.",
+            "Repaired journal storage %s: removed an incomplete final record of %d bytes.",
             path,
             dropped,
-            backup,
         )
 
 
