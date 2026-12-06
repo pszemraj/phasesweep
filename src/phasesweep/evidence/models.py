@@ -28,6 +28,7 @@ from phasesweep.config.common import (
     _normalize_http_endpoint,
     check_bounds,
 )
+from phasesweep.runtime.json import float_or_none
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
@@ -581,6 +582,39 @@ def compile_wandb_query(
         ),
         merged_keys=tuple(sorted(key for key, merge in numeric.items() if merge)),
     )
+
+
+def validate_wandb_capture(capture: object) -> None:
+    """Validate the retained W&B subset without constructing a client.
+
+    :param object capture: Accepted remote evidence.
+    :raises ValueError: Capture structure, target or numeric evidence is malformed.
+    """
+    if not isinstance(capture, Mapping) or capture.get("kind") != "wandb":
+        raise ValueError("invalid remote capture")
+    for field in ("base_url", "entity", "project", "run_id", "retrieved_at"):
+        if not isinstance(capture.get(field), str) or not capture[field]:
+            raise ValueError(f"missing remote {field}")
+    try:
+        target = _WandbSummarySource(
+            base_url=capture["base_url"], entity=capture["entity"], project=capture["project"]
+        )
+    except ValueError as exc:
+        raise ValueError("invalid remote target") from exc
+    if target.base_url != capture["base_url"]:
+        raise ValueError("remote target is not normalized")
+    values = capture.get("values")
+    present = capture.get("present_keys")
+    if (
+        not isinstance(values, Mapping)
+        or not isinstance(present, list)
+        or any(not isinstance(key, str) or not key for key in present)
+    ):
+        raise ValueError("invalid remote summary subset")
+    for key, value in values.items():
+        number = float_or_none(value)
+        if not isinstance(key, str) or not key or number is None or not math.isfinite(number):
+            raise ValueError("invalid remote numeric evidence")
 
 
 def compose_wandb_environment(

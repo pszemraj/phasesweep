@@ -60,10 +60,10 @@ from phasesweep.evidence.models import (
     EXTRACTOR_KINDS,
     JsonExtractor,
     WandbExtractor,
-    _WandbSummarySource,
     compile_wandb_query,
     is_captured_stream,
     validate_trial_path,
+    validate_wandb_capture,
 )
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION, TRAINER_INPUT_SCHEMA_VERSION
 from phasesweep.runtime.commands import TRAINER_INPUT_FILENAMES
@@ -75,7 +75,6 @@ from phasesweep.runtime.json import (
     JsonObject,
     RecordFormatError,
     finite_nonnegative,
-    float_or_none,
     versioned_object,
 )
 from phasesweep.runtime.process import (
@@ -305,31 +304,10 @@ def _validate_objective_provenance(provenance: Mapping[str, object], *, subject:
         except (ValueError, KeyError, TypeError) as exc:
             fail(f"invalid MLflow capture: {exc}")
     elif capture is not None:
-        if not isinstance(capture, Mapping) or capture.get("kind") != "wandb":
-            fail("invalid remote capture")
-        for field in ("base_url", "entity", "project", "run_id", "retrieved_at"):
-            if not isinstance(capture.get(field), str) or not capture[field]:
-                fail(f"missing remote {field}")
         try:
-            target = _WandbSummarySource(
-                base_url=capture["base_url"], entity=capture["entity"], project=capture["project"]
-            )
-        except ValueError:
-            fail("invalid remote target")
-        if target.base_url != capture["base_url"]:
-            fail("remote target is not normalized")
-        values = capture.get("values")
-        present = capture.get("present_keys")
-        if (
-            not isinstance(values, Mapping)
-            or not isinstance(present, list)
-            or any(not isinstance(key, str) or not key for key in present)
-        ):
-            fail("invalid remote summary subset")
-        for key, value in values.items():
-            number = float_or_none(value)
-            if not isinstance(key, str) or not key or number is None or not math.isfinite(number):
-                fail("invalid remote numeric evidence")
+            validate_wandb_capture(capture)
+        except ValueError as exc:
+            fail(str(exc))
     if kind == "mlflow":
         if (
             source.get("kind") != "mlflow"
