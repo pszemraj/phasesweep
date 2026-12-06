@@ -1,5 +1,6 @@
 """Derive a run from one config without editing or copying that config."""
 
+import datetime
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -72,6 +73,18 @@ def test_run_overrides_are_typed_validated_and_leave_yaml_unchanged(
     assert experiment.env == {"NOTE": "a=b"}
     assert path.read_bytes() == original
     assert not (caller / "derived").exists()
+
+
+def test_set_replaces_a_value_the_json_model_cannot_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A YAML date the config would refuse is no obstacle to an assignment that replaces it."""
+    path = write_experiment(
+        tmp_path / "sweep.yaml",
+        phases=[phase_payload(fixed_overrides={"when": datetime.date(2024, 1, 1)})],
+    )
+    experiment = _derived(path, monkeypatch, "phases.0.fixed_overrides={seed: 9}")
+    assert experiment.phases[0].fixed_overrides == {"seed": 9}
 
 
 def test_derived_run_writes_its_overrides_to_the_config_snapshot(tmp_path: Path) -> None:

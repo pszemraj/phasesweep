@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Hashable
+from collections.abc import Callable, Hashable
 from pathlib import Path
 
 import yaml
@@ -154,13 +154,18 @@ def describe_validation_error(exc: ValidationError, *, hints: bool = True) -> st
 
 
 def load_experiment_bytes(
-    data: bytes, source: str | Path = "<bytes>", *, config_dir: Path | None = None
+    data: bytes,
+    source: str | Path = "<bytes>",
+    *,
+    config_dir: Path | None = None,
+    edit: Callable[[dict[object, object]], None] | None = None,
 ) -> Experiment:
     """Parse and validate an already-read UTF-8 YAML snapshot.
 
     :param bytes data: Exact configuration bytes.
     :param str | Path source: Source label included in errors.
     :param Path | None config_dir: Absolute source directory for resolving relative workdir, storage, and execution.cwd paths; None keeps working-directory semantics.
+    :param Callable[[dict[object, object]], None] | None edit: Edits the parsed mapping in place before the one validation, so a value the edit replaces is never validated.
     :raises ValueError: The supplied config directory is relative.
     :raises ConfigError: Invalid UTF-8, malformed YAML, duplicate keys, or a non-mapping root.
     :raises pydantic.ValidationError: Experiment model or cross-phase validation fails.
@@ -173,14 +178,19 @@ def load_experiment_bytes(
     except UnicodeDecodeError as exc:
         raise ConfigError(f"{source}: config must be UTF-8 text: {exc}") from exc
     parsed = load_yaml_mapping(text, source)
+    if edit is not None:
+        edit(parsed)
     context = None if config_dir is None else {CONFIG_DIR_CONTEXT: config_dir}
     return Experiment.model_validate(parsed, context=context)
 
 
-def load_experiment(path: str | Path) -> Experiment:
+def load_experiment(
+    path: str | Path, *, edit: Callable[[dict[object, object]], None] | None = None
+) -> Experiment:
     """Read and validate experiment YAML, rejecting duplicate keys; relative paths resolve against the symlink-resolved file's directory.
 
     :param str | Path path: Experiment YAML file.
+    :param Callable[[dict[object, object]], None] | None edit: Edits the parsed mapping in place before validation.
     :raises OSError: The file cannot be read.
     :raises ConfigError: Invalid YAML, duplicate keys, or a non-mapping root.
     :raises pydantic.ValidationError: Model or cross-phase validation fails.
@@ -188,7 +198,7 @@ def load_experiment(path: str | Path) -> Experiment:
     """
     path_obj = Path(path)
     return load_experiment_bytes(
-        path_obj.read_bytes(), source=path_obj, config_dir=path_obj.resolve().parent
+        path_obj.read_bytes(), source=path_obj, config_dir=path_obj.resolve().parent, edit=edit
     )
 
 

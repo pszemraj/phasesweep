@@ -22,13 +22,7 @@ import click
 import optuna
 import yaml
 
-from phasesweep.config.common import CONFIG_DIR_CONTEXT
-from phasesweep.config.io import (
-    ConfigError,
-    describe_validation_error,
-    load_experiment,
-    load_yaml_mapping,
-)
+from phasesweep.config.io import ConfigError, describe_validation_error, load_experiment
 from phasesweep.config.models import Experiment, experiment_disclosures
 from phasesweep.config.reference import (
     ReferenceEntry,
@@ -709,10 +703,8 @@ def _command_config(path: Path, *, settings: tuple[str, ...]) -> Experiment:
     from pydantic import ValidationError
 
     created: list[CreatedKey] = []
-    try:
-        if not settings:
-            return load_experiment(path)
-        payload = json_object(load_yaml_mapping(path.read_text(encoding="utf-8"), path))
+
+    def assign(payload: dict[object, object]) -> None:
         for setting in settings:
             try:
                 new_key = apply_set(payload, setting)
@@ -720,9 +712,9 @@ def _command_config(path: Path, *, settings: tuple[str, ...]) -> Experiment:
                 raise click.BadParameter(str(exc), param_hint="--set") from exc
             if new_key is not None:
                 created.append(new_key)
-        return Experiment.model_validate(
-            payload, context={CONFIG_DIR_CONTEXT: path.resolve().parent}
-        )
+
+    try:
+        return load_experiment(path, edit=assign)
     except ConfigError:
         raise
     except ValidationError as exc:

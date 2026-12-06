@@ -1122,7 +1122,7 @@ def stub_run_command(
     experiment = make_experiment() if config is None else config
     log = _run_log_path(experiment)
     monkeypatch.setattr("phasesweep.cli.install_signal_handlers", lambda: None)
-    monkeypatch.setattr("phasesweep.cli.load_experiment", lambda _path: experiment)
+    monkeypatch.setattr("phasesweep.cli.load_experiment", lambda _path, **_: experiment)
 
     def fail(*_args: object, **_kwargs: object) -> None:
         if writes_log:

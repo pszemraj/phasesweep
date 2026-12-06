@@ -100,7 +100,7 @@ _STARTER_DRY_RUN_AT_80 = [
 def _refuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> int:
     """Run ``phasesweep run`` against a config load that refuses with the long diagnosis and step."""
 
-    def refuse(_path: Path) -> Experiment:
+    def refuse(_path: Path, **_: object) -> Experiment:
         raise PhaseTrialsFailedError(_DIAGNOSIS, remediation=_STEP)
 
     monkeypatch.setattr("phasesweep.cli.load_experiment", refuse)
@@ -131,7 +131,7 @@ def test_a_fix_steps_command_stays_whole_and_flush_left_on_a_terminal(
         "--set mlflow.timeout_seconds=30 --generation 0123abcd"
     )
 
-    def refuse(_path: Path) -> Experiment:
+    def refuse(_path: Path, **_: object) -> Experiment:
         raise PhaseTrialsFailedError(
             "MLflow delivery remains pending.",
             remediation=f"Once the server answers, run this command again:\n{command}",
