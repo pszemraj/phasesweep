@@ -15,6 +15,8 @@ import optuna
 
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
+    drawn_cells,
+    draws_whole_groups,
     grid_cardinality,
     phase_draws,
     retry_target_ceiling,
@@ -39,6 +41,7 @@ from phasesweep.engine.optuna import (
     _counted_outcome,
     _draw_positions,
     _measured_draw_positions,
+    _retried_attempts,
     _trial_count_state,
     _trial_run_state,
 )
@@ -233,10 +236,12 @@ def _standing_abort(
     :return tuple[JsonObject | None, bool]: The abort, or ``None`` when none stands, and whether
         new work may follow it.
     """
-    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
+    trials = study.get_trials(deepcopy=False)
+    finished = len(_finished_trials(trials))
+    target = _trial_target(phase, trials)
     abort = policy_state.abort
     if abort is None:
-        if finished >= phase.n_trials or (
+        if finished >= target or (
             policy_state.consecutive_failures < phase.max_consecutive_failures
         ):
             return None, True
@@ -250,7 +255,7 @@ def _standing_abort(
         return abort, False
     streak = _tripped_streak(abort)
     raised_limit = (
-        streak is not None and phase.max_consecutive_failures > streak and finished < phase.n_trials
+        streak is not None and phase.max_consecutive_failures > streak and finished < target
     )
     return abort, _target_raised(phase, abort) or raised_limit
 
@@ -603,7 +608,9 @@ def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
     if refusal is not None:
         raise TrialTargetRefusedError(refusal[0], remediation=refusal[1])
     # A RUNNING attempt takes one slot whether it recovers as finished or owes a rerun.
-    undrawn = 0 if phase.allow_partial_grid else _undrawn_grid_cells(phase, trials)
+    # Seeded random repeats draw the groups n_trials has room for, so only a grid can come short.
+    grid = phase.sampler.type == "grid" and not phase.allow_partial_grid
+    undrawn = _undrawn_cells(phase, trials) if grid else 0
     if not undrawn:
         return
     running = sum(trial.state == optuna.trial.TrialState.RUNNING for trial in trials)
@@ -721,16 +728,40 @@ def _record_allocation_context(
     )
 
 
-def _undrawn_grid_cells(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Count the cells a grid study has not allocated a draw position to yet.
+def _undrawn_cells(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
+    """Count the draws a grid or seeded random repeats target owes that hold no position yet.
 
-    :param Phase phase: Current phase, whose grid may have grown.
+    :param Phase phase: Current phase, whose grid or target may have grown.
     :param Sequence[optuna.trial.FrozenTrial] trials: Existing attempts, including reruns.
-    :return int: Unallocated cells of a grid, or zero for any other phase.
+    :return int: Unallocated draws, or zero for any other phase.
     """
-    if phase.sampler.type != "grid" or not phase_draws(phase):
+    cells = drawn_cells(phase, retried=_retried_attempts(trials)) if phase_draws(phase) else None
+    if cells is None:
         return 0
-    return max(0, grid_cardinality(phase) - len(set(_draw_positions(trials).values())))
+    return max(0, cells - len(set(_draw_positions(trials).values())))
+
+
+def _trial_target(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
+    """Return the finished trials that meet the phase's target: the one completion rule.
+
+    Seeded random with ``repeats`` draws whole groups only, so the remainder of ``n_trials``
+    counts while a failed member of a drawn group owes a retry and lapses once none does.
+    Every other target is ``n_trials``, which validation keeps within what its draws can use.
+
+    :param Phase phase: Phase whose ``n_trials`` is judged.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of its study.
+    :return int: Finished trials at which the phase is complete.
+    """
+    if not draws_whole_groups(phase):
+        return phase.n_trials
+    ceiling = retry_target_ceiling(
+        phase,
+        finished=len(_finished_trials(trials)),
+        measured=len(_measured_draw_positions(trials)),
+        retried=_retried_attempts(trials),
+    )
+    assert ceiling is not None  # seeded random with repeats draws whole groups
+    return min(phase.n_trials, ceiling)
 
 
 def _scheduled_reruns(
@@ -766,12 +797,14 @@ def _scheduled_reruns(
         if not sources and last_failed and finished < phase.n_trials:
             sources.append(trials[-1])
         return sources
-    undrawn = _undrawn_grid_cells(phase, trials)
+    undrawn = _undrawn_cells(phase, trials)
     if phase.sampler.type == "grid":
         retries = phase.n_trials > grid_cardinality(phase)
+        if undrawn and not after_undrawn:
+            return sources
     else:
-        retries = phase.sampler.type == "random" and phase.repeats is not None
-    if not retries or (undrawn and not after_undrawn):
+        retries = draws_whole_groups(phase)
+    if not retries:
         return sources
     waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
     slots = max(0, phase.n_trials - finished - len(sources) - waiting - undrawn)
@@ -889,7 +922,10 @@ def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
     name, target = phase.name, phase.n_trials
     finished = len(_finished_trials(trials))
     ceiling = retry_target_ceiling(
-        phase, finished=finished, measured=len(_measured_draw_positions(trials))
+        phase,
+        finished=finished,
+        measured=len(_measured_draw_positions(trials)),
+        retried=_retried_attempts(trials),
     )
     if ceiling is None:
         return f"raise phases[{name}].n_trials above {target} and rerun."
@@ -899,10 +935,14 @@ def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
     if not phase_draws(phase):
         return f"{raise_to} retry its failed attempt."
     failed = len(_failed_draws(trials))
-    remaining = ceiling - finished - failed
+    # Seeded random repeats retry fewer than count members per raise, or the raise draws a group.
+    retries = min(failed, ceiling - finished - _undrawn_cells(phase, trials))
+    remaining = ceiling - finished - retries
+    unit = "member" if draws_whole_groups(phase) else "cell"
     actions = []
-    if failed:
-        actions.append(f"retry its {plural(failed, 'failed cell')}")
+    if retries:
+        of = f"{retries} of its {failed}" if retries < failed else f"its {failed}"
+        actions.append(f"retry {of} failed {unit}{'s' if failed != 1 else ''}")
     if remaining:
         actions.append(f"run its {plural(remaining, 'remaining cell')}")
     return f"{raise_to} {' and '.join(actions)}."
@@ -967,14 +1007,18 @@ def _recovery_advice(
         return f"{lead}First confirm the cleanup: {RERUN_CLEANUP_RECOVERY}. {then}"
     finished = len(_finished_trials(trials))
     ceiling = retry_target_ceiling(
-        phase, finished=finished, measured=len(_measured_draw_positions(trials))
+        phase,
+        finished=finished,
+        measured=len(_measured_draw_positions(trials)),
+        retried=_retried_attempts(trials),
     )
     streak = _tripped_streak(abort)
     step = _raised_target_step(phase, trials)
-    if step is None and streak is not None and finished < target:
+    left = _trial_target(phase, trials) - finished
+    if step is None and streak is not None and left > 0:
         step = (
             f"raise phases[{name}].max_consecutive_failures above {streak} and rerun to run the "
-            f"{plural(target - finished, 'trial')} still left."
+            f"{plural(left, 'trial')} still left."
         )
     if step is not None:
         return f"{lead}Otherwise, {step}" if infeasible else _failure_advice(trials, name, step)
@@ -1426,9 +1470,11 @@ def _reached_study_refusals(
             plan = _validate_recorded_adoption_target(experiment, phase, study, item.siblings)
             judged = study if plan is None else plan.failed
             partial = _load_accepted_partial_decision(judged)
-            finished = len(_finished_trials(judged.get_trials(deepcopy=False)))
+            judged_trials = judged.get_trials(deepcopy=False)
+            finished = len(_finished_trials(judged_trials))
             needs_new_trials = (
-                phase.n_trials > finished and not _at_accepted_partial_target(partial, phase)
+                _trial_target(phase, judged_trials) > finished
+                and not _at_accepted_partial_target(partial, phase)
                 if plan is None
                 else min(plan.launches) > 0
             )

@@ -16,6 +16,7 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import TrialTargetRefusedError
+from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
 from phasesweep.engine.selection import (
     NoFeasibleTrialError,
 )
@@ -130,32 +131,53 @@ def test_grid_seed_audit_retries_only_its_failed_repeat(tmp_path: Path) -> None:
     assert len(calls.read_text().splitlines()) == 3
 
 
+def _seeded_random(tmp_path: Path, trainer: Path, target: int) -> Experiment:
+    """Build a persistent seeded random phase with three repeat values."""
+    phase = Phase(
+        name="p",
+        n_trials=target,
+        sampler=Sampler(type="random", seed=0),
+        search_space={"x": IntParam(type="int", low=1, high=9)},
+        repeats=Repeats(key="seed", values=[1, 2, 3]),
+    )
+    return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+
+
 @pytest.mark.integration
 def test_seeded_random_retries_a_failed_repeat_member_in_its_group(tmp_path: Path) -> None:
-    """A raised seeded random target reruns a failed member in its slot before any new draw, so its group ranks."""
+    """A seeded random target one above its whole group retries the failed member in its slot and draws nothing new."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=1)
+    with pytest.raises(NoFeasibleTrialError) as refused:
+        run_experiment(_seeded_random(tmp_path, trainer, 3))
+    assert "raise phases[p].n_trials from 3 to 4 and rerun to retry its 1 failed member." in str(
+        refused.value.remediation
+    )
 
-    def attempt(target: int) -> Experiment:
-        phase = Phase(
-            name="p",
-            n_trials=target,
-            sampler=Sampler(type="random", seed=0),
-            search_space={"x": IntParam(type="int", low=1, high=9)},
-            repeats=Repeats(key="seed", values=[1, 2, 3]),
-        )
-        return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
-
-    with pytest.raises(NoFeasibleTrialError):
-        run_experiment(attempt(3))
-    raised = attempt(6)
+    raised = _seeded_random(tmp_path, trainer, 4)
     winner = run_experiment(raised)["p"]
 
     trials = phase_trials(raised)
+    assert len(trials) == 4
     assert trials[3].user_attrs[RERUN_OF_ATTR] == 0
     assert trials[3].params == trials[0].params
     assert winner.repeats is not None
     assert sorted(member["trial_number"] for member in winner.repeats["members"]) == [1, 2, 3]
-    assert len(calls.read_text().splitlines()) == 6
+    assert len(calls.read_text().splitlines()) == 4
+
+
+@pytest.mark.integration
+def test_seeded_random_target_above_whole_groups_completes_without_failures(
+    tmp_path: Path,
+) -> None:
+    """A seeded random target's remainder past whole groups lapses when no member failed: the phase publishes at the group."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=0)
+    experiment = _seeded_random(tmp_path, trainer, 4)
+    winner = run_experiment(experiment)["p"]
+
+    assert len(phase_trials(experiment)) == 3
+    assert len(calls.read_text().splitlines()) == 3
+    assert winner.repeats is not None
+    assert len(list(_experiment_dir(experiment).rglob(GENERATION_SUMMARY_FILENAME))) == 1
 
 
 def _assert_advises_limit(message: str, above: int, left: int) -> None:

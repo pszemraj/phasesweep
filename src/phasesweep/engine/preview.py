@@ -18,6 +18,7 @@ from phasesweep.config.composition import (
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     _placeholder_values_for,
+    draws_whole_groups,
     retry_target_ceiling,
     trial_target_refusal,
 )
@@ -75,6 +76,7 @@ from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
     _pending_rerun_count,
     _reached_study_refusals,
+    _trial_target,
     _validate_study_direction,
     _validate_study_schema,
 )
@@ -232,7 +234,7 @@ def _addressed_study(
     if study is None or phase.inherits:
         plan = plan_adoption(experiment, phase, inherited, study, siblings, study_name=name)
     if plan is not None:
-        remaining = max(0, phase.n_trials - len(_finished_trials(trials)))
+        remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
         if plan.adoption.total or plan.partial or plan.launches != (remaining, remaining):
             return name, study, plan
     if not trials:
@@ -258,7 +260,8 @@ def validate_trial_targets(experiment: Experiment) -> None:
     phases = [
         phase
         for phase in experiment.phases
-        if (fresh := retry_target_ceiling(phase, finished=0, measured=0)) is not None
+        if not draws_whole_groups(phase)
+        and (fresh := retry_target_ceiling(phase, finished=0, measured=0, retried=0)) is not None
         and phase.n_trials > fresh
     ]
     if not phases:
@@ -366,7 +369,7 @@ def _preview_phase(
     trials = () if study is None else study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     reruns = 0
-    remaining = max(0, phase.n_trials - finished)
+    remaining = max(0, _trial_target(phase, trials) - finished)
     resume: _PhaseResume | None = None
     phase_fingerprint = _phase_fingerprint(experiment, phase, inherited_winners)
     if study is not None and trials:
@@ -480,12 +483,14 @@ def _refusal_over_both_verdicts(
             phase,
             finished=len(_finished_trials(trials := projected.get_trials(deepcopy=False))),
             measured=len(_measured_draw_positions(trials)),
+            retried=0,
         )
         for projected in (plan.complete, plan.failed)
     ]
     measured, failed = ceilings
     if (
         not isinstance(refusal, TrialTargetRefusedError)
+        or draws_whole_groups(phase)
         or measured is None
         or failed is None
         or measured == failed
@@ -543,9 +548,9 @@ def _preview_adoption(
                     verify_evidence=False,
                 )
                 trials = projected.get_trials(deepcopy=False)
-                if isinstance(verdict, _PhaseResume) and len(_finished_trials(trials)) >= (
-                    phase.n_trials
-                ):
+                if isinstance(verdict, _PhaseResume) and len(
+                    _finished_trials(trials)
+                ) >= _trial_target(phase, trials):
                     _replay_met_target(
                         experiment,
                         phase,
@@ -576,7 +581,7 @@ def _preview_adoption(
                 low, high_or_unknown = 0, plan.launches[1]
             elif not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
                 low = plan.launches[0]
-                retries = retry_target_ceiling(phase, finished=0, measured=0) is not None
+                retries = retry_target_ceiling(phase, finished=0, measured=0, retried=0) is not None
                 high_or_unknown = None if retries else low
         for outcome, judged in zip(("measures", "fails"), verdicts, strict=True):
             if isinstance(judged, ReplayWithoutFeasibleTrialError) and len(refusals) == 1:
@@ -626,7 +631,7 @@ def _preview_adoption(
                 experiment,
                 phase,
                 finished=finished,
-                remaining=max(0, phase.n_trials - finished),
+                remaining=max(0, _trial_target(phase, study.get_trials(deepcopy=False)) - finished),
                 reruns=reruns,
                 study=study_name,
             )
@@ -715,7 +720,7 @@ def replay_study_names(
             )
             if isinstance(resumed, Winner):
                 winners[phase.name] = resumed
-            elif len(_finished_trials(trials)) >= phase.n_trials:
+            elif len(_finished_trials(trials)) >= _trial_target(phase, trials):
                 winners[phase.name] = _replay_met_target(
                     experiment, phase, inherited_winners, study, resumed, verify_evidence=False
                 )

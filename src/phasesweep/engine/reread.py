@@ -97,7 +97,8 @@ from phasesweep.engine.study_policy import (
     _scheduled_reruns,
     _standing_abort,
     _trial_environment,
-    _undrawn_grid_cells,
+    _trial_target,
+    _undrawn_cells,
 )
 from phasesweep.engine.trial import TrialResult, record_trial_result
 from phasesweep.engine.trial_dirs import (
@@ -485,11 +486,9 @@ def next_slot(study: optuna.Study, phase: Phase, launching: Collection[int] = ()
         result holds it.
     """
     trials = study.get_trials(deepcopy=False)
-    if len(_finished_trials(trials)) + len(
-        launching
-    ) >= phase.n_trials or _at_accepted_partial_target(
-        _load_accepted_partial_decision(study), phase
-    ):
+    if len(_finished_trials(trials)) + len(launching) >= _trial_target(
+        phase, trials
+    ) or _at_accepted_partial_target(_load_accepted_partial_decision(study), phase):
         return None
     by_number = {trial.number: trial for trial in trials}
     for trial in trials:
@@ -1159,7 +1158,7 @@ def _partial_replay(
     current = _load_accepted_partial_decision(study)
     if (
         (current is not None and current.trial_target >= phase.n_trials)
-        or finished >= phase.n_trials
+        or finished >= _trial_target(phase, trials)
         or _load_phase_policy_state(study, experiment).abort is not None
     ):
         return None
@@ -1420,8 +1419,8 @@ def launch_batch(
     :return int: Maximum launches before checking kept attempts again.
     """
     trials = study.get_trials(deepcopy=False)
-    remaining = max(0, phase.n_trials - len(_finished_trials(trials)))
-    if undrawn := _undrawn_grid_cells(phase, trials):
+    remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
+    if undrawn := _undrawn_cells(phase, trials):
         waiting = sum(trial.state == optuna.trial.TrialState.WAITING for trial in trials)
         remaining = min(remaining, waiting + undrawn)
     pool, draws = kept_attempts(experiment, phase, study, others)
@@ -1567,7 +1566,8 @@ def plan_adoption(
         # Every slot is adopted or launched, so the launches are the finished trials the target
         # still needs after the adopted ones, unless a stop comes first.
         launches = 0
-        unfilled = phase.n_trials - len(_finished_trials(mirror.get_trials(deepcopy=False)))
+        mirrored = mirror.get_trials(deepcopy=False)
+        unfilled = _trial_target(phase, mirrored) - len(_finished_trials(mirrored))
         stopped = False
         for step in walk(
             experiment,

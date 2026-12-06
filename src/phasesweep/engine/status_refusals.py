@@ -35,6 +35,7 @@ from phasesweep.engine.study_policy import (
     _at_accepted_partial_target,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
+    _trial_target,
     _validate_recorded_adoption_target,
 )
 from phasesweep.errors import (
@@ -242,7 +243,7 @@ def unpublished_winner_step(
         if study is None:
             continue
         trials = study.get_trials(deepcopy=False)
-        if len(_finished_trials(trials)) < phase.n_trials:
+        if len(_finished_trials(trials)) < _trial_target(phase, trials):
             continue
         axis = repeat_axis(phase.repeats, phase.sampler.type)
         eligible = (

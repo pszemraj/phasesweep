@@ -344,19 +344,56 @@ def search_space_warnings(phase: Phase) -> list[str]:
     return warnings
 
 
-def retry_target_ceiling(phase: Phase, *, finished: int, measured: int) -> int | None:
-    """Return the largest ``n_trials`` a fixed configuration (one retry until COMPLETE) or grid (one per cell) may be raised to.
+def draws_whole_groups(phase: Phase) -> bool:
+    """Return whether a phase draws whole repeat groups: seeded random with ``repeats``.
+
+    :param Phase phase: Phase to inspect.
+    :return bool: ``True`` when ``n_trials`` beyond whole groups only retries failed members.
+    """
+    return phase.sampler.type == "random" and phase.repeats is not None
+
+
+def drawn_cells(phase: Phase, *, retried: int) -> int | None:
+    """Return the draws a phase's target makes before the rest of it only retries failed draws.
+
+    A grid draws its cells. Seeded random with ``repeats`` draws the whole repeat groups that
+    ``n_trials`` buys beyond the retries its study already spent, or the one group of an empty
+    ``search_space``, so a remainder never starts a partial group.
+
+    :param Phase phase: Phase whose target is split into draws and retries.
+    :param int retried: Finished attempts beyond the first at their draw position.
+    :return int | None: The draws, or ``None`` when every slot of the target draws.
+    """
+    if phase.sampler.type == "grid":
+        return grid_cardinality(phase)
+    if phase.repeats is None or not draws_whole_groups(phase):
+        return None
+    count = len(phase.repeats.values)
+    if not phase.search_space:
+        return count
+    return (phase.n_trials - retried) // count * count
+
+
+def retry_target_ceiling(phase: Phase, *, finished: int, measured: int, retried: int) -> int | None:
+    """Return the most finished trials a fixed configuration (one retry until COMPLETE), grid or seeded random repeats phase (one per unmeasured draw) can use.
+
+    Seeded random repeats also stop below the next whole group of their configured target, since
+    a target that reaches it draws that group instead of retrying.
 
     :param Phase phase: Phase whose ceiling is computed.
     :param int finished: Finished attempts its study holds, interrupted ones left out.
     :param int measured: Draws that have a COMPLETE attempt, feasible or not.
+    :param int retried: Finished attempts beyond the first at their draw position.
     :return int | None: The ceiling, or ``None`` when the phase is unrestricted.
     """
     if not phase_draws(phase):
         return finished if measured >= 1 else finished + 1
-    if phase.sampler.type != "grid":
+    cells = drawn_cells(phase, retried=retried)
+    if cells is None:
         return None
-    return finished + grid_cardinality(phase) - measured
+    if phase.repeats is not None and draws_whole_groups(phase) and phase.search_space:
+        return min(finished + cells - measured, retried + cells + len(phase.repeats.values) - 1)
+    return finished + cells - measured
 
 
 def grid_cardinality(phase: Phase) -> int:
@@ -389,6 +426,9 @@ def trial_target_refusal(
 ) -> tuple[str, str] | None:
     """Refuse a fixed-configuration or grid target above :func:`retry_target_ceiling`.
 
+    Seeded random with ``repeats`` is never refused: a target's remainder beyond whole groups
+    only retries failed members, and it lapses when none owes a retry.
+
     :param Phase phase: Phase whose ``n_trials`` is checked.
     :param int finished: Finished attempts its study already holds, interrupted ones left out.
     :param int measured: Draws that have a COMPLETE attempt, feasible or not.
@@ -396,7 +436,10 @@ def trial_target_refusal(
         to it is the only target the remedy can name.
     :return tuple[str, str] | None: Diagnosis and remedy, or ``None`` when the target is allowed.
     """
-    ceiling = retry_target_ceiling(phase, finished=finished, measured=measured)
+    if draws_whole_groups(phase):
+        return None
+    # Only seeded random repeats draw fewer cells after retries, so the retries spent are moot.
+    ceiling = retry_target_ceiling(phase, finished=finished, measured=measured, retried=0)
     name, target = phase.name, phase.n_trials
     if ceiling is None or target <= ceiling:
         return None
@@ -470,20 +513,21 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
                 f"phases[{name}].allow_partial_grid and repeats cannot be combined; for a "
                 "subset of configurations use sampler.type random with a seed."
             )
+        if sampler.type == "random" and phase.n_trials < count:
+            raise ValueError(
+                f"phases[{name}].n_trials={phase.n_trials} must be at least the {count} "
+                "repeats.values, because seeded random runs each configuration once per value."
+            )
         if (
-            not phase.search_space
+            sampler.type == "grid"
+            and not phase.search_space
             and phase.n_trials != count
-            and not (persistent and sampler.type == "grid" and phase.n_trials > count)
+            and not (persistent and phase.n_trials > count)
         ):
             raise ValueError(
                 f"phases[{name}].n_trials={phase.n_trials} must equal the {count} "
                 "repeats.values, because an empty search_space runs one configuration once "
                 "per repeat value."
-            )
-        if sampler.type == "random" and phase.n_trials % count:
-            raise ValueError(
-                f"phases[{name}].n_trials={phase.n_trials} must be a multiple of the {count} "
-                "repeats.values, because seeded random runs each configuration once per value."
             )
     if sampler.type == "cmaes":
         categorical = [k for k, p in phase.search_space.items() if isinstance(p, CategoricalParam)]

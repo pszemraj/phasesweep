@@ -67,7 +67,7 @@ metric: object (required)
 # A key parents export with different origins must be fixed in fixed_overrides or be repeats.key. A key an inherited phase sampled cannot be searched again.
 # With sampler.type grid, n_trials is at least the grid size, the search_space combinations times the repeat values, unless allow_partial_grid is true.
 # On storage null a grid's n_trials is at most the grid size, and a fixed configuration (empty search_space, no repeats) needs n_trials 1.
-# With repeats under seeded random, n_trials is a multiple of the number of repeat values, and exactly that number when search_space is empty.
+# With repeats under seeded random, n_trials is at least the number of repeat values. Its whole multiples of that number draw new groups; the remainder only retries failed members and lapses when none failed.
 # On persistent storage, validate, the dry run and launch refuse an n_trials above the grid size plus the study's failed attempts. A fixed configuration is a one-cell grid.
 # Run-control keys, outside the fingerprint: n_trials, comment, cost_key, n_jobs, gpu_ids, gpu_devices, max_consecutive_failures, timeout_seconds_per_phase, timeout_seconds_per_trial, allow_*.
 # See: https://github.com/pszemraj/phasesweep/blob/main/docs/config.md#phase-composition

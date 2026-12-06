@@ -204,6 +204,17 @@ def _measured_draw_positions(trials: Sequence[optuna.trial.FrozenTrial]) -> set[
     }
 
 
+def _retried_attempts(trials: Sequence[optuna.trial.FrozenTrial]) -> int:
+    """Count the finished attempts beyond the first at their draw position: retries spent.
+
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
+    :return int: Finished attempts that retried a draw an earlier finished attempt holds.
+    """
+    positions = _draw_positions(trials)
+    finished = _finished_trials(trials)
+    return len(finished) - len({positions[trial.number] for trial in finished})
+
+
 def published_history_issue(
     studies: Sequence[optuna.Study], expected: _TrialRef | None
 ) -> str | None:

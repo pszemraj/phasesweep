@@ -588,10 +588,10 @@ def _repeats_phase(name: str = "p", **fields: JsonValue) -> Phase:
             id="grid-over",
         ),
         pytest.param(
-            {"n_trials": 7},
-            r"phases\[p\]\.n_trials=7 must be a multiple of the 3 repeats.values, because "
+            {"n_trials": 2},
+            r"phases\[p\]\.n_trials=2 must be at least the 3 repeats.values, because "
             r"seeded random runs each configuration once per value\.",
-            id="random-multiple",
+            id="random-short",
         ),
         pytest.param(
             {"sampler": {"type": "grid"}, "search_space": {}, "n_trials": 6},
@@ -609,7 +609,7 @@ def _repeats_phase(name: str = "p", **fields: JsonValue) -> Phase:
 def test_repeats_trial_count_covers_every_repeat(fields: JsonObject, match: str) -> None:
     with pytest.raises(ValidationError, match=match):
         make_experiment(phases=[_repeats_phase(**fields)])
-    assert make_experiment(phases=[_repeats_phase(n_trials=12)]).phases[0].n_trials == 12
+    assert make_experiment(phases=[_repeats_phase(n_trials=7)]).phases[0].n_trials == 7
 
 
 def test_repeats_key_overrides_inherited_value_and_is_never_exported() -> None:

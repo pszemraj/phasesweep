@@ -121,6 +121,7 @@ from phasesweep.engine.study_policy import (
     _settled_trial_count,
     _standing_abort,
     _streak_trials_all_infeasible,
+    _trial_target,
     _validate_study_direction,
     _validate_study_schema,
     _validate_trial_target,
@@ -1058,7 +1059,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
     trials_after = study.get_trials(deepcopy=False)
     finished_after = len(_finished_trials(trials_after))
     measured_after = _measured_trial_count(trials_after)
-    incomplete = finished_after < phase.n_trials
+    incomplete = finished_after < _trial_target(phase, trials_after)
     if incomplete and run.optimize_deadline is not None:
         run.deadline_exhausted |= time.monotonic() >= run.optimize_deadline
     timed_out_incomplete = run.deadline_exhausted and incomplete
@@ -1233,7 +1234,7 @@ def _run_phase(
 
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
-    remaining = max(0, phase.n_trials - finished)
+    remaining = max(0, _trial_target(phase, trials) - finished)
     reruns = _pending_rerun_count(study, phase)
     report.info(
         phase_start(
@@ -1331,8 +1332,10 @@ def _run_phase(
                         callbacks=[functools.partial(_after_trial, run)],
                         catch=(TrialExecutionError,),
                     )
-                    finished_after = len(_finished_trials(study.get_trials(deepcopy=False)))
-                    remaining = phase.n_trials - finished_after
+                    trials_after = study.get_trials(deepcopy=False)
+                    remaining = _trial_target(phase, trials_after) - len(
+                        _finished_trials(trials_after)
+                    )
                     if (
                         remaining <= 0
                         or _settled_trial_count(study) == settled_before
@@ -1359,14 +1362,13 @@ def _run_phase(
                             _validate_selection_evidence(experiment, {phase.name: study})
                             state = _load_phase_policy_state(study, experiment)
                             run.resume_from(state)
-                            run.finished_trials = len(
-                                _finished_trials(study.get_trials(deepcopy=False))
-                            )
+                            adopted_trials = study.get_trials(deepcopy=False)
+                            run.finished_trials = len(_finished_trials(adopted_trials))
                             if state.abort is not None:
                                 run.abort_recorded = True
                                 run.stop_launches()
                                 break
-                            remaining = phase.n_trials - run.finished_trials
+                            remaining = _trial_target(phase, adopted_trials) - run.finished_trials
                             if remaining <= 0:
                                 break
                         if optimize_deadline is not None:
