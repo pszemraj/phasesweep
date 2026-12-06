@@ -8,7 +8,7 @@ the ledger rather than from the current config's schedule, which an edit after t
 change: an interrupted draw no finished row measured
 (:func:`phasesweep.engine.study_policy._scheduled_reruns`), a failure no rerun replaced
 (:func:`phasesweep.engine.state._unreplaced_attempts`), the directory a launch continues (:func:`phasesweep.engine.trial_dirs._expected_trial_dir_name`), and
-the trial selection picks (:func:`phasesweep.engine.selection.select_winner`).
+the trial selection picks (:func:`phasesweep.engine.selection.rank_study`).
 
 A confirmed prune holds the experiment lock, copies the files a reading reads into the scoring
 attempt's retained evidence, then renames the directory into ``<phase>/.pruning/`` and removes it.
@@ -52,8 +52,7 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.publication_validation import _read_pointer_target, _validate_generation
-from phasesweep.engine.repeats import evidence_members, study_repeat_axis
-from phasesweep.engine.selection import NoFeasibleTrialError, _rank_groups, select_winner
+from phasesweep.engine.selection import rank_study
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     _recorded_trial_dir,
@@ -320,8 +319,8 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
     """
     found = _PhaseRows(producing_attempts(studies))
     for study in studies:
-        axis = study_repeat_axis(study, phase)
-        trials = study.get_trials(deepcopy=False)
+        ranking = rank_study(study, experiment, phase)
+        trials = ranking.trials
         numbered = {trial.number: trial for trial in trials}
         names: dict[int, str] = {}
         for trial in trials:
@@ -333,19 +332,11 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
             if recorded is not None:
                 names[trial.number] = recorded.name
                 found.rows.setdefault(recorded.name, []).append(trial)
-        try:
-            selected = select_winner(
-                study, experiment, phase_name=phase.name, emit_advisories=False
-            )
-        except NoFeasibleTrialError:
-            selected = None
-        if selected is not None:
-            label = "current winner" if axis is None else "member of the winning repeat group"
-            for member in evidence_members(selected):
-                found.keep(member.trial_dir, label)
-        if axis is not None:
-            for number in _rank_groups(trials, experiment, axis).incomplete_group:
-                found.keep(names.get(number), "member of an incomplete repeat group")
+        label = "current winner" if ranking.groups is None else "member of the winning repeat group"
+        for member, _ in ranking.members:
+            found.keep(names.get(member.number), label)
+        for number in () if ranking.groups is None else ranking.groups.incomplete_group:
+            found.keep(names.get(number), "member of an incomplete repeat group")
         unmeasured = {trial.number for trial in _scheduled_reruns(trials, None)}
         unreplaced = {trial.number for trial in _unreplaced_attempts(trials, interrupted=False)}
         for trial in trials:

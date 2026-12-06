@@ -208,7 +208,55 @@ class _GroupRanking:
     members: dict[int, list[tuple[optuna.trial.FrozenTrial, float]]]
     standing: dict[int, list[optuna.trial.FrozenTrial]]
     incomplete_group: list[int]
-    incomplete_groups: int
+
+
+@dataclass(frozen=True)
+class StudyRanking:
+    """One phase study ranked as recorded: the winning trial or group, and what it left out."""
+
+    trials: list[optuna.trial.FrozenTrial]
+    #: The study's repeat groups, complete and not, or ``None`` when it has no repeat axis.
+    groups: _GroupRanking | None
+    #: Every trial, or complete-group member, that ranks, with the value it ranks by.
+    scored: list[tuple[optuna.trial.FrozenTrial, float]]
+    #: The winning trial, or the winning group's members ascending; empty when nothing ranks.
+    members: list[tuple[optuna.trial.FrozenTrial, float]]
+    #: The winning group, when the phase has repeats and one ranks.
+    group: RankedGroup | None
+
+
+def rank_study(study: optuna.Study, experiment: Experiment, phase: Phase | None) -> StudyRanking:
+    """Rank a study's feasible COMPLETE trials, or its complete repeat groups, and pick the best.
+
+    An exact tie in the signed value goes to the lowest draw position. A study with a
+    recorded identity ranks its own repeat groups, so a sibling's new config cannot regroup it.
+
+    :param optuna.Study study: Study of the phase being ranked.
+    :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
+    :param Phase | None phase: Phase supplying the repeat axis of a study without a record, or
+        ``None`` to rank single trials.
+    :return StudyRanking: The ranking, whose ``members`` is empty when nothing ranks.
+    """
+    trials = study.get_trials(deepcopy=False)
+    axis = None if phase is None else study_repeat_axis(study, phase)
+    groups = None if axis is None else _rank_groups(trials, experiment, axis)
+    scored = (
+        [(t, value) for t in trials if (value := _ranked_value(t, experiment)) is not None]
+        if groups is None
+        else [pair for group in groups.groups for pair in groups.members[group.representative]]
+    )
+    if not scored:
+        return StudyRanking(trials, groups, scored, [], None)
+    positions = _draw_positions(trials)
+    sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
+    if groups is None:
+        best = min(scored, key=lambda pair: (sign * pair[1], positions[pair[0].number]))
+        return StudyRanking(trials, groups, scored, [best], None)
+    winning = min(
+        groups.groups,
+        key=lambda group: (sign * group.aggregate, min(positions[n] for n in group.numbers)),
+    )
+    return StudyRanking(trials, groups, scored, groups.members[winning.representative], winning)
 
 
 def select_winner(
@@ -219,10 +267,7 @@ def select_winner(
     emit_advisories: bool = True,
     verify_evidence: bool = False,
 ) -> Winner:
-    """Select the best feasible COMPLETE trial, or complete repeat group, and assess its confounds.
-
-    An exact tie in the signed value goes to the lowest draw position. A study with a
-    recorded identity ranks its own repeat groups, so a sibling's new config cannot regroup it.
+    """Materialize the winner :func:`rank_study` picks, with its evidence and confounds.
 
     :param optuna.Study study: Study of the phase whose winner is selected.
     :param Experiment experiment: Parsed experiment supplying goal, bounds and constraints.
@@ -236,21 +281,15 @@ def select_winner(
     :return Winner: The winning trial or group before composing inherited overrides.
     """
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
-    repeats = None if phase is None else study_repeat_axis(study, phase)
-    trials = study.get_trials(deepcopy=False)
-    ranking = None if repeats is None else _rank_groups(trials, experiment, repeats)
-    scored = (
-        [(t, value) for t in trials if (value := _ranked_value(t, experiment)) is not None]
-        if ranking is None
-        else [pair for group in ranking.groups for pair in ranking.members[group.representative]]
-    )
-    if not scored:
+    ranking = rank_study(study, experiment, phase)
+    trials, ranked, winning = ranking.trials, ranking.groups, ranking.group
+    if not ranking.members:
         message = "No completed trials in phase."
-        if ranking is not None:
-            size, incomplete = len(ranking.axis.values), ranking.incomplete_groups
+        if ranked is not None:
+            size, incomplete = len(ranked.axis.values), len(ranked.standing) - len(ranked.groups)
             message = (
                 f"No complete repeat group: a configuration ranks only when all {size} trials "
-                f"(one per repeats.values of {ranking.axis.key!r}) are COMPLETE, feasible and "
+                f"(one per repeats.values of {ranked.axis.key!r}) are COMPLETE, feasible and "
                 f"within bounds; {plural(incomplete, 'group')} "
                 f"{'was' if incomplete == 1 else 'were'} incomplete."
             )
@@ -260,21 +299,12 @@ def select_winner(
             remediation=_no_feasible_remedy(experiment, trials, phase),
         )
 
-    survivors = [trial for trial, _ in scored]
-    positions = _draw_positions(trials)
-    sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
-    winning: RankedGroup | None = None
+    survivors = [trial for trial, _ in ranking.scored]
+    best, metric = ranking.members[-1]
     record: RepeatsRecord | None = None
-    if ranking is None:
-        best, metric = min(scored, key=lambda pair: (sign * pair[1], positions[pair[0].number]))
-    else:
-        winning = min(
-            ranking.groups,
-            key=lambda group: (sign * group.aggregate, min(positions[n] for n in group.numbers)),
-        )
-        members = ranking.members[winning.representative]
-        best, metric = members[-1][0], winning.aggregate
-        record = _repeats_record(members, winning, ranking.axis, experiment)
+    if ranked is not None and winning is not None:
+        metric = winning.aggregate
+        record = _repeats_record(ranking.members, winning, ranked.axis, experiment)
 
     gates: object = []
     if (raw_gates := best.user_attrs.get(GATES_ATTR)) is not None:
@@ -298,7 +328,7 @@ def select_winner(
         if t is not best:
             with contextlib.suppress(TrialEvidenceMissingError):
                 provenance[t.number] = _trial_objective_provenance(t)
-    groups = None if ranking is None else ranking.groups
+    groups = None if ranked is None else ranked.groups
     extractor = experiment.metric.extractor
     confound = _assess_population(
         trials,
@@ -309,9 +339,9 @@ def select_winner(
             _load_generation_code_revision, _experiment_dir(experiment)
         ),
         revision_sources=_ranked_revision_sources(study, trials, survivors),
-        axis=repeats,
+        axis=None if ranked is None else ranked.axis,
         groups=groups,
-        incomplete_group=() if ranking is None else ranking.incomplete_group,
+        incomplete_group=() if ranked is None else ranked.incomplete_group,
         best_value_select=(
             extractor.select
             if isinstance(extractor, MlflowExtractor) and extractor.select in ("min", "max")
@@ -531,11 +561,7 @@ def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
 
 
 def _rank_groups(
-    trials: Sequence[optuna.trial.FrozenTrial],
-    experiment: Experiment,
-    axis: RepeatAxis,
-    *,
-    labels: Mapping[int, int] | None = None,
+    trials: Sequence[optuna.trial.FrozenTrial], experiment: Experiment, axis: RepeatAxis
 ) -> _GroupRanking:
     """Group a repeats phase's trials by configuration and keep the complete groups.
 
@@ -544,12 +570,10 @@ def _rank_groups(
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial in the phase study.
     :param Experiment experiment: Parsed experiment supplying the eligibility bounds.
     :param RepeatAxis axis: The phase's repeat axis.
-    :param Mapping[int, int] | None labels: Group labels when the caller already computed them.
-    :return _GroupRanking: The complete groups, the eligible trials in incomplete groups, and
-        the incomplete-group count.
+    :return _GroupRanking: Every group's standing trials, the complete groups, and the eligible
+        trials in incomplete groups.
     """
-    if labels is None:
-        labels = group_labels_for(trials, axis)
+    labels = group_labels_for(trials, axis)
     standing: dict[int, list[optuna.trial.FrozenTrial]] = {}
     for trial in standing_repeat_attempts(trials):
         if (label := labels.get(trial.number)) is not None:
@@ -582,7 +606,6 @@ def _rank_groups(
             for t in trials
             if t.number not in ranked and _ranked_value(t, experiment) is not None
         ],
-        incomplete_groups=len(standing) - len(groups),
     )
 
 

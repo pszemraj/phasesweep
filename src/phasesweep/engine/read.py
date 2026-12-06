@@ -1340,7 +1340,7 @@ def _repeat_group_views(
     :param Mapping[int, int] labels: Group label by trial number.
     :return tuple[RepeatGroupView, ...]: Groups in ascending label order.
     """
-    ranking = _rank_groups(trials, experiment, axis, labels=labels)
+    ranking = _rank_groups(trials, experiment, axis)
     eligible = {labels[group.representative]: group for group in ranking.groups}
     marked = {row["trial"] for row in rows if row["winner"] == "*"}
     by_number = {trial.number: trial for trial in trials}

@@ -867,19 +867,15 @@ def _selection_evidence(
         )
     if not pruned:
         return ()
-    from phasesweep.engine.selection import NoFeasibleTrialError, select_winner
+    from phasesweep.engine.selection import rank_study
 
     # Only the trial the ranking selects needs its directory.
-    try:
-        selected = select_winner(study, experiment, phase_name=phase.name, emit_advisories=False)
-    except NoFeasibleTrialError:
-        return tuple(sorted(pruned))
-    for member in evidence_members(selected):
-        gone = pruned.get(member.trial_number)
+    for member, _ in rank_study(study, experiment, phase).members:
+        gone = pruned.get(member.number)
         if gone is not None:
             raise TrialEvidenceMissingError(
                 f"Study {study.study_name!r} phase {phase.name!r} would select trial "
-                f"{member.trial_number}, whose directory {str(gone)!r} is gone; only a "
+                f"{member.number}, whose directory {str(gone)!r} is gone; only a "
                 "winner needs its directory.",
                 remediation=(
                     f"Restore {gone}, or rename phase {phase.name!r} to retrain its trials "
