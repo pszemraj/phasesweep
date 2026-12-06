@@ -398,11 +398,14 @@ class GpuPool:
         _live_pools.add(self)
 
     @classmethod
-    def for_phase(cls, phase: Phase, *, cuda_visible_devices: str | None = None) -> GpuPool:
+    def for_phase(
+        cls, phase: Phase, *, cuda_visible_devices: str | None = None, preview: bool = False
+    ) -> GpuPool:
         """Resolve a phase's GPU inventory without acquiring host leases.
 
         :param Phase phase: Phase supplying isolation policy and requested devices.
         :param str | None cuda_visible_devices: Configured visibility, or None for ambient.
+        :param bool preview: Whether ``validate`` or a dry run asks, which may check a config for a host other than this one; macOS then accepts explicit devices that a run on macOS refuses.
         :return GpuPool: Pool ready for acquisition, after inventory checks and diagnostics.
         :raises GpuConfigurationError: The phase's isolation policy cannot be honored.
         """
@@ -415,7 +418,7 @@ class GpuPool:
             return cls(devices=[])
 
         if sys.platform == "darwin":
-            if explicit is not None:
+            if explicit is not None and not preview:
                 raise GpuConfigurationError(
                     "gpu_ids and gpu_devices are unavailable on macOS.",
                     remediation="Remove gpu_ids and gpu_devices from the phase.",

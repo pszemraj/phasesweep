@@ -748,7 +748,9 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
     _require_launch_target(config)
     validate_trial_targets(config)
     for phase in config.phases:
-        GpuPool.for_phase(phase, cuda_visible_devices=config.env.get("CUDA_VISIBLE_DEVICES"))
+        GpuPool.for_phase(
+            phase, cuda_visible_devices=config.env.get("CUDA_VISIBLE_DEVICES"), preview=True
+        )
     click.echo(f"OK: {config.experiment} ({plural(len(config.phases), 'phase')})")
     _render_experiment_phases(config)
     # Validation never compares the config with a study's recorded identity or the environment

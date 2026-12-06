@@ -8,10 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import GpuPolicy
 from phasesweep.errors import GpuConfigurationError, operator_step
 from phasesweep.runtime.gpu import GpuLeaseTimeoutError, GpuPool
-from tests.conftest import make_experiment
+from tests.conftest import invoke_cli, make_experiment
+from tests.experiments import phase_payload, write_experiment
 
 
 @pytest.fixture(autouse=True)
@@ -77,3 +79,20 @@ def test_intel_mac_has_no_gpu_pool(monkeypatch: pytest.MonkeyPatch) -> None:
             assert assignment.lease_fds == ()
     with pytest.raises(GpuConfigurationError, match="no GPUs detected on this Intel Mac"):
         GpuPool.for_phase(make_experiment(n_jobs=2).phases[0])
+
+
+def test_macos_validate_and_dry_run_accept_devices_for_the_host_that_runs_the_sweep(
+    tmp_path: Path,
+) -> None:
+    """One whole_node config with devices validates on macOS and on Linux; only a run on macOS refuses it."""
+    config = write_experiment(
+        tmp_path / "experiment.yaml",
+        workdir=str(tmp_path / "runs"),
+        phases=[phase_payload(name="train", gpu_policy="whole_node", gpu_ids=[0])],
+    )
+    note = "gpu_ids/gpu_devices of phase 'train' are not checked on macOS"
+
+    assert note in invoke_cli(["validate", str(config)]).output
+    run_experiment(load_experiment(config), dry_run=True)
+    with pytest.raises(GpuConfigurationError, match="unavailable on macOS"):
+        GpuPool.for_phase(load_experiment(config).phases[0])

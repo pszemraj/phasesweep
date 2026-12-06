@@ -259,6 +259,17 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
             "argparse renders booleans as --key=true/--key=false, which a store_true flag "
             f"rejects: {', '.join(flags)}. Set them in trial_command."
         )
+    explicit_devices = [
+        repr(phase.name)
+        for phase in experiment.phases
+        if phase.gpu_ids is not None or phase.gpu_devices is not None
+    ]
+    if sys.platform == "darwin" and explicit_devices:
+        warnings.append(
+            f"gpu_ids/gpu_devices of phase {', '.join(explicit_devices)} are not checked on macOS: "
+            "validate and dry runs accept them here, the host that runs the sweep checks them, "
+            "and a run on macOS refuses them."
+        )
     listed = experiment.execution.inherit_env
     credentials = sorted(
         name

@@ -446,7 +446,9 @@ def _preview_phase(
         return _replayed_phase_preview(phase, inherited_winners, winner)
     if recorded is None or phase.inherits:
         _launch_preflight(experiment, phase.name, study)
-    GpuPool.for_phase(phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"))
+    GpuPool.for_phase(
+        phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"), preview=True
+    )
     return _preview_launches(experiment, phase, inherited_winners, remaining, reruns)
 
 
@@ -611,7 +613,9 @@ def _preview_adoption(
     if low > 0:
         if phase.inherits or source is None:
             _launch_preflight(experiment, phase.name, study)
-        GpuPool.for_phase(phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"))
+        GpuPool.for_phase(
+            phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"), preview=True
+        )
     if low == high_or_unknown:
         reruns = min(low, _pending_rerun_count(study, phase))
         log.info(
