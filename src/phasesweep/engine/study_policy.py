@@ -640,8 +640,7 @@ def _validate_recorded_adoption_target(
     :param Experiment experiment: Current experiment config.
     :param Phase phase: Phase whose requested target is checked.
     :param optuna.Study study: The addressed study, after recovery or its projection.
-    :param Sequence[optuna.Study] siblings: Every study of the configured phases from the same
-        ledger, any of which can lend the study an attempt.
+    :param Sequence[optuna.Study] siblings: The phase's studies from the same ledger.
     :raises TrialTargetRefusedError: The target does not fit the projected study.
     :return AdoptionPlan | None: The projection, if the study has compatible kept attempts.
     """
@@ -1434,15 +1433,13 @@ def _reached_study_refusals(
     :param Experiment experiment: Current experiment config.
     :param Mapping[str, Sequence[optuna.Study]] checked: Every study of each phase that passed the
         direction and schema checks; only phases that inherit nothing have a study known up front.
-    :param Mapping[str, Sequence[optuna.Study]] | None siblings: Every study each phase holds,
-        all of which can lend a phase an attempt, defaults to ``checked``.
+    :param Mapping[str, Sequence[optuna.Study]] | None siblings: Every study each phase holds, for
+        adoption, defaults to ``checked``.
     :param str | None from_phase: Optional first phase a launch would execute.
     :param dict[str, AdoptionPlan] | None preview_plans: If given, receives plans by study name.
     :return list[Exception]: The refusals in phase order; empty when every study passes.
     """
     siblings = checked if siblings is None else siblings
-    # Any configured phase's study can lend a phase an attempt.
-    lenders = [study for studies in siblings.values() for study in studies]
     reached: list[tuple[Phase, optuna.Study]] = []
     for _, phase in experiment.phases_from(from_phase):
         if phase.inherits:
@@ -1458,7 +1455,9 @@ def _reached_study_refusals(
     errors: list[Exception] = []
     for phase, study in reached:
         try:
-            plan = _validate_recorded_adoption_target(experiment, phase, study, lenders)
+            plan = _validate_recorded_adoption_target(
+                experiment, phase, study, siblings[phase.name]
+            )
             judged = study if plan is None else plan.failed
             partial = _load_accepted_partial_decision(judged)
             judged_trials = judged.get_trials(deepcopy=False)

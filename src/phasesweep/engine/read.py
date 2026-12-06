@@ -56,8 +56,8 @@ from phasesweep.engine.paths import (
     _generation_path,
     _generation_summary_path,
     _generation_winner_path,
+    _phase_dir,
 )
-from phasesweep.engine.pending import PendingRereadNotice
 from phasesweep.engine.preview import replay_study_names
 from phasesweep.engine.provenance import (
     RevisionRead,
@@ -86,6 +86,7 @@ from phasesweep.engine.repeats import (
     study_repeat_axis,
     tie_group_comparisons,
 )
+from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.selection import (
     _cost_advisory,
     _edge_advisory,
@@ -736,8 +737,8 @@ class WinnersPhase:
     record: Path | None
     #: The code revision of a winner trial carried from another generation, else ``None``.
     carried_revision: RevisionRead | None
-    #: Directory a repeat member's ``trial_dir`` is relative to: the experiment directory.
-    trial_root: Path
+    #: Directory a repeat member's ``trial_dir`` is relative to.
+    phase_dir: Path
 
 
 @dataclass(frozen=True)
@@ -843,7 +844,7 @@ def read_winners(experiment: Experiment) -> WinnersRead:
                     and source.generation_id != view.generation_id
                     else None
                 ),
-                trial_root=root,
+                phase_dir=_phase_dir(experiment, name),
             )
         )
     return WinnersRead(

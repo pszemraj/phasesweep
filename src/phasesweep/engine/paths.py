@@ -6,7 +6,6 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
-from phasesweep.config.common import _validate_safe_name
 from phasesweep.config.models import Experiment
 from phasesweep.engine.state import (
     GENERATION_CONFIG_SNAPSHOT_FILENAME,
@@ -80,34 +79,6 @@ def _parse_trial_dir_name(value: object, *, label: str = "trial directory") -> t
     if match is None:
         raise ValueError(f"invalid {label} {value!r}")
     return match[0], int(match[1]), match[2]
-
-
-def _trial_dir_reference(trial_dir: Path) -> str:
-    """Name a trial directory as a winner record does: relative to the experiment directory.
-
-    A phase can win with an attempt another phase launched, whose directory stays there, so the
-    record names the phase along with the directory.
-
-    :param Path trial_dir: A trial directory a trial recorded.
-    :return str: ``<phase>/<trial directory name>``.
-    """
-    return f"{trial_dir.parent.name}/{trial_dir.name}"
-
-
-def _parse_trial_dir_reference(value: object, *, label: str) -> str:
-    """Parse a winner record's trial directory, as :func:`_trial_dir_reference` writes it.
-
-    :param object value: The recorded value.
-    :param str label: What the value is, for the error.
-    :raises ValueError: The value is not a safe phase name and a trial directory name.
-    :return str: The value.
-    """
-    phase, separator, name = value.partition("/") if isinstance(value, str) else ("", "", "")
-    if not separator:
-        raise ValueError(f"invalid {label} {value!r}")
-    _validate_safe_name(label, phase)
-    _parse_trial_dir_name(name, label=label)
-    return f"{phase}/{name}"
 
 
 def _trial_dir_for(

@@ -30,7 +30,8 @@ from phasesweep.engine.evidence import (
     _trial_objective_provenance,
     _verify_winner_evidence,
 )
-from phasesweep.engine.ledger import experiment_studies
+from phasesweep.engine.growth import STANDALONE_PHASE
+from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
     _draw_positions,
     _grid_axis_kind,
@@ -40,7 +41,6 @@ from phasesweep.engine.optuna import (
 from phasesweep.engine.paths import (
     TRIALS_CSV_FILENAME,
     _experiment_dir,
-    _trial_dir_reference,
     _trials_csv_path,
 )
 from phasesweep.engine.provenance import _load_generation_code_revision
@@ -92,7 +92,6 @@ from phasesweep.errors import (
     OperatorAction,
     ProcessCleanupUncertainError,
     as_sentence,
-    rename_step,
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
@@ -315,7 +314,7 @@ def select_winner(
         read_revision=functools.partial(
             _load_generation_code_revision, _experiment_dir(experiment)
         ),
-        revision_sources=_ranked_revision_sources(experiment, study, trials, survivors),
+        revision_sources=_ranked_revision_sources(study, trials, survivors),
         axis=None if ranked is None else ranked.axis,
         groups=groups,
         incomplete_group=() if ranked is None else ranked.incomplete_group,
@@ -356,7 +355,7 @@ def select_winner(
         gates=gates,
         generation_id=str(best.user_attrs[GENERATION_ID_ATTR]),
         attempt_id=str(best.user_attrs[ATTEMPT_ID_ATTR]),
-        trial_dir=_trial_dir_reference(Path(str(best.user_attrs[TRIAL_DIR_ATTR]))),
+        trial_dir=Path(str(best.user_attrs[TRIAL_DIR_ATTR])).name,
         objective_provenance=objective_provenance,
         trainer_env_digest=environment_digest,
         trainer_input=dict(best.user_attrs[TRAINER_INPUT_ATTR]),
@@ -526,12 +525,14 @@ def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
     kept = "; the study keeps its finished trials"
     if sampler == "grid" and _grid_axis_kind(param) != "categorical":
         return f"add values beyond the bound to search_space and raise n_trials to cover the enlarged grid{kept}"
-    # CMA-ES ranges and choices cannot grow in place, so the phase searches the grown space
-    # under a new name, which holds every measured trial.
     if sampler == "cmaes":
-        return f"widen the range, raise n_trials and {rename_step(phase.name)}"
+        return "add a seeded random or TPE phase over the wider range, " + STANDALONE_PHASE.format(
+            phase=phase.name
+        )
     if isinstance(param, CategoricalParam):
-        return f"add values beyond the bound, raise n_trials and {rename_step(phase.name)}"
+        return "add a phase over values beyond the bound, " + STANDALONE_PHASE.format(
+            phase=phase.name
+        )
     return f"widen the range in search_space and raise n_trials{kept}"
 
 
@@ -611,7 +612,7 @@ def _repeats_record(
                 "metric": value,
                 "generation_id": str(t.user_attrs[GENERATION_ID_ATTR]),
                 "attempt_id": str(t.user_attrs[ATTEMPT_ID_ATTR]),
-                "trial_dir": _trial_dir_reference(Path(str(t.user_attrs[TRIAL_DIR_ATTR]))),
+                "trial_dir": Path(str(t.user_attrs[TRIAL_DIR_ATTR])).name,
                 "objective_provenance": _trial_objective_provenance(t),
                 "trainer_input": dict(t.user_attrs[TRAINER_INPUT_ATTR]),
                 "constraints": {
@@ -652,14 +653,12 @@ def _observed_values(trial: optuna.trial.FrozenTrial, *, subject: str) -> dict[s
 
 
 def _ranked_revision_sources(
-    experiment: Experiment,
     study: optuna.Study,
     trials: Sequence[optuna.trial.FrozenTrial],
     ranked: Sequence[optuna.trial.FrozenTrial],
 ) -> dict[int, list[str]]:
     """Find the earlier generations that may have trained in each ranked trial's directory.
 
-    :param Experiment experiment: Config naming the phases whose attempts the study can hold.
     :param optuna.Study study: The study that ranks the trials.
     :param Sequence[optuna.trial.FrozenTrial] trials: The phase's full trial history.
     :param Sequence[optuna.trial.FrozenTrial] ranked: The trials eligible for selection.
@@ -670,7 +669,7 @@ def _ranked_revision_sources(
     if len(ranked) < 2 or not reruns:
         return sources
     by_number = {trial.number: trial for trial in trials}
-    attempts = producing_attempts(experiment_studies(experiment, study))
+    attempts = producing_attempts(phase_studies_for(study))
     launches = directory_launches(attempts)
     for trial in reruns:
         # A malformed ancestor must not turn a code revision advisory into a refusal.

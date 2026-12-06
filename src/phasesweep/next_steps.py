@@ -20,7 +20,7 @@ from phasesweep.engine.paths import (
     _generation_summary_path,
     _trials_csv_path,
 )
-from phasesweep.engine.pending import PendingNotice, PendingRereadNotice
+from phasesweep.engine.reread import PendingNotice, PendingRereadNotice
 from phasesweep.engine.run import TerminalReport
 from phasesweep.errors import PhaseSweepError, operator_step, uncounted_records, with_fix
 from phasesweep.run_report import summary

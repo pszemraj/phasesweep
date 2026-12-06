@@ -281,7 +281,7 @@ def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
 
 
 def _fingerprint_wording(error: PhaseSweepError, run_id: str) -> str:
-    """Offer restoring the changed config or renaming the phase, which keeps unchanged trials.
+    """Offer restoring the changed config, renaming the phase or a fresh study.
 
     :param PhaseSweepError error: The mismatch.
     :param str run_id: Run whose log lists what changed.
@@ -289,8 +289,8 @@ def _fingerprint_wording(error: PhaseSweepError, run_id: str) -> str:
     """
     return "A phase's recorded study was produced under another config or trainer environment. " + (
         _relaunch(
-            f"restore what changed {_logged(run_id)}, or give the phase a new `name`, which "
-            "trains only trials whose trainer inputs changed"
+            f"restore what changed {_logged(run_id)}, give the phase a new `name` so it runs "
+            "again from scratch, or set a new `experiment` name"
         )
     )
 
@@ -425,9 +425,7 @@ def _winner_wording(error: PhaseSweepError, run_id: str) -> str:
 
 
 def _evidence_wording(_error: PhaseSweepError, run_id: str) -> str:
-    """Offer restoring a trial's evidence or the bounds that made a pruned trial the selection.
-
-    A renamed phase would take the same attempt and refuse again, so it is no way out.
+    """Offer restoring a trial's evidence, retraining its phase, or a fresh study.
 
     :param PhaseSweepError _error: Unused.
     :param str run_id: Run whose log names the trial.
@@ -437,8 +435,8 @@ def _evidence_wording(_error: PhaseSweepError, run_id: str) -> str:
         "A recorded trial's evidence (its files, provenance or trainer input) is missing or changed. "
         + (
             _relaunch(
-                f"restore the trial's directory {_logged(run_id)}, or undo a bound edit that made "
-                "a pruned trial the selection"
+                f"restore the trial's directory {_logged(run_id)}, give its phase a new `name` so "
+                "it retrains, or set a new `experiment` name"
             )
         )
     )

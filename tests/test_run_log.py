@@ -13,7 +13,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
+from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine import progress
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _experiment_dir, _phase_dir
@@ -114,11 +114,7 @@ def test_trial_write_error_reports_cause_and_storage_specific_recovery(
         **(
             {"n_trials": 1, "gpu_policy": "none"}
             if key is None
-            # A continuous space draws a distinct configuration for each trial, so both launch.
-            else {
-                "sampler": Sampler(type="random", seed=7),
-                "search_space": {"x": FloatParam(type="float", low=0.0, high=10.0)},
-            }
+            else {"sampler": Sampler(type="random", seed=7)}
         ),
     )
     config = write_experiment_config(tmp_path / "exp.yaml", experiment)

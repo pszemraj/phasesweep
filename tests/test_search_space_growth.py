@@ -27,7 +27,11 @@ from phasesweep.config.search import (
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import StudyFingerprintMismatchError, TrialTargetRefusedError
 from phasesweep.engine.fingerprints import _verify_fingerprint
-from phasesweep.engine.growth import _search_space_growth
+from phasesweep.engine.growth import (
+    CHOICES_ROUTE,
+    CMAES_ROUTE,
+    _search_space_growth,
+)
 from phasesweep.engine.optuna import _build_sampler, _draw_positions, _suggest_all
 from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.state import (
@@ -49,10 +53,7 @@ from tests.recovery_helpers import RerunHarness
 
 _ORIGINAL = [1e-4, 3e-4, 1e-3, 3e-3]
 _GROWN = [1e-5, *_ORIGINAL, 1e-2, 3e-2]
-_RENAME = (
-    "give `p` a new `name` and point any `inherits` of it there; the new phase trains only "
-    "trials whose trainer inputs changed"
-)
+_RENAME = "give `p` a new `name`, which runs it again from scratch"
 
 
 def _trainer(
@@ -461,9 +462,9 @@ def _choices(*values: object) -> SearchParam:
         (_choices(1e-4, 1e-3), _choices(1e-4, 1e-3, 1e-2), _GRID, "grows"),
         (_choices(4, 8), _int(0, 12, 4), _GRID, "grows"),
         (_choices(1, 2), _choices(1.0, 2.0, 3.0), _GRID, "dropped"),
-        (_choices("a", "b"), _choices("a", "b", "c"), _GRID, "refused"),
-        (_choices(True, False), _choices(True, False, None), _GRID, "refused"),
-        (_choices(1, 2), _choices(1, 2, 2.5), _GRID, "refused"),
+        (_choices("a", "b"), _choices("a", "b", "c"), _GRID, CHOICES_ROUTE),
+        (_choices(True, False), _choices(True, False, None), _GRID, CHOICES_ROUTE),
+        (_choices(1, 2), _choices(1, 2, 2.5), _GRID, CHOICES_ROUTE),
         (_float(1e-4, 1e-3, log=True), _float(1e-5, 1e-2, log=True), _RANDOM, "grows"),
         (_float(0.0, 1.0, step=0.2), _float(0.0, 2.0, step=0.1), _RANDOM, "grows"),
         (_float(0.0, 1.0, step=0.2), _float(0.0, 1.2, step=0.3), _RANDOM, "dropped"),
@@ -477,18 +478,20 @@ def _choices(*values: object) -> SearchParam:
         (_int(2, 2), _int(1, 5, 2), _RANDOM, "dropped"),
         (_float(0.1, 1.0, log=True), _float(0.1, 2.0), _RANDOM, "refused"),
         (_int(0, 10), _float(0.0, 10.0), _RANDOM, "refused"),
-        (_choices(1, 2), _choices(1, 2, 3), Sampler(type="tpe", seed=0), "refused"),
-        (_float(0.0, 1.0), _float(0.0, 2.0), Sampler(type="cmaes", seed=0), "refused"),
+        (_choices(1, 2), _choices(1, 2, 3), Sampler(type="tpe", seed=0), CHOICES_ROUTE),
+        (_float(0.0, 1.0), _float(0.0, 2.0), Sampler(type="cmaes", seed=0), CMAES_ROUTE),
     ],
 )
 def test_range_superset_rules(
     old: SearchParam, new: SearchParam, sampler: Sampler, expected: str
 ) -> None:
-    """Each kind of change is growth, a removal, or a refusal, as the growth table says."""
+    """Each kind of change is growth, a removal, or a refusal with its own route, as the growth table says."""
     verdict = _search_space_growth(dump_json(old), dump_json(new), sampler=sampler)
     if expected == "grows":
         assert verdict.grows and verdict.gained
     elif expected == "dropped":
         assert verdict.dropped and not verdict.grows
+    elif expected == "refused":
+        assert verdict.refusal is not None and verdict.route is None and not verdict.dropped
     else:
-        assert verdict.refusal is not None and not verdict.dropped
+        assert verdict.refusal is not None and verdict.route == expected and not verdict.dropped

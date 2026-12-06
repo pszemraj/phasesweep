@@ -11,7 +11,6 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
-from phasesweep.config.search import FloatParam
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -149,8 +148,6 @@ def test_aborted_phase_is_not_published_by_identical_noop_retry(tmp_path: Path) 
         trainer=trainer,
         n_trials=3,
         max_consecutive_failures=2,
-        # A continuous space draws a distinct configuration for each trial, so each launches.
-        search_space={"x": FloatParam(type="float", low=0.0, high=10.0)},
         sampler={"type": "random", "seed": 7},
     )
 

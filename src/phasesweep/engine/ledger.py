@@ -567,30 +567,6 @@ def phase_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
     return _phase_studies(study._storage, names, addressed=study)
 
 
-def experiment_studies(experiment: Experiment, study: optuna.Study) -> tuple[optuna.Study, ...]:
-    """Load every study of the experiment from the storage that holds a study.
-
-    A phase can take an attempt any of them launched, a renamed or removed phase's included, so
-    this is the set its kept attempts, and the producing rows that locate their directories,
-    come from. It reads the storage as it is now, so a phase sees the trials an earlier phase of
-    the same run wrote.
-
-    :param Experiment experiment: Config naming the phases.
-    :param optuna.Study study: A phase study, live or captured, reused as is.
-    :raises StudyStorageUnavailableError: The storage could not be read.
-    :return tuple[optuna.Study, ...]: The configured phases' studies in phase order, then other
-        phases' by name, each phase's oldest first, with ``study`` first when it is not among them.
-    """
-    names = _study_names_by_phase(study._storage, experiment.experiment)
-    configured = [phase.name for phase in experiment.phases]
-    loaded = tuple(
-        other
-        for name in [*configured, *sorted(names.keys() - set(configured))]
-        for other in _phase_studies(study._storage, names.get(name, ()), addressed=study)
-    )
-    return loaded if study in loaded else (study, *loaded)
-
-
 def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:
     """Open live the studies a complete snapshot of the same journal holds.
 
@@ -760,7 +736,6 @@ def read_every_phase_study(
     phase_names: Iterable[str],
     *,
     failures: dict[str, Exception] | None = None,
-    historical: bool = False,
 ) -> dict[str, list[optuna.Study]]:
     """Read every study of each named phase from one capture, writing nothing.
 
@@ -769,10 +744,7 @@ def read_every_phase_study(
     :param ValidatedLedger ledger: Handle from :func:`validate_ledger` or :func:`claim_ledger`.
     :param Iterable[str] phase_names: Phases, configured or historical.
     :param dict[str, Exception] | None failures: Collect unreadable phases instead of raising.
-    :param bool historical: Also read every other phase of the experiment the capture holds,
-        whose attempts a phase can take (:func:`experiment_studies`), defaults to False.
-    :return dict[str, list[optuna.Study]]: Each phase's studies, oldest first, the named phases
-        first.
+    :return dict[str, list[optuna.Study]]: Each phase's studies, oldest first.
     :raises StudyStorageUnavailableError: The format scan did not complete, or the journal could not be read.
     :raises StudySchemaMismatchError: A study has another format.
     """
@@ -799,8 +771,7 @@ def read_every_phase_study(
         failures.update(dict.fromkeys(phases, failure or exc))
         snapshot = None
     result: dict[str, list[optuna.Study]] = {}
-    others = sorted(names.keys() - set(phases)) if historical else []
-    for name in (*phases, *others):
+    for name in phases:
         try:
             result[name] = (
                 [] if snapshot is None else list(_phase_studies(snapshot, names.get(name, ())))

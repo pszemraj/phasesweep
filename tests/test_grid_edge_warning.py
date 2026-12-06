@@ -30,8 +30,6 @@ from phasesweep.engine.selection import (
     select_winner,
 )
 from phasesweep.engine.state import (
-    ATTEMPT_ID_ATTR,
-    GENERATION_ID_ATTR,
     TRIAL_OUTCOME_ATTR,
 )
 from phasesweep.evidence.models import JsonEnvelopeExtractor
@@ -58,10 +56,8 @@ _GROW_GRID = (
     "; add values beyond the bound to search_space and raise n_trials to cover the enlarged grid; "
     "the study keeps its finished trials"
 )
-_INHERIT_CHOICES = (
-    "; add values beyond the bound, raise n_trials and give `p` a new `name` and point any "
-    "`inherits` of it there; the new phase trains only trials whose trainer inputs changed"
-)
+_STANDALONE = "with no `inherits` and `p`'s other values set in `fixed_overrides`"
+_INHERIT_CHOICES = f"; add a phase over values beyond the bound, {_STANDALONE}"
 
 
 def _edge_warnings(
@@ -562,15 +558,11 @@ def test_repeat_advisories_keep_the_selected_population_after_failed_top_up(tmp_
     with pytest.raises(NoFeasibleTrialError, match="aborted"):
         run_experiment(extended)
     trials = phase_trials(extended, "p1")
-    # A later draw of a measured width takes that trial's attempt, so the attempts the extended
-    # run trained are its new groups.
-    trained = {
-        trial.user_attrs[ATTEMPT_ID_ATTR]: trial.params["width"]
+    assert [
+        trial.params["width"]
         for trial in trials[6:]
         if trial.state == optuna.trial.TrialState.COMPLETE
-        and trial.user_attrs[GENERATION_ID_ATTR] != generation
-    }
-    assert sorted(trained.values()) == [1, 1, 1]
+    ] == [1, 1, 1]
     axis = repeat_axis(phase.repeats, phase.sampler.type)
     assert axis is not None
     live_groups = _rank_groups(trials, extended, axis).groups

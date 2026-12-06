@@ -186,10 +186,10 @@ def test_returning_grid_reuses_finished_draws_without_launch_resources(
 
 @pytest.mark.integration
 @pytest.mark.parametrize("sampler", ["random", "tpe"])
-def test_repeated_configs_keep_their_draw_slots_and_train_once(
+def test_repeated_configs_keep_independent_draw_slots(
     tmp_path: Path, sampler: Literal["random", "tpe"]
 ) -> None:
-    """Equal-parameter draws keep a trial row and a trial of the target each in every reading, and the configuration trains once."""
+    """Independent equal-parameter draws take separate slots in every reading."""
     trainer, launches = _trainer(tmp_path)
     phase = _phase(sampler, 1).model_copy(
         update={"search_space": {"x": IntParam(type="int", low=1, high=1)}}
@@ -198,15 +198,16 @@ def test_repeated_configs_keep_their_draw_slots_and_train_once(
     sibling = _config(tmp_path, trainer, phase.model_copy(update={"n_trials": 3}), "acc")
     run_experiment(sibling)
     donors = addressed_phase_study(sibling).trials
-    (attempt,) = {row.user_attrs[ATTEMPT_ID_ATTR] for row in donors}
-    assert len(donors) == 3
     for target in (2, 3, 4):
         config = _config(tmp_path, trainer, phase.model_copy(update={"n_trials": target}))
         run_experiment(config)
         rows = addressed_phase_study(config).trials
         assert len(rows) == target
-        assert {row.user_attrs[ATTEMPT_ID_ATTR] for row in rows} == {attempt}
-        assert _launches(launches) == 1
+        assert len({row.user_attrs[ATTEMPT_ID_ATTR] for row in rows}) == target
+        assert _launches(launches) == max(3, target)
+        assert [row.user_attrs[ATTEMPT_ID_ATTR] for row in rows[:3]] == [
+            row.user_attrs[ATTEMPT_ID_ATTR] for row in donors[:target]
+        ]
 
 
 @pytest.mark.integration

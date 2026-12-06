@@ -21,7 +21,7 @@ from optuna.trial import TrialState
 
 from phasesweep import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
-from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
+from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sampler
 from phasesweep.engine.paths import _phase_dir
 from phasesweep.engine.progress import log_trial_line
 from phasesweep.engine.read import read_trial_tables
@@ -542,8 +542,6 @@ def test_a_resumed_run_counts_the_trials_a_previous_run_recorded(
         trainer=write_constant_trainer(tmp_path),
         n_trials=2,
         gpu_policy="none",
-        # A continuous space draws a distinct configuration for each trial, so each launches.
-        search_space={"x": FloatParam(type="float", low=0.0, high=10.0)},
         sampler=Sampler(type="random", seed=0),
         execution=ExecutionContext(cwd=str(tmp_path)),
     )

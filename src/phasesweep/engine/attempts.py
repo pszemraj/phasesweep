@@ -1075,7 +1075,6 @@ def read_finished_attempt(
     *,
     producing: Experiment,
     reading: Experiment,
-    reading_phase: str,
     current: Experiment,
     trainer_duration: float,
     baseline: EvidenceBaseline,
@@ -1087,13 +1086,10 @@ def read_finished_attempt(
     :param DirectoryHistory history: Physical launches, and the next launch's baseline, of the
         directory the attempt trained in.
     :param optuna.trial.FrozenTrial trial: The trial whose attempt finished.
-    :param _AttemptRecord record: Its attempt, with a trial directory, generation and producing
-        phase.
+    :param _AttemptRecord record: Its attempt, with a trial directory and generation.
     :param Experiment producing: The configuration that launched the attempt, which names its
         run, tracker target and environment.
     :param Experiment reading: The configuration whose extractors, constraints and gates apply.
-    :param str reading_phase: The phase of ``reading`` whose gates apply, which differs from the
-        producing phase for an attempt another phase took.
     :param Experiment current: The invocation's configuration, for its MLflow polling controls.
     :param float trainer_duration: The trainer's recorded wall-clock seconds.
     :param EvidenceBaseline baseline: The attempt's evidence baseline.
@@ -1133,7 +1129,7 @@ def read_finished_attempt(
         raise StudyStorageUnavailableError(
             f"Completed attempt {record.attempt_id} lacks its recorded trainer input or overrides."
         )
-    gates = reading.phase(reading_phase).gates
+    gates = reading.phase(record.phase_name).gates
     ctx = TrialContext(
         phase=record.phase_name,
         trial_id=trial.number,
@@ -1329,7 +1325,6 @@ def _recover_completed_trial(
             record,
             producing=experiment,
             reading=experiment,
-            reading_phase=record.phase_name,
             current=current,
             trainer_duration=finished.trainer_duration,
             baseline=finished.baseline,

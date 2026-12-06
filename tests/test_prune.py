@@ -89,9 +89,7 @@ def _experiment(tmp_path: Path, *, key: str = "loss", **phase: object) -> Experi
         persistent=tmp_path,
         trainer=trainer,
         metric=Metric(extractor=JsonExtractor(type="json", path="r.json", key=key)),
-        # The wide space draws a distinct configuration for each trial, so each launches and
-        # opens a directory of its own.
-        **{"n_trials": 4, "search_space": {"x": IntParam(type="int", low=0, high=100)}, **phase},
+        **{"n_trials": 4, **phase},
     )
 
 
@@ -259,14 +257,12 @@ def test_only_measured_losers_are_deleted(tmp_path: Path) -> None:
     (phase_dir / "trial_00099__link").symlink_to(tmp_path, target_is_directory=True)
     record = _experiment_dir(experiment) / "generations" / "older" / "phases" / "p" / "winner.yaml"
     record.parent.mkdir(parents=True)
-    record.write_text(json.dumps({"trial_dir": f"p/{_directory(recorded_winner).name}"}))
+    record.write_text(json.dumps({"trial_dir": _directory(recorded_winner).name}))
 
-    studies = {"p": [study, sibling]}
     plan = prune_ops._phase_plan(
         experiment,
         experiment.phases[0],
-        prune_ops._read_rows(experiment, studies, {"p": {}}),
-        prune_ops._shared_measurements(studies["p"]),
+        [study, sibling],
         prune_ops._recorded_winner_directories(experiment, {}),
         set(),
     )
@@ -605,14 +601,7 @@ def test_prune_refuses_to_break_a_link_from_a_removed_phase_that_never_published
         sampler=Sampler(type="grid"),
         search_space={"x": IntParam(type="int", low=0, high=1)},
     )
-    # Other values, so q trains its own trials rather than taking p's.
-    q = p.model_copy(
-        update={
-            "name": "q",
-            "max_consecutive_failures": 1,
-            "search_space": {"x": IntParam(type="int", low=2, high=3)},
-        }
-    )
+    q = p.model_copy(update={"name": "q", "max_consecutive_failures": 1})
     experiment = make_experiment(persistent=tmp_path, trainer=trainer, phases=[p, q])
     with pytest.raises(PhaseSweepError):
         run_experiment(experiment)

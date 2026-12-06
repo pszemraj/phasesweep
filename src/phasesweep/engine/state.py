@@ -144,8 +144,7 @@ class Winner:
     study_outcome_sequence: int | None = None
     generation_id: str | None = None
     attempt_id: str | None = None
-    # The trial directory the source attempt ran in, as ``<phase>/<name>`` under the experiment
-    # directory: the phase that launched the attempt, which another phase can have taken.
+    # Name of the trial directory inside its phase that the source attempt ran in.
     trial_dir: str | None = None
     source: WinnerSource | None = None
     # Frozen evidence provenance captured when the winning objective was

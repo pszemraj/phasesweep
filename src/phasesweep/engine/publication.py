@@ -324,7 +324,7 @@ def _decode_winner(
     except ValueError as exc:
         raise invalid(f"has no valid metric ({exc})") from exc
     try:
-        trial_dir = path_ops._parse_trial_dir_reference(
+        trial_dir, _number, _attempt = path_ops._parse_trial_dir_name(
             payload.get("trial_dir"), label="winner trial_dir"
         )
     except ValueError as exc:

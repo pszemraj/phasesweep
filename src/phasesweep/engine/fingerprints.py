@@ -348,32 +348,6 @@ def _identity_payload(
     return payload
 
 
-#: Phase dump keys that change what a trainer process sees beside its overrides: whether and how
-#: many devices it is given. Timeouts, ``n_jobs``, failure limits and device lists under
-#: ``single_per_trial`` are run controls, and names and numbers only identify an attempt.
-_LAUNCH_PHASE_KEYS = ("gpu_policy", "whole_node_device_count")
-
-
-def launch_identity(payload: JsonObject) -> JsonObject:
-    """Return what reaches a trainer process apart from its overrides, from an identity payload.
-
-    Two attempts with the same launch identity whose trainers received the same composed input
-    trained the same configuration, whichever phase launched them.
-
-    :param JsonObject payload: A study's identity payload (:func:`_identity_payload`).
-    :return JsonObject: The trainer core, and the phase's device policy and device count.
-    """
-    phase = payload.get("phase")
-    devices = {
-        key: phase[key] for key in _LAUNCH_PHASE_KEYS if isinstance(phase, dict) and key in phase
-    }
-    excluded = {"phase", "inherited_effective_overrides", READING_KEY}
-    return {
-        **{key: value for key, value in payload.items() if key not in excluded},
-        "phase": devices,
-    }
-
-
 def _phase_fingerprint(
     experiment: Experiment,
     phase: Phase,
@@ -823,10 +797,12 @@ def _growth_refusal(phase: Phase, growth: Mapping[str, _GrowthVerdict]) -> tuple
         )
     for key, verdict in growth.items():
         if verdict.refusal is not None:
-            return (
-                f"search_space {key!r} {verdict.refusal}.",
-                f"Restore {_RECORDED_VALUES}, or {rename}.",
+            lead = (
+                f"Restore {_RECORDED_VALUES}"
+                if verdict.route is None
+                else verdict.route.format(phase=phase.name)
             )
+            return f"search_space {key!r} {verdict.refusal}.", f"{lead}, or {rename}."
     return None
 
 

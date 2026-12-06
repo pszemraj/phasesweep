@@ -153,9 +153,7 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
     """
     try:
         studies = read_every_phase_study(
-            validate_ledger(experiment),
-            [phase.name for phase in experiment.phases],
-            historical=True,
+            validate_ledger(experiment), [phase.name for phase in experiment.phases]
         )
     except StudyStorageUnavailableError as exc:
         warn_dry_run(
@@ -190,9 +188,6 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
         if projected.studies:
             recorded[phase.name] = projected.studies
             running.update(projected.running)
-    # A renamed or removed phase's studies only lend finished and interrupted attempts as recorded.
-    configured = {phase.name for phase in experiment.phases}
-    recorded.update((name, found) for name, found in studies.items() if name not in configured)
     return RecordedStudies(recorded, running, {})
 
 
@@ -232,9 +227,7 @@ def _addressed_study(
     trials = () if study is None else study.get_trials(deepcopy=False)
     plan = recorded.plans.get(name)
     if study is None or phase.inherits:
-        # Any configured phase's study can lend the phase an attempt.
-        every = [other for studies in recorded.studies.values() for other in studies]
-        plan = plan_adoption(experiment, phase, inherited, study, every, study_name=name)
+        plan = plan_adoption(experiment, phase, inherited, study, siblings, study_name=name)
     if plan is not None:
         remaining = max(0, _trial_target(phase, trials) - len(_finished_trials(trials)))
         if plan.adoption.total or plan.partial or plan.launches != (remaining, remaining):
@@ -268,9 +261,7 @@ def validate_trial_targets(experiment: Experiment) -> None:
     ]
     if not phases:
         return
-    every = read_every_phase_study(
-        validate_ledger(experiment), [phase.name for phase in phases], historical=True
-    )
+    every = read_every_phase_study(validate_ledger(experiment), [phase.name for phase in phases])
     for phase in phases:
         if phase.inherits and every[phase.name]:
             continue
@@ -279,17 +270,7 @@ def validate_trial_targets(experiment: Experiment) -> None:
         )
         name = phase_study_name(experiment, phase, {})
         study = study_named(projected.studies, name)
-        # Any phase of the ledger can lend the study an attempt.
-        lenders = [
-            *projected.studies,
-            *(
-                other
-                for owner, studies in every.items()
-                if owner != phase.name
-                for other in studies
-            ),
-        ]
-        plan = plan_adoption(experiment, phase, {}, study, lenders, study_name=name)
+        plan = plan_adoption(experiment, phase, {}, study, projected.studies, study_name=name)
         judged = study if plan is None else plan.failed
         trials = [] if judged is None else judged.get_trials(deepcopy=False)
         refusal = trial_target_refusal(

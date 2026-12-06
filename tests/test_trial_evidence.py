@@ -159,7 +159,6 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
         from pathlib import Path
         parser = argparse.ArgumentParser()
         parser.add_argument("--x", type=int, required=True)
-        parser.add_argument("--y", type=int, default=0)
         parser.add_argument("--receipt", type=Path, required=True)
         args = parser.parse_args()
         args.receipt.write_text(json.dumps([args.x, os.environ["WANDB_RUN_ID"],
@@ -204,13 +203,8 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
                 gates=[gate],
                 sampler=Sampler(type="random", seed=0),
             ),
-            # A value of its own makes ``next`` capture its own attempt rather than take ``first``'s.
             Phase(
-                name="next",
-                n_trials=1,
-                inherits=["first"],
-                fixed_overrides={"y": 1},
-                sampler=Sampler(type="random", seed=0),
+                name="next", n_trials=1, inherits=["first"], sampler=Sampler(type="random", seed=0)
             ),
         ],
     )
@@ -219,10 +213,9 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
 
     winners = run_experiment(experiment)
 
-    assert winners["next"].attempt_id != winners["first"].attempt_id
     for phase, winner in winners.items():
         assert winner.metric == 0.25 and winner.constraints == {"memory": 3.0}
-        assert winner.effective_overrides == {"x": 7, **({"y": 1} if phase == "next" else {})}
+        assert winner.effective_overrides == {"x": 7}
         capture = winner.objective_provenance["remote_capture"]
         assert capture["run_id"] == winner.attempt_id
         assert "private" not in json.dumps(capture)
@@ -511,7 +504,7 @@ def test_a_pruned_losing_trial_keeps_its_rank_in_every_command(
 
 
 def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> None:
-    """The trial selection picks must keep its directory; the refusal's fix names that path and the bound edit, never a rename, under which the renamed phase takes the same trial and refuses again."""
+    """The trial selection picks must keep its directory; the refusal's fix names that path."""
     experiment = _evidence_experiment(tmp_path, n_trials=2)
     run_experiment(experiment)
     pruned = _losing_trial_dir(experiment, 0)
@@ -520,20 +513,15 @@ def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> 
     expected = f"phase 'p' would select trial 0, whose directory {str(pruned)!r} is gone"
     fix = (
         f"Restore {pruned} if it was moved. `prune` deletes for good: if an edited bound or "
-        "constraint made this trial the selection, restore the earlier bounds."
+        "constraint made this trial the selection, restore the earlier bounds. Otherwise "
+        "rename phase 'p' to retrain its trials in a new study"
     )
-    renamed = experiment.model_copy(
-        update={"phases": [experiment.phases[0].model_copy(update={"name": "q"})]}
-    )
-    with pytest.raises(TrialEvidenceMissingError, match="would select trial 0"):
-        run_experiment(renamed)
 
     for dry_run in (True, False):
         with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)) as excinfo:
             run_experiment(experiment, dry_run=dry_run)
         assert excinfo.value.remediation is not None
         assert excinfo.value.remediation.startswith(fix)
-        assert "rename" not in excinfo.value.remediation
     refusal = inspect_status(experiment, validate_ledger(experiment)).refusals["p"]
     assert expected in str(refusal)
     (table,) = read_trial_tables(experiment).phases

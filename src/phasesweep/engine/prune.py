@@ -29,7 +29,6 @@ from stat import S_ISDIR, S_ISLNK
 
 import optuna
 
-from phasesweep.config.composition import parent_layer
 from phasesweep.config.io import load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.artifacts import read_yaml_or_none
@@ -54,7 +53,6 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.publication import _read_pointer_target, _validate_generation
-from phasesweep.engine.reread import takeable_attempts
 from phasesweep.engine.selection import rank_study
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -79,7 +77,6 @@ from phasesweep.evidence.evaluation import (
     trial_file,
 )
 from phasesweep.runtime.files import entry_exists, file_sha256, fsync_directory
-from phasesweep.runtime.json import JsonObject, json_object
 
 #: Where a confirmed prune moves a trial directory before removing it, inside its phase directory.
 PRUNING_DIR = ".pruning"
@@ -255,10 +252,9 @@ def _recorded_winner_directories(
                 "directory it names.",
                 remediation=f"Restore {path}, then rerun prune.",
             )
-        for reference in directories:
-            assert isinstance(reference, str)
-            # ``<phase>/<name>``; a name holds its attempt, so it is unique across phases.
-            named.setdefault(Path(reference).name, generation)
+        for name in directories:
+            assert isinstance(name, str)
+            named.setdefault(name, generation)
     return named
 
 
@@ -291,21 +287,16 @@ def _owed_work(trial: optuna.trial.FrozenTrial, unmeasured: bool, unreplaced: bo
 
 
 @dataclass
-class _LedgerRows:
-    """What the rows of every study of the configured phases say about their trial directories.
+class _PhaseRows:
+    """What the rows of every study of one phase say about its trial directories."""
 
-    A phase can take an attempt another phase launched, so a directory is judged by every row
-    that names it, whichever phase's study holds the row; a directory's name holds its attempt,
-    so names are unique across phases.
-    """
-
-    #: The producing rows by attempt ID, from the same capture.
+    #: The phase's producing rows by attempt ID, from the same capture.
     attempts: Mapping[str, ProducingAttempt]
     #: Why each directory is kept, by name; the first reason found stands.
     kept: dict[str, str] = field(default_factory=dict)
     #: The rows that name each directory, by name.
     rows: dict[str, list[optuna.trial.FrozenTrial]] = field(default_factory=dict)
-    #: Why no directory can be judged, if a row's directory record is unusable.
+    #: Why no directory of the phase can be judged, if a row's directory record is unusable.
     unresolved: str | None = None
 
     def keep(self, name: str | None, reason: str) -> None:
@@ -318,30 +309,21 @@ class _LedgerRows:
             self.kept.setdefault(name, reason)
 
 
-def _read_rows(
-    experiment: Experiment,
-    studies: Mapping[str, Sequence[optuna.Study]],
-    layers: Mapping[str, JsonObject | None],
-) -> _LedgerRows:
-    """Collect which directories each study's rows name, owe work in, select, or could take.
+def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.Study]) -> _PhaseRows:
+    """Collect which directories each study's rows name, owe work in, or select.
 
-    :param Experiment experiment: Current config, whose phase targets and bounds apply.
-    :param Mapping[str, Sequence[optuna.Study]] studies: Every study of each configured phase
-        from one ledger capture.
-    :param Mapping[str, JsonObject | None] layers: Each phase's parent layer from its parents'
-        latest winners, ``None`` where a parent has none (:func:`takeable_attempts`).
-    :return _LedgerRows: The producing rows, the kept directories and the rows naming each
+    :param Experiment experiment: Current config, whose phase target and bounds apply.
+    :param Phase phase: The phase.
+    :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
+    :return _PhaseRows: The producing rows, the kept directories and the rows naming each
         directory.
     """
-    pairs = [(phase, study) for phase in experiment.phases for study in studies[phase.name]]
-    every = [study for _, study in pairs]
-    found = _LedgerRows(producing_attempts(every))
-    for phase, study in pairs:
+    found = _PhaseRows(producing_attempts(studies))
+    for study in studies:
         ranking = rank_study(study, experiment, phase)
         trials = ranking.trials
         numbered = {trial.number: trial for trial in trials}
         names: dict[int, str] = {}
-        taken: set[int] = set()
         for trial in trials:
             try:
                 recorded = _recorded_trial_dir(trial)
@@ -351,13 +333,9 @@ def _read_rows(
             if recorded is not None:
                 names[trial.number] = recorded.name
                 found.rows.setdefault(recorded.name, []).append(trial)
-                if recorded.parent.name != phase.name:
-                    taken.add(trial.number)
         label = "current winner" if ranking.groups is None else "member of the winning repeat group"
         for member, _ in ranking.members:
-            # A winner taken from another phase's attempt names the phase it wins.
-            owner = f" of phase {phase.name!r}" if member.number in taken else ""
-            found.keep(names.get(member.number), label + owner)
+            found.keep(names.get(member.number), label)
         for number in () if ranking.groups is None else ranking.groups.incomplete_group:
             found.keep(names.get(number), "member of an incomplete repeat group")
         unmeasured = {trial.number for trial in _scheduled_reruns(trials, None)}
@@ -373,12 +351,6 @@ def _read_rows(
                 found.unresolved = f"study {study.study_name!r} trial {trial.number}: {exc}"
                 return found
             found.keep(continued, reason)
-    # Taking an attempt on a later run only reads it, but it can win there, and a winner needs
-    # its directory.
-    for attempt_id, taker in takeable_attempts(experiment, every, layers).items():
-        directory = _recorded_trial_dir(found.attempts[attempt_id].trial)
-        if directory is not None:
-            found.keep(directory.name, f"phase {taker!r} can take its result on its next run")
     return found
 
 
@@ -404,8 +376,7 @@ def _trial_directories(phase_dir: Path) -> Iterator[tuple[Path, int]]:
 def _phase_plan(
     experiment: Experiment,
     phase: Phase,
-    found: _LedgerRows,
-    measurements: Mapping[str, set[_SharedMeasurement]],
+    studies: Sequence[optuna.Study],
     winners: Mapping[str, str],
     kept_links: set[Path],
 ) -> PhasePrune:
@@ -413,14 +384,14 @@ def _phase_plan(
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
-    :param _LedgerRows found: What every configured phase's rows say about the directories.
-    :param Mapping[str, set[_SharedMeasurement]] measurements: Measured files the ledger
-        records, by directory name (:func:`_shared_measurements`).
+    :param Sequence[optuna.Study] studies: Every study of the phase from one ledger capture.
     :param Mapping[str, str] winners: Generation of a winner record naming each directory.
     :param set[Path] kept_links: Links whose targets must survive deletions in every phase.
     :return PhasePrune: The phase's entries and leftovers.
     """
     phase_dir = _phase_dir(experiment, phase.name)
+    found = _read_rows(experiment, phase, studies)
+    measurements = _shared_measurements(studies)
     launches_by_directory = directory_launches(found.attempts)
     entries: list[PruneEntry] = []
     for path, opener in _trial_directories(phase_dir):
@@ -502,27 +473,6 @@ def _phase_plan(
     return PhasePrune(phase, tuple(sorted(entries, key=lambda entry: entry.trial)), leftovers)
 
 
-def _parent_layers(experiment: Experiment) -> dict[str, JsonObject | None]:
-    """Return the parent layer each phase's next run starts from, as far as the winners say.
-
-    :param Experiment experiment: Current config.
-    :return dict[str, JsonObject | None]: Each phase's layer from its parents' latest winners,
-        ``None`` where a parent has no winner yet.
-    """
-    from phasesweep.engine.publication import _resolve_publication_pointer
-    from phasesweep.engine.read import _latest_parent_overrides
-
-    winners = _latest_parent_overrides(experiment, _resolve_publication_pointer(experiment), None)
-    return {
-        phase.name: (
-            json_object(parent_layer(phase, winners))
-            if all(parent in winners for parent in phase.inherits)
-            else None
-        )
-        for phase in experiment.phases
-    }
-
-
 def plan_prune(experiment: Experiment) -> PrunePlan:
     """Judge every trial directory of every configured phase from one lock-free ledger capture, writing nothing.
 
@@ -551,12 +501,10 @@ def plan_prune(experiment: Experiment) -> PrunePlan:
         for phase in experiment.phases
     }
     winners = _recorded_winner_directories(experiment, artifact_paths)
-    found = _read_rows(experiment, studies, _parent_layers(experiment))
-    measurements = _shared_measurements([s for every in studies.values() for s in every])
     kept_links: set[Path] = set()
     plan = PrunePlan(
         tuple(
-            _phase_plan(experiment, phase, found, measurements, winners, kept_links)
+            _phase_plan(experiment, phase, studies[phase.name], winners, kept_links)
             for phase in experiment.phases
         )
     )
@@ -655,11 +603,8 @@ def _retain_results(
         return
     producing = producing_config(launch.generation)
     attempt_dir = _attempt_dir(entry.path.parent, launch.attempt_id)
-    # Gates that test artifacts without reading a value from them stay with the directory. Any
-    # configured phase can hold or take the attempt, and read it under its own gates.
-    paths = read_paths(producing, producing.phase(phase.name)).union(
-        *(read_paths(experiment, reader) for reader in experiment.phases)
-    )
+    # Gates that test artifacts without reading a value from them stay with the directory.
+    paths = read_paths(experiment, phase) | read_paths(producing, producing.phase(phase.name))
     values = {path.relative for path in paths if path.kind == "value"}
     for relative in sorted(values):
         try:

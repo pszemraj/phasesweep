@@ -70,7 +70,7 @@ Persistent storage requires a nonempty `provenance` mapping. Update it whenever 
 
 ## Phase composition
 
-Phases execute in declaration order. `inherits` names earlier phases whose winner values become fixed inputs for the child. Omitting `inherits` never adds an implicit parent. Identical trainer inputs are trained once per experiment: any phase, a renamed one included, [takes a trial another phase already ran](runtime.md#correct-a-reading-setting) with exactly the inputs its own trial would send.
+Phases execute in declaration order. `inherits` names earlier phases whose winner values become fixed inputs for the child. Omitting `inherits` never adds an implicit parent.
 
 Inheritance transfers parameters, not weights or checkpoints. Each trainer invocation owns initialization and any explicitly configured checkpoint loading.
 
@@ -173,7 +173,7 @@ A phase whose `search_space` only gains values keeps its study under the same `n
 
 Every recorded draw keeps its value, and a failed grid cell keeps its retry. A refusal names the values a change would drop. Choices that are strings, booleans or mixed types, any choices under `random` or `tpe`, `repeats.values` and any change under `cmaes` cannot change in place: Optuna fixes a categorical's choices for the life of a study, a new repeat count regroups every recorded trial, and CMA-ES samples a changed range at random.
 
-For those, give the phase a new `name` with the grown space and point every `inherits` of the old name at it: the renamed phase [takes every measured trial](runtime.md#correct-a-reading-setting) whose trainer inputs are unchanged, trains only the added values and selects across all of them, and a phase that inherits it retrains nothing while the winner stays the same. Persistent grids can [retry failed cells by raising their target](runtime.md#retry-fixed-configurations-and-grids).
+An inheriting phase may not search a key that phase sampled, so for new choices add a phase with no `inherits` that sets this phase's other values in its own `fixed_overrides` and searches only the added choices; for CMA-ES, such a phase uses a seeded `random` or `tpe` sampler over the wider range. This reruns nothing, but nothing selects across the two phases either: compare the new phase's winner with the original's by reading both phases' results. Persistent grids can [retry failed cells by raising their target](runtime.md#retry-fixed-configurations-and-grids).
 
 Persistent stochastic searches need `sampler.seed`; [Interrupted trials rerun](runtime.md#interrupted-trials-rerun) explains draw positions and reproducibility. See the [numeric-edge advisory](runtime.md#retry-fixed-configurations-and-grids) and [survivorship check](runtime.md#confound-verdicts) for gaps in coverage.
 
