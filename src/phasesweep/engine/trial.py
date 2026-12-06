@@ -79,6 +79,7 @@ from phasesweep.runtime.process import (
     ProcessResult,
     run_supervised,
 )
+from phasesweep.tracking.models import compose_mlflow_environment
 
 log = logging.getLogger("phasesweep.engine.trial")
 
@@ -306,17 +307,10 @@ def _environment_identity(
         # Track explicit trainer-owned W&B identities, but exclude inherited ids from the cohort.
         env.pop("WANDB_RUN_ID", None)
     if experiment.mlflow is not None:
-        env.pop("MLFLOW_RUN_ID", None)
-        env.pop("MLFLOW_EXPERIMENT_NAME", None)
-        env["MLFLOW_TRACKING_URI"] = experiment.mlflow.tracking_uri
+        env = compose_mlflow_environment(experiment.mlflow, experiment.env, env)
         cohort_names.update(
             ("MLFLOW_TRACKING_URI", "MLFLOW_EXPERIMENT_ID", "MLFLOW_EXPERIMENT_NAME")
         )
-        if experiment.mlflow.experiment_id is not None:
-            env["MLFLOW_EXPERIMENT_ID"] = experiment.mlflow.experiment_id
-        else:
-            env.pop("MLFLOW_EXPERIMENT_ID", None)
-            env["MLFLOW_EXPERIMENT_NAME"] = str(experiment.mlflow.experiment_name)
     passthrough = frozenset(experiment.execution.effective_passthrough_env()) - set(experiment.env)
     # A lookup stops at an entry's first occurrence, so a later repeat never changes what
     # resolves; order and empty entries can, so both are kept.

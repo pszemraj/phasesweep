@@ -650,3 +650,13 @@ def test_missing_mlflow_step_names_requested_and_available_steps() -> None:
         select_observation(history, spec("step", step=5))
     assert "loss" in str(failure.value) and "5" in str(failure.value)
     assert "[0, 2, 10]" in str(failure.value)
+
+
+def test_env_tracking_uri_conflicts_only_with_a_different_target(tmp_path):
+    """An env tracking URI that normalizes to the configured one is no conflict; another target is."""
+    config = native_experiment(tmp_path).model_dump()
+    config["env"] = {"MLFLOW_TRACKING_URI": "HTTP://127.0.0.1:5000/"}
+    Experiment.model_validate(config)
+    config["env"] = {"MLFLOW_TRACKING_URI": "http://127.0.0.1:5001"}
+    with pytest.raises(ValidationError, match="env.MLFLOW_TRACKING_URI conflicts"):
+        Experiment.model_validate(config)

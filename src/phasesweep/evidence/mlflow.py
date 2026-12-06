@@ -16,6 +16,7 @@ from phasesweep.evidence.models import (
 )
 from phasesweep.formats import MLFLOW_QUERY_REVISION
 from phasesweep.runtime.json import dump_json, json_float, json_map, json_object
+from phasesweep.tracking.models import compose_mlflow_environment
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
@@ -50,17 +51,7 @@ def compile_query(experiment: Experiment, gates: list[Gate]) -> MlflowQuery | No
         raise ValueError(
             "mlflow settings require an MLflow objective; standalone or cross-backend publishing is unsupported."
         )
-    configured = experiment.mlflow
-    expected_environment = {
-        "MLFLOW_TRACKING_URI": configured.tracking_uri,
-        "MLFLOW_EXPERIMENT_ID": configured.experiment_id,
-        "MLFLOW_EXPERIMENT_NAME": configured.experiment_name,
-    }
-    for key, value in experiment.env.items():
-        if key == "MLFLOW_RUN_ID" or (
-            key in expected_environment and value != expected_environment[key]
-        ):
-            raise ValueError(f"env.{key} conflicts with PhaseSweep's MLflow run binding.")
+    compose_mlflow_environment(experiment.mlflow, experiment.env, {})
     if any(isinstance(c, WandbExtractor | WandbSummaryRequiredGate) for c in consumers):
         raise ValueError(
             "A sweep must use one remote evidence backend; W&B and MLflow cannot be mixed."

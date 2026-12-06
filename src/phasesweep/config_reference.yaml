@@ -447,7 +447,7 @@ observe: list[object] = []
     extractor: JsonExtractor | JsonEnvelopeExtractor | LogRegexExtractor (required)
 
 # ---------- MLflow target and ownership ----------
-# env may set MLFLOW_TRACKING_URI, MLFLOW_EXPERIMENT_ID or MLFLOW_EXPERIMENT_NAME only to the mlflow block's own normalized value, and never MLFLOW_RUN_ID.
+# env may set MLFLOW_TRACKING_URI, MLFLOW_EXPERIMENT_ID or MLFLOW_EXPERIMENT_NAME only to the mlflow block's own value (an HTTP(S) URI is compared after normalization), and never MLFLOW_RUN_ID.
 # Requires: constraint and observation names and override keys make valid MLflow keys after their phasesweep.* prefix, so acc@1 fails config load.
 
 # Native MLflow integration on one existing experiment: the source of the objective's metrics and the destination of PhaseSweep's result projections.
