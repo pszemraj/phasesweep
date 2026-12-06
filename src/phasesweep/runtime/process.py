@@ -285,9 +285,7 @@ def read_attempt_lifecycle(
     if ended_by is not None and not _is_attempt_end(ended_by):
         raise ValueError(f"Attempt lifecycle field 'ended_by' is invalid at {path}.")
     return_code = payload.get("return_code")
-    if return_code is not None and (
-        isinstance(return_code, bool) or type(return_code) is not int or ended_by != "trainer"
-    ):
+    if return_code is not None and (type(return_code) is not int or ended_by != "trainer"):
         raise ValueError(f"Attempt lifecycle field 'return_code' is invalid at {path}.")
     cleanup_confirmed = payload.get("cleanup_confirmed")
     if cleanup_confirmed is not None and not isinstance(cleanup_confirmed, bool):

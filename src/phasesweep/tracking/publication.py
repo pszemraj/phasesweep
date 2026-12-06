@@ -117,7 +117,7 @@ def _read_delivery(path: Path) -> _Delivery:
                 ("finish", finish is None or isinstance(finish, str)),
                 ("source", isinstance(source, dict)),
                 ("binding", isinstance(binding, dict)),
-                ("projection", isinstance(timestamp, int) and not isinstance(timestamp, bool)),
+                ("projection", type(timestamp) is int),
             )
             if not ok
         ),

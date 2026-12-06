@@ -499,12 +499,7 @@ def _verify_trainer_input_evidence(
         )
     recorded_size = record.get("size_bytes")
     recorded_digest = record.get("sha256")
-    if (
-        not isinstance(recorded_size, int)
-        or isinstance(recorded_size, bool)
-        or recorded_size < 0
-        or not is_sha256_hex(recorded_digest)
-    ):
+    if type(recorded_size) is not int or recorded_size < 0 or not is_sha256_hex(recorded_digest):
         raise TrialEvidenceMissingError(
             f"{subject} has an invalid size or content identity in its "
             f"{TRAINER_INPUT_ATTR!r} record."

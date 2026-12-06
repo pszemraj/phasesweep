@@ -389,7 +389,7 @@ def read_stale_process_identity(
         :return int: The field's value.
         """
         value = payload.get(field)
-        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        if type(value) is not int or value <= 0:
             raise ValueError(f"Trial process identity field {field!r} is invalid at {path}.")
         return value
 

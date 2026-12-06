@@ -105,7 +105,7 @@ def _parse_winner_source(data: object, *, expected_phase: str) -> WinnerSource:
     if phase != expected_phase:
         raise ValueError(f"winner_source names phase {phase!r}, expected {expected_phase!r}")
     trial_number = data["trial_number"]
-    if not isinstance(trial_number, int) or isinstance(trial_number, bool):
+    if type(trial_number) is not int:
         raise ValueError("invalid winner_source trial_number")
     generation_id = data["generation_id"]
     attempt_id = data["attempt_id"]
