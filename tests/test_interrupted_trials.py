@@ -1045,7 +1045,6 @@ def test_recovery_preview_names_trial_group_liveness(
         record,
         context="RUNNING trial 0",
         evidence_action=OperatorAction.RESTORE_TREE,
-        lifecycle_settles=True,
         confirm=False,
     )
     assert not signalled
@@ -1064,7 +1063,6 @@ def test_recovery_preview_names_trial_group_liveness(
                 record,
                 context="RUNNING trial 0",
                 evidence_action=OperatorAction.RESTORE_TREE,
-                lifecycle_settles=True,
                 confirm=True,
             )
     else:
@@ -1072,7 +1070,6 @@ def test_recovery_preview_names_trial_group_liveness(
             record,
             context="RUNNING trial 0",
             evidence_action=OperatorAction.RESTORE_TREE,
-            lifecycle_settles=True,
             confirm=True,
         )
     assert signalled == ([12345] if should_signal else [])

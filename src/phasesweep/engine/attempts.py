@@ -38,6 +38,7 @@ from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
     OVERRIDES_ATTR,
     RETURN_CODE_ATTR,
+    TRAINER_ENV_DIGEST_ATTR,
     TRAINER_INPUT_ATTR,
     TRIAL_OUTCOME_ATTR,
     RecoveredTrialState,
@@ -120,7 +121,7 @@ class _PreflightCleanupReport:
     inspection_messages: dict[_AttemptRecord, str] | None = None
     """Deferred preview messages, replaced when a study requires stricter inspection."""
     settled_studies: dict[str, optuna.Study] = field(default_factory=dict)
-    """Studies the registry scan settled a trial in, by name, which may belong to a phase the
+    """Studies a scan settled a trial in, by name; a registry scan's may belong to a phase the
     config no longer names, so recovery can refresh that phase's ``trials.csv``."""
 
     def mark_uncertain(self, error: BaseException) -> None:
@@ -586,6 +587,94 @@ def _record_recovery_interruption(study: optuna.Study, trial: optuna.trial.Froze
         _record_stale_trial_outcome(study, trial)
 
 
+def _record_trial_environment(study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
+    """Record the environment digest a stale trial's allocation implies when the trial recorded none.
+
+    :param optuna.Study study: Study holding the trial and its allocation context.
+    :param optuna.trial.FrozenTrial trial: The trial as read before settlement.
+    """
+    from phasesweep.engine.study_policy import _trial_environment
+
+    environment = _trial_environment(study, trial)
+    if environment is not None and environment != trial.user_attrs.get(TRAINER_ENV_DIGEST_ATTR):
+        optuna.Trial(study, trial._trial_id).set_user_attr(TRAINER_ENV_DIGEST_ATTR, environment)
+
+
+def _settle_stale_attempt(
+    study: optuna.Study,
+    trial: optuna.trial.FrozenTrial,
+    record: _AttemptRecord | None,
+    *,
+    terminal: bool,
+    context: str | None,
+    evidence_action: OperatorAction,
+    confirm: bool,
+    experiment: Experiment,
+    report: _PreflightCleanupReport,
+) -> bool:
+    """Resolve a stale trial's attempt, then confirm a terminal trial's cleanup or settle a RUNNING one, for the registry and study scans alike.
+
+    :param optuna.Study study: Study containing ``trial``.
+    :param optuna.trial.FrozenTrial trial: A RUNNING trial, or a cleanup-uncertain terminal one.
+    :param _AttemptRecord | None record: The trial's attempt, ``None`` when it recorded none.
+    :param bool terminal: Whether ``trial`` is terminal.
+    :param str | None context: Discovery source named in refusals, or ``None`` when the attempt
+        launched nothing to resolve.
+    :param OperatorAction evidence_action: Remedy for invalid lifecycle or identity evidence.
+    :param bool confirm: Clean the process group and settle the trial; False only inspects.
+    :param Experiment experiment: Recovery invocation supplying the artifact root.
+    :param _PreflightCleanupReport report: Collector of process actions, uncertain attempts and counts.
+    :raises ProcessCleanupUncertainError: The process could not be proven gone.
+    :raises StudyStorageUnavailableError: A settlement could not be recorded.
+    :return bool: Whether the trial was settled, or would be; False while its finished training
+        awaits extraction.
+    """
+    if record is not None and context is not None:
+        try:
+            report.process_actions[record] = _resolve_attempt(
+                record,
+                context=context,
+                evidence_action=evidence_action,
+                confirm=confirm,
+                terminal=terminal,
+                before_terminate=(
+                    None if terminal else partial(_record_recovery_interruption, study, trial)
+                ),
+                inspection_messages=report.inspection_messages,
+            )
+        except ProcessCleanupUncertainError:
+            report.uncertain_attempt_ids.add(record.attempt_id)
+            raise
+    if confirm and terminal:
+        _record_cleanup_recovery(study, trial)
+    elif confirm:
+        _record_trial_environment(study, trial)
+        # A registry entry is written before the trial's own identity attributes.
+        ids = () if record is None else (record.attempt_id, record.generation_id)
+        try:
+            for key, value in zip((ATTEMPT_ID_ATTR, GENERATION_ID_ATTR), ids, strict=False):
+                if value is not None and trial.user_attrs.get(key) is None:
+                    optuna.Trial(study, trial._trial_id).set_user_attr(key, value)
+        except Exception as exc:
+            raise _settlement_error(study, trial, "restore its attempt identity", exc) from exc
+        if not _fail_stale_running_trial(
+            study, trial, record=record, experiment=experiment, report=report
+        ):
+            return False
+        log.info(
+            "Confirmed process cleanup for RUNNING trial %d in study %s",
+            trial.number,
+            study.study_name,
+        )
+    if confirm:
+        report.settled_studies[study.study_name] = study
+    if terminal:
+        report.cleanup_recovered_trials += 1
+    else:
+        report.reaped_running_trials += 1
+    return True
+
+
 def _registry_attempt_fail_stale_trial(
     entry: _RegisteredAttempt,
     entry_path: Path,
@@ -648,6 +737,29 @@ def _registry_attempt_fail_stale_trial(
             f"{entry.study_name!r} records {stored_generation_id!r}."
         )
 
+    context = f"Attempt registry entry {entry_path}"
+    if study is not None and trial is not None:
+        # The entry's own trial settles as the study scan settles it, which a terminal trial
+        # does only once both identities tie it to this entry.
+        terminal = (
+            stored_attempt_id is not None
+            and stored_generation_id is not None
+            and bool(_cleanup_uncertain_trials(study, [trial]))
+        )
+        if terminal or trial.state == optuna.trial.TrialState.RUNNING:
+            settled = _settle_stale_attempt(
+                study,
+                trial,
+                record,
+                terminal=terminal,
+                context=context,
+                evidence_action=OperatorAction.RESTORE_TREE,
+                confirm=True,
+                experiment=experiment,
+                report=report,
+            )
+            return "pending" if not settled else "recovered" if terminal else "reaped"
+
     def require_owning_ledger() -> None:
         """Keep a live attempt untouched until its owning ledger can be read."""
         if unreachable:
@@ -656,18 +768,13 @@ def _registry_attempt_fail_stale_trial(
                 "cannot be read. Nothing was signalled; retry when its ledger is available."
             )
 
+    # No trial of this entry is RUNNING or awaits its cleanup, so none can record an interruption.
     report.process_actions[record] = _resolve_attempt(
         record,
-        context=f"Attempt registry entry {entry_path}",
+        context=context,
         evidence_action=OperatorAction.RESTORE_TREE,
-        lifecycle_settles=True,
         confirm=confirm,
         before_signal=require_owning_ledger,
-        before_terminate=(
-            None
-            if study is None or trial is None
-            else partial(_record_recovery_interruption, study, trial)
-        ),
         inspection_messages=report.inspection_messages,
     )
     if not confirm:
@@ -683,44 +790,18 @@ def _registry_attempt_fail_stale_trial(
         return "unreachable"
     if study is None or trial is None:
         return "terminal"
-    if trial.state != optuna.trial.TrialState.RUNNING:
-        recovered = trial.number in _cleanup_recovered_trial_numbers(study)
-        if trial.state.is_finished() and (recovered or _trial_requires_cleanup_recovery(trial)):
-            if stored_attempt_id is None or stored_generation_id is None:
-                raise ProcessCleanupUncertainError(
-                    f"Attempt registry entry {entry_path} cannot be matched to terminal "
-                    f"trial {trial.number} in study {entry.study_name!r}: its attempt or "
-                    "generation identity is missing.",
-                    action=OperatorAction.RESTORE_LEDGER,
-                )
-            if not recovered:
-                _record_cleanup_recovery(study, trial)
-                report.cleanup_recovered_trials += 1
-            report.settled_studies[study.study_name] = study
-            return "recovered"
-        return "terminal"
-    if stored_attempt_id is None or stored_generation_id is None:
-        try:
-            active_trial = optuna.Trial(study, trial._trial_id)
-            if stored_attempt_id is None:
-                active_trial.set_user_attr(ATTEMPT_ID_ATTR, record.attempt_id)
-            if stored_generation_id is None:
-                active_trial.set_user_attr(GENERATION_ID_ATTR, record.generation_id)
-        except Exception as exc:
-            raise _settlement_error(study, trial, "restore its attempt identity", exc) from exc
-    settled = _fail_stale_running_trial(
-        study, trial, record=record, experiment=experiment, report=report
-    )
-    if not settled:
-        return "pending"
-    report.reaped_running_trials += 1
-    report.settled_studies[study.study_name] = study
-    log.info(
-        "Confirmed process cleanup for RUNNING trial %d in study %s via the attempt registry",
-        trial.number,
-        entry.study_name,
-    )
-    return "reaped"
+    recovered = trial.number in _cleanup_recovered_trial_numbers(study)
+    if trial.state.is_finished() and (recovered or _trial_requires_cleanup_recovery(trial)):
+        if stored_attempt_id is None or stored_generation_id is None:
+            raise ProcessCleanupUncertainError(
+                f"Attempt registry entry {entry_path} cannot be matched to terminal "
+                f"trial {trial.number} in study {entry.study_name!r}: its attempt or "
+                "generation identity is missing.",
+                action=OperatorAction.RESTORE_LEDGER,
+            )
+        report.settled_studies[study.study_name] = study
+        return "recovered"
+    return "terminal"
 
 
 def _preflight_active_attempts(
@@ -835,8 +916,8 @@ def _resolve_attempt(
     *,
     context: str,
     evidence_action: OperatorAction,
-    lifecycle_settles: bool,
     confirm: bool,
+    terminal: bool = False,
     before_signal: Callable[[], None] | None = None,
     before_terminate: Callable[[], None] | None = None,
     inspection_messages: dict[_AttemptRecord, str] | None = None,
@@ -846,10 +927,11 @@ def _resolve_attempt(
     :param _AttemptRecord record: Attempt identity and evidence directory to resolve.
     :param str context: Discovery source, including its registry path or study and trial.
     :param OperatorAction evidence_action: Remedy for invalid lifecycle or identity evidence.
-    :param bool lifecycle_settles: Whether lifecycle evidence can prove cleanup, as
-        :func:`_attempt_process_resolution` reads it; False for terminal cleanup uncertainty,
-        which needs a valid identity.
     :param bool confirm: Clean the process group; False validates evidence without signalling.
+    :param bool terminal: The attempt's trial is terminal, its run having recorded its cleanup
+        as unconfirmed, defaults to False. That record outranks a lifecycle claim of exit, so
+        only a launch that provably started no process settles without a valid identity, and a
+        preview offers no result to wait for.
     :param Callable[[], None] | None before_signal: Confirm authority before requesting any signal.
     :param Callable[[], None] | None before_terminate: Preserve the owning trainer outcome before directly terminating a live group.
     :param dict[_AttemptRecord, str] | None inspection_messages: Collect one preview message per attempt instead of logging immediately.
@@ -887,24 +969,23 @@ def _resolve_attempt(
                 action=evidence_action,
             ) from exc
 
-    if lifecycle_settles:
-        lifecycle = read_lifecycle()
-        resolution = _attempt_process_resolution(record.attempt_dir, lifecycle)
-        if resolution == "payload_withheld":
-            report(
-                f"{label}: lifecycle=launching with no process identity: no worker received "
-                "its payload; settles without signalling.",
-                level=logging.INFO,
-            )
-            return False
-        if resolution != "identity":
-            assert lifecycle is not None
-            report(
-                f"{label}: lifecycle={lifecycle.state} ended_by={lifecycle.ended_by} "
-                f"rc={lifecycle.return_code} confirms cleanup without signalling.",
-                level=logging.INFO,
-            )
-            return False
+    lifecycle = read_lifecycle()
+    resolution = _attempt_process_resolution(record.attempt_dir, lifecycle)
+    if resolution == "payload_withheld":
+        report(
+            f"{label}: lifecycle=launching with no process identity: no worker received "
+            "its payload; settles without signalling.",
+            level=logging.INFO,
+        )
+        return False
+    if resolution == "allocated" or (resolution == "exited" and not terminal):
+        assert lifecycle is not None
+        report(
+            f"{label}: lifecycle={lifecycle.state} ended_by={lifecycle.ended_by} "
+            f"rc={lifecycle.return_code} confirms cleanup without signalling.",
+            level=logging.INFO,
+        )
+        return False
     try:
         identity = read_stale_process_identity(
             record.attempt_dir, expected_attempt_id=record.attempt_id
@@ -925,7 +1006,7 @@ def _resolve_attempt(
         }[decision.action]
         if (
             decision.action in {"terminate", "guardian"}
-            and lifecycle_settles
+            and not terminal
             and record.trial_number is not None
         ):
             action += (

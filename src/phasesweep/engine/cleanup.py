@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Sequence
-from functools import partial
 from typing import NamedTuple
 
 import optuna
@@ -14,13 +12,12 @@ from phasesweep.engine.attempts import (
     _AttemptRecord,
     _cleanup_recovered_trial_numbers,
     _cleanup_uncertain_trials,
-    _fail_stale_running_trial,
     _PreflightCleanupReport,
     _record_cleanup_recovery,
-    _record_recovery_interruption,
     _record_stale_trial_outcome,
+    _record_trial_environment,
     _record_unfinished_trial_outcome,
-    _resolve_attempt,
+    _settle_stale_attempt,
     _stale_trial_settlement,
     _trial_attempt,
 )
@@ -29,16 +26,13 @@ from phasesweep.engine.paths import _trial_dir_for
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
-    TRAINER_ENV_DIGEST_ATTR,
     TRIAL_DIR_ATTR,
     TRIAL_OUTCOME_ATTR,
     _trial_outcome_payload,
     _unique_trial_outcomes,
 )
-from phasesweep.engine.study_policy import _trial_environment
 from phasesweep.errors import OperatorAction, ProcessCleanupUncertainError
 
-log = logging.getLogger(__name__)
 _RUNNING = optuna.trial.TrialState.RUNNING
 
 
@@ -83,13 +77,7 @@ def project_stale_trials(
         for trial in mirror.get_trials(deepcopy=False, states=(_RUNNING,)):
             outcome = outcomes.get(trial.number)
             settlement = _stale_trial_settlement(trial, outcome)
-            environment = _trial_environment(mirror, trial)
-            if environment is not None and environment != trial.user_attrs.get(
-                TRAINER_ENV_DIGEST_ATTR
-            ):
-                optuna.Trial(mirror, trial._trial_id).set_user_attr(
-                    TRAINER_ENV_DIGEST_ATTR, environment
-                )
+            _record_trial_environment(mirror, trial)
             if settlement.state == "EVIDENCE_PENDING":
                 evidence_pending = True
                 if not assume_pending_failures:
@@ -155,23 +143,10 @@ def _recover_study_trials(
             continue
         attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
         record: _AttemptRecord | None = None
+        launched = terminal or TRIAL_DIR_ATTR in trial.user_attrs
         try:
-            if terminal or TRIAL_DIR_ATTR in trial.user_attrs:
+            if launched:
                 record = _trial_attempt(trial, phase_name)
-                report.process_actions[record] = _resolve_attempt(
-                    record,
-                    context=(
-                        f"{'Finished' if terminal else 'RUNNING'} trial {trial.number} "
-                        f"in study {study.study_name!r}"
-                    ),
-                    evidence_action=OperatorAction.INSPECT_LOGS,
-                    lifecycle_settles=not terminal,
-                    confirm=confirm,
-                    before_terminate=(
-                        None if terminal else partial(_record_recovery_interruption, study, trial)
-                    ),
-                    inspection_messages=report.inspection_messages,
-                )
             elif isinstance(attempt_id, str) and attempt_id:
                 # Launch records the directory before any process can start, so this attempt
                 # launched nothing; its registry entry may still name it.
@@ -183,31 +158,25 @@ def _recover_study_trials(
             if isinstance(attempt_id, str) and attempt_id:
                 report.uncertain_attempt_ids.add(attempt_id)
             raise
-        if confirm and terminal:
-            _record_cleanup_recovery(study, trial)
-        elif confirm:
-            environment = _trial_environment(study, trial)
-            if environment is not None and environment != trial.user_attrs.get(
-                TRAINER_ENV_DIGEST_ATTR
-            ):
-                optuna.Trial(study, trial._trial_id).set_user_attr(
-                    TRAINER_ENV_DIGEST_ATTR, environment
-                )
-            if not _fail_stale_running_trial(
-                study, trial, record=record, experiment=experiment, report=report
-            ):
-                continue
-            log.info(
-                "Confirmed process cleanup for RUNNING trial %d in study %s",
-                trial.number,
-                study.study_name,
-            )
+        if not _settle_stale_attempt(
+            study,
+            trial,
+            record,
+            terminal=terminal,
+            context=(
+                f"{'Finished' if terminal else 'RUNNING'} trial {trial.number} "
+                f"in study {study.study_name!r}"
+                if launched
+                else None
+            ),
+            evidence_action=OperatorAction.INSPECT_LOGS,
+            confirm=confirm,
+            experiment=experiment,
+            report=report,
+        ):
+            continue
         if recovered_attempts is not None and record is not None:
             recovered_attempts[record.attempt_id] = record
-        if terminal:
-            report.cleanup_recovered_trials += 1
-        else:
-            report.reaped_running_trials += 1
 
 
 def _previously_recovered_attempt_locations(

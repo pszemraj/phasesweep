@@ -18,7 +18,6 @@ import yaml
 from optuna.trial import TrialState
 
 import phasesweep.engine.attempts as attempts_module
-import phasesweep.engine.cleanup as cleanup_module
 import phasesweep.engine.generation as generation_module
 import phasesweep.engine.guards as guards_module
 import phasesweep.engine.phase as phase_module
@@ -207,9 +206,8 @@ def leave_cleanup_uncertain_attempt(experiment, monkeypatch, **run_kwargs):
 
     with monkeypatch.context() as patch:
         patch.setattr(phase_module, "launch_trial", uncertain_launch)
-        # The registry pass and the terminal-trial pass each resolve attempts through their own name.
+        # The registry pass and the terminal-trial pass both resolve attempts through this name.
         patch.setattr(attempts_module, "_resolve_attempt", unproven)
-        patch.setattr(cleanup_module, "_resolve_attempt", unproven)
         with pytest.raises(UnsafeProcessCleanupError):
             run_experiment(experiment, **run_kwargs)
     study = addressed_phase_study(experiment, "depth")
