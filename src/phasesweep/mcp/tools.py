@@ -24,7 +24,6 @@ from phasesweep.config.reference import (
     reference_notes,
     top_level_entries,
 )
-from phasesweep.engine.artifacts import resume_start
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
     PublicationAccessError,
@@ -37,7 +36,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.read import read_result
-from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart
+from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
 from phasesweep.mcp.audit import AUDIT_LOG_NAME, AuditLogger
 from phasesweep.mcp.errors import (
     CHECK_CATALOG_COMMAND,

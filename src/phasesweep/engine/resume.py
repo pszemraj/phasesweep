@@ -135,6 +135,17 @@ def _preflight_skipped_winners(
         raise mapped from None
 
 
+def resume_start(experiment: Experiment, phase_name: str) -> str | None:
+    """Name the phase to resume from after a resume refused a skipped phase's winner.
+
+    :param Experiment experiment: The experiment being resumed.
+    :param str phase_name: The skipped phase whose winner was refused.
+    :return str | None: That phase, or ``None`` when it is the first phase, where a run with
+        no resume point is the same step.
+    """
+    return None if phase_name == experiment.phases[0].name else phase_name
+
+
 def bounds_restart(experiment: Experiment, phase_name: str) -> tuple[str | None, str]:
     """Name where to resume after changed bounds refused a skipped winner, and what that does.
 
@@ -145,7 +156,7 @@ def bounds_restart(experiment: Experiment, phase_name: str) -> tuple[str | None,
     """
     if experiment.persistent:
         return phase_name, "to reselect from the phase's recorded trials"
-    start = artifact_io.resume_start(experiment, phase_name)
+    start = resume_start(experiment, phase_name)
     if start is None:
         return None, "to start every phase again"
     return start, "to run it and the phases after it again"
@@ -181,7 +192,7 @@ def _load_winner(
             if publication is None
             else "The last published generation holds no winner for it."
         )
-        start = artifact_io.resume_start(experiment, phase.name)
+        start = resume_start(experiment, phase.name)
         if start is not None:
             step = f"Run with `--from-phase {start}` so the phase missing its winner runs first."
         elif experiment.persistent:

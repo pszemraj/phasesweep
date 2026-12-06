@@ -310,14 +310,3 @@ def _warn_environment_drift(
         differences or f"{short_digest(stored_digest)} -> {short_digest(current.digest)}",
         experiment.execution.inherit_env,
     )
-
-
-def resume_start(experiment: Experiment, phase_name: str) -> str | None:
-    """Name the phase to resume from after a resume refused a skipped phase's winner.
-
-    :param Experiment experiment: The experiment being resumed.
-    :param str phase_name: The skipped phase whose winner was refused.
-    :return str | None: That phase, or ``None`` when it is the first phase, where a run with
-        no resume point is the same step.
-    """
-    return None if phase_name == experiment.phases[0].name else phase_name

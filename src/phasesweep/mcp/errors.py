@@ -510,7 +510,7 @@ def relaunch_step(start: str | None, purpose: str) -> str:
     """Spell the ``launch_run`` call that resumes from the phase a refusal names.
 
     :param str | None start: Phase to resume from, from
-        :func:`phasesweep.engine.artifacts.resume_start`; ``None`` for a launch without one.
+        :func:`phasesweep.engine.resume.resume_start`; ``None`` for a launch without one.
     :param str purpose: What the launch does, such as ``so that phase runs first``.
     :return str: The step, without a full stop.
     """
