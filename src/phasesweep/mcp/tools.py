@@ -278,12 +278,14 @@ class PhaseSweepMCP:
             self._reload_refusal = refusal
             return registry, refusal
 
-    def _catalog_status(self) -> JsonObject:
+    @staticmethod
+    def _catalog_status(refusal: _CatalogReloadRefusal | None) -> JsonObject:
         """Report whether responses come from a catalog whose reread was refused.
 
+        :param _CatalogReloadRefusal | None refusal: The refusal of the reread this call made,
+            so the status agrees with the capabilities built from that same reread.
         :return JsonObject: Staleness, refusal reason and the operator's remedy.
         """
-        refusal = self._reload_refusal
         return {
             "stale": refusal is not None,
             "reload_refusal": refusal.reason if refusal is not None else None,
@@ -320,7 +322,7 @@ class PhaseSweepMCP:
             "experiments": page,
             "total_count": total_count,
             "next_cursor": str(next_offset) if next_offset < total_count else None,
-            "catalog_status": self._catalog_status(),
+            "catalog_status": self._catalog_status(refusal),
         }
 
     @staticmethod
@@ -394,7 +396,7 @@ class PhaseSweepMCP:
                 reg.capabilities if refusal is None else without_launch(reg.capabilities)
             ),
             "phases": phases,
-            "catalog_status": self._catalog_status(),
+            "catalog_status": self._catalog_status(refusal),
         }
 
     def latest_run(self, experiment_id: str) -> JsonObject:
@@ -405,15 +407,16 @@ class PhaseSweepMCP:
         :return JsonObject: The run, or ``found=false``.
         """
         # An entry that failed to load still has runs to report.
+        registry, refusal = self._refresh_registry()
         with contextlib.suppress(CatalogEntryInvalidError):
-            self._refresh_registry()[0].get(experiment_id)
+            registry.get(experiment_id)
         handle = self._runs.latest_run_for(experiment_id)
         run = self._run_payload(handle) if handle is not None else None
         return {
             "experiment_id": experiment_id,
             "found": run is not None,
             "run": run,
-            "catalog_status": self._catalog_status(),
+            "catalog_status": self._catalog_status(refusal),
         }
 
     def _run_payload(
@@ -499,7 +502,7 @@ class PhaseSweepMCP:
                 self._runs, handle, json_required(run["state"], str, label="state")
             ),
         )
-        result["catalog_status"] = self._catalog_status()
+        result["catalog_status"] = self._catalog_status(self._reload_refusal)
         return result
 
     async def await_run(
@@ -690,7 +693,7 @@ class PhaseSweepMCP:
             force_snapshot_unavailable=read.source == "terminal_snapshot_unavailable",
             publication_integrity=status.publication_integrity,
         )
-        result["catalog_status"] = self._catalog_status()
+        result["catalog_status"] = self._catalog_status(self._reload_refusal)
         return result
 
     def _result_source(

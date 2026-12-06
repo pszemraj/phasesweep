@@ -19,7 +19,7 @@ from phasesweep.mcp.errors import (
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore
 from phasesweep.mcp.tool_names import TOOL_LAUNCH_RUN
-from phasesweep.mcp.tools import PhaseSweepMCP
+from phasesweep.mcp.tools import PhaseSweepMCP, _CatalogReloadRefusal
 from tests.mcp_helpers import (
     ALLOW_SIDE_EFFECTS,
     call_mcp_tool,
@@ -245,6 +245,26 @@ def test_startup_with_a_failed_entry_serves_the_rest_and_refuses_launch_until_fi
     assert app.validate("broken")["experiment_id"] == "broken"
     assert app.launch("srv")["experiment_id"] == "srv"
     assert len(_messages(caplog, "reloaded catalog")) == 1
+
+
+def test_catalog_status_reports_the_refusal_its_own_page_was_built_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refusal another call records after this call's reread never makes the page contradict itself."""
+    _config, app, _registry, _store = side_effect_app(tmp_path)
+    refresh = app._refresh_registry
+
+    def refresh_then_other_call_refuses() -> tuple[Registry, _CatalogReloadRefusal | None]:
+        result = refresh()
+        app._reload_refusal = _CatalogReloadRefusal("invalid", "another call's refusal", ())
+        return result
+
+    monkeypatch.setattr(app, "_refresh_registry", refresh_then_other_call_refuses)
+
+    listed = app.list_experiments()
+
+    assert listed["experiments"][0]["capabilities"]["launch"] is True
+    assert listed["catalog_status"]["stale"] is False
 
 
 def test_changed_state_dir_refuses_launch_and_keeps_the_original_store(tmp_path: Path) -> None:
