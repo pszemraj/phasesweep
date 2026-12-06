@@ -779,9 +779,9 @@ def _extract_log_regex(
     :param JsonObject | None provenance: Optional sink for the digest, selected 1-based line
         and numeric match count.
     :raises ExtractorError: The log is missing, outside the attempt, unreadable, stale, has
-        no numeric match, has a non-finite match under ``min`` or ``max``, or a searched line
-        is invalid UTF-8; a :class:`NothingToScoreError` for a missing log or a captured
-        stream with no match in a reused directory.
+        no numeric match, or has a non-finite match under ``min`` or ``max``; a
+        :class:`NothingToScoreError` for a missing log or a captured stream with no match in a
+        reused directory.
     :return float: Selected match value.
     """
     try:
@@ -799,7 +799,8 @@ def _extract_log_regex(
     pattern = re.compile(cfg.pattern)
 
     # Preserve original bytes for hashing and universal-newline boundaries for matching.
-    # Only lines eligible for matching require strict UTF-8 decoding.
+    # A line is matched as text with replacement characters for invalid bytes, so a stray byte
+    # in a progress bar cannot void the run; the digest covers the bytes as written.
     hasher = hashlib.sha256()
     size_bytes = 0
     result: float | None = None
@@ -816,7 +817,7 @@ def _extract_log_regex(
                     # Value already selected; keep reading only to finish the
                     # whole-file digest.
                     continue
-                line = raw_line.decode("utf-8")
+                line = raw_line.decode("utf-8", errors="replace")
                 if line.endswith("\r\n"):
                     line = line[:-2] + "\n"
                 elif line.endswith("\r"):
@@ -851,8 +852,6 @@ def _extract_log_regex(
                             result, result_line = v, line_no
                     if cfg.select == "first":
                         break
-    except UnicodeError as exc:
-        raise ExtractorError(f"Log file is not valid UTF-8 at {target}: {exc}") from exc
     except OSError as exc:
         raise ExtractorError(f"Could not read log file at {target}: {exc}") from exc
 
