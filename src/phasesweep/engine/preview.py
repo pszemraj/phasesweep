@@ -57,13 +57,13 @@ from phasesweep.engine.optuna import (
     study_named,
 )
 from phasesweep.engine.paths import _phase_dir
-from phasesweep.engine.phase import (
+from phasesweep.engine.reread import AdoptionPlan, plan_adoption
+from phasesweep.engine.resume import (
     _judge_recorded_phase,
     _PhaseResume,
     _replay_met_target,
     _winner_completion,
 )
-from phasesweep.engine.reread import AdoptionPlan, plan_adoption
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     Winner,

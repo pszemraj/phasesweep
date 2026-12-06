@@ -1,10 +1,11 @@
-"""Resume winner and persistent-study top-up preflight."""
+"""Resume winner, replay and continuation decisions, and persistent-study top-up preflight."""
 
 from __future__ import annotations
 
 import contextlib
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 
 import optuna
 
@@ -14,25 +15,39 @@ import phasesweep.engine.fingerprints as fingerprint_ops
 import phasesweep.engine.paths as path_ops
 import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.study_policy as study_policy_ops
+from phasesweep.config.composition import winner_overrides
 from phasesweep.config.io import load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import trial_target_refusal
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import (
+    NoFeasibleTrialError,
     PhaseTimeoutError,
+    ReplayWithoutFeasibleTrialError,
     ResumeBoundsChangedError,
     ResumeWinnerMissingError,
     StudyFingerprintMismatchError,
+    StudySchemaMismatchError,
     TrialTargetRefusedError,
     WinnerIntegrityError,
     phase_timeout,
 )
-from phasesweep.engine.optuna import study_named
+from phasesweep.engine.fingerprints import _inherited_override_payload
+from phasesweep.engine.optuna import _measured_trial_count, study_named
 from phasesweep.engine.publication_validation import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
-from phasesweep.engine.state import Winner, _recorded_identity
+from phasesweep.engine.selection import _phase_refusal, select_winner
+from phasesweep.engine.state import Winner, WinnerSource, _finished_trials, _recorded_identity
+from phasesweep.engine.study_policy import (
+    _AcceptedPartialDecision,
+    _at_accepted_partial_target,
+    _load_accepted_partial_decision,
+    _PhasePolicyState,
+    _standing_abort,
+    _validate_trial_target,
+)
 from phasesweep.errors import OperatorAction, short_digest
-from phasesweep.runtime.json import json_map, json_object, json_required
+from phasesweep.runtime.json import JsonObject, json_map, json_object, json_required
 
 # The only way past a skipped phase's published winner when no study outlives the run.
 _WITHOUT_FROM_PHASE_IN_MEMORY = "without --from-phase to start every phase again"
@@ -374,3 +389,237 @@ def _preflight_reached_fingerprint(
     if study is None or _recorded_identity(study) is None:
         return
     fingerprint_ops._verify_fingerprint(study, experiment, phase, inherited)
+
+
+def _winner_completion(
+    *,
+    requested_trials: int,
+    finished_trials: int,
+    measured_trials: int,
+    incomplete: bool,
+    reason: str | None,
+    timeout_scope: str | None,
+) -> JsonObject:
+    """Build the completion metadata a phase's winner persists.
+
+    :param int requested_trials: Trial target the phase was configured to reach.
+    :param int finished_trials: Finished trial count backing this completion.
+    :param int measured_trials: Finished trials that measured their values, feasible or not.
+    :param bool incomplete: Whether the phase stopped short of its trial target.
+    :param str | None reason: Why the phase is incomplete, or ``None`` when complete.
+    :param str | None timeout_scope: Timeout guard that stopped the phase, or ``None``.
+    :return JsonObject: Completion metadata in the shape ``Winner.completion`` expects.
+    """
+    return {
+        "requested_trials": requested_trials,
+        "finished_trials": finished_trials,
+        "measured_trials": measured_trials,
+        "incomplete": incomplete,
+        "reason": reason,
+        "timeout_scope": timeout_scope,
+    }
+
+
+def _select_phase_winner(
+    experiment: Experiment,
+    phase: Phase,
+    inherited_winners: dict[str, Winner],
+    study: optuna.Study,
+    *,
+    phase_fingerprint: str,
+    completion: JsonObject,
+    study_outcome_sequence: int,
+    deadline_scope: str | None,
+    verify_evidence: bool = True,
+    emit_advisories: bool = True,
+) -> Winner:
+    """Select the phase winner and preserve its execution identity.
+
+    :param Experiment experiment: Parsed experiment config.
+    :param Phase phase: Phase whose winner is selected.
+    :param dict[str, Winner] inherited_winners: Winners from earlier phases in the chain.
+    :param optuna.Study study: Study whose completed trials supply the winner.
+    :param str phase_fingerprint: Verified semantic fingerprint for the phase.
+    :param JsonObject completion: Completion metadata persisted with the winner.
+    :param int study_outcome_sequence: Last durable outcome sequence that stood at selection.
+    :param str | None deadline_scope: The deadline that cut the phase short, if one did.
+    :param bool verify_evidence: Whether to verify the winner's evidence and environment.
+    :param bool emit_advisories: Whether to log fresh selection diagnostics.
+    :raises NoFeasibleTrialError: No trial is complete, feasible and inside the metric's bounds.
+    :raises PhaseTimeoutError: No trial is feasible and ``deadline_scope`` is set.
+    :raises TrialEvidenceMissingError: The selected trial's evidence is missing or altered.
+    :return Winner: The selected winner with composed overrides and source identity.
+    """
+    try:
+        winner = select_winner(
+            study,
+            experiment,
+            phase_name=phase.name,
+            emit_advisories=emit_advisories,
+            verify_evidence=verify_evidence,
+        )
+    except NoFeasibleTrialError as exc:
+        if deadline_scope is None:
+            raise
+        raise phase_timeout(
+            f"Phase {phase.name!r} hit its {deadline_scope} deadline before any trial completed "
+            "inside the metric bounds and constraints; no winner can be selected.",
+            scope=deadline_scope,
+            experiment=experiment,
+        ) from exc
+    winner.effective_overrides = winner_overrides(
+        phase,
+        _inherited_override_payload(phase, inherited_winners),
+        phase.fixed_overrides,
+        winner.params,
+    )
+    winner.completion = completion
+    winner.phase_fingerprint = phase_fingerprint
+    winner.study_name = study.study_name
+    winner.study_outcome_sequence = study_outcome_sequence
+    assert winner.generation_id is not None and winner.attempt_id is not None
+    winner.source = WinnerSource(
+        kind="phase_trial",
+        phase=phase.name,
+        trial_number=winner.trial_number,
+        generation_id=winner.generation_id,
+        attempt_id=winner.attempt_id,
+    )
+    return winner
+
+
+@dataclass(frozen=True)
+class _PhaseResume:
+    """A live phase's durable state, validated before it may launch new work."""
+
+    policy_state: _PhasePolicyState
+    phase_fingerprint: str
+    partial_decision: _AcceptedPartialDecision | None
+    recovery_abort: JsonObject | None
+
+
+def _judge_recorded_phase(
+    experiment: Experiment,
+    phase: Phase,
+    inherited_winners: dict[str, Winner],
+    study: optuna.Study,
+    *,
+    policy_state: _PhasePolicyState,
+    phase_fingerprint: str,
+    verify_evidence: bool,
+    emit_advisories: bool = True,
+) -> _PhaseResume | Winner:
+    """Apply the trial-target, partial-decision and abort rules to a phase's recorded study.
+
+    :param Experiment experiment: Parsed experiment config.
+    :param Phase phase: The phase being judged.
+    :param dict[str, Winner] inherited_winners: Winners for phases earlier in the chain.
+    :param optuna.Study study: The phase's study, live or a read-only snapshot.
+    :param _PhasePolicyState policy_state: The study's replayed failure-policy state.
+    :param str phase_fingerprint: Fingerprint carried on a replayed winner.
+    :param bool verify_evidence: Whether a replayed winner's evidence is re-proved.
+    :param bool emit_advisories: Whether a replayed partial result logs selection diagnostics.
+    :raises TrialTargetRefusedError: ``phase.n_trials`` is below the accepted target.
+    :raises PhaseAbortRefusedError: A recorded abort or failure streak still stops the phase.
+    :raises TimeoutError: An accepted partial-timeout decision replays with no feasible trial.
+    :raises StudySchemaMismatchError: Durable phase state contradicts the study's trials.
+    :raises TrialEvidenceMissingError: A replayed winner's evidence is missing or altered.
+    :return _PhaseResume | Winner: The validated state, or the replayed partial-timeout winner.
+    """
+    _validate_trial_target(study, phase)
+    partial_decision = _load_accepted_partial_decision(study)
+    if _at_accepted_partial_target(partial_decision, phase):
+        trials = study.get_trials(deepcopy=False)
+        if (
+            policy_state.max_sequence != partial_decision.outcome_sequence
+            or len(_finished_trials(trials)) != partial_decision.finished_trials
+            or _measured_trial_count(trials) != partial_decision.measured_trials
+        ):
+            raise StudySchemaMismatchError(
+                f"Study {study.study_name!r} changed after its accepted partial-timeout "
+                "decision was committed."
+            )
+        return _select_phase_winner(
+            experiment,
+            phase,
+            inherited_winners,
+            study,
+            phase_fingerprint=phase_fingerprint,
+            completion=_winner_completion(
+                requested_trials=partial_decision.trial_target,
+                finished_trials=partial_decision.finished_trials,
+                measured_trials=partial_decision.measured_trials,
+                incomplete=True,
+                reason="timeout",
+                timeout_scope=partial_decision.timeout_scope,
+            ),
+            study_outcome_sequence=policy_state.max_sequence,
+            deadline_scope=partial_decision.timeout_scope,
+            verify_evidence=verify_evidence,
+            emit_advisories=emit_advisories,
+        )
+    refusal = _phase_refusal(experiment, phase, study, policy_state)
+    if refusal is not None:
+        raise refusal
+    return _PhaseResume(
+        policy_state=policy_state,
+        phase_fingerprint=phase_fingerprint,
+        partial_decision=partial_decision,
+        recovery_abort=_standing_abort(phase, study, policy_state)[0],
+    )
+
+
+def _replay_met_target(
+    experiment: Experiment,
+    phase: Phase,
+    inherited_winners: dict[str, Winner],
+    study: optuna.Study,
+    resume: _PhaseResume,
+    *,
+    verify_evidence: bool,
+) -> Winner:
+    """Select the winner of a phase whose trial target is already met, launching nothing.
+
+    :param Experiment experiment: Parsed experiment config.
+    :param Phase phase: The phase whose recorded trials meet its target.
+    :param dict[str, Winner] inherited_winners: Winners from earlier phases in the chain.
+    :param optuna.Study study: The phase's study, live or a read-only snapshot.
+    :param _PhaseResume resume: The phase's validated durable state.
+    :param bool verify_evidence: Whether the winner's evidence is re-proved.
+    :raises StudySchemaMismatchError: An abort recovery target was accepted with no slots left.
+    :raises ReplayWithoutFeasibleTrialError: No recorded trial is complete, feasible and in bounds.
+    :raises TrialEvidenceMissingError: The selected winner's evidence is missing or altered.
+    :return Winner: The winner the recorded trials select.
+    """
+    if resume.recovery_abort is not None:
+        raise StudySchemaMismatchError(
+            f"Phase {phase.name!r} accepted an abort recovery target but has no "
+            "remaining trial slots."
+        )
+    trials = study.get_trials(deepcopy=False)
+    try:
+        return _select_phase_winner(
+            experiment,
+            phase,
+            inherited_winners,
+            study,
+            phase_fingerprint=resume.phase_fingerprint,
+            completion=_winner_completion(
+                requested_trials=phase.n_trials,
+                finished_trials=len(_finished_trials(trials)),
+                measured_trials=_measured_trial_count(trials),
+                incomplete=False,
+                reason=None,
+                timeout_scope=None,
+            ),
+            study_outcome_sequence=resume.policy_state.max_sequence,
+            deadline_scope=None,
+            verify_evidence=verify_evidence,
+            emit_advisories=False,
+        )
+    except NoFeasibleTrialError as exc:
+        raise ReplayWithoutFeasibleTrialError.rewrap(
+            exc,
+            f"Phase {phase.name!r} launched no trial: its recorded trials already meet "
+            f"n_trials={phase.n_trials}. {exc}",
+        ) from exc
