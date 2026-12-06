@@ -30,7 +30,7 @@ from phasesweep.engine.evidence import (
     _trial_objective_provenance,
     _verify_winner_evidence,
 )
-from phasesweep.engine.growth import STANDALONE_PHASE
+from phasesweep.engine.growth import INHERITING_PHASE
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
     _draw_positions,
@@ -522,14 +522,11 @@ def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
     kept = "; the study keeps its finished trials"
     if sampler == "grid" and _grid_axis_kind(param) != "categorical":
         return f"add values beyond the bound to search_space and raise n_trials to cover the enlarged grid{kept}"
+    inheriting = INHERITING_PHASE.format(phase=phase.name)
     if sampler == "cmaes":
-        return "add a seeded random or TPE phase over the wider range, " + STANDALONE_PHASE.format(
-            phase=phase.name
-        )
+        return f"add a seeded random or TPE phase {inheriting} the wider range"
     if isinstance(param, CategoricalParam):
-        return "add a phase over values beyond the bound, " + STANDALONE_PHASE.format(
-            phase=phase.name
-        )
+        return f"add a phase {inheriting} values beyond the bound"
     return f"widen the range in search_space and raise n_trials{kept}"
 
 

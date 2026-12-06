@@ -56,8 +56,7 @@ _GROW_GRID = (
     "; add values beyond the bound to search_space and raise n_trials to cover the enlarged grid; "
     "the study keeps its finished trials"
 )
-_STANDALONE = "with no `inherits` and `p`'s other values set in `fixed_overrides`"
-_INHERIT_CHOICES = f"; add a phase over values beyond the bound, {_STANDALONE}"
+_INHERIT_CHOICES = "; add a phase that inherits `p` and searches values beyond the bound"
 
 
 def _edge_warnings(

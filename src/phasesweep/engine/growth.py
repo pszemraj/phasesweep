@@ -25,18 +25,15 @@ from phasesweep.engine.optuna import _grid_axis_kind
 from phasesweep.engine.state import PhaseIdentityRecord
 from phasesweep.runtime.json import JsonObject
 
-#: What a phase that retrains nothing and loads carries: an inheriting phase may not search a key
-#: the phase it inherits sampled, so it takes no ``inherits`` and sets the other values itself.
-#: ``{phase}`` is the phase being grown.
-STANDALONE_PHASE = "with no `inherits` and `{phase}`'s other values set in `fixed_overrides`"
+#: The phase that retrains nothing: it inherits the grown phase, so it runs the winner's other
+#: values, and its own search of the key replaces the inherited value. ``{phase}`` is the phase
+#: being grown; the caller names what the new phase searches.
+INHERITING_PHASE = "that inherits `{phase}` and searches"
 #: The step after choices that cannot grow in place.
-CHOICES_ROUTE = (
-    f"Restore the choices and add a phase over only the added choices, {STANDALONE_PHASE}"
-)
+CHOICES_ROUTE = f"Restore the choices and add a phase {INHERITING_PHASE} only the added choices"
 #: The step after a range that changed under CMA-ES.
 CMAES_ROUTE = (
-    f"Restore the range and add a seeded random or TPE phase over the wider range, "
-    f"{STANDALONE_PHASE}"
+    f"Restore the range and add a seeded random or TPE phase {INHERITING_PHASE} the wider range"
 )
 
 
