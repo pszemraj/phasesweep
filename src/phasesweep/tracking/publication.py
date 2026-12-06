@@ -1555,7 +1555,7 @@ def sync_tracking(
     :return dict[str, int]: Remaining pending and delivered counts in that scope.
     """
     from phasesweep.config.common import _validate_safe_name
-    from phasesweep.engine.attempts import _preflight_active_attempts, _PreflightCleanupReport
+    from phasesweep.engine.cleanup import RecoveryPass
     from phasesweep.engine.ledger import validate_ledger
     from phasesweep.engine.locking import _experiment_lock
     from phasesweep.tracking.mlflow import require_mlflow_sdk
@@ -1574,12 +1574,7 @@ def sync_tracking(
         # Refuse a tree this checkout cannot own before anything here writes to it.
         ledger = validate_ledger(experiment)
         # A later run registers its own workers even when they send an earlier run's records.
-        _preflight_active_attempts(
-            experiment,
-            _PreflightCleanupReport(),
-            confirm=True,
-            tracking_only=True,
-        )
+        RecoveryPass(experiment, confirm=True).registry(tracking_only=True)
         root = tracking_root(experiment)
         had_creations = bool(pending_creation_records(experiment, generation_id))
         errors: list[TrackingSyncRefusedError] = []
