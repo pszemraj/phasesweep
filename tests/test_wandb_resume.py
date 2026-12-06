@@ -22,6 +22,7 @@ from phasesweep.engine.state import (
     RERUN_OF_ATTR,
     _trial_attempt_dir,
 )
+from phasesweep.errors import UnsafeProcessCleanupError
 from phasesweep.evidence.baseline import EVIDENCE_BASELINE_FILE
 from phasesweep.evidence.evaluation import locate_objective_position, run_extractor
 from phasesweep.evidence.models import WandbExtractor, WandbSummaryRequiredGate
@@ -498,6 +499,48 @@ def test_an_earlier_run_that_scored_the_objective_is_named_and_read_for_its_posi
     locate_objective_position(ctx, extractor, provenance, 0.5)
     assert located == [("old", "earlier-attempt")]
     assert source["evaluation"] == {"progress": {"axis": "_step", "value": 7}}
+
+
+@pytest.mark.parametrize("failure", [OSError("cache not writable"), ValueError("bad response")])
+def test_an_ordinary_failure_of_the_position_read_records_no_position(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    """A position read that fails for an ordinary reason leaves the position unknown, while an uncertain worker cleanup still stops the trial.
+
+    :param Path tmp_path: Scratch directory holding the attempt.
+    :param pytest.MonkeyPatch monkeypatch: Fixture replacing the reader.
+    :param Exception failure: The error the worker request raises.
+    """
+
+    def poll(**_: object) -> dict[str, object]:
+        return {
+            "values": {"x": 0.5},
+            "present_keys": [],
+            "retrieved_at": "2026-01-01T00:00:00+00:00",
+            "deadline_verdict": True,
+            "earlier_attempt": None,
+        }
+
+    def locate(**_: object) -> int:
+        raise failure
+
+    monkeypatch.setattr("phasesweep.evidence.evaluation.poll_wandb_summary", poll)
+    monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", locate)
+    extractor = WandbExtractor(type="wandb", entity="e", project="p", metric_key="x")
+    ctx = make_trial_context(tmp_path, wandb=extractor)
+    provenance: dict[str, object] = {}
+    assert run_extractor(ctx, extractor, provenance=provenance) == 0.5
+    locate_objective_position(ctx, extractor, provenance, 0.5)
+    source = provenance["source"]
+    assert isinstance(source, dict)
+    assert source["evaluation"] == {"progress": {"axis": "_step", "value": None}}
+
+    def unsafe(**_: object) -> int:
+        raise UnsafeProcessCleanupError("worker cleanup is uncertain")
+
+    monkeypatch.setattr("phasesweep.evidence.evaluation.locate_wandb_position", unsafe)
+    with pytest.raises(UnsafeProcessCleanupError):
+        locate_objective_position(ctx, extractor, provenance, 0.5)
 
 
 def _fake_wandb(install_sdk: Callable[[str], None], root: Path) -> SimpleNamespace:

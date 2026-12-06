@@ -1115,6 +1115,9 @@ def locate_objective_position(
 ) -> None:
     """Add an accepted W&B objective's evaluation position, left unset when history gives none.
 
+    A read that fails to start or to decode its response leaves the position unset like one
+    that finds no row, so it never voids the accepted measurement.
+
     :param TrialContext ctx: Accepted attempt.
     :param ObjectiveExtractor cfg: Objective extractor.
     :param JsonObject provenance: Objective evidence updated in place.
@@ -1129,18 +1132,24 @@ def locate_objective_position(
     assert isinstance(accepted, tuple) and isinstance(progress, dict)
     _, location = accepted
     worker_id, worker_dir = ctx.process_slot
-    progress["value"] = locate_wandb_position(
-        **location,
-        attempt_id=worker_id,
-        attempt_dir=worker_dir,
-        poll_seconds=cfg.poll_seconds,
-        timeout_seconds=cfg.timeout_seconds,
-        metric_key=cfg.metric_key,
-        axis=cfg.evaluation_axis,
-        value=value,
-        environment=ctx.wandb_environment,
-        deadline=deadline,
-    )
+    try:
+        progress["value"] = locate_wandb_position(
+            **location,
+            attempt_id=worker_id,
+            attempt_dir=worker_dir,
+            poll_seconds=cfg.poll_seconds,
+            timeout_seconds=cfg.timeout_seconds,
+            metric_key=cfg.metric_key,
+            axis=cfg.evaluation_axis,
+            value=value,
+            environment=ctx.wandb_environment,
+            deadline=deadline,
+        )
+    except (OSError, ValueError) as exc:
+        log.warning(
+            "[%s/trial_%d] objective position not recorded: %s", ctx.phase, ctx.trial_id, exc
+        )
+        progress["value"] = None
 
 
 def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[RunBinding]:
