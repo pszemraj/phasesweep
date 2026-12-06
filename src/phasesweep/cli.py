@@ -44,30 +44,21 @@ from phasesweep.config.run_overrides import (
 )
 from phasesweep.config.search import phase_draws
 from phasesweep.engine.evidence import pruned_trials_note
-from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
 from phasesweep.engine.paths import (
     _experiment_dir,
-    _generation_dir,
-    _generation_winner_path,
-    _phase_dir,
     _run_log_path,
 )
 from phasesweep.engine.preview import validate_trial_targets
-from phasesweep.engine.provenance import (
-    CodeRevision,
-    _load_generation_code_revision,
-    _load_generation_experiment,
-)
+from phasesweep.engine.provenance import CodeRevision
 from phasesweep.engine.publication import (
     raise_for_unusable_publication,
 )
 from phasesweep.engine.read import (
-    _read_generation_selection,
-    _represented_winners,
     inspect_status,
     read_trial_tables,
+    read_winners,
     require_study,
 )
 from phasesweep.engine.reread import PendingRereadNotice
@@ -940,103 +931,42 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
     :raises PublicationIntegrityError: The publication is corrupt; nothing is rendered.
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unavailable or invalid.
     """
-    experiment = _command_config(config_path, settings=settings)
-    require_study(experiment)
-    ledger = validate_ledger(experiment)
-    selection = _read_generation_selection(experiment, latest=True)
-    generation_id, publication = selection.represented_id, selection.publication
-    raise_for_unusable_publication(
-        experiment.experiment, publication.state, publication.error, _experiment_dir(experiment)
-    )
-    is_published = publication.validated is not None and generation_id == publication.generation_id
-    validated = publication.validated if is_published else None
-    producing = (
-        _load_generation_experiment(_experiment_dir(experiment), generation_id)
-        if generation_id is not None and not is_published
-        else experiment
-    )
-    phase_names = (
-        [phase.name for phase in validated.phase_plan]
-        if validated is not None
-        else [phase.name for phase in producing.phases]
-    )
-    views = _represented_winners(
-        experiment,
-        publication,
-        generation_id,
-        phase_names,
-        ledger=ledger,
-        fallback_published=True,
-    )
-    winners = {view.phase: view for view in views}
-    phase_plan: list[tuple[str, str | None]] = [(p.name, p.comment) for p in producing.phases]
-    if generation_id is not None:
-        label = "" if is_published else " (unpublished)"
-        generation_path = _generation_dir(_experiment_dir(experiment), generation_id)
-        click.echo(f"# generation: {generation_path}{label}")
-    if not is_published and any(
+    read = read_winners(_command_config(config_path, settings=settings))
+    views = [phase.winner for phase in read.phases if phase.winner is not None]
+    if read.generation_id is not None:
+        label = "" if read.is_published else " (unpublished)"
+        click.echo(f"# generation: {read.generation_dir}{label}")
+    if not read.is_published and any(
         not view.is_published and view.config_matches_current is False for view in views
     ):
         click.echo(
-            f"# Historical experiment result: unpublished generation {generation_id} "
+            f"# Historical experiment result: unpublished generation {read.generation_id} "
             "does not match the current config."
         )
-    if validated is not None:
-        phase_plan = [(phase.name, phase.comment) for phase in validated.phase_plan]
-        config_matches = _recorded_config_matches(
-            experiment,
-            validated.summary.get("config_fingerprint"),
-            phase_count=len(validated.phase_plan),
-        )
-        if config_matches is True and len(experiment.phases) > len(validated.phase_plan):
+    if (published := read.publication) is not None:
+        if read.publication_matches is True and len(read.phases) > len(published.phase_plan):
             click.echo("# Published phase results; appended phases have not run yet.")
-            phase_plan.extend(
-                (phase.name, phase.comment)
-                for phase in experiment.phases[len(validated.phase_plan) :]
-            )
-        elif config_matches is False:
+        elif read.publication_matches is False:
             click.echo(
                 "# Historical experiment result: published generation "
-                f"{validated.generation_id} does not match the current config."
+                f"{published.generation_id} does not match the current config."
             )
             click.echo("# Rendering the saved phase plan and annotations.")
-        click.echo(f"# publication code revision: {_code_revision_text(validated.code_revision)}")
-    trainer_bases: dict[str | None, JsonObject] = {}
-    for view in views:
-        winner_publication = publication.validated if view.is_published else None
-        trainer_base = (
-            winner_publication.argparse_trainer_config
-            if winner_publication is not None
-            else producing.trainer_config
-            if generation_id is not None and producing.override_format == "argparse"
-            else None
-        )
-        if trainer_base is not None:
-            trainer_bases[view.generation_id] = trainer_base
+        click.echo(f"# publication code revision: {_code_revision_text(published.code_revision)}")
     multiple_sources = len({view.generation_id for view in views}) > 1
-    for source_id, trainer_base in trainer_bases.items():
+    for source_id, trainer_base in read.trainer_bases.items():
         source_label = f" for generation {source_id}" if multiple_sources else ""
         click.echo(f"# Producing argparse trainer base{source_label}, before phase overrides.")
         click.echo(
             yaml.dump({"trainer_config": trainer_base}, Dumper=_WinnerDumper, sort_keys=False)
         )
 
-    for name, comment in phase_plan:
-        winner = winners.get(name)
+    for phase in read.phases:
+        name, winner = phase.name, phase.winner
         if winner is not None:
-            winner_publication = publication.validated if winner.is_published else None
-            metric_name = producing.metric.name
-            if winner_publication is not None:
-                metric_name = str(winner_publication.metric["name"])
-                comment = next(
-                    phase.comment for phase in winner_publication.phase_plan if phase.name == name
-                )
             click.echo(f"=== {name} ===")
             carried = ""
-            if winner.source is not None and winner.source.generation_id != winner.generation_id:
-                revision = _load_generation_code_revision(
-                    _experiment_dir(experiment), winner.source.generation_id
-                )
+            if (revision := phase.carried_revision) is not None and winner.source is not None:
                 source_text = (
                     "unreadable (its reproducibility.json cannot be read)"
                     if revision == "unreadable"
@@ -1050,11 +980,15 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 f"# winner generation: {winner.generation_id} "
                 f"({'published' if winner.is_published else 'unpublished'}){carried}"
             )
-            if winner.is_published and not is_published and winner.config_matches_current is False:
+            if (
+                winner.is_published
+                and not read.is_published
+                and winner.config_matches_current is False
+            ):
                 click.echo(
                     "# Historical published phase result: does not match the current config."
                 )
-            _render_phase_comment(comment, prefix="# ")
+            _render_phase_comment(phase.comment, prefix="# ")
             for warning in winner.checkpoint_warnings:
                 click.echo(f"# WARNING: {warning}")
             if (interrupted := interrupted_clause(winner.reruns)) is not None:
@@ -1066,13 +1000,11 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                 click.echo(
                     "# Choose a checkpoint explicitly from repeats.members below; each member includes its trial_dir."
                 )
-            if winner.generation_id is not None:
-                click.echo(
-                    f"# full record: {_generation_winner_path(experiment, winner.generation_id, name)}"
-                )
+            if phase.record is not None:
+                click.echo(f"# full record: {phase.record}")
             payload: JsonObject = {
                 "trial_number": winner.trial_number,
-                "metric": {metric_name: winner.metric},
+                "metric": {phase.metric_name: winner.metric},
                 "params": json_object(winner.params),
                 "effective_overrides": json_object(winner.effective_overrides),
                 "gates_passed": winner.gates_passed,
@@ -1098,14 +1030,14 @@ def show_winners(config_path: Path, settings: tuple[str, ...]) -> None:
                         {
                             "trial_number": member["trial_number"],
                             "repeat": member["repeat"],
-                            "trial_dir": str(_phase_dir(experiment, name) / member["trial_dir"]),
+                            "trial_dir": str(phase.phase_dir / member["trial_dir"]),
                         }
                         for member in detail["members"]
                     ]
             click.echo(yaml.dump(payload, Dumper=_WinnerDumper, sort_keys=False).rstrip())
         else:
             click.echo(f"=== {name} === (no winner yet)")
-            _render_phase_comment(comment, prefix="# ")
+            _render_phase_comment(phase.comment, prefix="# ")
 
 
 class _WinnerDumper(yaml.SafeDumper):

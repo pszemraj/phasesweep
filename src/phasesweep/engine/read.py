@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import Literal, TypeAlias
 
@@ -53,16 +54,23 @@ from phasesweep.engine.paths import (
     _generation_path,
     _generation_summary_path,
     _generation_winner_path,
+    _phase_dir,
 )
 from phasesweep.engine.preview import replay_study_names
-from phasesweep.engine.provenance import _load_generation_experiment
+from phasesweep.engine.provenance import (
+    RevisionRead,
+    _load_generation_code_revision,
+    _load_generation_experiment,
+)
 from phasesweep.engine.publication import (
     PublicationPointer,
+    ValidatedPublication,
     _decode_winner,
     _parse_phase_plan,
     _read_summary,
     _resolve_publication_pointer,
     published_trial_ref,
+    raise_for_unusable_publication,
 )
 from phasesweep.engine.repeats import (
     RankedGroup,
@@ -720,6 +728,140 @@ def read_result(
         comparison_experiment=comparison_experiment,
     )
     return status, winners
+
+
+@dataclass(frozen=True)
+class WinnersPhase:
+    """One phase as ``show-winners`` prints it."""
+
+    name: str
+    comment: str | None
+    winner: PhaseWinnerView | None
+    #: The name the winner's metric was recorded under.
+    metric_name: str
+    #: The winner's full record, when it has a generation.
+    record: Path | None
+    #: The code revision of a winner trial carried from another generation, else ``None``.
+    carried_revision: RevisionRead | None
+    #: Directory a repeat member's ``trial_dir`` is relative to.
+    phase_dir: Path
+
+
+@dataclass(frozen=True)
+class WinnersRead:
+    """What ``show-winners`` prints, from one pointer resolution."""
+
+    generation_id: str | None
+    generation_dir: Path | None
+    is_published: bool
+    #: The represented generation's publication, when it is the published one.
+    publication: ValidatedPublication | None
+    #: Whether that publication matches the current config, ``None`` without one.
+    publication_matches: bool | None
+    #: Producing argparse trainer configs before phase overrides, by winner generation.
+    trainer_bases: dict[str | None, JsonObject]
+    #: The represented plan, then any phases the current config appends to a matching one.
+    phases: tuple[WinnersPhase, ...]
+
+
+def read_winners(experiment: Experiment) -> WinnersRead:
+    """Read the latest generation's winners, falling back to published ones, writing nothing.
+
+    :param Experiment experiment: Config locating the publication; drift from it is labeled.
+    :raises StudyStorageUnavailableError: No study has started at the configured root.
+    :raises PublicationAccessError: This user cannot validate the publication.
+    :raises PublicationIntegrityError: The publication is corrupt.
+    :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
+    :return WinnersRead: The winners and the labels around them, in plan order.
+    """
+    require_study(experiment)
+    ledger = validate_ledger(experiment)
+    selection = _read_generation_selection(experiment, latest=True)
+    generation_id, publication = selection.represented_id, selection.publication
+    root = _experiment_dir(experiment)
+    raise_for_unusable_publication(
+        experiment.experiment, publication.state, publication.error, root
+    )
+    is_published = publication.validated is not None and generation_id == publication.generation_id
+    validated = publication.validated if is_published else None
+    producing = (
+        _load_generation_experiment(root, generation_id)
+        if generation_id is not None and not is_published
+        else experiment
+    )
+    planned = producing.phases if validated is None else validated.phase_plan
+    plan = [(phase.name, phase.comment) for phase in planned]
+    names = [name for name, _ in plan]
+    views = {
+        view.phase: view
+        for view in _represented_winners(
+            experiment,
+            publication,
+            generation_id,
+            names,
+            ledger=ledger,
+            captured=read_every_phase_study(ledger, names, failures={}),
+            fallback_published=True,
+        )
+    }
+    matches = None
+    if validated is not None:
+        matches = _recorded_config_matches(
+            experiment,
+            validated.summary.get("config_fingerprint"),
+            phase_count=len(validated.phase_plan),
+        )
+        if matches is True:
+            plan.extend((phase.name, phase.comment) for phase in experiment.phases[len(names) :])
+    bases: dict[str | None, JsonObject] = {}
+    phases: list[WinnersPhase] = []
+    for name, comment in plan:
+        view = views.get(name)
+        published = publication.validated if view is not None and view.is_published else None
+        base = (
+            published.argparse_trainer_config
+            if published is not None
+            else producing.trainer_config
+            if generation_id is not None and producing.override_format == "argparse"
+            else None
+        )
+        if view is not None and base is not None:
+            bases[view.generation_id] = base
+        if published is not None:
+            comment = next(phase.comment for phase in published.phase_plan if phase.name == name)
+        source = None if view is None else view.source
+        phases.append(
+            WinnersPhase(
+                name=name,
+                comment=comment,
+                winner=view,
+                metric_name=(
+                    producing.metric.name if published is None else str(published.metric["name"])
+                ),
+                record=(
+                    None
+                    if view is None or view.generation_id is None
+                    else _generation_winner_path(experiment, view.generation_id, name)
+                ),
+                carried_revision=(
+                    _load_generation_code_revision(root, source.generation_id)
+                    if view is not None
+                    and source is not None
+                    and source.generation_id != view.generation_id
+                    else None
+                ),
+                phase_dir=_phase_dir(experiment, name),
+            )
+        )
+    return WinnersRead(
+        generation_id=generation_id,
+        generation_dir=None if generation_id is None else _generation_dir(root, generation_id),
+        is_published=is_published,
+        publication=validated,
+        publication_matches=matches,
+        trainer_bases=bases,
+        phases=tuple(phases),
+    )
 
 
 def _addressed_phase_studies(
