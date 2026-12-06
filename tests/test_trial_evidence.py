@@ -29,6 +29,7 @@ from phasesweep.engine.paths import (
 from phasesweep.engine.read import inspect_status, read_result, read_status, read_trial_tables
 from phasesweep.engine.selection import NoFeasibleTrialError
 from phasesweep.engine.state import (
+    OBJECTIVE_PROVENANCE_ATTR,
     TRAINER_INPUT_ATTR,
     _trial_attempt_dir,
 )
@@ -569,6 +570,50 @@ def test_republishing_refuses_a_winner_whose_objective_bytes_changed(tmp_path: P
         run_experiment(_evidence_experiment(tmp_path))
 
     assert _pointer_bytes(experiment) == pointer_before
+
+
+def test_republishing_refuses_a_winner_whose_constraint_file_changed(tmp_path: Path) -> None:
+    """A length-preserving edit of a constraint's own file blocks republication.
+
+    The edited file is a trial artifact, not a published one, so the publication pointer needs
+    no re-anchoring; the recorded constraint digest is the only thing that can refuse it.
+    """
+    trainer = write_constant_trainer(tmp_path)
+
+    def experiment() -> Experiment:
+        return make_experiment(
+            persistent=tmp_path,
+            trial_command=f"python {trainer} --out {{trial_dir}}/r.json {{overrides}}",
+            constraints=[
+                Constraint(
+                    name="level",
+                    max=1,
+                    extractor=JsonExtractor(type="json", path="r.json", key="x"),
+                )
+            ],
+            n_trials=1,
+            n_jobs=1,
+        )
+
+    run_experiment(experiment())
+    provenance = json.loads(phase_trials(experiment())[0].user_attrs[OBJECTIVE_PROVENANCE_ATTR])
+    assert [file["path"] for file in provenance["local_constraint_files"]] == ["r.json"]
+    pointer_before = _pointer_bytes(experiment())
+    constraint_file = _sole_trial_dir(experiment()) / "r.json"
+    original = constraint_file.read_bytes()
+    constraint_file.write_bytes(original.replace(b"0.5", b"0.4"))
+    assert constraint_file.stat().st_size == len(original)
+
+    with pytest.raises(
+        TrialEvidenceMissingError,
+        match=(
+            f"constraint evidence in 'r.json' with sha256 .* now hashes to .* "
+            f"at {re.escape(repr(str(constraint_file)))}: its bytes have changed"
+        ),
+    ):
+        run_experiment(experiment())
+
+    assert _pointer_bytes(experiment()) == pointer_before
 
 
 # --------------------------------------------------------------------------
