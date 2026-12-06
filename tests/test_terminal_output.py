@@ -74,7 +74,7 @@ _STARTER_DRY_RUN_AT_80 = [
     "  trainer cwd TMP",
     f"{_PAD}execution.cwd; part of the study identity",
     "  artifact root TMP/runs/phasesweep_starter",
-    "  storage        auto",
+    "  storage TMP/runs/phasesweep_starter/study.journal",
     "  tracker        none",
     "",
     "  phases",
@@ -121,7 +121,7 @@ def _paths_beside_labels(text: str, root: str) -> list[str]:
     :return list[str]: The lines.
     """
     plain = re.sub(r"\x1b\[[0-9;]*m", "", text).replace(root, "TMP")
-    return re.sub(r"(trainer cwd|artifact root)\s+(?=TMP)", r"\1 ", plain).split("\n")
+    return re.sub(r"(trainer cwd|artifact root|storage)\s+(?=TMP)", r"\1 ", plain).split("\n")
 
 
 def _refuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> int:
