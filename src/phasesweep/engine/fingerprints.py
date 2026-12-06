@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import platform
@@ -41,7 +40,7 @@ from phasesweep.formats import (
     FINGERPRINT_SCHEMA_VERSION,
     PHASE_IDENTITY_SCHEMA_VERSION,
 )
-from phasesweep.runtime.json import JsonObject, json_object
+from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
 from phasesweep.runtime.terminal import plural
 
 log = logging.getLogger(__name__)
@@ -90,18 +89,6 @@ def _execution_identity(experiment: Experiment) -> ExecutionIdentity:
         "inherit_env": experiment.execution.inherit_env_contract(),
         "passthrough_env": list(experiment.execution.effective_passthrough_env()),
     }
-
-
-def _semantic_payload_digest(payload: object) -> str:
-    """Return the canonical SHA-256 digest of a semantic payload.
-
-    The encoding is hashed into stored fingerprints, so changing it changes recorded hashes.
-
-    :param object payload: The JSON-compatible payload.
-    :return str: Hex digest of the canonical compact JSON.
-    """
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _trainer_core(experiment: Experiment) -> JsonObject:
@@ -214,7 +201,7 @@ def _experiment_semantic_fingerprint(
         "bounds": selection_bounds(experiment.metric, experiment.constraints),
         "phases": _semantic_phase_plan(experiment.phases[:phase_count]),
     }
-    return _semantic_payload_digest(payload)
+    return canonical_json_sha256(payload)
 
 
 def _recorded_config_matches(
@@ -308,7 +295,7 @@ def phase_study_name(experiment: Experiment, phase: Phase, inherited: Mapping[st
     :return str: The study name.
     """
     namespace = _phase_namespace(experiment.experiment, phase.name)
-    digest = _semantic_payload_digest(
+    digest = canonical_json_sha256(
         {
             "inherited": _inherited_values(phase, inherited),
             "reading": reading_settings(experiment, phase),
@@ -376,7 +363,7 @@ def _phase_fingerprint(
     :param dict[str, Winner] inherited_winners: Parent winners supplying inherited overrides.
     :return str: SHA-256 of the canonical payload.
     """
-    return _semantic_payload_digest(
+    return canonical_json_sha256(
         _identity_payload(experiment, phase, _inherited_override_payload(phase, inherited_winners))
     )
 
@@ -682,7 +669,7 @@ def _judge_record(
     :return _IdentityVerdict: The current fingerprint and the record to write, if any.
     """
     payload = _identity_payload(experiment, phase, inherited)
-    fingerprint = _semantic_payload_digest(payload)
+    fingerprint = canonical_json_sha256(payload)
     space = _payload_search_space(payload)
     fresh = _identity_record(fingerprint, payload, [{"search_space": space, "first_position": 0}])
     if record is None:
@@ -854,7 +841,7 @@ def _mismatch_refusal(
         way_forward = NEW_STUDY_STEP
         found = (
             f" (fingerprint {short_digest(existing)} != "
-            f"{short_digest(_semantic_payload_digest(payload))})."
+            f"{short_digest(canonical_json_sha256(payload))})."
         )
     else:
         found = f". Changed: {format_changed_keys(changes)}."

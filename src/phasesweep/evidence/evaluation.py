@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import math
 import re
@@ -64,6 +63,7 @@ from phasesweep.formats import (
 from phasesweep.runtime.files import broken_symlink_detail, file_sha256
 from phasesweep.runtime.json import (
     NonFiniteJsonConstantError,
+    canonical_json_sha256,
     finite_nonnegative,
     json_float,
     json_object,
@@ -96,8 +96,7 @@ def extractor_config_fingerprint(cfg: ObjectiveExtractor) -> str:
     payload = cfg.model_dump(mode="json", exclude=set(TRACKER_READ_CONTROLS))
     if isinstance(cfg, LogRegexExtractor):
         payload["evaluation_revision"] = LOG_REGEX_EVALUATION_REVISION
-    dumped = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(dumped.encode("utf-8")).hexdigest()
+    return canonical_json_sha256(payload)
 
 
 def _file_digest(raw: bytes) -> JsonObject:

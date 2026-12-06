@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
-import json
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -24,6 +22,7 @@ from phasesweep.runtime.files import (
     try_lock_file,
     unlock_file,
 )
+from phasesweep.runtime.json import canonical_json_sha256
 
 #: How long a run-style acquisition keeps retrying a held experiment lock before it
 #: refuses as busy. ``flock`` cannot test a lock without taking it, so a ``status``
@@ -42,8 +41,7 @@ def _lock_path(name: str, material: dict[str, str], label: str, directory: Path)
     :param Path directory: The lock directory.
     :return Path: The lock file, which is created when first taken.
     """
-    encoded = json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
-    return directory / f"{name}__{label}__{hashlib.sha256(encoded).hexdigest()[:24]}.lock"
+    return directory / f"{name}__{label}__{canonical_json_sha256(material)[:24]}.lock"
 
 
 def _run_lock_paths(experiment: Experiment, *, read_only: bool = False) -> list[Path]:

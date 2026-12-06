@@ -44,7 +44,6 @@ from phasesweep.engine.fingerprints import (
     _payload_search_space,
     _recorded_inheritance,
     _same_value,
-    _semantic_payload_digest,
     _stamp_identity,
     _with_search_space,
     extracted_reading,
@@ -110,7 +109,7 @@ from phasesweep.engine.trial_dirs import (
 )
 from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import read_evidence_baseline
-from phasesweep.runtime.json import JsonObject, json_object
+from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural
 
 log = logging.getLogger(__name__)
@@ -202,7 +201,7 @@ def adoption_identity(
             continue
         payload = {**record["payload"], READING_KEY: reading}
         candidate = _identity_record(
-            _semantic_payload_digest(payload), payload, list(record["search_spaces"])
+            canonical_json_sha256(payload), payload, list(record["search_spaces"])
         )
         try:
             verdict = _judge_record(

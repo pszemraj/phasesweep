@@ -30,6 +30,7 @@ from phasesweep.formats import (
 )
 from phasesweep.runtime.files import atomic_text_writer, file_sha256, private_atomic_write_text
 from phasesweep.runtime.json import (
+    canonical_json_sha256,
     json_object,
     json_required,
     strict_json_loads,
@@ -287,7 +288,7 @@ def _write_generation_provenance(
         "phase_config_fingerprints": [
             {
                 "name": phase["name"],
-                "sha256": fingerprint_ops._semantic_payload_digest(
+                "sha256": canonical_json_sha256(
                     {"fingerprint_schema_version": EXPERIMENT_FINGERPRINT_SCHEMA_VERSION, **phase}
                 ),
             }

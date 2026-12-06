@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import posixpath
 import re
@@ -28,7 +26,7 @@ from phasesweep.config.common import (
     _normalize_http_endpoint,
     check_bounds,
 )
-from phasesweep.runtime.json import float_or_none
+from phasesweep.runtime.json import canonical_json_sha256, float_or_none
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
@@ -497,8 +495,7 @@ def wandb_gate_identity(gate: WandbSummaryRequiredGate) -> str:
         "project": gate.project,
         "keys": sorted(set(gate.keys)),
     }
-    payload = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    return canonical_json_sha256(identity)
 
 
 @dataclass(frozen=True)

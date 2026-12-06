@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from collections.abc import Mapping
@@ -206,6 +207,18 @@ def versioned_object(value: object, *, record: str, version: int) -> JsonObject:
     if found != version:
         raise RecordFormatError(f"{record} {format_mismatch(found, version)}")
     return json_object(value)
+
+
+def canonical_json_sha256(value: object) -> str:
+    """Hash a value's sorted-key, compact JSON, the form every recorded identity digest uses.
+
+    Stored fingerprints, study names and lock names hold these digests, so the encoding is fixed.
+
+    :param object value: JSON value; anything else is hashed as its ``str()``.
+    :return str: 64-character hexadecimal digest.
+    """
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def dump_json(model: BaseModel) -> JsonObject:
