@@ -758,11 +758,10 @@ def launch_trial(
         overrides_sha256=overrides_sha256,
         trial_dir=trial_dir,
         attempt_dir=attempt_dir,
-        wandb_environment=env if wandb_query is not None else None,
+        environment=env,
         wandb_query=wandb_query,
         mlflow_settings=None if experiment.mlflow is None else experiment.mlflow.target(),
         mlflow_query=compile_mlflow_query(experiment, phase.gates),
-        mlflow_environment=env if experiment.mlflow is not None else None,
         baseline=baseline,
         earlier_attempts=earlier_attempts,
     )

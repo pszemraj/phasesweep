@@ -523,11 +523,11 @@ class TrialContext:
     # The trainer's directory, and beside it the attempt's own records and process slot.
     trial_dir: Path
     attempt_dir: Path
-    wandb_environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
+    # The composed trainer environment the sweep's one remote backend's workers run under.
+    environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
     wandb_query: WandbQuery | None = None
     mlflow_settings: MlflowTarget | None = None
     mlflow_query: MlflowQuery | None = None
-    mlflow_environment: Mapping[str, str] | None = field(default=None, repr=False, compare=False)
     wandb_capture: tuple[JsonObject, WandbRunAddress] | ExtractorError | None = field(
         default=None, compare=False
     )
@@ -983,7 +983,7 @@ def _capture_wandb(
                 evaluation_axis=(
                     source.evaluation_axis if isinstance(source, WandbExtractor) else "_step"
                 ),
-                environment=ctx.wandb_environment,
+                environment=ctx.environment,
                 deadline=poll_deadline,
             )
             # The worker's marks are not part of the stored capture. A capture decided at the
@@ -1141,7 +1141,7 @@ def locate_objective_position(
             metric_key=cfg.metric_key,
             axis=cfg.evaluation_axis,
             value=value,
-            environment=ctx.wandb_environment,
+            environment=ctx.environment,
             deadline=deadline,
         )
     except (OSError, ValueError) as exc:
@@ -1253,7 +1253,7 @@ def _capture_mlflow(ctx: TrialContext, *, deadline: float | None) -> tuple[Mlflo
             },
             operation_id=worker_id,
             directory=worker_dir,
-            environment=ctx.mlflow_environment or {},
+            environment=ctx.environment or {},
             deadline=min(stop, deadline) if deadline is not None else stop,
         )
         source_run = retrieved.pop("objective_run_id", None)

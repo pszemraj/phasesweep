@@ -1065,8 +1065,7 @@ def read_finished_attempt(
         ),
         mlflow_query=compile_mlflow_query(reading, gates),
         wandb_query=compile_wandb_query(reading, gates),
-        wandb_environment=environment,
-        mlflow_environment=environment,
+        environment=environment,
         baseline=baseline,
         next_launch=history.next_launch,
         managed_envelope_path=(
