@@ -354,8 +354,10 @@ def _recover_pre_spawn_orphan(
     with store.launch_lock() as acquired:
         if not acquired:
             raise RunRecoveryError(LAUNCH_LOCK_BUSY, action=OperatorAction.RETRY)
-        if store.is_pre_spawn_orphan(run_id):
+        lease = store.claim_pre_spawn_orphan(run_id)
+        if lease is not None:
             if not confirm:
+                lease.close()
                 orphan_log = store.orphan_log(run_id)
                 log_action = ""
                 if orphan_log is not None:
@@ -366,10 +368,7 @@ def _recover_pre_spawn_orphan(
                     f"preparation.{log_action} Re-run with --confirm to perform that action."
                 )
                 return
-            try:
-                recovered_log = store.clear_pre_spawn_orphan(run_id)
-            except ValueError as exc:
-                raise RunRecoveryError(str(exc)) from None
+            recovered_log = store.clear_pre_spawn_orphan(run_id, lease)
             log_result = (
                 f" Preserved runner log at {recovered_log}." if recovered_log is not None else ""
             )

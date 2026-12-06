@@ -763,14 +763,16 @@ class RunStore:
         :param str run_id: Candidate orphan run identity.
         :return bool: Whether the preparation is safe to remove automatically.
         """
-        lease = self._claim_abandoned_launch_lease(run_id)
+        lease = self.claim_pre_spawn_orphan(run_id)
         if lease is None:
             return False
         lease.close()
         return True
 
-    def _claim_abandoned_launch_lease(self, run_id: str) -> IO[str] | None:
+    def claim_pre_spawn_orphan(self, run_id: str) -> IO[str] | None:
         """Lock and revalidate one transactional pre-spawn preparation.
+
+        The held lease is the proof :meth:`clear_pre_spawn_orphan` takes.
 
         :param str run_id: Candidate prepared run identity.
         :return IO[str] | None: Held lease when the preparation is abandoned.
@@ -801,18 +803,15 @@ class RunStore:
             return None
         return lease
 
-    def clear_pre_spawn_orphan(self, run_id: str) -> Path | None:
-        """Preserve any runner log and remove a revalidated preparation durably.
+    def clear_pre_spawn_orphan(self, run_id: str, lease: IO[str]) -> Path | None:
+        """Preserve any runner log, remove an abandoned preparation durably and release its lease.
 
         :param str run_id: Run id of the abandoned launch preparation.
-        :raises ValueError: The evidence no longer has the provably pre-spawn shape.
+        :param IO[str] lease: Its lease, as :meth:`claim_pre_spawn_orphan` returned it.
         :return Path | None: Preserved runner log path, or None when no log existed.
         """
-        with self.transition_lock(run_id):
-            lease = self._claim_abandoned_launch_lease(run_id)
-            if lease is None:
-                raise ValueError(f"run {run_id!r} is not a provably abandoned preparation")
-            try:
+        try:
+            with self.transition_lock(run_id):
                 orphan_log = self.orphan_log(run_id)
                 if orphan_log is not None:
                     log_path, archive = orphan_log
@@ -841,8 +840,8 @@ class RunStore:
                 )
                 for path in paths:
                     unlink_durably(path, require_private_dir=True)
-            finally:
-                lease.close()
+        finally:
+            lease.close()
         return None if orphan_log is None else orphan_log[1]
 
     def orphan_log(self, run_id: str) -> tuple[Path, Path] | None:

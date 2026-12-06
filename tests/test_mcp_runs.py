@@ -92,8 +92,9 @@ def test_launch_lease_distinguishes_live_child_from_abandoned_preparation(
             proc.kill()
             proc.wait(timeout=5)
 
-    assert store.is_pre_spawn_orphan(handle.run_id)
-    store.clear_pre_spawn_orphan(handle.run_id)
+    lease = store.claim_pre_spawn_orphan(handle.run_id)
+    assert lease is not None
+    store.clear_pre_spawn_orphan(handle.run_id, lease)
     assert store.launch_inventory() == ([], set())
 
 
@@ -110,8 +111,6 @@ def test_free_launch_lease_cannot_override_missing_handle_with_runner_log(
     store.log_path(handle.run_id).write_text("runner may still be active\n")
 
     assert not store.is_pre_spawn_orphan(handle.run_id)
-    with pytest.raises(ValueError, match="not a provably abandoned preparation"):
-        store.clear_pre_spawn_orphan(handle.run_id)
 
     assert store.launch_lease_path(handle.run_id).is_file()
     assert store.config_snapshot_path(handle.run_id).is_file()

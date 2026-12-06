@@ -748,19 +748,19 @@ class PhaseSweepMCP:
                 if not acquired:
                     raise LaunchInProgressError()
                 handles, unreadable = self._runs.launch_inventory()
-                abandoned = sorted(
-                    run_id
-                    for run_id in {handle.run_id for handle in handles}
+                abandoned = False
+                for run_id in sorted(
+                    {handle.run_id for handle in handles}
                     | {record.run_id for record in unreadable if record.run_id is not None}
-                    if self._runs.is_pre_spawn_orphan(run_id)
-                )
-                for abandoned_run_id in abandoned:
-                    recovered_log = self._runs.clear_pre_spawn_orphan(abandoned_run_id)
+                ):
+                    lease = self._runs.claim_pre_spawn_orphan(run_id)
+                    if lease is None:
+                        continue
+                    abandoned = True
+                    recovered_log = self._runs.clear_pre_spawn_orphan(run_id, lease)
                     if recovered_log is not None:
                         log.info(
-                            "preserved abandoned launch log run=%s at %s",
-                            abandoned_run_id,
-                            recovered_log,
+                            "preserved abandoned launch log run=%s at %s", run_id, recovered_log
                         )
                 if abandoned:
                     handles, unreadable = self._runs.launch_inventory()
@@ -1185,10 +1185,7 @@ class PhaseSweepMCP:
         pending = preparation.handle
         run_id = pending.run_id
         ready_read = ready_write = ack_read = ack_write = -1
-        proc: subprocess.Popen[bytes] | None = None
-        pid_starttime: int | None = None
-        boot_id: str | None = None
-        pid_namespace: str | None = None
+        handle: RunHandle | None = None
         runner_acknowledged = False
         try:
             pid_namespace = read_pid_namespace()
@@ -1238,25 +1235,23 @@ class PhaseSweepMCP:
                     },
                     pass_fds=(ready_write, ack_read, preparation.lease_fd),
                 )
-                os.close(ready_write)
-                ready_write = -1
-                os.close(ack_read)
-                ack_read = -1
-                pid_starttime = read_proc_starttime(proc.pid)
-                boot_id = read_boot_id()
                 # The child leads its own session, so its PID is its group id.
                 handle = replace(
                     pending,
                     pid=proc.pid,
                     pgid=proc.pid,
-                    pid_starttime=pid_starttime,
+                    pid_starttime=read_proc_starttime(proc.pid),
                     launch_state="spawned",
-                    boot_id=boot_id,
+                    boot_id=read_boot_id(),
                     pid_namespace=pid_namespace,
                 )
-                if pid_starttime is None:
+                os.close(ready_write)
+                ready_write = -1
+                os.close(ack_read)
+                ack_read = -1
+                if handle.pid_starttime is None:
                     raise RuntimeError("spawned runner has no process start time; launch refused")
-                if boot_id is None:
+                if handle.boot_id is None:
                     raise RuntimeError("spawned runner has no boot id; launch refused")
                 readable = fd_ready(ready_read, timeout=10.0)
                 ready = os.read(ready_read, 1) if readable else b""
@@ -1283,18 +1278,9 @@ class PhaseSweepMCP:
             return handle
         except BaseException as exc:
             cleanup_confirmed = True
-            if proc is not None:
-                cleanup_handle = replace(
-                    pending,
-                    pid=proc.pid,
-                    pgid=proc.pid,
-                    pid_starttime=pid_starttime,
-                    launch_state="spawned",
-                    boot_id=boot_id,
-                    pid_namespace=pid_namespace,
-                )
+            if handle is not None:
                 cleanup_confirmed = self._terminate_failed_spawn(
-                    cleanup_handle, exc, acknowledged=runner_acknowledged
+                    handle, exc, acknowledged=runner_acknowledged
                 )
             self._record_launch_failure(
                 pending, cleanup_confirmed=cleanup_confirmed, error_class=type(exc).__name__
