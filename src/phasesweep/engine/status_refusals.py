@@ -21,7 +21,7 @@ from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import _verify_recorded_identity
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import study_named
-from phasesweep.engine.repeats import repeat_axis
+from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import PendingRereadNotice, pending_reread
 from phasesweep.engine.selection import (
     PhaseAbortRefusedError,
@@ -245,7 +245,7 @@ def unpublished_winner_step(
         trials = study.get_trials(deepcopy=False)
         if len(_finished_trials(trials)) < _trial_target(phase, trials):
             continue
-        axis = repeat_axis(phase.repeats, phase.sampler.type)
+        axis = study_repeat_axis(study, phase)
         eligible = (
             any(_ranked_value(trial, experiment) is not None for trial in trials)
             if axis is None

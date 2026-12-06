@@ -20,12 +20,11 @@ from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.repeats import (
     RepeatAxis,
     group_labels_for,
-    recorded_repeat_axis,
+    study_repeat_axis,
 )
 from phasesweep.engine.state import (
     TRAINER_ENV_ATTR,
     Winner,
-    _recorded_identity,
     _trial_attempt_dir,
 )
 from phasesweep.engine.study_policy import _environment_entries
@@ -200,7 +199,7 @@ def _refresh_recovered_trials_csv(
                 study = study_named(studies.get(phase.name, ()), addressed.get(phase.name))
                 if study is not None:
                     projected[phase.name] = study
-    configured = {phase.name for phase in experiment.phases}
+    configured = {phase.name: phase for phase in experiment.phases}
     # A configured phase shows the study status addresses; a renamed or removed one shows the
     # study the registry settled a trial in.
     for study in settled:
@@ -209,12 +208,11 @@ def _refresh_recovered_trials_csv(
             projected[owner[1]] = study
     for phase_name, study in projected.items():
         try:
-            recorded = _recorded_identity(study)
             _write_trials_csv(
                 study,
                 path_ops._trials_csv_path(experiment, phase_name),
                 experiment,
-                repeats=None if recorded is None else recorded_repeat_axis(recorded),
+                repeats=study_repeat_axis(study, configured.get(phase_name)),
             )
         except Exception as exc:
             log.warning("Could not refresh trials.csv for study %r: %s", study.study_name, exc)

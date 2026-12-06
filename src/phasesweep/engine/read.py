@@ -72,7 +72,7 @@ from phasesweep.engine.repeats import (
     TieGroupComparison,
     group_labels_for,
     ranked_group,
-    repeat_axis,
+    study_repeat_axis,
     tie_group_comparisons,
 )
 from phasesweep.engine.reread import PendingRereadNotice
@@ -1235,7 +1235,7 @@ _WINNER_COLUMN = "winner"
 def _trial_table(
     experiment: Experiment,
     phase: Phase,
-    trials: Sequence[optuna.trial.FrozenTrial],
+    study: optuna.Study | None,
     winner: PhaseWinnerView | None,
     *,
     available: bool = True,
@@ -1244,20 +1244,24 @@ def _trial_table(
     pruned: tuple[int, ...] = (),
     studies: Sequence[optuna.Study] = (),
 ) -> TrialTable:
-    """Build one phase's table from its trials and the winner the publication holds for it.
+    """Build one phase's table from its study's trials and the winner the publication holds for it.
+
+    Rows group by the repeat axis the study recorded, as selection ranks them.
 
     :param Experiment experiment: Experiment whose metric and constraint bounds judge the trials.
     :param Phase phase: The configured phase the trials belong to.
-    :param Sequence[optuna.trial.FrozenTrial] trials: The phase study's trials.
+    :param optuna.Study | None study: The phase's addressed study, or ``None`` when it has none
+        or the trials could not be read.
     :param PhaseWinnerView | None winner: The published winner for the phase, if any.
-    :param bool available: ``False`` when the trials could not be read, so ``trials`` is empty.
+    :param bool available: ``False`` when the trials could not be read, so ``study`` is ``None``.
     :param PhaseRefusal | None refusal: Why the phase refuses a run or waits to re-read.
     :param tuple[tuple[int, str], ...] growth: The search-space growths the study recorded.
     :param tuple[int, ...] pruned: Finished trials whose directory is gone.
     :param Sequence[optuna.Study] studies: Every study of the phase, from the same capture.
     :return TrialTable: The rows and the columns they carry.
     """
-    axis = repeat_axis(phase.repeats, phase.sampler.type)
+    trials = [] if study is None else study.get_trials(deepcopy=False)
+    axis = study_repeat_axis(study, phase)
     groups = group_labels_for(trials, axis)
     observed = sorted(
         {name for t in trials for name in t.user_attrs if name.startswith(OBSERVED_PREFIX)}
@@ -1427,7 +1431,7 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
     for phase in experiment.phases:
         if unreadable is not None:
             log_storage_read_failure(ledger, phase, unreadable, logger=log)
-            tables.append(_trial_table(experiment, phase, [], None, available=False))
+            tables.append(_trial_table(experiment, phase, None, None, available=False))
             continue
         study = studies.get(phase.name)
         refusal = refusals.get(phase.name)
@@ -1436,7 +1440,7 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
                 _trial_table(
                     experiment,
                     phase,
-                    [],
+                    None,
                     winners.get(phase.name),
                     refusal=refusal,
                 )
@@ -1449,7 +1453,7 @@ def read_trial_tables(experiment: Experiment, *, latest: bool = False) -> TrialT
             _trial_table(
                 experiment,
                 phase,
-                study.get_trials(deepcopy=False),
+                study,
                 winner if winner is not None and winner.study_name == study.study_name else None,
                 refusal=refusal,
                 growth=() if identity is None else recorded_growth(identity),

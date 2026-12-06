@@ -284,6 +284,19 @@ def test_trial_tables_label_repeat_groups_and_star_every_winning_member(tmp_path
 
 
 @pytest.mark.integration
+def test_trial_tables_group_rows_by_the_repeat_key_the_study_recorded(tmp_path: Path) -> None:
+    """An edit to repeats.key leaves status --trials grouping the study's rows as selection does."""
+    published, _ = _repeats_publication(tmp_path)
+    edited = published.model_copy(
+        update={"phases": [_repeats_phase(repeats=Repeats(key="y", values=[0, 1, 2]))]}
+    )
+
+    (table,) = read_trial_tables(edited).phases
+
+    assert [row["repeat_group"] for row in table.rows] == [2, 2, 2, 5, 5, 5]
+
+
+@pytest.mark.integration
 def test_carried_repeat_winner_reads_without_older_publication(tmp_path: Path) -> None:
     """A carried repeat group's current result embeds every member's identity."""
     published, source_generation = _repeats_publication(tmp_path)

@@ -61,7 +61,7 @@ from phasesweep.engine.progress import (
     _warn_deferred_extraction,
     log_trial_line,
 )
-from phasesweep.engine.repeats import repeat_axis
+from phasesweep.engine.repeats import study_repeat_axis
 from phasesweep.engine.reread import (
     Deadline,
     adopt_kept_attempts,
@@ -916,17 +916,17 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
 
 
 def _snapshot_trials_csv(experiment: Experiment, phase: Phase, study: optuna.Study) -> None:
-    """Write the phase's trial table with its configured repeat axis.
+    """Write the phase's trial table, grouped by the repeat axis its study recorded.
 
     :param Experiment experiment: Experiment whose trial table is written.
-    :param Phase phase: Phase supplying the destination and repeat axis.
+    :param Phase phase: Phase supplying the destination and the axis of a study without a record.
     :param optuna.Study study: Study whose trials are captured.
     """
     _write_trials_csv(
         study,
         _trials_csv_path(experiment, phase.name),
         experiment,
-        repeats=repeat_axis(phase.repeats, phase.sampler.type),
+        repeats=study_repeat_axis(study, phase),
     )
 
 

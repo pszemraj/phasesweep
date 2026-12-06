@@ -14,15 +14,17 @@ from optuna.trial import TrialState
 
 from phasesweep.engine.paths import _parse_trial_dir_name
 from phasesweep.engine.state import (
-    PhaseIdentityRecord,
+    _recorded_identity,
     _unreplaced_attempts,
     _validate_observed_block,
 )
 from phasesweep.runtime.json import JsonObject, finite_number, json_object, nonempty_text
 
 if TYPE_CHECKING:
+    from optuna import Study
     from optuna.trial import FrozenTrial
 
+    from phasesweep.config.models import Phase
     from phasesweep.config.search import Repeats
     from phasesweep.engine.state import Winner
 
@@ -212,20 +214,27 @@ class EvidenceMember:
     constraints: Mapping[str, float]
 
 
-def recorded_repeat_axis(record: PhaseIdentityRecord) -> RepeatAxis | None:
-    """Return the repeat axis a study recorded, whatever the config's phase says now.
+def study_repeat_axis(study: Study | None, phase: Phase | None) -> RepeatAxis | None:
+    """Return the repeat axis that groups a study's trials: the one it recorded, else the configured one.
 
-    :param PhaseIdentityRecord record: The study's identity record.
+    The recorded axis wins so that an edit to ``repeats`` cannot regroup trials already run.
+
+    :param Study | None study: The phase's study, or ``None`` when it has none yet.
+    :param Phase | None phase: The configured phase, or ``None`` for a study no phase addresses.
+    :raises StudySchemaMismatchError: The study's identity record is malformed.
     :raises pydantic.ValidationError: The record holds an invalid sampler or repeats block.
-    :return RepeatAxis | None: The recorded axis, or ``None`` without repeats.
+    :return RepeatAxis | None: The axis, or ``None`` without repeats.
     """
     from phasesweep.config.search import Repeats, Sampler
 
-    phase = record["payload"].get("phase")
-    if not isinstance(phase, dict) or phase.get("repeats") is None:
+    record = None if study is None else _recorded_identity(study)
+    if record is None:
+        return None if phase is None else repeat_axis(phase.repeats, phase.sampler.type)
+    recorded = record["payload"].get("phase")
+    if not isinstance(recorded, dict) or recorded.get("repeats") is None:
         return None
-    sampler = Sampler.model_validate(phase.get("sampler"))
-    return repeat_axis(Repeats.model_validate(phase["repeats"]), sampler.type)
+    sampler = Sampler.model_validate(recorded.get("sampler"))
+    return repeat_axis(Repeats.model_validate(recorded["repeats"]), sampler.type)
 
 
 def repeat_axis(repeats: Repeats | None, sampler_type: str) -> RepeatAxis | None:

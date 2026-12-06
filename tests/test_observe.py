@@ -93,7 +93,7 @@ def test_retry_replaces_optional_trial_results(tmp_path: Path) -> None:
 
     experiment = make_experiment(workdir=tmp_path / "runs", n_trials=1)
     assert select_winner(study, experiment, emit_advisories=False).observed == {"kept": 5.0}
-    table = _trial_table(experiment, experiment.phases[0], [completed], None)
+    table = _trial_table(experiment, experiment.phases[0], study, None)
     assert table.rows[0][observed_attr("old")] is None
     assert table.rows[0][observed_attr("kept")] == 5.0
     projection = _accepted_projection(completed, {}, experiment)

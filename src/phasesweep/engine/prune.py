@@ -52,11 +52,10 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.provenance import _load_generation_experiment
 from phasesweep.engine.publication_validation import _read_pointer_target, _validate_generation
-from phasesweep.engine.repeats import evidence_members, recorded_repeat_axis, repeat_axis
+from phasesweep.engine.repeats import evidence_members, study_repeat_axis
 from phasesweep.engine.selection import NoFeasibleTrialError, _rank_groups, select_winner
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
-    _recorded_identity,
     _recorded_trial_dir,
     _unreplaced_attempts,
 )
@@ -321,12 +320,7 @@ def _read_rows(experiment: Experiment, phase: Phase, studies: Sequence[optuna.St
     """
     found = _PhaseRows(producing_attempts(studies))
     for study in studies:
-        identity = _recorded_identity(study)
-        axis = (
-            repeat_axis(phase.repeats, phase.sampler.type)
-            if identity is None
-            else recorded_repeat_axis(identity)
-        )
+        axis = study_repeat_axis(study, phase)
         trials = study.get_trials(deepcopy=False)
         numbered = {trial.number: trial for trial in trials}
         names: dict[int, str] = {}

@@ -48,9 +48,8 @@ from phasesweep.engine.repeats import (
     noise_band,
     observed_means,
     ranked_group,
-    recorded_repeat_axis,
-    repeat_axis,
     standing_repeat_attempts,
+    study_repeat_axis,
 )
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
@@ -66,7 +65,6 @@ from phasesweep.engine.state import (
     Winner,
     _failure_reason_starts,
     _finished_trials,
-    _recorded_identity,
     _recorded_trial_dir,
     _validate_observed_block,
     constraint_attr,
@@ -238,14 +236,7 @@ def select_winner(
     :return Winner: The winning trial or group before composing inherited overrides.
     """
     phase = next((phase for phase in experiment.phases if phase.name == phase_name), None)
-    repeats = None
-    if phase is not None:
-        identity = _recorded_identity(study)
-        repeats = (
-            repeat_axis(phase.repeats, phase.sampler.type)
-            if identity is None
-            else recorded_repeat_axis(identity)
-        )
+    repeats = None if phase is None else study_repeat_axis(study, phase)
     trials = study.get_trials(deepcopy=False)
     ranking = None if repeats is None else _rank_groups(trials, experiment, repeats)
     scored = (
