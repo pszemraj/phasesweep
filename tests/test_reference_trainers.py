@@ -31,6 +31,7 @@ TRAINERS_ROOT = REPO / "examples" / "reference_trainers"
 REQUIRES: dict[str, tuple[str, ...]] = {
     "accelerate_loop": ("torch", "accelerate"),
     "flax_optax": ("flax", "optax", "jax"),
+    "hf_trainer": ("torch", "transformers"),
     "torch_loop": ("torch",),
 }
 TRAINERS = sorted(path.parent.name for path in TRAINERS_ROOT.glob("*/train.py"))
