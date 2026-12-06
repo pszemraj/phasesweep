@@ -58,6 +58,19 @@ dev = [
     "pre-commit>=3.2",
     "pathlint>=0.3.1",
 ]
+# The reference trainers of docs/development.md. Exact and frozen: a pin moves only as its
+# own change, on a branch that re-runs the trainers. torch comes from the host's own install.
+dev-trainers = [
+    "transformers==5.26.0",
+    "trl==1.19.0",
+    "accelerate==1.16.0",
+    "optax==0.2.9",
+    "flax==0.12.12",
+    "jax==0.12.0.1",
+]
+# torchtitan's datasets pin cannot be met beside the trl and transformers pins above, so the
+# secondary torchtitan trainer installs into an environment of its own.
+dev-trainers-titan = ["torchtitan==0.4.0"]
 
 [project.scripts]
 phasesweep = "phasesweep.cli:main"
