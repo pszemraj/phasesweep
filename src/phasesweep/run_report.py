@@ -475,13 +475,15 @@ def summary(
     :param Experiment experiment: The experiment that ran.
     :param float elapsed: Wall-clock seconds the engine took.
     :param Mapping[str, PhaseCounts] counts: Trial counts of each phase the run executed.
-    :param Mapping[str, Winner] winners: Every phase's winner.
+    :param Mapping[str, Winner] winners: Every phase's winner; the advisories its selection
+        logged (:attr:`Winner.advisory_facts`) are repeated as notes under it.
     :param str | None from_phase: The phase ``--from-phase`` started at; earlier phases are
         reported as skipped.
     :param str written_root: The directory the written files are under, as shown.
     :param Sequence[str] written: The files this run wrote, relative to ``written_root``.
     :param str next_command: The command that reads the result.
-    :param str show_winners_command: The ``show-winners`` command a flagged winner points to.
+    :param str show_winners_command: The ``show-winners`` command a flagged winner and the
+        closing ways-out line point to.
     :param str | None launch_free_generation_id: The generation a run that launched no trial
         wrote only to publish its winners, which the headline names, defaults to None.
     :param int width: Columns available to each line.
@@ -558,6 +560,8 @@ def summary(
             lines.extend(note("flagged:", ", ".join(flagged), "warning"))
             details = paint("details:", "label", color=color)
             lines.append(f"{notes}{details} {show_winners_command}")
+        for fact in winner.advisory_facts:
+            lines.extend(note("note:", fact, "warning"))
         if counted is not None:
             if (interrupted := interrupted_clause(counted.reruns)) is not None:
                 lines.extend(note(INTERRUPTED_LABEL, interrupted, "label"))
@@ -573,7 +577,10 @@ def summary(
         )
         drawn[0] = paint_word(drawn[0], "Written under", "label", color=color)
         lines.extend(["", *drawn, *(INDENT + paint(path, "path", color=color) for path in written)])
-    return [*lines, "", next_line]
+    lines.extend(["", next_line])
+    if any(winner.advisory_facts for winner in winners.values()):
+        lines.append(f"{paint('Ways out:', 'label', color=color)} {show_winners_command}")
+    return lines
 
 
 def run_totals(counts: Mapping[str, PhaseCounts]) -> str:

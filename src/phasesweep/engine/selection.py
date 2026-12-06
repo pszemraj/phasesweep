@@ -334,6 +334,7 @@ def select_winner(
     flagged = _describe_flagged(confound, winner_trial=best.number, trials=trials, groups=groups)
     if flagged and emit_advisories:
         log.warning(phase_warning(experiment, phase_name or study.study_name, "; ".join(flagged)))
+    advisory_facts: list[str] = []
     if phase is not None and emit_advisories:
         params = best.params if winning is None else winning.params
         edge = _edge_advisory(phase, trials, params, persistent=experiment.persistent)
@@ -345,7 +346,8 @@ def select_winner(
         start = _inherited_advisory(experiment, phase, metric, inherited or {})
         for advisory in (edge, cost, start):
             if advisory is not None:
-                log.warning(phase_warning(experiment, phase.name, advisory))
+                log.warning(phase_warning(experiment, phase.name, advisory.text))
+                advisory_facts.append(advisory.fact)
 
     environment_digest = str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR])
     winner = Winner(
@@ -374,6 +376,7 @@ def select_winner(
             else observed_means([member["observed"] for member in record["members"]])
         ),
         repeats=record,
+        advisory_facts=tuple(advisory_facts),
     )
     if verify_evidence:
         assert phase is not None
@@ -387,13 +390,33 @@ def select_winner(
     return winner
 
 
+@dataclass(frozen=True)
+class Advisory:
+    """What a selection found about its winner, and the clauses that follow the finding.
+
+    ``show-winners`` and MCP results carry :attr:`text`; the run summary names only the fact.
+    """
+
+    fact: str
+    #: The clauses after the fact: the remedies, or the note that the winner is unchanged.
+    rest: tuple[str, ...] = ()
+
+    @property
+    def text(self) -> str:
+        """Join the fact to the clauses after it with ``; ``.
+
+        :return str: The whole advisory.
+        """
+        return "; ".join([self.fact, *self.rest])
+
+
 def _cost_advisory(
     phase: Phase,
     winner: RankedGroup,
     groups: Sequence[RankedGroup],
     *,
     goal: typing.Literal["minimize", "maximize"],
-) -> str | None:
+) -> Advisory | None:
     """Describe a cheaper configuration within one standard error of the winner's mean.
 
     The standard error uses the tie check's :func:`phasesweep.engine.repeats.noise_band`.
@@ -403,7 +426,7 @@ def _cost_advisory(
     :param Sequence[RankedGroup] groups: Complete feasible configuration groups.
     :param typing.Literal["minimize", "maximize"] goal: Objective direction for breaking cost ties.
     :raises ValueError: The groups rank by median, which the cost-key validator refuses.
-    :return str | None: Advisory text, or ``None`` without a cheaper group or a cost key.
+    :return Advisory | None: The advisory, or ``None`` without a cheaper group or a cost key.
     """
     key = phase.cost_key
     if key is None:
@@ -429,13 +452,14 @@ def _cost_advisory(
     cheapest = min(eligible, key=lambda group: (cost(group), sign * group.aggregate, group.numbers))
     if cost(cheapest) < cost(winner):
         # The params carry the cheaper cost, so the winner's one value says by how much.
-        return (
+        return Advisory(
             f"cost advisory: "
             f"{' '.join(param_facts(cheapest.params))}"
             " is cheaper than the "
             f"winner's {key}={param_text(winner.params[key])}, with a mean within one standard "
             f"error of the winner's (gap {objective_text(abs(cheapest.aggregate - winner.aggregate))}"
-            f", standard error {objective_text(winner_se)}); the selected winner is unchanged"
+            f", standard error {objective_text(winner_se)})",
+            ("the selected winner is unchanged",),
         )
     return None
 
@@ -468,7 +492,7 @@ def _edge_advisory(
     params: Mapping[str, object],
     *,
     persistent: bool,
-) -> str | None:
+) -> Advisory | None:
     """Say which searched numeric parameters no finished trial tried beyond the winner's value.
 
     A parameter qualifies when its winning value is the lowest or highest of at least three
@@ -478,8 +502,8 @@ def _edge_advisory(
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
     :param Mapping[str, object] params: The winning params, the winning group's for repeats.
     :param bool persistent: Whether subsequent runs can keep the finished trials.
-    :return str | None: One clause per qualifying parameter plus the remedy for each configured
-        end reached, or ``None`` when none qualifies.
+    :return Advisory | None: One clause per qualifying parameter as the fact, then the remedy for
+        each configured end reached, or ``None`` when none qualifies.
     """
     finished = _finished_trials(trials)
     clauses: list[str] = []
@@ -513,7 +537,7 @@ def _edge_advisory(
             remedies[_edge_remedy(phase, param, persistent=persistent)] = None
     if not clauses:
         return None
-    return "; ".join(["no trial ran " + " or ".join(clauses), *remedies])
+    return Advisory("no trial ran " + " or ".join(clauses), tuple(remedies))
 
 
 def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
@@ -546,7 +570,7 @@ def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
 
 def _inherited_advisory(
     experiment: Experiment, phase: Phase, metric: float, inherited: Mapping[str, Winner]
-) -> str | None:
+) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
     A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats``. Without such a parent, a fixed override that changes the input, or a baseline the trainer keeps as its own default, there is nothing to compare and nothing is said.
@@ -555,7 +579,7 @@ def _inherited_advisory(
     :param Phase phase: The phase whose winner is judged.
     :param float metric: The winner's metric, its group's reduced value under repeats.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
-    :return str | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
+    :return Advisory | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
     """
     if not phase.search_space or any(name not in inherited for name in phase.inherits):
         return None
@@ -609,12 +633,14 @@ def _inherited_advisory(
         else STORAGE_NULL_KEEPS_NOTHING
     )
     name = experiment.metric.name
-    return (
+    return Advisory(
         f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}, "
         f"{parent} winner trial {measured.trial_number} measured "
-        f"{objective_text(measured.metric)} at {' '.join(param_facts(baselines))}; {search} "
-        f"({kept}), or remove {', '.join(phase.search_space)} from search_space so later "
-        "phases keep the inherited value"
+        f"{objective_text(measured.metric)} at {' '.join(param_facts(baselines))}",
+        (
+            f"{search} ({kept}), or remove {', '.join(phase.search_space)} from search_space so "
+            "later phases keep the inherited value",
+        ),
     )
 
 

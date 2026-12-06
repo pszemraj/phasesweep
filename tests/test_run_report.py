@@ -30,9 +30,11 @@ from phasesweep.engine.state import (
     FAILURE_REASON_ATTR,
     RERUN_OF_ATTR,
     InterruptedReruns,
+    PhaseCounts,
+    Winner,
 )
 from phasesweep.evidence.models import WandbSummaryRequiredGate
-from phasesweep.run_report import banner, interrupted_clause, phase_warning
+from phasesweep.run_report import banner, interrupted_clause, phase_warning, summary
 from phasesweep.runtime.console import ConsoleHandler
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from phasesweep.runtime.terminal import REPORT_LOGGER, ReportBlock, command_line
@@ -381,6 +383,104 @@ def test_the_console_prints_a_phase_warning_beside_its_phase_and_styles_its_labe
         )
     )
     assert styled.getvalue().startswith("12:00:00  depth          \x1b[33mwarning:\x1b[0m no trial")
+
+
+def _closing(experiment: Experiment, noted: tuple[str, ...], width: int) -> list[str]:
+    """Draw the summary of two finished phases, the second's winner carrying ``noted`` advisories."""
+    first = Winner(trial_number=2, params={"model.n_layers": 8}, effective_overrides={}, metric=0.3)
+    second = Winner(
+        trial_number=3,
+        params={"optimizer.lr": 0.0003},
+        effective_overrides={},
+        metric=0.28,
+        advisory_facts=noted,
+    )
+    return summary(
+        experiment,
+        elapsed=3.0,
+        counts={"depth": PhaseCounts(complete=4), "learning_rate": PhaseCounts(complete=4)},
+        winners={"depth": first, "learning_rate": second},
+        from_phase=None,
+        written_root="",
+        written=[],
+        next_command="phasesweep status c.yaml --trials",
+        show_winners_command="phasesweep show-winners c.yaml",
+        width=width,
+        color=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("width", "expected"),
+    [
+        pytest.param(
+            80,
+            [
+                "  learning_rate  4 complete",
+                "                 winner  trial 3  eval_loss 0.28  optimizer.lr=0.0003",
+                "                         note: no trial beat the configuration it inherited:",
+                "                               winner eval_loss 0.28, depth winner trial 2",
+                "                               measured 0.3 at optimizer.lr=0.0003",
+                "                         note: no trial ran below the winner's",
+                "                               optimizer.lr=0.0003 (tried 0.0003..0.01,",
+                "                               configured range extends to 0)",
+                "",
+                "Next: phasesweep status c.yaml --trials",
+                "Ways out: phasesweep show-winners c.yaml",
+            ],
+            id="80",
+        ),
+        pytest.param(
+            60,
+            [
+                "  learning_rate  4 complete",
+                "                 winner  trial 3  eval_loss 0.28",
+                "                         optimizer.lr=0.0003",
+                "                         note: no trial beat the",
+                "                               configuration it inherited:",
+                "                               winner eval_loss 0.28, depth",
+                "                               winner trial 2 measured 0.3",
+                "                               at optimizer.lr=0.0003",
+                "                         note: no trial ran below the",
+                "                               winner's optimizer.lr=0.0003",
+                "                               (tried 0.0003..0.01,",
+                "                               configured range extends to",
+                "                               0)",
+                "",
+                "Next: phasesweep status c.yaml --trials",
+                "Ways out: phasesweep show-winners c.yaml",
+            ],
+            id="60",
+        ),
+    ],
+)
+def test_the_summary_repeats_a_winners_advisories_as_notes_under_it(
+    experiment: Experiment, width: int, expected: list[str]
+) -> None:
+    """Each advisory fact the winner carried is a note under it, and the last lines point to its remedies."""
+    noted = (
+        "no trial beat the configuration it inherited: winner eval_loss 0.28, depth winner "
+        "trial 2 measured 0.3 at optimizer.lr=0.0003",
+        "no trial ran below the winner's optimizer.lr=0.0003 (tried 0.0003..0.01, configured "
+        "range extends to 0)",
+    )
+    lines = _closing(experiment, noted, width)
+    assert lines[lines.index("  learning_rate  4 complete") :] == expected
+    assert all(len(line) <= width for line in lines)
+    # The first phase's winner carried no advisory, so nothing sits under it.
+    first = lines.index("  depth          4 complete")
+    assert not any(
+        "note:" in line for line in lines[first : lines.index("  learning_rate  4 complete")]
+    )
+
+
+def test_the_summary_without_advisories_has_no_notes_and_no_ways_out_line(
+    experiment: Experiment,
+) -> None:
+    """A run whose winners carried no advisory closes with the Next line alone."""
+    lines = _closing(experiment, (), 80)
+    assert not any("note:" in line or "Ways out:" in line for line in lines)
+    assert lines[-1] == "Next: phasesweep status c.yaml --trials"
 
 
 def _run_config(tmp_path: Path, name: str) -> Path:

@@ -421,6 +421,8 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
     )
     logged = [r.getMessage() for r in caplog.records if "no trial beat" in r.getMessage()]
     assert logged == ([] if expected is None else [f"[lr] {expected}"])
+    # The run summary repeats the fact, which is the advisory up to its remedies.
+    assert lr.advisory_facts == (() if expected is None else (expected.split("; ")[0],))
     _, views = read_result(experiment)
     assert {view.phase: view.inherited_advisory for view in views}["lr"] == expected
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
@@ -476,7 +478,7 @@ def test_cost_advisory_uses_the_pooled_standard_error_and_keeps_the_winner(
     if standard_error is None:
         assert advisory is None
     else:
-        assert advisory == (
+        assert advisory.text == (
             "cost advisory: epochs=8 is cheaper than the winner's epochs=16, with a mean within "
             f"one standard error of the winner's (gap {gap:g}, standard error {standard_error}); "
             "the selected winner is unchanged"
@@ -510,7 +512,7 @@ def test_cost_advisory_breaks_cost_ties_by_objective_then_trial_order(maximize: 
         )
     advisory = _cost_advisory(phase, winner, groups, goal="maximize" if maximize else "minimize")
     assert advisory is not None
-    assert advisory.startswith("cost advisory: epochs=8 lr=0.2 is cheaper than")
+    assert advisory.text.startswith("cost advisory: epochs=8 lr=0.2 is cheaper than")
     assert (
         _cost_advisory(phase.model_copy(update={"cost_key": None}), winner, groups, goal="minimize")
         is None
@@ -665,7 +667,7 @@ def test_repeat_advisories_keep_the_selected_population_after_failed_top_up(tmp_
     live_groups = _rank_groups(trials, extended, axis).groups
     represented = next(group for group in live_groups if dict(group.params) == {"width": 3})
     live_advice = _cost_advisory(phase, represented, live_groups, goal="minimize")
-    assert live_advice is not None and "width=1" in live_advice
+    assert live_advice is not None and "width=1" in live_advice.text
     _, historical = read_result(extended)
     assert historical[0].cost_advisory is None
     assert historical[0].cost_advisory_status == "no_cheaper_configuration"
