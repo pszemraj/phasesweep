@@ -118,7 +118,7 @@ Recovery validates the binding and format before opening any study and checks ea
 
 The attempt registry is scanned before anything else in the continuation preflight, and each attempt is durably registered before its trainer is launched. Each trainer entry records the producing phase and study names and an absolute storage locator, so the registry still resolves the attempt after a phase rename, a storage-URL change, or a change of working directory. Managed MLflow setup uses `tracking.session.call_tracking` for both creation and lookup. Each worker owns its lifecycle and cleanup. The trainer stays allocated until launch, so recovery retries a draw interrupted during setup or the GPU wait (`tests/test_mlflow_terminal_delivery.py::test_managed_creation_before_launch_recovers_the_unlaunched_draw`).
 
-**Held by:** `engine.attempts._preflight_active_attempts`, run first by `engine.guards._preflight_existing_studies`; then `engine.attempts._register_active_attempt`, called in `engine.phase` before the GPU lease and the launch, which freezes the locator from `runtime.files.storage_locator` into the entry
+**Held by:** `engine.attempts._preflight_active_attempts`, run first by `engine.cleanup.RecoveryPass.registry`, the one recovery pass `engine.guards._preflight_existing_studies` and `mcp.recovery.recover_run` both drive; then `engine.attempts._register_active_attempt`, called in `engine.phase` before the GPU lease and the launch, which freezes the locator from `runtime.files.storage_locator` into the entry
 
 **Tests:** `tests/test_stale_reaper.py::test_unpersistable_attempt_refuses_to_launch_its_trainer`
 
@@ -194,7 +194,7 @@ In-flight peers may trip an abort while another trial awaits tracker evidence. I
 
 A ledger that cannot be read never lets a stale trial's cleanup read as confirmed: the stale-trial reaper refuses with `ProcessCleanupUncertainError` and preflight marks the cleanup report uncertain. A registered live trainer is not signalled until its owning ledger can preserve interruption intent. Its entry stays registered while storage is unavailable, including when its process has already exited, so terminal settlement is never dropped. Reads and writes needed to record a recovery outcome or cleanup ledger share the `StudyStorageUnavailableError` boundary and retain state for retry. A journal's partial final record does not make it unreadable: the registry opener repairs it first, as invariant 2 describes.
 
-**Held by:** `engine.cleanup._recover_study_trials`, which raises `ProcessCleanupUncertainError`; `engine.attempts._registry_attempt_fail_stale_trial`, which opens the owning ledger through `engine.ledger.open_registry_study` before permitting termination; `engine.attempts._record_stale_trial_outcome` and `engine.attempts._record_cleanup_recovery`, which route required ledger reads and writes; `engine.guards._preflight_existing_studies`, which marks the cleanup report uncertain
+**Held by:** `engine.cleanup._recover_study_trials`, which raises `ProcessCleanupUncertainError`; `engine.attempts._registry_attempt_fail_stale_trial`, which opens the owning ledger through `engine.ledger.open_registry_study` before permitting termination; `engine.attempts._record_stale_trial_outcome` and `engine.attempts._record_cleanup_recovery`, which route required ledger reads and writes; `engine.cleanup.RecoveryPass.registry` and `engine.cleanup.RecoveryPass.settle`, which mark the cleanup report uncertain
 
 **Tests:** `tests/test_stale_reaper.py::test_registry_retains_attempt_when_journal_snapshot_is_unreadable`
 

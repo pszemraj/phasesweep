@@ -2,25 +2,31 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import optuna
 
 from phasesweep.config.models import Experiment
+from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
 from phasesweep.engine.attempts import (
     _AttemptRecord,
     _cleanup_recovered_trial_numbers,
     _cleanup_uncertain_trials,
+    _preflight_active_attempts,
     _PreflightCleanupReport,
     _record_cleanup_recovery,
     _record_stale_trial_outcome,
     _record_trial_environment,
     _record_unfinished_trial_outcome,
+    _retire_active_attempt,
     _settle_stale_attempt,
     _stale_trial_settlement,
+    _tracking_cleanup_receipts,
     _trial_attempt,
 )
+from phasesweep.engine.errors import StudyStorageUnavailableError
 from phasesweep.engine.ledger import copy_studies_for_recovery
 from phasesweep.engine.paths import _trial_dir_for
 from phasesweep.engine.state import (
@@ -179,39 +185,143 @@ def _recover_study_trials(
             recovered_attempts[record.attempt_id] = record
 
 
-def _previously_recovered_attempt_locations(
-    study: optuna.Study,
-    phase_name: str,
-    generation_id: str,
-    *,
-    causal_attempt_ids: set[str],
-) -> dict[str, tuple[str, int, str]]:
-    """Return this run's cleanup evidence retained by a prior interrupted recovery.
+@dataclass
+class RecoveryPass:
+    """One recovery pass, for a run's preflight and ``recover-run`` alike: the attempt registry first, then each existing study, then ``trials.csv``.
 
-    :param optuna.Study study: Study whose ledger and trials are inspected.
-    :param str phase_name: Configured phase whose study is being inspected.
-    :param str generation_id: Generation identity of the run being recovered.
-    :param set[str] causal_attempt_ids: Older-generation attempts the run's own terminal
-        report named as cleanup-uncertain.
-    :return dict[str, tuple[str, int, str]]: Recovered attempt ids bound to this run, mapped
-        to phase, trial number, and generation.
+    :ivar Experiment experiment: Configuration whose registry, artifact root and phases recover.
+    :ivar bool confirm: Signal, settle and write; False only inspects.
+    :ivar bool retain_recovery_evidence: Keep settled attempts' registry entries until
+        :meth:`release`, so the caller can record the pass first, defaults to False.
+    :ivar _PreflightCleanupReport report: Cleanup evidence the pass accumulates; an inspecting
+        pass collects its preview messages there.
+    :ivar dict[str, str] registered: Registered attempts the registry scan inspected, by id, to
+        their generations.
+    :ivar dict[str, _AttemptRecord] attempts: Attempts the study scans settled or confirmed
+        clean, or would when inspecting, by id.
     """
-    recovered = _cleanup_recovered_trial_numbers(study)
-    if not recovered:
-        return {}
-    attempts: dict[str, tuple[str, int, str]] = {}
-    for trial in study.get_trials(deepcopy=False):
-        attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
-        attempt_generation = trial.user_attrs.get(GENERATION_ID_ATTR)
-        if not (
-            trial.state.is_finished()
-            and trial.number in recovered
-            and isinstance(attempt_id, str)
-            and attempt_id
-            and isinstance(attempt_generation, str)
-            and attempt_generation
-        ):
-            continue
-        if attempt_generation == generation_id or attempt_id in causal_attempt_ids:
-            attempts[attempt_id] = (phase_name, trial.number, attempt_generation)
-    return attempts
+
+    experiment: Experiment
+    confirm: bool
+    retain_recovery_evidence: bool = False
+    report: _PreflightCleanupReport = field(default_factory=_PreflightCleanupReport)
+    registered: dict[str, str] = field(default_factory=dict)
+    attempts: dict[str, _AttemptRecord] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Collect an inspecting pass's preview messages instead of logging them."""
+        if not self.confirm and self.report.inspection_messages is None:
+            self.report.inspection_messages = {}
+
+    def registry(self, *, tracking_only: bool = False, generation_id: str | None = None) -> None:
+        """Resolve every registered attempt, whichever phase or storage it names, before any study.
+
+        :param bool tracking_only: Resolve only tracking operations, defaults to False.
+        :param str | None generation_id: Resolve only this generation's entries, defaults to all.
+        :raises ProcessCleanupUncertainError: A registered attempt could not be proven safe.
+        :raises StudyStorageUnavailableError: A settlement could not be recorded.
+        """
+        try:
+            self.registered = _preflight_active_attempts(
+                self.experiment,
+                self.report,
+                confirm=self.confirm,
+                retain_recovery_evidence=self.retain_recovery_evidence,
+                tracking_only=tracking_only,
+                generation_id=generation_id,
+            )
+        except (ProcessCleanupUncertainError, StudyStorageUnavailableError) as exc:
+            self.report.mark_uncertain(exc)
+            raise
+
+    def settle(self, phase_name: str, study: optuna.Study) -> None:
+        """Settle one study's stale trials and confirm its cleanup-uncertain ones.
+
+        :param str phase_name: Phase that owns ``study``.
+        :param optuna.Study study: Study to recover.
+        :raises ProcessCleanupUncertainError: A trial's cleanup could not be proven safe.
+        :raises StudyStorageUnavailableError: A settlement could not be recorded.
+        """
+        recovered: dict[str, _AttemptRecord] = {}
+        try:
+            _recover_study_trials(
+                study,
+                self.experiment,
+                phase_name,
+                confirm=self.confirm,
+                report=self.report,
+                recovered_attempts=recovered,
+            )
+        except (ProcessCleanupUncertainError, StudyStorageUnavailableError) as exc:
+            self.report.mark_uncertain(exc)
+            raise
+        finally:
+            # A later trial's refusal keeps the evidence of the trials already settled.
+            self.attempts.update(recovered)
+            if self.confirm:
+                self.report.recovered_attempt_ids.update(recovered)
+                self.report.record_generations(recovered)
+                if not self.retain_recovery_evidence:
+                    for attempt_id in recovered:
+                        _retire_active_attempt(self.experiment, attempt_id)
+
+    def proven_clean(self) -> dict[str, str]:
+        """Return the attempts whose cleanup the registry scan confirmed, or every registered one when inspecting, and the tracking operations a receipt left by an earlier pass proves clean.
+
+        :return dict[str, str]: Attempt and operation ids mapped to their generations.
+        """
+        found = dict(self.report.recovered_attempt_generations if self.confirm else self.registered)
+        # A tracking operation owns no trial, so another pass may have retired its registry
+        # entry; the receipt that pass left is the same evidence.
+        return found | _tracking_cleanup_receipts(self.experiment)
+
+    def release(self) -> None:
+        """Retire the registry entries a retaining pass kept, once the caller recorded the pass.
+
+        An entry without its tracking receipt stays: it is still the only proof of that cleanup.
+        """
+        for attempt_id in self.report.recovered_attempt_ids - self.report.unreceipted_attempt_ids:
+            _retire_active_attempt(self.experiment, attempt_id)
+
+    def refresh_trials_csv(self, studies: Mapping[str, Sequence[optuna.Study]]) -> None:
+        """Refresh ``trials.csv`` for the configured phases and every study the pass settled.
+
+        :param Mapping[str, Sequence[optuna.Study]] studies: Every recovered study by phase.
+        """
+        _refresh_recovered_trials_csv(
+            studies, self.experiment, settled=self.report.settled_studies.values()
+        )
+
+    @staticmethod
+    def recovered_locations(
+        study: optuna.Study, phase_name: str, generation_id: str, *, causal_attempt_ids: set[str]
+    ) -> dict[str, tuple[str, int, str]]:
+        """Return a run's cleanup evidence that an earlier, interrupted recovery recorded in a study.
+
+        :param optuna.Study study: Study whose ledger and trials are inspected.
+        :param str phase_name: Configured phase whose study is being inspected.
+        :param str generation_id: Generation identity of the run being recovered.
+        :param set[str] causal_attempt_ids: Older-generation attempts the run's own terminal
+            report named as cleanup-uncertain.
+        :return dict[str, tuple[str, int, str]]: Recovered attempt ids bound to this run, mapped
+            to phase, trial number, and generation.
+        """
+        recovered = _cleanup_recovered_trial_numbers(study)
+        if not recovered:
+            return {}
+        attempts: dict[str, tuple[str, int, str]] = {}
+        for trial in study.get_trials(deepcopy=False):
+            attempt_id = trial.user_attrs.get(ATTEMPT_ID_ATTR)
+            attempt_generation = trial.user_attrs.get(GENERATION_ID_ATTR)
+            if not (
+                trial.state.is_finished()
+                and trial.number in recovered
+                and isinstance(attempt_id, str)
+                and attempt_id
+                and isinstance(attempt_generation, str)
+                and attempt_generation
+            ):
+                continue
+            if attempt_generation == generation_id or attempt_id in causal_attempt_ids:
+                attempts[attempt_id] = (phase_name, trial.number, attempt_generation)
+        return attempts

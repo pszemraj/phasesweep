@@ -204,7 +204,7 @@ def test_mixed_preflight_errors_keep_cleanup_uncertainty_actionable(
             raise ProcessCleanupUncertainError("cleanup uncertain")
         return 0, 0
 
-    monkeypatch.setattr("phasesweep.engine.guards._recover_study_trials", reap)
+    monkeypatch.setattr("phasesweep.engine.cleanup._recover_study_trials", reap)
     monkeypatch.setattr(
         "phasesweep.engine.guards._validate_study_schema",
         lambda _study, **_kwargs: (_ for _ in ()).throw(RuntimeError("schema read failed")),
@@ -250,7 +250,7 @@ def test_preflight_keeps_attempts_reaped_before_a_later_refusal(
         )
         raise ProcessCleanupUncertainError("a later trial's cleanup is uncertain")
 
-    monkeypatch.setattr("phasesweep.engine.guards._recover_study_trials", reap_one_then_refuse)
+    monkeypatch.setattr("phasesweep.engine.cleanup._recover_study_trials", reap_one_then_refuse)
     report = _PreflightCleanupReport()
 
     with pytest.raises(ProcessCleanupUncertainError, match="cleanup is uncertain"):
@@ -269,7 +269,7 @@ def test_registry_storage_failure_marks_cleanup_report_uncertain(
     experiment = make_experiment(workdir=tmp_path / "runs")
     failure = StudyStorageUnavailableError("registry storage unavailable")
     monkeypatch.setattr(
-        "phasesweep.engine.guards._preflight_active_attempts",
+        "phasesweep.engine.cleanup._preflight_active_attempts",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(failure),
     )
     report = _PreflightCleanupReport()

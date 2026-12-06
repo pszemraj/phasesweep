@@ -8,14 +8,8 @@ from dataclasses import replace
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.engine.artifacts import _refresh_recovered_trials_csv
-from phasesweep.engine.attempts import (
-    _AttemptRecord,
-    _preflight_active_attempts,
-    _PreflightCleanupReport,
-    _retire_active_attempt,
-)
-from phasesweep.engine.cleanup import _recover_study_trials
+from phasesweep.engine.attempts import _PreflightCleanupReport
+from phasesweep.engine.cleanup import RecoveryPass
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
     StudyFingerprintMismatchError,
@@ -128,42 +122,25 @@ def _preflight_existing_studies(
     experiment = ledger.experiment
     loaded = ledger.studies
     errors: list[Exception] = []
+    recovery = RecoveryPass(experiment, confirm=True, report=report)
     # The registry scan runs FIRST and is independent of the declared phase
     # list, so attempts from renamed/removed phases or changed storage URLs
     # are recovered before any current-config validation or launch.
     try:
-        _preflight_active_attempts(experiment, report, confirm=True)
+        recovery.registry()
     except Exception as exc:
-        if isinstance(exc, (ProcessCleanupUncertainError, StudyStorageUnavailableError)):
-            report.mark_uncertain(exc)
         errors.append(exc)
 
     def settle(phase: Phase, study: optuna.Study) -> bool:
-        recovered: dict[str, _AttemptRecord] = {}
         try:
-            _recover_study_trials(
-                study,
-                experiment,
-                phase.name,
-                confirm=True,
-                report=report,
-                recovered_attempts=recovered,
-            )
+            recovery.settle(phase.name, study)
         except Exception as exc:
-            if isinstance(exc, (ProcessCleanupUncertainError, StudyStorageUnavailableError)):
-                report.mark_uncertain(exc)
             errors.append(exc)
             return False
-        finally:
-            # A later trial's refusal keeps the evidence of the trials already settled.
-            report.recovered_attempt_ids.update(recovered)
-            report.record_generations(recovered)
-            for attempt_id in recovered:
-                _retire_active_attempt(experiment, attempt_id)
         return True
 
     studies = _checked_studies(experiment, loaded, errors, settle=settle)
-    _refresh_recovered_trials_csv(loaded, experiment, settled=report.settled_studies.values())
+    recovery.refresh_trials_csv(loaded)
     # An unreadable tracker leaves finished training pending. Until it answers, neither the
     # retry ceiling nor the need for a trainer is known, and the run reports pending evidence.
     if not report.unreadable_evidence:
