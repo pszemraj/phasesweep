@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import optuna
@@ -335,44 +335,39 @@ def _judge_recorded_phase(
     )
 
 
-class _PhaseBudget(NamedTuple):
-    """Wallclock budget of a phase's optimize loop; ``None`` means unbounded."""
+def _phase_deadline(phase: Phase, run_deadline: float | None) -> Deadline | None:
+    """Fix the phase's one deadline as it starts: the earlier of its own timeout and the run's.
 
-    timeout: float | None
-    deadline: float | None
-    source: str | None
+    Everything the phase does before its first launch (re-reading kept attempts, MLflow delivery)
+    spends this budget, so ``timeout_seconds_per_phase`` bounds the whole phase.
 
-
-def _phase_budget(experiment: Experiment, phase: Phase, run_deadline: float | None) -> _PhaseBudget:
-    """Combine the phase timeout and the remaining run wallclock into one budget.
-
-    :param Experiment experiment: Experiment named in a timeout refusal.
     :param Phase phase: Phase supplying ``timeout_seconds_per_phase``.
     :param float | None run_deadline: Whole-run ``time.monotonic()`` deadline, if configured.
-    :raises TimeoutError: The run deadline has already passed.
-    :return _PhaseBudget: Timeout in seconds, monotonic deadline, and guard (``"phase"``/``"run"``).
+    :return Deadline | None: The phase's deadline and its guard, or ``None`` when unbounded.
     """
-    timeout_source: str | None = None
-    optimize_timeout = phase.timeout_seconds_per_phase
-    if optimize_timeout is not None:
-        timeout_source = "phase"
-    if run_deadline is not None:
-        remaining_run_seconds = max(0.0, run_deadline - time.monotonic())
-        if optimize_timeout is None or remaining_run_seconds <= optimize_timeout:
-            timeout_source = "run"
-        optimize_timeout = (
-            remaining_run_seconds
-            if optimize_timeout is None
-            else min(optimize_timeout, remaining_run_seconds)
-        )
-    if optimize_timeout is not None and optimize_timeout <= 0.0:
+    deadline: Deadline | None = None
+    if phase.timeout_seconds_per_phase is not None:
+        deadline = Deadline(time.monotonic() + phase.timeout_seconds_per_phase, "phase")
+    if run_deadline is not None and (deadline is None or run_deadline <= deadline.at):
+        deadline = Deadline(run_deadline, "run")
+    return deadline
+
+
+def _require_launch_time(experiment: Experiment, phase: Phase, deadline: Deadline | None) -> None:
+    """Refuse to prepare launches once the phase's deadline has passed.
+
+    :param Experiment experiment: Experiment named in the timeout refusal.
+    :param Phase phase: Phase about to launch trials.
+    :param Deadline | None deadline: The phase's deadline.
+    :raises TimeoutError: The deadline has already passed.
+    """
+    if deadline is not None and deadline.at <= time.monotonic():
+        budget = "Run wallclock" if deadline.scope == "run" else "Phase"
         raise phase_timeout(
-            f"Run wallclock deadline reached before phase {phase.name!r} could launch.",
-            scope="run",
+            f"{budget} deadline reached before phase {phase.name!r} could launch.",
+            scope=deadline.scope,
             experiment=experiment,
         )
-    optimize_deadline = None if optimize_timeout is None else time.monotonic() + optimize_timeout
-    return _PhaseBudget(optimize_timeout, optimize_deadline, timeout_source)
 
 
 @dataclass
@@ -1215,6 +1210,7 @@ def _run_phase(
     :raises RuntimeError: Optuna returned short of the target without a timeout or abort.
     :return Winner: The selected phase winner.
     """
+    deadline = _phase_deadline(phase, run_deadline)
     inherited = _inherited_override_payload(phase, inherited_winners)
     study_name = phase_study_name(experiment, phase, inherited)
     others = [
@@ -1237,7 +1233,7 @@ def _run_phase(
         phase,
         study,
         others,
-        None if run_deadline is None else Deadline(run_deadline, "run"),
+        deadline,
         generation.generation_id,
         before_launch=True,
     )
@@ -1293,7 +1289,8 @@ def _run_phase(
         phase,
         cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"),
     )
-    budget = _phase_budget(experiment, phase, run_deadline)
+    _require_launch_time(experiment, phase, deadline)
+    optimize_deadline = None if deadline is None else deadline.at
     if experiment.mlflow is not None:
         from phasesweep.tracking.session import require_tracking_target
 
@@ -1302,15 +1299,15 @@ def _run_phase(
             experiment,
             generation_id=generation.generation_id,
             environment=environment_identity.values,
-            deadline=budget.deadline,
+            deadline=optimize_deadline,
         )
         if bound and tracking is not None:
             from phasesweep.tracking.publication import deliver_ended_generations
 
             deliver_ended_generations(
-                experiment, ledger, generation.generation_id, tracking, deadline=run_deadline
+                experiment, ledger, generation.generation_id, tracking, deadline=optimize_deadline
             )
-            budget = _phase_budget(experiment, phase, run_deadline)
+            _require_launch_time(experiment, phase, deadline)
     generation_id = generation.claim()
     run = _PhaseExecution(
         experiment=experiment,
@@ -1320,8 +1317,8 @@ def _run_phase(
         generation_id=generation_id,
         environment_identity=environment_identity,
         gpu_pool=gpu_pool,
-        optimize_deadline=budget.deadline,
-        timeout_source=budget.source,
+        optimize_deadline=optimize_deadline,
+        timeout_source=None if deadline is None else deadline.scope,
         other_studies=others,
         finished_trials=finished,
     )
@@ -1342,7 +1339,11 @@ def _run_phase(
             )
             recorded_reruns = _record_reruns(study, phase)
             explain_reruns = True
-            timeout = budget.timeout
+            timeout = (
+                None
+                if optimize_deadline is None
+                else max(0.0, optimize_deadline - time.monotonic())
+            )
             try:
                 while True:
                     _log_reruns(experiment, phase, study, recorded_reruns, explain=explain_reruns)
@@ -1368,8 +1369,8 @@ def _run_phase(
                         or run.fatal_error is not None
                     ):
                         break
-                    if budget.deadline is not None:
-                        timeout = budget.deadline - time.monotonic()
+                    if optimize_deadline is not None:
+                        timeout = optimize_deadline - time.monotonic()
                         if timeout <= 0:
                             break
                     if bounded:
@@ -1378,9 +1379,7 @@ def _run_phase(
                             phase,
                             study,
                             others,
-                            None
-                            if budget.deadline is None
-                            else Deadline(budget.deadline, budget.source),
+                            deadline,
                             generation_id,
                             before_launch=False,
                         )
@@ -1398,8 +1397,8 @@ def _run_phase(
                             remaining = phase.n_trials - run.finished_trials
                             if remaining <= 0:
                                 break
-                        if budget.deadline is not None:
-                            timeout = max(0.0, budget.deadline - time.monotonic())
+                        if optimize_deadline is not None:
+                            timeout = max(0.0, optimize_deadline - time.monotonic())
                     recorded_reruns = _record_reruns(study, phase)
                     explain_reruns = False
                     if not recorded_reruns and not bounded:
