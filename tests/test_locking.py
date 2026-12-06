@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from phasesweep.config.models import Phase
 from phasesweep.config.search import IntParam, Sampler
@@ -30,6 +31,14 @@ from tests.conftest import (
     patch_directory_fsync_failure,
     write_experiment_config,
 )
+
+
+def test_the_longest_experiment_name_still_fits_its_lock_file_names(tmp_path: Path) -> None:
+    """Config load refuses an experiment name whose lock file name would exceed a 255-byte filename."""
+    longest = make_experiment(experiment="e" * 215, persistent=tmp_path)
+    assert max(len(path.name) for path in _run_lock_paths(longest)) == 255
+    with pytest.raises(ValidationError, match="use at most 215"):
+        make_experiment(experiment="e" * 216, persistent=tmp_path)
 
 
 def test_busy_probe_observes_run_locks_without_creating_paths(

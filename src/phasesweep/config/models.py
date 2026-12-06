@@ -573,6 +573,8 @@ class Observation(_NamedExtractor):
 GpuPolicy = Literal["single_per_trial", "whole_node", "none"]
 
 _RESERVED_PHASE_NAMES = frozenset({"attempts", "generations", "tracking"})
+#: The storage lock file is ``<experiment>__storage__<24 hex>.lock``, which must fit 255 bytes.
+_EXPERIMENT_NAME_MAX = 215
 
 
 class Phase(_Frozen):
@@ -1180,12 +1182,18 @@ class Experiment(_Frozen):
     @field_validator("experiment")
     @classmethod
     def _experiment_name_is_safe(cls, v: str) -> str:
-        """Require an experiment name matching ``[A-Za-z0-9_-]+``.
+        """Require an experiment name matching ``[A-Za-z0-9_-]+`` that its lock file names can hold.
 
         :param str v: Configured experiment name.
+        :raises ValueError: The name is unsafe or longer than ``_EXPERIMENT_NAME_MAX``.
         :return str: The name, unchanged.
         """
-        return _validate_safe_name("Experiment", v)
+        if len(_validate_safe_name("Experiment", v)) > _EXPERIMENT_NAME_MAX:
+            raise ValueError(
+                f"Experiment name is {len(v)} characters; use at most {_EXPERIMENT_NAME_MAX}, "
+                "the longest whose lock file name fits a 255-byte filename."
+            )
+        return v
 
     @model_validator(mode="after")
     def _validate_persistent_provenance(self) -> Experiment:
