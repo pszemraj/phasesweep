@@ -871,11 +871,12 @@ def _selection_evidence(
                 f"Study {study.study_name!r} phase {phase.name!r} would select trial "
                 f"{member.number}, whose directory {str(gone)!r} is gone; only a "
                 "winner needs its directory.",
+                # A renamed phase would take this trial's retained score and refuse again, so
+                # renaming is no way out.
                 remediation=(
                     f"Restore {gone} if it was moved. `prune` deletes for good: if an edited "
                     "bound or constraint made this trial the selection, restore the earlier "
-                    f"bounds. Otherwise rename phase {phase.name!r} to retrain its trials "
-                    "in a new study (later phases keep theirs if it selects the same values)."
+                    "bounds."
                 ),
             )
     return tuple(sorted(pruned))

@@ -511,7 +511,7 @@ def test_a_pruned_losing_trial_keeps_its_rank_in_every_command(
 
 
 def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> None:
-    """The trial selection picks must keep its directory; the refusal's fix names that path."""
+    """The trial selection picks must keep its directory; the refusal's fix names that path and the bound edit, never a rename, under which the renamed phase takes the same trial and refuses again."""
     experiment = _evidence_experiment(tmp_path, n_trials=2)
     run_experiment(experiment)
     pruned = _losing_trial_dir(experiment, 0)
@@ -520,15 +520,20 @@ def test_a_pruned_winner_refuses_every_command_with_its_path(tmp_path: Path) -> 
     expected = f"phase 'p' would select trial 0, whose directory {str(pruned)!r} is gone"
     fix = (
         f"Restore {pruned} if it was moved. `prune` deletes for good: if an edited bound or "
-        "constraint made this trial the selection, restore the earlier bounds. Otherwise "
-        "rename phase 'p' to retrain its trials in a new study"
+        "constraint made this trial the selection, restore the earlier bounds."
     )
+    renamed = experiment.model_copy(
+        update={"phases": [experiment.phases[0].model_copy(update={"name": "q"})]}
+    )
+    with pytest.raises(TrialEvidenceMissingError, match="would select trial 0"):
+        run_experiment(renamed)
 
     for dry_run in (True, False):
         with pytest.raises(TrialEvidenceMissingError, match=re.escape(expected)) as excinfo:
             run_experiment(experiment, dry_run=dry_run)
         assert excinfo.value.remediation is not None
         assert excinfo.value.remediation.startswith(fix)
+        assert "rename" not in excinfo.value.remediation
     refusal = inspect_status(experiment, validate_ledger(experiment)).refusals["p"]
     assert expected in str(refusal)
     (table,) = read_trial_tables(experiment).phases
