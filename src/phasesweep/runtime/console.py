@@ -18,7 +18,6 @@ from phasesweep.runtime.terminal import (
     use_color,
 )
 
-_PACKAGE_LOGGER = "phasesweep"
 # One log line shape for every file destination. ``run.log`` and the MCP runner's captured log
 # carry the date (``%Y-%m-%d %H:%M:%S``) because those files outlive the day; the console prints
 # its own clock-time layout.
@@ -32,9 +31,9 @@ class ConsoleHandler(logging.Handler):
     """
 
     def __init__(self, *, dry_run: bool = False) -> None:
-        """Choose whether INFO records of the package print too.
+        """Choose whether lines carry a clock stamp.
 
-        :param bool dry_run: Also print INFO records from every ``phasesweep`` logger.
+        :param bool dry_run: Print without the stamp, since a dry run's report is a plan, not a log.
         """
         super().__init__()
         self._dry_run = dry_run
@@ -45,21 +44,17 @@ class ConsoleHandler(logging.Handler):
         :param logging.LogRecord record: The record being handled, under the handler's lock.
         """
         report_line = record.name == REPORT_LOGGER
-        # Report lines, warnings and errors always print; a dry run adds the package's INFO.
-        if not (
-            report_line
-            or record.levelno >= logging.WARNING
-            or (
-                self._dry_run
-                and record.levelno >= logging.INFO
-                and record.name.partition(".")[0] == _PACKAGE_LOGGER
-            )
-        ):
+        # Report lines, warnings and errors always print.
+        if not (report_line or record.levelno >= logging.WARNING):
             return
         try:
             stream = sys.stderr
             color = use_color(stream)
-            stamp = time.strftime("%H:%M:%S", time.localtime(record.created)) + GAP
+            stamp = (
+                ""
+                if self._dry_run
+                else time.strftime("%H:%M:%S", time.localtime(record.created)) + GAP
+            )
             room = terminal_width(stream) - len(stamp)
             if isinstance(record.msg, ReportBlock):
                 body = record.msg.render(room, color=color)

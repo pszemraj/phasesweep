@@ -47,7 +47,6 @@ from phasesweep.config.search import (
     _placeholder_values_for,
     _validate_sampler_search_space,
     phase_draws,
-    sampler_capability_line,
     sampler_search_space,
     sampler_warnings,
     search_space_warnings,
@@ -83,7 +82,7 @@ from phasesweep.runtime.files import (
     local_storage_url,
 )
 from phasesweep.runtime.json import JsonObject, float_or_none
-from phasesweep.runtime.terminal import ReportFields, param_text
+from phasesweep.runtime.terminal import Fact, param_text
 from phasesweep.tracking.models import MlflowSettings
 
 OverrideFormat = Literal["yaml_file", "argparse", "hydra", "json_file"]
@@ -157,11 +156,11 @@ def _metric_semantics_payload(metric: Metric) -> JsonObject:
     }
 
 
-def _extractor_fields(extractor: _Frozen) -> tuple[str, ...]:
-    """Describe an extractor as its kind and its set ``key=value`` fields.
+def _extractor_text(extractor: _Frozen) -> str:
+    """Describe an extractor as its kind and its set fields.
 
     :param _Frozen extractor: A configured metric or observation extractor.
-    :return tuple[str, ...]: The kind, then the fields in declaration order; a string is quoted when empty or holding whitespace or a double quote, and escaped when it spans lines.
+    :return str: The kind, then ``key value`` fields in declaration order; a string is quoted when empty or holding whitespace or a double quote, and escaped when it spans lines.
     """
     fields = extractor.model_dump(mode="json", exclude_none=True)
     kind = fields.pop("type")
@@ -177,57 +176,51 @@ def _extractor_fields(extractor: _Frozen) -> tuple[str, ...]:
             text = value
         else:
             text = '"' + value.replace('"', '\\"') + '"'
-        shown.append(f"{key}={text}")
-    return (str(kind), *shown)
+        shown.append(f"{key} {text}")
+    return f"{kind}: {', '.join(shown)}" if shown else str(kind)
 
 
-def experiment_contract_lines(experiment: Experiment) -> list[str | ReportFields]:
-    """List the experiment-level contract lines that ``validate`` and ``run --dry-run`` print.
+def experiment_facts(experiment: Experiment) -> list[Fact]:
+    """List the experiment-wide facts that ``validate`` and ``run --dry-run`` print.
 
     :param Experiment experiment: Loaded experiment.
-    :return list[str | ReportFields]: One line per experiment-wide contract, in print order.
+    :return list[Fact]: The objective, its reading and evaluation-point check, the observations, the trainer environment and working directory, and the artifact root, in print order.
     """
     metric = experiment.metric
     bounds = metric.model_dump(mode="json", include={"min", "max"}, exclude_none=True)
-    kind, *fields = _extractor_fields(metric.extractor)
     cwd = experiment.execution.cwd
-    lines: list[str | ReportFields] = [
-        ReportFields(
-            (
-                f"metric={metric.name!r}",
-                f"goal={metric.goal}",
-                *(f"{key}={value}" for key, value in bounds.items()),
-                f"extractor={kind}",
-                *fields,
-            )
+    return [
+        Fact(
+            "objective",
+            ", ".join([metric.name, metric.goal, *(f"{k} {v}" for k, v in bounds.items())]),
         ),
-        _evaluation_point_line(metric),
+        Fact("", f"read by {_extractor_text(metric.extractor)}"),
+        Fact("", _evaluation_point_line(metric)),
         *(
-            ReportFields(
-                (
-                    "observe",
-                    f"{observation.name}:",
-                    *_extractor_fields(observation.extractor),
-                    "(report-only)",
-                )
-            )
-            for observation in experiment.observe
+            Fact("", f"observe {item.name} (report-only): {_extractor_text(item.extractor)}")
+            for item in experiment.observe
         ),
-        _environment_contract_line(experiment),
-        (
-            "trainer cwd: follows the directory phasesweep runs from (the catalog cwd under "
-            "MCP) and is part of the study identity; set execution.cwd to pin it"
+        *_environment_facts(experiment),
+        *(
+            [
+                Fact(
+                    "trainer cwd",
+                    "follows the directory phasesweep runs from (the catalog cwd under MCP) "
+                    "and is part of the study identity; set execution.cwd to pin it",
+                )
+            ]
             if cwd is None
-            else f"trainer cwd: {experiment.execution.resolved_cwd()} "
-            "(execution.cwd; part of the study identity)"
+            else [
+                Fact("trainer cwd", str(experiment.execution.resolved_cwd()), is_path=True),
+                Fact("", "execution.cwd; part of the study identity"),
+            ]
+        ),
+        Fact(
+            "artifact root",
+            str(artifact_root_path(experiment.workdir, experiment.experiment)),
+            is_path=True,
         ),
     ]
-    if experiment.mlflow is not None:
-        lines.append(
-            "MLflow target: unchecked by validate and dry-run; credentials and experiment "
-            "access are checked before the phase's first trial."
-        )
-    return lines
 
 
 #: The runtime placeholders a ``trainer_config`` string expands; no other override value does.
@@ -428,49 +421,38 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
     return warnings
 
 
-def experiment_disclosures(
-    experiment: Experiment,
-) -> Iterator[tuple[Phase | None, list[tuple[bool, str | ReportFields]]]]:
-    """Yield the contract and warning lines ``validate`` and ``run --dry-run`` print, in order.
+def plan_warnings(experiment: Experiment) -> list[str]:
+    """List every config warning ``validate`` and ``run --dry-run`` print, each once.
 
-    :param Experiment experiment: Loaded experiment to describe.
-    :return Iterator[tuple[Phase | None, list[tuple[bool, str | ReportFields]]]]: The phase (``None`` for the experiment block) and its lines, each flagged ``True`` when a warning.
+    :param Experiment experiment: Loaded experiment.
+    :return list[str]: The experiment-wide warnings, then each phase's sampler and search-space warnings.
     """
-    yield (
-        None,
-        [
-            *((False, line) for line in experiment_contract_lines(experiment)),
-            (
-                False,
-                f"artifact root: {artifact_root_path(experiment.workdir, experiment.experiment)}",
-            ),
-            *((True, line) for line in experiment_warnings(experiment)),
-        ],
-    )
-    for phase in experiment.phases:
-        yield (
-            phase,
-            [
-                (False, sampler_capability_line(phase, persistent=experiment.persistent)),
-                *(
-                    [
-                        (
-                            False,
-                            "grid order: configurations are shuffled by sampler.seed, not listed choice order."
-                            + (
-                                " Repeat values stay consecutive in their listed order."
-                                if phase.repeats is not None
-                                else ""
-                            ),
-                        )
-                    ]
-                    if phase.sampler.type == "grid" and phase_draws(phase)
-                    else []
-                ),
-                *((True, line) for line in sampler_warnings(phase)),
-                *((True, line) for line in search_space_warnings(phase)),
-            ],
+    return [
+        *experiment_warnings(experiment),
+        *(
+            warning
+            for phase in experiment.phases
+            for warning in (*sampler_warnings(phase), *search_space_warnings(phase))
+        ),
+    ]
+
+
+def phase_notes(phase: Phase) -> list[str]:
+    """List what the phase's table row does not say about how it draws trials.
+
+    :param Phase phase: Phase to describe.
+    :return list[str]: That the phase is a fixed configuration, its repeat axis, and the order a grid runs in.
+    """
+    repeats = phase.repeats
+    notes = [] if phase_draws(phase) else ["fixed configuration, no sampler draws"]
+    if repeats is not None:
+        notes.append(f"repeats: {repeats.key}×{len(repeats.values)} ({repeats.reduce})")
+    if phase.sampler.type == "grid" and phase_draws(phase):
+        notes.append(
+            "grid order: configurations are shuffled by sampler.seed, not listed choice order."
+            + (" Repeat values stay consecutive in their listed order." if repeats else "")
         )
+    return notes
 
 
 def _evaluation_point_line(metric: Metric) -> str:
@@ -500,11 +482,11 @@ def _evaluation_point_line(metric: Metric) -> str:
     return f"{prefix} supported (position is the step of the selected observation)"
 
 
-def _environment_contract_line(experiment: Experiment) -> str:
+def _environment_facts(experiment: Experiment) -> list[Fact]:
     """Describe the trainer environment contract and which of its values pin a study, from the config alone so every shell prints the same text.
 
     :param Experiment experiment: Loaded experiment.
-    :return str: One line naming the digested inherited names, the ``env`` keys and the pass-through names; a pass-through name also set under ``env`` is flagged as digested.
+    :return list[Fact]: The inherited and digested names, the ``env`` keys and the pass-through names; a pass-through name also set under ``env`` is flagged as digested.
     """
     execution = experiment.execution
     contract = execution.inherit_env
@@ -522,11 +504,11 @@ def _environment_contract_line(experiment: Experiment) -> str:
     )
     if contract == "all":
         inherited = (
-            f"inherit_env=all (digested: {digested}; other ambient variables are not compared)"
+            f"inherit_env: all (digested: {digested}; other ambient variables are not compared)"
         )
     else:
         label = f"[{', '.join(contract)}]" if isinstance(contract, list) else contract
-        inherited = f"inherit_env={label} (digested: {digested})"
+        inherited = f"inherit_env: {label} (digested: {digested})"
     built_in = sorted(excluded & set(BUILTIN_PASSTHROUGH_ENV))
     listed = sorted(excluded - set(BUILTIN_PASSTHROUGH_ENV))
     if not excluded:
@@ -541,8 +523,11 @@ def _environment_contract_line(experiment: Experiment) -> str:
         passthrough += (
             f" ({', '.join(shadowed)} set under env, so the configured value is digested)"
         )
-    parts = [inherited, f"env keys: {', '.join(sorted(configured)) or 'none'}", passthrough]
-    return "environment: " + "; ".join(parts)
+    return [
+        Fact("environment", inherited),
+        Fact("", f"env keys: {', '.join(sorted(configured)) or 'none'}"),
+        Fact("", passthrough),
+    ]
 
 
 class _NamedExtractor(_Frozen):

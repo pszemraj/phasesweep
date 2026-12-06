@@ -49,6 +49,7 @@ from tests.conftest import (
     write_trainer,
 )
 from tests.ledger_fixtures import published_generation_id
+from tests.plan_helpers import plan_lines, plan_total
 
 Row = tuple[dict[str, JsonValue], float | str]
 """One trial: its params, and its metric or the state ``fail``, ``infeasible`` or ``interrupted``."""
@@ -215,16 +216,15 @@ def test_grown_parent_keeps_trials_and_checks_the_winner_before_child_work(
     # A dependent with recorded studies has no launch count until its inherited values are known.
     for phase in (child, grandchild):
         awaits = any(
-            f"phase={phase.name} study and launch count depend on the inherited values" in message
-            for message in caplog.messages
+            f"{phase.name}  warning: study and launch count depend on the inherited values" in line
+            for line in plan_lines(caplog)
         )
         assert awaits is not child_fixes_x
     assert (
-        "DRY RUN total: would launch 1 trial across 1 phase (2 other phases replay)"
+        "would launch 1 trial across 1 phase (2 other phases replay)"
         if child_fixes_x
-        else "DRY RUN total: would launch 1 trial across 1 phase. "
-        "Launch counts are unresolved for 2 phases"
-    ) in caplog.messages
+        else "would launch 1 trial across 1 phase. Launch counts are unresolved for 2 phases"
+    ) == plan_total(caplog)
     assert pointer.read_bytes() == before
     assert phase_trials(edited, parent.name) == parent_trials
 

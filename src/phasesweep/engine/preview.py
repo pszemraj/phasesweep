@@ -76,22 +76,12 @@ from phasesweep.engine.study_policy import (
     _validate_study_direction,
 )
 from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
-from phasesweep.run_report import phase_start, rerun_clause
+from phasesweep.plan_report import PhaseOutlook
+from phasesweep.run_report import rerun_clause
 from phasesweep.runtime.commands import render_command
 from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.json import JsonObject
-from phasesweep.runtime.terminal import REPORT_LOGGER, plural, shell_word
-
-log = logging.getLogger(REPORT_LOGGER)
-
-
-def warn_dry_run(message: str, *args: object) -> None:
-    """Log a dry-run warning with the ``DRY RUN warning`` label.
-
-    :param str message: Logging format string, without the label.
-    :param object args: Values substituted into the format string.
-    """
-    log.warning(f"DRY RUN warning: {message}", *args)
+from phasesweep.runtime.terminal import plural, shell_word
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,23 +107,60 @@ class PhasePreview:
     replays: bool = False
 
 
+def _check_gpus(experiment: Experiment, phase: Phase, out: PhaseOutlook) -> None:
+    """Resolve the phase's GPU pool as a launch would, and keep what it reports for the plan.
+
+    A phase without isolation reports only that, which the plan's table already says.
+
+    :param Experiment experiment: Parsed experiment config.
+    :param Phase phase: The phase that would launch trials.
+    :param PhaseOutlook out: Receives the inventory notes and warnings.
+    :raises GpuConfigurationError: The phase's isolation policy cannot be honored here.
+    """
+    reported: list[logging.LogRecord] = []
+
+    def keep(record: logging.LogRecord) -> bool:
+        """Take the record for the plan instead of the console.
+
+        :param logging.LogRecord record: A record of the GPU module.
+        :return bool: Always ``False``, which drops the record from the logging tree.
+        """
+        reported.append(record)
+        return False
+
+    gpu_log = logging.getLogger(GpuPool.__module__)
+    gpu_log.addFilter(keep)
+    try:
+        GpuPool.for_phase(
+            phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"), preview=True
+        )
+    finally:
+        gpu_log.removeFilter(keep)
+    if phase.gpu_policy == "none":
+        return
+    for record in reported:
+        (out.warnings if record.levelno >= logging.WARNING else out.notes).append(
+            record.getMessage()
+        )
+
+
 def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
     """Total the launch counts of the previewed phases.
 
     :param Sequence[PhasePreview] previews: The previewed phases, in order.
-    :return str: The line, without the ``DRY RUN`` prefix.
+    :return str: The total's text.
     """
     trials = sum(preview.launches for preview in previews if preview.launches is not None)
     reruns = sum(preview.reruns for preview in previews)
     launching = sum(1 for preview in previews if preview.launches)
     replaying = sum(1 for preview in previews if preview.replays)
     unknown = sum(1 for preview in previews if preview.launches is None)
-    line = f"total: would launch {plural(trials, 'trial')} "
+    line = f"would launch {plural(trials, 'trial')} "
     if reruns:
         line += f"({plural(reruns, 'rerun')}) "
     line += f"across {plural(launching, 'phase')}"
     if unknown and not launching:
-        line = "total: no launches for phases with known counts"
+        line = "no launches for phases with known counts"
     if replaying:
         line += f" ({replaying} other {'phase replays' if replaying == 1 else 'phases replay'})"
     if unknown:
@@ -141,11 +168,14 @@ def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
     return line
 
 
-def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedStudies | None:
+def _read_recorded_phases(
+    experiment: Experiment, *, active: bool, warnings: list[str]
+) -> RecordedStudies | None:
     """Read every study of every phase from one write-free ledger capture.
 
     :param Experiment experiment: Parsed experiment being previewed.
     :param bool active: Whether another operation held the experiment lock when probed.
+    :param list[str] warnings: Receives the warning that the ledger could not be inspected.
     :raises ArtifactRootConflictError: The tree is bound to a different owner.
     :raises StudySchemaMismatchError: A ledger study uses an unsupported schema.
     :raises PhaseSweepError: A RUNNING attempt's completed trainer evidence awaits recovery.
@@ -156,9 +186,8 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
             validate_ledger(experiment), [phase.name for phase in experiment.phases]
         )
     except StudyStorageUnavailableError as exc:
-        warn_dry_run(
-            "the ledger could not be inspected, and a real run refuses a ledger it cannot read: %s",
-            exc,
+        warnings.append(
+            f"the ledger could not be inspected, and a real run refuses a ledger it cannot read: {exc}"
         )
         return None
     recorded: dict[str, Sequence[optuna.Study]] = {}
@@ -196,6 +225,7 @@ def _addressed_study(
     phase: Phase,
     inherited_winners: dict[str, Winner],
     recorded: RecordedStudies,
+    out: PhaseOutlook,
 ) -> tuple[str | None, optuna.Study | None, AdoptionPlan | None] | None:
     """Address the phase's study, unless inherited stand-ins leave it unresolved.
 
@@ -203,6 +233,7 @@ def _addressed_study(
     :param Phase phase: Phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners or stand-ins from earlier phases.
     :param RecordedStudies recorded: Single read-only snapshot of the recorded studies.
+    :param PhaseOutlook out: Receives the note that the phase starts a new study.
     :return tuple | None: Study name, existing study and adoption plan, or an unresolved address.
     """
     siblings = recorded.studies.get(phase.name, ())
@@ -211,11 +242,9 @@ def _addressed_study(
         if not siblings:
             return None, None, None
         groups = "; ".join(f"{parent!r} ({', '.join(keys)})" for parent, keys in stand_ins.items())
-        warn_dry_run(
-            "phase=%s study and launch count depend on the inherited values selected by %s. "
-            "Earlier trials may be reused",
-            phase.name,
-            groups,
+        out.warnings.append(
+            f"study and launch count depend on the inherited values selected by {groups}. "
+            "Earlier trials may be reused"
         )
         return None
 
@@ -240,7 +269,7 @@ def _addressed_study(
             [other for other in siblings if other.study_name != name],
         )
         if note is not None:
-            log.info("DRY RUN phase=%s %s", phase.name, note)
+            out.notes.append(note)
     return name, study, None
 
 
@@ -284,17 +313,18 @@ def validate_trial_targets(experiment: Experiment) -> None:
 
 
 def _preview_ledger(
-    experiment: Experiment, *, from_phase: str | None, active: bool
+    experiment: Experiment, *, from_phase: str | None, active: bool, warnings: list[str]
 ) -> RecordedStudies | None:
     """Read the ledger and refuse what a launch would refuse over it.
 
     :param Experiment experiment: Parsed experiment being previewed.
     :param str | None from_phase: Optional first phase a launch would execute.
     :param bool active: Whether another operation held the experiment lock when probed.
+    :param list[str] warnings: Receives the warning that the ledger could not be inspected.
     :raises PhaseSweepError: A launch would refuse the recorded studies.
     :return RecordedStudies | None: Each phase's studies and plans, or ``None`` if unreadable.
     """
-    recorded = _read_recorded_phases(experiment, active=active)
+    recorded = _read_recorded_phases(experiment, active=active, warnings=warnings)
     if recorded is None:
         return None
     studies = recorded.studies
@@ -324,13 +354,15 @@ def _preview_phase(
     phase: Phase,
     inherited_winners: dict[str, Winner],
     recorded: RecordedStudies | None,
+    out: PhaseOutlook,
 ) -> PhasePreview:
-    """Log and return the phase's predicted replay or trial work.
+    """Predict the phase's replay or trial work, and record what the plan says of it.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
     :param RecordedStudies | None recorded: Single study snapshot, or None if unreadable.
+    :param PhaseOutlook out: Receives the verdict, study, notes, warnings and example command.
     :raises PhaseSweepError: A launch would refuse the phase's recorded state or launch preflight.
     :return PhasePreview: The winner or placeholder, the trials a launch would run, and replay.
     """
@@ -338,15 +370,18 @@ def _preview_phase(
     study: optuna.Study | None = None
     running = 0
     if recorded is not None:
-        addressed = _addressed_study(experiment, phase, inherited_winners, recorded)
+        addressed = _addressed_study(experiment, phase, inherited_winners, recorded, out)
         if addressed is None:
-            winner = _preview_trial_command(experiment, phase, inherited_winners)
+            out.verdict = "launch count unresolved"
+            winner = _preview_trial_command(experiment, phase, inherited_winners, out)
             return PhasePreview(winner=winner, launches=None, reruns=0)
         name, study, plan = addressed
         if name is not None:
             study_name = name
         if plan is not None:
-            return _preview_adoption(experiment, phase, inherited_winners, study, plan, study_name)
+            return _preview_adoption(
+                experiment, phase, inherited_winners, study, plan, study_name, out
+            )
         if study is not None:
             running = recorded.running.get(study.study_name, 0)
     trials = () if study is None else study.get_trials(deepcopy=False)
@@ -367,11 +402,9 @@ def _preview_phase(
         )
         phase_fingerprint = verdict.fingerprint
         if verdict.gained:
-            log.info(
-                "DRY RUN phase=%s search_space gains %s: keeps its %s.",
-                phase.name,
-                describe_gains(verdict.gained, sampler=phase.sampler),
-                plural(finished, "finished trial"),
+            out.notes.append(
+                f"search_space gains {describe_gains(verdict.gained, sampler=phase.sampler)}: "
+                f"keeps its {plural(finished, 'finished trial')}."
             )
     if study is not None:
         reruns = _pending_rerun_count(study, phase)
@@ -387,44 +420,27 @@ def _preview_phase(
         if phase.inherits:
             _validate_selection_evidence(experiment, {phase.name: study})
         if isinstance(resumed, Winner):
-            log.info(
-                "DRY RUN phase=%s accepted a partial result at %d of %d trials: would "
-                "replay it and launch no trials",
-                phase.name,
-                finished,
-                phase.n_trials,
+            out.verdict = (
+                f"accepted a partial result at {finished} of {phase.n_trials} trials: "
+                "would replay it"
             )
             return _replayed_phase_preview(phase, inherited_winners, resumed)
         resume = resumed
-    log.info(
-        phase_start(
-            experiment,
-            phase,
-            finished=finished,
-            remaining=remaining,
-            reruns=reruns,
-            study=study_name,
-        )
-    )
+    out.study = study_name
     if recorded is None:
-        warn_dry_run(
-            "phase=%s recorded trials could not be read, so it is "
-            "previewed as a fresh phase; a real run refuses a ledger it cannot read",
-            phase.name,
+        out.warnings.append(
+            "recorded trials could not be read, so it is previewed as a fresh phase; "
+            "a real run refuses a ledger it cannot read"
         )
     elif running:
-        warn_dry_run(
-            "phase=%s has %s; the preview projects recovery before planning its trials",
-            phase.name,
-            plural(running, "RUNNING attempt"),
+        out.warnings.append(
+            f"the phase has {plural(running, 'RUNNING attempt')}; "
+            "the preview projects recovery before planning its trials"
         )
     if remaining == 0:
-        log.info(
-            "DRY RUN phase=%s target met (%d of %d trials recorded): would replay its existing "
-            "result and launch no trials",
-            phase.name,
-            finished,
-            phase.n_trials,
+        out.verdict = (
+            f"target met ({finished} of {phase.n_trials} trials recorded): "
+            "would replay its existing result"
         )
         if study is None or resume is None or running:
             winner = _placeholder_winner(phase, inherited_winners)
@@ -435,10 +451,8 @@ def _preview_phase(
         return _replayed_phase_preview(phase, inherited_winners, winner)
     if recorded is None or phase.inherits:
         _launch_preflight(experiment, phase.name, study)
-    GpuPool.for_phase(
-        phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"), preview=True
-    )
-    return _preview_launches(experiment, phase, inherited_winners, remaining, reruns)
+    _check_gpus(experiment, phase, out)
+    return _preview_launches(experiment, phase, inherited_winners, remaining, reruns, finished, out)
 
 
 def _refusal_over_both_verdicts(
@@ -494,6 +508,7 @@ def _preview_adoption(
     source: optuna.Study | None,
     plan: AdoptionPlan,
     study_name: str,
+    out: PhaseOutlook,
 ) -> PhasePreview:
     """Preview a phase whose study would adopt kept attempts from the phase's other studies.
 
@@ -503,15 +518,14 @@ def _preview_adoption(
     :param optuna.Study | None source: The addressed study, if it already exists.
     :param AdoptionPlan plan: Adoption projections for the addressed study.
     :param str study_name: The addressed study's name.
+    :param PhaseOutlook out: Receives the verdict, study, notes, warnings and example command.
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
     if plan.adoption.total:
-        log.info(
-            "DRY RUN phase=%s %swould %s; no kept trial would retrain",
-            phase.name,
-            plan.adoption.changed_reading(reading_settings(experiment, phase)),
-            plan.adoption.describe(planned=True),
+        reading = plan.adoption.changed_reading(reading_settings(experiment, phase))
+        out.notes.append(
+            f"{reading}would {plan.adoption.describe(planned=True)}; no kept trial would retrain"
         )
     study = plan.complete
     low = min(plan.launches)
@@ -570,16 +584,12 @@ def _preview_adoption(
             if isinstance(judged, ReplayWithoutFeasibleTrialError) and len(refusals) == 1:
                 continue
             if isinstance(judged, PhaseAbortRefusedError):
-                warn_dry_run(
-                    "phase=%s aborts if every re-read %s (max_consecutive_failures=%d)",
-                    phase.name,
-                    outcome,
-                    phase.max_consecutive_failures,
+                out.warnings.append(
+                    f"aborts if every re-read {outcome} "
+                    f"(max_consecutive_failures={phase.max_consecutive_failures})"
                 )
             elif isinstance(judged, PhaseSweepError):
-                warn_dry_run(
-                    "phase=%s is refused if every re-read %s: %s", phase.name, outcome, judged
-                )
+                out.warnings.append(f"is refused if every re-read {outcome}: {judged}")
     finished = len(_finished_trials(study.get_trials(deepcopy=False)))
     if plan.adoption.carried:
         try:
@@ -587,52 +597,38 @@ def _preview_adoption(
         except TrialEvidenceMissingError as exc:
             if not placeholder:
                 raise
-            warn_dry_run("phase=%s is refused if every re-read fails: %s", phase.name, exc)
+            out.warnings.append(f"is refused if every re-read fails: {exc}")
     elif source is not None and source.get_trials(deepcopy=False):
         _validate_selection_evidence(experiment, {phase.name: source})
     if plan.partial or high_or_unknown == 0:
-        log.info(
-            "DRY RUN phase=%s %s: would select from the %s evidence and launch no trials",
-            phase.name,
+        reached = (
             f"accepted a partial result at {finished} of {phase.n_trials} trials"
             if plan.partial
-            else f"target met ({finished} of {phase.n_trials} trials recorded)",
-            "re-read" if placeholder else "recorded",
+            else f"target met ({finished} of {phase.n_trials} trials recorded)"
         )
+        evidence = "re-read" if placeholder else "recorded"
+        out.verdict = f"{reached}: would select from the {evidence} evidence"
         winner = _placeholder_winner(phase, inherited_winners)
         return PhasePreview(winner=winner, launches=0, reruns=0)
     if low > 0:
         if phase.inherits or source is None:
             _launch_preflight(experiment, phase.name, study)
-        GpuPool.for_phase(
-            phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"), preview=True
-        )
+        _check_gpus(experiment, phase, out)
     if low == high_or_unknown:
+        out.study = study_name
         reruns = min(low, _pending_rerun_count(study, phase))
-        log.info(
-            phase_start(
-                experiment,
-                phase,
-                finished=finished,
-                remaining=max(0, _trial_target(phase, study.get_trials(deepcopy=False)) - finished),
-                reruns=reruns,
-                study=study_name,
-            )
-        )
-        return _preview_launches(experiment, phase, inherited_winners, low, reruns)
-    if low > 0:
-        log.info(
-            "DRY RUN phase=%s would launch at least %s to fill the target",
-            phase.name,
-            plural(low, "trial"),
-        )
+        return _preview_launches(experiment, phase, inherited_winners, low, reruns, finished, out)
+    out.verdict = (
+        f"would launch at least {plural(low, 'trial')} to fill the target"
+        if low > 0
+        else "launch count unresolved"
+    )
     if high_or_unknown is not None:
-        warn_dry_run(
-            "phase=%s may need to launch up to %s depending on the re-read results",
-            phase.name,
-            plural(high_or_unknown, "trial"),
+        out.warnings.append(
+            f"may need to launch up to {plural(high_or_unknown, 'trial')} depending on the "
+            "re-read results"
         )
-    winner = _preview_trial_command(experiment, phase, inherited_winners)
+    winner = _preview_trial_command(experiment, phase, inherited_winners, out)
     return PhasePreview(winner=winner, launches=None, reruns=0)
 
 
@@ -718,19 +714,24 @@ def _preview_launches(
     inherited_winners: dict[str, Winner],
     launches: int,
     reruns: int,
+    finished: int,
+    out: PhaseOutlook,
 ) -> PhasePreview:
-    """Log the phase's launch count and an example command.
+    """Record the phase's launch count and an example command.
 
     :param Experiment experiment: Configuration whose command is being previewed.
     :param Phase phase: Phase that needs the launches.
     :param dict[str, Winner] inherited_winners: Winners that supply the phase's inherited values.
     :param int launches: Number of physical launches still required.
     :param int reruns: Required launches that resume or retry an earlier trial.
+    :param int finished: Trials that already count toward the target.
+    :param PhaseOutlook out: Receives the verdict and the example command.
     :return PhasePreview: Projected winner and the reported counts.
     """
     of_them = f", {rerun_clause(reruns)}" if reruns else ""
-    log.info("DRY RUN phase=%s would launch %s%s", phase.name, plural(launches, "trial"), of_them)
-    winner = _preview_trial_command(experiment, phase, inherited_winners)
+    done = f" ({finished} already finished)" if finished else ""
+    out.verdict = f"would launch {plural(launches, 'trial')}{of_them}{done}"
+    winner = _preview_trial_command(experiment, phase, inherited_winners, out)
     return PhasePreview(winner=winner, launches=launches, reruns=reruns)
 
 
@@ -823,12 +824,14 @@ def _preview_trial_command(
     experiment: Experiment,
     phase: Phase,
     inherited_winners: dict[str, Winner],
+    out: PhaseOutlook,
 ) -> Winner:
-    """Render and log one example trial command for the phase without launching anything.
+    """Render one example trial command for the phase without launching anything.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners loaded for phases earlier in the chain.
+    :param PhaseOutlook out: Receives the command and the stand-ins it holds.
     :return Winner: A placeholder built from the previewed sample.
     """
     sample_trial = open_preview_study(experiment, phase).ask()
@@ -849,15 +852,12 @@ def _preview_trial_command(
         quote=shell_word,
     )
     stand_ins = _inherited_placeholder_keys(phase, inherited_winners)
-    note = ""
+    out.command = cmd
     if stand_ins:
-        groups = "; ".join(
+        out.placeholders = "; ".join(
             f"until {parent!r} publishes a winner: {', '.join(keys)}"
             for parent, keys in stand_ins.items()
         )
-        note = f" (placeholders {groups})"
-    log.info("DRY RUN example command%s:\n  %s", note, cmd)
-
     return _placeholder_winner(
         phase,
         inherited_winners,

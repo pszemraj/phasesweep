@@ -51,7 +51,6 @@ from phasesweep.errors import OperatorAction, PhaseSweepError, operator_step
 from phasesweep.evidence.baseline import write_evidence_baseline
 from phasesweep.evidence.models import JsonExtractor
 from phasesweep.mcp import failures as mcp_failures
-from phasesweep.run_report import ProgressLine
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import (
     add_synthetic_trial,
@@ -71,6 +70,7 @@ from tests.conftest import (
     write_trainer,
 )
 from tests.ledger_fixtures import forbid_file_backed_storage, tree_changes, tree_snapshot
+from tests.plan_helpers import example_commands, plan_lines, plan_warnings
 from tests.recovery_helpers import stamp_artifact_root
 
 _STATE = optuna.trial.TrialState
@@ -78,20 +78,19 @@ _STATE = optuna.trial.TrialState
 _OUTCOME = {_STATE.COMPLETE: "success", _STATE.FAIL: "failure"}
 
 _UNREADABLE = (
-    "DRY RUN warning: phase={name} recorded trials could not be read, so it is previewed as a "
-    "fresh phase; a real run refuses a ledger it cannot read"
+    "{name}  warning: recorded trials could not be read, so it is previewed as a fresh phase; "
+    "a real run refuses a ledger it cannot read"
 )
 
 _LEDGER_REFUSED = (
-    "DRY RUN warning: the ledger could not be inspected, and a real run refuses a ledger it "
-    "cannot read: "
+    "the ledger could not be inspected, and a real run refuses a ledger it cannot read: "
 )
 
-_PLACEHOLDERS = "placeholders until 'a' publishes a winner: a_x"
+_PLACEHOLDERS = "until 'a' publishes a winner: a_x"
 
 _RUNNING_WARNING = (
-    "DRY RUN warning: phase={name} has 1 RUNNING attempt; the preview projects recovery "
-    "before planning its trials"
+    "{name}  warning: the phase has 1 RUNNING attempt; the preview projects recovery before "
+    "planning its trials"
 )
 
 
@@ -185,25 +184,6 @@ def _terminal_trials(experiment: Experiment, phase: str) -> int:
     return sum(trial.state.is_finished() for trial in phase_trials(experiment, phase))
 
 
-def _lines(caplog: pytest.LogCaptureFixture) -> list[str]:
-    """Return the dry run's per-phase count lines, launch sentences and read warnings."""
-    return [
-        record.getMessage()
-        for record in caplog.records
-        if isinstance(record.msg, ProgressLine)
-        or record.getMessage().startswith(("DRY RUN phase=", "DRY RUN warning: phase="))
-    ]
-
-
-def _commands(caplog: pytest.LogCaptureFixture) -> list[str]:
-    """Return the dry run's example-command messages."""
-    return [
-        message
-        for message in (record.getMessage() for record in caplog.records)
-        if message.startswith("DRY RUN example command")
-    ]
-
-
 def _preview(experiment: Experiment, root: Path, caplog: pytest.LogCaptureFixture) -> list[str]:
     """Dry-run an experiment, assert it wrote nothing under ``root``, and return its lines."""
     before = tree_snapshot(root)
@@ -211,7 +191,7 @@ def _preview(experiment: Experiment, root: Path, caplog: pytest.LogCaptureFixtur
     caplog.set_level(logging.INFO)
     run_experiment(experiment, dry_run=True)
     assert tree_changes(before, tree_snapshot(root)) == {}
-    return _lines(caplog)
+    return plan_lines(caplog)
 
 
 def _refusals_match(
@@ -257,16 +237,14 @@ def test_finished_phase_previews_a_replay_and_hands_its_child_the_real_winner(
     )
 
     assert _preview(appended, tmp_path, caplog) == [
-        "a  nothing to run, 3 trials already finished, replaying the recorded result, "
-        f"study {study_name(appended, 'a')}",
-        "DRY RUN phase=a target met (3 of 3 trials recorded): would replay its existing "
-        "result and launch no trials",
-        f"b  2 trials to run, 1 at a time, study {addressed}",
-        "DRY RUN phase=b would launch 2 trials",
+        "a  target met (3 of 3 trials recorded): would replay its existing result",
+        f"a  study: {study_name(appended, 'a')}",
+        "b  would launch 2 trials",
+        f"b  study: {addressed}",
     ]
-    (command,) = _commands(caplog)
+    ((_name, placeholders, command),) = example_commands(caplog)
     assert f"--a_x={finished['a'].params['a_x']}" in command
-    assert "placeholders" not in command
+    assert placeholders is None
 
     run_experiment(appended)
     assert _terminal_trials(appended, "a") == 3
@@ -291,8 +269,8 @@ def test_aborted_phase_is_refused_at_its_target_and_previews_a_raised_one(
 
     raised = attempt(6)
     assert _preview(raised, tmp_path, caplog) == [
-        f"a  4 trials to run, 1 at a time, 2 already finished, study {study_name(raised, 'a')}",
-        "DRY RUN phase=a would launch 4 trials",
+        "a  would launch 4 trials (2 already finished)",
+        f"a  study: {study_name(raised, 'a')}",
     ]
     assert len(calls.read_text().splitlines()) == 2
 
@@ -334,8 +312,7 @@ def test_accepted_partial_replay_proves_the_winners_evidence_but_the_preview_lea
     assert source.stat().st_size == len(original)
 
     assert _preview(accepting, tmp_path, caplog)[-1] == (
-        "DRY RUN phase=a accepted a partial result at 2 of 4 trials: would replay it and "
-        "launch no trials"
+        "a  accepted a partial result at 2 of 4 trials: would replay it"
     )
     with pytest.raises(TrialEvidenceMissingError, match="now hashes to .*: its bytes have changed"):
         run_experiment(accepting)
@@ -406,19 +383,15 @@ def test_a_stale_queued_rerun_uses_its_siblings_finished_trial_without_a_program
             _STATE.RUNNING,
             2,
             [
-                "1 trial to run, 1 of them a rerun, 1 at a time, 1 already finished",
+                "a  would launch 1 trial, 1 of them a rerun (1 already finished)",
                 _RUNNING_WARNING.format(name="a"),
-                "DRY RUN phase=a would launch 1 trial, 1 of them a rerun",
             ],
             id="running-without-outcome",
         ),
         pytest.param(
             _STATE.FAIL,
             3,
-            [
-                "2 trials to run, 1 of them a rerun, 1 at a time, 1 already finished",
-                "DRY RUN phase=a would launch 2 trials, 1 of them a rerun",
-            ],
+            ["a  would launch 2 trials, 1 of them a rerun (1 already finished)"],
             id="interrupted",
         ),
     ],
@@ -436,8 +409,8 @@ def test_interrupted_attempts_preview_as_reruns(
         experiment, "a", _STATE.COMPLETE, recorded_state, target=target, fail_outcome="interrupted"
     )
 
-    counts, *rest = expected_lines
-    expected = [f"a  {counts}, study {study_name(experiment, 'a')}", *rest]
+    verdict, *rest = expected_lines
+    expected = [verdict, f"a  study: {study_name(experiment, 'a')}", *rest]
     assert _preview(experiment, tmp_path, caplog) == expected
 
 
@@ -461,17 +434,16 @@ def test_unreadable_trial_data_previews_a_fresh_phase_and_says_so(
 
     assert attempts == []
     assert tree_changes(before, tree_snapshot(tmp_path)) == {}
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert warnings[0].startswith(_LEDGER_REFUSED)
-    assert _lines(caplog) == [
-        "a  2 trials to run, 1 at a time, study t::a",
+    assert plan_warnings(caplog)[0].startswith(_LEDGER_REFUSED)
+    assert plan_lines(caplog) == [
+        "a  would launch 2 trials",
+        "a  study: t::a",
         _UNREADABLE.format(name="a"),
-        "DRY RUN phase=a would launch 2 trials",
-        "b  2 trials to run, 1 at a time, study t::b",
+        "b  would launch 2 trials",
+        "b  study: t::b",
         _UNREADABLE.format(name="b"),
-        "DRY RUN phase=b would launch 2 trials",
     ]
-    assert _PLACEHOLDERS in _commands(caplog)[-1]
+    assert example_commands(caplog)[-1][1] == _PLACEHOLDERS
 
 
 @pytest.mark.integration

@@ -25,12 +25,7 @@ import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.resume as resume_ops
 from phasesweep._metadata import __version__
 from phasesweep.config.common import _validate_safe_name
-from phasesweep.config.models import (
-    Experiment,
-    Phase,
-    _metric_semantics_payload,
-    experiment_disclosures,
-)
+from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.errors import (
     IncompleteJournalRecordError,
@@ -46,7 +41,6 @@ from phasesweep.engine.preview import (
     _dry_run_total_line,
     _preview_ledger,
     _preview_phase,
-    warn_dry_run,
 )
 from phasesweep.engine.state import (
     GENERATION_ID_ATTR,
@@ -68,6 +62,7 @@ from phasesweep.errors import (
     recover_run_command,
 )
 from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
+from phasesweep.plan_report import DryRunOutlook, PhaseOutlook, PlanReport
 from phasesweep.run_report import (
     duration_text,
     phase_warning,
@@ -82,7 +77,6 @@ from phasesweep.runtime.shutdown import (
     service_pending_shutdown,
     signal_handler_scope,
 )
-from phasesweep.runtime.terminal import ReportFields
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
 if TYPE_CHECKING:
@@ -558,30 +552,26 @@ def _run_experiment_inner(
     winners: dict[str, Winner] = {}
     recorded: RecordedStudies | None = None
     previews: list[PhasePreview] = []
+    outlooks: list[PhaseOutlook] = []
+    dry_warnings: list[str] = []
     preview_context = ""
 
     if dry_run:
         try:
             busy = locking_ops.experiment_is_busy(experiment)
         except locking_ops.BUSY_PROBE_ERRORS as exc:
-            warn_dry_run("could not check whether the experiment is active: %s", exc)
+            dry_warnings.append(f"could not check whether the experiment is active: {exc}")
             busy = None
         if busy is not False:
-            preview_context = "hypothetical restart "
+            preview_context = "as a hypothetical restart, "
         if busy:
-            warn_dry_run(
+            dry_warnings.append(
                 "another operation is active. Counts below assume a restart from this "
                 "snapshot. In-flight trials can still finish without a rerun."
             )
-        recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
-        for _phase, lines in experiment_disclosures(experiment):
-            for warning, line in lines:
-                if warning:
-                    warn_dry_run("%s", line)
-                elif isinstance(line, ReportFields):
-                    report.info(ReportFields(("DRY RUN", *line.fields)))
-                else:
-                    report.info("DRY RUN %s", line)
+        recorded = _preview_ledger(
+            experiment, from_phase=from_phase, active=busy is True, warnings=dry_warnings
+        )
         preloaded_winners = resume_ops._preflight_skipped_winners(
             experiment, from_phase=from_phase, run_deadline=None
         )
@@ -601,7 +591,10 @@ def _run_experiment_inner(
             and phase.name not in preloaded_winners
         ):
             why = "no published or required winner"
-            report.info(progress_line(experiment, phase, (), note=why, note_label="skipped:"))
+            if dry_run:
+                outlooks.append(PhaseOutlook(phase.name, f"skipped: {why}"))
+            else:
+                report.info(progress_line(experiment, phase, (), note=why, note_label="skipped:"))
             continue
         inherited = {p: winners[p] for p in phase.inherits}
 
@@ -611,19 +604,16 @@ def _run_experiment_inner(
             if generation is not None:
                 generation.save_winner(phase.name, winners[phase.name])
             why = "using its validated earlier winner"
-            report.info(progress_line(experiment, phase, (), note=why, note_label="skipped:"))
+            if dry_run:
+                outlooks.append(PhaseOutlook(phase.name, f"skipped: {why}"))
+            else:
+                report.info(progress_line(experiment, phase, (), note=why, note_label="skipped:"))
             continue
         skip_until = False
 
         if ledger is None:
-            previews.append(
-                _preview_phase(
-                    experiment,
-                    phase,
-                    inherited,
-                    recorded,
-                )
-            )
+            outlooks.append(PhaseOutlook(phase.name))
+            previews.append(_preview_phase(experiment, phase, inherited, recorded, outlooks[-1]))
             winner = previews[-1].winner
         else:
             assert generation is not None
@@ -650,8 +640,9 @@ def _run_experiment_inner(
         winners[phase.name] = winner
 
     if generation is None:
-        report.info("DRY RUN %s%s", preview_context, _dry_run_total_line(previews))
-        report.info("DRY RUN complete. No trials launched, no summary written.")
+        total = f"{preview_context}{_dry_run_total_line(previews)}"
+        outlook = DryRunOutlook(outlooks, dry_warnings, total)
+        report.info(PlanReport(experiment, "run --dry-run", outlook))
         return winners
 
     if not generation.claimed:

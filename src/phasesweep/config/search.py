@@ -236,34 +236,21 @@ def phase_draws(phase: Phase) -> bool:
     return bool(phase.search_space) or phase.repeats is not None
 
 
-def sampler_capability_line(phase: Phase, *, persistent: bool) -> str:
+def phase_capability(phase: Phase, *, persistent: bool) -> str:
     """Describe a phase's resume and reproduction contract.
 
     :param Phase phase: Phase whose sampler is described.
     :param bool persistent: Whether the experiment's trials outlive the run.
-    :return str: One line naming the phase and its sampler, seed, capability and repeat axis, or that it is a fixed configuration.
+    :return str: ``resumable, reproducible``, or the part of it the phase and storage give.
     """
     resume = "resumable" if persistent else "not resumable: in-memory storage"
-    if not phase_draws(phase):
-        return f"phase {phase.name!r}: fixed configuration, no sampler draws ({resume})"
     sampler = phase.sampler
-    seed = "" if sampler.seed is None else f" seed={sampler.seed}"
     reproducible = (sampler.type == "grid" or sampler.seed is not None) and not (
         sampler.type in ("tpe", "cmaes") and phase.n_jobs > 1
     )
-    if not reproducible:
-        capability = resume
-    elif not persistent:
-        capability = f"reproducible, {resume}"
-    else:
-        capability = f"{resume}, reproducible"
-    repeats = phase.repeats
-    axis = (
-        ""
-        if repeats is None
-        else f", repeats={repeats.key}×{len(repeats.values)} ({repeats.reduce})"
-    )
-    return f"phase {phase.name!r}: sampler={sampler.type}{seed} ({capability}){axis}"
+    if not phase_draws(phase) or not reproducible:
+        return resume
+    return f"{resume}, reproducible" if persistent else f"reproducible, {resume}"
 
 
 def sampler_warnings(phase: Phase) -> list[str]:

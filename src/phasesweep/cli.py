@@ -23,7 +23,7 @@ import optuna
 import yaml
 
 from phasesweep.config.io import ConfigError, describe_validation_error, load_experiment
-from phasesweep.config.models import Experiment, experiment_disclosures
+from phasesweep.config.models import Experiment
 from phasesweep.config.reference import (
     ReferenceEntry,
     first_sentence,
@@ -42,7 +42,6 @@ from phasesweep.config.run_overrides import (
     apply_set,
     created_key_notes,
 )
-from phasesweep.config.search import phase_draws
 from phasesweep.engine.evidence import pruned_trials_note
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import BUSY_PROBE_ERRORS, experiment_is_busy
@@ -96,6 +95,7 @@ from phasesweep.next_steps import (
     sync_stopped_text,
     unsaved_tracking_comment,
 )
+from phasesweep.plan_report import PlanReport
 from phasesweep.reporting import progress_values, report_objective
 from phasesweep.run_report import (
     INTERRUPTED_LABEL,
@@ -116,10 +116,9 @@ from phasesweep.runtime.shutdown import (
     install_signal_handlers,
 )
 from phasesweep.runtime.terminal import (
-    ReportFields,
     command_line,
     display_path,
-    fit_lines,
+    paint,
     path_word,
     plural,
     terminal_width,
@@ -742,8 +741,8 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
         GpuPool.for_phase(
             phase, cuda_visible_devices=config.env.get("CUDA_VISIBLE_DEVICES"), preview=True
         )
-    click.echo(f"OK: {config.experiment} ({plural(len(config.phases), 'phase')})")
-    _render_experiment_phases(config)
+    width, color = terminal_width(sys.stdout), use_color(sys.stdout)
+    lines = PlanReport(config, "validate").render(width, color=color)
     # Validation never compares the config with a study's recorded identity or the environment
     # of its recorded trials, and it leaves a trial program found through PATH to the launch's
     # PATH, so an edit that a recorded study refuses and a program that is not installed both
@@ -751,49 +750,11 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
     # recorded and says it every time.
     sentence = (
         "Checked the config alone. A dry run also compares it with the recorded study and "
-        "its trials' environment, and checks the trial program on PATH:"
+        "its trials' environment, and checks the trial program on PATH."
     )
     dry_run = config_command("run", config_path, settings, "--dry-run")
-    click.echo("\n".join([*wrap(sentence, terminal_width(sys.stdout)), dry_run]))
-
-
-def _render_experiment_phases(experiment: Experiment) -> None:
-    """Render phase summaries and sampler capability lines for ``validate``, wrapped and hanging.
-
-    :param Experiment experiment: Experiment whose phases should be printed.
-    """
-    width = terminal_width(sys.stdout)
-    indent = "  "
-    for phase, lines in experiment_disclosures(experiment):
-        prefix = indent
-        if phase is not None:
-            # Such as ``- depth: n_trials=2 sampler=grid inherits=a,b``.
-            sampling = (
-                f"sampler={phase.sampler.type}" if phase_draws(phase) else "(fixed configuration)"
-            )
-            inherits = f" inherits={','.join(phase.inherits)}" if phase.inherits else ""
-            header = f"- {phase.name}: n_trials={phase.n_trials} {sampling}{inherits}"
-            click.echo(
-                "\n".join(
-                    f"{indent}{part}"
-                    for part in fit_lines(header, width - len(indent), hanging="  ")
-                )
-            )
-            prefix += "    "
-        for warning, line in lines:
-            if warning:
-                shown = fit_lines(str(line), width, label="warning:", indent=prefix)
-            else:
-                room = width - len(prefix)
-                parts = (
-                    line.render(room, color=False, hanging="  ")
-                    if isinstance(line, ReportFields)
-                    else fit_lines(line, room, hanging="  ")
-                )
-                shown = [f"{prefix}{part}" for part in parts]
-            click.echo("\n".join(shown))
-        if phase is not None:
-            _render_phase_comment(phase.comment, prefix=f"{indent}    # ")
+    lines.extend(["", *wrap(sentence, width), f"{paint('Next:', 'label', color=color)} {dry_run}"])
+    click.echo("\n".join(lines))
 
 
 def _render_phase_comment(comment: str | None, *, prefix: str) -> None:

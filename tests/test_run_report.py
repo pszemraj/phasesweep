@@ -501,18 +501,20 @@ def test_a_dry_run_prints_its_lines_on_stderr_alone(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """A dry run keeps its message text, prefixed only by the time, and prints nothing on stdout."""
+    """A dry run prints its plan with no time prefix, and prints nothing on stdout."""
     monkeypatch.setenv("COLUMNS", "500")
     config = _run_config(tmp_path, "dry")
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
     captured = capsys.readouterr()
     assert captured.out == ""
-    lines = [re.sub(r"^\d\d:\d\d:\d\d  ", "", line) for line in captured.err.splitlines()]
+    lines = captured.err.splitlines()
     study = study_name(load_experiment(config))
-    assert f"p  2 trials to run, 1 at a time, study {study}" in lines
-    assert "DRY RUN phase=p would launch 2 trials" in lines
-    assert lines[-1] == "DRY RUN complete. No trials launched, no summary written."
-    assert not any(line.startswith(("phasesweep run", "Finished in", "log:")) for line in lines)
+    assert lines[0] == "phasesweep run --dry-run  t"
+    assert "    p  would launch 2 trials" in lines
+    assert f"       study: {study}" in lines
+    assert lines[-1] == "  total  would launch 2 trials across 1 phase"
+    assert not any(re.match(r"\d\d:\d\d:\d\d", line) for line in lines)
+    assert not any(line.startswith(("Finished in", "log:")) for line in lines)
 
 
 def test_a_dry_run_example_command_keeps_a_multiline_argument_on_one_line(
@@ -540,7 +542,7 @@ def test_a_dry_run_example_command_keeps_a_multiline_argument_on_one_line(
     config = write_experiment_config(tmp_path / "multiline.yaml", experiment)
     assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
     lines = capsys.readouterr().err.splitlines()
-    command = lines[[i for i, line in enumerate(lines) if "example command" in line][0] + 1]
+    command = lines[lines.index("  example commands") + 2]
     assert command.strip().startswith("echo $'--note=first\\'s\\n    two  \\\\words' --x=")
 
 

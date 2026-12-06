@@ -409,3 +409,13 @@ class ReportFields(ReportBlock):
         :return str: The fields separated by spaces.
         """
         return " ".join(self.fields)
+
+
+@dataclass(frozen=True)
+class Fact:
+    """One line of a labelled block: prose that wraps, or a path that stays whole."""
+
+    #: The label, or empty for a line that continues the fact above it.
+    label: str
+    text: str
+    is_path: bool = False

@@ -215,17 +215,17 @@ def test_validate_and_dry_run_name_each_observation(
     config = tmp_path / "experiment.yaml"
     write_experiment_config(config, experiment)
     expected = [
-        "observe heldout_f05: json path=result.json key=heldout_f05 (report-only)",
-        "observe mem: log_regex file=stdout.log pattern=mem=(?P<value>[0-9.]+) select=last "
-        "(report-only)",
-        "observe envelope: json_envelope path=result.json objective_name=loss split=test "
-        "policy=final evaluation_axis=step (report-only)",
+        "observe heldout_f05 (report-only): json: path result.json, key heldout_f05",
+        "observe mem (report-only): log_regex: file stdout.log, "
+        "pattern mem=(?P<value>[0-9.]+), select last",
+        "observe envelope (report-only): json_envelope: path result.json, "
+        "objective_name loss, split test, policy final, evaluation_axis step",
     ]
 
     result = invoke_cli(["validate", str(config)], env={"COLUMNS": "500"})
-    assert all(f"  {line}\n" in result.output for line in expected)
+    assert all(f"{line}\n" in result.output for line in expected)
 
     with caplog.at_level(logging.INFO, logger="phasesweep"):
         run_experiment(experiment, dry_run=True)
-    assert all(f"DRY RUN {line}" in caplog.text for line in expected)
+    assert all(f"{line}\n" in caplog.text for line in expected)
     assert not (tmp_path / "runs").exists()

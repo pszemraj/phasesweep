@@ -39,6 +39,7 @@ from tests.conftest import (
     write_param_echo_trainer,
 )
 from tests.ledger_fixtures import materialize, published_generation_id
+from tests.plan_helpers import example_commands, plan_text
 
 
 @pytest.fixture(autouse=True)
@@ -151,11 +152,11 @@ def test_validate_and_dry_run_explain_scoring_without_sdk(
         if extractor["type"] == "wandb":
             env.setenv("WANDB_MODE", "offline")
         result = invoke_cli(["validate", str(config)])
-    assert "goal=minimize" in result.output
+    assert "loss, minimize" in result.output
     assert all(detail in result.output for detail in details)
     with caplog.at_level(logging.INFO):
         run_experiment(experiment, dry_run=True)
-    assert "goal=minimize" in caplog.text
+    assert "loss, minimize" in caplog.text
     assert all(detail in caplog.text for detail in details)
     assert not (tmp_path / "runs").exists()
 
@@ -164,8 +165,11 @@ _BASE_ENV_NAMES_WITHOUT_TMPDIR = "PATH, HOME, LANG, LC_ALL, USER, LOGNAME, TZ"
 _ENVIRONMENT_CONTRACT_CASES = [
     pytest.param(
         {},
-        f"environment: inherit_env=none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}); "
-        "env keys: none; passthrough_env: TMPDIR (built in, not digested)",
+        [
+            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "env keys: none",
+            "passthrough_env: TMPDIR (built in, not digested)",
+        ],
         id="default-in-memory",
     ),
     pytest.param(
@@ -174,39 +178,65 @@ _ENVIRONMENT_CONTRACT_CASES = [
             "env": {"B_FLAG": "1", "A_FLAG": "2"},
             "persistent": True,
         },
-        f"environment: inherit_env=[HF_HOME] (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}, "
-        "HF_HOME); env keys: A_FLAG, B_FLAG; "
-        "passthrough_env: HF_TOKEN and built-in TMPDIR (not digested)",
+        [
+            f"inherit_env: [HF_HOME] (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}, HF_HOME)",
+            "env keys: A_FLAG, B_FLAG",
+            "passthrough_env: HF_TOKEN and built-in TMPDIR (not digested)",
+        ],
         id="list-and-passthrough-persistent",
     ),
     pytest.param(
         {"execution": ExecutionContext(inherit_env="all")},
-        f"environment: inherit_env=all (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}; "
-        "other ambient variables are not compared); "
-        "env keys: none; passthrough_env: TMPDIR (built in, not digested)",
+        [
+            f"inherit_env: all (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}; "
+            "other ambient variables are not compared)",
+            "env keys: none",
+            "passthrough_env: TMPDIR (built in, not digested)",
+        ],
         id="all",
     ),
     pytest.param(
         {"execution": ExecutionContext(passthrough_env=["TMPDIR"])},
-        f"environment: inherit_env=none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}); "
-        "env keys: none; passthrough_env: TMPDIR (built in, not digested)",
+        [
+            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "env keys: none",
+            "passthrough_env: TMPDIR (built in, not digested)",
+        ],
         id="listed-tmpdir-is-redundant",
     ),
     pytest.param(
         {"env": {"TMPDIR": "/scratch"}},
-        f"environment: inherit_env=none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}); "
-        "env keys: TMPDIR; "
-        "passthrough_env: none (TMPDIR set under env, so the configured value is digested)",
+        [
+            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "env keys: TMPDIR",
+            "passthrough_env: none (TMPDIR set under env, so the configured value is digested)",
+        ],
         id="configured-tmpdir-stays-digested",
     ),
     pytest.param(
         {"execution": ExecutionContext(passthrough_env=["HF_TOKEN"]), "env": {"TMPDIR": "/s"}},
-        f"environment: inherit_env=none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR}); "
-        "env keys: TMPDIR; passthrough_env: HF_TOKEN (not digested) "
-        "(TMPDIR set under env, so the configured value is digested)",
+        [
+            f"inherit_env: none (digested: {_BASE_ENV_NAMES_WITHOUT_TMPDIR})",
+            "env keys: TMPDIR",
+            "passthrough_env: HF_TOKEN (not digested) "
+            "(TMPDIR set under env, so the configured value is digested)",
+        ],
         id="configured-tmpdir-beside-a-listed-token",
     ),
 ]
+
+
+def _row_lines(text: str, label: str, count: int) -> list[str]:
+    """Return the ``count`` lines of a plan report's row ``label``, the label itself removed.
+
+    :param str text: A plan report as plain text.
+    :param str label: The row's label, at the start of its first line.
+    :param int count: How many lines the row spans.
+    :return list[str]: The row's lines, stripped.
+    """
+    lines = [line.strip() for line in text.splitlines()]
+    start = next(index for index, line in enumerate(lines) if line.startswith(label))
+    return [lines[start].removeprefix(label).strip(), *lines[start + 1 : start + count]]
 
 
 def _environment_contract_experiment(tmp_path: Path, case: dict) -> Experiment:
@@ -229,7 +259,7 @@ def test_dry_run_logs_environment_contract(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     case: dict,
-    expected: str,
+    expected: list[str],
 ) -> None:
     """Validation prints the environment contract without reading ambient secrets, and dry-run logs it."""
     experiment = _environment_contract_experiment(tmp_path, case)
@@ -237,17 +267,14 @@ def test_dry_run_logs_environment_contract(
         env.setenv("PHASESWEEP_TEST_AMBIENT_SECRET", "leak")
         config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
         output = invoke_cli(["validate", str(config)]).output
-    assert [line.strip() for line in output.splitlines() if "environment:" in line] == [expected]
+    assert _row_lines(output, "environment", 3) == expected
     assert "leak" not in output
     assert "PHASESWEEP_TEST_AMBIENT_SECRET" not in output
 
     with caplog.at_level(logging.INFO):
         run_experiment(experiment, dry_run=True)
 
-    lines = [
-        r.getMessage() for r in caplog.records if r.getMessage().startswith("DRY RUN environment:")
-    ]
-    assert lines == [f"DRY RUN {expected}"]
+    assert _row_lines(plan_text(caplog), "environment", 3) == expected
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -259,10 +286,12 @@ def test_validate_and_dry_run_disclose_the_trainer_cwd(
     trainer_dir.mkdir()
     execution = ExecutionContext(cwd=str(trainer_dir)) if configured else ExecutionContext()
     expected = (
-        f"trainer cwd: {trainer_dir.resolve()} (execution.cwd; part of the study identity)"
+        [str(trainer_dir.resolve()), "execution.cwd; part of the study identity"]
         if configured
-        else "trainer cwd: follows the directory phasesweep runs from (the catalog cwd under "
-        "MCP) and is part of the study identity; set execution.cwd to pin it"
+        else [
+            "follows the directory phasesweep runs from (the catalog cwd under MCP) and is part "
+            "of the study identity; set execution.cwd to pin it"
+        ]
     )
     experiment = make_experiment(workdir=tmp_path / "runs", n_trials=1, execution=execution)
     config = tmp_path / "experiment.yaml"
@@ -272,21 +301,9 @@ def test_validate_and_dry_run_disclose_the_trainer_cwd(
     with caplog.at_level(logging.INFO):
         run_experiment(experiment, dry_run=True)
 
-    artifact_root = f"artifact root: {_experiment_dir(experiment)}"
-    assert [line.strip() for line in result.output.splitlines() if "artifact root:" in line] == [
-        artifact_root
-    ]
-    assert [
-        record.getMessage()
-        for record in caplog.records
-        if record.getMessage().startswith("DRY RUN artifact root:")
-    ] == [f"DRY RUN {artifact_root}"]
-    assert [line.strip() for line in result.output.splitlines() if "trainer cwd:" in line] == [
-        expected
-    ]
-    assert [
-        r.getMessage() for r in caplog.records if r.getMessage().startswith("DRY RUN trainer cwd:")
-    ] == [f"DRY RUN {expected}"]
+    for text in (result.output, plan_text(caplog)):
+        assert _row_lines(text, "trainer cwd", len(expected)) == expected
+        assert _row_lines(text, "artifact root", 1)[0] == str(_experiment_dir(experiment))
 
 
 def test_dry_run_does_not_launch(tmp_path, caplog, monkeypatch):
@@ -328,15 +345,12 @@ def test_dry_run_does_not_launch(tmp_path, caplog, monkeypatch):
     # No filesystem artifacts written.
     assert not (Path(tmp_path / "runs") / "dry").exists()
     assert not (Path(tmp_path / "runs") / "summary.yaml").exists()
-    # An example command was logged
-    assert any("DRY RUN example command" in r.message for r in caplog.records)
-    # The sampler capability of every phase is disclosed before any trial would run.
-    logged = [r.getMessage() for r in caplog.records]
-    for phase_name in ("a", "b"):
-        assert any(
-            f"phase '{phase_name}': sampler=random seed=0 (resumable, reproducible)" in message
-            for message in logged
-        ), logged
+    # An example command is reported for each phase.
+    assert [name for name, _placeholders, _command in example_commands(caplog)] == ["a", "b"]
+    # The sampler and what every phase shares are disclosed before any trial would run.
+    text = plan_text(caplog)
+    assert "random seed 0" in text
+    assert "every phase is resumable, reproducible" in text
     assert winners["a"].params["lr"] == exp.phases[0].search_space["lr"].low
     assert winners["b"].effective_overrides["lr"] == winners["a"].params["lr"]
 
@@ -389,23 +403,25 @@ def test_dry_run_names_the_placeholder_keys_by_parent(tmp_path, caplog, fixed_pa
     exp = make_experiment(persistent=tmp_path, trial_command="echo {overrides}", phases=phases)
     run_experiment(exp, dry_run=True)
 
-    commands = [
-        r.getMessage() for r in caplog.records if r.getMessage().startswith("DRY RUN example")
-    ]
+    commands = example_commands(caplog)
     if fixed_parent:
-        assert len(commands) == 2
-        assert "placeholders" not in commands[1]
-        assert "--opt=adam" in commands[1]
+        assert [(name, placeholders) for name, placeholders, _ in commands] == [
+            ("a", None),
+            ("b", None),
+        ]
+        assert "--opt=adam" in commands[1][2]
         return
-    assert [command.split(":\n")[0] for command in commands] == [
-        "DRY RUN example command",
-        "DRY RUN example command",
-        "DRY RUN example command (placeholders until 'a' publishes a winner: depth; "
-        "until 'b' publishes a winner: width)",
-        "DRY RUN example command (placeholders until 'c' publishes a winner: lr, width)",
+    assert [(name, placeholders) for name, placeholders, _ in commands] == [
+        ("a", None),
+        ("b", None),
+        (
+            "c",
+            "until 'a' publishes a winner: depth; until 'b' publishes a winner: width",
+        ),
+        ("d", "until 'c' publishes a winner: lr, width"),
     ]
-    assert "--opt=adam" in commands[2]
-    assert "--depth=12" in commands[3]
+    assert "--opt=adam" in commands[2][2]
+    assert "--depth=12" in commands[3][2]
 
 
 def test_show_winners_renders_historical_annotations_on_config_drift(

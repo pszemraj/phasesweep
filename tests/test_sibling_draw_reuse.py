@@ -234,7 +234,7 @@ def test_grown_grid_reuses_a_later_donor_between_parallel_launches(
     caplog.set_level(logging.INFO)
 
     run_experiment(target, dry_run=True)
-    assert "DRY RUN phase=p would launch 2 trials" in caplog.text
+    assert "p  would launch 2 trials" in caplog.text
     assert _launches(launches) == 2
     run_experiment(target)
 

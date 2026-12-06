@@ -1,5 +1,6 @@
 """Check configuration warnings on the launch-preview surfaces."""
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,7 @@ from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import experiment_warnings
 from tests.conftest import REPO, invoke_cli
 from tests.experiments import json_metric, phase_payload, write_experiment
+from tests.plan_helpers import plan_text
 
 
 def test_preview_renders_config_warnings(
@@ -35,11 +37,12 @@ def test_preview_renders_config_warnings(
     )
 
     report = invoke_cli(["validate", str(path)])
+    caplog.set_level(logging.INFO)
     run_experiment(load_experiment(path), dry_run=True)
 
     for text in expected:
         assert text in " ".join(report.output.split())
-        assert any(text in record.getMessage() for record in caplog.records)
+        assert text in " ".join(plan_text(caplog).split())
 
 
 def _warnings(tmp_path: Path, **fields: object) -> list[str]:

@@ -69,6 +69,7 @@ from tests.conftest import json_key_metric as _metric
 from tests.conftest import reading_experiment as _experiment
 from tests.conftest import three_cell_grid as _phases
 from tests.ledger_fixtures import tree_changes, tree_snapshot
+from tests.plan_helpers import example_commands, plan_lines, plan_total
 
 
 def _counting_trainer(tmp_path: Path) -> tuple[Path, Path]:
@@ -230,11 +231,11 @@ def test_reread_releases_retry_budget_for_cells_that_now_have_a_result(
     caplog.set_level(logging.INFO)
     before = tree_snapshot(tmp_path)
     run_experiment(fixed, dry_run=True)
-    assert "phase=p aborts if every re-read fails (max_consecutive_failures=5)" in caplog.text
+    assert "warning: aborts if every re-read fails (max_consecutive_failures=5)" in caplog.text
     run_experiment(corrected, dry_run=True)
-    assert "phase=p is refused if every re-read measures" in caplog.text
-    assert "phase=p may need to launch" not in caplog.text
-    assert "DRY RUN phase=p would launch" not in caplog.text
+    assert "warning: is refused if every re-read measures" in caplog.text
+    assert "may need to launch" not in caplog.text
+    assert "p  would launch" not in caplog.text
     assert tree_changes(before, tree_snapshot(tmp_path)) == {}
     assert _launches(launches) == 5
 
@@ -622,15 +623,17 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     before = tree_snapshot(tmp_path)
     caplog.set_level(logging.INFO)
     run_experiment(changed, dry_run=True)
-    assert "phase=c study and launch count depend on the inherited values selected by 'p' (x)" in (
-        caplog.text
+    assert any(
+        line.startswith(
+            "c  warning: study and launch count depend on the inherited values selected by 'p' (x)"
+        )
+        for line in plan_lines(caplog)
     )
-    assert "phase=c would launch" not in caplog.text
-    assert "placeholders until 'p' publishes a winner: x" in caplog.text
-    assert (
-        "DRY RUN total: no launches for phases with known counts. "
-        "Launch counts are unresolved for 1 phase"
-    ) in caplog.text
+    assert not any(line.startswith("c  would launch") for line in plan_lines(caplog))
+    assert example_commands(caplog)[-1][1] == "until 'p' publishes a winner: x"
+    assert plan_total(caplog) == (
+        "no launches for phases with known counts. Launch counts are unresolved for 1 phase"
+    )
 
     caplog.clear()
     # A child with no studies will need its full budget under every parent winner.
@@ -638,11 +641,10 @@ def test_a_child_follows_its_re_read_parent_from_its_own_study(
     run_experiment(
         changed.model_copy(update={"phases": [*changed.phases, new_child]}), dry_run=True
     )
-    assert "DRY RUN phase=new_child would launch 2 trials" in caplog.text
-    assert (
-        "DRY RUN total: would launch 2 trials across 1 phase. "
-        "Launch counts are unresolved for 1 phase"
-    ) in caplog.text
+    assert "new_child  would launch 2 trials" in plan_lines(caplog)
+    assert plan_total(caplog) == (
+        "would launch 2 trials across 1 phase. Launch counts are unresolved for 1 phase"
+    )
     assert tree_changes(before, tree_snapshot(tmp_path)) == {}
     assert _launches(launches) == 5
     # Status agrees with the dry run: the child's re-read holds only if the parent keeps x.
@@ -686,17 +688,16 @@ def test_a_dry_run_says_it_would_re_read_and_writes_nothing(
 
     assert tree_changes(before, tree_snapshot(tmp_path)) == {}
     assert _launches(launches) == 3
-    messages = [record.getMessage() for record in caplog.records]
+    lines = plan_lines(caplog)
     assert (
-        'DRY RUN phase=p reading settings changed (metric.extractor.key: "loss" -> "acc"): '
+        'p  reading settings changed (metric.extractor.key: "loss" -> "acc"): '
         "would re-read 3 kept trials from other reading studies; no kept trial would retrain"
-    ) in messages
+    ) in lines
     assert (
-        "DRY RUN phase=p target met (3 of 3 trials recorded): would select from the re-read "
-        "evidence and launch no trials"
-    ) in messages
-    assert "DRY RUN total: would launch 0 trials across 0 phases" in caplog.text
-    assert "phase replays" not in caplog.text and "DRY RUN warning" not in caplog.text
+        "p  target met (3 of 3 trials recorded): would select from the re-read evidence"
+    ) in lines
+    assert plan_total(caplog) == "would launch 0 trials across 0 phases"
+    assert not any("warning:" in line for line in lines)
 
 
 @pytest.mark.integration
@@ -838,8 +839,7 @@ def test_preview_replays_the_partial_boundary_of_a_fully_read_fill(
         run_experiment(changed, dry_run=True)
     plan.assert_not_called()
     assert (
-        "accepted a partial result at 3 of 4 trials: would select from the recorded evidence "
-        "and launch no trials"
+        "accepted a partial result at 3 of 4 trials: would select from the recorded evidence"
     ) in caplog.text
     winner = run_experiment(changed)["p"]
     assert winner.completion["incomplete"] and winner.completion["measured_trials"] == 2

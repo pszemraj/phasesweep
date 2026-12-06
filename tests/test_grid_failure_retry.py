@@ -36,6 +36,7 @@ from tests.conftest import (
     write_trainer,
 )
 from tests.experiments import write_experiment
+from tests.plan_helpers import plan_lines
 
 
 def _grid(
@@ -317,10 +318,10 @@ def test_raised_failure_limit_runs_only_the_cells_an_infeasible_streak_left_unru
     # The dry run predicts the recovery: it launches the two unrun cells, and writes nothing.
     caplog.clear()
     assert invoke_cli_boundary(["run", str(config(3)), "--dry-run"], monkeypatch) == 0
-    lines = [record.getMessage() for record in caplog.records]
     study = study_name(load_experiment(config(3)))
-    assert f"p  2 trials to run, 1 at a time, 2 already finished, study {study}" in lines
-    assert "DRY RUN phase=p would launch 2 trials" in lines
+    lines = plan_lines(caplog)
+    assert "p  would launch 2 trials (2 already finished)" in lines
+    assert f"p  study: {study}" in lines
     assert ran() == measured
 
     recovered = config(3)
