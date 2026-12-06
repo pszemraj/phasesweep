@@ -5,10 +5,16 @@ from __future__ import annotations
 import dataclasses
 import os
 import shlex
+import shutil
+import signal
+import socket
+import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,7 +44,114 @@ from phasesweep.tracking import mlflow as worker
 from phasesweep.tracking import publication, session
 from phasesweep.tracking.mlflow import OperationOutcomeUnknownError, _capture
 from phasesweep.tracking.records import RunBinding, RunIdentity
-from tests.conftest import ManualClock, addressed_phase_study, install_manual_clock
+from tests.conftest import ManualClock, addressed_phase_study, console_script, install_manual_clock
+
+# The suite opts MLflow out of usage telemetry in tests/conftest.py. The server takes the opt-out
+# whichever fixture starts first.
+MLFLOW_SERVER_ENV = {"MLFLOW_DISABLE_AGENT_HINT": "1", "MLFLOW_DISABLE_TELEMETRY": "true"}
+
+
+def migrated_mlflow_store(factory: pytest.TempPathFactory) -> Path:
+    """Return an empty SQLite store migrated once per test session, for each server to copy.
+
+    Migrating a new store takes about ten seconds, three times what a server takes to start on a
+    migrated one. Every xdist worker of one session shares the copy under the session's common
+    temporary root, and the first to arrive migrates it under a lock.
+
+    :param pytest.TempPathFactory factory: The session's temporary path factory.
+    :return Path: The migrated store.
+    """
+    pytest.importorskip("mlflow.server")
+    import fcntl
+
+    root = factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        root = root.parent
+    store = root / "mlflow-migrated.db"
+    with (root / "mlflow-migrated.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not store.exists():
+            partial = store.with_name(f"{store.name}.{os.getpid()}.partial")
+            subprocess.run(
+                [str(console_script("mlflow")), "db", "upgrade", f"sqlite:///{partial}"],
+                check=True,
+                capture_output=True,
+                env={**os.environ, **MLFLOW_SERVER_ENV},
+                timeout=120,
+            )
+            # The rename publishes the store whole, so a worker killed mid-migration leaves
+            # nothing another one would copy.
+            partial.rename(store)
+    return store
+
+
+def _die_with_parent():
+    """Ask the kernel to stop the server if the pytest process that started it dies first."""
+    import ctypes
+
+    pr_set_pdeathsig = 1
+    ctypes.CDLL(None).prctl(pr_set_pdeathsig, signal.SIGTERM, 0, 0, 0)
+
+
+@contextmanager
+def mlflow_http_server(tmp_path, store):
+    """Serve MLflow on a free local port, with explicit SQLite and proxied artifact storage outside the tree.
+
+    :param Path tmp_path: Directory for the store copy, the artifacts and ``server.log``.
+    :param Path store: A migrated store from ``migrated_mlflow_store``.
+    :return: The server's URI, a client for it and its process.
+    """
+    from mlflow import MlflowClient
+
+    shutil.copyfile(store, tmp_path / "mlflow.db")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    uri = f"http://127.0.0.1:{port}"
+    with (tmp_path / "server.log").open("w") as log:
+        process = subprocess.Popen(
+            [
+                str(console_script("mlflow")),
+                "server",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(port),
+                "--workers",
+                "1",
+                "--backend-store-uri",
+                f"sqlite:///{tmp_path / 'mlflow.db'}",
+                "--serve-artifacts",
+                "--artifacts-destination",
+                str(tmp_path / "artifacts"),
+            ],
+            stdout=log,
+            stderr=log,
+            env={**os.environ, **MLFLOW_SERVER_ENV},
+            # The server stops its uvicorn and job-runner children on SIGTERM, so a killed
+            # xdist worker leaves none of the three behind.
+            preexec_fn=_die_with_parent,
+        )
+        try:
+            stop = time.monotonic() + 45
+            while True:
+                try:
+                    with urllib.request.urlopen(uri + "/health", timeout=1) as response:
+                        if response.status == 200:
+                            break
+                except OSError:
+                    if process.poll() is not None or time.monotonic() >= stop:
+                        pytest.fail((tmp_path / "server.log").read_text())
+                    time.sleep(0.1)
+            client = MlflowClient(tracking_uri=uri)
+            yield uri, client, process
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=15)
 
 
 def mlflow_binding():

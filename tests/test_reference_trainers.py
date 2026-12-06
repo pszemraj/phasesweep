@@ -5,24 +5,35 @@ through its own ``experiment.yaml`` with ``--set workdir=`` pointing into scratc
 appends one row per optimizer update to ``trace.jsonl`` in its trial directory. The interrupted
 run gets SIGINT, as Ctrl-C sends it, once that trace shows the trial past its first checkpoint;
 the same command then runs again. The first row the resumed attempt writes must carry the
-``step`` and ``lr`` of the clean run's row with the same update number. docs/development.md
-("Reference trainers") lists the trainers and the behavior each one records.
+``step`` and ``lr`` of the clean run's row with the same update number. A variant config beside
+``experiment.yaml`` runs the same trainer logging to a tracker: ``hf_trainer/experiment_mlflow.yaml``
+logs through Transformers' own MLflow callback into the run PhaseSweep supplies, against a local
+MLflow server the module starts, and PhaseSweep scores the objective from that run's history.
+docs/development.md ("Reference trainers") lists the trainers and the behavior each one records.
 """
 
 from __future__ import annotations
 
+import contextlib
+import csv
 import json
 import os
 import signal
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 import yaml
 
 from tests.conftest import REPO
 from tests.recovery_helpers import PhasesweepRuns
+from tests.tracking_helpers import migrated_mlflow_store, mlflow_http_server
+
+if TYPE_CHECKING:
+    from mlflow import MlflowClient
 
 pytestmark = [pytest.mark.reference_trainers, pytest.mark.integration]
 
@@ -40,6 +51,13 @@ REQUIRES: dict[str, tuple[str, ...]] = {
 #: measured peak plus a margin. These trainers run only on a host whose GPU the test can see.
 GPU_FREE_GIB: dict[str, float] = {"torchtitan": 3.0}
 TRAINERS = sorted(path.parent.name for path in TRAINERS_ROOT.glob("*/train.py"))
+#: Each trainer's ``experiment.yaml``, plus a variant config beside it where the same ``train.py``
+#: logs to a tracker, such as ``hf_trainer/experiment_mlflow.yaml``.
+CONFIGS = [
+    pytest.param(trainer, path.name, id=f"{trainer}{path.stem.removeprefix('experiment')}")
+    for trainer in TRAINERS
+    for path in sorted((TRAINERS_ROOT / trainer).glob("experiment*.yaml"))
+]
 
 
 @dataclass(frozen=True)
@@ -53,20 +71,40 @@ class Sweep:
     n_trials: int
     max_steps: int
     save_steps: int
+    #: Updates between evaluations during training; 0 when the trainer evaluates only at the end.
+    eval_steps: int
+    #: The MLflow client and experiment ID of a config with an ``mlflow`` block.
+    mlflow: tuple[MlflowClient, str] | None
 
     @classmethod
-    def of(cls, trainer: str, root: Path, *options: str) -> Sweep:
+    def of(
+        cls, trainer: str, config_name: str, root: Path, mlflow: MlflowServer, *options: str
+    ) -> Sweep:
         """Read ``trainer``'s config and point its workdir at ``root/runs``.
 
+        A config with an ``mlflow`` block logs into a new experiment named after ``root`` on the
+        module's local MLflow server.
+
         :param str trainer: The trainer's directory name.
+        :param str config_name: The config file in the trainer's directory.
         :param Path root: Scratch directory of the sweep.
+        :param MlflowServer mlflow: Starts the module's MLflow server on first use.
         :param str options: Further ``run`` arguments.
         :return Sweep: The sweep.
         """
-        config = TRAINERS_ROOT / trainer / "experiment.yaml"
+        config = TRAINERS_ROOT / trainer / config_name
         raw = yaml.safe_load(config.read_text(encoding="utf-8"))
         (phase,) = raw["phases"]
         workdir = root / "runs"
+        tracker = None
+        if "mlflow" in raw:
+            uri, client = mlflow()
+            tracker = (client, client.create_experiment(root.name))
+            options = (
+                *("--set", f"mlflow.tracking_uri={uri}"),
+                *("--set", f"mlflow.experiment_name={root.name}"),
+                *options,
+            )
         return cls(
             config=config,
             options=("--set", f"workdir={workdir}", *options),
@@ -75,7 +113,31 @@ class Sweep:
             n_trials=phase["n_trials"],
             max_steps=raw["trainer_config"]["max_steps"],
             save_steps=raw["trainer_config"]["save_steps"],
+            eval_steps=raw["trainer_config"].get("eval_steps", 0),
+            mlflow=tracker,
         )
+
+    def run_id(self, attempt: str) -> str:
+        """Return the ID of the MLflow run PhaseSweep supplied to ``attempt``, which it tags with the attempt."""
+        assert self.mlflow is not None
+        client, experiment_id = self.mlflow
+        (run,) = client.search_runs(
+            [experiment_id], filter_string=f"tags.`phasesweep.attempt_id` = '{attempt}'"
+        )
+        return run.info.run_id
+
+    def eval_history(self, attempt: str) -> list[tuple[int, float]]:
+        """Return the ``eval_loss`` points that ``attempt``'s MLflow run holds, by step and time.
+
+        :param str attempt: The attempt's ID.
+        :return list[tuple[int, float]]: ``(step, value)`` pairs.
+        """
+        assert self.mlflow is not None
+        points = self.mlflow[0].get_metric_history(self.run_id(attempt), "eval_loss")
+        return [
+            (point.step, point.value)
+            for point in sorted(points, key=lambda p: (p.step, p.timestamp))
+        ]
 
     def trial_dirs(self) -> list[Path]:
         """Return the phase's trial directories so far, in trial order."""
@@ -96,30 +158,57 @@ def trace(trial_dir: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in lines]
 
 
-class _CleanSweeps:
-    """Each trainer's uninterrupted sweep, run once per module and only read afterwards."""
+class MlflowServer:
+    """The module's local MLflow server, started for the first sweep whose config has an ``mlflow`` block."""
 
-    def __init__(self, factory: pytest.TempPathFactory) -> None:
+    def __init__(self, factory: pytest.TempPathFactory, stack: contextlib.ExitStack) -> None:
         self.factory = factory
-        self.done: dict[str, Sweep] = {}
+        self.stack = stack
+        self.server: tuple[str, MlflowClient] | None = None
 
-    def __call__(self, trainer: str) -> Sweep:
-        """Return ``trainer``'s finished clean sweep, running it on first use under the asking test's isolation."""
-        if trainer not in self.done:
-            root = self.factory.mktemp(f"clean-{trainer}")
-            sweep = Sweep.of(trainer, root)
+    def __call__(self) -> tuple[str, MlflowClient]:
+        """Return the server's URI and a client for it, skipping the test without MLflow's server."""
+        if self.server is None:
+            store = migrated_mlflow_store(self.factory)
+            served = mlflow_http_server(self.factory.mktemp("mlflow-server"), store)
+            uri, client, _process = self.stack.enter_context(served)
+            self.server = (uri, client)
+        return self.server
+
+
+@pytest.fixture(scope="module")
+def mlflow_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[MlflowServer]:
+    with contextlib.ExitStack() as stack:
+        yield MlflowServer(tmp_path_factory, stack)
+
+
+class _CleanSweeps:
+    """Each config's uninterrupted sweep, run once per module and only read afterwards."""
+
+    def __init__(self, factory: pytest.TempPathFactory, mlflow: MlflowServer) -> None:
+        self.factory = factory
+        self.mlflow = mlflow
+        self.done: dict[tuple[str, str], Sweep] = {}
+
+    def __call__(self, trainer: str, config_name: str) -> Sweep:
+        """Return the finished clean sweep of ``trainer``'s config, running it on first use under the asking test's isolation."""
+        if (trainer, config_name) not in self.done:
+            root = self.factory.mktemp(f"clean-{trainer}-{Path(config_name).stem}")
+            sweep = Sweep.of(trainer, config_name, root, self.mlflow)
             runs = PhasesweepRuns(root)
             try:
                 runs.complete(sweep.config, *sweep.options)
             finally:
                 runs.kill_survivors()
-            self.done[trainer] = sweep
-        return self.done[trainer]
+            self.done[trainer, config_name] = sweep
+        return self.done[trainer, config_name]
 
 
 @pytest.fixture(scope="module")
-def clean_sweeps(tmp_path_factory: pytest.TempPathFactory) -> _CleanSweeps:
-    return _CleanSweeps(tmp_path_factory)
+def clean_sweeps(
+    tmp_path_factory: pytest.TempPathFactory, mlflow_server: MlflowServer
+) -> _CleanSweeps:
+    return _CleanSweeps(tmp_path_factory, mlflow_server)
 
 
 @pytest.fixture(autouse=True)
@@ -162,13 +251,13 @@ def require_free_gpu(needed_gib: float) -> None:
         )
 
 
-@pytest.mark.parametrize("trainer", TRAINERS)
+@pytest.mark.parametrize(("trainer", "config_name"), CONFIGS)
 def test_clean_sweep_publishes_a_winner_and_traces_every_update(
-    trainer: str, clean_sweeps: _CleanSweeps
+    trainer: str, config_name: str, clean_sweeps: _CleanSweeps
 ) -> None:
     """A clean sweep publishes a winner, and each trial traces every update once, in one attempt."""
     require(trainer)
-    sweep = clean_sweeps(trainer)
+    sweep = clean_sweeps(trainer, config_name)
 
     assert sweep.winner().is_file()
     trial_dirs = sweep.trial_dirs()
@@ -177,16 +266,34 @@ def test_clean_sweep_publishes_a_winner_and_traces_every_update(
         rows = trace(trial_dir)
         assert [row["update"] for row in rows] == list(range(1, sweep.max_steps + 1)), trial_dir
         assert len({row["attempt"] for row in rows}) == 1, trial_dir
+    if sweep.mlflow is not None:
+        # The Trainer's MLflow callback logs each evaluation at its optimizer-update count, the
+        # final one twice: in the loop and from the evaluation after training.
+        evaluations = list(range(sweep.eval_steps, sweep.max_steps + 1, sweep.eval_steps))
+        for trial_dir in trial_dirs:
+            history = sweep.eval_history(str(trace(trial_dir)[0]["attempt"]))
+            assert [step for step, _ in history] == [*evaluations, sweep.max_steps], history
 
 
-@pytest.mark.parametrize("trainer", TRAINERS)
+@pytest.mark.parametrize(("trainer", "config_name"), CONFIGS)
 def test_interrupted_trial_resumes_from_its_checkpoint_in_place(
-    trainer: str, clean_sweeps: _CleanSweeps, tmp_path: Path
+    trainer: str,
+    config_name: str,
+    clean_sweeps: _CleanSweeps,
+    mlflow_server: MlflowServer,
+    tmp_path: Path,
 ) -> None:
-    """A trial stopped by Ctrl-C past a checkpoint reruns in its directory and resumes where the clean run was."""
+    """A trial stopped by Ctrl-C past a checkpoint reruns in its directory and resumes where the clean run was.
+
+    A config that evaluates during training is stopped past its first evaluation after that
+    checkpoint, so the interrupted attempt has logged a point the rerun's restored model must
+    log again.
+    """
     require(trainer)
-    clean = clean_sweeps(trainer)
-    sweep = Sweep.of(trainer, tmp_path, "--set", f"phases[{clean.phase}].n_trials=1")
+    clean = clean_sweeps(trainer, config_name)
+    sweep = Sweep.of(
+        trainer, config_name, tmp_path, mlflow_server, "--set", f"phases[{clean.phase}].n_trials=1"
+    )
 
     def past_first_checkpoint() -> bool:
         trial_dirs = sweep.trial_dirs()
@@ -199,7 +306,8 @@ def test_interrupted_trial_resumes_from_its_checkpoint_in_place(
             checkpoints.is_dir()
             and any(checkpoints.iterdir())
             and trace_file.is_file()
-            and trace_file.read_text(encoding="utf-8").count("\n") > sweep.save_steps
+            and trace_file.read_text(encoding="utf-8").count("\n")
+            > sweep.save_steps + sweep.eval_steps
         )
 
     runs = PhasesweepRuns(tmp_path)
@@ -233,3 +341,20 @@ def test_interrupted_trial_resumes_from_its_checkpoint_in_place(
         f"clean run: {expected}\nfirst row after restore: {first}"
     )
     assert sweep.winner().is_file()
+    if sweep.mlflow is not None:
+        # The rerun evaluates on its restored step, so it logs again every step the interrupted
+        # attempt evaluated past the checkpoint, and the merged history keeps none of those
+        # points (docs/mlflow.md, "Select metrics and require evidence").
+        restored = int(first["step"]) - 1
+        interrupted = sweep.eval_history(str(attempts[0]))
+        rerun = sweep.eval_history(str(attempts[1]))
+        past = [step for step, _ in interrupted if step > restored]
+        assert past, f"the run was stopped before an evaluation past step {restored}: {interrupted}"
+        assert rerun[0][0] == past[0], f"interrupted: {interrupted}\nrerun: {rerun}"
+        # The objective is the rerun's own final evaluation, read from its own run.
+        with (sweep.artifact_root / sweep.phase / "trials.csv").open(encoding="utf-8") as table:
+            (scored,) = [row for row in csv.DictReader(table) if row["state"] == "COMPLETE"]
+        source = json.loads(scored["user_attr:phasesweep_objective_provenance"])["source"]
+        assert source["run_id"] == sweep.run_id(str(attempts[1]))
+        assert source["evaluation"]["progress"] == {"axis": "step", "value": sweep.max_steps}
+        assert float(scored["value"]) == rerun[-1][1]

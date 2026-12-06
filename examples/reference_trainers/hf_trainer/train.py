@@ -5,7 +5,9 @@ The loop, the cosine schedule with linear warmup, the gradient accumulation over
 and the checkpoints are the library's own. A callback appends one trace row per optimizer update,
 reading ``state.global_step`` and the optimizer's learning rate from the Trainer. A start that finds
 a checkpoint in the trial directory resumes from it through ``trainer.train(resume_from_checkpoint=...)``,
-so a rerun of an interrupted trial continues.
+so a rerun of an interrupted trial continues. With ``--report_to=mlflow`` the Trainer's own MLflow
+callback logs the losses into the run PhaseSweep supplies, and ``--eval_steps`` adds evaluations
+during training.
 """
 
 from __future__ import annotations
@@ -142,6 +144,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup_ratio", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--seconds_per_update", type=float, default=0.0)
+    parser.add_argument("--report_to", choices=("none", "mlflow"), default="none")
+    parser.add_argument("--eval_steps", type=int, default=0, help="0 evaluates only after training")
     return parser.parse_args()
 
 
@@ -163,11 +167,32 @@ def latest_complete_checkpoint(directory: Path) -> Path | None:
 
 
 def main() -> int:
-    """Train with the Trainer, checkpointing as it goes, then report the validation loss.
+    """Train, logging to MLflow through the Trainer's own callback when ``--report_to=mlflow``.
+
+    The callback ends a run it started itself when training ends, which would leave the final
+    evaluation outside it, so the run PhaseSweep supplies in ``MLFLOW_RUN_ID`` is opened here
+    first and the callback logs into it (docs/mlflow.md, "Choose run ownership").
 
     :return int: Exit status.
     """
     args = parse_args()
+    if args.report_to == "mlflow":
+        import mlflow
+
+        with mlflow.start_run():
+            return train(args)
+    return train(args)
+
+
+def train(args: argparse.Namespace) -> int:
+    """Train with the Trainer, checkpointing as it goes, then evaluate on the validation set.
+
+    The validation loss goes out through ``report_objective`` unless MLflow records it as
+    ``eval_loss``, at the Trainer's ``global_step``.
+
+    :param argparse.Namespace args: The parsed flags.
+    :return int: Exit status.
+    """
     trial_dir = Path(os.environ["PHASESWEEP_TRIAL_DIR"])
     checkpoints = trial_dir / "checkpoints"
     # One thread: the model is tiny, and a fixed thread count keeps CPU reductions in one order.
@@ -178,6 +203,9 @@ def main() -> int:
         vocab_size=VOCAB, n_positions=SEQ_LEN, n_embd=32, n_layer=2, n_head=2, use_cache=False
     )
     model = GPT2LMHeadModel(config)
+    validation = SyntheticTokens(args.seed, VALIDATION_EXAMPLES, offset=-VALIDATION_EXAMPLES)
+    # In-loop evaluations log the training loss and the validation loss at the same steps.
+    cadence = "steps" if args.eval_steps else "no"
     training_args = TrainingArguments(
         output_dir=str(checkpoints),
         max_steps=args.max_steps,
@@ -191,14 +219,18 @@ def main() -> int:
         save_steps=args.save_steps,
         use_cpu=True,
         seed=args.seed,
-        report_to="none",
-        logging_strategy="no",
+        report_to=args.report_to,
+        eval_strategy=cadence,
+        logging_strategy=cadence,
+        eval_steps=args.eval_steps or None,
+        logging_steps=args.eval_steps or 500,
         disable_tqdm=True,
     )
     trainer = Trainer(
         model=model,
         args=training_args,
         train_dataset=SyntheticTokens(args.seed, args.max_steps * GRAD_ACCUM_STEPS * MICRO_BATCH),
+        eval_dataset=validation,
         callbacks=[
             TraceCallback(
                 trial_dir / "trace.jsonl",
@@ -212,8 +244,9 @@ def main() -> int:
         print(f"resuming from {resume.name}", flush=True)
     trainer.train(resume_from_checkpoint=None if resume is None else str(resume))
 
-    validation = SyntheticTokens(args.seed, VALIDATION_EXAMPLES, offset=-VALIDATION_EXAMPLES)
-    metrics = trainer.evaluate(eval_dataset=validation)
+    metrics = trainer.evaluate()
+    if args.report_to == "mlflow":
+        return 0
     report_objective(
         float(metrics["eval_loss"]),
         name="loss",
