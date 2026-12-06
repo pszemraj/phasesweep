@@ -558,37 +558,51 @@ def _load_snapshot_study(
     return study
 
 
-def _phase_studies(
-    storage: optuna.storages.BaseStorage,
-    experiment_name: str,
-    phase_name: str,
-    *,
-    addressed: optuna.Study | None = None,
-) -> tuple[optuna.Study, ...]:
-    """Load every study of one phase from one storage, whatever values each was addressed by.
+def _study_names_by_phase(
+    storage: optuna.storages.BaseStorage, experiment_name: str
+) -> dict[str, list[str]]:
+    """List a storage's studies once and index the experiment's by phase, whatever values each was addressed by.
 
     :param optuna.storages.BaseStorage storage: A captured ledger or a live study's storage.
     :param str experiment_name: The experiment.
-    :param str phase_name: The phase, configured or historical.
-    :param optuna.Study | None addressed: A study of the phase already loaded from ``storage``,
-        reused as is, defaults to None.
-    :return tuple[optuna.Study, ...]: The studies, oldest first.
-    :raises StudyStorageUnavailableError: The storage could not be read.
-    :raises StudySchemaMismatchError: A study has another format.
+    :return dict[str, list[str]]: Each phase's study names, oldest first; configured or historical.
+    :raises StudyStorageUnavailableError: The storage could not be listed.
     """
     try:
         summaries = sorted(storage.get_all_studies(), key=lambda study: study._study_id)
     except Exception as exc:
         raise StudyStorageUnavailableError(
-            f"The studies of phase {phase_name!r} could not be listed from their storage."
+            f"The studies of experiment {experiment_name!r} could not be listed from their storage."
         ) from exc
-    studies: list[optuna.Study] = []
+    names: dict[str, list[str]] = {}
     for summary in summaries:
-        if _study_phase(summary.study_name) != (experiment_name, phase_name):
-            continue
-        if addressed is not None and summary.study_name == addressed.study_name:
+        owner = _study_phase(summary.study_name)
+        if owner is not None and owner[0] == experiment_name:
+            names.setdefault(owner[1], []).append(summary.study_name)
+    return names
+
+
+def _phase_studies(
+    storage: optuna.storages.BaseStorage,
+    names: Iterable[str],
+    *,
+    addressed: optuna.Study | None = None,
+) -> tuple[optuna.Study, ...]:
+    """Load the named studies of one phase from one storage.
+
+    :param optuna.storages.BaseStorage storage: A captured ledger or a live study's storage.
+    :param Iterable[str] names: The phase's study names, from :func:`_study_names_by_phase`.
+    :param optuna.Study | None addressed: A study of the phase already loaded from ``storage``,
+        reused as is, defaults to None.
+    :return tuple[optuna.Study, ...]: The studies, in ``names`` order.
+    :raises StudyStorageUnavailableError: A study could not be read.
+    :raises StudySchemaMismatchError: A study has another format.
+    """
+    studies: list[optuna.Study] = []
+    for name in names:
+        if addressed is not None and name == addressed.study_name:
             studies.append(addressed)
-        elif (study := _load_snapshot_study(storage, summary.study_name)) is not None:
+        elif (study := _load_snapshot_study(storage, name)) is not None:
             studies.append(study)
     return tuple(studies)
 
@@ -603,7 +617,8 @@ def phase_studies_for(study: optuna.Study) -> tuple[optuna.Study, ...]:
     owner = _study_phase(study.study_name)
     if owner is None:
         return (study,)
-    return _phase_studies(study._storage, *owner, addressed=study)
+    names = _study_names_by_phase(study._storage, owner[0]).get(owner[1], ())
+    return _phase_studies(study._storage, names, addressed=study)
 
 
 def _open_live(storage_url: str, captured: Sequence[optuna.Study]) -> list[optuna.Study]:
@@ -789,17 +804,18 @@ def read_every_phase_study(
     """
     phases = tuple(phase_names)
     failure = ledger.format_scan_failure
+    snapshot: optuna.storages.BaseStorage | None = None
+    names: dict[str, list[str]] = {}
     try:
         if failure is not None:
             raise type(failure).rewrap(failure, str(failure)) from failure
-        snapshot: optuna.storages.BaseStorage | None
         if ledger.storage_url is not None:
             capture = _journal_snapshot(ledger.storage_url, ledger.journal)
             snapshot = None if capture is None else capture.storage
         elif isinstance(ledger, ClaimedLedger):
             snapshot = ledger.memory_storage
-        else:
-            snapshot = None
+        if snapshot is not None:
+            names = _study_names_by_phase(snapshot, ledger.experiment.experiment)
     except StudySchemaMismatchError:
         raise
     except Exception as exc:
@@ -812,9 +828,7 @@ def read_every_phase_study(
     for name in phases:
         try:
             result[name] = (
-                []
-                if snapshot is None
-                else list(_phase_studies(snapshot, ledger.experiment.experiment, name))
+                [] if snapshot is None else list(_phase_studies(snapshot, names.get(name, ())))
             )
         except StudySchemaMismatchError:
             raise
