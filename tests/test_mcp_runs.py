@@ -388,3 +388,15 @@ def test_state_reserves_recovery_on_pid_reuse_mismatch(tmp_path: Path) -> None:
     assert observation.state == "running"
     assert observation.recovery_required
     assert not store.cleanup_uncertain_path(handle.run_id).exists()
+
+
+def test_status_writer_refuses_a_non_finite_number_and_keeps_finite_bytes(tmp_path: Path) -> None:
+    """No MCP payload carries a non-finite number, so the writer refuses one and keeps the file."""
+    status_path = tmp_path / "status.json"
+    finite = {"run_id": "exp-x", "returncode": 0, "metric": 0.5}
+    mcp_runs.write_status_file(status_path, finite)
+    assert status_path.read_text() == json.dumps(finite, indent=2) + "\n"
+
+    with pytest.raises(ValueError, match="JSON compliant"):
+        mcp_runs.write_status_file(status_path, {**finite, "metric": float("nan")})
+    assert json.loads(status_path.read_text(), parse_constant=pytest.fail) == finite

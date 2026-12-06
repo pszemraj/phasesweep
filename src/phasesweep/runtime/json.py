@@ -221,15 +221,16 @@ def canonical_json_sha256(value: object) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def json_text(value: object, *, indent: int | None = None) -> str:
-    """Serialize a record the way PhaseSweep writes its JSON files: sorted keys and a final newline.
+def json_text(value: object, *, indent: int | None = None, sort_keys: bool = True) -> str:
+    """Serialize a record the way PhaseSweep writes its JSON files: strict JSON and a final newline.
 
     :param object value: JSON value.
     :param int | None indent: Spaces per nesting level, or None for one line.
+    :param bool sort_keys: Sort object keys; the MCP state files keep their insertion order.
     :raises ValueError: A number is NaN or infinite, which strict readers refuse.
     :return str: The file's text.
     """
-    return json.dumps(value, indent=indent, sort_keys=True, allow_nan=False) + "\n"
+    return json.dumps(value, indent=indent, sort_keys=sort_keys, allow_nan=False) + "\n"
 
 
 def dump_json(model: BaseModel) -> JsonObject:

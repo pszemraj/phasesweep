@@ -374,6 +374,14 @@ Every response reporting `recovery_required: true` carries an operator remediati
 
 **Tests:** `tests/test_mcp_cancel.py::test_a_cancel_that_leaves_recovery_names_the_operators_step`
 
+#### 41. No MCP record or response carries a non-finite number
+
+Every number an MCP state file or tool result holds is finite: a trial whose metric is not finite fails, a winner's metric and `observed` values are decoded as finite, categorical choices and float ranges are finite by config validation, and the result snapshot model refuses a non-finite float. The MCP writers and the tool results therefore refuse one instead of writing `NaN`, which strict readers reject, or sending the `null` the transport would put in its place.
+
+**Held by:** `engine.state._validate_observed_block` and the publication decoder for winners; `mcp.snapshots._SnapshotModel` and `mcp.server._ToolPayload` (`allow_inf_nan=False`); `runtime.json.json_text`, through which `mcp.runs` and `mcp.recovery` write every state file and `phasesweep mcp call` prints its result.
+
+**Tests:** `tests/test_mcp_runs.py::test_status_writer_refuses_a_non_finite_number_and_keeps_finite_bytes`
+
 ### Local evidence
 
 #### 32. A trial is scored only from files inside its trainer directory or its producing attempt's records

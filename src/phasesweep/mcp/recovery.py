@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,7 +61,7 @@ from phasesweep.mcp.snapshots import (
     parse_result_snapshot,
 )
 from phasesweep.runtime.files import UnsafePrivatePathError, private_atomic_write_text
-from phasesweep.runtime.json import json_required
+from phasesweep.runtime.json import json_required, json_text
 from phasesweep.runtime.reaper import (
     is_same_live_process,
     kill_stale_group,
@@ -845,7 +844,7 @@ def _persist_cleanup_recovery(
         "cleanup_uncertain_terminal_trials": report.cleanup_recovered_trials,
     }
     private_atomic_write_text(
-        store.cleanup_recovery_path(run_id), json.dumps(payload, indent=2) + "\n"
+        store.cleanup_recovery_path(run_id), json_text(payload, indent=2, sort_keys=False)
     )
     evidence.recovery.release()
 

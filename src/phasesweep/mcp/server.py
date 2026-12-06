@@ -7,7 +7,6 @@ import asyncio
 import functools
 import importlib.util
 import inspect
-import json
 import logging
 import sys
 import typing
@@ -61,7 +60,7 @@ from phasesweep.mcp.tools import (
     PhaseSweepMCP,
 )
 from phasesweep.runtime.console import LOG_FORMAT
-from phasesweep.runtime.json import JsonObject, json_object
+from phasesweep.runtime.json import JsonObject, json_object, json_text
 from phasesweep.runtime.reaper import in_initial_pid_namespace
 
 log = logging.getLogger("phasesweep.mcp.server")
@@ -218,9 +217,13 @@ AwaitTimeoutSeconds = Annotated[
 
 
 class _ToolPayload(BaseModel):
-    """Strict base for structured MCP tool results."""
+    """Strict base for structured MCP tool results.
 
-    model_config = ConfigDict(extra="forbid")
+    No result carries a non-finite number, so one is refused here rather than sent as the
+    ``null`` the transport would write in its place.
+    """
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
 
 class CapabilitiesPayload(_ToolPayload):
@@ -1101,7 +1104,7 @@ def call(catalog: Path, tool: str, arguments: JsonObject) -> int:
         return 1
     if isinstance(result, tuple):
         # A tool with structured output returns (unstructured, structured).
-        print(json.dumps(json_object(result[1]), indent=2))
+        print(json_text(json_object(result[1]), indent=2, sort_keys=False), end="")
     else:
         # get_guide returns text blocks.
         text = "".join(block.text for block in result if isinstance(block, TextContent))

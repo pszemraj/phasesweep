@@ -49,6 +49,7 @@ from phasesweep.runtime.files import (
 )
 from phasesweep.runtime.json import (
     RecordFormatError,
+    json_text,
     strict_json_loads,
     versioned_object,
 )
@@ -170,7 +171,7 @@ def write_status_file(status_path: Path, payload: dict[str, object]) -> None:
     :param Path status_path: Destination ``status.json`` path for the run.
     :param dict[str, object] payload: JSON-serializable terminal status payload.
     """
-    private_atomic_write_text(status_path, json.dumps(payload, indent=2) + "\n")
+    private_atomic_write_text(status_path, json_text(payload, indent=2, sort_keys=False))
 
 
 def write_status_file_if_absent(status_path: Path, payload: dict[str, object]) -> bool:
@@ -183,7 +184,7 @@ def write_status_file_if_absent(status_path: Path, payload: dict[str, object]) -
     :return bool: Whether this call created the status; ``False`` if one already exists.
     """
     try:
-        private_atomic_create_text(status_path, json.dumps(payload, indent=2) + "\n")
+        private_atomic_create_text(status_path, json_text(payload, indent=2, sort_keys=False))
     except FileExistsError:
         return False
     return True
@@ -377,7 +378,8 @@ class RunStore:
         if fresh:
             try:
                 private_atomic_create_text(
-                    self._format_marker_path, json.dumps(_STATE_FORMAT_MARKER_PAYLOAD) + "\n"
+                    self._format_marker_path,
+                    json_text(_STATE_FORMAT_MARKER_PAYLOAD, sort_keys=False),
                 )
             except FileExistsError:
                 # A concurrent initializer won the create.
@@ -684,8 +686,7 @@ class RunStore:
         :param RunHandle handle: Complete handle to publish without replacement.
         """
         target = self._runs_dir / f"{handle.run_id}.json"
-        payload = json.dumps(asdict(handle), indent=2) + "\n"
-        private_atomic_create_text(target, payload)
+        private_atomic_create_text(target, json_text(asdict(handle), indent=2, sort_keys=False))
 
     def update(self, handle: RunHandle) -> None:
         """Replace a launching handle with its runner's spawned identity.
@@ -696,8 +697,9 @@ class RunStore:
         :param RunHandle handle: The spawned identity of an already-created run.
         """
         target = self._runs_dir / f"{handle.run_id}.json"
-        payload = json.dumps(asdict(handle), indent=2)
-        private_atomic_write_text(target, payload + "\n", strict_dir_fsync=True)
+        private_atomic_write_text(
+            target, json_text(asdict(handle), indent=2, sort_keys=False), strict_dir_fsync=True
+        )
 
     def get(self, run_id: str) -> RunHandle | None:
         """Load a run handle, returning ``None`` for missing, unreadable or path-unsafe IDs.
@@ -1019,7 +1021,7 @@ class RunStore:
         }
         private_atomic_write_text(
             self.cleanup_uncertain_path(handle.run_id),
-            json.dumps(payload, indent=2) + "\n",
+            json_text(payload, indent=2, sort_keys=False),
         )
 
     def cleanup_failure(self, handle: RunHandle) -> object:
