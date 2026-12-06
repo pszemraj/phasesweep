@@ -173,6 +173,12 @@ def winners_payload(
                     "operator can inspect show-winners for which one."
                 ),
                 "edge_advisory_status": view.edge_advisory_status,
+                "inherited_advisory": (
+                    view.inherited_advisory
+                    if visible_params == "all" or view.inherited_advisory is None
+                    else "No trial beat the configuration the phase inherited, as a parent's "
+                    "winner measured it; the operator can inspect show-winners for the values."
+                ),
                 "interrupted_reruns": view.interrupted_reruns,
                 "interrupted_reruns_earlier_attempt": view.interrupted_reruns_earlier_attempt,
                 "winner_interrupted_rerun": view.winner_interrupted_rerun,

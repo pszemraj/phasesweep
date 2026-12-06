@@ -147,6 +147,7 @@ def test_winners_payload_applies_visible_params_policy(tmp_path: Path) -> None:
         update={
             "cost_advisory": "cheaper dataset=SECRET_DATASET",
             "edge_advisory": "tried size=SECRET_SIZE",
+            "inherited_advisory": "measured lr=SECRET_LR",
         }
     )
 
@@ -162,6 +163,7 @@ def test_winners_payload_applies_visible_params_policy(tmp_path: Path) -> None:
         (phase,) = payload["phases"]
         assert ("SECRET_DATASET" in phase["cost_advisory"]) == (policy == "all")
         assert ("SECRET_SIZE" in phase["edge_advisory"]) == (policy == "all")
+        assert ("SECRET_LR" in phase["inherited_advisory"]) == (policy == "all")
 
 
 def test_trial_failure_reasons_and_their_stderr_quote_never_reach_status_or_snapshots(

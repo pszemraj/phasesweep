@@ -368,6 +368,7 @@ class WinnerSnapshot(_SnapshotModel):
     tie_groups: list[TieGroupSnapshot] | None
     edge_advisory: str | None
     edge_advisory_status: EdgeAdvisoryStatus
+    inherited_advisory: str | None
     interrupted_reruns: NonNegativeInt
     interrupted_reruns_earlier_attempt: NonNegativeInt
     winner_interrupted_rerun: bool
@@ -432,6 +433,7 @@ def run_result_snapshot(
                 ),
                 edge_advisory=view.edge_advisory,
                 edge_advisory_status=view.edge_advisory_status,
+                inherited_advisory=view.inherited_advisory,
                 interrupted_reruns=view.reruns.reruns,
                 interrupted_reruns_earlier_attempt=view.reruns.earlier_attempt,
                 winner_interrupted_rerun=view.reruns.winner,
@@ -539,6 +541,7 @@ def capture_result_snapshot(
                 config_matches=True,
                 ledger=ledger,
                 captured=status.every,
+                inherited=engine_winners,
             )
             for phase_name, winner in engine_winners.items()
         ]

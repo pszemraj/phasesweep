@@ -53,10 +53,10 @@ PROCESS_IDENTITY_SCHEMA_VERSION = 4
 ATTEMPT_LIFECYCLE_SCHEMA_VERSION = 4
 
 # MCP state directory, guarded by MCP_STATE_FORMAT_VERSION.
-MCP_STATE_FORMAT_VERSION = 17
+MCP_STATE_FORMAT_VERSION = 18
 CLEANUP_UNCERTAINTY_SCHEMA_VERSION = 1
-ResultSnapshotSchemaVersion: TypeAlias = Literal[9]
-RESULT_SNAPSHOT_SCHEMA_VERSION: ResultSnapshotSchemaVersion = 9
+ResultSnapshotSchemaVersion: TypeAlias = Literal[10]
+RESULT_SNAPSHOT_SCHEMA_VERSION: ResultSnapshotSchemaVersion = 10
 
 # The objective result envelope a trainer writes with phasesweep.report_objective, its
 # layout documented in docs/config.md. It is a public trainer-facing contract, so it

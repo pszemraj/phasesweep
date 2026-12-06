@@ -34,8 +34,9 @@ from phasesweep.engine.state import (
 )
 from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.formats import RESULT_SNAPSHOT_SCHEMA_VERSION
-from phasesweep.mcp.snapshots import capture_result_snapshot
-from phasesweep.runtime.json import JsonValue
+from phasesweep.mcp.redaction import winners_payload
+from phasesweep.mcp.snapshots import RunResultSnapshot, capture_result_snapshot
+from phasesweep.runtime.json import JsonValue, json_object
 from tests.conftest import (
     add_synthetic_trial,
     bounded_metric,
@@ -383,7 +384,7 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
     fixed: dict[str, JsonValue],
     advises: bool,
 ) -> None:
-    """The run and show-winners report a child winner that does not beat the parent's measurement of the configuration the child started from; selection is unchanged."""
+    """The run, show-winners and get_run_results report a child winner that does not beat the parent's measurement of the configuration the child started from; selection is unchanged."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -425,6 +426,23 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
     config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
     shown = yaml.safe_load(invoke_cli(["show-winners", str(config)]).output.split("=== lr ===")[1])
     assert shown["inherited_advisory"] == expected
+    engine = capture_result_snapshot(
+        experiment, generation_id=published_generation_id(experiment), engine_winners=winners
+    )
+    for captured in (engine, capture_result_snapshot(experiment)):
+        snapshot = RunResultSnapshot.model_validate(captured)
+        result = winners_payload(
+            "t",
+            snapshot.status,
+            snapshot.winners,
+            result_source="frozen_run_snapshot",
+            run_id=None,
+            visible_params="all",
+        )
+        phases = result["phases"]
+        assert isinstance(phases, list)
+        by_phase = {json_object(entry)["phase"]: json_object(entry) for entry in phases}
+        assert by_phase["lr"]["inherited_advisory"] == expected
 
 
 @pytest.mark.parametrize(
