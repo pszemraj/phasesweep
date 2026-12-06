@@ -79,6 +79,5 @@ def test_an_unreadable_tracker_stops_the_live_run_and_refuses_the_next_at_prefli
             run_claimed_runner(store, run_id, config_path, experiment_id="t", cwd=tmp_path)
         failure = json.loads(store.status_path(run_id).read_text())["failure"]
         assert (failure["code"], failure["stage"]) == ("tracking_unavailable", stage)
-        assert failure["remediation"] == (
-            "Launch again once the tracker answers; finished training is kept."
-        )
+        assert failure["actor"] == "agent"
+        assert "Launch again once it answers" in failure["remediation"]

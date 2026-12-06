@@ -601,6 +601,8 @@ def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
             f"Phase {name!r} has already accepted a target of "
             f"{plural(accepted, 'finished trial')}; the config requests {phase.n_trials}.",
             remediation=f"Set phases[{name}].n_trials to at least {accepted}.",
+            phase=name,
+            n_trials_at_least=accepted,
         )
     trials = study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
@@ -608,7 +610,7 @@ def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
         phase, finished=finished, measured=len(_measured_draw_positions(trials)), accepted=accepted
     )
     if refusal is not None:
-        raise TrialTargetRefusedError(refusal[0], remediation=refusal[1])
+        raise TrialTargetRefusedError(refusal[0], remediation=refusal[1], phase=name)
     # A RUNNING attempt takes one slot whether it recovers as finished or owes a rerun.
     # Seeded random repeats draw the groups n_trials has room for, so only a grid can come short.
     grid = phase.sampler.type == "grid" and not phase.allow_partial_grid
@@ -622,6 +624,8 @@ def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
             f"Phase {name!r}: n_trials={phase.n_trials} leaves too few trials for "
             f"the enlarged grid's {plural(undrawn, 'undrawn cell')}.",
             remediation=f"Set phases[{name}].n_trials to at least {minimum}.",
+            phase=name,
+            n_trials_at_least=minimum,
         )
 
 

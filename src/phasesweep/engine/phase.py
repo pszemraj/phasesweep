@@ -974,6 +974,8 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
                 else OperatorAction.INSPECT_LOGS
             ),
             remediation=advice,
+            phase=phase.name,
+            aborted=True,
         )
     if incomplete and not timed_out_incomplete:
         interrupted = _pending_rerun_count(study, None)

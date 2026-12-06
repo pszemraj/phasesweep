@@ -274,7 +274,8 @@ class RunSnapshotUnavailableError(McpToolError):
         """
         super().__init__(
             f"saved config snapshot for run {run_id!r} is unavailable or invalid, so the run "
-            "cannot be monitored. Report this to the operator."
+            f"cannot be monitored. Ask the operator to restore `logs/{run_id}.config.yaml` under "
+            "the catalog's `state_dir` from a backup; do not retry until they do."
         )
 
 
@@ -288,7 +289,8 @@ class RunPersistentStateUnavailableError(McpToolError):
         """
         super().__init__(
             f"run {run_id!r} cannot be read: its persistent study state is unavailable or "
-            "incompatible. Report this to the operator; do not retry."
+            "incompatible. Ask the operator to restore the ledger and artifact tree the "
+            "experiment's `storage` and `workdir` name; do not retry until they do."
         )
 
 

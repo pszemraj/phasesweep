@@ -413,27 +413,24 @@ def test_mcp_winners_hide_unusable_live_publications(
 
 
 _PUBLICATION_FAILURES = {
-    "failed": {
-        "code": "publication_corrupt",
-        "stage": "preflight",
-        "retryable": False,
-        "actor": "operator",
-        "remediation": (
-            "The experiment's last published result no longer validates. Ask the operator to "
-            "inspect it with `phasesweep status CONFIG` and restore it."
-        ),
-    },
-    "permission_denied": {
-        "code": "publication_unreadable",
-        "stage": "preflight",
-        "retryable": False,
-        "actor": "operator",
-        "remediation": (
-            "This server cannot read the experiment's published result (not necessarily "
-            "corrupt). Ask the operator to read it as the publishing user or restore the "
-            "server's read permission."
-        ),
-    },
+    "failed": (
+        {
+            "code": "publication_corrupt",
+            "stage": "preflight",
+            "retryable": False,
+            "actor": "operator",
+        },
+        "inspect it with `phasesweep status CONFIG` and restore it",
+    ),
+    "permission_denied": (
+        {
+            "code": "publication_unreadable",
+            "stage": "preflight",
+            "retryable": False,
+            "actor": "operator",
+        },
+        "read it as the publishing user or restore the server's read permission",
+    ),
 }
 
 
@@ -459,7 +456,9 @@ def test_unusable_publication_carries_the_operators_step(
     else:
         assert payload["run"]["state"] == "succeeded"
         failure = payload["run"]["failure"]
-    assert failure == _PUBLICATION_FAILURES[integrity]
+    fields, step = _PUBLICATION_FAILURES[integrity]
+    assert {key: value for key, value in failure.items() if key != "remediation"} == fields
+    assert step in failure["remediation"]
     assert app.latest_run("srv")["run"]["failure"] is None
 
 

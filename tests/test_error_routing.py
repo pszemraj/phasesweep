@@ -1,32 +1,33 @@
-"""Operator remediation for mixed refusals and uncertain attempt cleanup."""
+"""Operator remediation for mixed refusals and uncertain attempt cleanup, and the agent's failure codes."""
 
+import re
 from pathlib import Path
 
 import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import ExecutionContext
+from phasesweep.config.search import IntParam
 from phasesweep.engine.attempts import (
     _preflight_active_attempts,
     _PreflightCleanupReport,
     _register_active_attempt,
 )
 from phasesweep.engine.errors import (
-    PublicationAccessError,
-    PublicationIntegrityError,
+    NoFeasibleTrialError,
+    PhaseAbortRefusedError,
+    PhaseTimeoutError,
     StudyStorageUnavailableError,
     TrialTargetRefusedError,
 )
 from phasesweep.engine.guards import _raise_collected_errors
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.errors import (
-    GpuConfigurationError,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
 )
-from phasesweep.mcp.failures import terminal_failure_payload
-from phasesweep.runtime.files import UnsafePrivatePathError
+from phasesweep.mcp.failures import _FAILURE_CODES, terminal_failure_payload
 from tests.conftest import cli_refusal_text, make_experiment
 
 
@@ -53,7 +54,8 @@ def test_mixed_refusals_keep_each_operator_step_once() -> None:
         error, run_id="r0", stage="preflight", cleanup_confirmed=True
     )
     assert step not in failure["remediation"]
-    assert failure["remediation"].startswith("Ask the operator to inspect `logs/r0.log`")
+    assert failure["code"] == "internal_error"
+    assert failure["remediation"].startswith("Ask the operator to read `logs/r0.log`")
 
 
 def test_unusable_attempt_entry_gets_the_process_check_and_the_deletion(tmp_path: Path) -> None:
@@ -129,16 +131,41 @@ def test_agent_failure_carries_no_path_from_an_engine_refusal(tmp_path: Path) ->
         assert "gone-trainer" not in text
 
 
-def test_every_phasesweep_error_that_has_a_failure_code_maps_to_it() -> None:
-    """A publication, private-path or GPU refusal raised during a run keeps its own code."""
-    expected = {
-        PublicationIntegrityError: "publication_corrupt",
-        PublicationAccessError: "publication_unreadable",
-        UnsafePrivatePathError: "storage_unavailable",
-        GpuConfigurationError: "launch_environment_invalid",
+def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(
+    tmp_path: Path,
+) -> None:
+    """Each row's remediation is its own, names a launch or recover-run, and forwards no text."""
+    experiment = make_experiment(search_space={"secret_lr": IntParam(type="int", low=0, high=9)})
+    sampled = list(experiment.phases[0].search_space)
+    leak = f"{tmp_path}/trial secret_lr=3"
+    typed: dict[type[PhaseSweepError], dict[str, object]] = {
+        TrialTargetRefusedError: {"phase": "p", "n_trials_at_least": 7},
+        PhaseAbortRefusedError: {"phase": "p"},
+        PhaseTimeoutError: {"budget_key": "timeout_seconds_per_run"},
     }
-    for error_type, code in expected.items():
-        failure = terminal_failure_payload(
-            error_type("refused"), run_id="r0", stage="execution", cleanup_confirmed=True
+    remediations: dict[str, set[str]] = {}
+    for error_type, code, _wording in _FAILURE_CODES:
+        kwargs = typed.get(
+            error_type, {"phase": "p"} if issubclass(error_type, NoFeasibleTrialError) else {}
         )
+        error = error_type(leak, remediation=leak, **kwargs)
+        failure = terminal_failure_payload(
+            error, run_id="r0", stage="execution", cleanup_confirmed=True
+        )
+        text = failure["remediation"]
+
         assert failure["code"] == code, error_type.__name__
+        assert re.search(r"[Ll]aunch again|recover-run", text), error_type.__name__
+        assert not re.search(r"(^|[\s(`'\"])/", text), text
+        assert not any(name in str(failure) for name in sampled), text
+        remediations.setdefault(code, set()).add(text)
+    for code, texts in remediations.items():
+        others = set().union(*(other for key, other in remediations.items() if key != code))
+        assert texts.isdisjoint(others), code
+    target = terminal_failure_payload(
+        TrialTargetRefusedError("m", phase="p", n_trials_at_least=7),
+        run_id="r0",
+        stage="preflight",
+        cleanup_confirmed=True,
+    )
+    assert "`phases[p].n_trials` to at least 7" in target["remediation"]

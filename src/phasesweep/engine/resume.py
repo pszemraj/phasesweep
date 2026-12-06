@@ -327,7 +327,7 @@ def _reject_fixed_targets_without_study(
         if phase.name not in existing_studies:
             refusal = trial_target_refusal(phase, finished=0, measured=0, accepted=0)
             if refusal is not None:
-                raise TrialTargetRefusedError(refusal[0], remediation=refusal[1])
+                raise TrialTargetRefusedError(refusal[0], remediation=refusal[1], phase=phase.name)
 
 
 def _preflight_reached_fingerprint(
@@ -594,8 +594,10 @@ def _replay_met_target(
             emit_advisories=False,
         )
     except NoFeasibleTrialError as exc:
-        raise ReplayWithoutFeasibleTrialError.rewrap(
-            exc,
+        raise ReplayWithoutFeasibleTrialError(
             f"Phase {phase.name!r} launched no trial: its recorded trials already meet "
             f"n_trials={phase.n_trials}. {exc}",
+            action=exc.action,
+            remediation=exc.remediation,
+            phase=phase.name,
         ) from exc

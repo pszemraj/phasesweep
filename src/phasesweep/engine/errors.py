@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias
 
 from phasesweep.errors import (
     FRESH_STUDY,
@@ -93,6 +93,26 @@ class NoFeasibleTrialError(PhaseSweepError):
 
     default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
 
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        phase: str | None = None,
+        aborted: bool = False,
+    ) -> None:
+        """Create the failure with the agent-safe facts its MCP remediation names.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None phase: The phase left without a winner, if known.
+        :param bool aborted: A failure streak meeting ``max_consecutive_failures`` stopped it.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.phase = phase
+        self.aborted = aborted
+
 
 class PhaseTrialsFailedError(NoFeasibleTrialError):
     """A counted trial failed, so the phase holds no winner."""
@@ -116,6 +136,23 @@ class PhaseAbortRefusedError(PhaseSweepError):
     """Raised when a phase's recorded abort or failure streak stops a run before any trial."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
+
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        phase: str | None = None,
+    ) -> None:
+        """Create the refusal with the phase its MCP remediation names.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None phase: The refused phase, if known.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.phase = phase
 
 
 class StudyStorageUnavailableError(PhaseSweepError):
@@ -146,10 +183,30 @@ class ExperimentLockBusyError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.RETRY
 
 
+TimeoutBudgetKey: TypeAlias = Literal["timeout_seconds_per_run", "timeout_seconds_per_phase"]
+
+
 class PhaseTimeoutError(PhaseSweepError, TimeoutError):
     """A phase or whole-run wallclock budget stopped phase work."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
+
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        budget_key: TimeoutBudgetKey | None = None,
+    ) -> None:
+        """Create the failure with the budget key its MCP remediation names.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param TimeoutBudgetKey | None budget_key: The config key of the budget that ran out.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.budget_key = budget_key
 
 
 def phase_timeout(message: str, *, scope: str | None, experiment: Experiment) -> PhaseTimeoutError:
@@ -160,15 +217,38 @@ def phase_timeout(message: str, *, scope: str | None, experiment: Experiment) ->
     :param Experiment experiment: Config whose storage decides what a rerun keeps.
     :return PhaseTimeoutError: The refusal.
     """
-    key = "timeout_seconds_per_run" if scope == "run" else "timeout_seconds_per_phase"
+    key: TimeoutBudgetKey = (
+        "timeout_seconds_per_run" if scope == "run" else "timeout_seconds_per_phase"
+    )
     kept = PERSISTENT_STUDY_KEEPS_TRIALS if experiment.persistent else STORAGE_NULL_KEEPS_NOTHING
-    return PhaseTimeoutError(message, remediation=f"Raise {key} and rerun; {kept}.")
+    return PhaseTimeoutError(message, remediation=f"Raise {key} and rerun; {kept}.", budget_key=key)
 
 
 class TrialTargetRefusedError(PhaseSweepError):
     """A phase's ``n_trials`` contradicts its recorded study."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
+
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        phase: str | None = None,
+        n_trials_at_least: int | None = None,
+    ) -> None:
+        """Create the refusal with the agent-safe facts its MCP remediation names.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param str | None phase: The refused phase, if known.
+        :param int | None n_trials_at_least: The lowest ``n_trials`` the study accepts, when the
+            refusal is a target set too low.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.phase = phase
+        self.n_trials_at_least = n_trials_at_least
 
 
 class TrackingTargetUnavailableError(PhaseSweepError):

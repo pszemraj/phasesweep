@@ -162,12 +162,14 @@ def _phase_refusal(
             f"max_consecutive_failures={phase.max_consecutive_failures}.",
             action=OperatorAction.FIX_CONFIG,
             remediation=advice,
+            phase=phase.name,
         )
     return PhaseAbortRefusedError(
         f"Phase {phase.name!r} previously aborted at its accepted "
         f"n_trials={abort['trial_target']}: {as_sentence(abort['cause'])}",
         action=_recovery_action(study, abort),
         remediation=advice,
+        phase=phase.name,
     )
 
 
@@ -270,6 +272,7 @@ def select_winner(
         raise (PhaseTrialsFailedError if failed else PhaseTrialsInfeasibleError)(
             message + _metric_bounds_note(trials, experiment),
             remediation=_no_feasible_remedy(experiment, trials, phase),
+            phase=phase_name,
         )
 
     survivors = [trial for trial, _ in ranking.scored]

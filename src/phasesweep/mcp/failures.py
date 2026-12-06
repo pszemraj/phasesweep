@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, TypeAlias
 
@@ -13,7 +13,9 @@ from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     ArtifactRootConflictError,
     ExperimentLockBusyError,
+    IncompleteJournalRecordError,
     LaunchEnvironmentError,
+    NoFeasibleTrialError,
     PhaseAbortRefusedError,
     PhaseTimeoutError,
     PhaseTrialsFailedError,
@@ -30,10 +32,12 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.errors import (
     OPERATOR_STEPS,
+    ForeignPidNamespaceError,
     GpuConfigurationError,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
+    UnsafeProcessCleanupError,
 )
 from phasesweep.mcp.errors import (
     NEW_RUN_RESUMES,
@@ -113,16 +117,26 @@ def failure_payload(
     }
 
 
-def _operator_remediation(steps: Sequence[OperatorAction], *, run_id: str, before: str = "") -> str:
-    """Compose operator steps for one run into one remediation, in the order they happen.
+def _cleanup_remediation(
+    actions: Sequence[OperatorAction], *, run_id: str, outside_sandbox: bool = False
+) -> str:
+    """Compose the repairs a cleanup routes, then recover-run, in the order they happen.
 
-    :param Sequence[OperatorAction] steps: Non-empty operator steps, none of them ``RETRY``.
+    :param Sequence[OperatorAction] actions: Steps the cleanup routes, in order.
     :param str run_id: Run whose recover-run step and log the steps name.
-    :param str before: Clause naming what every step must precede, if any.
-    :return str: The remediation, pointing at the run's log when a step needs its details.
+    :param bool outside_sandbox: The processes are in another PID namespace, provable only from outside.
+    :return str: The remediation, pointing at the run's log when a repair needs its details.
     """
+    last = OperatorAction.RUN_RECOVER_RUN
+    # Another namespace's processes need a shell outside it, not a config change.
+    skipped = (
+        OperatorAction.RETRY,
+        last,
+        *((OperatorAction.FIX_CONFIG,) if outside_sandbox else ()),
+    )
+    steps = [*dict.fromkeys(a for a in actions if a not in skipped), last]
     phrases = [
-        recover_run_step(run_id)
+        recover_run_step(run_id, outside_sandbox=outside_sandbox)
         if step is OperatorAction.RUN_RECOVER_RUN
         else f"inspect {run_log_reference(run_id)}"
         if step is OperatorAction.INSPECT_LOGS
@@ -132,7 +146,7 @@ def _operator_remediation(steps: Sequence[OperatorAction], *, run_id: str, befor
     joined = phrases[0]
     if len(phrases) > 1:
         joined = f"{', and '.join(phrases[:-1])}, then {phrases[-1]}"
-    remediation = f"Ask the operator to {joined}{before}."
+    remediation = f"Ask the operator to {joined} before another launch."
     if not {OperatorAction.RUN_RECOVER_RUN, OperatorAction.INSPECT_LOGS}.issuperset(steps):
         remediation = f"{remediation} Details: {run_log_reference(run_id)}."
     return remediation
@@ -145,52 +159,386 @@ def cleanup_uncertain_payload(actions: Sequence[OperatorAction], *, run_id: str)
     :param str run_id: Run whose cleanup is uncertain.
     :return JsonObject: The ``"cleanup_uncertain"`` failure.
     """
-    last = OperatorAction.RUN_RECOVER_RUN
-    repairs = dict.fromkeys(a for a in actions if a not in (OperatorAction.RETRY, last))
     return failure_payload(
-        "cleanup_uncertain",
-        "cleanup",
-        _operator_remediation([*repairs, last], run_id=run_id, before=" before another launch"),
+        "cleanup_uncertain", "cleanup", _cleanup_remediation(actions, run_id=run_id)
     )
 
 
-# First matching exception type determines the durable failure code.
-_FAILURE_CODES: tuple[tuple[type[PhaseSweepError], FailureCode], ...] = (
-    (PhaseTimeoutError, "timeout"),
-    (ProcessCleanupUncertainError, "cleanup_uncertain"),
-    (ExperimentLockBusyError, "experiment_busy"),
-    (ArtifactRootConflictError, "artifact_root_conflict"),
-    (StudyFingerprintMismatchError, "fingerprint_mismatch"),
-    (StudySchemaMismatchError, "study_schema_mismatch"),
-    (PublishedStudyMissingError, "published_study_missing"),
-    (StudyStorageUnavailableError, "storage_unavailable"),
-    (UnsafeLockPathError, "storage_unavailable"),
-    (UnsafePrivatePathError, "storage_unavailable"),
-    (PublicationIntegrityError, "publication_corrupt"),
-    (PublicationAccessError, "publication_unreadable"),
-    (TrackingTargetUnavailableError, "tracking_unavailable"),
-    (ActiveAttemptPersistenceError, "storage_unavailable"),
-    (TrialTargetRefusedError, "trial_target_refused"),
-    (PhaseAbortRefusedError, "trial_target_refused"),
-    (LaunchEnvironmentError, "launch_environment_invalid"),
-    (GpuConfigurationError, "launch_environment_invalid"),
-    (PhaseTrialsFailedError, "trials_failed"),
-    (PhaseTrialsInfeasibleError, "trials_infeasible"),
-    (ReplayWithoutFeasibleTrialError, "replay_without_feasible_trial"),
+# The wording below names each failure's ways out from its type, action and typed attributes
+# alone: an exception's message and remediation can name host paths or sampled values, so
+# neither is forwarded, and the operator reads the detail in the run's log.
+Wording: TypeAlias = Callable[[PhaseSweepError, str], str]
+
+
+def _relaunch(step: str) -> str:
+    """Put the operator's step before the agent's launch that follows it.
+
+    :param str step: What the operator changes, after "Ask the operator to".
+    :return str: One sentence.
+    """
+    return f"Ask the operator to {step}, then launch again."
+
+
+def _logged(run_id: str) -> str:
+    """Point at the run's log for the detail a step leaves to the operator.
+
+    :param str run_id: Run whose log is named.
+    :return str: A parenthesis.
+    """
+    return f"({run_log_reference(run_id)} has the details)"
+
+
+def _phase_key(phase: str | None, key: str) -> str:
+    """Name a phase's config key, or the key alone when the phase is unknown.
+
+    :param str | None phase: The phase, if the error records it.
+    :param str key: The key under ``phases[<name>]``.
+    :return str: Such as ``phases[lr].n_trials`` in backticks.
+    """
+    return f"`phases[{phase}].{key}`" if phase else f"the phase's `{key}`"
+
+
+def _phase_named(phase: str | None) -> str:
+    """Name a phase, or say "a phase" when the error does not record which.
+
+    :param str | None phase: The phase, if known.
+    :return str: Such as ``phase `lr```.
+    """
+    return f"phase `{phase}`" if phase else "a phase"
+
+
+def _cleanup_wording(error: PhaseSweepError, run_id: str) -> str:
+    """Route the error's repair, then recover-run, from wherever the processes can be proven gone.
+
+    :param PhaseSweepError error: The cleanup failure.
+    :param str run_id: Run whose recover-run step and log the steps name.
+    :return str: The remediation.
+    """
+    return _cleanup_remediation(
+        [error.action], run_id=run_id, outside_sandbox=isinstance(error, ForeignPidNamespaceError)
+    )
+
+
+def _timeout_wording(error: BaseException, _run_id: str) -> str:
+    """Offer a continuing launch or a larger budget for a wallclock deadline.
+
+    :param BaseException error: The timeout; a :class:`PhaseTimeoutError` names its budget key.
+    :param str _run_id: Unused; the wording names no run.
+    :return str: The remediation.
+    """
+    key = error.budget_key if isinstance(error, PhaseTimeoutError) else None
+    budget = f"`{key}`" if key else "`timeout_seconds_per_phase` or `timeout_seconds_per_run`"
+    return (
+        "The wallclock budget ran out; finished trials are kept. Launch again to continue with a "
+        f"fresh budget, or ask the operator to raise {budget} or set the phase's "
+        "`allow_incomplete_on_timeout: true` to select from the trials that finished."
+    )
+
+
+def _busy_wording(_error: PhaseSweepError, _run_id: str) -> str:
+    """Name the lock holder's end as the way out of a busy experiment.
+
+    :param PhaseSweepError _error: Unused; every busy lock has one way out.
+    :param str _run_id: Unused.
+    :return str: The remediation.
+    """
+    return (
+        "Another process holds this experiment's lock. Launch again once it ends: await_run "
+        "follows an MCP run of this experiment (get_latest_run finds it), and MCP cannot "
+        "cancel a CLI operation."
+    )
+
+
+def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
+    """Separate an unreadable tree, a concurrent writer and a tree owned by another config.
+
+    :param PhaseSweepError error: The conflict; its action tells the three apart.
+    :param str run_id: Run whose log names the tree's files.
+    :return str: The remediation.
+    """
+    if error.action is OperatorAction.RESTORE_TREE:
+        return "The experiment's artifact tree cannot be read or bound. " + _relaunch(
+            f"restore its files and permissions {_logged(run_id)}"
+        )
+    if error.action is OperatorAction.INSPECT_LOGS:
+        return "Another process changed the experiment's artifact tree during this launch. " + (
+            _relaunch("stop whatever else writes to the experiment's `workdir`")
+        )
+    return (
+        "The experiment's artifact tree or ledger was created under another `experiment`, "
+        "`storage`, `workdir` or format. "
+        + _relaunch("restore those values, or set a new `experiment` name to start a fresh study")
+    )
+
+
+def _fingerprint_wording(error: PhaseSweepError, run_id: str) -> str:
+    """Offer restoring the changed config, renaming the phase or a fresh study.
+
+    :param PhaseSweepError error: The mismatch.
+    :param str run_id: Run whose log lists what changed.
+    :return str: The remediation.
+    """
+    return "A phase's recorded study was produced under another config or trainer environment. " + (
+        _relaunch(
+            f"restore what changed {_logged(run_id)}, give the phase a new `name` so it runs "
+            "again from scratch, or set a new `experiment` name"
+        )
+    )
+
+
+def _schema_wording(_error: PhaseSweepError, _run_id: str) -> str:
+    """Offer restoring the recorded goal or ledger, or a fresh study.
+
+    :param PhaseSweepError _error: Unused; every schema mismatch has these ways out.
+    :param str _run_id: Unused.
+    :return str: The remediation.
+    """
+    return (
+        "The recorded study holds a record this config cannot use: another PhaseSweep format, "
+        "another `metric.goal`, or a damaged entry. "
+        + _relaunch(
+            "restore `metric.goal` or the ledger, or set a new `experiment` name and a new "
+            "ledger if `storage` names one"
+        )
+    )
+
+
+def _published_study_wording(_error: PhaseSweepError, _run_id: str) -> str:
+    """Offer restoring the ledger or a fresh study for a published trial gone from its study.
+
+    :param PhaseSweepError _error: Unused.
+    :param str _run_id: Unused.
+    :return str: The remediation.
+    """
+    return "A published winner's trial is missing from its study ledger. " + _relaunch(
+        "restore the ledger `storage` names from a backup, or set a new `experiment` name to "
+        "start a fresh study"
+    )
+
+
+def _storage_wording(error: PhaseSweepError, run_id: str) -> str:
+    """Name the store each storage failure needs back: ledger, lock directory or private file.
+
+    :param PhaseSweepError error: The storage failure; its type and action tell them apart.
+    :param str run_id: Run whose log names an unsafe file.
+    :return str: The remediation.
+    """
+    if isinstance(error, StudyStorageUnavailableError) and error.action is OperatorAction.RETRY:
+        return "The study ledger was busy or replaced while this run opened it. Launch again."
+    if isinstance(error, UnsafeLockPathError):
+        return "The host's PhaseSweep lock directory is missing, unsafe or unreachable. " + (
+            _relaunch(
+                f"{OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]}, or make the directory "
+                "owner-only"
+            )
+        )
+    if isinstance(error, UnsafePrivatePathError):
+        return "A PhaseSweep private file or directory has an unsafe owner, mode or type. " + (
+            _relaunch(f"restore owner-only access to it {_logged(run_id)}")
+        )
+    if isinstance(error, ActiveAttemptPersistenceError):
+        return "No trainer started: an attempt record could not be written. " + _relaunch(
+            "free space or fix permissions under the experiment's `workdir`"
+        )
+    return "The study ledger could not be read or written; its finished trials stay in it. " + (
+        _relaunch("restore the ledger `storage` names and this host's access to it")
+    )
+
+
+def _publication_wording(state: Literal["failed", "permission_denied"]) -> str:
+    """Word an unusable publication, which blocks every launch of the experiment.
+
+    :param Literal["failed", "permission_denied"] state: The publication verdict.
+    :return str: The remediation.
+    """
+    if state == "failed":
+        return (
+            "The experiment's published result no longer validates, so every launch fails before its first trial. "
+            + _relaunch(
+                f"{PUBLICATION_STEPS['failed']}, or set a new `experiment` name to start a fresh study"
+            )
+        )
+    return (
+        "This server cannot read the experiment's published result (not necessarily corrupt), "
+        "so every launch fails before its first trial. "
+        + _relaunch(PUBLICATION_STEPS["permission_denied"])
+    )
+
+
+def _tracking_wording(error: PhaseSweepError, _run_id: str) -> str:
+    """Separate a silent tracker, which a later launch outlasts, from a refused target.
+
+    :param PhaseSweepError error: The tracking failure; ``RETRY`` marks a silent tracker.
+    :param str _run_id: Unused.
+    :return str: The remediation.
+    """
+    if error.action is OperatorAction.RETRY:
+        return (
+            "The experiment tracker did not answer; finished training is kept. Launch again once "
+            "it answers, or ask the operator to start it or fix its credentials or "
+            "`mlflow.tracking_uri`."
+        )
+    return "The experiment tracker refused this experiment's target. " + _relaunch(
+        "correct the `mlflow` block, or set a new `experiment` name if the tracker is gone"
+    )
+
+
+def _cleanup_first(error: PhaseSweepError) -> str:
+    """Lead a step with settling cleanup, when the error routes to recover-run.
+
+    :param PhaseSweepError error: The failure.
+    :return str: A leading clause, or nothing.
+    """
+    if error.action is OperatorAction.RUN_RECOVER_RUN:
+        return "settle the unconfirmed trial cleanup with `recover-run` for the run that left it, then "
+    return ""
+
+
+def _target_wording(error: PhaseSweepError, run_id: str) -> str:
+    """Name the ``n_trials`` bound, or the streak keys, a refused phase needs.
+
+    :param PhaseSweepError error: A refused target or a standing abort.
+    :param str run_id: Run whose log names a bound the error does not record.
+    :return str: The remediation.
+    """
+    if isinstance(error, TrialTargetRefusedError):
+        bound = (
+            f"to at least {error.n_trials_at_least}"
+            if error.n_trials_at_least is not None
+            else f"to the bound given in {run_log_reference(run_id)}"
+        )
+        return (
+            f"The `n_trials` of {_phase_named(error.phase)} contradicts its recorded study. "
+            + _relaunch(f"set {_phase_key(error.phase, 'n_trials')} {bound}")
+        )
+    phase = error.phase if isinstance(error, PhaseAbortRefusedError) else None
+    return f"A recorded failure streak stops {_phase_named(phase)} before any trial. " + (
+        _relaunch(
+            f"{_cleanup_first(error)}fix the trainer or the metric bounds, or raise "
+            f"{_phase_key(phase, 'max_consecutive_failures')} or {_phase_key(phase, 'n_trials')}"
+        )
+    )
+
+
+def _environment_wording(error: PhaseSweepError, run_id: str) -> str:
+    """Name the GPU or trainer settings that keep any trial from starting.
+
+    :param PhaseSweepError error: A GPU isolation or trainer launch refusal.
+    :param str run_id: Run whose log names the unusable setting.
+    :return str: The remediation.
+    """
+    if isinstance(error, GpuConfigurationError):
+        return "The configured GPU isolation cannot be honored on this host. " + _relaunch(
+            "fix the phase's `gpu_ids` or `gpu_devices`, `CUDA_VISIBLE_DEVICES` or nvidia-smi, "
+            "or set `allow_no_gpu_isolation: true` for a CPU-only sweep"
+        )
+    return "No trial could start: the trainer's directory, program or environment is unusable. " + (
+        _relaunch(
+            f"fix `execution.cwd`, `trial_command` or the `env` and PATH it runs with "
+            f"{_logged(run_id)}"
+        )
+    )
+
+
+def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
+    """Name what gives a phase without a feasible trial one: the trainer, bounds or budget.
+
+    :param PhaseSweepError error: A failed, infeasible or replayed phase.
+    :param str _run_id: Unused.
+    :return str: The remediation.
+    """
+    phase = error.phase if isinstance(error, NoFeasibleTrialError) else None
+    streak = (
+        f", or raise {_phase_key(phase, 'max_consecutive_failures')}"
+        if isinstance(error, NoFeasibleTrialError) and error.aborted
+        else ""
+    )
+    n_trials = _phase_key(phase, "n_trials")
+    bounds = "`metric.min`, `metric.max` or a constraint bound"
+    if isinstance(error, ReplayWithoutFeasibleTrialError):
+        return (
+            f"The recorded trials of {_phase_named(phase)} already meet its `n_trials` and none "
+            "is feasible. "
+            + _relaunch(f"raise {n_trials} so new trials run, or correct {bounds} to re-judge them")
+        )
+    if isinstance(error, PhaseTrialsInfeasibleError):
+        return (
+            f"Every trial of {_phase_named(phase)} fell outside a metric bound or constraint. "
+            + _relaunch(
+                f"{_cleanup_first(error)}correct {bounds}, which re-judges the recorded trials "
+                f"without retraining, or change the search space{streak}"
+            )
+        )
+    return (
+        f"A trial of {_phase_named(phase)} failed (trainer exit, unreadable objective or "
+        "non-finite metric) and none finished feasible; finished trials are kept. "
+        + _relaunch(
+            f"{_cleanup_first(error)}fix the trainer or the `metric` settings, or raise "
+            f"{n_trials} to retry the failed configurations{streak}"
+        )
+    )
+
+
+def _logged_action_wording(error: PhaseSweepError, run_id: str) -> str:
+    """Word a failure no row describes by its action, pointing at the run's log.
+
+    :param PhaseSweepError error: The failure.
+    :param str run_id: Run whose log names the cause and its fix.
+    :return str: The remediation.
+    """
+    if error.action is OperatorAction.RETRY:
+        return "The run stopped before finishing; finished trials are kept. Launch again."
+    if error.action is OperatorAction.INSPECT_LOGS:
+        return _relaunch(f"read {run_log_reference(run_id)}, which names the cause and its fix")
+    if error.action is OperatorAction.RUN_RECOVER_RUN:
+        return _relaunch(recover_run_step(run_id))
+    return _relaunch(f"{OPERATOR_STEPS[error.action]} {_logged(run_id)}")
+
+
+# First matching exception type determines the durable failure code and its wording.
+_FAILURE_CODES: tuple[tuple[type[PhaseSweepError], FailureCode, Wording], ...] = (
+    (PhaseTimeoutError, "timeout", _timeout_wording),
+    (ForeignPidNamespaceError, "cleanup_uncertain", _cleanup_wording),
+    (UnsafeProcessCleanupError, "cleanup_uncertain", _cleanup_wording),
+    (ProcessCleanupUncertainError, "cleanup_uncertain", _cleanup_wording),
+    (ExperimentLockBusyError, "experiment_busy", _busy_wording),
+    (ArtifactRootConflictError, "artifact_root_conflict", _artifact_root_wording),
+    (StudyFingerprintMismatchError, "fingerprint_mismatch", _fingerprint_wording),
+    (StudySchemaMismatchError, "study_schema_mismatch", _schema_wording),
+    (PublishedStudyMissingError, "published_study_missing", _published_study_wording),
+    (IncompleteJournalRecordError, "storage_unavailable", _storage_wording),
+    (StudyStorageUnavailableError, "storage_unavailable", _storage_wording),
+    (UnsafeLockPathError, "storage_unavailable", _storage_wording),
+    (UnsafePrivatePathError, "storage_unavailable", _storage_wording),
+    (ActiveAttemptPersistenceError, "storage_unavailable", _storage_wording),
+    (
+        PublicationIntegrityError,
+        "publication_corrupt",
+        lambda _e, _r: _publication_wording("failed"),
+    ),
+    (
+        PublicationAccessError,
+        "publication_unreadable",
+        lambda _e, _r: _publication_wording("permission_denied"),
+    ),
+    (TrackingTargetUnavailableError, "tracking_unavailable", _tracking_wording),
+    (TrialTargetRefusedError, "trial_target_refused", _target_wording),
+    (PhaseAbortRefusedError, "trial_target_refused", _target_wording),
+    (LaunchEnvironmentError, "launch_environment_invalid", _environment_wording),
+    (GpuConfigurationError, "launch_environment_invalid", _environment_wording),
+    (PhaseTrialsFailedError, "trials_failed", _no_feasible_wording),
+    (PhaseTrialsInfeasibleError, "trials_infeasible", _no_feasible_wording),
+    (ReplayWithoutFeasibleTrialError, "replay_without_feasible_trial", _no_feasible_wording),
 )
 
 
 def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> JsonObject:
-    """Map one exception to its failure, worded only from its code and routed action.
-
-    The exception's message and remediation can name host paths, so neither is forwarded: the
-    agent reads the fixed step of the error's action and the run's log reference, and the
-    operator reads the detail in that log.
+    """Map one exception to its failure, worded from its code, type, action and typed attributes.
 
     :param BaseException error: Exception whose type selects the code.
     :param str run_id: Run whose log and recover-run step the remediation names.
     :param str | None stage: Stage the error occurred at; any other value reports ``execution``.
-    :return JsonObject: The failure, ``internal_error`` for an unrecognized exception.
+    :return JsonObject: The failure, ``internal_error`` for an exception that is no PhaseSweepError.
     """
     failure_stage: FailureStage = (
         "preflight" if stage == "preflight" else "cleanup" if stage == "cleanup" else "execution"
@@ -204,37 +552,27 @@ def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> J
                 agent_retries=True,
             )
         if isinstance(error, TimeoutError):
-            return failure_payload(
-                "timeout",
-                failure_stage,
-                "Ask the operator to review the configured wallclock budget before retrying.",
-            )
+            return failure_payload("timeout", failure_stage, _timeout_wording(error, run_id))
         return failure_payload(
             "internal_error",
             failure_stage,
-            _operator_remediation([OperatorAction.INSPECT_LOGS], run_id=run_id),
+            _relaunch(f"read {run_log_reference(run_id)}, which names the cause"),
         )
-    code: FailureCode = next(
-        (code for error_type, code in _FAILURE_CODES if isinstance(error, error_type)),
-        "internal_error",
+    code, wording = next(
+        (
+            (code, wording)
+            for error_type, code, wording in _FAILURE_CODES
+            if isinstance(error, error_type)
+        ),
+        ("internal_error", _logged_action_wording),
     )
-    if code == "cleanup_uncertain":
-        return cleanup_uncertain_payload([error.action], run_id=run_id)
-    if error.action is OperatorAction.RETRY:
-        # A tracker outage keeps the finished training, which tells the agent a retry is cheap.
-        step = (
-            "Launch again once the tracker answers; finished training is kept."
-            if code == "tracking_unavailable"
-            else f"{OPERATOR_STEPS[OperatorAction.RETRY].capitalize()}."
-        )
-        failure = failure_payload(code, failure_stage, step, agent_retries=True)
-    else:
-        failure = failure_payload(
-            code, failure_stage, _operator_remediation([error.action], run_id=run_id)
-        )
-    if code == "experiment_busy":
-        failure["remediation"] = f"{failure['remediation']} MCP cannot cancel a CLI operation."
-    return failure
+    cleanup = code == "cleanup_uncertain"
+    return failure_payload(
+        code,
+        "cleanup" if cleanup else failure_stage,
+        wording(error, run_id),
+        agent_retries=not cleanup and error.action is OperatorAction.RETRY,
+    )
 
 
 def terminal_failure_payload(
@@ -257,7 +595,7 @@ def terminal_failure_payload(
     if cleanup_confirmed:
         payload = _error_failure(error, run_id=run_id, stage=stage)
     elif isinstance(error, ProcessCleanupUncertainError):
-        payload = cleanup_uncertain_payload([error.action], run_id=run_id)
+        payload = _error_failure(error, run_id=run_id, stage=stage)
         if isinstance(error.__cause__, StudyStorageUnavailableError):
             payload["cause"] = _error_failure(error.__cause__, run_id=run_id, stage=stage)
     else:
@@ -308,17 +646,9 @@ def stop_for_recovery(run_id: str, *, outside_sandbox: bool = False) -> str:
 
 # A run's claim refuses either verdict, so the step precedes the next launch's preflight.
 _PUBLICATION_FAILURES: dict[str, JsonObject] = {
-    "failed": failure_payload(
-        "publication_corrupt",
-        "preflight",
-        "The experiment's last published result no longer validates. Ask the operator to "
-        f"{PUBLICATION_STEPS['failed']}.",
-    ),
+    "failed": failure_payload("publication_corrupt", "preflight", _publication_wording("failed")),
     "permission_denied": failure_payload(
-        "publication_unreadable",
-        "preflight",
-        "This server cannot read the experiment's published result (not necessarily "
-        f"corrupt). Ask the operator to {PUBLICATION_STEPS['permission_denied']}.",
+        "publication_unreadable", "preflight", _publication_wording("permission_denied")
     ),
 }
 
@@ -481,8 +811,9 @@ def diagnose(
         snapshot_unavailable = failure_payload(
             "result_snapshot_unavailable",
             "cleanup",
-            "This run's results are unavailable. "
-            + _operator_remediation([OperatorAction.INSPECT_LOGS], run_id=handle.run_id),
+            "This run's results are unavailable and are not rebuilt from the shared study; "
+            f"{run_log_reference(handle.run_id)} holds the cause. A new run of this experiment "
+            "keeps its finished trials and reports the winners it publishes.",
         )
         return Diagnosis(_with_cause(snapshot_unavailable, persisted), recorded, False)
     # Other recorded diagnoses survive operator recovery; recovery_required says whether
