@@ -25,7 +25,12 @@ from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sample
 from phasesweep.engine.paths import _phase_dir
 from phasesweep.engine.progress import log_trial_line
 from phasesweep.engine.read import read_trial_tables
-from phasesweep.engine.state import FAILURE_REASON_ATTR, RERUN_OF_ATTR, InterruptedReruns
+from phasesweep.engine.state import (
+    DURATION_ATTR,
+    FAILURE_REASON_ATTR,
+    RERUN_OF_ATTR,
+    InterruptedReruns,
+)
 from phasesweep.evidence.models import WandbSummaryRequiredGate
 from phasesweep.run_report import banner, interrupted_clause
 from phasesweep.runtime.console import ConsoleHandler
@@ -139,6 +144,13 @@ def test_trial_params_share_the_line_only_when_it_fits(
         "                         model.n_layers=8",
     ]
     assert str(trial) == "depth  trial 0  COMPLETE  eval_loss 0.3  0.5s  1/4  model.n_layers=8"
+    # The trainer's recorded time is shown, not Optuna's span around the evidence read.
+    timed = finished_trial(
+        0, TrialState.COMPLETE, value=0.3, seconds=14.3, user_attrs={DURATION_ATTR: 2.9}
+    )
+    assert str(trial_block(caplog, experiment, depth, timed, 1)) == (
+        "depth  trial 0  COMPLETE  eval_loss 0.3  2.9s  1/4  model.n_layers=8"
+    )
 
     repeated = lr.model_copy(update={"repeats": Repeats(key="seed", values=[0, 1])})
     rerun = finished_trial(

@@ -98,12 +98,15 @@ def log_trial_line(
     :param bool recovered: Whether a later run's recovery settled the trial.
     :param int target: The study's ``_trial_target``, the finished trials that complete the phase.
     """
-    if recovered:
-        # Optuna's span also covers the recovery, so the trainer's recorded time is shown.
-        duration = trial.user_attrs.get(DURATION_ATTR)
-        seconds = float(duration) if isinstance(duration, int | float) else None
+    # Optuna's span also covers the lease wait, the evidence read and any recovery, so the
+    # trainer's recorded time is shown, as `status --trials` shows it.
+    duration = trial.user_attrs.get(DURATION_ATTR)
+    if isinstance(duration, int | float):
+        seconds: float | None = float(duration)
+    elif recovered or trial.duration is None:
+        seconds = None
     else:
-        seconds = None if trial.duration is None else trial.duration.total_seconds()
+        seconds = trial.duration.total_seconds()
     state = _trial_count_state(trial, experiment)
     facts = [
         f"trial {trial.number}",
