@@ -13,7 +13,7 @@ from phasesweep.config.models import Metric
 from phasesweep.config.search import FloatParam
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.paths import _experiment_dir
-from phasesweep.engine.read import read_status
+from phasesweep.engine.read import read_result
 from phasesweep.engine.run import run_experiment
 from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.mcp.redaction import (
@@ -188,12 +188,13 @@ def test_trial_failure_reasons_and_their_stderr_quote_never_reach_status_or_snap
 
     run_log = (_experiment_dir(experiment) / "run.log").read_text()
     assert "reason: non-zero exit code 1; stderr: RuntimeError: STDERR_SENTINEL" in run_log
-    status = read_status(experiment)
+    capture = read_result(experiment)[0]
+    status = capture.payload()
     payloads = [
         status,
         status_payload(
             "srv",
-            run_result_snapshot(status, [], represented_config_fingerprint=None).status,
+            run_result_snapshot(capture, [], represented_config_fingerprint=None).status,
             {"run_id": "run-1"},
             tracking_delivery=None,
             result_source="current_shared_study",

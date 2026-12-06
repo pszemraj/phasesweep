@@ -183,47 +183,36 @@ class PhaseWinnerView:
     reruns: InterruptedReruns = InterruptedReruns()
 
 
-def _phase_status_payloads(
-    experiment: Experiment,
-    *,
-    phase_stats: Mapping[str, _PhaseTrialStats],
-    trial_scope_generation_id: str | None,
-    published_winners: Mapping[str, Winner],
-    winners_present: set[str],
-    pending: Mapping[str, PhaseRefusal],
-) -> list[JsonObject]:
-    """Build path-free per-phase status from one trial and publication capture.
+@dataclass(frozen=True)
+class PhaseStatus:
+    """One phase's trial counts and winner presence, from one status capture."""
 
-    :param Experiment experiment: Experiment whose phases are reported.
-    :param Mapping[str, _PhaseTrialStats] phase_stats: Trial statistics by phase name.
-    :param str | None trial_scope_generation_id: Generation whose counts are reported.
-    :param Mapping[str, Winner] published_winners: Published winners by phase.
-    :param set[str] winners_present: Phases whose winner the represented generation holds.
-    :param Mapping[str, PhaseRefusal] pending: Pending re-read or refusal notices by phase.
-    :return list[JsonObject]: One status payload per phase in declaration order.
-    """
-    phases: list[JsonObject] = []
-    for phase in experiment.phases:
-        stats = phase_stats[phase.name]
-        counts: JsonObject = dict(stats.counts)
-        generation_counts: JsonObject = (
-            dict(stats.generation_counts.get(trial_scope_generation_id, {}))
-            if trial_scope_generation_id
-            else {}
-        )
-        notice = pending.get(phase.name)
-        payload: JsonObject = {
-            "trials": counts,
-            "n_trials": phase.n_trials,
-            "generation_trials": generation_counts,
+    phase: str
+    stats: _PhaseTrialStats
+    n_trials: int
+    #: Counts of the trials the reported generation produced.
+    generation_trials: dict[str, int]
+    published_study_unavailable: bool
+    winner_present: bool
+    reread_pending: PendingRereadNotice | None
+
+    def payload(self) -> JsonObject:
+        """Project the phase onto its path-free status JSON.
+
+        :return JsonObject: The phase's status payload.
+        """
+        stats = self.stats
+        notice = self.reread_pending
+        return {
+            "trials": dict(stats.counts),
+            "n_trials": self.n_trials,
+            "generation_trials": dict(self.generation_trials),
             "trial_data_available": stats.available,
-            "published_study_unavailable": (
-                phase.name in published_winners and not stats.published_trial_available
-            ),
-            "phase": phase.name,
+            "published_study_unavailable": self.published_study_unavailable,
+            "phase": self.phase,
             "interrupted_reruns": stats.reruns.reruns,
             "interrupted_reruns_earlier_attempt": stats.reruns.earlier_attempt,
-            "winner_present": phase.name in winners_present,
+            "winner_present": self.winner_present,
             "running_attempts": (
                 None
                 if stats.running_attempts is None
@@ -238,13 +227,71 @@ def _phase_status_payloads(
                 ]
             ),
             "reread_pending": (
-                {"statement": notice.statement, "finished_trials": notice.finished_trials}
-                if isinstance(notice, PendingRereadNotice)
-                else None
+                None
+                if notice is None
+                else {"statement": notice.statement, "finished_trials": notice.finished_trials}
             ),
         }
-        phases.append(payload)
-    return phases
+
+
+@dataclass(frozen=True)
+class StatusCapture:
+    """One status read: its path-free facts, typed phase status and the resolution behind them."""
+
+    experiment: str
+    current_generation_id: str | None
+    published_generation_id: str | None
+    represented_generation_id: str | None
+    is_published: bool
+    result_context: ResultContext
+    published_config_matches_current: bool | None
+    result_phase_plan: tuple[str, ...]
+    metric: JsonObject
+    phases: tuple[PhaseStatus, ...]
+    summary_present: bool
+    #: The read's pointer resolution; its state is the publication integrity.
+    publication: PublicationPointer = field(compare=False)
+    #: The study each phase's counts were read from.
+    addressed: Mapping[str, optuna.Study] = field(compare=False)
+    #: Pending re-read or refusal notices by phase.
+    pending: Mapping[str, PhaseRefusal] = field(compare=False)
+    #: Every captured study by phase.
+    every: Mapping[str, Sequence[optuna.Study]] = field(compare=False)
+    #: Each phase's latest winner, when the read resolved them, else ``None``.
+    latest_winners: Mapping[str, PhaseWinnerView] | None = None
+
+    def payload(self) -> EngineStatus:
+        """Project the capture onto the path-free status JSON.
+
+        :return EngineStatus: The status payload.
+        """
+        phases = [phase.payload() for phase in self.phases]
+        if self.latest_winners is not None:
+            for phase_payload in phases:
+                view = self.latest_winners.get(str(phase_payload["phase"]))
+                phase_payload["winner_generation_id"] = None if view is None else view.generation_id
+                phase_payload["winner_is_published"] = False if view is None else view.is_published
+                phase_payload["winner_config_matches_current"] = (
+                    None if view is None else view.config_matches_current
+                )
+        state = self.publication.state
+        status: EngineStatus = {
+            "experiment": self.experiment,
+            "current_generation_id": self.current_generation_id,
+            "published_generation_id": self.published_generation_id,
+            "represented_generation_id": self.represented_generation_id,
+            "is_published": self.is_published,
+            "publication_integrity": state,
+            "result_context": self.result_context,
+            "published_config_matches_current": self.published_config_matches_current,
+            "result_phase_plan": list(self.result_phase_plan),
+            "metric": self.metric,
+            "phases": phases,
+            "summary_present": self.summary_present,
+        }
+        if state in {"failed", "permission_denied"}:
+            status["publication_error"] = self.publication.error
+        return status
 
 
 def _recorded_winner(payload: object, phase_name: str, experiment_name: str) -> Winner | None:
@@ -631,7 +678,7 @@ def read_status(
         trial_generation_id=trial_generation_id,
         comparison_experiment=None,
         ledger=ledger,
-    )[0]
+    ).payload()
 
 
 def read_result(
@@ -640,7 +687,7 @@ def read_result(
     generation_id: str | None = None,
     comparison_experiment: Experiment | None = None,
     ledger: ValidatedLedger | None = None,
-) -> tuple[EngineStatus, list[PhaseWinnerView]]:
+) -> tuple[StatusCapture, list[PhaseWinnerView]]:
     """Read status and the represented generation's winners from one pointer resolution.
 
     :param Experiment experiment: Experiment whose phases are inspected.
@@ -650,10 +697,11 @@ def read_result(
     :raises ArtifactRootConflictError: The root is unreadable or bound to another owner.
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
     :raises ValueError: ``generation_id`` is not a safe name.
-    :return tuple[EngineStatus, list[PhaseWinnerView]]: Status and the usable winners in plan order.
+    :return tuple[StatusCapture, list[PhaseWinnerView]]: Status and the usable winners in plan
+        order.
     """
     ledger = validate_ledger(experiment) if ledger is None else ledger
-    status, publication, _studies, _pending, every = _read_status(
+    status = _read_status(
         experiment,
         generation_id=generation_id,
         trial_generation_id=None,
@@ -662,11 +710,11 @@ def read_result(
     )
     winners = _represented_winners(
         experiment,
-        publication,
-        status["represented_generation_id"],
-        status["result_phase_plan"],
+        status.publication,
+        status.represented_generation_id,
+        status.result_phase_plan,
         ledger=ledger,
-        captured=every,
+        captured=status.every,
         comparison_experiment=comparison_experiment,
     )
     return status, winners
@@ -701,14 +749,8 @@ def _read_status(
     comparison_experiment: Experiment | None,
     latest: bool = False,
     ledger: ValidatedLedger | None = None,
-) -> tuple[
-    EngineStatus,
-    PublicationPointer,
-    dict[str, optuna.Study],
-    dict[str, PhaseRefusal],
-    dict[str, list[optuna.Study]],
-]:
-    """Build the :func:`read_status` payload and return the resolution behind it.
+) -> StatusCapture:
+    """Capture the status :func:`read_status` projects, with the resolution behind it.
 
     :param Experiment experiment: Experiment whose phases are inspected.
     :param str | None generation_id: Generation to represent.
@@ -718,9 +760,7 @@ def _read_status(
     :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
     :raises ArtifactRootConflictError: The root is unreadable or bound to another owner.
     :raises ValueError: ``generation_id`` or ``trial_generation_id`` is not a safe name.
-    :return tuple[EngineStatus, PublicationPointer, dict[str, optuna.Study], dict[str, PhaseRefusal], dict[str, list[optuna.Study]]]:
-        The status, its pointer resolution, the addressed study per phase, pending notices and
-        every captured study.
+    :return StatusCapture: The status, its pointer resolution and the captured studies.
     """
     ledger = validate_ledger(experiment) if ledger is None else ledger
     selection = _read_generation_selection(experiment, generation_id=generation_id, latest=latest)
@@ -754,25 +794,6 @@ def _read_status(
         else {phase.name: [] for phase in experiment.phases}
     )
     addressed, pending = _addressed_phase_studies(experiment, every, overrides)
-    phase_stats: dict[str, _PhaseTrialStats] = {}
-    for phase in experiment.phases:
-        try:
-            if (failure := failures.get(phase.name)) is not None:
-                raise failure
-            if ledger.storage_url is not None:
-                winner = published_winners.get(phase.name)
-                phase_stats[phase.name] = phase_trial_stats(
-                    addressed.get(phase.name),
-                    experiment,
-                    every[phase.name],
-                    None if winner is None else published_trial_ref(winner),
-                )
-                continue
-        except StudySchemaMismatchError:
-            raise
-        except Exception as exc:
-            log_storage_read_failure(ledger, phase, exc)
-        phase_stats[phase.name] = _PhaseTrialStats({}, False, {}, None)
 
     # Prefer the represented generation's recorded metric semantics, else ``experiment``'s.
     metric_payload: JsonObject = _metric_semantics_payload(experiment.metric)
@@ -839,8 +860,6 @@ def _read_status(
         comparison_experiment or experiment, stored_fingerprint, phase_count=len(result_phase_plan)
     )
 
-    publication_state: PublicationState = publication.state
-
     latest_winners = (
         {
             view.phase: view
@@ -861,38 +880,60 @@ def _read_status(
     if latest_winners is not None:
         winners_present = set(latest_winners)
 
-    status: EngineStatus = {
-        "experiment": experiment.experiment,
-        "current_generation_id": current_generation_id,
-        "published_generation_id": published_generation_id,
-        "represented_generation_id": represented_generation_id,
-        "is_published": is_published,
-        "publication_integrity": publication_state,
-        "result_context": result_context,
-        "published_config_matches_current": published_config_matches_current,
-        "result_phase_plan": result_phase_plan,
-        "metric": metric_payload,
-        "phases": _phase_status_payloads(
-            experiment,
-            phase_stats=phase_stats,
-            trial_scope_generation_id=trial_scope_generation_id,
-            published_winners=published_winners,
-            winners_present=winners_present,
-            pending=pending,
-        ),
-        "summary_present": summary_present,
-    }
-    if publication.state in {"failed", "permission_denied"}:
-        status["publication_error"] = publication.error
-    if latest_winners is not None:
-        for phase_payload in status["phases"]:
-            view = latest_winners.get(str(phase_payload["phase"]))
-            phase_payload["winner_generation_id"] = None if view is None else view.generation_id
-            phase_payload["winner_is_published"] = False if view is None else view.is_published
-            phase_payload["winner_config_matches_current"] = (
-                None if view is None else view.config_matches_current
+    phases: list[PhaseStatus] = []
+    for phase in experiment.phases:
+        stats = _PhaseTrialStats({}, False, {}, None)
+        try:
+            if (failure := failures.get(phase.name)) is not None:
+                raise failure
+            if ledger.storage_url is not None:
+                winner = published_winners.get(phase.name)
+                stats = phase_trial_stats(
+                    addressed.get(phase.name),
+                    experiment,
+                    every[phase.name],
+                    None if winner is None else published_trial_ref(winner),
+                )
+        except StudySchemaMismatchError:
+            raise
+        except Exception as exc:
+            log_storage_read_failure(ledger, phase, exc)
+        notice = pending.get(phase.name)
+        phases.append(
+            PhaseStatus(
+                phase=phase.name,
+                stats=stats,
+                n_trials=phase.n_trials,
+                generation_trials=(
+                    dict(stats.generation_counts.get(trial_scope_generation_id, {}))
+                    if trial_scope_generation_id
+                    else {}
+                ),
+                published_study_unavailable=(
+                    phase.name in published_winners and not stats.published_trial_available
+                ),
+                winner_present=phase.name in winners_present,
+                reread_pending=notice if isinstance(notice, PendingRereadNotice) else None,
             )
-    return status, publication, addressed, pending, every
+        )
+    return StatusCapture(
+        experiment=experiment.experiment,
+        current_generation_id=current_generation_id,
+        published_generation_id=published_generation_id,
+        represented_generation_id=represented_generation_id,
+        is_published=is_published,
+        result_context=result_context,
+        published_config_matches_current=published_config_matches_current,
+        result_phase_plan=tuple(result_phase_plan),
+        metric=metric_payload,
+        phases=tuple(phases),
+        summary_present=summary_present,
+        publication=publication,
+        addressed=addressed,
+        pending=pending,
+        every=every,
+        latest_winners=latest_winners,
+    )
 
 
 def _unsettled_trial_count(phase_studies: Iterable[Sequence[optuna.Study]]) -> int:
@@ -1060,10 +1101,7 @@ def experiment_status(
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
     :return JsonObject: Paths, pointer identities, integrity, phase counts and labeled winners.
     """
-    payload, _studies, _pending, _unsettled = _experiment_status(
-        experiment, generation_id=generation_id, ledger=ledger
-    )
-    return payload
+    return _experiment_status(experiment, generation_id=generation_id, ledger=ledger)[0]
 
 
 @dataclass(frozen=True)
@@ -1094,13 +1132,16 @@ def inspect_status(
     :raises WinnerIntegrityError: An unpublished winner's producing snapshot is unusable.
     :return StatusInspection: The payload, refusals, addressed studies and pruned trials.
     """
-    payload, studies, pending, unsettled = _experiment_status(
+    payload, capture = _experiment_status(
         experiment, generation_id=None, ledger=ledger, run_active=run_active
     )
+    studies = dict(capture.addressed)
     refusals, pruned = (
-        _phase_refusals(experiment, studies, pending) if experiment.persistent else ({}, {})
+        _phase_refusals(experiment, studies, capture.pending) if experiment.persistent else ({}, {})
     )
-    return StatusInspection(payload, refusals, studies, pruned, unsettled)
+    return StatusInspection(
+        payload, refusals, studies, pruned, _unsettled_trial_count(capture.every.values())
+    )
 
 
 def _experiment_status(
@@ -1109,18 +1150,17 @@ def _experiment_status(
     generation_id: str | None,
     ledger: ValidatedLedger | None,
     run_active: bool = False,
-) -> tuple[JsonObject, dict[str, optuna.Study], dict[str, PhaseRefusal], int]:
-    """Build the status payload and keep the studies it counted.
+) -> tuple[JsonObject, StatusCapture]:
+    """Build the status payload and keep the capture it projects.
 
     :param Experiment experiment: Experiment to inspect.
     :param str | None generation_id: Generation pin, disabling the published fallback.
     :param ValidatedLedger | None ledger: Validated ledger, or ``None`` to validate here.
     :param bool run_active: The current generation may be live.
-    :return tuple[JsonObject, dict[str, optuna.Study], dict[str, PhaseRefusal], int]: The payload,
-        the addressed study per phase, pending re-read notices and the unsettled trial count.
+    :return tuple[JsonObject, StatusCapture]: The payload and the capture it projects.
     """
     require_study(experiment)
-    status, _, studies, pending, every = _read_status(
+    capture = _read_status(
         experiment,
         generation_id=generation_id,
         trial_generation_id=None,
@@ -1128,6 +1168,7 @@ def _experiment_status(
         latest=True,
         ledger=ledger,
     )
+    status = capture.payload()
     integrity = status["publication_integrity"]
     ledger_path = resolved_ledger_path(experiment)
     payload: dict[str, object] = {
@@ -1158,7 +1199,7 @@ def _experiment_status(
         live = status["current_generation_id"] if run_active else None
         counts = delivery_counts(experiment, live=live)
         payload["tracking_delivery"] = {"pending": counts.pending, "delivered": counts.delivered}
-    return json_object(payload), studies, pending, _unsettled_trial_count(every.values())
+    return json_object(payload), capture
 
 
 #: ``(header, getter)`` pairs for the columns every trial table starts with.

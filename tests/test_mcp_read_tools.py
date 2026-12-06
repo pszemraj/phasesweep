@@ -22,7 +22,7 @@ from phasesweep.engine.paths import (
     _generation_summary_path,
     _last_successful_generation_path,
 )
-from phasesweep.engine.read import EngineStatus, PhaseWinnerView, read_result
+from phasesweep.engine.read import PhaseWinnerView, StatusCapture, read_result
 from phasesweep.engine.run import run_experiment
 from phasesweep.engine.state import (
     STUDY_SCHEMA_ATTR,
@@ -689,7 +689,7 @@ def test_run_scoped_live_read_uses_snapshot_completed_during_read(
 
     def finish_during_live_read(
         experiment: Experiment, **kwargs: object
-    ) -> tuple[EngineStatus, list[PhaseWinnerView]]:
+    ) -> tuple[StatusCapture, list[PhaseWinnerView]]:
         nonlocal finalized, runner_live
         result = read_result(experiment, **kwargs)
         if not finalized:

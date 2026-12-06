@@ -614,7 +614,7 @@ class PhaseSweepMCP:
                     source = "terminal_snapshot_unavailable"
                 if source == "current_shared_study":
                     if comparison is None:
-                        live_status["published_config_matches_current"] = None
+                        live_status = replace(live_status, published_config_matches_current=None)
                     snapshot = run_result_snapshot(
                         live_status, views, represented_config_fingerprint=None
                     )

@@ -359,7 +359,7 @@ def test_directory_fsync_failure_after_pointer_rename_still_publishes(
     assert run_experiment(experiment)["p"].metric == winners["p"].metric
     assert published_generation_id(experiment) == generation_id
     status, (published,) = read_result(experiment)
-    assert status["publication_integrity"] == "ok"
+    assert status.publication.state == "ok"
     assert published is not None and published.metric == winners["p"].metric
     assert committed_pointers == [pointer.read_bytes()]
 

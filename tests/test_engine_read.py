@@ -23,7 +23,6 @@ from phasesweep.engine.paths import (
 )
 from phasesweep.engine.publication import _resolve_publication_pointer
 from phasesweep.engine.read import (
-    EngineStatus,
     experiment_status,
     read_result,
     read_status,
@@ -64,11 +63,12 @@ def _journal_experiment(tmp_path: Path, *, published: bool) -> tuple[Experiment,
     return experiment, ledger, _experiment_dir(experiment)
 
 
-def _status_phases(experiment: Experiment, status: EngineStatus) -> list[JsonObject]:
+def _status_phases(experiment: Experiment) -> list[JsonObject]:
     """Return the first phase of every status surface a journal read feeds."""
     from phasesweep.mcp.redaction import status_payload
     from phasesweep.mcp.snapshots import run_result_snapshot
 
+    status = read_result(experiment)[0]
     mcp_status = status_payload(
         "exp",
         run_result_snapshot(status, [], represented_config_fingerprint=None).status,
@@ -77,7 +77,11 @@ def _status_phases(experiment: Experiment, status: EngineStatus) -> list[JsonObj
         result_source="current_shared_study",
         elapsed_seconds=None,
     )
-    payloads: tuple[Mapping[str, object], ...] = (status, experiment_status(experiment), mcp_status)
+    payloads: tuple[Mapping[str, object], ...] = (
+        status.payload(),
+        experiment_status(experiment),
+        mcp_status,
+    )
     first_phases: list[JsonObject] = []
     for payload in payloads:
         phases = payload["phases"]
@@ -107,15 +111,15 @@ def test_journal_malformed_record_before_its_end_never_means_absent(
     ledger.write_bytes(damaged)
     before = tree_snapshot(root)
 
-    status = read_status(experiment)
-    for surface, phase in enumerate(_status_phases(experiment, status)):
+    surfaces = _status_phases(experiment)
+    for surface, phase in enumerate(surfaces):
         assert phase["trial_data_available"] is False
         assert phase["published_study_unavailable"] is published
         if surface == 2:  # MCP distinguishes unavailable counts from a known empty study.
             assert phase["trials"] is None
         else:
             assert not any(phase["trials"].values())
-    assert status["phases"][0]["running_attempts"] is None
+    assert surfaces[0]["running_attempts"] is None
     with pytest.raises(StudyStorageUnavailableError):
         engine_ledger.open_existing_studies(engine_ledger.validate_ledger(experiment))
     with pytest.raises(ProcessCleanupUncertainError):
@@ -145,7 +149,7 @@ def test_journal_partial_final_record_reads_as_optuna_does_and_is_repaired_befor
 
     experiment, ledger, root = _journal_experiment(tmp_path, published=published)
     original = ledger.read_bytes()
-    complete = _status_phases(experiment, read_status(experiment))
+    complete = _status_phases(experiment)
     tail = {
         "garbage": b"not a journal record\n",
         "partial-json": b"{",
@@ -156,9 +160,7 @@ def test_journal_partial_final_record_reads_as_optuna_does_and_is_repaired_befor
     ledger.write_bytes(damaged)
     before = tree_snapshot(root)
 
-    for phase, undamaged in zip(
-        _status_phases(experiment, read_status(experiment)), complete, strict=True
-    ):
+    for phase, undamaged in zip(_status_phases(experiment), complete, strict=True):
         assert phase["trial_data_available"] is True
         if keep_prefix:
             assert phase["trials"] == undamaged["trials"]
@@ -365,9 +367,9 @@ def test_published_result_is_not_reinterpreted_by_config_drift(tmp_path: Path) -
     result_status, winners = read_result(drifted)
     assert len(winners) == 1
     assert winners[0].config_matches_current is False
-    assert result_status["published_config_matches_current"] is False
+    assert result_status.published_config_matches_current is False
     assert winners[0].effective_overrides == {"a": 1}
-    assert (result_status["metric"]["name"], result_status["metric"]["goal"]) == (
+    assert (result_status.metric["name"], result_status.metric["goal"]) == (
         "objective",
         "minimize",
     )
@@ -390,7 +392,7 @@ def test_config_agreement_uses_the_producing_phase_prefix(tmp_path: Path, change
 
     status, (winner,) = read_result(published, comparison_experiment=comparison)
 
-    assert status["published_config_matches_current"] is (change == "append")
+    assert status.published_config_matches_current is (change == "append")
     assert winner.config_matches_current is (change == "append")
     original_snapshot = capture_result_snapshot(published)
     assert isinstance(original_snapshot["represented_config_fingerprint"], str)
@@ -421,7 +423,7 @@ def test_published_result_keeps_its_own_phase_plan_after_a_rename(tmp_path: Path
     # Result readers follow the historical generation's recorded plan, not today's phases.
     result_status, (winner,) = read_result(renamed, generation_id=generation_id)
     assert winner.phase == "p"
-    assert (result_status["metric"]["name"], result_status["metric"]["goal"]) == (
+    assert (result_status.metric["name"], result_status.metric["goal"]) == (
         "objective",
         "minimize",
     )

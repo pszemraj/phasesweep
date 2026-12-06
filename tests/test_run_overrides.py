@@ -274,7 +274,7 @@ def test_unpublished_winner_discloses_semantic_config_drift(tmp_path: Path) -> N
     result_status, (winner,) = read_result(
         comparison, generation_id=status["represented_generation_id"]
     )
-    assert result_status["published_config_matches_current"] is False
+    assert result_status.published_config_matches_current is False
     assert winner.config_matches_current is False
 
 
