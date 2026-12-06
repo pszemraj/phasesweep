@@ -397,22 +397,11 @@ def experiment_disclosures(
             *((True, line) for line in experiment_warnings(experiment)),
         ],
     )
-    origins_by_phase: dict[str, dict[str, str]] = {}
     for phase in experiment.phases:
-        layer = parent_layer(phase, origins_by_phase)
-        origins_by_phase[phase.name] = _export_origins(phase, origins_by_phase)
-        capability = sampler_capability_line(phase, persistent=experiment.persistent)
-        # A searched key may replace a value a parent's winner supplies; the line shows which.
-        if replaced := ", ".join(
-            f"{key} (from {layer[key].rpartition(':')[0]!r})"
-            for key in phase.search_space
-            if key in layer
-        ):
-            capability += f"; its search replaces the inherited {replaced}"
         yield (
             phase,
             [
-                (False, capability),
+                (False, sampler_capability_line(phase, persistent=experiment.persistent)),
                 *(
                     [
                         (
@@ -1428,15 +1417,15 @@ def _export_origins(
 
     :param Phase phase: Phase being checked.
     :param Mapping[str, Mapping[str, str]] origins_by_phase: Exported origins of each earlier phase.
-    :raises ValueError: Parents export one key with different origins the phase does not set itself, or two keys are dotted prefixes.
+    :raises ValueError: Parents export one key with different origins the phase does not fix, the phase searches a key a parent sampled, or two keys are dotted prefixes.
     :return dict[str, str]: Origin (``<phase>:fixed`` or ``<phase>:sampled``) of each key the phase exports; the repeat key is never exported.
     """
     inherited: dict[str, set[str]] = {}
     for parent in phase.inherits:
         for key, origin in origins_by_phase[parent].items():
             inherited.setdefault(key, set()).add(origin)
-    # A key the phase sets itself shadows every parent's value, so the parents' disagreement never reaches the trainer.
-    settled = local_keys(phase)
+    # Only a fixed or repeat value settles parents that disagree; a searched key cannot.
+    settled = local_keys(phase) - phase.search_space.keys()
     unresolved = sorted(
         (key, sorted(origins))
         for key, origins in inherited.items()
@@ -1445,8 +1434,22 @@ def _export_origins(
     if unresolved:
         details = ", ".join(f"{key!r} from {origins}" for key, origins in unresolved)
         raise ValueError(
-            f"phases[{phase.name}] inherits {details} with different origins; set the key in "
-            "fixed_overrides, search it in search_space, make it repeats.key, or drop one inherit."
+            f"phases[{phase.name}] inherits {details} with different origins; fix the key in "
+            "fixed_overrides or drop one inherit."
+        )
+    resampled = {
+        key: sorted(o.rpartition(":")[0] for o in inherited[key] if o.endswith(":sampled"))
+        for key in phase.search_space
+        if key in inherited
+    }
+    if details := ", ".join(
+        f"{key} from {', '.join(map(repr, parents))}"
+        for key, parents in sorted(resampled.items())
+        if parents
+    ):
+        raise ValueError(
+            f"phases[{phase.name}].search_space re-samples {details}, which an inherited phase "
+            "already sampled; remove the key from search_space or drop the inherit."
         )
     exported = winner_overrides(
         phase,
