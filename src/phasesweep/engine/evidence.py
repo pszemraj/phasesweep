@@ -66,7 +66,7 @@ from phasesweep.evidence.models import (
     validate_wandb_capture,
 )
 from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION, TRAINER_INPUT_SCHEMA_VERSION
-from phasesweep.runtime.commands import TRAINER_INPUT_FILENAMES
+from phasesweep.runtime.commands import TRAINER_INPUTS
 from phasesweep.runtime.files import (
     file_sha256,
     fsync_directory,
@@ -491,10 +491,8 @@ def _verify_trainer_input_evidence(
         ) from exc
     input_format = record.get("format")
     filename = record.get("filename")
-    expected_filename = (
-        TRAINER_INPUT_FILENAMES.get(input_format) if isinstance(input_format, str) else None
-    )
-    if expected_filename is None or filename != expected_filename:
+    spec = TRAINER_INPUTS.get(input_format) if isinstance(input_format, str) else None
+    if spec is None or filename != spec.filename:
         raise TrialEvidenceMissingError(
             f"{subject} has a malformed or unsupported {TRAINER_INPUT_ATTR!r} record "
             f"{dict(record)!r}, so its historical trainer input cannot be located safely."

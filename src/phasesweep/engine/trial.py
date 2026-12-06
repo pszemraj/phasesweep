@@ -67,7 +67,7 @@ from phasesweep.evidence.models import (
 )
 from phasesweep.formats import TRAINER_INPUT_SCHEMA_VERSION
 from phasesweep.runtime.commands import (
-    TRAINER_INPUT_FILENAMES,
+    TRAINER_INPUTS,
     encode_overrides_json,
     render_command,
 )
@@ -580,7 +580,7 @@ def prepare_trainer_input(
     :return PreparedTrainerInput: Command, trainer-visible run name, and input record.
     """
     run_name = trial_run_name(experiment, phase_name, trial_id, attempt_id)
-    filename = TRAINER_INPUT_FILENAMES[experiment.override_format]
+    filename = TRAINER_INPUTS[experiment.override_format].filename
     command, composed = render_command(
         experiment.trial_command,
         overrides,

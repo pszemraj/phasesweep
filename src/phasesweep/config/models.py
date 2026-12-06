@@ -66,6 +66,7 @@ from phasesweep.evidence.models import (
     no_position_reason,
 )
 from phasesweep.runtime.commands import (
+    TRAINER_INPUTS,
     _OverrideValueError,
     _render_override_value,
     _validate_file_config_value,
@@ -105,14 +106,6 @@ _PLACEHOLDERS = (
     "phase",
     "run_name",
 )
-
-#: The trial_command placeholder that carries the trainer input under each override_format.
-_INPUT_PLACEHOLDER: dict[OverrideFormat, str] = {
-    "yaml_file": "config_path",
-    "json_file": "overrides_path",
-    "argparse": "overrides",
-    "hydra": "overrides",
-}
 
 _OVERRIDE_KEY = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 
@@ -1302,7 +1295,7 @@ class Experiment(_Frozen):
         """
         fmt = self.override_format
         fields = _trial_command_fields(self.trial_command, fmt)
-        own = _INPUT_PLACEHOLDER[fmt]
+        own = TRAINER_INPUTS[fmt].placeholder
         seen: dict[str, str] = {}
         origins_by_phase: dict[str, dict[str, str]] = {}
         for index, phase in enumerate(self.phases):
@@ -1399,8 +1392,8 @@ def _trial_command_fields(command: str, fmt: OverrideFormat) -> set[str]:
             f"the placeholders are {', '.join('{' + p + '}' for p in _PLACEHOLDERS)}, and "
             "{{ and }} write literal braces."
         )
-    own = _INPUT_PLACEHOLDER[fmt]
-    foreign = sorted(fields & set(_INPUT_PLACEHOLDER.values()) - {own})
+    own = TRAINER_INPUTS[fmt].placeholder
+    foreign = sorted(fields & {spec.placeholder for spec in TRAINER_INPUTS.values()} - {own})
     if foreign:
         raise ValueError(
             f"trial_command uses {{{foreign[0]}}}, which override_format {fmt} does not fill; "
