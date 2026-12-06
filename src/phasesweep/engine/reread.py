@@ -227,8 +227,8 @@ class _Candidate(NamedTuple):
     #: Its parameters as this study's sampler names them.
     params: Mapping[str, object]
     #: Draw position in the study that launched it, when that study ran this study's search;
-    #: ``None`` for an attempt of another search, which fills only a slot whose configuration
-    #: is known before launch: a grid cell, a seeded draw, a fixed configuration or a rerun.
+    #: ``None`` for an attempt of another search, which fills a grid cell, a fixed configuration
+    #: or a rerun with its values, and any other new draw before the study draws anything.
     position: int | None
     #: Whether it finished with a success or failure; otherwise it was interrupted.
     terminal: bool
@@ -256,15 +256,16 @@ class _Candidate(NamedTuple):
 def _compatible_studies(
     experiment: Experiment, phase: Phase, study: optuna.Study, others: Sequence[optuna.Study]
 ) -> list[optuna.Study]:
-    """Return the other studies whose attempts trained what this study's would.
+    """Return the other studies of the phase whose draws are this study's own draws.
 
     A draw trained under another parent value is never adopted, since its score would describe
-    other training.
+    other training. Draws are seeded by the phase's name, so only the phase's own studies draw
+    what this one would at each position; another phase's attempts are lent by their inputs.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
     :param optuna.Study study: Study with a recorded identity.
-    :param Sequence[optuna.Study] others: The phase's studies, oldest first.
+    :param Sequence[optuna.Study] others: Studies of the experiment, oldest first.
     :return list[optuna.Study]: Compatible studies, oldest first.
     """
     record = _recorded_identity(study)
@@ -272,9 +273,14 @@ def _compatible_studies(
         return []
     payload = _identity_payload(experiment, phase, _recorded_inheritance(record))
     space = _payload_search_space(payload)
+    namespace = _study_phase(study.study_name)
     compatible = []
     for other in others:
-        if other.study_name == study.study_name or (identity := _recorded_identity(other)) is None:
+        if (
+            other.study_name == study.study_name
+            or _study_phase(other.study_name) != namespace
+            or (identity := _recorded_identity(other)) is None
+        ):
             continue
         source = _with_search_space(
             {**identity["payload"], READING_KEY: payload[READING_KEY]}, space
@@ -582,9 +588,9 @@ def takeable_attempts(
 ) -> dict[str, str]:
     """Name a configured phase whose next run could take each measured attempt it does not hold.
 
-    Only a phase whose slots have a configuration known before launch over a discrete space
-    can match an attempt exactly (:func:`kept_attempts`). With a parent winner missing, any
-    inherited values are assumed, so every key the phase sets itself must agree.
+    Any phase whose search space holds an attempt's inputs takes it (:func:`kept_attempts`).
+    With a parent winner missing, any inherited values are assumed, so every key the phase sets
+    itself must agree.
 
     :param Experiment experiment: Current config.
     :param Sequence[optuna.Study] studies: Every study of the configured phases.
@@ -596,14 +602,6 @@ def takeable_attempts(
     takers: dict[str, str] = {}
     for phase in experiment.phases:
         domain = _domain(phase)
-        if phase.sampler.type in _ADAPTIVE_SAMPLERS or not all(
-            isinstance(
-                distribution,
-                optuna.distributions.CategoricalDistribution | optuna.distributions.IntDistribution,
-            )
-            for distribution in domain.values()
-        ):
-            continue
         namespace = (experiment.experiment, phase.name)
         held = {
             trial.user_attrs.get(ATTEMPT_ID_ATTR)
@@ -984,18 +982,24 @@ def walk(
             at = max(positions.values(), default=-1) + 1
             if cells is not None and at >= cells:
                 return
+            # An attempt of another search whose inputs lie in this space is a trial of the
+            # study before it draws anything, so selection ranks it and an adaptive sampler
+            # observes it; a grid takes it at its own cell, since each position owns a cell.
+            unplaced = (
+                None
+                if cells is not None or replay is not None or not phase_draws(phase)
+                else next((item for item in candidates if item.position is None), None)
+            )
             if adaptive:
-                # The sampler proposes an adaptive draw only at launch, so only an attempt of
-                # this search can stand for one; a fixed configuration is known before.
+                # The sampler proposes an adaptive draw only at launch, so an attempt fills a
+                # new draw only as itself: an earlier draw of this search or an unplaced one.
                 match = next(
-                    (
-                        candidate
-                        for candidate in candidates
-                        if (candidate.position is not None or not phase_draws(phase))
-                        and candidate.draw not in held
-                    ),
-                    None,
+                    (candidate for candidate in candidates if candidate.draw not in held), None
                 )
+            elif unplaced is not None and not (
+                positioned and any(candidate.position == at for candidate in candidates)
+            ):
+                match = unplaced
             else:
                 # A replayed draw was already allocated. A queued local retry would otherwise
                 # take the proposal at this position before the accepted cohort can be replayed.

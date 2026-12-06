@@ -11,7 +11,7 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import CategoricalParam, Repeats, Sampler
+from phasesweep.config.search import CategoricalParam, FloatParam, Repeats, Sampler
 from phasesweep.engine import prune as prune_ops
 from phasesweep.engine import reread as reread_ops
 from phasesweep.engine.errors import PhaseTimeoutError
@@ -365,3 +365,86 @@ def test_the_taking_phases_gate_judges_the_kept_evidence_without_training(
     taken = next(row for row in rows if row.params == {"x": 3})
     assert taken.state.name == state
     assert TRIAL_OUTCOME_ATTR in taken.user_attrs
+
+
+def _float_trainer(tmp_path: Path) -> tuple[Path, Path]:
+    """Write a trainer over a float ``x`` and an int ``y`` that logs ``x,y`` and reports ``(x - 3)^2 + y``.
+
+    :param Path tmp_path: Directory holding the trainer and its call log.
+    :return tuple[Path, Path]: The trainer and its call log.
+    """
+    calls = tmp_path / "calls.log"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out")
+        ap.add_argument("--x", type=float, default=0.0)
+        ap.add_argument("--y", type=int, default=0)
+        args, _ = ap.parse_known_args()
+        with Path({str(calls)!r}).open("a") as log:
+            log.write(f"{{args.x}},{{args.y}}\\n")
+        print(f"x={{(args.x - 3) ** 2 + args.y}}")
+        """,
+    )
+    return trainer, calls
+
+
+def _range(name: str, sampler: str, n_trials: int, inherits: tuple[str, ...] = ()) -> Phase:
+    """Build a seeded phase searching ``x`` over the float range 1 to 10.
+
+    :param str name: The phase's name.
+    :param str sampler: ``random``, ``tpe`` or ``cmaes``.
+    :param int n_trials: Its target.
+    :param tuple[str, ...] inherits: Parent phases, defaults to none.
+    :return Phase: The phase.
+    """
+    return Phase.model_validate(
+        {
+            "name": name,
+            "n_trials": n_trials,
+            "gpu_policy": "none",
+            "inherits": list(inherits),
+            "sampler": Sampler(type=sampler, seed=0),
+            "search_space": {"x": FloatParam(type="float", low=1.0, high=10.0)},
+        }
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("sampler", "n_trials", "trained"),
+    [("random", 3, 0), ("tpe", 5, 2), ("cmaes", 5, 2)],
+    ids=["rename", "tpe", "cmaes"],
+)
+def test_a_renamed_float_range_phase_takes_every_measured_draw(
+    tmp_path: Path, sampler: str, n_trials: int, trained: int
+) -> None:
+    """Random phase ``a`` drew 3 points of a float range; renamed ``b`` with the same sampler trains nothing, and as TPE or CMA-ES with 5 trials it holds ``a``'s 3 and trains 2."""
+    trainer, calls = _float_trainer(tmp_path)
+    run_experiment(_experiment(tmp_path, trainer, [_range("a", "random", 3)]))
+    measured = {float(call.split(",")[0]) for call in _calls(calls)}
+
+    plan = _experiment(tmp_path, trainer, [_range("b", sampler, n_trials)])
+    winners = run_experiment(plan)
+
+    assert len(_calls(calls)) == 3 + trained
+    assert measured <= {row.params["x"] for row in _rows(plan, "b")}
+    assert winners["b"].metric == min(
+        row.value for row in _rows(plan, "b") if row.value is not None
+    )
+
+
+@pytest.mark.integration
+def test_an_inheriting_float_range_phase_holds_its_parents_winning_cell(tmp_path: Path) -> None:
+    """``depth`` grids ``y`` at the default ``x=3.0``; ``lr`` inherits it and searches ``x`` over a float range, so its study holds ``depth``'s winning cell and trains only its other 2 trials."""
+    trainer, calls = _float_trainer(tmp_path)
+    phases = [_grid("depth", "y", [0, 1]), _range("lr", "random", 3, inherits=("depth",))]
+    plan = _experiment(tmp_path, trainer, phases, trainer_config={"x": 3.0})
+
+    winners = run_experiment(plan)
+
+    assert len(_calls(calls)) == 4
+    assert winners["lr"].params == {"x": 3.0} and winners["lr"].metric == 0.0
