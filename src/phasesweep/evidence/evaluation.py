@@ -1420,7 +1420,7 @@ def _file_gate(
             check="contained" if isinstance(gate, Sha256Gate) else "links",
             directory=directory,
         )
-        info = path.stat(follow_symlinks=not directory)
+        info = path.stat()
         if not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
             return GateResult(gate.type, False, f"{gate.path} is not a {kind}")
         walk = walk_directory(path) if directory else None

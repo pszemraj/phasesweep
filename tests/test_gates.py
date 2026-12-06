@@ -64,6 +64,25 @@ def test_reread_presence_and_size_gates_follow_unchanged_external_links(tmp_path
         assert not result.passed and "another attempt reused" in result.detail
 
 
+def test_directory_size_gate_follows_a_link_at_its_root(tmp_path: Path) -> None:
+    """A directory gate whose own path is a link measures the directory it names, without following links inside it."""
+    checkpoint = tmp_path / "checkpoint-500"
+    checkpoint.mkdir()
+    (checkpoint / "model.bin").write_bytes(b"abcd")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "big.bin").write_bytes(b"x" * 100)
+    (checkpoint / "linked-dir").symlink_to(elsewhere, target_is_directory=True)
+    (tmp_path / "latest").symlink_to(checkpoint, target_is_directory=True)
+    gate = ArtifactSizeGate(
+        type="artifact_size", source="directory", path="latest", min_bytes=4, max_bytes=4
+    )
+
+    (result,) = evaluate_gates(make_trial_context(tmp_path), [gate])
+
+    assert result.passed, result.detail
+
+
 def test_artifact_size_gate_supports_file_directory_and_json_estimate(tmp_path: Path) -> None:
     """Artifact byte gates cover materialized artifacts and trainer-reported estimates."""
     (tmp_path / "model.bin").write_bytes(b"abcd")
