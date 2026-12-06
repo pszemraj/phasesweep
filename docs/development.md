@@ -72,7 +72,7 @@ The audit scans every source docstring (including attribute documentation) and c
 Complete non-live qualification runs the parallel lane, including integration tests, followed by the serial self-signalling lane. Use a bounded worker count, for example:
 
 ```bash
-pytest -n 2 --dist worksteal -m "not live and not signals_own_pid" \
+pytest -n 2 --dist worksteal -m "not live and not reference_trainers and not signals_own_pid" \
   --durations=25 --durations-min=1
 ```
 
@@ -89,7 +89,7 @@ Both lanes run on Linux and macOS. Tests that require real Linux procfs or PID n
 If tests fail under contention, wait for an idle machine and rerun only the failing node IDs serially. Do not rerun the whole suite. Add the duration-report options shown above to either lane to inspect its runtime.
 
 > [!NOTE]
-> A `-m` on the command line *replaces* the `-m 'not live'` in `addopts` rather than adding to it, which is why every marker command on this page that leaves live tests out spells out `not live`.
+> A `-m` on the command line *replaces* the `-m 'not live and not reference_trainers'` in `addopts` rather than adding to it, which is why every marker command on this page that leaves those tests out spells them out.
 
 `@pytest.mark.live` tests use real host hardware or a live external service, so every run leaves them out unless `-m live` selects them. The W&B round trip in `tests/test_wandb_live.py` runs a two-phase W&B-only sweep with a pure-Python trainer. It checks the per-attempt W&B run IDs and captured objectives, publication, inherited parameters, and a replay that reads no W&B state. Its resume test kills a trial's runner after the first attempt's rows reach W&B and checks that each attempt logs its own run, named by its attempt ID, and that the rerun's `eval/loss.min` objective with `merge_attempts: true` is scored from the retained history of both runs. A failure prints the runs' URLs, states, summaries and histories. W&B can serve a finished run's summary minutes late, so each read may wait up to its 600-second budget and a test can take tens of minutes. It needs the W&B SDK installed and credentials that may write to the project you name, and skips when `PHASESWEEP_WANDB_ENTITY` or `PHASESWEEP_WANDB_PROJECT` is unset; `PHASESWEEP_WANDB_BASE_URL` selects another W&B server:
 
@@ -97,6 +97,8 @@ If tests fail under contention, wait for an idle machine and rerun only the fail
 PHASESWEEP_WANDB_ENTITY=YOUR_ENTITY PHASESWEEP_WANDB_PROJECT=YOUR_PROJECT \
   pytest -m live tests/test_wandb_live.py
 ```
+
+`@pytest.mark.reference_trainers` tests run the [reference trainers](#reference-trainers) under a real `phasesweep run` and need the `dev-trainers` extra; every run leaves them out unless `-m reference_trainers` selects them, and each trainer's tests skip when its libraries are missing.
 
 A test is `@pytest.mark.integration` when it manages real processes, waits on wall-clock time, drives a multi-step durable recovery workflow, or is otherwise slow: its call phase takes at least one second. Everything else stays in the fast tier, including engine runs with quick trainers, such as `run_experiment` over an `echo` trainer, which spawn their subprocess inside the package.
 
@@ -235,6 +237,27 @@ The [durability invariants](invariants.md) identify the implementation and prima
 - `tests/test_terminal.py`, `tests/test_terminal_output.py`, `tests/test_trial_table.py` and `tests/test_cli_help.py` cover terminal formatting, `status --trials`, help text, and closed-terminal and closed-pipe behavior.
 - `tests/test_run_report.py` and `tests/test_run_report_summary.py` cover live trial text, closing counts and repeat-group winners, including report ordering and terminal width. `tests/test_run_log.py` covers the saved report and diagnostics.
 - `tests/test_init.py`, `tests/test_fake_train.py` and `tests/test_reporting.py`: template creation and runs, the toy trainer's seed noise, catalog scaffolding, and the objective-envelope writer (`report_objective` and `report-objective`).
+
+## Reference trainers
+
+PhaseSweep sweeps hyperparameters over someone else's training loop, so a finding about what a trainer does (when its learning-rate schedule advances, what counts as a step, what a resumed run restores) is judged against six real training loops rather than argued in the abstract. A finding about trainer behavior counts when one of these trainers hits it; otherwise it is declined by reference to this list.
+
+The trainers differ on four axes: what counts as a step, what owns the learning rate, what happens on skipped or accumulated steps, and what resume must restore.
+
+1. `hf_trainer`: Hugging Face `Trainer` (transformers 5.26.0). The scheduler steps once per optimizer step and not on a skipped step; `global_step` counts optimizer steps.
+2. `trl_grpo`: TRL `GRPOTrainer` (trl 1.19.0). Completions are generated every `steps_per_generation × num_iterations` steps and reused; the buffer is rebuilt on resume.
+3. `accelerate_loop`: a hand-written loop on Accelerate (accelerate 1.16.0). A prepared scheduler steps `num_processes` times per optimizer step unless `split_batches=True`, and not while accumulating or on a skipped step.
+4. `torch_loop`: raw PyTorch in the pattern of nanochat's `base_train.py`, on the host's own PyTorch install, which the extra does not pin. There is no scheduler object: each iteration computes the learning rate and AdamW's beta1 from the step integer and writes them into the optimizer's param groups, over two accumulated micro-batches per update. Resume has only the step integer plus model and optimizer state, and the first update after a restore uses the learning rate and optimizer step count of the same update in an uninterrupted run.
+5. `flax_optax`: plain Flax NNX with Optax (flax 0.12.12, optax 0.2.9, jax 0.12.0.1). The schedule is a function of a counter in the optimizer state; `optax.MultiSteps` tracks `mini_step` and `gradient_step` separately.
+6. torchtitan (torchtitan 0.4.0), the secondary trainer. Its `datasets` pin cannot be met beside the trl and transformers pins, so it installs from the `dev-trainers-titan` extra into an environment of its own, and the repository has no trainer for it yet.
+
+Each trainer is `examples/reference_trainers/<name>/train.py` with its `experiment.yaml`: a tiny random-init model on synthetic data, CPU only, a few dozen optimizer updates, integrated the one supported way (overrides on the command line, the trial directory from the environment, the objective through `report_objective`). Each appends one row per optimizer update to `trace.jsonl` in its trial directory, with the update count, the library's own step counter, the learning rate the update used and the attempt that wrote it. `tests/test_reference_trainers.py` runs every trainer directory through `phasesweep run` twice: a clean sweep that publishes a winner, and a sweep stopped with SIGINT once the trial passed a checkpoint and then run again, whose rerun must continue in the same trial directory and whose first update after the restore must match the clean run's step and learning rate. Install the libraries with `pip install -e ".[dev-trainers]"` and run the suite with `pytest -m reference_trainers`.
+
+The pins in `dev-trainers` and `dev-trainers-titan` are exact and frozen. A pin moves only as its own change, on a branch that re-runs the trainers and re-checks the behaviors recorded above.
+
+Other training stacks join the list only once they have actually been run under PhaseSweep: modded-nanogpt, Levanter in the Marin monorepo, Lightning, verl, and Megatron or NeMo. Some are covered by an entry already: Axolotl, Unsloth and LLaMA-Factory by the Hugging Face and TRL entries, and MaxText by the Optax entry. torchtune and torchforge are inactive.
+
+The suite does not cover tracker service behavior: W&B and MLflow have their own tests ([Test tiers](#test-tiers)).
 
 ## Tracked TODOs
 
