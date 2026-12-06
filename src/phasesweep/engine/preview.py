@@ -153,7 +153,9 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
     """
     try:
         studies = read_every_phase_study(
-            validate_ledger(experiment), [phase.name for phase in experiment.phases]
+            validate_ledger(experiment),
+            [phase.name for phase in experiment.phases],
+            historical=True,
         )
     except StudyStorageUnavailableError as exc:
         warn_dry_run(
@@ -188,6 +190,9 @@ def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedSt
         if projected.studies:
             recorded[phase.name] = projected.studies
             running.update(projected.running)
+    # A renamed or removed phase's studies only lend finished and interrupted attempts as recorded.
+    configured = {phase.name for phase in experiment.phases}
+    recorded.update((name, found) for name, found in studies.items() if name not in configured)
     return RecordedStudies(recorded, running, {})
 
 
@@ -263,7 +268,9 @@ def validate_trial_targets(experiment: Experiment) -> None:
     ]
     if not phases:
         return
-    every = read_every_phase_study(validate_ledger(experiment), [phase.name for phase in phases])
+    every = read_every_phase_study(
+        validate_ledger(experiment), [phase.name for phase in phases], historical=True
+    )
     for phase in phases:
         if phase.inherits and every[phase.name]:
             continue
@@ -272,7 +279,17 @@ def validate_trial_targets(experiment: Experiment) -> None:
         )
         name = phase_study_name(experiment, phase, {})
         study = study_named(projected.studies, name)
-        plan = plan_adoption(experiment, phase, {}, study, projected.studies, study_name=name)
+        # Any phase of the ledger can lend the study an attempt.
+        lenders = [
+            *projected.studies,
+            *(
+                other
+                for owner, studies in every.items()
+                if owner != phase.name
+                for other in studies
+            ),
+        ]
+        plan = plan_adoption(experiment, phase, {}, study, lenders, study_name=name)
         judged = study if plan is None else plan.failed
         trials = [] if judged is None else judged.get_trials(deepcopy=False)
         refusal = trial_target_refusal(

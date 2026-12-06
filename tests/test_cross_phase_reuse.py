@@ -14,6 +14,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, Repeats, Sampler
 from phasesweep.engine import prune as prune_ops
 from phasesweep.engine import reread as reread_ops
+from phasesweep.engine.errors import PhaseTimeoutError
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_trial_tables, read_winners
@@ -26,6 +27,9 @@ from tests.ledger_fixtures import published_generation_id
 def _trainer(tmp_path: Path) -> tuple[Path, Path]:
     """Write a trainer that logs ``x,y``, fails for ``y == 7``, leaves ``x<x>`` and reports ``x + y``.
 
+    For ``y == 9`` it sleeps 30 seconds, and for ``y == 5`` it writes a checkpoint and sleeps unless
+    one is there, when it leaves ``resumed`` and finishes.
+
     :param Path tmp_path: Directory holding the trainer and its call log.
     :return tuple[Path, Path]: The trainer and its call log.
     """
@@ -33,7 +37,7 @@ def _trainer(tmp_path: Path) -> tuple[Path, Path]:
     trainer = write_trainer(
         tmp_path / "trainer.py",
         f"""
-        import argparse, sys
+        import argparse, sys, time
         from pathlib import Path
         ap = argparse.ArgumentParser()
         ap.add_argument("--out")
@@ -44,6 +48,14 @@ def _trainer(tmp_path: Path) -> tuple[Path, Path]:
             log.write(f"{{args.x}},{{args.y}}\\n")
         if args.y == 7:
             sys.exit(1)
+        if args.y == 9:
+            time.sleep(30)
+        checkpoint = Path(args.out).parent / "ckpt"
+        if args.y == 5 and checkpoint.exists():
+            checkpoint.with_name("resumed").write_text("")
+        elif args.y == 5:
+            checkpoint.write_text("")
+            time.sleep(30)
         Path(args.out).parent.joinpath(f"x{{args.x}}").write_text("")
         print(f"x={{args.x + args.y}}")
         """,
@@ -172,14 +184,67 @@ def test_an_unrelated_phase_takes_only_attempts_whose_trainer_inputs_match(
 
 
 @pytest.mark.integration
-def test_a_failed_attempt_of_another_phase_is_trained_again(tmp_path: Path) -> None:
-    """``a``'s trainer failed for ``y=7``; ``b`` takes ``a``'s measured ``y=0`` and trains ``y=7`` itself."""
+def test_a_failed_attempt_of_another_phase_is_taken_as_its_failure(tmp_path: Path) -> None:
+    """``a``'s trainer failed for ``y=7``; ``b`` takes that failure as it was, beside ``a``'s measured ``y=0``, and trains nothing."""
     trainer, calls = _trainer(tmp_path)
-    run_experiment(
-        _experiment(tmp_path, trainer, [_grid("a", "y", [0, 7]), _grid("b", "y", [0, 7])])
-    )
+    plan = _experiment(tmp_path, trainer, [_grid("a", "y", [0, 7]), _grid("b", "y", [0, 7])])
+    run_experiment(plan)
 
-    assert sorted(_calls(calls)) == ["0,0", "0,7", "0,7"]
+    assert sorted(_calls(calls)) == ["0,0", "0,7"]
+    assert {row.params["y"]: row.state.name for row in _rows(plan, "b")} == {
+        0: "COMPLETE",
+        7: "FAIL",
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("limit", "trained"), [(1.0, 0), (2.0, 1)], ids=["same", "larger"])
+def test_a_timed_out_attempt_is_taken_only_under_a_limit_no_larger(
+    tmp_path: Path, limit: float, trained: int
+) -> None:
+    """``a``'s trainer timed out at 1 second for ``y=9``: ``b`` takes that timeout under the same limit and trains it again under a larger one."""
+    trainer, calls = _trainer(tmp_path)
+    a = _grid("a", "y", [0, 9], timeout_seconds_per_trial=1.0)
+    b = _grid("b", "y", [0, 9], timeout_seconds_per_trial=limit)
+    run_experiment(_experiment(tmp_path, trainer, [a, b]))
+
+    assert len(_calls(calls)) == 2 + trained
+
+
+@pytest.mark.integration
+def test_a_renamed_grid_trains_nothing(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Phase ``a`` renamed ``b``: the dry run and the run take both measured cells from ``a``'s study and launch nothing."""
+    trainer, calls = _trainer(tmp_path)
+    run_experiment(_experiment(tmp_path, trainer, [_grid("a", "x", [3, 4])]))
+    renamed = _experiment(tmp_path, trainer, [_grid("b", "x", [3, 4])])
+    caplog.set_level(logging.INFO)
+
+    run_experiment(renamed, dry_run=True)
+    winners = run_experiment(renamed)
+
+    assert "DRY RUN total: would launch 0 trials" in caplog.text
+    assert len(_calls(calls)) == 2 and winners["b"].params == {"x": 3}
+
+
+@pytest.mark.integration
+def test_a_removed_phases_interrupted_attempt_is_continued_in_its_directory(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``a`` was interrupted at its phase deadline in ``y=5``; ``a`` removed, phase ``b`` over ``y`` 0 and 5 takes that attempt, and its rerun continues ``a``'s directory from its checkpoint beside ``b``'s one new cell."""
+    trainer, calls = _trainer(tmp_path)
+    original = _experiment(tmp_path, trainer, [_grid("a", "y", [5], timeout_seconds_per_phase=2.0)])
+    with pytest.raises(PhaseTimeoutError):
+        run_experiment(original)
+    (interrupted,) = _rows(original, "a")
+    renamed = _experiment(tmp_path, trainer, [_grid("b", "y", [0, 5])])
+    caplog.set_level(logging.INFO)
+
+    run_experiment(renamed, dry_run=True)
+    run_experiment(renamed)
+
+    assert "DRY RUN phase=b would keep 1 interrupted trial as recorded" in caplog.text
+    assert sorted(_calls(calls)) == ["0,0", "0,5", "0,5"]
+    assert Path(interrupted.user_attrs[TRIAL_DIR_ATTR]).joinpath("resumed").exists()
 
 
 def _stop_after_taking(phase_name: str) -> Callable[..., None]:

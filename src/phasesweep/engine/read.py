@@ -57,6 +57,7 @@ from phasesweep.engine.paths import (
     _generation_summary_path,
     _generation_winner_path,
 )
+from phasesweep.engine.pending import PendingRereadNotice
 from phasesweep.engine.preview import replay_study_names
 from phasesweep.engine.provenance import (
     RevisionRead,
@@ -85,7 +86,6 @@ from phasesweep.engine.repeats import (
     study_repeat_axis,
     tie_group_comparisons,
 )
-from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.selection import (
     _cost_advisory,
     _edge_advisory,

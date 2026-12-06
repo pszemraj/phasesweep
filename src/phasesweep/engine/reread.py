@@ -31,11 +31,9 @@ from phasesweep.engine.attempts import (
 )
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
-    TrialEvidenceMissingError,
     WinnerIntegrityError,
     phase_timeout,
 )
-from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import (
     READING_KEY,
     _changed_payload_keys,
@@ -51,7 +49,6 @@ from phasesweep.engine.fingerprints import (
     extracted_reading,
     format_changed_keys,
     launch_identity,
-    phase_study_name,
     reading_settings,
 )
 from phasesweep.engine.optuna import (
@@ -65,7 +62,6 @@ from phasesweep.engine.optuna import (
     _suggest_all,
     _trial_run_state,
     _trial_target,
-    study_named,
     tpe_feasibility,
 )
 from phasesweep.engine.paths import _experiment_dir
@@ -74,6 +70,7 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     FAILURE_REASON_ATTR,
     FINISHED_TRIAL_STATES,
+    GENERATION_ID_ATTR,
     OVERRIDES_ATTR,
     PHASE_DECISION_ATTR,
     RERUN_OF_ATTR,
@@ -115,6 +112,7 @@ from phasesweep.errors import ProcessCleanupUncertainError
 from phasesweep.evidence.baseline import read_evidence_baseline
 from phasesweep.runtime.commands import compose_trainer_input, flatten_trainer_config
 from phasesweep.runtime.json import JsonObject, JsonValue, canonical_json_sha256, json_object
+from phasesweep.runtime.process import TIMEOUT_REASON_PREFIX
 from phasesweep.runtime.terminal import REPORT_LOGGER, plural
 
 log = logging.getLogger(__name__)
@@ -416,6 +414,43 @@ def _taken_params(
     return dict(params) if own is not None and _same_value(own, received) else None
 
 
+def _shares_trial_timeout(
+    experiment: Experiment,
+    phase: Phase,
+    owner: ProducingAttempt,
+    limits: dict[str, float | None],
+) -> bool:
+    """Say whether an attempt's ending would be the same under this phase's per-trial timeout.
+
+    A trainer stopped at its timeout would run on under a larger one, so a timed-out attempt is
+    the same run only when this phase's limit is not larger. The limit it ran under is its
+    launching generation's, since the timeout is a run control no identity records. No other
+    recorded failure depends on a phase-level supervision setting: the device policy is part of
+    the launch identity, and a phase or run deadline interrupts rather than fails.
+
+    :param Experiment experiment: Current config, locating the generation snapshots.
+    :param Phase phase: The taking phase.
+    :param ProducingAttempt owner: The attempt's producing row.
+    :param dict[str, float | None] limits: Limits already read, by generation, filled as read.
+    :return bool: Whether the attempt can stand for a trial of this phase.
+    """
+    reason = owner.trial.user_attrs.get(FAILURE_REASON_ATTR)
+    if not isinstance(reason, str) or not reason.startswith(TIMEOUT_REASON_PREFIX):
+        return True
+    generation = owner.trial.user_attrs.get(GENERATION_ID_ATTR)
+    producer = _study_phase(owner.study.study_name)
+    if phase.timeout_seconds_per_trial is None or not isinstance(generation, str) or not producer:
+        return False
+    if generation not in limits:
+        try:
+            launched = _load_generation_experiment(_experiment_dir(experiment), generation)
+            limits[generation] = launched.phase(producer[1]).timeout_seconds_per_trial
+        except (WinnerIntegrityError, StopIteration):
+            limits[generation] = None
+    limit = limits[generation]
+    return limit is not None and phase.timeout_seconds_per_trial <= limit
+
+
 def kept_attempts(
     experiment: Experiment, phase: Phase, study: optuna.Study, others: Sequence[optuna.Study]
 ) -> tuple[list[_Candidate], dict[str, str]]:
@@ -423,10 +458,12 @@ def kept_attempts(
 
     A study of this phase's search (:func:`_compatible_studies`) lends any terminal or interrupted
     attempt the domain can draw. Any other study of the experiment with the same launch identity
-    (:func:`launch_identity`) lends each finished, measured attempt whose trainer received
-    exactly what a slot of this study would send; a failure or an interruption there is no
-    usable work. An attempt comes from the study that launched it, else from the oldest
-    lending study holding a copy, so deleting a study never retrains its work.
+    (:func:`launch_identity`) lends each such attempt whose trainer received exactly what a slot
+    of this study would send. Either way a failure is taken as the failure it was and an
+    interruption as an interruption, whose rerun continues its directory, except a timeout this
+    phase's larger per-trial limit would not have stopped (:func:`_shares_trial_timeout`). An
+    attempt comes from the study that launched it, else from the oldest lending study holding a
+    copy, so deleting a study never retrains its work.
 
     :param Experiment experiment: Current config.
     :param Phase phase: The phase.
@@ -470,6 +507,7 @@ def kept_attempts(
                 if isinstance(attempt_id, str) and outcome and outcome.outcome in _REREAD_OUTCOMES:
                     recorded[attempt_id] = other, trial
     positions: dict[str, dict[int, int]] = {}
+    limits: dict[str, float | None] = {}
     pool = []
     owners = producing_attempts((study, *lenders))
     for other in (*lenders, study):
@@ -509,10 +547,7 @@ def kept_attempts(
                 positions[name] = _draw_positions(owner.rows.values())
             position = positions[name][owner.trial.number]
         else:
-            measured = (
-                outcome.outcome != "interrupted" and _trainer_seconds(owner.trial) is not None
-            )
-            received = _recorded_received(experiment, owner.trial) if measured else None
+            received = _recorded_received(experiment, owner.trial)
             params = (
                 None
                 if received is None
@@ -520,6 +555,8 @@ def kept_attempts(
             )
             if params is None:
                 continue
+        if not _shares_trial_timeout(experiment, phase, owner, limits):
+            continue
         kept = recorded.get(attempt_id)
         if kept is not None and kept[1].state != _COMPLETE and kept[0].study_name != name:
             # A failure another study's re-read recorded is no measurement: the evidence is
@@ -1838,128 +1875,3 @@ def plan_adoption(
         launches=(low, high),
         partial=partial,
     )
-
-
-@dataclass(frozen=True)
-class PendingNotice:
-    """A status notice that a run settles: its diagnosis, its ``fix:`` step, and what it waits on."""
-
-    message: str
-    remediation: str
-    #: Parents whose next winner the phase waits for.
-    parents: tuple[str, ...]
-
-    def __str__(self) -> str:
-        """Return the diagnosis, as a refusal's text reads.
-
-        :return str: :attr:`message`.
-        """
-        return self.message
-
-
-@dataclass(frozen=True)
-class PendingRereadNotice(PendingNotice):
-    """A phase not started under the current reading settings, which a run re-reads, not retrains."""
-
-    #: The value-free sentence the status payload carries (:func:`_pending_notice`).
-    statement: str
-    #: Finished trials the next run re-reads or keeps as recorded, retraining none.
-    finished_trials: int
-
-
-def _pending_notice(
-    rereads: int,
-    changes: Sequence[tuple[str, object, object]],
-    phase: str,
-    unsettled: Sequence[str],
-) -> PendingRereadNotice:
-    """Build both texts of a :class:`PendingRereadNotice` from one description of the re-read.
-
-    :param int rereads: Finished trials the next run re-reads or keeps as recorded.
-    :param Sequence[tuple[str, object, object]] changes: Each changed reading setting, with its
-        recorded and current value.
-    :param str phase: The phase's name.
-    :param Sequence[str] unsettled: Parents whose winner the next run selects again first.
-    :return PendingRereadNotice: The notice, with its :attr:`PendingRereadNotice.statement`.
-    """
-    opening = f"Phase {phase!r} has not started under the current reading settings"
-    trials = plural(rereads, "finished trial")
-    settings = ", ".join(path for path, _old, _new in changes) or "reading settings"
-    if unsettled:
-        names = " and ".join(repr(name) for name in unsettled)
-        keeps = "keeps its winner" if len(unsettled) == 1 else "keep their winners"
-        remediation = (
-            f"Run the same configuration. If {names} {keeps}, this phase reuses {trials} "
-            "without retraining them. Different inherited values select a different study."
-        )
-        statement = (
-            f"{opening} ({settings} changed); the next run reuses {trials} "
-            f"if {names} {keeps}. Different inherited values select a different study."
-        )
-    else:
-        remediation = (
-            f"Run the same configuration to reuse {trials} without retraining those trials."
-        )
-        statement = (
-            f"{opening} ({settings} changed); the next run reuses {trials} without retraining them."
-        )
-    return PendingRereadNotice(
-        message=f"{opening} ({format_changed_keys(changes) or 'reading settings'}).",
-        remediation=remediation,
-        statement=statement,
-        finished_trials=rereads,
-        parents=tuple(unsettled),
-    )
-
-
-def pending_reread(
-    experiment: Experiment,
-    phase: Phase,
-    study_name: str,
-    studies: Sequence[optuna.Study],
-    *,
-    unsettled: Sequence[str] = (),
-) -> PendingRereadNotice | TrialEvidenceMissingError | None:
-    """Say that a phase's addressed study holds no rows yet and would re-read kept attempts.
-
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
-    :param str study_name: The study it addresses (:func:`phase_study_name`).
-    :param Sequence[optuna.Study] studies: Every study of the phase, oldest first.
-    :param Sequence[str] unsettled: Parents whose winner the next run selects again first,
-        defaults to none.
-    :raises StudyFingerprintMismatchError: A study with these inherited values has another
-        training identity (:func:`adoption_identity`).
-    :return PendingRereadNotice | TrialEvidenceMissingError | None: The notice, the run's refusal
-        when the recorded winner's evidence is gone or changed, or ``None`` when nothing re-reads.
-    """
-    addressed = study_named(studies, study_name)
-    if addressed is not None and addressed.get_trials(deepcopy=False):
-        return None
-    for study in reversed(studies):
-        record = _recorded_identity(study)
-        if study is addressed or record is None:
-            continue
-        inherited = _recorded_inheritance(record)
-        if phase_study_name(experiment, phase, inherited) != study_name:
-            continue
-        plan = plan_adoption(
-            experiment, phase, inherited, addressed, studies, study_name=study_name
-        )
-        if plan is None or not plan.adoption.total:
-            return None
-        if not plan.adoption.rereads and not unsettled:
-            # Every score is recorded, so the run selects from the carried rows and refuses as
-            # ``run --dry-run`` does when the winner's evidence is gone or changed.
-            try:
-                _selection_evidence(experiment, phase, plan.failed)
-            except TrialEvidenceMissingError as exc:
-                return exc
-        recorded = record["payload"].get(READING_KEY)
-        changes = _changed_payload_keys(
-            recorded if isinstance(recorded, dict) else {}, reading_settings(experiment, phase)
-        )
-        return _pending_notice(
-            plan.adoption.rereads + plan.adoption.carried, tuple(changes), phase.name, unsettled
-        )
-    return None

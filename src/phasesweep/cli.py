@@ -50,6 +50,7 @@ from phasesweep.engine.paths import (
     _experiment_dir,
     _run_log_path,
 )
+from phasesweep.engine.pending import PendingRereadNotice
 from phasesweep.engine.preview import validate_trial_targets
 from phasesweep.engine.provenance import CodeRevision
 from phasesweep.engine.publication import (
@@ -61,7 +62,6 @@ from phasesweep.engine.read import (
     read_winners,
     require_study,
 )
-from phasesweep.engine.reread import PendingRereadNotice
 from phasesweep.engine.run import TerminalReport, run_experiment
 from phasesweep.engine.status_refusals import (
     PendingParentNotice,

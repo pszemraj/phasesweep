@@ -19,9 +19,9 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.evidence import _selection_evidence
 from phasesweep.engine.fingerprints import _verify_recorded_identity
-from phasesweep.engine.ledger import configured_studies, phase_studies_for
+from phasesweep.engine.ledger import experiment_studies, phase_studies_for
 from phasesweep.engine.optuna import _study_phase, _trial_target, study_named
-from phasesweep.engine.reread import PendingNotice, PendingRereadNotice, pending_reread
+from phasesweep.engine.pending import PendingNotice, PendingRereadNotice, pending_reread
 from phasesweep.engine.selection import _no_feasible_remedy, _phase_refusal, rank_study
 from phasesweep.engine.state import _finished_trials
 from phasesweep.engine.study_policy import (
@@ -88,7 +88,7 @@ def _study_diagnostics(
             *recovery.studies,
             *(
                 other
-                for other in configured_studies(experiment, recorded)
+                for other in experiment_studies(experiment, recorded)
                 if _study_phase(other.study_name) != namespace
             ),
         ]

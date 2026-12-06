@@ -809,7 +809,7 @@ def _selection_evidence(
     :raises PhaseSweepError: A trial directory's path could not be inspected.
     :return tuple[int, ...]: The candidates whose directory is gone, ascending.
     """
-    from phasesweep.engine.ledger import configured_studies
+    from phasesweep.engine.ledger import experiment_studies
 
     verification = _EvidenceVerification(experiment, phase)
     trials = {trial.number: trial for trial in study.get_trials(deepcopy=False)}
@@ -838,7 +838,7 @@ def _selection_evidence(
         expected_name = _expected_trial_dir_name(trials, trial)
         if expected_name != recorded:
             if attempts is None:
-                attempts = producing_attempts(configured_studies(experiment, study))
+                attempts = producing_attempts(experiment_studies(experiment, study))
             expected_name = _expected_trial_dir_name(trials, trial, attempts=attempts)
         if expected_name != recorded:
             raise TrialEvidenceMissingError(

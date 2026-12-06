@@ -160,7 +160,7 @@ def test_a_parent_change_to_a_key_the_child_replaces_keeps_the_child_study() -> 
 def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_one_reuses_the_old(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A grown parent with a new winner runs the child again in a second study without refusing, keeps the first study's trials, and a renamed parent whose winner is the first one again launches nothing for the child."""
+    """A grown parent with a new winner runs the child again in a second study without refusing, keeps the first study's trials, and a renamed parent takes the original parent's measured cells, so with the first winner again nothing launches."""
     trainer, calls = _trainer(tmp_path)
     run_experiment(_plan(tmp_path, trainer, [3, 5]))
     ((first_name, first),) = _child_studies(_plan(tmp_path, trainer, [3, 5])).items()
@@ -187,7 +187,7 @@ def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_on
     reverted = _plan(tmp_path, trainer, [3, 5], parent="narrow")
     before = len(_calls(calls))
     assert run_experiment(reverted)["child"].effective_overrides["x"] == 3
-    assert sorted(_calls(calls)[before:]) == ["3,0", "5,0"]
+    assert _calls(calls)[before:] == []
     assert sorted(len(trials) for trials in _child_studies(reverted).values()) == [2, 2]
 
 

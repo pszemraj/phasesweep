@@ -49,7 +49,7 @@ from phasesweep.engine.fingerprints import (
     phase_study_name,
 )
 from phasesweep.engine.generation import InvocationGeneration
-from phasesweep.engine.ledger import ClaimedLedger, configured_studies, open_phase_study
+from phasesweep.engine.ledger import ClaimedLedger, experiment_studies, open_phase_study
 from phasesweep.engine.optuna import (
     _measured_trial_count,
     _suggest_all,
@@ -1091,9 +1091,9 @@ def _run_phase(
             _stamp_identity(study, chosen)
     _load_phase_policy_state(study, experiment)
     phase_fingerprint = _verify_fingerprint(study, experiment, phase, inherited_winners)
-    # Kept attempts and the directories they trained in can come from any configured phase.
+    # Kept attempts and the directories they trained in can come from any phase of the ledger.
     lenders = [
-        other for other in configured_studies(experiment, study) if other.study_name != study_name
+        other for other in experiment_studies(experiment, study) if other.study_name != study_name
     ]
     adopted = adopt_kept_attempts(
         experiment,
