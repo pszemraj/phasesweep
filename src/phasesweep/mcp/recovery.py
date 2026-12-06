@@ -255,19 +255,6 @@ def recover_run(
             delivering = config.mlflow is not None and evidence.ledger is not None
             complete_snapshot = terminal_status.get("result_snapshot_state") == "complete"
             keep_reservation = delivering or (needs.snapshot_finalize_needed and complete_snapshot)
-            if needs.snapshot_finalize_needed and not complete_snapshot:
-                # Reserve unfinished snapshots before cleanup can release the run.
-                # A complete snapshot must stay readable if cleanup persistence fails.
-                terminal_status.pop("result_snapshot_error", None)
-                terminal_status["result_snapshot_state"] = "pending"
-                try:
-                    write_status_file(store.status_path(run_id), terminal_status)
-                except (PhaseSweepError, OSError) as exc:
-                    raise RunRecoveryError.rewrap(
-                        exc,
-                        f"failed to finalize terminal result snapshot for {run_id}: "
-                        f"{type(exc).__name__}",
-                    ) from None
             if keep_reservation:
                 # Keep the recovery reservation while the prior frozen result stays readable,
                 # and while tracking workers may start: once the cleanup record below is written,
@@ -988,11 +975,9 @@ def _finalize_stored_terminal_result_snapshot(
             f"run {run_id} has no immutable snapshot to finalize; refusing to read current "
             "shared state as historical evidence"
         )
-    prior_state = terminal_status.get("result_snapshot_state")
-    raw_snapshot = snapshot.model_dump(mode="json")
     try:
         terminal_status["result_snapshot"] = finalize_result_snapshot(
-            raw_snapshot,
+            snapshot.model_dump(mode="json"),
             confirmed_attempt_ids=evidence.reaped_attempt_ids,
             confirmed_attempt_locations=evidence.reaped_attempt_locations,
             confirmed_attempt_states=evidence.reaped_attempt_states,
@@ -1000,18 +985,8 @@ def _finalize_stored_terminal_result_snapshot(
         )
         terminal_status["result_snapshot_state"] = "complete"
         write_status_file(store.status_path(run_id), terminal_status)
-    except Exception as exc:
-        # Whatever failed, the prior frozen view is put back before it propagates.
-        terminal_status["result_snapshot"] = raw_snapshot
-        terminal_status["result_snapshot_state"] = prior_state
-        if prior_state != "complete":
-            terminal_status["result_snapshot_error"] = type(exc).__name__
-            with contextlib.suppress(Exception):
-                write_status_file(store.status_path(run_id), terminal_status)
-        # Only a refusal or the status write's filesystem failure is the
-        # operator's to repair; anything else is a defect and keeps its traceback.
-        if not isinstance(exc, (PhaseSweepError, OSError)):
-            raise
+    except (PhaseSweepError, OSError) as exc:
+        # A failure leaves the recorded status as it was, so recover-run can be repeated.
         raise RunRecoveryError.rewrap(
             exc, f"failed to finalize terminal result snapshot for {run_id}: {type(exc).__name__}"
         ) from None

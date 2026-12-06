@@ -152,16 +152,10 @@ class _RunnerPublicationHook(PublicationHook):
         """Record the committed publication in memory, then persist it.
 
         :param str generation_id: Generation whose pointer commit completed.
-        :raises RuntimeError: If no matching prepared snapshot exists.
         :raises OSError: If the committed receipt cannot be persisted.
         """
-        if (
-            self._status.get("result_publication_state") != "prepared"
-            or self.snapshot is None
-            or self._status.get("result_publication_generation_id") != generation_id
-            or self.summary is None
-        ):
-            raise RuntimeError("publication commit has no matching prepared run snapshot")
+        # The engine commits only the generation it prepared through this hook.
+        assert self.snapshot is not None and self.summary is not None
         committed = mark_result_snapshot_published(
             self.snapshot,
             generation_id=generation_id,
@@ -213,30 +207,17 @@ def _write_status(
                 "outcome is unaffected but this run has no terminal MCP evidence"
             )
             return False
-        except Exception as exc:  # terminal evidence must not mask the run's exit
-            log.exception("failed to write status.json with the captured result snapshot")
-            terminal.pop("result_snapshot", None)
-            terminal["result_snapshot_state"] = "failed"
-            terminal["result_snapshot_error"] = result_snapshot_error or type(exc).__name__
-            try:
-                _write_status_file_with_retry(status_path, terminal)
-            except Exception:  # no further persistence fallback is available
-                log.exception("failed to write status.json without the result snapshot")
-                return False
-            return True
 
-        try:
-            if result_snapshot is None:
-                raise RuntimeError(result_snapshot_error or "terminal snapshot was not captured")
-            terminal["result_snapshot"] = finalize_result_snapshot(result_snapshot)
-        except Exception as exc:  # minimal terminal evidence is already durable
-            terminal.pop("result_snapshot", None)
+        if result_snapshot is None:
+            log.error(
+                "failed to finalize terminal result snapshot: %s",
+                result_snapshot_error or "terminal snapshot was not captured",
+            )
             terminal["result_snapshot_state"] = "failed"
-            terminal["result_snapshot_error"] = result_snapshot_error or type(exc).__name__
-            log.exception("failed to finalize terminal result snapshot")
+            terminal["result_snapshot_error"] = result_snapshot_error or "RuntimeError"
         else:
+            terminal["result_snapshot"] = finalize_result_snapshot(result_snapshot)
             terminal["result_snapshot_state"] = "complete"
-
         try:
             _write_status_file_with_retry(status_path, terminal)
         except OSError:
@@ -244,16 +225,6 @@ def _write_status(
                 "failed to persist the finalized result snapshot state after every retry; "
                 f"to recover it, {recover_run_step(str(payload['run_id']))}"
             )
-            return True
-        except Exception as exc:  # preserve a serializable failed state
-            log.exception("failed to finalize result snapshot state in status.json")
-            terminal.pop("result_snapshot", None)
-            terminal["result_snapshot_state"] = "failed"
-            terminal["result_snapshot_error"] = type(exc).__name__
-            try:
-                _write_status_file_with_retry(status_path, terminal)
-            except Exception:  # no further persistence fallback is available
-                log.exception("failed to persist result snapshot finalization failure")
         return True
 
 

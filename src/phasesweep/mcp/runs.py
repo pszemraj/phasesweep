@@ -1258,11 +1258,11 @@ class RunStore:
 def _valid_terminal_status(
     payload: dict[str, object], handle: RunHandle
 ) -> TypeGuard[TerminalStatus]:
-    """Validate current terminal fields and their publication/finalization relationships.
+    """Validate the terminal fields of a status that names this run.
 
     :param dict[str, object] payload: Decoded terminal JSON, including unrelated extra fields.
     :param RunHandle handle: Run identity that the terminal record must name.
-    :return bool: Whether current terminal fields and cross-field relationships are valid.
+    :return bool: Whether the record names the run and its terminal fields have their types.
     """
     if payload.get("run_id") != handle.run_id:
         return False
@@ -1270,22 +1270,6 @@ def _valid_terminal_status(
         _TERMINAL_STATUS_ADAPTER.validate_python(payload, strict=True)
     except ValidationError:
         return False
-    result_snapshot_state = payload.get("result_snapshot_state")
-    if result_snapshot_state == "complete" and not isinstance(payload.get("result_snapshot"), dict):
-        return False
-    result_publication_state = payload.get("result_publication_state")
-    result_publication_generation_id = payload.get("result_publication_generation_id")
-    if (result_publication_state is None) != (result_publication_generation_id is None):
-        return False
-    if result_publication_state is not None:
-        if (
-            not isinstance(result_publication_generation_id, str)
-            or not SAFE_NAME_PATTERN.fullmatch(result_publication_generation_id)
-            or not isinstance(payload.get("result_snapshot"), dict)
-        ):
-            return False
-        if result_publication_state == "prepared" and result_snapshot_state != "pending":
-            return False
     return True
 
 
