@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import threading
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, assert_never
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, Literal, assert_never
 import optuna
 from optuna._transform import _SearchSpaceTransform
 from optuna.exceptions import ExperimentalWarning
+from optuna.samplers._base import _CONSTRAINTS_KEY
 from optuna.samplers._lazy_random_state import LazyRandomState
 
 from phasesweep.config.models import Experiment, Phase
@@ -27,7 +29,7 @@ from phasesweep.config.search import (
     SearchParam,
     sampler_search_space,
 )
-from phasesweep.engine.bounds import trial_bound_violations
+from phasesweep.engine.bounds import bound_violations, recorded_constraints, trial_bound_violations
 from phasesweep.engine.grid_order import (
     GridCell,
     _derived_seed,
@@ -39,12 +41,14 @@ from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     GENERATION_ID_ATTR,
     RERUN_OF_ATTR,
+    TRIAL_OUTCOME_ATTR,
     TRIAL_STATE_NAMES,
     InterruptedReruns,
     RecoveredTrialState,
     SearchSpaceEntry,
     TrialStateName,
     _finished_trials,
+    _parsed_trial_outcome,
     _recorded_identity,
     _trial_interrupted,
 )
@@ -118,6 +122,63 @@ def _trial_count_state(trial: optuna.trial.FrozenTrial, experiment: Experiment) 
     if state == "COMPLETE" and trial_bound_violations(trial, experiment):
         return "INFEASIBLE"
     return state
+
+
+def _counted_outcome(
+    outcome: str, metric: float | None, trial: optuna.trial.FrozenTrial, experiment: Experiment
+) -> str:
+    """Return the outcome the failure streak counts for a recorded one.
+
+    :param str outcome: The recorded outcome.
+    :param float | None metric: The metric a ``success`` recorded.
+    :param optuna.trial.FrozenTrial trial: The trial, whose constraint values are read.
+    :param Experiment experiment: Config supplying the current bounds.
+    :return str: ``"failure"`` for a success outside the bounds, otherwise ``outcome``.
+    """
+    if outcome != "success" or metric is None:
+        return outcome
+    violations = bound_violations(metric, recorded_constraints(trial, experiment), experiment)
+    return "failure" if violations else "success"
+
+
+def _feasibility_constraint(
+    experiment: Experiment, trial: optuna.trial.FrozenTrial
+) -> tuple[float]:
+    """Return the one constraint value TPE keeps for a measured trial: 0.0 inside every bound.
+
+    The verdict is the recorded outcome as the failure streak counts it, read from the outcome
+    attr because Optuna calls ``after_trial`` before it sets ``trial.value``. TPE keeps the value
+    as of measurement, so it steers sampling only; selection re-judges bounds on every read.
+
+    :param Experiment experiment: Config whose bounds judge the measurement.
+    :param optuna.trial.FrozenTrial trial: A trial whose outcome is recorded.
+    :return tuple[float]: ``(0.0,)`` for a success inside every bound, otherwise ``(1.0,)``.
+    """
+    outcome = _parsed_trial_outcome(trial.user_attrs.get(TRIAL_OUTCOME_ATTR))
+    counted = (
+        None
+        if outcome is None
+        else _counted_outcome(outcome.outcome, outcome.metric, trial, experiment)
+    )
+    return (0.0 if counted == "success" else 1.0,)
+
+
+def tpe_feasibility(
+    phase: Phase, experiment: Experiment, trial: optuna.trial.FrozenTrial
+) -> dict[str, tuple[float]]:
+    """Return the system attr a TPE phase's sampler stores for a measured trial it is told.
+
+    Rows appended with ``add_trial`` and trials recovery tells through a plain sampler skip that
+    ``after_trial``, so they store it themselves; TPE would otherwise rank them infeasible.
+
+    :param Phase phase: Phase whose sampler decides whether the attr exists.
+    :param Experiment experiment: Config whose bounds judge the measurement.
+    :param optuna.trial.FrozenTrial trial: A measured trial whose outcome is recorded.
+    :return dict[str, tuple[float]]: The attr for a TPE phase, otherwise empty.
+    """
+    if phase.sampler.type != "tpe":
+        return {}
+    return {_CONSTRAINTS_KEY: _feasibility_constraint(experiment, trial)}
 
 
 def _measured_trial_count(trials: Iterable[optuna.trial.FrozenTrial]) -> int:
@@ -432,14 +493,28 @@ class _ThreadRandomState(LazyRandomState, threading.local):
 class _PositionTPESampler(optuna.samplers.TPESampler):
     """Seeded TPE whose every random choice is a function of the trial's draw position."""
 
-    def __init__(self, *, seed: int, n_startup_trials: int, constant_liar: bool) -> None:
+    def __init__(
+        self,
+        *,
+        seed: int,
+        n_startup_trials: int,
+        constant_liar: bool,
+        constraints_func: Callable[[optuna.trial.FrozenTrial], Sequence[float]] | None,
+    ) -> None:
         """Build the stock sampler, then key its two random sources by draw position.
 
         :param int seed: Base seed supplied by the phase's sampler config.
         :param int n_startup_trials: Random trials before TPE fits its model.
         :param bool constant_liar: Whether running trials count as pessimistic observations.
+        :param Callable[[optuna.trial.FrozenTrial], Sequence[float]] | None constraints_func:
+            Feasibility TPE stores after each measured trial, or ``None`` for none.
         """
-        super().__init__(seed=seed, n_startup_trials=n_startup_trials, constant_liar=constant_liar)
+        super().__init__(
+            seed=seed,
+            n_startup_trials=n_startup_trials,
+            constant_liar=constant_liar,
+            constraints_func=constraints_func,
+        )
         self._rng = _ThreadRandomState(seed)
         self._base_seed = seed
         self._random_sampler = _PositionRandomSampler(seed=seed)
@@ -595,6 +670,7 @@ def _build_sampler(
     n_jobs: int = 1,
     *,
     repeats: Repeats | None = None,
+    experiment: Experiment | None = None,
 ) -> optuna.samplers.BaseSampler:
     """Construct the Optuna sampler for a phase from its YAML ``sampler`` block.
 
@@ -603,26 +679,34 @@ def _build_sampler(
     :param int n_jobs: Phase parallelism; enables TPE's ``constant_liar`` heuristic when
         ``n_jobs > 1``.
     :param Repeats | None repeats: The phase's repeats block.
+    :param Experiment | None experiment: Config whose bounds TPE's feasibility judges, so TPE
+        ranks a trial outside them behind every one inside; ``None`` leaves TPE unconstrained.
     :return optuna.samplers.BaseSampler: A position-seeded sampler when seeded, Optuna's own
         when not, and a never-consulted random sampler for an empty search space without repeats.
     """
     if not search_space and repeats is None:
         return optuna.samplers.RandomSampler(seed=cfg.seed)
     if cfg.type == "tpe":
+        constraints_func = (
+            None if experiment is None else functools.partial(_feasibility_constraint, experiment)
+        )
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore",
                 category=ExperimentalWarning,
-                message=r"Argument ``constant_liar`` is an experimental feature.*",
+                message=r"Argument ``(constant_liar|constraints_func)`` is an experimental feature",
             )
             if cfg.seed is None:
                 return optuna.samplers.TPESampler(
-                    n_startup_trials=cfg.n_startup_trials, constant_liar=(n_jobs > 1)
+                    n_startup_trials=cfg.n_startup_trials,
+                    constant_liar=(n_jobs > 1),
+                    constraints_func=constraints_func,
                 )
             return _PositionTPESampler(
                 seed=cfg.seed,
                 n_startup_trials=cfg.n_startup_trials,
                 constant_liar=(n_jobs > 1),
+                constraints_func=constraints_func,
             )
     if cfg.type == "random":
         if cfg.seed is None:

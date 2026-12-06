@@ -53,6 +53,7 @@ from phasesweep.engine.fingerprints import (
     reading_settings,
 )
 from phasesweep.engine.optuna import (
+    _counted_outcome,
     _distribution,
     _draw_positions,
     _measured_trial_count,
@@ -61,6 +62,7 @@ from phasesweep.engine.optuna import (
     _suggest_all,
     _trial_run_state,
     study_named,
+    tpe_feasibility,
 )
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.provenance import _load_generation_experiment
@@ -88,7 +90,6 @@ from phasesweep.engine.study_policy import (
     _abort_sequence,
     _AcceptedPartialDecision,
     _at_accepted_partial_target,
-    _counted_outcome,
     _load_accepted_partial_decision,
     _load_phase_policy_state,
     _record_accepted_partial_decision,
@@ -836,6 +837,8 @@ def walk(
             policy=measured.policy,
         )
         row = _adopted_row(phase, mirror, slot, match, content, asked, outcome)
+        if row.state == optuna.trial.TrialState.COMPLETE:
+            row.system_attrs.update(tpe_feasibility(phase, experiment, row))
         abort = _abort_decision(
             phase,
             row.number,

@@ -122,7 +122,8 @@ def _build_phase_study(
     Journal storage appends a creation record even when ``create_study(load_if_exists=True)``
     finds the study, so an existing study is loaded first.
 
-    :param Experiment experiment: Config supplying the metric direction.
+    :param Experiment experiment: Config supplying the metric direction and the bounds TPE's
+        feasibility judges.
     :param Phase phase: Phase whose sampler and search space are used.
     :param optuna.storages.BaseStorage | None storage: Storage, or ``None`` for a fresh
         in-memory study.
@@ -134,6 +135,7 @@ def _build_phase_study(
         phase.search_space,
         n_jobs=phase.n_jobs,
         repeats=phase.repeats,
+        experiment=experiment,
     )
     pruner = optuna.pruners.NopPruner()
     if storage is not None:

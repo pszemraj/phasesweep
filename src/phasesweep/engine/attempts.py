@@ -25,6 +25,7 @@ from phasesweep.engine.errors import (
     tracker_unreadable,
 )
 from phasesweep.engine.ledger import open_registry_study
+from phasesweep.engine.optuna import _counted_outcome, tpe_feasibility
 from phasesweep.engine.paths import _attempt_dir, _attempts_dir, _experiment_dir
 from phasesweep.engine.progress import _warn_deferred_extraction, log_trial_line
 from phasesweep.engine.provenance import _load_generation_experiment
@@ -534,7 +535,6 @@ def _record_stale_trial_outcome(
     """
     from phasesweep.engine.study_policy import (
         _abort_decision,
-        _counted_outcome,
         _load_phase_policy_state,
         _recorded_outcome_sequence,
     )
@@ -1330,7 +1330,7 @@ def _tell_recovered_trial(
     :param float | None metric: Accepted objective, or None to mark the trial FAIL.
     :param _PreflightCleanupReport report: Collector for newly retained measurements.
     :param tuple[Phase, Experiment] | None line: The phase and configuration the trial line is
-        printed under, or None to print none.
+        printed under and a measurement's feasibility is judged by, or None to print none.
     :raises StudyStorageUnavailableError: The cleanup record or terminal transition failed.
     """
     _record_cleanup_recovery(study, trial)
@@ -1338,6 +1338,11 @@ def _tell_recovered_trial(
         if metric is None:
             study.tell(trial.number, state=optuna.trial.TrialState.FAIL)
         else:
+            if line is not None:
+                # Recovery tells through a plain sampler, so it stores what TPE's would.
+                stored = study._storage.get_trial(trial._trial_id)
+                for key, value in tpe_feasibility(*line, stored).items():
+                    study._storage.set_trial_system_attr(trial._trial_id, key, value)
             study.tell(trial.number, metric)
     except Exception as exc:
         raise _settlement_error(

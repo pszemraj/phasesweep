@@ -21,7 +21,6 @@ from phasesweep.config.search import (
     trial_target_refusal,
 )
 from phasesweep.engine.attempts import _cleanup_uncertain_trials
-from phasesweep.engine.bounds import bound_violations, recorded_constraints
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
     StudyFingerprintMismatchError,
@@ -37,6 +36,7 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
+    _counted_outcome,
     _draw_positions,
     _measured_draw_positions,
     _trial_count_state,
@@ -427,23 +427,6 @@ def _load_recovery_record(study: optuna.Study) -> _RecoveryRecord | None:
     ):
         raise _malformed_record(study, PHASE_RECOVERY_ATTR, recovery)
     return _RecoveryRecord(start_after_sequence, trial_target)
-
-
-def _counted_outcome(
-    outcome: str, metric: float | None, trial: optuna.trial.FrozenTrial, experiment: Experiment
-) -> str:
-    """Return the outcome the failure streak counts for a recorded one.
-
-    :param str outcome: The recorded outcome.
-    :param float | None metric: The metric a ``success`` recorded.
-    :param optuna.trial.FrozenTrial trial: The trial, whose constraint values are read.
-    :param Experiment experiment: Config supplying the current bounds.
-    :return str: ``"failure"`` for a success outside the bounds, otherwise ``outcome``.
-    """
-    if outcome != "success" or metric is None:
-        return outcome
-    violations = bound_violations(metric, recorded_constraints(trial, experiment), experiment)
-    return "failure" if violations else "success"
 
 
 def _recorded_outcome_events(
