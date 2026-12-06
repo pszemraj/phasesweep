@@ -47,6 +47,7 @@ from phasesweep.config.search import (
 )
 from phasesweep.evidence.models import (
     POSITIONED_EXTRACTOR_KINDS,
+    REMOTE_EXTRACTOR_KINDS,
     Gate,
     JsonEnvelopeExtractor,
     LocalExtractor,
@@ -551,7 +552,7 @@ class Observation(_NamedExtractor):
         :return object: The value, unchanged.
         """
         kind = value.get("type") if isinstance(value, Mapping) else getattr(value, "type", None)
-        if kind in ("wandb", "mlflow"):
+        if kind in REMOTE_EXTRACTOR_KINDS:
             raise ValueError(
                 f"an observation cannot use a {kind} extractor; write the value with "
                 "report_objective(..., extra=...) and read it with a local json extractor."

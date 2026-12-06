@@ -334,6 +334,9 @@ ExtractorKind = Literal["json", "json_envelope", "log_regex", "wandb", "mlflow"]
 
 EXTRACTOR_KINDS: frozenset[ExtractorKind] = frozenset(get_args(ExtractorKind))
 
+#: The kinds a tracker serves, which a sweep cannot use for an observation.
+REMOTE_EXTRACTOR_KINDS: frozenset[ExtractorKind] = frozenset({"wandb", "mlflow"})
+
 #: The kinds whose recorded evidence names where on the evaluation axis the objective was measured.
 POSITIONED_EXTRACTOR_KINDS: frozenset[ExtractorKind] = frozenset(
     {"json_envelope", "wandb", "mlflow"}

@@ -59,6 +59,7 @@ from phasesweep.evidence.models import (
     WANDB_DESTINATION_ENV,
     Gate,
     JsonEnvelopeExtractor,
+    LocalExtractor,
     ObjectiveExtractor,
     compile_wandb_query,
     compose_wandb_environment,
@@ -925,9 +926,7 @@ def extract_trial_result(
     for c in experiment.constraints:
         if deadline_reached(f"constraint extractor {c.name!r}"):
             return result
-        provenance: JsonObject | None = (
-            {} if c.extractor.type in ("json", "json_envelope", "log_regex") else None
-        )
+        provenance: JsonObject | None = {} if isinstance(c.extractor, LocalExtractor) else None
         v = extract_required(
             c.extractor,
             label=f"constraint extractor {c.name!r}",
