@@ -30,7 +30,6 @@ from phasesweep.engine.evidence import (
     _trial_objective_provenance,
     _verify_winner_evidence,
 )
-from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.ledger import experiment_studies
 from phasesweep.engine.optuna import (
     _draw_positions,
@@ -93,6 +92,7 @@ from phasesweep.errors import (
     OperatorAction,
     ProcessCleanupUncertainError,
     as_sentence,
+    rename_step,
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
@@ -526,14 +526,12 @@ def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
     kept = "; the study keeps its finished trials"
     if sampler == "grid" and _grid_axis_kind(param) != "categorical":
         return f"add values beyond the bound to search_space and raise n_trials to cover the enlarged grid{kept}"
+    # CMA-ES ranges and choices cannot grow in place, so the phase searches the grown space
+    # under a new name, which holds every measured trial.
     if sampler == "cmaes":
-        return "add a seeded random or TPE phase over the wider range, " + STANDALONE_PHASE.format(
-            phase=phase.name
-        )
+        return f"widen the range, raise n_trials and {rename_step(phase.name)}"
     if isinstance(param, CategoricalParam):
-        return "add a phase over values beyond the bound, " + STANDALONE_PHASE.format(
-            phase=phase.name
-        )
+        return f"add values beyond the bound, raise n_trials and {rename_step(phase.name)}"
     return f"widen the range in search_space and raise n_trials{kept}"
 
 

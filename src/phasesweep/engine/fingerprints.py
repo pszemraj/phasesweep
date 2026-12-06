@@ -823,12 +823,10 @@ def _growth_refusal(phase: Phase, growth: Mapping[str, _GrowthVerdict]) -> tuple
         )
     for key, verdict in growth.items():
         if verdict.refusal is not None:
-            lead = (
-                f"Restore {_RECORDED_VALUES}"
-                if verdict.route is None
-                else verdict.route.format(phase=phase.name)
+            return (
+                f"search_space {key!r} {verdict.refusal}.",
+                f"Restore {_RECORDED_VALUES}, or {rename}.",
             )
-            return f"search_space {key!r} {verdict.refusal}.", f"{lead}, or {rename}."
     return None
 
 

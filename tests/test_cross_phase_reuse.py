@@ -14,7 +14,7 @@ from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, Repeats, Sampler
 from phasesweep.engine import prune as prune_ops
 from phasesweep.engine import reread as reread_ops
-from phasesweep.engine.errors import PhaseTimeoutError
+from phasesweep.engine.errors import PhaseTimeoutError, StudyFingerprintMismatchError
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _experiment_dir
 from phasesweep.engine.read import read_trial_tables, read_winners
@@ -448,3 +448,62 @@ def test_an_inheriting_float_range_phase_holds_its_parents_winning_cell(tmp_path
 
     assert len(_calls(calls)) == 4
     assert winners["lr"].params == {"x": 3.0} and winners["lr"].metric == 0.0
+
+
+_RENAMED = "give `depth` a new `name` and point any `inherits` of it there"
+
+
+@pytest.mark.integration
+def test_choices_that_cannot_grow_in_place_grow_under_a_new_name(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``depth`` grids string choices of ``y`` and ``lr`` inherits it; an added choice is refused with the rename route, and ``depth2`` with ``lr`` inheriting it trains only the new cell while ``lr``, whose inherited winner is unchanged, trains nothing."""
+    trainer, calls = _trainer(tmp_path)
+
+    def plan(name: str, choices: list[str]) -> Experiment:
+        """Build ``name`` over ``choices`` of ``y`` and ``lr`` inheriting it.
+
+        :param str name: The parent phase's name.
+        :param list[str] choices: Its ``y`` choices.
+        :return Experiment: The experiment.
+        """
+        parent = _grid(name, "y", [0]).model_copy(
+            update={
+                "n_trials": len(choices),
+                "search_space": {"y": CategoricalParam(type="categorical", choices=choices)},
+            }
+        )
+        lr = _grid("lr", "x", [3, 5], inherits=(name,))
+        return _experiment(tmp_path, trainer, [parent, lr], trainer_config={"x": 3})
+
+    run_experiment(plan("depth", ["0", "1"]))
+    with pytest.raises(StudyFingerprintMismatchError) as refused:
+        run_experiment(plan("depth", ["0", "1", "2"]))
+    assert _RENAMED in str(refused.value.remediation)
+    before = len(_calls(calls))
+    caplog.set_level(logging.INFO)
+
+    run_experiment(plan("depth2", ["0", "1", "2"]), dry_run=True)
+    winners = run_experiment(plan("depth2", ["0", "1", "2"]))
+
+    assert "DRY RUN phase=depth2 would launch 1 trial" in caplog.text
+    assert _calls(calls)[before:] == ["3,2"]
+    assert winners["depth2"].params == {"y": "0"} and winners["lr"].params == {"x": 3}
+
+
+@pytest.mark.integration
+def test_a_widened_cmaes_range_grows_under_a_new_name(tmp_path: Path) -> None:
+    """A CMA-ES phase's widened range is refused with the rename route; the renamed phase over the wider range holds the 3 measured draws and trains only the 2 its raised target adds."""
+    trainer, calls = _float_trainer(tmp_path)
+    run_experiment(_experiment(tmp_path, trainer, [_range("depth", "cmaes", 3)]))
+    wider = {"search_space": {"x": FloatParam(type="float", low=0.0, high=12.0)}, "n_trials": 5}
+    with pytest.raises(StudyFingerprintMismatchError) as refused:
+        run_experiment(
+            _experiment(tmp_path, trainer, [_range("depth", "cmaes", 3).model_copy(update=wider)])
+        )
+    assert _RENAMED in str(refused.value.remediation)
+
+    renamed = _range("depth2", "cmaes", 3).model_copy(update=wider)
+    run_experiment(_experiment(tmp_path, trainer, [renamed]))
+
+    assert len(_calls(calls)) == 5

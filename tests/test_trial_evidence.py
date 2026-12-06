@@ -159,6 +159,7 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
         from pathlib import Path
         parser = argparse.ArgumentParser()
         parser.add_argument("--x", type=int, required=True)
+        parser.add_argument("--y", type=int, default=0)
         parser.add_argument("--receipt", type=Path, required=True)
         args = parser.parse_args()
         args.receipt.write_text(json.dumps([args.x, os.environ["WANDB_RUN_ID"],
@@ -203,8 +204,13 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
                 gates=[gate],
                 sampler=Sampler(type="random", seed=0),
             ),
+            # A value of its own makes ``next`` capture its own attempt rather than take ``first``'s.
             Phase(
-                name="next", n_trials=1, inherits=["first"], sampler=Sampler(type="random", seed=0)
+                name="next",
+                n_trials=1,
+                inherits=["first"],
+                fixed_overrides={"y": 1},
+                sampler=Sampler(type="random", seed=0),
             ),
         ],
     )
@@ -213,15 +219,14 @@ def test_wandb_supervised_capture_publication_inheritance_and_offline_replay(
 
     winners = run_experiment(experiment)
 
-    for winner in winners.values():
+    assert winners["next"].attempt_id != winners["first"].attempt_id
+    for phase, winner in winners.items():
         assert winner.metric == 0.25 and winner.constraints == {"memory": 3.0}
-        assert winner.effective_overrides == {"x": 7}
+        assert winner.effective_overrides == {"x": 7, **({"y": 1} if phase == "next" else {})}
         capture = winner.objective_provenance["remote_capture"]
         assert capture["run_id"] == winner.attempt_id
         assert "private" not in json.dumps(capture)
-        # ``next`` takes ``first``'s trial, whose directory stays in ``first``.
-        assert winner.attempt_id == winners["first"].attempt_id and winner.trial_dir is not None
-        directory = _experiment_dir(experiment) / winner.trial_dir
+        (directory,) = _phase_dir(experiment, phase).glob("trial_*")
         assert json.loads((directory / "receipt.json").read_text()) == [
             7,
             winner.attempt_id,

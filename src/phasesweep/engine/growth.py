@@ -25,20 +25,6 @@ from phasesweep.engine.optuna import _grid_axis_kind
 from phasesweep.engine.state import PhaseIdentityRecord
 from phasesweep.runtime.json import JsonObject
 
-#: What a phase that retrains nothing and loads carries: an inheriting phase may not search a key
-#: the phase it inherits sampled, so it takes no ``inherits`` and sets the other values itself.
-#: ``{phase}`` is the phase being grown.
-STANDALONE_PHASE = "with no `inherits` and `{phase}`'s other values set in `fixed_overrides`"
-#: The step after choices that cannot grow in place.
-CHOICES_ROUTE = (
-    f"Restore the choices and add a phase over only the added choices, {STANDALONE_PHASE}"
-)
-#: The step after a range that changed under CMA-ES.
-CMAES_ROUTE = (
-    f"Restore the range and add a seeded random or TPE phase over the wider range, "
-    f"{STANDALONE_PHASE}"
-)
-
 
 @dataclass(frozen=True)
 class _GrowthVerdict:
@@ -48,10 +34,9 @@ class _GrowthVerdict:
     gained: tuple[str, ...] = ()
     #: The recorded values or range ends the new space no longer holds.
     dropped: tuple[str, ...] = ()
-    #: Why the key cannot change in place although nothing was dropped.
+    #: Why the key cannot change in place although nothing was dropped; the phase then searches
+    #: the grown space under a new name, which takes every measured trial.
     refusal: str | None = None
-    #: The step that retrains nothing for :attr:`refusal`, or None when renaming is the way.
-    route: str | None = None
 
     @property
     def grows(self) -> bool:
@@ -77,8 +62,7 @@ def _grid_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
     if "categorical" in (_grid_axis_kind(old), _grid_axis_kind(new)):
         return _GrowthVerdict(
             refusal="holds choices that are not all ints or all floats, which Optuna fixes for "
-            "the life of a study",
-            route=CHOICES_ROUTE,
+            "the life of a study"
         )
     return _GrowthVerdict(gained=tuple(value for value in new_values if value not in old_values))
 
@@ -95,9 +79,7 @@ def _range_growth(old: SearchParam, new: SearchParam) -> _GrowthVerdict:
         removed = tuple(text for c in old.choices if (text := _json_text(c)) not in new_choices)
         if removed:
             return _GrowthVerdict(dropped=removed)
-        return _GrowthVerdict(
-            refusal="holds choices, which Optuna fixes for the life of a study", route=CHOICES_ROUTE
-        )
+        return _GrowthVerdict(refusal="holds choices, which Optuna fixes for the life of a study")
     if not isinstance(old, IntParam | FloatParam) or not isinstance(new, IntParam | FloatParam):
         return _GrowthVerdict(refusal=f"changes from {old.type} to {new.type}")
     if old.type != new.type or old.log != new.log:
@@ -142,8 +124,7 @@ def _search_space_growth(
     if sampler.type == "cmaes":
         return _GrowthVerdict(
             refusal="changed under CMA-ES, which would sample it at random for the rest of the "
-            "study",
-            route=CMAES_ROUTE,
+            "study"
         )
     if sampler.type == "grid":
         return _grid_growth(old, new)

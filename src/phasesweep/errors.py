@@ -125,12 +125,19 @@ def phase_names(names: Sequence[str]) -> str:
 
 
 def rename_step(name: str) -> str:
-    """Say how to start a phase over under a new name, which gives it a new study.
+    """Say how to run a phase's changed config in a new study that keeps the work it can.
+
+    The new study takes every attempt whose trainer inputs are unchanged, and phases that
+    inherit the old name must name the new one.
 
     :param str name: The phase to rename.
-    :return str: A clause, such as ``give `a` a new `name`, which runs it again from scratch``.
+    :return str: A clause, such as ``give `a` a new `name` and point any `inherits` of it
+        there; the new phase trains only trials whose trainer inputs changed``.
     """
-    return f"give `{name}` a new `name`, which runs it again from scratch"
+    return (
+        f"give `{name}` a new `name` and point any `inherits` of it there; the new phase trains "
+        "only trials whose trainer inputs changed"
+    )
 
 
 def timeout_step(phase_name: str) -> str:
