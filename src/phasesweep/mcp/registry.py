@@ -440,6 +440,8 @@ def _claim_catalog_entry_identity(
 ) -> None:
     """Claim one entry's engine namespaces, rejecting aliases across catalog ids.
 
+    Neither namespace is claimed unless both are free, so a refused entry holds nothing.
+
     :param RegisteredExperiment loaded: Validated catalog entry to claim.
     :param dict[str, str] namespace_owners: Catalog ids keyed by output namespace.
     :param dict[str, str] storage_owners: Catalog ids keyed by Optuna study namespace.
@@ -449,17 +451,16 @@ def _claim_catalog_entry_identity(
     other = namespace_owners.get(namespace)
     if other is not None:
         raise _alias_refusal(other, loaded.id, "experiment output", namespace)
-    namespace_owners[namespace] = loaded.id
 
     storage = loaded.experiment.resolved_storage
-    if storage is None:
-        return
-    storage_key = f"{storage_locator(storage)}::{loaded.experiment.experiment}"
-    other = storage_owners.get(storage_key)
-    if other is not None:
-        namespace = f"{loaded.experiment.experiment!r} on {journal_file_path(storage)}"
-        raise _alias_refusal(other, loaded.id, "study", namespace)
-    storage_owners[storage_key] = loaded.id
+    if storage is not None:
+        storage_key = f"{storage_locator(storage)}::{loaded.experiment.experiment}"
+        other = storage_owners.get(storage_key)
+        if other is not None:
+            study = f"{loaded.experiment.experiment!r} on {journal_file_path(storage)}"
+            raise _alias_refusal(other, loaded.id, "study", study)
+        storage_owners[storage_key] = loaded.id
+    namespace_owners[namespace] = loaded.id
 
 
 @dataclass(frozen=True)
@@ -536,14 +537,15 @@ def _load_catalog_entries(
             with _catalog_path_errors(f"entry {entry.id!r} ({entry.config})"):
                 registered = _load_entry(base, entry)
                 trainer_cwd = registered.experiment.execution.resolved_cwd()
+                if check_trainers and registered.allow_launch:
+                    try:
+                        _require_launch_target(registered.experiment)
+                    except LaunchEnvironmentError as exc:
+                        raise CatalogError(
+                            f"{entry.id!r}: {exc}", suggestion=operator_step(exc)
+                        ) from exc
+                # Last, so a refused entry leaves its namespaces to a later valid one.
                 _claim_catalog_entry_identity(registered, namespace_owners, storage_owners)
-            if check_trainers and registered.allow_launch:
-                try:
-                    _require_launch_target(registered.experiment)
-                except LaunchEnvironmentError as exc:
-                    raise CatalogError(
-                        f"{entry.id!r}: {exc}", suggestion=operator_step(exc)
-                    ) from exc
         except CatalogError as exc:
             verdicts.append(
                 CatalogCheckEntry(

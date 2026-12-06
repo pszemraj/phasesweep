@@ -104,6 +104,21 @@ def test_check_catalog_matches_server_cross_entry_identity_rejections(
     assert [failure.experiment_id for failure in registry.failures] == ["second"]
 
 
+def test_a_refused_entry_does_not_hold_its_output_namespace(tmp_path: Path) -> None:
+    """An entry refused for its study alias leaves its output namespace to the next valid entry."""
+    first = mcp_experiment_config_text(tmp_path, name="shared")
+    refused = first.replace(f"workdir: {tmp_path}/runs/shared", f"workdir: {tmp_path}/runs/other")
+    later = refused.replace(f"{tmp_path}/shared.journal", f"{tmp_path}/later.journal")
+    catalog = write_mcp_config_catalog(
+        tmp_path, {"first": first, "refused": refused, "later": later}
+    )
+
+    report = check_catalog(catalog)
+
+    assert [entry.ok for entry in report.entries] == [True, False, True]
+    assert "same study namespace" in (report.entries[1].error or "")
+
+
 def _platform_gate_refuses() -> None:
     raise PlatformCapabilityError("phasesweep supports Linux and macOS; this host reports 'test'.")
 
