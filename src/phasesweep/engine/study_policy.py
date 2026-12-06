@@ -256,10 +256,9 @@ def _standing_abort(
     if _awaits_cleanup_recovery(study, abort):
         return abort, False
     streak = _tripped_streak(abort)
-    raised_limit = (
-        streak is not None and phase.max_consecutive_failures > streak and finished < target
-    )
-    return abort, _target_raised(phase, abort) or raised_limit
+    raised_limit = streak is not None and phase.max_consecutive_failures > streak
+    # A raised n_trials whose remainder lapsed leaves no slot, so the abort still stands.
+    return abort, finished < target and (_target_raised(phase, abort) or raised_limit)
 
 
 def _target_raised(phase: Phase, abort: Mapping[str, object]) -> bool:

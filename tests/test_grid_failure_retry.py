@@ -17,6 +17,8 @@ from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
+    PhaseAbortRefusedError,
+    PhaseTrialsInfeasibleError,
     TrialTargetRefusedError,
 )
 from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
@@ -24,6 +26,7 @@ from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR
 from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.errors import REJUDGE_BOUNDS_STEP
 from tests.conftest import (
+    bounded_metric,
     invoke_cli_boundary,
     make_experiment,
     phase_study,
@@ -178,6 +181,45 @@ def test_seeded_random_target_above_whole_groups_completes_without_failures(
     assert len(calls.read_text().splitlines()) == 3
     assert winner.repeats is not None
     assert len(list(_experiment_dir(experiment).rglob(GENERATION_SUMMARY_FILENAME))) == 1
+
+
+@pytest.mark.integration
+def test_seeded_random_remainder_does_not_retire_an_abort_it_cannot_follow(tmp_path: Path) -> None:
+    """A raise below a whole group, with no failed member to retry, leaves an infeasible-streak abort standing with its own advice."""
+    calls = tmp_path / "calls.log"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        from pathlib import Path
+
+        calls = Path({str(calls)!r})
+        seen = len(calls.read_text().splitlines()) if calls.exists() else 0
+        with calls.open("a") as log:
+            log.write("run\\n")
+        print("x=" + ("1.0" if seen < 3 else "100.0"))
+        """,
+    )
+
+    def experiment(target: int) -> Experiment:
+        phase = Phase(
+            name="p",
+            n_trials=target,
+            max_consecutive_failures=3,
+            sampler=Sampler(type="random", seed=0),
+            search_space={"x": IntParam(type="int", low=1, high=9)},
+            repeats=Repeats(key="seed", values=[1, 2, 3]),
+        )
+        return make_experiment(
+            persistent=tmp_path, trainer=trainer, phases=[phase], metric=bounded_metric(max=10.0)
+        )
+
+    with pytest.raises(PhaseTrialsInfeasibleError):
+        run_experiment(experiment(6))
+    with pytest.raises(PhaseAbortRefusedError) as refused:
+        run_experiment(experiment(7))
+
+    _assert_rejudge_remedy(str(refused.value.remediation))
+    assert len(calls.read_text().splitlines()) == 6
 
 
 def _assert_advises_limit(message: str, above: int, left: int) -> None:
