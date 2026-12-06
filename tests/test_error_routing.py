@@ -11,11 +11,22 @@ from phasesweep.engine.attempts import (
     _PreflightCleanupReport,
     _register_active_attempt,
 )
-from phasesweep.engine.errors import StudyStorageUnavailableError, TrialTargetRefusedError
+from phasesweep.engine.errors import (
+    PublicationAccessError,
+    PublicationIntegrityError,
+    StudyStorageUnavailableError,
+    TrialTargetRefusedError,
+)
 from phasesweep.engine.guards import _raise_collected_errors
 from phasesweep.engine.paths import _attempts_dir
-from phasesweep.errors import OperatorAction, PhaseSweepError, ProcessCleanupUncertainError
+from phasesweep.errors import (
+    GpuConfigurationError,
+    OperatorAction,
+    PhaseSweepError,
+    ProcessCleanupUncertainError,
+)
 from phasesweep.mcp.failures import terminal_failure_payload
+from phasesweep.runtime.files import UnsafePrivatePathError
 from tests.conftest import cli_refusal_text, make_experiment
 
 
@@ -116,3 +127,18 @@ def test_agent_failure_carries_no_path_from_an_engine_refusal(tmp_path: Path) ->
     for text in (str(primary), str(with_cause)):
         assert str(tmp_path) not in text
         assert "gone-trainer" not in text
+
+
+def test_every_phasesweep_error_that_has_a_failure_code_maps_to_it() -> None:
+    """A publication, private-path or GPU refusal raised during a run keeps its own code."""
+    expected = {
+        PublicationIntegrityError: "publication_corrupt",
+        PublicationAccessError: "publication_unreadable",
+        UnsafePrivatePathError: "storage_unavailable",
+        GpuConfigurationError: "launch_environment_invalid",
+    }
+    for error_type, code in expected.items():
+        failure = terminal_failure_payload(
+            error_type("refused"), run_id="r0", stage="execution", cleanup_confirmed=True
+        )
+        assert failure["code"] == code, error_type.__name__

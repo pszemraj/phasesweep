@@ -15,6 +15,8 @@ from phasesweep.engine.errors import (
     ExperimentLockBusyError,
     LaunchEnvironmentError,
     PhaseTimeoutError,
+    PublicationAccessError,
+    PublicationIntegrityError,
     PublishedStudyMissingError,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
@@ -30,6 +32,7 @@ from phasesweep.engine.selection import (
 )
 from phasesweep.errors import (
     OPERATOR_STEPS,
+    GpuConfigurationError,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
@@ -42,7 +45,7 @@ from phasesweep.mcp.errors import (
 )
 from phasesweep.mcp.runs import RunHandle, RunnerView, RunObservation, RunStore
 from phasesweep.mcp.snapshots import McpPublicationState, parse_result_snapshot
-from phasesweep.runtime.files import UnsafeLockPathError
+from phasesweep.runtime.files import UnsafeLockPathError, UnsafePrivatePathError
 from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
 from phasesweep.tracking.session import SYNC_TRACKING_STEP
@@ -164,11 +167,15 @@ _FAILURE_CODES: tuple[tuple[type[PhaseSweepError], FailureCode], ...] = (
     (PublishedStudyMissingError, "published_study_missing"),
     (StudyStorageUnavailableError, "storage_unavailable"),
     (UnsafeLockPathError, "storage_unavailable"),
+    (UnsafePrivatePathError, "storage_unavailable"),
+    (PublicationIntegrityError, "publication_corrupt"),
+    (PublicationAccessError, "publication_unreadable"),
     (TrackingTargetUnavailableError, "tracking_unavailable"),
     (ActiveAttemptPersistenceError, "storage_unavailable"),
     (TrialTargetRefusedError, "trial_target_refused"),
     (PhaseAbortRefusedError, "trial_target_refused"),
     (LaunchEnvironmentError, "launch_environment_invalid"),
+    (GpuConfigurationError, "launch_environment_invalid"),
     (PhaseTrialsFailedError, "trials_failed"),
     (PhaseTrialsInfeasibleError, "trials_infeasible"),
     (ReplayWithoutFeasibleTrialError, "replay_without_feasible_trial"),
