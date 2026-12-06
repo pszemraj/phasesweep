@@ -22,6 +22,7 @@ from phasesweep.engine.state import Winner
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
 from tests.conftest import make_experiment, write_trainer
+from tests.ledger_fixtures import published_generation_id
 from tests.recovery_helpers import fabricate_stale_trial
 
 
@@ -82,10 +83,13 @@ def _plan(tmp_path: Path, trainer: Path, choices: list[int], parent: str = "pare
     )
 
 
-def _child_studies(experiment: Experiment) -> dict[str, list[optuna.trial.FrozenTrial]]:
-    """Read every study of phase ``child`` with its trials.
+def _child_studies(
+    experiment: Experiment, phase: str = "child"
+) -> dict[str, list[optuna.trial.FrozenTrial]]:
+    """Read every study of one phase with its trials.
 
     :param Experiment experiment: The experiment.
+    :param str phase: The phase's name, defaults to ``child``.
     :return dict[str, list[optuna.trial.FrozenTrial]]: Trials by study name.
     """
     storage = _resolve_storage(experiment.resolved_storage)
@@ -94,7 +98,7 @@ def _child_studies(experiment: Experiment) -> dict[str, list[optuna.trial.Frozen
             study_name=summary.study_name, storage=storage
         ).get_trials(deepcopy=False)
         for summary in optuna.get_all_study_summaries(storage)
-        if summary.study_name.startswith(f"{experiment.experiment}::child::")
+        if summary.study_name.startswith(f"{experiment.experiment}::{phase}::")
     }
 
 
@@ -189,6 +193,87 @@ def test_a_changed_parent_winner_runs_the_child_in_a_new_study_and_a_reverted_on
     assert run_experiment(reverted)["child"].effective_overrides["x"] == 3
     assert sorted(_calls(calls)[before:]) == ["3,0", "5,0"]
     assert sorted(len(trials) for trials in _child_studies(reverted).values()) == [2, 2]
+
+
+def _retune(tmp_path: Path, trainer: Path, choices: list[int]) -> Experiment:
+    """Build ``lr`` over ``x``, ``wd`` over ``y`` inheriting it, ``lr2`` searching ``x`` again below ``wd``, and ``leaf`` inheriting ``lr2``.
+
+    :param Path tmp_path: Directory holding the ledger and workdir.
+    :param Path trainer: The trainer script.
+    :param list[int] choices: The ``lr`` phase's ``x`` choices; the lowest one wins.
+    :return Experiment: The experiment.
+    """
+
+    def grid(name: str, inherits: list[str], key: str, values: list[int]) -> Phase:
+        space = {key: CategoricalParam(type="categorical", choices=values)}
+        return Phase(
+            name=name,
+            n_trials=len(values),
+            gpu_policy="none",
+            inherits=inherits,
+            sampler=Sampler(type="grid", seed=0),
+            search_space=space,
+        )
+
+    return make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        phases=[
+            grid("lr", [], "x", choices),
+            grid("wd", ["lr"], "y", [0, 1]),
+            grid("lr2", ["wd"], "x", [2, 4]),
+            Phase(name="leaf", n_trials=1, gpu_policy="none", inherits=["lr2"]),
+        ],
+    )
+
+
+def test_the_dry_run_of_a_retune_names_the_replaced_key_and_only_real_placeholders(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Before any trial ran, the dry run of a phase that searches a key an inherited phase sampled says its search replaces that key and treats only the keys it inherits as placeholders."""
+    trainer, calls = _trainer(tmp_path)
+    with caplog.at_level(logging.INFO, logger="phasesweep"):
+        run_experiment(_retune(tmp_path, trainer, [3, 5]), dry_run=True)
+
+    assert not _calls(calls)
+    assert (
+        "phase 'lr2': sampler=grid seed=0 (resumable, reproducible); "
+        "its search replaces the inherited x (from 'lr')" in caplog.text
+    )
+    assert "(placeholders until 'wd' publishes a winner: y)" in caplog.text
+    assert "DRY RUN total: would launch 7 trials across 4 phases" in caplog.text
+
+
+@pytest.mark.integration
+def test_a_phase_that_searches_an_inherited_sampled_key_runs_its_own_value_and_hands_it_on(
+    tmp_path: Path,
+) -> None:
+    """``lr2`` runs its own ``x`` with ``wd``'s ``y`` and exports its own ``x`` to ``leaf``; a rerun launches nothing and publishes nothing new; a new ``lr`` winner reruns ``wd`` in a new study and leaves ``lr2``'s study, whose inherited ``y`` is unchanged."""
+    trainer, calls = _trainer(tmp_path)
+    winners = run_experiment(_retune(tmp_path, trainer, [3, 5]))
+
+    lr2_calls, leaf_calls = _calls(calls)[4:6], _calls(calls)[6:]
+    assert sorted(lr2_calls) == ["2,0", "4,0"]
+    assert leaf_calls == ["2,0"]
+    assert winners["lr2"].params == {"x": 2}
+    assert winners["lr2"].effective_overrides == {"x": 2, "y": 0}
+    assert winners["leaf"].effective_overrides == {"x": 2, "y": 0}
+
+    plan = _retune(tmp_path, trainer, [3, 5])
+    published = published_generation_id(plan)
+    assert published is not None
+    run_experiment(plan)
+    assert len(_calls(calls)) == 7
+    assert published_generation_id(plan) == published
+
+    lr2_studies = set(_child_studies(plan, "lr2"))
+    grown = _retune(tmp_path, trainer, [3, 5, 1])
+    winners = run_experiment(grown)
+    assert sorted(_calls(calls)[7:]) == ["1,0", "1,0", "1,1"]
+    assert winners["wd"].effective_overrides == {"x": 1, "y": 0}
+    assert winners["lr2"].effective_overrides == {"x": 2, "y": 0}
+    assert len(_child_studies(grown, "wd")) == 2
+    assert set(_child_studies(grown, "lr2")) == lr2_studies
 
 
 @pytest.mark.integration

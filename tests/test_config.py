@@ -170,52 +170,66 @@ def test_diamond_carrying_one_sampled_origin_is_valid_and_reaches_the_child() ->
             "with different origins",
             id="unresolved-origins",
         ),
-        pytest.param(
-            [
-                Phase(
-                    name="base",
-                    n_trials=1,
-                    search_space={"lr": {"type": "float", "low": 1e-5, "high": 1e-3}},
-                ),
-                Phase(
-                    name="child",
-                    n_trials=1,
-                    inherits=["base"],
-                    search_space={"lr": {"type": "float", "low": 1e-5, "high": 1e-3}},
-                ),
-            ],
-            "re-samples lr",
-            id="inherited-resampling",
-        ),
-        pytest.param(
-            [
-                Phase(
-                    name="arch",
-                    n_trials=1,
-                    search_space={"n_layers": {"type": "categorical", "choices": [4, 8]}},
-                ),
-                Phase(
-                    name="lr",
-                    inherits=["arch"],
-                    n_trials=1,
-                    search_space={"lr": {"type": "float", "low": 1e-5, "high": 1e-3, "log": True}},
-                ),
-                Phase(
-                    name="reg",
-                    inherits=["lr"],
-                    n_trials=1,
-                    search_space={"n_layers": {"type": "categorical", "choices": [12, 16]}},
-                ),
-            ],
-            r"phases\[reg\]\.search_space re-samples n_layers from 'arch', which an inherited "
-            r"phase already sampled; remove the key from search_space or drop the inherit\.",
-            id="transitive-resampling",
-        ),
     ],
 )
 def test_phase_composition_rejects_invalid_origins(phases: list[Phase], match: str) -> None:
     with pytest.raises(ValidationError, match=match):
         make_experiment(phases=phases)
+
+
+def _searched(name: str, key: str, *, inherits: list[str] | None = None) -> Phase:
+    """Build a one-trial phase that searches ``key`` over two choices."""
+    space: JsonObject = {key: {"type": "categorical", "choices": [1, 2]}}
+    return Phase(name=name, n_trials=1, inherits=inherits or [], search_space=space)
+
+
+@pytest.mark.parametrize(
+    ("phases", "child", "inherited"),
+    [
+        pytest.param(
+            [_searched("base", "lr"), _searched("child", "lr", inherits=["base"])],
+            "child",
+            {},
+            id="inherited-resampling",
+        ),
+        pytest.param(
+            [
+                _searched("arch", "n_layers"),
+                _searched("lr", "lr", inherits=["arch"]),
+                _searched("reg", "n_layers", inherits=["lr"]),
+            ],
+            "reg",
+            {"lr": 1},
+            id="transitive-resampling",
+        ),
+        pytest.param(
+            [
+                _searched("left", "lr"),
+                Phase(name="right", n_trials=1, fixed_overrides={"lr": 0.5}),
+                _searched("join", "lr", inherits=["left", "right"]),
+            ],
+            "join",
+            {},
+            id="search-settles-disagreeing-parents",
+        ),
+    ],
+)
+def test_searching_an_inherited_sampled_key_replaces_it_and_becomes_the_origin(
+    phases: list[Phase], child: str, inherited: JsonObject
+) -> None:
+    """A child that searches a key its parents sampled or disagree on receives its own sampled value, and descendants inherit that value."""
+    leaf = Phase(name="leaf", n_trials=1, inherits=[child])
+    experiment = make_experiment(phases=[*phases, leaf])
+    winners = {phase.name: {key: 1 for key in phase.search_space} for phase in phases}
+    key = next(iter(experiment.phase(child).search_space))
+    winners[child] = {key: 2}
+    exports = _winner_exports(experiment, winners)
+    searcher = experiment.phase(child)
+    assert trial_overrides(searcher, parent_layer(searcher, exports), {key: 2}) == {
+        **inherited,
+        key: 2,
+    }
+    assert trial_overrides(leaf, parent_layer(leaf, exports), {}) == {**inherited, key: 2}
 
 
 @pytest.mark.parametrize(

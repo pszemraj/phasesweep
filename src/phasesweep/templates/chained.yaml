@@ -3,8 +3,9 @@
 #
 # The first phase fixes model.n_layers at a cheap value and searches the learning rate. The second
 # inherits the winning learning rate and searches model.n_layers, the key the first phase only
-# fixed: the sampled value replaces the inherited one. A child cannot search a key its parent
-# sampled, only one its parent fixed. Details: phasesweep explain 'phases[].inherits'.
+# fixed: the sampled value replaces the inherited one. A child may also search a key its parent
+# sampled, such as a third phase that searches the learning rate again at the winning depth.
+# Details: phasesweep explain 'phases[].inherits'.
 #
 # It runs as written on the packaged toy trainer. For your own trainer, replace trial_command, the
 # trainer_config keys, the metric extractor and the keys the phases fix and search.
