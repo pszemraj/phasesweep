@@ -703,14 +703,19 @@ def _inherited_advisory(
     whole_grid = phase.sampler.type == "grid" and phase.n_trials >= grid_cardinality(phase)
     grow = list(phase.search_space) if whole_grid else []
     name = experiment.metric.name
+    keep = f"or use `{parent}`'s measured winner"
+    if experiment.phases_inheriting(phase.name):
+        keep += (
+            f" by pointing dependents' `inherits` at `{parent}` instead of `{phase.name}`"
+            " and checking `run --dry-run` for new work"
+        )
     return Advisory(
         f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}, "
         f"{parent} winner trial {measured.trial_number} measured "
         f"{objective_text(measured.metric)} at {' '.join(param_facts(baselines))}",
         (
             _search_further(phase, grow, persistent=experiment.persistent, beyond=False),
-            f"or remove {', '.join(phase.search_space)} from search_space so later phases keep "
-            "the inherited value",
+            keep,
         ),
     )
 

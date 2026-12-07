@@ -423,8 +423,7 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
         f"no trial beat the configuration it inherited: winner objective {lr.metric:g}, depth "
         f"winner trial {depth.trial_number} measured {depth.metric:g} at lr=3; add values to "
         "search_space and raise n_trials to cover the enlarged grid; the study keeps its "
-        "finished trials; or remove lr from search_space so later phases keep the inherited "
-        "value"
+        "finished trials; or use `depth`'s measured winner"
         if advises
         else None
     )
@@ -608,6 +607,52 @@ _CHECKPOINT_10 = {"type": "required_file", "path": "checkpoint-10/model.bin"}
 _CONFIG_SAVED = {"type": "required_file", "path": "config.json"}
 
 
+@pytest.mark.integration
+def test_a_dependent_can_follow_the_measured_parent_winner_directly(tmp_path: Path) -> None:
+    """Pointing a dependent at the baseline preserves old trials and addresses its new input."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--lr", type=int)
+        args = parser.parse_args()
+        print(f"x={args.lr}")
+        """,
+    )
+    parent = Phase(name="parent", n_trials=1, gpu_policy="none", fixed_overrides={"lr": 1})
+    child = _grid("lr", [2, 3], inherits=["parent"])
+    dependent = Phase(name="dependent", n_trials=1, gpu_policy="none", inherits=["lr"])
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trial_command=f"python {trainer} {{overrides}}",
+        phases=[parent, child, dependent],
+    )
+    original = run_experiment(experiment)
+    assert original["dependent"].metric == 2.0
+    view = {item.phase: item for item in read_result(experiment)[1]}["lr"]
+    assert view.inherited_advisory is not None
+    assert (
+        "use `parent`'s measured winner by pointing dependents' `inherits` at `parent` "
+        "instead of `lr` and checking `run --dry-run` for new work" in view.inherited_advisory
+    )
+
+    follow = Phase(name="dependent", n_trials=1, gpu_policy="none", inherits=["parent"])
+    updated = make_experiment(
+        persistent=tmp_path,
+        trial_command=experiment.trial_command,
+        phases=[parent, follow],
+    )
+    run_experiment(updated, dry_run=True)
+    winners = run_experiment(updated)
+    assert winners["dependent"].metric == 1.0
+    assert winners["dependent"].study_name != original["dependent"].study_name
+    assert winners["parent"].attempt_id == original["parent"].attempt_id
+    assert len(phase_trials(experiment, "lr")) == 2
+    assert winners["dependent"].completion["finished_trials"] == 1
+
+
 def _inherited_text(
     child: dict[str, object], *, parent: dict[str, object] | None = None
 ) -> str | None:
@@ -736,8 +781,7 @@ def test_the_inherited_advisory_names_only_extensions_optuna_accepts(
     start = " ".join(f"{key}={20 if key == 'save_steps' else 'a'}" for key in space)
     assert _inherited_text(child) == (
         "no trial beat the configuration it inherited: winner objective 0.6, lr winner trial 0 "
-        f"measured 0.5 at {start}; {remedy}; or remove {', '.join(space)} from search_space so "
-        "later phases keep the inherited value"
+        f"measured 0.5 at {start}; {remedy}; or use `lr`'s measured winner"
     )
 
 
