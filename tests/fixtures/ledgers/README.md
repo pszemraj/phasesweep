@@ -30,7 +30,7 @@ python -m tests.fixtures.make_ledger_fixtures
 
 `--out DIR` selects the output directory, `--notes TEXT` replaces the manifest notes, and `-v` raises log verbosity. Generation fails if the produced files give any unexpected read verdict.
 
-When a schema changes under the [persisted-format rules](../../../AGENTS.md#compatibility-and-persisted-formats), match `TARGET_STUDY_SCHEMA_VERSION` and `TARGET_BINDING_SCHEMA_VERSION` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py) to `STUDY_SCHEMA_VERSION` and `ARTIFACT_ROOT_BINDING_SCHEMA_VERSION` in [`formats.py`](../../../src/phasesweep/formats.py). Update the schema columns in the inventory and regenerate after each layout change.
+The first change on a branch to a persisted format moves `STUDY_SCHEMA_VERSION` or `ARTIFACT_ROOT_BINDING_SCHEMA_VERSION` in [`formats.py`](../../../src/phasesweep/formats.py) to one above `main`'s ([persisted-format rules](../../../AGENTS.md#compatibility-and-persisted-formats)). Then match `TARGET_STUDY_SCHEMA_VERSION` and `TARGET_BINDING_SCHEMA_VERSION` in [`make_ledger_fixtures.py`](../make_ledger_fixtures.py) to them and update the schema columns in the inventory. Later layout changes on the same branch keep those numbers; regenerate the fixture after each one.
 
 The generator keeps the trainer environment and its checksum independent of the generating host.
 
