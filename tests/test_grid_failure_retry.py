@@ -7,8 +7,10 @@ some cell failed, says so through its survivorship check.
 from __future__ import annotations
 
 import logging
+import signal
 from pathlib import Path
 
+import optuna
 import pytest
 
 import phasesweep.engine.phase as phase_ops
@@ -21,10 +23,11 @@ from phasesweep.engine.errors import (
     PhaseTrialsInfeasibleError,
     TrialTargetRefusedError,
 )
+from phasesweep.engine.optuna import _trial_run_state, _trial_target
 from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
-from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR
+from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.study_policy import _load_phase_policy_state
-from phasesweep.errors import REJUDGE_BOUNDS_STEP
+from phasesweep.errors import REJUDGE_BOUNDS_STEP, PhaseSweepError
 from tests.conftest import (
     bounded_metric,
     invoke_cli_boundary,
@@ -32,6 +35,7 @@ from tests.conftest import (
     phase_study,
     phase_trials,
     study_name,
+    trial_outcome,
     write_flaky_trainer,
     write_trainer,
 )
@@ -167,6 +171,77 @@ def test_seeded_random_retries_a_failed_repeat_member_in_its_group(tmp_path: Pat
     assert winner.repeats is not None
     assert sorted(member["trial_number"] for member in winner.repeats["members"]) == [1, 2, 3]
     assert len(calls.read_text().splitlines()) == 4
+
+
+@pytest.mark.parametrize("retry", ["WAITING", "RUNNING", "INTERRUPTED", "COMPLETE", "FAIL"])
+def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> None:
+    """The target counts a retry as spent while it is queued, running or owed a rerun, as once it finished, so status and a captured snapshot never show a target its settlement takes back."""
+    phase = Phase(
+        name="p",
+        n_trials=4,
+        sampler=Sampler(type="random", seed=0),
+        search_space={"x": IntParam(type="int", low=1, high=9)},
+        repeats=Repeats(key="seed", values=[1, 2]),
+    )
+    study = optuna.create_study()
+    study.add_trial(optuna.trial.create_trial(state=optuna.trial.TrialState.COMPLETE, value=1.0))
+    study.add_trial(optuna.trial.create_trial(state=optuna.trial.TrialState.FAIL))
+    state = "FAIL" if retry == "INTERRUPTED" else retry
+    study.add_trial(
+        optuna.trial.create_trial(
+            state=optuna.trial.TrialState[state],
+            value=1.0 if retry == "COMPLETE" else None,
+            user_attrs={
+                RERUN_OF_ATTR: 1,
+                **({TRIAL_OUTCOME_ATTR: trial_outcome(1, "interrupted")} if state != retry else {}),
+            },
+        )
+    )
+    # A failed retry leaves its member owing one more, which the target's remainder pays for.
+    assert _trial_target(phase, study.get_trials()) == (4 if retry == "FAIL" else 3)
+
+
+@pytest.mark.integration
+def test_an_interrupted_member_retry_keeps_its_slot_when_the_target_rises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retry interrupted before it finished still spends its slot of ``n_trials``: a target one above it reruns that retry and starts no member of a group it cannot fill."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=1)
+
+    def experiment(target: int) -> Experiment:
+        phase = Phase(
+            name="p",
+            n_trials=target,
+            sampler=Sampler(type="random", seed=0),
+            search_space={"x": IntParam(type="int", low=1, high=9)},
+            repeats=Repeats(key="seed", values=[1, 2]),
+        )
+        return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(experiment(2))
+    # A Ctrl-C lands as the retry launches, so it is recorded interrupted and owes a rerun.
+    shutdowns = iter([signal.SIGINT])
+    with monkeypatch.context() as patch:
+        patch.setattr(phase_ops, "servicing_shutdown_signal", lambda: next(shutdowns, None))
+        with pytest.raises(PhaseSweepError, match="interrupted trial left to rerun"):
+            run_experiment(experiment(3))
+    assert len(calls.read_text().splitlines()) == 2
+
+    raised = experiment(4)
+    winner = run_experiment(raised)["p"]
+
+    trials = phase_trials(raised)
+    assert [_trial_run_state(trial) for trial in trials] == [
+        "FAIL",
+        "COMPLETE",
+        "INTERRUPTED",
+        "COMPLETE",
+    ]
+    assert trials[3].user_attrs[RERUN_OF_ATTR] == 2
+    assert winner.repeats is not None
+    assert sorted(member["trial_number"] for member in winner.repeats["members"]) == [1, 3]
+    assert len(calls.read_text().splitlines()) == 3
 
 
 @pytest.mark.integration

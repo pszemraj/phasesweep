@@ -379,7 +379,7 @@ def drawn_cells(phase: Phase, *, retried: int) -> int | None:
     ``search_space``, so a remainder never starts a partial group.
 
     :param Phase phase: Phase whose target is split into draws and retries.
-    :param int retried: Finished attempts beyond the first at their draw position.
+    :param int retried: Attempts beyond the first at their draw position, finished or still owed.
     :return int | None: The draws, or ``None`` when every slot of the target draws.
     """
     if phase.sampler.type == "grid":
@@ -401,7 +401,7 @@ def retry_target_ceiling(phase: Phase, *, finished: int, measured: int, retried:
     :param Phase phase: Phase whose ceiling is computed.
     :param int finished: Finished attempts its study holds, interrupted ones left out.
     :param int measured: Draws that have a COMPLETE attempt, feasible or not.
-    :param int retried: Finished attempts beyond the first at their draw position.
+    :param int retried: Attempts beyond the first at their draw position, finished or still owed.
     :return int | None: The ceiling, or ``None`` when the phase is unrestricted.
     """
     if not phase_draws(phase):

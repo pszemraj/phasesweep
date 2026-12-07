@@ -207,14 +207,31 @@ def _measured_draw_positions(trials: Sequence[optuna.trial.FrozenTrial]) -> set[
 
 
 def _retried_attempts(trials: Sequence[optuna.trial.FrozenTrial]) -> int:
-    """Count the finished attempts beyond the first at their draw position: retries spent.
+    """Count the attempts beyond the first at their draw position that finished or will: retries spent.
+
+    A retry spends its slot of ``n_trials`` once it exists, so a queued or running one, and an
+    interrupted one its draw still owes a rerun, count with the finished ones. Counting only
+    finished retries leaves a pending retry's slot looking free, and a raised seeded random
+    target then sizes a whole group into it that the retry later takes back.
 
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of one study.
-    :return int: Finished attempts that retried a draw an earlier finished attempt holds.
+    :return int: Attempts that retry a draw an earlier attempt holds, finished or still owed.
     """
     positions = _draw_positions(trials)
-    finished = _finished_trials(trials)
-    return len(finished) - len({positions[trial.number] for trial in finished})
+    measured = _measured_draw_positions(trials)
+    named = {trial.user_attrs.get(RERUN_OF_ATTR) for trial in trials}
+    holding = [positions[trial.number] for trial in _finished_trials(trials)]
+    holding += [
+        positions[trial.number]
+        for trial in trials
+        if not trial.state.is_finished()
+        or (
+            _trial_interrupted(trial)
+            and trial.number not in named
+            and positions[trial.number] not in measured
+        )
+    ]
+    return len(holding) - len(set(holding))
 
 
 def _trial_target(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> int:
