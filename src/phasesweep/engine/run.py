@@ -66,7 +66,6 @@ from phasesweep.formats import GENERATION_SUMMARY_SCHEMA_VERSION
 from phasesweep.plan_report import DryRunOutlook, PhaseOutlook, PlanReport
 from phasesweep.run_report import (
     duration_text,
-    phase_warning,
     progress_line,
     report,
     run_totals,
@@ -79,6 +78,7 @@ from phasesweep.runtime.shutdown import (
     service_pending_shutdown,
     signal_handler_scope,
 )
+from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.tracking.records import MLFLOW_GENERATION_ID_MAX_LENGTH
 
 if TYPE_CHECKING:
@@ -492,12 +492,10 @@ def _phase_counts(
         standing = _winning_trials(winner.trial_number, winner.attempt_id, winner.repeats)
         producers = producing_attempts(studies)
         for warning in reused_checkpoint_warnings(producers, standing):
-            log.warning(phase_warning(experiment, phase.name, warning))
+            log.warning(PhaseWarning(phase.name, warning))
     except (PhaseSweepError, OSError) as exc:
         log.warning(
-            phase_warning(
-                experiment, phase.name, f"Could not count its trials for the run summary: {exc}"
-            )
+            PhaseWarning(phase.name, f"Could not count its trials for the run summary: {exc}")
         )
         return None
     trials = [] if study is None else study.get_trials(deepcopy=False)
@@ -620,8 +618,6 @@ def _run_experiment_inner(
 
         if ledger is None:
             outlooks.append(PhaseOutlook(phase.name))
-            if hold is not None:
-                hold.phase = phase.name
             previews.append(_preview_phase(experiment, phase, inherited, recorded, outlooks[-1]))
             winner = previews[-1].winner
         else:

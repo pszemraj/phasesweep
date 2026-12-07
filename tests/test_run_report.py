@@ -23,11 +23,7 @@ from phasesweep import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sampler
 from phasesweep.engine.paths import _phase_dir
-from phasesweep.engine.progress import (
-    _warn_deferred_extraction,
-    _warn_restarted_rerun,
-    log_trial_line,
-)
+from phasesweep.engine.progress import _warn_deferred_extraction, log_trial_line
 from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.state import (
     DURATION_ATTR,
@@ -37,14 +33,13 @@ from phasesweep.engine.state import (
     PhaseCounts,
     Winner,
 )
-from phasesweep.engine.trial import _report_notices
 from phasesweep.evidence.evaluation import run_extractor
 from phasesweep.evidence.models import LogRegexExtractor, WandbSummaryRequiredGate
 from phasesweep.plan_report import PlanReport
-from phasesweep.run_report import banner, interrupted_clause, phase_warning, summary
+from phasesweep.run_report import banner, interrupted_clause, summary
 from phasesweep.runtime.console import ConsoleHandler, held_warnings
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
-from phasesweep.runtime.terminal import REPORT_LOGGER, ReportBlock, command_line
+from phasesweep.runtime.terminal import REPORT_LOGGER, PhaseWarning, ReportBlock, command_line
 from tests.conftest import (
     FAKE_TRAIN_METRIC,
     grid_experiment,
@@ -64,9 +59,14 @@ STAMP = "12:00:00  "
 OOM = "non-zero exit code 1; stderr: torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"
 
 
-def console(block: ReportBlock, width: int = 80) -> list[str]:
+def console(block: ReportBlock, width: int = 80, *, phase_width: int = 0) -> list[str]:
     """Draw ``block`` as the console prints it: the time before the first line, blanks after."""
-    lines = block.render(width - len(STAMP), color=False)
+    room = width - len(STAMP)
+    lines = (
+        block.render(room, color=False, phase_width=phase_width)
+        if isinstance(block, PhaseWarning)
+        else block.render(room, color=False)
+    )
     return [(STAMP if index == 0 else " " * len(STAMP)) + line for index, line in enumerate(lines)]
 
 
@@ -342,27 +342,22 @@ ADVICE = (
     ],
 )
 def test_a_phase_warning_sits_in_the_phase_column_of_its_phase(
-    experiment: Experiment, width: int, expected: list[str]
+    width: int, expected: list[str]
 ) -> None:
     """A warning about a phase reads like a trial line of it, its text hanging under ``warning:``'s."""
-    warning = phase_warning(experiment, "depth", ADVICE)
-    assert console(warning, width) == expected
+    warning = PhaseWarning("depth", ADVICE)
+    assert console(warning, width, phase_width=13) == expected
     # run.log keeps the bracketed phase tag its readers match on.
     assert str(warning) == f"[depth] {ADVICE}"
 
 
-def test_a_trial_warning_names_its_trial_and_keeps_a_long_path_whole(
-    experiment: Experiment,
-) -> None:
+def test_a_trial_warning_names_its_trial_and_keeps_a_long_path_whole() -> None:
     """The trial leads the text on the console, ``run.log`` keeps ``[phase/trial_N]``, and the path never breaks."""
     path = "/runs/lr/trial_00003__0123456789abcdef0123456789abcdef"
-    warning = phase_warning(
-        experiment,
-        "learning_rate",
-        f"Reruns in {path}, where a finished attempt is overwritten.",
-        trial=3,
+    warning = PhaseWarning(
+        "learning_rate", f"Reruns in {path}, where a finished attempt is overwritten.", trial=3
     )
-    assert console(warning, 60) == [
+    assert console(warning, 60, phase_width=13) == [
         "12:00:00  learning_rate  warning: trial 3: Reruns in",
         f"                                  {path},",
         "                                  where a finished attempt",
@@ -371,36 +366,22 @@ def test_a_trial_warning_names_its_trial_and_keeps_a_long_path_whole(
     assert str(warning).startswith("[learning_rate/trial_3] Reruns in /runs/lr/")
 
 
-def _rerun_warning(experiment: Experiment, tmp_path: Path) -> None:
-    """Log the warning of a rerun that starts over in a reused directory."""
-    _warn_restarted_rerun(
-        experiment, "depth", 4, 2, tmp_path / "trial_00004", "its checkpoint is unreadable"
-    )
-
-
-def _finished_training_warning(experiment: Experiment, tmp_path: Path) -> None:
+def _finished_training_warning(tmp_path: Path) -> None:
     """Log the warning of a trial whose finished training was not extracted."""
-    _warn_deferred_extraction(experiment, "attempt-column-test", "depth", 3, persistent=True)
+    _warn_deferred_extraction("attempt-column-test", "depth", 3, persistent=True)
 
 
-def _nonnumeric_capture_warning(experiment: Experiment, tmp_path: Path) -> None:
+def _nonnumeric_capture_warning(tmp_path: Path) -> None:
     """Log the warning of a log pattern that skipped captures which are not numbers."""
     (tmp_path / "stdout.log").write_text("loss=bad\nloss=0.5\n")
     ctx = make_trial_context(tmp_path, phase="depth", trial_id=5)
     pattern = LogRegexExtractor(type="log_regex", pattern=r"loss=(?P<value>\S+)", select="last")
     assert run_extractor(ctx, pattern) == 0.5
-    _report_notices(experiment, ctx)
 
 
 @pytest.mark.parametrize(
     ("emit", "trial", "text"),
     [
-        (
-            _rerun_warning,
-            4,
-            "reruns trial 2 from step 0 with the same parameters in {tmp}/trial_00004 because "
-            "its checkpoint is unreadable.",
-        ),
         (
             _finished_training_warning,
             3,
@@ -415,24 +396,23 @@ def _nonnumeric_capture_warning(experiment: Experiment, tmp_path: Path) -> None:
             "exclude delimiters around the number.",
         ),
     ],
-    ids=["rerun", "finished-training", "nonnumeric-capture"],
+    ids=["finished-training", "nonnumeric-capture"],
 )
 def test_a_warning_about_one_trial_prints_in_its_phase_column_and_reads_bracketed_in_the_log(
-    experiment: Experiment,
     caplog: pytest.LogCaptureFixture,
     tmp_path: Path,
-    emit: Callable[[Experiment, Path], None],
+    emit: Callable[[Path], None],
     trial: int,
     text: str,
 ) -> None:
     """A trial's warning is one block: the phase column and ``trial N:`` say where, ``run.log`` keeps ``[phase/trial_N]``."""
     with caplog.at_level(logging.WARNING):
-        emit(experiment, tmp_path)
-    (record,) = [item for item in caplog.records if isinstance(item.msg, ReportBlock)]
+        emit(tmp_path)
+    (record,) = [item for item in caplog.records if isinstance(item.msg, PhaseWarning)]
     assert record.levelno == logging.WARNING
     body = text.format(tmp=tmp_path)
     assert str(record.msg) == f"[depth/trial_{trial}] {body}"
-    rendered = console(record.msg, 100)
+    rendered = console(record.msg, 100, phase_width=13)
     assert rendered[0].startswith(f"{STAMP}depth          warning: trial {trial}: ")
     # The column holds the words whole, so the console shows exactly the log's text.
     words = " ".join(" ".join(line.split()) for line in rendered)
@@ -440,25 +420,24 @@ def test_a_warning_about_one_trial_prints_in_its_phase_column_and_reads_brackete
 
 
 def test_the_console_prints_a_phase_warning_beside_its_phase_and_styles_its_label(
-    experiment: Experiment, redirect_stderr: Callable[..., FakeStderr]
+    redirect_stderr: Callable[..., FakeStderr],
 ) -> None:
-    """A warning-level record carrying the block reaches stderr as the block draws itself."""
+    """A warning-level record carrying the block reaches stderr as the block draws itself, in the column the command sized."""
+    warning = record("phasesweep.engine.phase", logging.WARNING, PhaseWarning("depth", ADVICE))
     plain = redirect_stderr()
-    ConsoleHandler().handle(
-        record(
-            "phasesweep.engine.phase", logging.WARNING, phase_warning(experiment, "depth", ADVICE)
-        )
-    )
+    console_handler = ConsoleHandler()
+    console_handler.phase_width = 13
+    console_handler.handle(warning)
     assert plain.getvalue().splitlines()[0] == (
         "12:00:00  depth          warning: no trial beat the configuration it inherited:"
     )
     styled = redirect_stderr(tty=True)
-    ConsoleHandler().handle(
-        record(
-            "phasesweep.engine.phase", logging.WARNING, phase_warning(experiment, "depth", ADVICE)
-        )
-    )
+    console_handler.handle(warning)
     assert styled.getvalue().startswith("12:00:00  depth          \x1b[33mwarning:\x1b[0m no trial")
+    # A command that sized no column pads the phase to its own name.
+    unsized = redirect_stderr()
+    ConsoleHandler().handle(warning)
+    assert unsized.getvalue().startswith("12:00:00  depth  warning: no trial beat")
 
 
 def _closing(
@@ -715,6 +694,35 @@ def test_a_dry_run_prints_an_engine_warning_in_its_plan_and_nowhere_above_it(
     assert lines[warned[0]].startswith("       warning: reused winner ran under")
 
 
+def test_a_dry_run_prints_a_gpu_pool_warning_under_its_phase_in_the_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The GPU pool names the phase it resolved, so the plan shows its warning there and nowhere above."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "500")
+    monkeypatch.setattr(
+        "phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([0], {"0": "GPU-a"})
+    )
+    phase = Phase(
+        name="a",
+        n_trials=2,
+        n_jobs=2,
+        gpu_ids=[0],
+        sampler=Sampler(type="random", seed=0),
+        search_space={"a_x": IntParam(type="int", low=0, high=10)},
+    )
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=write_constant_trainer(tmp_path), phases=[phase]
+    )
+    config = write_experiment_config(tmp_path / "gpu.yaml", experiment)
+    assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
+    lines = capsys.readouterr().err.splitlines()
+    warned = [i for i, line in enumerate(lines) if "Excess trials will queue" in line]
+    assert len(warned) == 1
+    assert warned[0] > lines.index("  plan")
+    assert lines[warned[0]].startswith("       warning: n_jobs=2 but only 1 GPU device(s)")
+
+
 def test_a_preview_that_ends_in_a_refusal_prints_the_warnings_it_held(
     redirect_stderr: Callable[..., FakeStderr],
 ) -> None:
@@ -729,7 +737,7 @@ def test_a_preview_that_ends_in_a_refusal_prints_the_warnings_it_held(
             raise RuntimeError
     finally:
         logging.getLogger().removeHandler(handler)
-    assert [record.getMessage() for _phase, record in hold.held] == ["held"]
+    assert [record.getMessage() for record in hold.held] == ["held"]
     assert stderr.getvalue() == "warning: held\n"
 
 

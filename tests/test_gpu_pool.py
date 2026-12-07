@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
 import resource
 import shlex
@@ -161,18 +162,16 @@ def test_ambient_cuda_visibility_fails_when_nvidia_smi_is_broken_on_gpu_host(
     with pytest.raises(GpuConfigurationError, match="could not enumerate GPUs.*no GPU locks"):
         GpuPool.for_phase(make_experiment().phases[0])
 
-    pool = GpuPool.for_phase(make_experiment(allow_no_gpu_isolation=True).phases[0])
+    with caplog.at_level(logging.WARNING, logger="phasesweep.runtime.gpu"):
+        pool = GpuPool.for_phase(make_experiment(allow_no_gpu_isolation=True).phases[0])
     with pool.acquire() as assignment:
         assert assignment.visible_devices == visible
-    # The pool hands its warnings to the caller that knows the phase, not to the log.
-    assert caplog.records == []
-    notices = " ".join(pool.notices)
     if ambient is None:
         assert pool._devices == []
-        assert "allow_no_gpu_isolation: true" in notices
+        assert any("allow_no_gpu_isolation: true" in record.message for record in caplog.records)
     else:
-        assert "trials run without GPU host locks and with CUDA_VISIBLE_DEVICES=''" in notices
-        assert "or CUDA isolation" not in notices
+        assert "trials run without GPU host locks and with CUDA_VISIBLE_DEVICES=''" in caplog.text
+        assert "or CUDA isolation" not in caplog.text
 
 
 @pytest.mark.parametrize(

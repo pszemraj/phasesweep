@@ -61,8 +61,6 @@ from phasesweep.engine.progress import (
     _log_reruns,
     _log_trial_start,
     _warn_deferred_extraction,
-    _warn_restarted_rerun,
-    log_gpu_notices,
     log_trial_line,
 )
 from phasesweep.engine.repeats import study_repeat_axis
@@ -147,7 +145,7 @@ from phasesweep.errors import (
     as_sentence,
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
-from phasesweep.run_report import phase_start, phase_warning, report
+from phasesweep.run_report import phase_start, report
 from phasesweep.runtime.gpu import GpuLeaseCancelledError, GpuLeaseTimeoutError, GpuPool
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import write_attempt_lifecycle
@@ -159,7 +157,7 @@ from phasesweep.runtime.shutdown import (
     servicing_shutdown_signal,
     shutdown_raised_over,
 )
-from phasesweep.runtime.terminal import plural
+from phasesweep.runtime.terminal import PhaseWarning, plural
 
 if TYPE_CHECKING:
     from phasesweep.tracking.session import DeliveryTally
@@ -593,13 +591,13 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
     trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
     if directory.restart_reason is not None:
-        _warn_restarted_rerun(
-            experiment,
-            phase.name,
-            trial.number,
-            trial.user_attrs.get(RERUN_OF_ATTR),
-            trial_dir,
-            directory.restart_reason,
+        log.warning(
+            PhaseWarning(
+                phase.name,
+                f"reruns trial {trial.user_attrs.get(RERUN_OF_ATTR)} from step 0 with the same "
+                f"parameters in {trial_dir} because {directory.restart_reason}.",
+                trial=trial.number,
+            )
         )
     trial.set_user_attr(OVERRIDES_ATTR, json.dumps(overrides, default=str, sort_keys=True))
     try:
@@ -641,7 +639,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             except (OSError, ValueError, RuntimeError) as exc:
                 _refuse_launch_during_shutdown()
                 reason = f"MLflow run preparation: {exc}"
-                log.warning(phase_warning(experiment, phase.name, reason, trial=trial.number))
+                log.warning(PhaseWarning(phase.name, reason, trial=trial.number))
                 trial.set_user_attr(FAILURE_REASON_ATTR, reason)
                 if run.optimize_deadline is not None and time.monotonic() >= run.optimize_deadline:
                     raise _InterruptedTrialError(reason, report_reason=False) from exc
@@ -723,9 +721,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         except ProcessCleanupUncertainError as exc:
             raise PhaseSweepShutdown(signum, ShutdownCleanupReport(signum, True, ())) from exc
         if settlement.refused is not None:
-            log.warning(
-                phase_warning(experiment, phase.name, settlement.refused, trial=trial.number)
-            )
+            log.warning(PhaseWarning(phase.name, settlement.refused, trial=trial.number))
         if settlement.state == "EVIDENCE_PENDING":
             raise PhaseSweepShutdown(signum, ShutdownCleanupReport(signum, True, ()))
         if settlement.failure is None:
@@ -754,7 +750,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     check_shutdown_after_trainer_exit()
     verdict = result_verdict(result, can_wait=experiment.persistent)
     if verdict is None:
-        _warn_deferred_extraction(experiment, attempt_id, phase.name, trial.number, persistent=True)
+        _warn_deferred_extraction(attempt_id, phase.name, trial.number, persistent=True)
         left_running = _TrialLeftRunning(
             tracker_unreadable(
                 f"Trial {trial.number} in phase {phase.name!r} finished training, but the "
@@ -766,9 +762,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     if result.deadline_exhausted:
         run.stop_for_deadline()
         if experiment.persistent and _completed_trainer_duration(trial, None) is not None:
-            _warn_deferred_extraction(
-                experiment, attempt_id, phase.name, trial.number, persistent=True
-            )
+            _warn_deferred_extraction(attempt_id, phase.name, trial.number, persistent=True)
             left_running = _TrialLeftRunning(
                 phase_timeout(
                     f"Phase {phase.name!r} timed out via {run.timeout_source} "
@@ -857,11 +851,7 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             if settlement.state == "EVIDENCE_PENDING":
                 if isinstance(attempt_id, str) and (recorded is None or not persistent):
                     _warn_deferred_extraction(
-                        run.experiment,
-                        attempt_id,
-                        run.phase.name,
-                        trial.number,
-                        persistent=persistent,
+                        attempt_id, run.phase.name, trial.number, persistent=persistent
                     )
             elif recorded is None:
                 if settlement.failure is not None:
@@ -871,12 +861,7 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                 else:
                     if settlement.refused is not None:
                         log.warning(
-                            phase_warning(
-                                run.experiment,
-                                run.phase.name,
-                                settlement.refused,
-                                trial=trial.number,
-                            )
+                            PhaseWarning(run.phase.name, settlement.refused, trial=trial.number)
                         )
                     _record_outcome(run, trial, "interrupted", cause=interruption_cause(exc.signum))
             raise
@@ -1168,7 +1153,6 @@ def _run_phase(
         phase,
         cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"),
     )
-    log_gpu_notices(experiment, phase, gpu_pool)
     _require_launch_time(experiment, phase, deadline)
     optimize_deadline = None if deadline is None else deadline.at
     if experiment.mlflow is not None:

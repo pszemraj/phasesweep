@@ -33,7 +33,7 @@ from phasesweep.engine.state import (
 from phasesweep.engine.trial import TrialResult, record_trial_result
 from phasesweep.evidence.evaluation import GateResult
 from phasesweep.evidence.models import JsonEnvelopeExtractor, JsonExtractor, LogRegexExtractor
-from phasesweep.run_report import PhaseWarning
+from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.tracking.publication import _accepted_projection
 from tests.conftest import (
     invoke_cli,

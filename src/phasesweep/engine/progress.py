@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Hashable, Mapping, Sequence
-from pathlib import Path
 
 import optuna
 
@@ -18,9 +17,8 @@ from phasesweep.engine.optuna import _trial_count_state
 from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, RERUN_OF_ATTR
 from phasesweep.evidence.models import compile_wandb_query, is_extremum_key
-from phasesweep.run_report import duration_text, phase_warning, progress_line, report
-from phasesweep.runtime.gpu import GpuPool
-from phasesweep.runtime.terminal import Style, objective_text, param_facts, param_text
+from phasesweep.run_report import duration_text, progress_line, report
+from phasesweep.runtime.terminal import PhaseWarning, Style, objective_text, param_facts, param_text
 
 # Warnings keep the phase channel that run.log readers match on.
 log = logging.getLogger("phasesweep.engine.phase")
@@ -44,16 +42,10 @@ def _warn_once(logger: logging.Logger, key: Hashable, message: object, *args: ob
 
 
 def _warn_deferred_extraction(
-    experiment: Experiment,
-    attempt_id: str,
-    phase_name: str,
-    trial_number: int,
-    *,
-    persistent: bool,
+    attempt_id: str, phase_name: str, trial_number: int, *, persistent: bool
 ) -> None:
     """Explain once across shutdown and reconciliation what becomes of unextracted training.
 
-    :param Experiment experiment: The experiment, for the width of the phase-name column.
     :param str attempt_id: Attempt whose completed training was not extracted.
     :param str phase_name: Owning phase.
     :param int trial_number: Trial number within that phase.
@@ -69,47 +61,8 @@ def _warn_deferred_extraction(
     _warn_once(
         log,
         ("deferred-extraction", attempt_id),
-        phase_warning(experiment, phase_name, message, trial=trial_number),
+        PhaseWarning(phase_name, message, trial=trial_number),
     )
-
-
-def _warn_restarted_rerun(
-    experiment: Experiment,
-    phase_name: str,
-    trial_number: int,
-    source: object,
-    trial_dir: Path,
-    reason: str,
-) -> None:
-    """Warn that a rerun starts over from step 0 in the directory it reuses.
-
-    :param Experiment experiment: The experiment, for the width of the phase-name column.
-    :param str phase_name: Owning phase.
-    :param int trial_number: The rerunning trial.
-    :param object source: The trial it reruns, as its record names it.
-    :param Path trial_dir: The directory it runs in.
-    :param str reason: Why the trainer cannot continue from the earlier attempt.
-    """
-    log.warning(
-        phase_warning(
-            experiment,
-            phase_name,
-            f"reruns trial {source} from step 0 with the same parameters in {trial_dir} "
-            f"because {reason}.",
-            trial=trial_number,
-        )
-    )
-
-
-def log_gpu_notices(experiment: Experiment, phase: Phase, pool: GpuPool) -> None:
-    """Log the warnings a phase's GPU pool found, under the phase.
-
-    :param Experiment experiment: The experiment, for the width of the phase-name column.
-    :param Phase phase: The phase the pool was resolved for.
-    :param GpuPool pool: The phase's resolved pool.
-    """
-    for notice in pool.notices:
-        log.warning(phase_warning(experiment, phase.name, notice))
 
 
 def _configuration_tail(phase: Phase, params: Mapping[str, object]) -> list[str]:
@@ -258,8 +211,7 @@ def _log_reruns(
     if len(overwriting) == 1:
         number, name = overwriting[0]
         log.warning(
-            phase_warning(
-                experiment,
+            PhaseWarning(
                 phase.name,
                 f"Reruns in {_phase_dir(experiment, phase.name) / name}, where a finished "
                 "attempt's model can be overwritten. "
@@ -269,8 +221,7 @@ def _log_reruns(
         )
     elif overwriting:
         log.warning(
-            phase_warning(
-                experiment,
+            PhaseWarning(
                 phase.name,
                 f"{len(overwriting)} reruns write where finished attempts' models can be "
                 'overwritten. See docs/runtime.md ("Interrupted trials rerun").',
@@ -291,8 +242,7 @@ def _log_reruns(
             else f"{len(continuing)} trials rerun"
         )
         log.warning(
-            phase_warning(
-                experiment,
+            PhaseWarning(
                 phase.name,
                 f"{rerunning} in an earlier attempt's directory. W&B "
                 f"{', '.join(repr(key) for key in unmerged)} is read from the rerun's run "

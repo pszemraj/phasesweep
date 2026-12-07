@@ -65,7 +65,6 @@ from phasesweep.errors import (
     operator_step,
 )
 from phasesweep.formats import ATTEMPT_REGISTRY_SCHEMA_VERSION, TRACKING_RECEIPT_SCHEMA_VERSION
-from phasesweep.run_report import phase_warning
 from phasesweep.runtime.files import (
     UnsafePrivatePathError,
     journal_file_path,
@@ -90,6 +89,7 @@ from phasesweep.runtime.reaper import (
     stale_trial_process_decision,
 )
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, servicing_shutdown_signal
+from phasesweep.runtime.terminal import PhaseWarning
 
 if TYPE_CHECKING:
     from phasesweep.engine.trial import TrialResult
@@ -644,7 +644,6 @@ def _settle_stale_attempt(
                     None if terminal else partial(_record_recovery_interruption, study, trial)
                 ),
                 inspection_messages=report.inspection_messages,
-                experiment=experiment,
             )
         except ProcessCleanupUncertainError:
             report.uncertain_attempt_ids.add(record.attempt_id)
@@ -780,7 +779,6 @@ def _registry_attempt_fail_stale_trial(
         confirm=confirm,
         before_signal=require_owning_ledger,
         inspection_messages=report.inspection_messages,
-        experiment=experiment,
     )
     if not confirm:
         return "inspected"
@@ -788,8 +786,7 @@ def _registry_attempt_fail_stale_trial(
         return "recovered"
     if unreachable:
         log.warning(
-            phase_warning(
-                experiment,
+            PhaseWarning(
                 record.phase_name,
                 f"Attempt registry entry {entry_path} references storage that cannot be "
                 "read right now; the stale trial will be retried on a later run.",
@@ -886,8 +883,7 @@ def _preflight_active_attempts(
                 except (OSError, UnsafePrivatePathError) as exc:
                     report.unreceipted_attempt_ids.add(attempt_id)
                     log.warning(
-                        phase_warning(
-                            experiment,
+                        PhaseWarning(
                             entry.record.phase_name,
                             f"Could not record the cleanup receipt for tracking operation "
                             f"{attempt_id}: {exc}. Its registry entry is retained for a later "
@@ -933,12 +929,10 @@ def _resolve_attempt(
     before_signal: Callable[[], None] | None = None,
     before_terminate: Callable[[], None] | None = None,
     inspection_messages: dict[_AttemptRecord, str] | None = None,
-    experiment: Experiment,
 ) -> bool:
     """Inspect or clean one attempt using its durable lifecycle and process identity.
 
     :param _AttemptRecord record: Attempt identity and evidence directory to resolve.
-    :param Experiment experiment: The experiment, for the width of the phase-name column.
     :param str context: Discovery source, including its registry path or study and trial.
     :param OperatorAction evidence_action: Remedy for invalid lifecycle or identity evidence.
     :param bool confirm: Clean the process group; False validates evidence without signalling.
@@ -968,10 +962,7 @@ def _resolve_attempt(
         :param str decision: Operator-facing process or lifecycle decision.
         """
         text = f"Attempt {record.attempt_id}: {decision}"
-        log.log(
-            level,
-            phase_warning(experiment, record.phase_name, text, trial=record.trial_number),
-        )
+        log.log(level, PhaseWarning(record.phase_name, text, trial=record.trial_number))
 
     def report(decision: str, *, level: int = logging.WARNING) -> None:
         """Defer a preview until all discovery sources have inspected the attempt.
@@ -1314,7 +1305,6 @@ def _recover_completed_trial(
 
     warn_deferred = partial(
         _warn_deferred_extraction,
-        current,
         record.attempt_id,
         record.phase_name,
         trial.number,
@@ -1375,8 +1365,7 @@ def _recover_completed_trial(
         if report.unreadable_tracker is None:
             report.unreadable_tracker = result.failure_reason
         log.warning(
-            phase_warning(
-                current,
+            PhaseWarning(
                 record.phase_name,
                 f"Completed orphan attempt {record.attempt_id} stays pending; its tracker could "
                 f"not be read: {result.failure_reason}",
@@ -1518,7 +1507,7 @@ def _fail_stale_running_trial(
         log.warning(
             settlement.refused
             if owner is None
-            else phase_warning(experiment, owner[1], settlement.refused, trial=trial.number)
+            else PhaseWarning(owner[1], settlement.refused, trial=trial.number)
         )
     if outcome is not None and outcome.metric is not None:
         from phasesweep.engine.evidence import _EvidenceVerification

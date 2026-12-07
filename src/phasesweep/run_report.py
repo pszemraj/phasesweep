@@ -43,9 +43,6 @@ report = logging.getLogger(REPORT_LOGGER)
 #: The word that marks a winner's line, and so the width of the column its facts hang under.
 _WINNER_WORD = "winner"
 
-#: The label that opens a phase warning, styled like the diagnostics the console prints.
-_WARNING_LABEL = "warning:"
-
 
 def _lay_out(
     label: str,
@@ -130,6 +127,15 @@ class ProgressLine(ReportBlock):
         return GAP.join([self.phase, *([facts] if facts else []), *note])
 
 
+def phase_column(experiment: Experiment) -> int:
+    """Return the width of the phase-name column of the run's progress lines and warnings.
+
+    :param Experiment experiment: The experiment whose phases the lines name.
+    :return int: The longest phase name.
+    """
+    return max(len(item.name) for item in experiment.phases)
+
+
 def progress_line(
     experiment: Experiment,
     phase: Phase,
@@ -153,66 +159,10 @@ def progress_line(
     :param str separator: Text between two facts, defaults to two spaces.
     :return ProgressLine: The block to log.
     """
-    width = max(len(item.name) for item in experiment.phases)
+    width = phase_column(experiment)
     return ProgressLine(
         phase.name, width, tuple(head), tuple(tail), note, note_label, marked, separator
     )
-
-
-@dataclass(frozen=True)
-class PhaseWarning(ReportBlock):
-    """A warning about one phase or one of its trials, drawn in the phase column of its lines.
-
-    ``str()`` keeps the ``[phase] text`` form ``run.log`` readers match on.
-    """
-
-    phase: str
-    label_width: int
-    text: str
-    trial: int | None = None
-
-    @property
-    def body(self) -> str:
-        """Return the text led by its trial, for a place that already names the phase.
-
-        :return str: For example ``trial 3: Reruns in ...``, or the text alone.
-        """
-        return self.text if self.trial is None else f"trial {self.trial}: {self.text}"
-
-    def render(self, width: int, *, color: bool) -> list[str]:
-        """Draw the warning beside the phase name, its continuation lines under its text.
-
-        :param int width: Columns available to each line.
-        :param bool color: Whether to style the ``warning:`` label.
-        :return list[str]: The lines of the block.
-        """
-        lead = f"{self.phase:<{self.label_width}}{GAP}"
-        lines = fit_lines(self.body, width - len(lead), label=_WARNING_LABEL)
-        lines[0] = paint_word(lines[0], _WARNING_LABEL, "warning", color=color)
-        return hang(lead, lines)
-
-    def __str__(self) -> str:
-        """Return the warning on one line, led by the phase (and trial) in brackets.
-
-        :return str: The one-line text.
-        """
-        tag = self.phase if self.trial is None else f"{self.phase}/trial_{self.trial}"
-        return f"[{tag}] {self.text}"
-
-
-def phase_warning(
-    experiment: Experiment, phase_name: str, text: str, *, trial: int | None = None
-) -> PhaseWarning:
-    """Build a warning whose phase-name column fits every phase of the experiment.
-
-    :param Experiment experiment: The experiment, for the width of the phase-name column.
-    :param str phase_name: The phase the warning is about.
-    :param str text: What to tell the reader, without the phase tag.
-    :param int | None trial: The trial the warning is about, if it is about one.
-    :return PhaseWarning: The block to pass to ``log.warning``.
-    """
-    width = max(len(phase_name), *(len(item.name) for item in experiment.phases))
-    return PhaseWarning(phase_name, width, text, trial)
 
 
 def winner_facts(winner: Winner, metric_name: str) -> tuple[list[str], list[str]]:

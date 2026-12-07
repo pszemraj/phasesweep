@@ -387,6 +387,48 @@ class ReportFields(ReportBlock):
 
 
 @dataclass(frozen=True)
+class PhaseWarning(ReportBlock):
+    """A warning about one phase or one of its trials, drawn in the phase column of its lines.
+
+    ``str()`` keeps the ``[phase] text`` form ``run.log`` readers match on. The record knows no
+    experiment: the console pads the phase name to the column its progress lines share.
+    """
+
+    phase: str
+    text: str
+    trial: int | None = None
+
+    @property
+    def body(self) -> str:
+        """Return the text led by its trial, for a place that already names the phase.
+
+        :return str: For example ``trial 3: Reruns in ...``, or the text alone.
+        """
+        return self.text if self.trial is None else f"trial {self.trial}: {self.text}"
+
+    def render(self, width: int, *, color: bool, phase_width: int = 0) -> list[str]:
+        """Draw the warning beside the phase name, its continuation lines under its text.
+
+        :param int width: Columns available to each line.
+        :param bool color: Whether to style the ``warning:`` label.
+        :param int phase_width: Width of the console's phase column; a longer name overflows it.
+        :return list[str]: The lines of the block.
+        """
+        lead = f"{self.phase:<{phase_width}}{GAP}"
+        lines = fit_lines(self.body, width - len(lead), label="warning:")
+        lines[0] = paint_word(lines[0], "warning:", "warning", color=color)
+        return hang(lead, lines)
+
+    def __str__(self) -> str:
+        """Return the warning on one line, led by the phase (and trial) in brackets.
+
+        :return str: The one-line text.
+        """
+        tag = self.phase if self.trial is None else f"{self.phase}/trial_{self.trial}"
+        return f"[{tag}] {self.text}"
+
+
+@dataclass(frozen=True)
 class Fact:
     """One line of a labelled block: prose that wraps, or a path that stays whole."""
 

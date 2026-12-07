@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from phasesweep.runtime.terminal import (
     GAP,
     REPORT_LOGGER,
+    PhaseWarning,
     ReportBlock,
     Style,
     fit_lines,
@@ -39,6 +40,9 @@ class ConsoleHandler(logging.Handler):
         """
         super().__init__()
         self._dry_run = dry_run
+        #: Width the phase name of a :class:`PhaseWarning` is padded to, so that it lines up with
+        #: the progress lines; the command that knows the experiment sets it.
+        self.phase_width = 0
 
     def emit(self, record: logging.LogRecord) -> None:
         """Write one record to stderr if the console shows it.
@@ -58,7 +62,9 @@ class ConsoleHandler(logging.Handler):
                 else time.strftime("%H:%M:%S", time.localtime(record.created)) + GAP
             )
             room = terminal_width(stream) - len(stamp)
-            if isinstance(record.msg, ReportBlock):
+            if isinstance(record.msg, PhaseWarning):
+                body = record.msg.render(room, color=color, phase_width=self.phase_width)
+            elif isinstance(record.msg, ReportBlock):
                 body = record.msg.render(room, color=color)
             elif report_line or record.levelno < logging.WARNING:
                 body = fit_lines(record.getMessage(), room)
@@ -77,12 +83,9 @@ class WarningHold(logging.Handler):
     """Collect the WARNING records logged under ``phasesweep``, for a plan that shows them itself."""
 
     def __init__(self) -> None:
-        """Start with nothing held and no phase being previewed."""
+        """Start with nothing held."""
         super().__init__(logging.WARNING)
-        #: The phase whose preview is running, which a warning that names no phase belongs to.
-        self.phase: str | None = None
-        #: Each held record with the phase being previewed when it was logged.
-        self.held: list[tuple[str | None, logging.LogRecord]] = []
+        self.held: list[logging.LogRecord] = []
 
     def emit(self, record: logging.LogRecord) -> None:
         """Keep a WARNING record; an error is left to print as it is logged.
@@ -90,7 +93,7 @@ class WarningHold(logging.Handler):
         :param logging.LogRecord record: The record being handled, under the handler's lock.
         """
         if record.levelno == logging.WARNING:
-            self.held.append((self.phase, record))
+            self.held.append(record)
 
 
 def _not_a_warning(record: logging.LogRecord) -> bool:
@@ -122,7 +125,7 @@ def held_warnings() -> Iterator[WarningHold]:
     except BaseException:
         for console in consoles:
             console.removeFilter(_not_a_warning)
-        for _phase, record in hold.held:
+        for record in hold.held:
             for console in consoles:
                 console.handle(record)
         raise

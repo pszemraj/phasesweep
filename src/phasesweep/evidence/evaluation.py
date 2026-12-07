@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import re
 import stat
@@ -70,6 +71,7 @@ from phasesweep.runtime.json import (
     strict_json_loads,
     versioned_object,
 )
+from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.runtime.time import utc_now_iso
 
 if TYPE_CHECKING:
@@ -81,6 +83,8 @@ if TYPE_CHECKING:
         RunBinding,
         RunIdentity,
     )
+
+log = logging.getLogger(__name__)
 
 
 def extractor_config_fingerprint(cfg: ObjectiveExtractor) -> str:
@@ -533,9 +537,6 @@ class TrialContext:
     # Configured value paths read so far from a file an earlier attempt of the trial wrote, and
     # ``wandb:<run id>`` once an earlier attempt's W&B run scored the capture.
     earlier_files: list[str] = field(default_factory=list, compare=False)
-    # What an extractor found worth a warning while it still returned a value, which the engine
-    # reports under the trial's phase.
-    notices: list[str] = field(default_factory=list, compare=False)
     # The baseline of the first later launch in a directory another attempt reused, whose stamps
     # say which shared files are still as this attempt left them, or why there is none to read.
     next_launch: EvidenceBaseline | str | None = field(default=None, compare=False)
@@ -861,9 +862,13 @@ def _extract_log_regex(
                 f"Pattern {cfg.pattern!r} matched in {target}, but no 'value' capture was "
                 f"numeric. {first_unparseable}"
             )
-        ctx.notices.append(
-            f"Pattern {cfg.pattern!r} skipped nonnumeric 'value' captures in {target}. "
-            f"{first_unparseable}"
+        log.warning(
+            PhaseWarning(
+                ctx.phase,
+                f"Pattern {cfg.pattern!r} skipped nonnumeric 'value' captures in {target}. "
+                f"{first_unparseable}",
+                trial=ctx.trial_id,
+            )
         )
     if result is None:
         # A resumed trainer that skips finished work prints nothing to its own stream. A
@@ -1108,12 +1113,11 @@ def locate_objective_position(
     value: float,
     *,
     deadline: float | None = None,
-) -> str | None:
+) -> None:
     """Add an accepted W&B objective's evaluation position, left unset when history gives none.
 
     A read that fails to start or to decode its response leaves the position unset like one
-    that finds no row, so it never voids the accepted measurement. The caller owns the experiment
-    and reports why the position is unknown.
+    that finds no row, so it never voids the accepted measurement.
 
     :param TrialContext ctx: Accepted attempt.
     :param ObjectiveExtractor cfg: Objective extractor.
@@ -1121,11 +1125,9 @@ def locate_objective_position(
     :param float value: Objective accepted from the scoring run's summary.
     :param float | None deadline: Remaining absolute monotonic execution deadline.
     :raises UnsafeProcessCleanupError: Worker cleanup is uncertain.
-    :return str | None: Why the position was left unset, or ``None`` when the read succeeded or
-        the objective is not a W&B one.
     """
     if not isinstance(cfg, WandbExtractor):
-        return None
+        return
     progress = json_path(provenance, "source", "evaluation", "progress")
     accepted = ctx.wandb_capture
     assert isinstance(accepted, tuple) and isinstance(progress, dict)
@@ -1145,9 +1147,10 @@ def locate_objective_position(
             deadline=deadline,
         )
     except (OSError, ValueError) as exc:
+        log.warning(
+            PhaseWarning(ctx.phase, f"objective position not recorded: {exc}", trial=ctx.trial_id)
+        )
         progress["value"] = None
-        return str(exc)
-    return None
 
 
 def _earlier_mlflow_bindings(ctx: TrialContext, binding: RunIdentity) -> list[RunBinding]:

@@ -1040,13 +1040,11 @@ def test_recovery_preview_names_trial_group_liveness(
         lambda pgids, **_: {pgid: signalled.append(pgid) or True for pgid in pgids},
     )
     record = _AttemptRecord("preview", tmp_path, tmp_path, "generation", "p", 0)
-    experiment = make_experiment()
     attempts_module._resolve_attempt(
         record,
         context="RUNNING trial 0",
         evidence_action=OperatorAction.RESTORE_TREE,
         confirm=False,
-        experiment=experiment,
     )
     assert not signalled
     should_signal = case in {"live", "leader_exited"}
@@ -1065,7 +1063,6 @@ def test_recovery_preview_names_trial_group_liveness(
                 context="RUNNING trial 0",
                 evidence_action=OperatorAction.RESTORE_TREE,
                 confirm=True,
-                experiment=experiment,
             )
     else:
         attempts_module._resolve_attempt(
@@ -1073,6 +1070,5 @@ def test_recovery_preview_names_trial_group_liveness(
             context="RUNNING trial 0",
             evidence_action=OperatorAction.RESTORE_TREE,
             confirm=True,
-            experiment=experiment,
         )
     assert signalled == ([12345] if should_signal else [])

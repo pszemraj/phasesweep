@@ -24,7 +24,7 @@ from typing import NamedTuple, TypedDict
 import optuna
 from optuna.trial import FrozenTrial
 
-from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment
+from phasesweep.config.models import TRIAL_BOUND_ENV, Experiment, Observation
 from phasesweep.engine.errors import LaunchEnvironmentError
 from phasesweep.engine.progress import _warn_once
 from phasesweep.engine.state import (
@@ -66,7 +66,6 @@ from phasesweep.evidence.models import (
     is_captured_stream,
 )
 from phasesweep.formats import TRAINER_INPUT_SCHEMA_VERSION
-from phasesweep.run_report import phase_warning
 from phasesweep.runtime.commands import (
     TRAINER_INPUTS,
     encode_overrides_json,
@@ -81,6 +80,7 @@ from phasesweep.runtime.process import (
     ProcessResult,
     run_supervised,
 )
+from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.tracking.models import compose_mlflow_environment
 
 log = logging.getLogger("phasesweep.engine.trial")
@@ -740,8 +740,7 @@ def launch_trial(
         _warn_once(
             log,
             ("dropped-cuda-visibility", experiment.experiment, phase_name, ambient_devices),
-            phase_warning(
-                experiment,
+            PhaseWarning(
                 phase_name,
                 f"ambient CUDA_VISIBLE_DEVICES={ambient_devices!r} is dropped by "
                 f"execution.inherit_env={experiment.execution.inherit_env!r} and this phase "
@@ -779,7 +778,7 @@ def launch_trial(
             gpu_lease_fds=gpu_lease_fds,
         )
     for notice in proc_result.notices:
-        log.warning(phase_warning(experiment, phase_name, notice, trial=trial_id))
+        log.warning(PhaseWarning(phase_name, notice, trial=trial_id))
 
     ctx = TrialContext(
         phase=phase_name,
@@ -859,8 +858,7 @@ def extract_trial_result(
             _warn_once(
                 log,
                 ("narrowed-environment-exit", experiment.experiment, ctx.phase),
-                phase_warning(
-                    experiment,
+                PhaseWarning(
                     ctx.phase,
                     f"the trainer exited with code {rc} under "
                     f"execution.inherit_env={experiment.execution.inherit_env!r}, so it received "
@@ -914,19 +912,15 @@ def extract_trial_result(
             )
             log.log(
                 logging.WARNING if unreadable else logging.INFO,
-                phase_warning(
-                    experiment,
-                    ctx.phase,
-                    f"{log_label} extraction {outcome}: {exc}",
-                    trial=ctx.trial_id,
+                PhaseWarning(
+                    ctx.phase, f"{log_label} extraction {outcome}: {exc}", trial=ctx.trial_id
                 ),
             )
             if isinstance(exc, MlflowObjectiveMissingError):
                 _warn_once(
                     log,
                     ("mlflow-objective-missing", experiment.experiment, ctx.phase),
-                    phase_warning(
-                        experiment,
+                    PhaseWarning(
                         ctx.phase,
                         "the managed MLflow run finished without the objective metric. Log the "
                         "configured metric key into the run PhaseSweep supplies (MLFLOW_RUN_ID); "
@@ -941,8 +935,6 @@ def extract_trial_result(
             result.evidence_unreadable = unreadable
             result.nothing_to_score = isinstance(exc, NothingToScoreError)
             return None
-        finally:
-            _report_notices(experiment, ctx)
         if not math.isfinite(value):
             # The failed trial's ``reason:`` says the same on the console.
             log.info(
@@ -1010,9 +1002,7 @@ def extract_trial_result(
         # progress line that carries the failure.
         log.log(
             logging.WARNING if unreadable else logging.INFO,
-            phase_warning(
-                experiment, ctx.phase, f"evidence gate(s) failed: {detail}", trial=ctx.trial_id
-            ),
+            PhaseWarning(ctx.phase, f"evidence gate(s) failed: {detail}", trial=ctx.trial_id),
         )
         result.failure_reason = f"evidence gates failed: {detail}"
         result.objective_provenance = objective_provenance
@@ -1031,52 +1021,32 @@ def extract_trial_result(
     # only now and can never spend the budget acceptance needed. Report-only observations
     # read afterwards never mark the result as an earlier attempt's.
     earlier = bool(ctx.earlier_files)
-    unlocated = locate_objective_position(
+    locate_objective_position(
         ctx,
         experiment.metric.extractor,
         objective_provenance,
         metric_value,
         deadline=deadline,
     )
-    if unlocated is not None:
-        log.warning(
-            phase_warning(
-                experiment,
-                ctx.phase,
-                f"objective position not recorded: {unlocated}",
-                trial=ctx.trial_id,
-            )
-        )
     result.metric = metric_value
     result.objective_provenance = objective_provenance
-    result.observed = _observe(experiment, ctx, deadline=deadline)
+    result.observed = _observe(ctx, experiment.observe, deadline=deadline)
     result.earlier_attempt_result = earlier
     return result
 
 
-def _report_notices(experiment: Experiment, ctx: TrialContext) -> None:
-    """Log, under the trial's phase, what its extractors found worth a warning, and clear it.
-
-    :param Experiment experiment: Config whose phases size the console's phase column.
-    :param TrialContext ctx: Trial context whose extractors ran.
-    """
-    for notice in ctx.notices:
-        log.warning(phase_warning(experiment, ctx.phase, notice, trial=ctx.trial_id))
-    ctx.notices.clear()
-
-
 def _observe(
-    experiment: Experiment, ctx: TrialContext, *, deadline: float | None
+    ctx: TrialContext, observations: list[Observation], *, deadline: float | None
 ) -> dict[str, float]:
     """Read the advisory observations of an accepted trial, warning on and omitting any unreadable one.
 
-    :param Experiment experiment: Config naming the report-only observations to read.
     :param TrialContext ctx: Trial context of the accepted attempt.
+    :param list[Observation] observations: Configured report-only observations.
     :param float | None deadline: Optional absolute ``time.monotonic()`` deadline.
     :return dict[str, float]: Finite value of each observation that was read.
     """
     observed: dict[str, float] = {}
-    for observation in experiment.observe:
+    for observation in observations:
         try:
             value = run_extractor(ctx, observation.extractor, deadline=deadline)
         except ExtractorError as exc:
@@ -1086,11 +1056,8 @@ def _observe(
                 observed[observation.name] = value
                 continue
             cause = f"extractor returned non-finite value {value!r}"
-        finally:
-            _report_notices(experiment, ctx)
         log.warning(
-            phase_warning(
-                experiment,
+            PhaseWarning(
                 ctx.phase,
                 f"observation {observation.name} not recorded: {cause}",
                 trial=ctx.trial_id,

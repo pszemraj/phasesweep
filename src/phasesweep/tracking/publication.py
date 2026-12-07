@@ -22,10 +22,9 @@ from phasesweep.errors import (
     uncounted_records,
 )
 from phasesweep.formats import MLFLOW_RECORD_SCHEMA_VERSION
-from phasesweep.run_report import phase_warning
 from phasesweep.runtime.json import JsonObject, json_object, json_path
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, signal_handler_scope
-from phasesweep.runtime.terminal import REPORT_LOGGER, ReportText, plural
+from phasesweep.runtime.terminal import REPORT_LOGGER, PhaseWarning, ReportText, plural
 from phasesweep.tracking.projections import (
     _accepted_projection,
     _projection,
@@ -544,16 +543,14 @@ class _AttemptTrial(NamedTuple):
     cleanup_confirmed: bool
 
 
-def _warn_unreadable_phase(experiment: Experiment, phase: str, exc: Exception) -> None:
+def _warn_unreadable_phase(phase: str, exc: Exception) -> None:
     """Warn that a phase's attempt outcomes stay unresolved because its study is unreadable.
 
-    :param Experiment experiment: The experiment, for the width of the phase-name column.
     :param str phase: The phase.
     :param Exception exc: Why its study could not be read.
     """
     log.warning(
-        phase_warning(
-            experiment,
+        PhaseWarning(
             phase,
             f"MLflow attempt outcomes are unresolved: its study is unreadable "
             f"({str(exc).rstrip('.')}).",
@@ -578,7 +575,7 @@ def _attempt_trials(ledger: ValidatedLedger, phases: Iterable[str]) -> dict[str,
             studies = read_every_phase_study(ledger, [phase])[phase]
             owners = producing_attempts(studies)
         except (StudyStorageUnavailableError, StudySchemaMismatchError) as exc:
-            _warn_unreadable_phase(ledger.experiment, phase, exc)
+            _warn_unreadable_phase(phase, exc)
             continue
         recovered = {study.study_name: _cleanup_recovered_trial_numbers(study) for study in studies}
         for attempt_id, owner in owners.items():
@@ -711,7 +708,7 @@ def _reading_attempts(
         try:
             studies = read_every_phase_study(ledger, [phase])[phase]
         except (StudyStorageUnavailableError, StudySchemaMismatchError) as exc:
-            _warn_unreadable_phase(experiment, phase, exc)
+            _warn_unreadable_phase(phase, exc)
             continue
         study = study_named(studies, winner.study_name)
         sequence = winner.study_outcome_sequence

@@ -41,7 +41,7 @@ from phasesweep.formats import (
     PHASE_IDENTITY_SCHEMA_VERSION,
 )
 from phasesweep.runtime.json import JsonObject, canonical_json_sha256, json_object
-from phasesweep.runtime.terminal import plural
+from phasesweep.runtime.terminal import PhaseWarning, plural
 
 log = logging.getLogger(__name__)
 
@@ -610,12 +610,8 @@ def _verify_fingerprint(
     )
     if verdict.record is not None:
         if verdict.rebound_from is not None:
-            # The run report imports the confound checks, which import this module.
-            from phasesweep.run_report import phase_warning
-
             log.warning(
-                phase_warning(
-                    experiment,
+                PhaseWarning(
                     phase.name,
                     f"Rebinding the fingerprint of empty study {study.study_name} "
                     f"({short_digest(verdict.rebound_from)} -> "

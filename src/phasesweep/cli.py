@@ -50,7 +50,6 @@ from phasesweep.engine.paths import (
     _run_log_path,
 )
 from phasesweep.engine.preview import validate_trial_targets
-from phasesweep.engine.progress import log_gpu_notices
 from phasesweep.engine.provenance import CodeRevision
 from phasesweep.engine.publication import (
     raise_for_unusable_publication,
@@ -103,6 +102,7 @@ from phasesweep.run_report import (
     banner,
     interrupted_clause,
     log_path_lines,
+    phase_column,
 )
 from phasesweep.runtime.console import ConsoleHandler
 from phasesweep.runtime.files import atomic_create_text, entry_exists, private_atomic_write_text
@@ -169,12 +169,13 @@ _RUN_LOG: ContextVar[Path | None] = ContextVar("phasesweep_run_log", default=Non
 
 
 @contextlib.contextmanager
-def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[None]:
+def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[ConsoleHandler]:
     """Show a run's report and warnings on stderr, leave the rest to ``run.log``, restore on exit.
 
     :param bool verbose: Record ``DEBUG`` messages in ``run.log``; the console is unchanged.
     :param bool dry_run: Print the package's INFO lines, part of the launch contract, too.
-    :return Iterator[None]: Context manager for the command's lifetime.
+    :return Iterator[ConsoleHandler]: Context manager for the command's lifetime, yielding the
+        handler so a command that loads an experiment can size the phase column.
     """
     package = logging.getLogger("phasesweep")
     root = logging.getLogger()
@@ -185,7 +186,7 @@ def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[None]:
     optuna.logging.set_verbosity(optuna.logging.ERROR)
     root.addHandler(handler)
     try:
-        yield
+        yield handler
     finally:
         root.removeHandler(handler)
         optuna.logging.set_verbosity(previous_verbosity)
@@ -597,12 +598,13 @@ def run(
         with status 2.
     :raises PhaseSweepShutdown: An interrupted run is re-raised unchanged.
     """
-    with _console_logging(verbose, dry_run=dry_run):
+    with _console_logging(verbose, dry_run=dry_run) as console:
         # Install before config parsing so CLI SIGINT/SIGTERM behavior and exit
         # codes remain structured throughout startup, including dry-run previews.
         # run_experiment() repeats this idempotently for direct library callers.
         install_signal_handlers()
         config = _command_config(config_path, settings=settings)
+        console.phase_width = phase_column(config)
         if from_phase is not None:
             valid = [p.name for p in config.phases]
             if from_phase not in valid:
@@ -739,10 +741,9 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
     _require_launch_target(config)
     validate_trial_targets(config)
     for phase in config.phases:
-        pool = GpuPool.for_phase(
+        GpuPool.for_phase(
             phase, cuda_visible_devices=config.env.get("CUDA_VISIBLE_DEVICES"), preview=True
         )
-        log_gpu_notices(config, phase, pool)
     width, color = terminal_width(sys.stdout), use_color(sys.stdout)
     lines = PlanReport(config, "validate").render(width, color=color)
     # Validation never compares the config with a study's recorded identity or the environment

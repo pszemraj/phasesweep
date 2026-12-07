@@ -35,9 +35,9 @@ from phasesweep.errors import (
     short_digest,
     with_fix,
 )
-from phasesweep.run_report import phase_warning
 from phasesweep.runtime.console import LOG_FORMAT
 from phasesweep.runtime.files import atomic_text_writer
+from phasesweep.runtime.terminal import PhaseWarning
 
 log = logging.getLogger(__name__)
 
@@ -213,8 +213,7 @@ def _refresh_recovered_trials_csv(
             )
         except Exception as exc:
             log.warning(
-                phase_warning(
-                    experiment,
+                PhaseWarning(
                     phase_name,
                     f"Could not refresh trials.csv for study {study.study_name!r}: {exc}",
                 )
@@ -308,8 +307,7 @@ def _warn_environment_drift(
     _warn_once(
         log,
         ("environment-drift", experiment.experiment, phase_name, stored_digest),
-        phase_warning(
-            experiment,
+        PhaseWarning(
             phase_name,
             f"reused winner ran under a different trainer environment: {changed} "
             f"(execution.inherit_env={experiment.execution.inherit_env!r}).",

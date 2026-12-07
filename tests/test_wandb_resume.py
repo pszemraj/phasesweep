@@ -532,7 +532,7 @@ def test_an_ordinary_failure_of_the_position_read_records_no_position(
     ctx = make_trial_context(tmp_path, wandb=extractor)
     provenance: dict[str, object] = {}
     assert run_extractor(ctx, extractor, provenance=provenance) == 0.5
-    assert locate_objective_position(ctx, extractor, provenance, 0.5) == str(failure)
+    locate_objective_position(ctx, extractor, provenance, 0.5)
     source = provenance["source"]
     assert isinstance(source, dict)
     assert source["evaluation"] == {"progress": {"axis": "_step", "value": None}}
@@ -554,7 +554,7 @@ def test_an_unlocated_objective_position_warns_in_the_phase_column_and_keeps_the
     :param pytest.MonkeyPatch monkeypatch: Fixture replacing the tracker reads.
     :param pytest.LogCaptureFixture caplog: Fixture collecting the warning.
     """
-    from phasesweep.run_report import PhaseWarning
+    from phasesweep.runtime.terminal import PhaseWarning
     from phasesweep.runtime.time import utc_now_iso
 
     experiment, _ = wandb_objective_experiment(tmp_path, n_trials=1)

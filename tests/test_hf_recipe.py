@@ -48,7 +48,7 @@ def test_hf_argparse_recipe_reads_results_below_the_rendered_output_dir(tmp_path
     context = make_trial_context(trial_dir)
 
     assert run_extractor(context, experiment.metric.extractor) == 0.25
-    assert _observe(experiment, context, deadline=None) == {
+    assert _observe(context, experiment.observe, deadline=None) == {
         "accuracy": 0.875,
         "train_runtime": 123.0,
     }

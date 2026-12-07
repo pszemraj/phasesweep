@@ -63,6 +63,7 @@ from phasesweep.evidence.models import (
 )
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.process import read_attempt_lifecycle, write_attempt_lifecycle
+from phasesweep.runtime.terminal import PhaseWarning
 from phasesweep.tracking import mlflow as mlflow_worker
 from tests.conftest import (
     addressed_phase_study,
@@ -403,6 +404,19 @@ def test_a_rerun_that_leaves_nothing_to_score_reruns_once_in_a_fresh_directory(
     assert f"reason: {str(outcome.cause).splitlines()[0]}" in interrupted_line
     (rerun_line,) = [line for line in lines if f"RERUN of trial {in_place.number}" in line]
     assert "reason:" not in rerun_line
+    # The restart is a phase warning of the rerunning trial, drawn in the phase column.
+    (restart,) = [
+        r.msg
+        for r in caplog.records
+        if isinstance(r.msg, PhaseWarning) and r.msg.text.startswith("reruns trial")
+    ]
+    assert str(restart).startswith(
+        f"[p/trial_{fresh.number}] reruns trial {in_place.number} from step 0 with the same "
+        "parameters in "
+    )
+    assert restart.render(100, color=False, phase_width=1)[0].startswith(
+        f"p  warning: trial {fresh.number}: reruns trial {in_place.number} from step 0"
+    )
     assert fresh.user_attrs[RERUN_OF_ATTR] == in_place.number
     assert (
         Path(fresh.user_attrs[TRIAL_DIR_ATTR]).name
