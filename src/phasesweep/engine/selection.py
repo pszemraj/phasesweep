@@ -15,7 +15,7 @@ from pathlib import Path
 import optuna
 
 from phasesweep.config.composition import inherited_baselines, winner_overrides
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import Experiment, Phase, _trial_command_fields
 from phasesweep.config.search import CategoricalParam, SearchParam, grid_cardinality
 from phasesweep.engine.artifacts import _warn_environment_drift
 from phasesweep.engine.bounds import trial_bound_violations
@@ -98,8 +98,12 @@ from phasesweep.errors import (
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
-from phasesweep.runtime.commands import compose_trainer_input, flatten_trainer_config
-from phasesweep.runtime.json import JsonValue, canonical_json_sha256, float_or_none, json_map
+from phasesweep.runtime.commands import (
+    compose_trainer_input,
+    flatten_trainer_config,
+    trial_substitutions,
+)
+from phasesweep.runtime.json import JsonObject, JsonValue, float_or_none, json_map
 from phasesweep.runtime.terminal import (
     PhaseWarning,
     display_path,
@@ -606,6 +610,25 @@ def _trial_devices(phase: Phase) -> tuple[str, JsonValue]:
     return phase.gpu_policy, _semantic_phase_dump(phase).get("whole_node_device_count")
 
 
+def _comparison_input(experiment: Experiment, phase: str, overrides: JsonObject) -> str | None:
+    """Render the input with its known phase binding and require it to be stable across attempts.
+
+    :param Experiment experiment: Config supplying the trainer base and override format.
+    :param str phase: Phase name to substitute.
+    :param JsonObject overrides: Override layer for the compared trainer input.
+    :return str | None: Comparable input, or None if it can depend on the attempt's identity.
+    """
+    bindings = trial_substitutions(Path(), 0, phase, "")
+    data = compose_trainer_input(
+        experiment.trainer_config,
+        overrides,
+        experiment.override_format,
+        substitutions={"{phase}": bindings.pop("{phase}")},
+    )
+    wire = json.dumps(data, sort_keys=True)
+    return None if any(placeholder in wire for placeholder in bindings) else wire
+
+
 def _inherited_advisory(
     experiment: Experiment,
     phase: Phase,
@@ -639,15 +662,20 @@ def _inherited_advisory(
     baselines = inherited_baselines(phase, layer, trainer_config)
     if len(baselines) != len(phase.search_space):
         return None
-    started = winner_overrides(phase, layer, phase.fixed_overrides, baselines)
-    fmt = experiment.override_format
+    # Let trainer_config supply its own fallback so its runtime substitution still applies.
+    started = winner_overrides(phase, layer, phase.fixed_overrides, {})
     phases = {configured.name: configured for configured in experiment.phases}
     gates = sorted(gate.model_dump_json() for gate in phase.gates)
     devices = _trial_devices(phase)
     try:
-        wanted = canonical_json_sha256(
-            compose_trainer_input(experiment.trainer_config, started, fmt)
-        )
+        bindings = trial_substitutions(Path(), 0, phase.name, "")
+        fields = _trial_command_fields(experiment.trial_command, experiment.override_format)
+        if any(placeholder[1:-1] in fields for placeholder in bindings):
+            # The command might use the changing value to choose a training input.
+            return None
+        wanted = _comparison_input(experiment, phase.name, started)
+        if wanted is None:
+            return None
         found = next(
             (
                 (name, winner)
@@ -658,12 +686,7 @@ def _inherited_advisory(
                 and phases[name].repeats == phase.repeats
                 and sorted(gate.model_dump_json() for gate in phases[name].gates) == gates
                 and _trial_devices(phases[name]) == devices
-                and canonical_json_sha256(
-                    compose_trainer_input(
-                        experiment.trainer_config, winner.effective_overrides, fmt
-                    )
-                )
-                == wanted
+                and _comparison_input(experiment, name, winner.effective_overrides) == wanted
             ),
             None,
         )

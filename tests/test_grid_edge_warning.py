@@ -408,7 +408,7 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
     )
     experiment = make_experiment(
         persistent=tmp_path,
-        trainer=trainer,
+        trial_command=f"python {trainer} {{overrides}}",
         trainer_config={"lr": 3, "target": target},
         phases=[
             _grid("depth", [1, 2]),
@@ -493,7 +493,7 @@ def test_a_published_child_is_compared_with_the_parent_it_inherited(tmp_path: Pa
     )
     experiment = make_experiment(
         persistent=tmp_path,
-        trainer=trainer,
+        trial_command=f"python {trainer} {{overrides}}",
         trainer_config={"lr": 3},
         phases=[depth, _grid("lr", [1, 5], inherits=["depth"])],
     )
@@ -536,7 +536,10 @@ def test_inherited_advice_requires_the_same_recorded_trainer_environment(
     parent = Phase(name="parent", fixed_overrides={"depth": 2}, n_trials=1, gpu_policy="none")
     child = _grid("lr", [1, 2], inherits=["parent"])
     base = make_experiment(
-        persistent=tmp_path, trainer=trainer, trainer_config={"lr": 3}, phases=[parent]
+        persistent=tmp_path,
+        trial_command=f"python {trainer} {{overrides}}",
+        trainer_config={"lr": 3},
+        phases=[parent],
     )
     monkeypatch.setenv("TZ", "Europe/Berlin")
     assert run_experiment(base)["parent"].metric == 0.0
@@ -545,6 +548,56 @@ def test_inherited_advice_requires_the_same_recorded_trainer_environment(
     monkeypatch.setenv("TZ", "Asia/Tokyo")
     winners = run_experiment(experiment, from_phase="lr")
     assert winners["parent"].trainer_env_digest != winners["lr"].trainer_env_digest
+    assert winners["lr"].metric == 1.0
+    assert winners["lr"].advisory_facts == ()
+    view = {item.phase: item for item in read_result(experiment)[1]}["lr"]
+    assert view.inherited_advisory is None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("source", "placeholder"),
+    [
+        ("trainer_config", "{phase}"),
+        ("trainer_config", "{trial_id}"),
+        ("trainer_config", "{trial_dir}"),
+        ("trainer_config", "{run_name}"),
+        ("trial_command", "{phase}"),
+        ("trial_command", "{trial_dir}"),
+    ],
+)
+def test_inherited_advice_requires_matching_resolved_training_input(
+    tmp_path: Path, source: str, placeholder: str
+) -> None:
+    """Different phase bindings or inputs that vary by attempt cannot establish a measured baseline."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--lr", type=int)
+        parser.add_argument("--dataset", required=True)
+        args = parser.parse_args()
+        print(f"x={0 if args.lr == 3 else args.lr}")
+        """,
+    )
+    parent = Phase(name="parent", n_trials=1, gpu_policy="none")
+    child = _grid("lr", [1, 2], inherits=["parent"])
+    base: dict[str, JsonValue] = {"lr": 3}
+    command = f"python {trainer} {{overrides}}"
+    if source == "trainer_config":
+        base["dataset"] = placeholder
+    else:
+        command += f" --dataset {placeholder}"
+    experiment = make_experiment(
+        persistent=tmp_path, trial_command=command, trainer_config=base, phases=[parent, child]
+    )
+
+    winners = run_experiment(experiment)
+
+    assert winners["parent"].trainer_env_digest == winners["lr"].trainer_env_digest
+    assert winners["parent"].metric == 0.0
     assert winners["lr"].metric == 1.0
     assert winners["lr"].advisory_facts == ()
     view = {item.phase: item for item in read_result(experiment)[1]}["lr"]
