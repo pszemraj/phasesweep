@@ -21,8 +21,8 @@ TRAINER_INPUT_SCHEMA_VERSION = 1
 ALLOCATION_CONTEXT_SCHEMA_VERSION = 1
 # Objective-evidence provenance, a trial attr copied into each winner record.
 EVIDENCE_PROVENANCE_SCHEMA_VERSION = 10
-# Log-regex evaluation revision, hashed into the extractor fingerprint the provenance records.
-LOG_REGEX_EVALUATION_REVISION = 3
+# Log-regex evaluation revision, hashed into provenance. Revision 4 matches with UTF-8 replacement.
+LOG_REGEX_EVALUATION_REVISION = 4
 # The compiled MLflow query a provenance capture records and its verification re-checks.
 MLFLOW_QUERY_REVISION = 1
 

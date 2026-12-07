@@ -400,7 +400,9 @@ PhaseSweep reads a trial's objective, constraints, observations, gate values and
 
 **Held by:** `evidence.evaluation.trial_file`, the resolver of a configured path with no retained copy, which sends a name `evidence.models.is_captured_stream` accepts to the attempt directory (the same test keeps it out of `evidence.baseline.read_paths`) and any other to the trial directory, and guards evidence containment; `evidence.evaluation.load_json_value` (used by `json`, `json_equals`, `json_scalar_bound` and JSON `artifact_size`) and `evidence.evaluation._extract_log_regex`, which check values against `TrialContext.baseline`; `evidence.evaluation._extract_json_envelope` and `evidence.evaluation._file_gate` (for `sha256`), which use the same resolver; `evidence.evaluation._trial_json_read_errors`, which keeps the refusal's text as the extractor failure; `engine.phase._execute_objective`, which calls `engine.evidence._preserve_shared_measurements` before a trainer reuses a directory, and `evidence.evaluation.resolve_evidence_file`, which directs file value readers and winner verification to the retained copy when present; `engine.trial._observe`, which omits a refused observation; `engine.evidence._verify_objective_source_evidence` and `engine.evidence._verify_trainer_input_evidence`, reached from `engine.evidence._validate_selection_evidence` and `engine.evidence._verify_winner_evidence`
 
-**Tests:** `tests/test_attempt_local_evidence.py::test_trials_that_link_one_shared_result_both_fail_and_publish_no_winner`
+The log reader matches text with UTF-8 replacement and hashes the original bytes. `evidence.evaluation.extractor_config_fingerprint` includes the log reader's evaluation revision in the recorded extractor identity, which `engine.evidence._verify_trial_evidence_dir` checks before reusing an objective.
+
+**Tests:** `tests/test_attempt_local_evidence.py::test_trials_that_link_one_shared_result_both_fail_and_publish_no_winner`, `tests/test_extractors.py::test_log_regex_matches_around_an_invalid_byte_and_digests_the_original_bytes`
 
 #### 33. A trial's rerun continues in its directory, alone, and the files there are the trial's result
 

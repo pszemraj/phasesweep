@@ -30,6 +30,7 @@ from phasesweep.evidence.models import (
     WandbExtractor,
     WandbSummaryRequiredGate,
 )
+from phasesweep.runtime.json import canonical_json_sha256
 from tests.conftest import make_experiment, make_trial_context
 
 
@@ -590,7 +591,7 @@ def test_file_extractors_report_invalid_utf8_as_trial_evidence_failure(tmp_path,
 
 
 def test_log_regex_matches_around_an_invalid_byte_and_digests_the_original_bytes(tmp_path):
-    """A stray byte in a progress bar does not void a finished run; the digest covers the bytes on disk."""
+    """The log reader replaces invalid bytes when matching and records the original bytes and reader revision."""
     content = b"\xff progress\nvalue=0.5 \xfe\n"
     (tmp_path / "stdout.log").write_bytes(content)
     cfg = LogRegexExtractor(
@@ -598,6 +599,12 @@ def test_log_regex_matches_around_an_invalid_byte_and_digests_the_original_bytes
     )
     provenance: dict[str, object] = {}
     assert run_extractor(make_trial_context(tmp_path), cfg, provenance=provenance) == 0.5
+    assert provenance["extractor"] == {
+        "kind": "log_regex",
+        "config_sha256": canonical_json_sha256(
+            {**cfg.model_dump(mode="json"), "evaluation_revision": 4}
+        ),
+    }
     assert provenance["source"] == {
         "kind": "file",
         "path": "stdout.log",
