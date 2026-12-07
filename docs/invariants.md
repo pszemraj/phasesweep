@@ -384,6 +384,14 @@ Every number an MCP state file or tool result holds is finite: a trial whose met
 
 **Tests:** `tests/test_mcp_runs.py::test_status_writer_refuses_a_non_finite_number_and_keeps_finite_bytes`
 
+#### 42. No MCP record or response carries a fixed or inherited value
+
+`visible_params` governs sampled values only. Text that MCP carries is held to it when its values are sampled ones (`cost_advisory`, `edge_advisory`, `tie_groups`), and carries no values otherwise. The inherited-configuration advisory compares at a parent's fixed value or a `trainer_config` value, never a sampled one, so under every policy the result snapshot stores, and `get_run_results` returns, one value-free sentence in its place; the operator's `show-winners` keeps the full text. A new advisory or text field whose values are not all sampled follows the same rule.
+
+**Held by:** `mcp.snapshots.run_result_snapshot`, the one projection of engine winner views that live reads (`mcp.tools.PhaseSweepMCP._read_result`) and frozen snapshots (`mcp.snapshots.capture_result_snapshot`) both go through, which keeps an inherited advisory only as `mcp.snapshots.INHERITED_ADVISORY_NOTE`; `mcp.redaction.winners_payload`, which redacts the sampled-value text under the policy and returns the stored sentence as it is
+
+**Tests:** `tests/test_mcp_redaction.py::test_winners_payload_applies_visible_params_policy`, `tests/test_grid_edge_warning.py::test_a_winner_no_better_than_its_inherited_configuration_is_reported`
+
 ### Local evidence
 
 #### 32. A trial is scored only from files inside its trainer directory or its producing attempt's records

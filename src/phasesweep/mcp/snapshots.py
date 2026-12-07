@@ -45,6 +45,13 @@ PositiveInt = Annotated[int, Field(ge=1)]
 NonNegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 McpPublicationState = PublicationState | Literal["unknown"]  # "unknown": snapshot unavailable
 
+#: What MCP carries for an inherited-configuration advisory under every ``visible_params``: the
+#: values it compares at are a parent's fixed value or ``trainer_config``'s, never sampled ones.
+INHERITED_ADVISORY_NOTE = (
+    "No trial beat the configuration the phase inherited, as a parent's winner measured it; "
+    "the operator can inspect show-winners for the values."
+)
+
 
 class _SnapshotModel(BaseModel):
     """Strict base for persisted result snapshot records."""
@@ -368,6 +375,7 @@ class WinnerSnapshot(_SnapshotModel):
     tie_groups: list[TieGroupSnapshot] | None
     edge_advisory: str | None
     edge_advisory_status: EdgeAdvisoryStatus
+    #: :data:`INHERITED_ADVISORY_NOTE` when the advisory applies, else ``None``.
     inherited_advisory: str | None
     interrupted_reruns: NonNegativeInt
     interrupted_reruns_earlier_attempt: NonNegativeInt
@@ -393,7 +401,9 @@ def run_result_snapshot(
     """Project a status capture and winner views onto the result snapshot model.
 
     Engine-only status keys are dropped, and each winner takes its execution identity from
-    its source trial, which differs from the view's own generation for a reselected trial.
+    its source trial, which differs from the view's own generation for a reselected trial. Live
+    and frozen MCP results both pass through here, so an inherited-configuration advisory is
+    kept only as :data:`INHERITED_ADVISORY_NOTE`, and its values reach no MCP record.
 
     :param StatusCapture status: Status from :func:`phasesweep.engine.read.read_result`.
     :param Iterable[PhaseWinnerView] views: Winner views of the represented generation.
@@ -433,7 +443,9 @@ def run_result_snapshot(
                 ),
                 edge_advisory=view.edge_advisory,
                 edge_advisory_status=view.edge_advisory_status,
-                inherited_advisory=view.inherited_advisory,
+                inherited_advisory=(
+                    None if view.inherited_advisory is None else INHERITED_ADVISORY_NOTE
+                ),
                 interrupted_reruns=view.reruns.reruns,
                 interrupted_reruns_earlier_attempt=view.reruns.earlier_attempt,
                 winner_interrupted_rerun=view.reruns.winner,

@@ -631,7 +631,7 @@ class WinnerPhasePayload(_ToolPayload):
         description="unavailable when the trials or the producing config cannot be read, not_at_edge when no parameter qualifies, available with an edge_advisory."
     )
     inherited_advisory: str | None = Field(
-        description="Set when no trial beat the configuration the phase inherited, as a parent's winner measured it, with both values and the ways on; values follow visible_params policy. Null when the winner is better, no parent measured that configuration, or the producing config cannot be read."
+        description="Set when no trial beat the configuration the phase inherited, as a parent's winner measured it. It never carries values, whatever visible_params is, because that configuration is fixed or inherited; the operator's show-winners gives them and the ways on. Null when the winner is better, no parent measured that configuration, or the producing config cannot be read."
     )
     interrupted_reruns: int = Field(
         ge=0,

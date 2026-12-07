@@ -5,6 +5,7 @@ storage URL, the workdir, or any env value.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -21,10 +22,11 @@ from phasesweep.mcp.redaction import (
     winners_payload,
 )
 from phasesweep.mcp.snapshots import (
-    RunResultSnapshot,
+    INHERITED_ADVISORY_NOTE,
     capture_result_snapshot,
     run_result_snapshot,
 )
+from phasesweep.runtime.json import json_text
 from tests.conftest import (
     make_experiment,
     write_constant_trainer,
@@ -136,25 +138,31 @@ def test_run_workflow_payloads_never_leak_sensitive_fields(
 
 
 def test_winners_payload_applies_visible_params_policy(tmp_path: Path) -> None:
-    """Advisory text cannot disclose parameters masked by a restricted catalog."""
+    """Advisory text cannot disclose parameters masked by a restricted catalog, and the inherited-configuration advisory, whose values are fixed or inherited, never reaches an MCP record with them."""
     experiment = make_experiment(
         persistent=tmp_path, trainer=write_constant_trainer(tmp_path), n_trials=1
     )
     run_experiment(experiment)
-    captured = RunResultSnapshot.model_validate(capture_result_snapshot(experiment))
-    (original,) = captured.winners
-    winner = original.model_copy(
+    status, (view,) = read_result(experiment)
+    # Live and frozen results are both this projection of the engine's views.
+    snapshot = run_result_snapshot(
+        status,
+        [replace(view, inherited_advisory="measured save_steps=SECRET_FIXED")],
+        represented_config_fingerprint=None,
+    )
+    (projected,) = snapshot.winners
+    assert "SECRET_FIXED" not in json_text(snapshot.model_dump(mode="json"))
+    winner = projected.model_copy(
         update={
             "cost_advisory": "cheaper dataset=SECRET_DATASET",
             "edge_advisory": "tried size=SECRET_SIZE",
-            "inherited_advisory": "measured lr=SECRET_LR",
         }
     )
 
     for policy in ("all", "none"):
         payload = winners_payload(
             "redact_me",
-            captured.status,
+            snapshot.status,
             [winner],
             result_source="frozen_run_snapshot",
             run_id=None,
@@ -163,7 +171,7 @@ def test_winners_payload_applies_visible_params_policy(tmp_path: Path) -> None:
         (phase,) = payload["phases"]
         assert ("SECRET_DATASET" in phase["cost_advisory"]) == (policy == "all")
         assert ("SECRET_SIZE" in phase["edge_advisory"]) == (policy == "all")
-        assert ("SECRET_LR" in phase["inherited_advisory"]) == (policy == "all")
+        assert phase["inherited_advisory"] == INHERITED_ADVISORY_NOTE
 
 
 def test_trial_failure_reasons_and_their_stderr_quote_never_reach_status_or_snapshots(

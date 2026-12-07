@@ -37,8 +37,12 @@ from phasesweep.engine.state import (
 from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.formats import RESULT_SNAPSHOT_SCHEMA_VERSION
 from phasesweep.mcp.redaction import winners_payload
-from phasesweep.mcp.snapshots import RunResultSnapshot, capture_result_snapshot
-from phasesweep.runtime.json import JsonValue, json_object
+from phasesweep.mcp.snapshots import (
+    INHERITED_ADVISORY_NOTE,
+    RunResultSnapshot,
+    capture_result_snapshot,
+)
+from phasesweep.runtime.json import JsonValue, json_object, json_text
 from tests.conftest import (
     add_synthetic_trial,
     bounded_metric,
@@ -386,7 +390,10 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
     fixed: dict[str, JsonValue],
     advises: bool,
 ) -> None:
-    """The run, show-winners and get_run_results report a child winner that does not beat the parent's measurement of the configuration the child started from; selection is unchanged."""
+    """The run, show-winners and get_run_results report a child winner that does not beat the parent's measurement of the configuration the child started from; selection is unchanged.
+
+    get_run_results says so without the values even under visible_params: all, because the configuration the child started from is a parent's fixed value or trainer_config's, never a sampled one.
+    """
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -446,7 +453,10 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
         phases = result["phases"]
         assert isinstance(phases, list)
         by_phase = {json_object(entry)["phase"]: json_object(entry) for entry in phases}
-        assert by_phase["lr"]["inherited_advisory"] == expected
+        assert by_phase["lr"]["inherited_advisory"] == (
+            None if expected is None else INHERITED_ADVISORY_NOTE
+        )
+        assert "lr=3" not in json_text(snapshot.model_dump(mode="json"))
 
 
 @pytest.mark.integration
