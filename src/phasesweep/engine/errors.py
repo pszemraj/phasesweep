@@ -61,7 +61,7 @@ class PublicationAccessError(PhaseSweepError):
 class PublicationCommitError(PhaseSweepError):
     """A completed generation failed its validation before the pointer moved."""
 
-    default_action: ClassVar[OperatorAction] = OperatorAction.INSPECT_LOGS
+    default_action: ClassVar[OperatorAction] = OperatorAction.RETRY
 
 
 class WinnerIntegrityError(PhaseSweepError):

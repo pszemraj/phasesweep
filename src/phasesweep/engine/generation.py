@@ -26,7 +26,7 @@ from phasesweep.engine.errors import (
 )
 from phasesweep.engine.fingerprints import _recorded_config_matches
 from phasesweep.engine.state import PhaseCounts, Winner
-from phasesweep.errors import OperatorAction, as_sentence
+from phasesweep.errors import as_sentence
 from phasesweep.formats import PUBLICATION_POINTER_SCHEMA_VERSION
 from phasesweep.runtime.files import atomic_create_text
 from phasesweep.runtime.shutdown import absorb_shutdown_signals, signal_name
@@ -361,8 +361,7 @@ def _publish_generation(
                 # permission is back.
                 raise PublicationCommitError(
                     f"{as_sentence(exc)} The last-success pointer was not advanced, so any previous "
-                    "publication still stands; rerunning the same command publishes again.",
-                    action=OperatorAction.RETRY,
+                    "publication still stands; rerunning the same command publishes again."
                 ) from exc
             _record_superseded_publication(experiment, superseding_id=generation_id)
             if publication_hook is not None:

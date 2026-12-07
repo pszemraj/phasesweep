@@ -338,7 +338,7 @@ _RAISED: list[BaseException] = [
     ActiveAttemptPersistenceError("m"),
     PublicationIntegrityError("m"),
     PublicationAccessError("m"),
-    PublicationCommitError("m", action=_A.RETRY),
+    PublicationCommitError("m"),
     WinnerIntegrityError("m"),
     WinnerIntegrityError("m", action=_A.FIX_CONFIG),
     TrialEvidenceMissingError("m"),
