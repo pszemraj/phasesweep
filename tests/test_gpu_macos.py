@@ -7,8 +7,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from click.testing import CliRunner
 
 from phasesweep import load_experiment, run_experiment
+from phasesweep.cli import cli
 from phasesweep.config.models import GpuPolicy
 from phasesweep.errors import GpuConfigurationError, operator_step
 from phasesweep.runtime.gpu import GpuLeaseTimeoutError, GpuPool
@@ -139,9 +141,27 @@ def test_macos_validate_and_dry_run_accept_devices_for_the_host_that_runs_the_sw
         workdir=str(tmp_path / "runs"),
         phases=[phase_payload(name="train", gpu_policy="whole_node", gpu_ids=[0])],
     )
-    note = "gpu_ids/gpu_devices of phase 'train' are not checked on macOS"
+    note = "CUDA inventory check for phases 'train' is deferred on macOS."
 
     assert note in invoke_cli(["validate", str(config)]).output
     run_experiment(load_experiment(config), dry_run=True)
     with pytest.raises(GpuConfigurationError, match="unavailable on macOS"):
         GpuPool.for_phase(load_experiment(config).phases[0])
+
+
+@pytest.mark.parametrize("command", ["validate", "run"])
+def test_macos_preview_rejects_invalid_cuda_token_syntax(tmp_path: Path, command: str) -> None:
+    """Both Mac preview commands reject malformed device tokens without host discovery."""
+    config = write_experiment(
+        tmp_path / "experiment.yaml",
+        workdir=str(tmp_path / "runs"),
+        phases=[phase_payload(name="train", gpu_policy="whole_node", gpu_devices=["typo"])],
+    )
+    args = [command, str(config)]
+    if command == "run":
+        args.append("--dry-run")
+
+    result = CliRunner().invoke(cli, args)
+
+    assert isinstance(result.exception, GpuConfigurationError)
+    assert "CUDA device token 'typo' is not a numeric index" in str(result.exception)

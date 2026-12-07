@@ -205,7 +205,8 @@ phases: list[object] (required)
     # ---------- Phase GPU placement ----------
     # whole_node needs n_jobs 1; Linux requires exactly one explicit device list, while macOS discovers its pool.
     # none forbids gpu_ids and gpu_devices, and with n_jobs above 1 it needs allow_no_gpu_isolation true.
-    # On Apple silicon macOS the discovered pool is one MPS device; Intel Macs discover no GPU. macOS refuses gpu_ids and gpu_devices.
+    # On Apple silicon macOS the discovered pool is one MPS device; Intel Macs discover no GPU.
+    # On macOS, validate and the dry run check explicit gpu_ids and gpu_devices without probing NVIDIA; a launch there refuses the list.
     # On Linux, without gpu_ids or gpu_devices the pool is discovered from env.CUDA_VISIBLE_DEVICES, else the controller's ambient CUDA_VISIBLE_DEVICES, else nvidia-smi.
     # On Linux, validate, the dry run and the launch check listed devices and env.CUDA_VISIBLE_DEVICES tokens against nvidia-smi, so an unknown one fails there.
     # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#gpu-isolation

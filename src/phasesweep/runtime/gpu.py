@@ -244,15 +244,12 @@ def _no_gpus_parallel(n_jobs: int, *, host: str = "") -> GpuConfigurationError:
     )
 
 
-def _bind_lock_identities(
-    tokens: list[str], *, uuid_map: dict[str, str] | None = None
-) -> list[GpuDevice]:
-    """Bind CUDA tokens to canonical GPU or MIG lock identities without dropping aliases.
+def _cuda_token_groups(tokens: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Validate and group CUDA device tokens without reading the host inventory.
 
     :param list[str] tokens: Explicit, ambient, or detected CUDA visibility tokens.
-    :param dict[str, str] | None uuid_map: Already-probed index-to-UUID map, when available.
-    :raises GpuConfigurationError: A token is malformed or absent from the readable inventory.
-    :return list[GpuDevice]: Bound devices in visibility order.
+    :raises GpuConfigurationError: A token is neither a numeric index nor a GPU or MIG token.
+    :return tuple[list[str], list[str], list[str]]: Numeric indices, GPU UUID tokens, and MIG tokens.
     """
     numeric: list[str] = []
     gpu_tokens: list[str] = []
@@ -270,6 +267,20 @@ def _bind_lock_identities(
                 "MIG- instance ID.",
                 remediation="Fix gpu_ids, gpu_devices or CUDA_VISIBLE_DEVICES.",
             )
+    return numeric, gpu_tokens, mig_tokens
+
+
+def _bind_lock_identities(
+    tokens: list[str], *, uuid_map: dict[str, str] | None = None
+) -> list[GpuDevice]:
+    """Bind CUDA tokens to canonical GPU or MIG lock identities without dropping aliases.
+
+    :param list[str] tokens: Explicit, ambient, or detected CUDA visibility tokens.
+    :param dict[str, str] | None uuid_map: Already-probed index-to-UUID map, when available.
+    :raises GpuConfigurationError: A token is malformed or absent from the readable inventory.
+    :return list[GpuDevice]: Bound devices in visibility order.
+    """
+    numeric, gpu_tokens, mig_tokens = _cuda_token_groups(tokens)
     if uuid_map is None and (numeric or gpu_tokens):
         uuid_map = _detect_gpu_inventory()[1]
     uuid_map = uuid_map or {}
@@ -430,11 +441,11 @@ class GpuPool:
                 )
             requested = [str(token) for token in explicit]
             # A macOS preview has only the tokens. UUID matching is case-insensitive.
-            bound = (
-                [GpuDevice(token, lock_token=token.lower()) for token in requested]
-                if macos
-                else _bind_lock_identities(requested)
-            )
+            if macos:
+                _cuda_token_groups(requested)
+                bound = [GpuDevice(token, lock_token=token.lower()) for token in requested]
+            else:
+                bound = _bind_lock_identities(requested)
             if policy == "whole_node":
                 _require_distinct_whole_node_devices(requested, bound)
             devices = _dedupe_by_lock_identity(bound, phase.name)

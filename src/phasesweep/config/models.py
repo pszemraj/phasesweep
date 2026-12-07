@@ -402,9 +402,9 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
     ]
     if sys.platform == "darwin" and explicit_devices:
         warnings.append(
-            f"gpu_ids/gpu_devices of phase {', '.join(explicit_devices)} are not checked on macOS: "
-            "validate and dry runs accept them here, the host that runs the sweep checks them, "
-            "and a run on macOS refuses them."
+            f"CUDA inventory check for phases {', '.join(explicit_devices)} is deferred on macOS. "
+            "Validate and dry runs check the listed gpu_ids/gpu_devices without probing NVIDIA. "
+            "The Linux host checks its inventory, and a run on macOS refuses the list."
         )
     listed = experiment.execution.inherit_env
     credentials = sorted(
