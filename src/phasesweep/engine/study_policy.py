@@ -28,6 +28,7 @@ from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     TrialTargetRefusedError,
+    target_above_ceiling,
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
@@ -613,7 +614,7 @@ def _validate_trial_target(study: optuna.Study, phase: Phase) -> None:
         phase, finished=finished, measured=len(_measured_draw_positions(trials)), accepted=accepted
     )
     if refusal is not None:
-        raise TrialTargetRefusedError(refusal[0], remediation=refusal[1], phase=name)
+        raise target_above_ceiling(refusal, name)
     # A RUNNING attempt takes one slot whether it recovers as finished or owes a rerun.
     # Seeded random repeats draw the groups n_trials has room for, so only a grid can come short.
     grid = phase.sampler.type == "grid" and not phase.allow_partial_grid

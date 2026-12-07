@@ -246,6 +246,36 @@ def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(
 
 
 @pytest.mark.parametrize(
+    ("phase", "bound"),
+    [
+        (
+            {
+                "n_trials": 4,
+                "sampler": {"type": "grid", "seed": 0},
+                "search_space": {"x": IntParam(type="int", low=1, high=3)},
+            },
+            "`phases[p].n_trials` to at most 3",
+        ),
+        ({"n_trials": 2, "search_space": {}}, "`phases[p].n_trials` to at most 1"),
+    ],
+    ids=["grid", "fixed"],
+)
+def test_a_target_above_what_a_fresh_phase_can_run_names_its_bound(
+    tmp_path: Path, phase: dict[str, object], bound: str
+) -> None:
+    """A fresh grid or fixed configuration asked for more trials than it can run has no recorded study to contradict, and the agent hears the bound itself, not a log to read for it."""
+    with pytest.raises(TrialTargetRefusedError) as refused:
+        run_experiment(make_experiment(persistent=tmp_path, **phase))
+    text = terminal_failure_payload(
+        refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )["remediation"]
+
+    assert "is above what its grid or fixed configuration can run" in text, text
+    assert bound in text, text
+    assert "recorded study" not in text and "logs/r0.log" not in text, text
+
+
+@pytest.mark.parametrize(
     ("error_type", "code"),
     [
         (PhaseAbortRefusedError, "trial_target_refused"),

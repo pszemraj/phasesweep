@@ -14,6 +14,7 @@ from phasesweep.errors import (
 
 if TYPE_CHECKING:
     from phasesweep.config.models import Experiment
+    from phasesweep.config.search import TargetCeilingRefusal
 
 
 class StudyFingerprintMismatchError(PhaseSweepError):
@@ -260,6 +261,7 @@ class TrialTargetRefusedError(PhaseSweepError):
         remediation: str | None = None,
         phase: str | None = None,
         n_trials_at_least: int | None = None,
+        n_trials_at_most: int | None = None,
     ) -> None:
         """Create the refusal with the agent-safe facts its MCP remediation names.
 
@@ -268,11 +270,31 @@ class TrialTargetRefusedError(PhaseSweepError):
         :param str | None remediation: Concrete step, defaults to the action's generic step.
         :param str | None phase: The refused phase, if known.
         :param int | None n_trials_at_least: The lowest ``n_trials`` the study accepts, when the
-            refusal is a target set too low.
+            refusal is a target set too low, or the one target left when it equals the most.
+        :param int | None n_trials_at_most: The most trials a grid or fixed configuration can
+            run, when the refusal is a target set above it.
         """
         super().__init__(*args, action=action, remediation=remediation)
         self.phase = phase
         self.n_trials_at_least = n_trials_at_least
+        self.n_trials_at_most = n_trials_at_most
+
+
+def target_above_ceiling(refusal: TargetCeilingRefusal, phase: str) -> TrialTargetRefusedError:
+    """Build the refusal of a target above what a grid or fixed configuration can run.
+
+    :param TargetCeilingRefusal refusal: The diagnosis, remedy and ceiling.
+    :param str phase: The refused phase.
+    :return TrialTargetRefusedError: The refusal, carrying the ceiling and, when it equals the
+        accepted target, that target as its lower bound too.
+    """
+    return TrialTargetRefusedError(
+        refusal.diagnosis,
+        remediation=refusal.remedy,
+        phase=phase,
+        n_trials_at_least=refusal.at_most if refusal.exact else None,
+        n_trials_at_most=refusal.at_most,
+    )
 
 
 class TrackingTargetUnavailableError(PhaseSweepError):

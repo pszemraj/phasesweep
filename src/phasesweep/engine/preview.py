@@ -34,6 +34,7 @@ from phasesweep.engine.errors import (
     StudyStorageUnavailableError,
     TrialEvidenceMissingError,
     TrialTargetRefusedError,
+    target_above_ceiling,
 )
 from phasesweep.engine.evidence import _validate_selection_evidence
 from phasesweep.engine.fingerprints import (
@@ -350,7 +351,7 @@ def validate_trial_targets(experiment: Experiment) -> None:
             accepted=0 if study is None else _accepted_trial_target(study),
         )
         if refusal is not None:
-            raise TrialTargetRefusedError(refusal[0], remediation=refusal[1])
+            raise target_above_ceiling(refusal, phase.name)
 
 
 def _preview_ledger(
@@ -553,6 +554,8 @@ def _refusal_over_both_verdicts(
         f"Phase {phase.name!r}: n_trials={phase.n_trials} exceeds what its kept attempts allow: "
         f"at most {measured} if every re-read measures, at most {failed} if every one fails.",
         remediation=f"Set phases[{phase.name}].n_trials to at most {min(measured, failed)}.",
+        phase=phase.name,
+        n_trials_at_most=min(measured, failed),
     )
 
 

@@ -28,9 +28,9 @@ from phasesweep.engine.errors import (
     ResumeWinnerMissingError,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
-    TrialTargetRefusedError,
     WinnerIntegrityError,
     phase_timeout,
+    target_above_ceiling,
 )
 from phasesweep.engine.fingerprints import _inherited_override_payload
 from phasesweep.engine.optuna import _measured_trial_count, study_named
@@ -327,7 +327,7 @@ def _reject_fixed_targets_without_study(
         if phase.name not in existing_studies:
             refusal = trial_target_refusal(phase, finished=0, measured=0, accepted=0)
             if refusal is not None:
-                raise TrialTargetRefusedError(refusal[0], remediation=refusal[1], phase=phase.name)
+                raise target_above_ceiling(refusal, phase.name)
 
 
 def _preflight_reached_fingerprint(

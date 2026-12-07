@@ -591,6 +591,14 @@ def _target_wording(error: PhaseSweepError, run_id: str) -> str:
     :param str run_id: Run whose log names a bound or fatal error the error does not record.
     :return str: The remediation.
     """
+    if isinstance(error, TrialTargetRefusedError) and error.n_trials_at_most is not None:
+        most = error.n_trials_at_most
+        bound = f"to {most}" if error.n_trials_at_least == most else f"to at most {most}"
+        return (
+            f"The `n_trials` of {_phase_named(error.phase)} is above what its grid or fixed "
+            "configuration can run. "
+            + _relaunch(f"set {_phase_key(error.phase, 'n_trials')} {bound}")
+        )
     if isinstance(error, TrialTargetRefusedError):
         bound = (
             f"to at least {error.n_trials_at_least}"

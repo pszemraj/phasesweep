@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
-from typing import TYPE_CHECKING, Annotated, Literal, Self, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple, Self, TypeAlias, TypeGuard
 
 from pydantic import AfterValidator, Field, SkipValidation, model_validator
 
@@ -462,9 +462,20 @@ def _repeat_note(phase: Phase, cardinality: int) -> str:
     return f" ({cardinality // repeats} configurations x {repeats} repeats)"
 
 
+class TargetCeilingRefusal(NamedTuple):
+    """A fixed-configuration or grid target above what the phase can run."""
+
+    diagnosis: str
+    remedy: str
+    #: The most trials the phase can run: :func:`retry_target_ceiling`.
+    at_most: int
+    #: Whether the ceiling equals the accepted target, the only target left.
+    exact: bool
+
+
 def trial_target_refusal(
     phase: Phase, *, finished: int, measured: int, accepted: int
-) -> tuple[str, str] | None:
+) -> TargetCeilingRefusal | None:
     """Refuse a fixed-configuration or grid target above :func:`retry_target_ceiling`.
 
     Seeded random with ``repeats`` is never refused: a target's remainder beyond whole groups
@@ -475,7 +486,8 @@ def trial_target_refusal(
     :param int measured: Draws that have a COMPLETE attempt, feasible or not.
     :param int accepted: The target its study already accepted, 0 without one; a ceiling equal
         to it is the only target the remedy can name.
-    :return tuple[str, str] | None: Diagnosis and remedy, or ``None`` when the target is allowed.
+    :return TargetCeilingRefusal | None: Diagnosis, remedy and ceiling, or ``None`` when the
+        target is allowed.
     """
     if draws_whole_groups(phase):
         return None
@@ -485,39 +497,45 @@ def trial_target_refusal(
     if ceiling is None or target <= ceiling:
         return None
     exact = f"Set phases[{name}].n_trials to {accepted}." if ceiling == accepted else None
+    bound = (ceiling, ceiling == accepted)
     if phase_draws(phase):
         cardinality = ceiling - finished + measured
         repeat_note = _repeat_note(phase, cardinality)
         remedy = exact or f"Set phases[{name}].n_trials to at most {ceiling}."
         if finished == 0:
-            return (
+            return TargetCeilingRefusal(
                 f"phases[{name}].n_trials={target} exceeds the grid size "
                 f"{cardinality}{repeat_note}.",
                 remedy,
+                *bound,
             )
-        return (
+        return TargetCeilingRefusal(
             f"phases[{name}].n_trials={target} exceeds what the grid allows: "
             f"{plural(finished, 'finished attempt')} and "
             f"{plural(measured, 'COMPLETE or INFEASIBLE cell')} "
             f"in a {cardinality}-cell grid{repeat_note} allow at most {ceiling}.",
             remedy,
+            *bound,
         )
     if measured >= 1:
-        return (
+        return TargetCeilingRefusal(
             f"phases[{name}] is a fixed configuration that already has a COMPLETE or "
             f"INFEASIBLE trial; n_trials={target} would run the same configuration again.",
             f"Keep n_trials at {finished}.",
+            *bound,
         )
     if finished == 0:
-        return (
+        return TargetCeilingRefusal(
             f"phases[{name}].n_trials={target} with an empty search_space would run {target} "
             "identical trials.",
             exact or "Use n_trials: 1.",
+            *bound,
         )
-    return (
+    return TargetCeilingRefusal(
         f"phases[{name}] is a fixed configuration with {plural(finished, 'failed attempt')} "
         "and no completed one; raising n_trials retries it one attempt at a time.",
         exact or f"Use n_trials at most {finished + 1}, not {target}.",
+        *bound,
     )
 
 
@@ -588,7 +606,7 @@ def _validate_sampler_search_space(phase: Phase, *, persistent: bool) -> None:
     if not persistent and (
         refusal := trial_target_refusal(phase, finished=0, measured=0, accepted=0)
     ):
-        raise ValueError(" ".join(refusal))
+        raise ValueError(f"{refusal.diagnosis} {refusal.remedy}")
     if sampler.type == "grid" and phase_draws(phase):
         cardinality = grid_cardinality(phase)
         if not phase.allow_partial_grid and phase.n_trials < cardinality:
