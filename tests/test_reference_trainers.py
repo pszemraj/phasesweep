@@ -392,6 +392,11 @@ class FinalWindow:
 
 FINAL_WINDOWS = {
     "torchtitan": FinalWindow("step-{n}/.metadata", (), True),
+    "trl_grpo": FinalWindow(
+        "checkpoint-{n}/trainer_state.json",
+        ("--set", "trainer_config.seconds_per_update=0.3"),
+        False,
+    ),
 }
 
 
@@ -402,7 +407,8 @@ def test_trial_stopped_after_its_final_checkpoint_reruns_without_training_and_re
     """A trial stopped after its final checkpoint reruns on the restored weights, trains no further update and reports an objective.
 
     torchtitan saves the final checkpoint before its final validation and then waits two seconds
-    before the script reports. A run stopped once the checkpoint is complete holds finished weights and no objective, and
+    before the script reports; the GRPO script waits one pacing interval before its evaluation.
+    A run stopped once the checkpoint is complete holds finished weights and no objective, and
     its rerun has to produce the objective from them without running another update.
     """
     require(trainer)

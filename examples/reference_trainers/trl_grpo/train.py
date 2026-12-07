@@ -6,7 +6,8 @@ prompts from the seed, and the reward is a pure-Python function. ``GRPOTrainer``
 completions for ``steps_per_generation`` micro-batches at once and reuses them for
 ``steps_per_generation * num_iterations`` micro-steps, with two micro-batches accumulated per
 optimizer update. Checkpoints are the library's own ``checkpoint-N`` directories; a start that finds
-a complete one resumes through ``trainer.train(resume_from_checkpoint=...)``. The objective is the
+a complete one resumes through ``trainer.train(resume_from_checkpoint=...)``, unless that is the
+final step, which is loaded and evaluated without training. The objective is the
 negated mean reward of the library's own evaluation pass, so that lower is better.
 """
 
@@ -22,6 +23,7 @@ from typing import Protocol, runtime_checkable
 
 import torch
 from datasets import Dataset
+from safetensors.torch import load_model
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (
     GPT2Config,
@@ -284,8 +286,15 @@ def main() -> int:
     resume = latest_complete_checkpoint(checkpoints)
     if resume is not None:
         print(f"resuming from {Path(resume).name}", flush=True)
-    trainer.train(resume_from_checkpoint=resume)
+    if resume is not None and int(Path(resume).name.rsplit("-", 1)[1]) >= args.max_steps:
+        # transformers stops at max_steps only once an update has finished, so training from the
+        # final checkpoint would run one more update: load its weights and evaluate them instead.
+        load_model(model, Path(resume) / "model.safetensors")
+    else:
+        trainer.train(resume_from_checkpoint=resume)
     print(f"generation rounds this attempt: {reward.calls}", flush=True)
+    # Paced like the loop, so an interruption can land between the final checkpoint and the objective.
+    time.sleep(args.seconds_per_update)
 
     metrics = trainer.evaluate()
     report_objective(
