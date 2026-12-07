@@ -486,13 +486,27 @@ def _winner_wording(error: PhaseSweepError, run_id: str) -> str:
     )
 
 
-def _evidence_wording(_error: PhaseSweepError, run_id: str) -> str:
+def _evidence_wording(error: PhaseSweepError, run_id: str) -> str:
     """Offer restoring a trial's evidence, retraining its phase, or a fresh study.
 
-    :param PhaseSweepError _error: Unused.
+    :param PhaseSweepError error: The refusal; ``FRESH_NAMESPACE`` marks a record that intact
+        files cannot clear, written in another format or naming another extractor.
     :param str run_id: Run whose log names the trial.
     :return str: The remediation.
     """
+    if error.action is OperatorAction.FRESH_NAMESPACE:
+        if isinstance(error, TrialEvidenceMissingError) and error.other_format:
+            return "A recorded trial's evidence is in another PhaseSweep record format. " + (
+                _relaunch(FRESH_FORMAT_STUDY)
+            )
+        # A changed extractor addresses another study, so no config edit restores this one's.
+        return (
+            "A recorded trial's evidence names a metric extractor other than the one its study "
+            "reads with. "
+            + _relaunch(
+                "give its phase a new `name` so it retrains, or set a new `experiment` name"
+            )
+        )
     return (
         "A recorded trial's evidence (its files, provenance or trainer input) is missing or changed. "
         + (

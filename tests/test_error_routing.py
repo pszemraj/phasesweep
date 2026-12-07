@@ -48,10 +48,12 @@ from phasesweep.engine.errors import (
     TrialTargetRefusedError,
     WinnerIntegrityError,
 )
+from phasesweep.engine.evidence import _validate_objective_provenance
 from phasesweep.engine.guards import _raise_collected_errors
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.engine.prune import PruneRefusedError
 from phasesweep.errors import (
+    FRESH_FORMAT_STUDY,
     ForeignPidNamespaceError,
     GpuConfigurationError,
     OperatorAction,
@@ -59,6 +61,7 @@ from phasesweep.errors import (
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
 )
+from phasesweep.formats import EVIDENCE_PROVENANCE_SCHEMA_VERSION
 from phasesweep.mcp.failures import _FAILURE_CODES, FailureCode, terminal_failure_payload
 from phasesweep.mcp.recovery import RunRecoveryError
 from phasesweep.runtime.files import (
@@ -466,6 +469,45 @@ def test_a_timeout_offers_the_partial_opt_in_only_where_it_selects_a_winner(
     assert ("allow_incomplete_on_timeout" in text) is selects, text
 
 
+def _other_format_evidence() -> TrialEvidenceMissingError:
+    """Raise the evidence refusal for a provenance record another PhaseSweep format wrote."""
+    with pytest.raises(TrialEvidenceMissingError) as refused:
+        _validate_objective_provenance(
+            {"schema_version": EVIDENCE_PROVENANCE_SCHEMA_VERSION - 1}, subject="Trial 0"
+        )
+    return refused.value
+
+
+@pytest.mark.parametrize(
+    ("error", "steps", "absent"),
+    [
+        (TrialEvidenceMissingError("m"), ["restore the trial's directory"], []),
+        (
+            _other_format_evidence(),
+            [FRESH_FORMAT_STUDY],
+            ["restore", "`name`"],
+        ),
+        # The extractor check's raise: the record names another extractor than its study reads.
+        (
+            TrialEvidenceMissingError("m", action=OperatorAction.FRESH_NAMESPACE),
+            ["give its phase a new `name`", "set a new `experiment` name"],
+            ["restore", "ledger"],
+        ),
+    ],
+    ids=["changed-files", "other-format", "other-extractor"],
+)
+def test_trial_evidence_refusals_name_the_step_their_raise_needs(
+    error: TrialEvidenceMissingError, steps: list[str], absent: list[str]
+) -> None:
+    """Restoring the trial's files clears only changed files: a record in another format needs a fresh experiment and ledger, one naming another extractor a fresh study."""
+    text = terminal_failure_payload(error, run_id="r0", stage="execution", cleanup_confirmed=True)[
+        "remediation"
+    ]
+
+    assert all(step in text for step in steps), text
+    assert not any(step in text for step in absent), text
+
+
 _A = OperatorAction
 _CLEANUP = "unsafe_process_cleanup"
 #: The action, abort policy and retiring raise a phase's failure carries: none for a phase that
@@ -529,6 +571,7 @@ _RAISED: list[BaseException] = [
     WinnerIntegrityError("m", action=_A.FIX_CONFIG),
     TrialEvidenceMissingError("m"),
     TrialEvidenceMissingError("m", action=_A.FRESH_NAMESPACE),
+    TrialEvidenceMissingError("m", action=_A.FRESH_NAMESPACE, other_format=True),
     TrackingTargetUnavailableError("m"),
     TrackingTargetUnavailableError("m", action=_A.RETRY),
     TrialTargetRefusedError("m", phase="p", n_trials_at_least=7),

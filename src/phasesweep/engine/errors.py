@@ -88,6 +88,24 @@ class TrialEvidenceMissingError(PhaseSweepError):
 
     default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_TREE
 
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        other_format: bool = False,
+    ) -> None:
+        """Create the refusal with the agent-safe fact its MCP remediation names.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param bool other_format: Another PhaseSweep record format wrote the evidence, so only a
+            fresh experiment and ledger clear it, defaults to False.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.other_format = other_format
+
 
 ExhaustedTarget: TypeAlias = Literal["fixed", "grid"]
 #: The phase key whose raise retires a recorded abort.
