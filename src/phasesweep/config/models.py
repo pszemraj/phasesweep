@@ -403,7 +403,7 @@ def experiment_warnings(experiment: Experiment) -> list[str]:
         f"toward a region that breaks {' and '.join(bounded)}; tpe steers away from infeasible "
         "trials and cmaes does not."
         for phase in experiment.phases
-        if bounded and phase.sampler.type == "cmaes"
+        if bounded and phase.sampler.type == "cmaes" and phase_draws(phase)
     )
     warnings.extend(_baseline_warnings(experiment))
     explicit_devices = [

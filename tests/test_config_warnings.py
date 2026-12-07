@@ -242,3 +242,19 @@ def test_cmaes_warns_when_the_metric_has_bounds(tmp_path: Path) -> None:
     assert "Phase 'narrow'" in warning
     assert "metric.min/metric.max" in warning
     assert "tpe steers away from infeasible trials and cmaes does not" in warning
+
+
+def test_only_drawn_cmaes_phase_warns_about_constraints(tmp_path: Path) -> None:
+    """A fixed phase never draws from CMA-ES, even when its config names that sampler."""
+    sampler = {"type": "cmaes", "seed": 0}
+    (warning,) = _warnings(
+        tmp_path,
+        constraints=[{"name": "memory", "max": 5, **json_metric("memory")}],
+        phases=[
+            phase_payload(name="fixed", sampler=sampler, search_space={}),
+            phase_payload(name="drawn", sampler=sampler),
+        ],
+    )
+
+    assert "Phase 'drawn'" in warning
+    assert "breaks constraints" in warning
