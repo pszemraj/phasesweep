@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     ArtifactRootConflictError,
+    ExhaustedTarget,
     ExperimentLockBusyError,
     IncompleteJournalRecordError,
     LaunchEnvironmentError,
@@ -473,6 +474,20 @@ def _cleanup_first(error: PhaseSweepError) -> str:
     return ""
 
 
+_BOUNDS = "`metric.min`, `metric.max` or a constraint bound"
+
+
+def _change_search(exhausted: ExhaustedTarget | None) -> str:
+    """Name a way to try other configurations.
+
+    :param ExhaustedTarget | None exhausted: The kind of phase with no trial capacity left.
+    :return str: A lower-case step ending without punctuation.
+    """
+    if exhausted == "fixed":
+        return "give the phase a new `name` to try a different configuration"
+    return "change the search space"
+
+
 def _target_wording(error: PhaseSweepError, run_id: str) -> str:
     """Name the ``n_trials`` bound, or the streak keys, a refused phase needs.
 
@@ -491,11 +506,17 @@ def _target_wording(error: PhaseSweepError, run_id: str) -> str:
             + _relaunch(f"set {_phase_key(error.phase, 'n_trials')} {bound}")
         )
     phase = error.phase if isinstance(error, PhaseAbortRefusedError) else None
-    return f"A recorded failure streak stops {_phase_named(phase)} before any trial. " + (
-        _relaunch(
-            f"{_cleanup_first(error)}fix the trainer or the metric bounds, or raise "
+    exhausted = error.exhausted_target if isinstance(error, PhaseAbortRefusedError) else None
+    step = (
+        f"correct {_BOUNDS} to re-judge the trials, or {_change_search(exhausted)}"
+        if exhausted is not None
+        else (
+            "fix the trainer or the metric bounds, or raise "
             f"{_phase_key(phase, 'max_consecutive_failures')} or {_phase_key(phase, 'n_trials')}"
         )
+    )
+    return f"A recorded failure streak stops {_phase_named(phase)} before any trial. " + (
+        _relaunch(f"{_cleanup_first(error)}{step}")
     )
 
 
@@ -527,18 +548,20 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
     :return str: The remediation.
     """
     phase = error.phase if isinstance(error, NoFeasibleTrialError) else None
+    exhausted = error.exhausted_target if isinstance(error, NoFeasibleTrialError) else None
     streak = (
         f", or raise {_phase_key(phase, 'max_consecutive_failures')}"
-        if isinstance(error, NoFeasibleTrialError) and error.aborted
+        if isinstance(error, NoFeasibleTrialError) and error.aborted and exhausted is None
         else ""
     )
     n_trials = _phase_key(phase, "n_trials")
-    bounds = "`metric.min`, `metric.max` or a constraint bound"
+    rejudge = f"correct {_BOUNDS} to re-judge the trials"
+    change_search = _change_search(exhausted)
     if isinstance(error, ReplayWithoutFeasibleTrialError):
         step = (
-            f"correct {bounds} to re-judge the trials, or change the search space"
-            if error.grid_exhausted
-            else f"raise {n_trials} so new trials run, or correct {bounds} to re-judge them"
+            f"{rejudge}, or {change_search}"
+            if exhausted is not None
+            else f"raise {n_trials} so new trials run, or {rejudge}"
         )
         return (
             f"The recorded trials of {_phase_named(phase)} already meet its `n_trials` and none "
@@ -548,17 +571,19 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
         return (
             f"Every trial of {_phase_named(phase)} fell outside a metric bound or constraint. "
             + _relaunch(
-                f"{_cleanup_first(error)}correct {bounds}, which re-judges the recorded trials "
-                f"without retraining, or change the search space{streak}"
+                f"{_cleanup_first(error)}correct {_BOUNDS}, which re-judges the recorded trials "
+                f"without retraining, or {change_search}{streak}"
             )
         )
+    step = (
+        f"{rejudge}, or {change_search}"
+        if exhausted is not None
+        else f"fix the trainer or the `metric` settings, or raise {n_trials} to retry the failed configurations{streak}"
+    )
     return (
         f"A trial of {_phase_named(phase)} failed (trainer exit, unreadable objective or "
         "non-finite metric) and none finished feasible; finished trials are kept. "
-        + _relaunch(
-            f"{_cleanup_first(error)}fix the trainer or the `metric` settings, or raise "
-            f"{n_trials} to retry the failed configurations{streak}"
-        )
+        + _relaunch(f"{_cleanup_first(error)}{step}")
     )
 
 

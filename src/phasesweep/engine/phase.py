@@ -51,6 +51,7 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import ClaimedLedger, open_phase_study
 from phasesweep.engine.optuna import (
+    _exhausted_target,
     _measured_trial_count,
     _suggest_all,
     _trial_count_state,
@@ -985,6 +986,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             remediation=advice,
             phase=phase.name,
             aborted=True,
+            exhausted_target=_exhausted_target(phase, trials_after),
         )
     if incomplete and not timed_out_incomplete:
         interrupted = _pending_rerun_count(study, None)

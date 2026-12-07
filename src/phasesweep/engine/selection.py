@@ -36,6 +36,7 @@ from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
     _draw_positions,
+    _exhausted_target,
     _grid_axis_kind,
     _trial_count_state,
     _trial_run_state,
@@ -158,6 +159,7 @@ def _phase_refusal(
     if abort is None or retired:
         return None
     advice = _recovery_advice(experiment, phase, study, abort)
+    exhausted = _exhausted_target(phase, study.get_trials(deepcopy=False))
     if policy_state.abort is None:
         # A replayed streak meets the current limit, so only a raised n_trials retires it.
         return PhaseAbortRefusedError(
@@ -167,6 +169,7 @@ def _phase_refusal(
             action=OperatorAction.FIX_CONFIG,
             remediation=advice,
             phase=phase.name,
+            exhausted_target=exhausted,
         )
     return PhaseAbortRefusedError(
         f"Phase {phase.name!r} previously aborted at its accepted "
@@ -174,6 +177,7 @@ def _phase_refusal(
         action=_recovery_action(study, abort),
         remediation=advice,
         phase=phase.name,
+        exhausted_target=exhausted,
     )
 
 
@@ -280,6 +284,7 @@ def select_winner(
             message + _metric_bounds_note(trials, experiment),
             remediation=_no_feasible_remedy(experiment, trials, phase),
             phase=phase_name,
+            exhausted_target=None if phase is None else _exhausted_target(phase, trials),
         )
 
     survivors = [trial for trial, _ in ranking.scored]

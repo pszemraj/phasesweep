@@ -18,7 +18,7 @@ import phasesweep.engine.study_policy as study_policy_ops
 from phasesweep.config.composition import winner_overrides
 from phasesweep.config.io import load_experiment_bytes
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import grid_cardinality, trial_target_refusal
+from phasesweep.config.search import trial_target_refusal
 from phasesweep.engine.bounds import selection_bounds
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
@@ -33,7 +33,7 @@ from phasesweep.engine.errors import (
     phase_timeout,
 )
 from phasesweep.engine.fingerprints import _inherited_override_payload
-from phasesweep.engine.optuna import _measured_draw_positions, _measured_trial_count, study_named
+from phasesweep.engine.optuna import _measured_trial_count, study_named
 from phasesweep.engine.publication import ValidatedPublication
 from phasesweep.engine.repeats import _check_repeats_axis
 from phasesweep.engine.selection import _phase_refusal, select_winner
@@ -589,18 +589,15 @@ def _replay_met_target(
             verify_evidence=verify_evidence,
         )
     except NoFeasibleTrialError as exc:
-        grid_exhausted = phase.sampler.type == "grid" and len(
-            _measured_draw_positions(trials)
-        ) == grid_cardinality(phase)
         raise ReplayWithoutFeasibleTrialError(
             f"Phase {phase.name!r} launched no trial: its recorded trials already meet "
             f"n_trials={phase.n_trials}. {exc}",
             action=exc.action,
             remediation=(
                 f"{REJUDGE_BOUNDS_STEP} Change the search space to try different configurations."
-                if grid_exhausted
+                if exc.exhausted_target == "grid"
                 else exc.remediation
             ),
             phase=phase.name,
-            grid_exhausted=grid_exhausted,
+            exhausted_target=exc.exhausted_target,
         ) from exc

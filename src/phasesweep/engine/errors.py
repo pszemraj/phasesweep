@@ -88,6 +88,9 @@ class TrialEvidenceMissingError(PhaseSweepError):
     default_action: ClassVar[OperatorAction] = OperatorAction.RESTORE_TREE
 
 
+ExhaustedTarget: TypeAlias = Literal["fixed", "grid"]
+
+
 class NoFeasibleTrialError(PhaseSweepError):
     """Raised when no trial in a completed phase satisfies all constraints."""
 
@@ -100,7 +103,7 @@ class NoFeasibleTrialError(PhaseSweepError):
         remediation: str | None = None,
         phase: str | None = None,
         aborted: bool = False,
-        grid_exhausted: bool = False,
+        exhausted_target: ExhaustedTarget | None = None,
     ) -> None:
         """Create the failure with the agent-safe facts its MCP remediation names.
 
@@ -109,12 +112,12 @@ class NoFeasibleTrialError(PhaseSweepError):
         :param str | None remediation: Concrete step, defaults to the action's generic step.
         :param str | None phase: The phase left without a winner, if known.
         :param bool aborted: A failure streak meeting ``max_consecutive_failures`` stopped it.
-        :param bool grid_exhausted: Whether a replayed grid measured every cell, defaults to False.
+        :param ExhaustedTarget | None exhausted_target: The kind of target already measured in full, if any.
         """
         super().__init__(*args, action=action, remediation=remediation)
         self.phase = phase
         self.aborted = aborted
-        self.grid_exhausted = grid_exhausted
+        self.exhausted_target = exhausted_target
 
 
 class PhaseTrialsFailedError(NoFeasibleTrialError):
@@ -146,6 +149,7 @@ class PhaseAbortRefusedError(PhaseSweepError):
         action: OperatorAction | None = None,
         remediation: str | None = None,
         phase: str | None = None,
+        exhausted_target: ExhaustedTarget | None = None,
     ) -> None:
         """Create the refusal with the phase its MCP remediation names.
 
@@ -153,9 +157,11 @@ class PhaseAbortRefusedError(PhaseSweepError):
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
         :param str | None remediation: Concrete step, defaults to the action's generic step.
         :param str | None phase: The refused phase, if known.
+        :param ExhaustedTarget | None exhausted_target: The kind of target already measured in full, if any.
         """
         super().__init__(*args, action=action, remediation=remediation)
         self.phase = phase
+        self.exhausted_target = exhausted_target
 
 
 class StudyStorageUnavailableError(PhaseSweepError):

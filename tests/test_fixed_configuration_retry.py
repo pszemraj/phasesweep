@@ -19,6 +19,7 @@ from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
+    ReplayWithoutFeasibleTrialError,
     TrialTargetRefusedError,
 )
 from phasesweep.engine.preview import validate_trial_targets
@@ -139,19 +140,34 @@ def _bounded() -> Metric:
     )
 
 
-def test_measured_infeasible_fixed_configuration_says_nothing_can_continue(tmp_path: Path) -> None:
-    """An abort over a completed infeasible attempt offers no setting that retries it."""
+@pytest.mark.parametrize("aborts", [True, False], ids=["abort", "replay"])
+def test_measured_infeasible_fixed_configuration_says_nothing_can_continue(
+    tmp_path: Path, aborts: bool
+) -> None:
+    """CLI and MCP advise re-judging a measured fixed configuration that can't run again."""
     trainer, calls = write_flaky_trainer(tmp_path, failures=0, value=5.0)
-    experiment = _fixed(tmp_path, trainer, 1, max_consecutive_failures=1, metric=_bounded())
+    experiment = _fixed(
+        tmp_path, trainer, 1, max_consecutive_failures=1 if aborts else 5, metric=_bounded()
+    )
 
-    with pytest.raises(NoFeasibleTrialError, match="1 consecutive failed/infeasible") as aborted:
+    with pytest.raises(NoFeasibleTrialError) as infeasible:
         run_experiment(experiment)
-    with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
+    refused_type = PhaseAbortRefusedError if aborts else ReplayWithoutFeasibleTrialError
+    with pytest.raises(refused_type) as refused:
         run_experiment(experiment)
-    for message in (cli_refusal_text(aborted.value), cli_refusal_text(refused.value)):
-        assert "Its configuration was measured and is not feasible" in message
-        assert "phases[p]" not in message
+    for error in (infeasible.value, refused.value):
+        message = cli_refusal_text(error)
+        if aborts:
+            assert "Its configuration was measured and is not feasible" in message
+            assert "phases[p]" not in message
         assert REJUDGE_BOUNDS_STEP in message
+        failure = mcp_failures.terminal_failure_payload(
+            error, run_id="run-fixed", stage="execution", cleanup_confirmed=True
+        )
+        remediation = str(failure["remediation"])
+        assert "metric.max" in remediation
+        assert "give the phase a new `name` to try a different configuration" in remediation
+        assert "raise" not in remediation
     assert _call_count(calls) == 1
 
 

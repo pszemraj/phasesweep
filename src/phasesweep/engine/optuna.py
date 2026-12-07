@@ -32,6 +32,7 @@ from phasesweep.config.search import (
     sampler_search_space,
 )
 from phasesweep.engine.bounds import bound_violations, recorded_constraints, trial_bound_violations
+from phasesweep.engine.errors import ExhaustedTarget
 from phasesweep.engine.grid_order import (
     GridCell,
     _derived_seed,
@@ -255,6 +256,28 @@ def _trial_target(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> i
     )
     assert ceiling is not None  # seeded random with repeats draws whole groups
     return min(phase.n_trials, ceiling)
+
+
+def _exhausted_target(
+    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
+) -> ExhaustedTarget | None:
+    """Say whether the phase measured every draw it can make under its search space.
+
+    Seeded random search can draw another whole repeat group when given a larger target.
+
+    :param Phase phase: Phase whose future trial capacity is judged.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Current rows of the phase's study.
+    :return ExhaustedTarget | None: The kind of target where no raise can buy another trial.
+    """
+    if draws_whole_groups(phase) and phase.search_space:
+        return None
+    finished = len(_finished_trials(trials))
+    ceiling = retry_target_ceiling(
+        phase, finished=finished, measured=len(_measured_draw_positions(trials)), retried=0
+    )
+    if ceiling != finished:
+        return None
+    return "grid" if phase.search_space else "fixed"
 
 
 def published_history_issue(
