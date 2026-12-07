@@ -46,7 +46,7 @@ These are all accepted catalog fields. Entry paths expand `~`; relative `state_d
 
 MCP experiments need persistent storage, `auto` or a `journal:///` URL; the catalog rejects `storage: null`, whose in-memory study cannot be monitored or resumed across processes. Relative `workdir`, journal and `execution.cwd` paths resolve against the experiment file's directory, as they do for the CLI, so the server, the detached runner and a CLI operator address the same artifact tree. Each run records that directory at launch and resolves its configuration snapshot against it. The trainer's working directory is part of the study fingerprint, so a CLI run shares the MCP runs' study only when started from the entry's `cwd`, unless the experiment sets `execution.cwd`.
 
-The detached runner uses the server's interpreter and strips `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP` and `PYTHONEXECUTABLE` from the server's environment. It records its identity before entering the project directory. See the [launch invariant](invariants.md#9-nothing-runs-before-its-process-identity-is-durable) for interpreter isolation. Use `env.PYTHONPATH` when the trainer needs it, following the [trainer contract](config.md#trainer-contract). Choose the server's `PATH` in [client setup](mcp_setup.md#3-configure-your-client).
+The detached runner uses the server's interpreter and strips `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP` and `PYTHONEXECUTABLE` from the environment of the server or `phasesweep mcp call` process. It records its identity before entering the project directory. See the [launch invariant](invariants.md#9-nothing-runs-before-its-process-identity-is-durable) for interpreter isolation. Use `env.PYTHONPATH` when the trainer needs it, following the [trainer contract](config.md#trainer-contract). Choose the server's `PATH` in [client setup](mcp_setup.md#3-configure-your-client).
 
 ## Fresh MCP state
 
@@ -79,7 +79,7 @@ Use `get_latest_run(experiment_id)` when reconnecting without the run ID. Resume
 }
 ```
 
-`await_run` defaults to 20 seconds and accepts 5 to 600. It returns the status payload and a `reason` of `recovery_required`, `terminal`, `phase_completed` (a phase gained a winner), or `timeout`. The `changed` flag tracks changes in state, recovery, trial counts and winner presence. Repeat while `run.state` is `running` and `run.recovery_required` is false, including after `phase_completed`. If recovery is required, stop monitoring and report `run.failure.remediation`.
+`await_run(run_id, timeout_seconds?)` defaults to 20 seconds and accepts 5 to 600. It returns the status payload and a `reason` of `recovery_required`, `terminal`, `phase_completed` (a phase gained a winner), or `timeout`. The `changed` flag tracks changes in state, recovery, trial counts and winner presence. Repeat while `run.state` is `running` and `run.recovery_required` is false, including after `phase_completed`. If recovery is required, stop monitoring and report `run.failure.remediation`.
 
 Use `explain_config(key?)` for [configuration help](config.md#reference-lookups) without an experiment ID. It gives the key and its descendants with their section rules, including the full `phases` tree. Omit the key for top-level entries and general notes. An unknown key returns `found: false` and the `closest` keys. The tool describes the schema and exposes no experiment config values.
 
@@ -158,7 +158,7 @@ Every winner carries [confound verdicts](runtime.md#confound-verdicts) with coun
 
 `cost_advisory` reports a [qualifying cheaper repeat group](runtime.md#confound-verdicts), and `edge_advisory` reports a [search edge](runtime.md#retry-fixed-configurations-and-grids). Their status fields distinguish lack of an advisory from unavailable evidence. Only `visible_params: all` includes parameter details in these two advisories. `inherited_advisory` reports that the phase's winner did not beat a parent's measurement of its [inherited configuration](runtime.md#retry-fixed-configurations-and-grids). It omits values under every policy. Use `show-winners` for the full comparison and remedies. The advisory and confound calculations use the run's config. The result redaction still follows the current policy.
 
-Both status and results count finished reruns of interrupted trials and the subset that scored an earlier attempt's result. Confirmed recovery updates those counts in the frozen snapshot. `winner_interrupted_rerun` says whether the winner draws on one of those reruns.
+Both status and results count `interrupted_reruns`, the finished reruns of interrupted trials, and `interrupted_reruns_earlier_attempt`, the subset that scored an earlier attempt's result. Confirmed recovery updates those counts in the frozen snapshot. `winner_interrupted_rerun` says whether the winner draws on one of those reruns.
 
 `recovery_required: true` means the operator needs to act. Follow the step in `failure` and see [run state and recovery](#run-state-and-recovery). `runner_observable: false` concerns a `running` run in another [PID namespace](#pid-namespaces).
 
@@ -212,9 +212,10 @@ Set `run_id` to the durable ID named in the recovery remedy.
 ```bash
 run_id=tiny_lm-0123456789abcdef0123456789abcdef
 phasesweep mcp recover-run --state-dir /absolute/path/to/phasesweep-mcp-state --run-id "$run_id"
+phasesweep mcp recover-run --state-dir /absolute/path/to/phasesweep-mcp-state --run-id "$run_id" --confirm
 ```
 
-Run the preview first. It identifies each trial group by attempt, phase, trial, PID and PGID, then says whether confirmation would terminate, reconcile or refuse it. Waiting for a trainer to exit successfully can keep its result. Confirmation rechecks [process identity](invariants.md#22-a-pid-alone-is-never-authority). If the runner is still alive, stop it with `cancel_run` when permitted or follow the host instruction. A process stuck in uninterruptible I/O can ignore SIGKILL until the I/O ends.
+Run the preview first: without `--confirm` the command only reports the actions, and `--confirm` performs them. The preview identifies each trial group by attempt, phase, trial, PID and PGID, then says whether confirmation would terminate, reconcile or refuse it. Waiting for a trainer to exit successfully can keep its result. Confirmation rechecks [process identity](invariants.md#22-a-pid-alone-is-never-authority). If the runner is still alive, stop it with `cancel_run` when permitted or follow the host instruction. A process stuck in uninterruptible I/O can ignore SIGKILL until the I/O ends.
 
 > [!WARNING]
 > Do not delete run-handle files individually: a run history consists of its handle and every `logs/` sidecar named after its run ID, such as its log, status, config, and heartbeat. Archive that complete set only between campaigns after the run is terminal and no recovery is required.

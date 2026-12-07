@@ -28,7 +28,7 @@ The scaffold validates and writes `catalog.yaml`, provisions its [private state]
 
 For a config beneath the catalog directory, the scaffold writes a relative path and `cwd: "."`. Other configs get absolute paths and inherit their own directory as `cwd`. A configured `execution.cwd` takes precedence for the trainer.
 
-The scaffold writes an absolute `state_dir` under `PHASESWEEP_HOME/mcp/<catalog-digest>` or, when unset, `${XDG_STATE_HOME:-~/.local/state}/phasesweep/mcp/<catalog-digest>`. It creates a missing absolute `PHASESWEEP_HOME` with mode 0700 and refuses relative paths, symlink components and unsafe directories. Later environment changes leave the recorded path in place. To move state, edit `state_dir` and restart the server. Use the same catalog for the server and shell calls, and pass its state path to recovery. Each participating shell needs write access.
+The scaffold writes an absolute `state_dir` under `PHASESWEEP_HOME/mcp/<catalog-digest>` or, when unset, `${XDG_STATE_HOME:-~/.local/state}/phasesweep/mcp/<catalog-digest>`. It creates a missing absolute `PHASESWEEP_HOME` with mode 0700 and refuses relative paths, symlink components and existing directories that are not owner-only (mode 0700). Later environment changes leave the recorded path in place. To move state, edit `state_dir` and restart the server. Use the same catalog for the server and shell calls, and pass its state path to recovery. Each participating shell needs write access.
 
 Validate the reviewed catalog with its absolute path:
 
