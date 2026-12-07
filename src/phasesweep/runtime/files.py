@@ -248,7 +248,7 @@ def lock_dir(*, create: bool = True) -> Path:
     try:
         ensure_private_dir(path)
     except UnsafePrivatePathError as exc:
-        raise UnsafeLockPathError(f"Default lock directory is unsafe: {exc}") from exc
+        raise UnsafeLockPathError.rewrap(exc, f"Default lock directory is unsafe: {exc}") from exc
     except OSError as exc:
         raise UnsafeLockPathError(
             f"Cannot create or access default lock directory {path}: {exc}",
@@ -276,7 +276,8 @@ def _open_lock_dir(path: Path) -> tuple[int, _LockPolicy]:
     except UnsafePrivatePathError as exc:
         # Name the lock directory once when the walk stopped at the directory itself.
         problem = str(exc).removeprefix(_COMPONENT_SUBJECT.format(path))
-        raise UnsafeLockPathError(
+        raise UnsafeLockPathError.rewrap(
+            exc,
             f"{name}{problem}" if problem != str(exc) else f"{name}: {exc}",
             action=OperatorAction.PROVISION_LOCK_DIR,
         ) from exc

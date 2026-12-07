@@ -176,6 +176,20 @@ def test_private_dir_check_reads_permission_bits_and_names_the_chmod(tmp_path: P
     assert caught.value.remediation == f"Run `chmod 700 {wide}`, then retry."
 
 
+def test_unsafe_default_lock_dir_names_the_chmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default lock directory with wider permissions reports the command that restores it."""
+    monkeypatch.delenv("PHASESWEEP_LOCK_DIR")
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(tmp_path)))
+    path = runtime_files.lock_dir()
+    path.chmod(0o755)
+
+    with pytest.raises(runtime_files.UnsafeLockPathError, match="mode 0755") as caught:
+        runtime_files.lock_dir()
+    assert caught.value.remediation == f"Run `chmod 700 {path}`, then retry."
+
+
 def test_lock_dir_accepts_admin_shared_directory_and_creates_group_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
