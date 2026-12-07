@@ -293,6 +293,36 @@ def test_clean_sweep_publishes_a_winner_and_traces_every_update(
             assert [step for step, _ in history] == [*evaluations, sweep.max_steps], history
 
 
+def test_accelerate_loop_reports_a_single_update(
+    tmp_path: Path, mlflow_server: MlflowServer
+) -> None:
+    """A one-update budget ends the schedule after its warmup and publishes the result."""
+    require("accelerate_loop")
+    sweep = Sweep.of(
+        "accelerate_loop",
+        "experiment.yaml",
+        tmp_path,
+        mlflow_server,
+        "--set",
+        "trainer_config.max_steps=1",
+        "--set",
+        "phases[learning_rate].n_trials=1",
+    )
+    runs = PhasesweepRuns(tmp_path)
+    try:
+        runs.complete(sweep.config, *sweep.options)
+    finally:
+        runs.kill_survivors()
+
+    (trial_dir,) = sweep.trial_dirs()
+    (row,) = trace(trial_dir)
+    assert row["step"] == row["update"] == 1
+    overrides = json.loads((trial_dir / "overrides_resolved.json").read_text())
+    assert row["lr"] == overrides["learning_rate"]
+    assert (trial_dir / "checkpoints" / "step_000001").is_dir()
+    assert sweep.winner().is_file()
+
+
 @pytest.mark.parametrize(("trainer", "config_name"), CONFIGS)
 def test_interrupted_trial_resumes_from_its_checkpoint_in_place(
     trainer: str,

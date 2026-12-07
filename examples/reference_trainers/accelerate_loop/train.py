@@ -134,7 +134,7 @@ def main() -> int:
         """Return the multiplier at the scheduler's own step: linear warmup, then linear decay to zero."""
         if scheduler_step < warmup:
             return (scheduler_step + 1) / warmup
-        return max(0.0, (args.max_steps - scheduler_step) / (args.max_steps - warmup))
+        return max(0.0, (args.max_steps - scheduler_step) / max(1, args.max_steps - warmup))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     train_loader = DataLoader(train_data, batch_size=MICRO_BATCH)
