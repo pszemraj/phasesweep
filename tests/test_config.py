@@ -537,6 +537,15 @@ def _observation(name: str) -> Observation:
     return Observation.model_validate({"name": name, "extractor": _LOG_EXTRACTOR})
 
 
+def test_observation_reports_a_non_string_extractor_type() -> None:
+    """A malformed observation tag is a field error the CLI can report."""
+    with pytest.raises(ValidationError) as error:
+        Observation.model_validate({"name": "peak", "extractor": {"type": ["json"]}})
+    (detail,) = error.value.errors()
+    assert detail["loc"] == ("extractor",)
+    assert detail["type"] == "union_tag_invalid"
+
+
 def test_observe_names_are_distinct_from_metric_and_constraints() -> None:
     """One namespace covers the metric, constraints and observations."""
     metric = Metric.model_validate({"name": "loss", "extractor": _LOG_EXTRACTOR})
