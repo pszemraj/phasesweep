@@ -157,6 +157,35 @@ def _run_elapsed_seconds(
     return max(0, round((ended - started).total_seconds()))
 
 
+def _spawned_handle(
+    pending: RunHandle,
+    proc: subprocess.Popen[bytes],
+    pid_starttime: int | None,
+    boot_id: str | None,
+    pid_namespace: str | None,
+) -> RunHandle:
+    """Give a launch's handle the identity of the runner it spawned.
+
+    :param RunHandle pending: The launch's pre-spawn handle.
+    :param subprocess.Popen[bytes] proc: The runner, which leads its own session, so its PID
+        is its group id.
+    :param int | None pid_starttime: The runner's start time, if read.
+    :param str | None boot_id: The host's boot id, if read.
+    :param str | None pid_namespace: This server's PID namespace.
+    :return RunHandle: The spawned handle; a missing start time makes its cleanup refuse to
+        signal.
+    """
+    return replace(
+        pending,
+        pid=proc.pid,
+        pgid=proc.pid,
+        pid_starttime=pid_starttime,
+        launch_state="spawned",
+        boot_id=boot_id,
+        pid_namespace=pid_namespace,
+    )
+
+
 class _RunRead(NamedTuple):
     """One run's resolved handle and the status and winners read for it."""
 
@@ -1184,6 +1213,10 @@ class PhaseSweepMCP:
         pending = preparation.handle
         run_id = pending.run_id
         ready_read = ready_write = ack_read = ack_write = -1
+        proc: subprocess.Popen[bytes] | None = None
+        pid_starttime: int | None = None
+        boot_id: str | None = None
+        pid_namespace: str | None = None
         handle: RunHandle | None = None
         runner_acknowledged = False
         try:
@@ -1234,23 +1267,16 @@ class PhaseSweepMCP:
                     },
                     pass_fds=(ready_write, ack_read, preparation.lease_fd),
                 )
-                # The child leads its own session, so its PID is its group id.
-                handle = replace(
-                    pending,
-                    pid=proc.pid,
-                    pgid=proc.pid,
-                    pid_starttime=read_proc_starttime(proc.pid),
-                    launch_state="spawned",
-                    boot_id=read_boot_id(),
-                    pid_namespace=pid_namespace,
-                )
+                pid_starttime = read_proc_starttime(proc.pid)
+                boot_id = read_boot_id()
+                handle = _spawned_handle(pending, proc, pid_starttime, boot_id, pid_namespace)
                 os.close(ready_write)
                 ready_write = -1
                 os.close(ack_read)
                 ack_read = -1
-                if handle.pid_starttime is None:
+                if pid_starttime is None:
                     raise RuntimeError("spawned runner has no process start time; launch refused")
-                if handle.boot_id is None:
+                if boot_id is None:
                     raise RuntimeError("spawned runner has no boot id; launch refused")
                 readable = fd_ready(ready_read, timeout=10.0)
                 ready = os.read(ready_read, 1) if readable else b""
@@ -1276,10 +1302,20 @@ class PhaseSweepMCP:
                 os.close(acknowledged_fd)
             return handle
         except BaseException as exc:
-            cleanup_confirmed = True
-            if handle is not None:
+            # Only a launch that never created a process has nothing to clean up.
+            cleanup_confirmed = proc is None
+            if proc is not None:
+                if pid_starttime is None:
+                    # Nothing has waited on the child, so its PID is still its own and a late
+                    # read of its start time identifies it; without one nothing is signalled.
+                    try:
+                        pid_starttime = read_proc_starttime(proc.pid)
+                    except Exception:
+                        log.exception("cannot read the start time of runner run_id=%s", run_id)
                 cleanup_confirmed = self._terminate_failed_spawn(
-                    handle, exc, acknowledged=runner_acknowledged
+                    _spawned_handle(pending, proc, pid_starttime, boot_id, pid_namespace),
+                    exc,
+                    acknowledged=runner_acknowledged,
                 )
             self._record_launch_failure(
                 pending, cleanup_confirmed=cleanup_confirmed, error_class=type(exc).__name__
