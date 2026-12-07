@@ -397,8 +397,9 @@ def drawn_cells(phase: Phase, *, retried: int) -> int | None:
     """Return the draws a phase's target makes before the rest of it only retries failed draws.
 
     A grid draws its cells. Seeded random with ``repeats`` draws the whole repeat groups that
-    ``n_trials`` buys beyond the retries its study already spent, or the one group of an empty
-    ``search_space``, so a remainder never starts a partial group.
+    ``n_trials`` buys beyond the retries its study already spent, none when a lowered target
+    leaves no room past them, or the one group of an empty ``search_space``, so a remainder never
+    starts a partial group.
 
     :param Phase phase: Phase whose target is split into draws and retries.
     :param int retried: Attempts beyond the first at their draw position, finished or still owed.
@@ -411,7 +412,7 @@ def drawn_cells(phase: Phase, *, retried: int) -> int | None:
     count = len(phase.repeats.values)
     if not phase.search_space:
         return count
-    return (phase.n_trials - retried) // count * count
+    return max(0, phase.n_trials - retried) // count * count
 
 
 def retry_target_ceiling(phase: Phase, *, finished: int, measured: int, retried: int) -> int | None:

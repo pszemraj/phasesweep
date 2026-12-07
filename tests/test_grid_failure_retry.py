@@ -17,7 +17,13 @@ import pytest
 import phasesweep.engine.phase as phase_ops
 from phasesweep import load_experiment, run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
-from phasesweep.config.search import IntParam, Repeats, Sampler
+from phasesweep.config.search import (
+    IntParam,
+    Repeats,
+    Sampler,
+    drawn_cells,
+    retry_target_ceiling,
+)
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -265,6 +271,53 @@ def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> 
     )
     # A failed retry leaves its member owing one more, which the target's remainder pays for.
     assert _trial_target(phase, study.get_trials()) == (4 if retry == "FAIL" else 3)
+
+
+def test_a_target_below_the_retries_spent_draws_no_group() -> None:
+    """A seeded random target lowered below the retries its study spent draws no group, never a negative count, so its ceiling stays above that target."""
+    phase = Phase(
+        name="p",
+        n_trials=4,
+        sampler=Sampler(type="random", seed=0),
+        search_space={"x": IntParam(type="int", low=1, high=9)},
+        repeats=Repeats(key="seed", values=[1, 2, 3, 4]),
+    )
+    assert drawn_cells(phase, retried=5) == 0
+    assert retry_target_ceiling(phase, finished=9, measured=4, retried=5) == 5
+
+
+@pytest.mark.integration
+def test_status_under_a_lowered_target_counts_the_trials_it_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``status`` read under an n_trials below the retries a seeded random study spent shows that target beside its refusal, never a target below it."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=3)
+
+    def experiment(target: int) -> Experiment:
+        phase = Phase(
+            name="p",
+            n_trials=target,
+            max_consecutive_failures=10,
+            sampler=Sampler(type="random", seed=0),
+            search_space={"x": IntParam(type="int", low=1, high=9)},
+            repeats=Repeats(key="seed", values=[1, 2]),
+        )
+        return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
+
+    # Each raise by one retries one failed member: three fail, then both members measure.
+    for target in (2, 3, 4):
+        with pytest.raises(NoFeasibleTrialError):
+            run_experiment(experiment(target))
+    assert run_experiment(experiment(5))["p"].metric == 1.0
+    assert len(calls.read_text().splitlines()) == 5
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment(5))
+
+    capsys.readouterr()
+    argv = ["status", str(config), "--trials", "--set", "phases[p].n_trials=2"]
+    invoke_cli_boundary(argv, monkeypatch)
+    shown = capsys.readouterr().out
+    assert "Phase 'p' has already accepted a target of 5 finished trials" in shown
+    assert "\np: 5 of 2 trials, objective" in shown
 
 
 @pytest.mark.integration
