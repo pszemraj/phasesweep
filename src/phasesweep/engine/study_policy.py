@@ -86,6 +86,8 @@ from phasesweep.errors import (
     REJUDGE_BOUNDS_STEP,
     RERUN_CLEANUP_RECOVERY,
     OperatorAction,
+    grown_grid_step,
+    new_configuration_step,
     restore_or_new_study,
     short_digest,
     timeout_step,
@@ -1038,14 +1040,16 @@ def _recovery_advice(
     exhausted = _exhausted_target(phase, trials)
     if any(_trial_count_state(trial, experiment) == "COMPLETE" for trial in trials):
         return f"{lead}Nothing is left to run or retry."
+    # Corrected bounds replay only a streak; a fatal abort stands under any bounds.
+    bounds = "correct the bounds, or " if _tripped_streak(abort) is not None else ""
     if exhausted == "grid":
         return (
-            f"{lead}Every cell was measured and none is feasible, so change the search space "
-            "or bounds."
+            f"{lead}Every cell was measured and none is feasible, so {bounds}"
+            f"{grown_grid_step(f'phases[{name}].n_trials')}."
         )
     return (
-        f"{lead}Its configuration was measured and is not feasible, so change fixed_overrides "
-        "or the bounds."
+        f"{lead}Its configuration was measured and is not feasible, so {bounds}"
+        f"{new_configuration_step('name')}."
     )
 
 

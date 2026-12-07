@@ -46,7 +46,7 @@ from phasesweep.engine.study_policy import (
     _standing_abort,
     _validate_trial_target,
 )
-from phasesweep.errors import REJUDGE_BOUNDS_STEP, OperatorAction, short_digest
+from phasesweep.errors import REJUDGE_BOUNDS_STEP, OperatorAction, grown_grid_step, short_digest
 from phasesweep.runtime.json import JsonObject
 
 # The only way past a skipped phase's published winner when no study outlives the run.
@@ -594,7 +594,8 @@ def _replay_met_target(
             f"n_trials={phase.n_trials}. {exc}",
             action=exc.action,
             remediation=(
-                f"{REJUDGE_BOUNDS_STEP} Change the search space to try different configurations."
+                f"{REJUDGE_BOUNDS_STEP} To try other configurations, "
+                f"{grown_grid_step(f'phases[{phase.name}].n_trials')}."
                 if exc.exhausted_target == "grid"
                 else exc.remediation
             ),

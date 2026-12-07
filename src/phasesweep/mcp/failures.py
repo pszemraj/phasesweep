@@ -46,6 +46,8 @@ from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
     UnsafeProcessCleanupError,
+    grown_grid_step,
+    new_configuration_step,
 )
 from phasesweep.mcp.errors import (
     NEW_RUN_RESUMES,
@@ -564,21 +566,15 @@ def _raise_step(phase: str | None, key: RetiringRaise) -> str:
 
 
 def _change_search(phase: str | None, exhausted: ExhaustedTarget | None) -> str:
-    """Name a way to try other configurations once every draw of a phase was measured.
-
-    A grid that gains values is refused below a target that covers its new cells, and a raised
-    target is also what retires an abort, so the step names both.
+    """Name a way to try other configurations once every draw of a phase was measured, as the CLI does.
 
     :param str | None phase: The phase, if the error records it.
     :param ExhaustedTarget | None exhausted: The kind of phase with no trial capacity left.
     :return str: A lower-case step ending without punctuation.
     """
     if exhausted == "fixed":
-        return "give the phase a new `name` to try a different configuration"
-    return (
-        f"add values to the search space and raise {_phase_key(phase, 'n_trials')} to cover "
-        "the new cells"
-    )
+        return new_configuration_step("`name`")
+    return grown_grid_step(_phase_key(phase, "n_trials"))
 
 
 def _target_wording(error: PhaseSweepError, run_id: str) -> str:

@@ -36,7 +36,12 @@ from phasesweep.engine.optuna import _trial_run_state, _trial_target
 from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
 from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.study_policy import _load_phase_policy_state
-from phasesweep.errors import REJUDGE_BOUNDS_STEP, PhaseSweepError
+from phasesweep.errors import (
+    REJUDGE_BOUNDS_STEP,
+    PhaseSweepError,
+    grown_grid_step,
+    new_configuration_step,
+)
 from phasesweep.mcp.failures import terminal_failure_payload
 from tests.conftest import (
     bounded_metric,
@@ -162,9 +167,32 @@ def test_replayed_infeasible_grid_advises_only_available_work(
     # A raised target alone is refused above; it runs only the cells added values make.
     assert "so more trials run" not in mcp_remedy
     assert "add values to the search space and raise `phases[p].n_trials`" in mcp_remedy
+    assert grown_grid_step("phases[p].n_trials") in cli_error
     for remedy in (cli_error, mcp_remedy):
         assert "metric.max" in remedy
         assert "search space" in remedy
+    runtime = (Path(__file__).parents[1] / "docs" / "runtime.md").read_text(encoding="utf-8")
+    assert grown_grid_step("`n_trials`") in runtime
+
+
+@pytest.mark.integration
+def test_an_exhausted_grid_streak_names_the_target_that_covers_added_cells(tmp_path: Path) -> None:
+    """A streak that measured every cell out of bounds advises added values with the target that covers them, which the grown grid needs and the abort's retirement accepts, and that step runs the new cell."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=0, value=2.0)
+    metric = bounded_metric(max=1.0)
+    with pytest.raises(PhaseTrialsInfeasibleError) as aborted:
+        run_experiment(_grid(tmp_path, trainer, 2, metric=metric))
+    remedy = str(aborted.value.remediation)
+    assert aborted.value.exhausted_target == "grid"
+    assert remedy.endswith(
+        f"Every cell was measured and none is feasible, so correct the bounds, or "
+        f"{grown_grid_step('phases[p].n_trials')}."
+    ), remedy
+    assert len(calls.read_text().splitlines()) == 2
+
+    with pytest.raises(PhaseTrialsInfeasibleError, match="No completed trials in phase"):
+        run_experiment(_grid(tmp_path, trainer, 3, cells=3, metric=metric))
+    assert len(calls.read_text().splitlines()) == 3
 
 
 @pytest.mark.integration
@@ -643,8 +671,8 @@ def test_measured_infeasible_repeat_audit_advises_its_fixed_configuration(
     """A repeat group over an empty search space, measured in full and infeasible, names fixed_overrides and no search space, and no raised target runs anything; a corrected bound re-judges it without a launch."""
     trainer, calls = _scripted_trainer(tmp_path, "III")
     fixed = (
-        "Its configuration was measured and is not feasible, so change fixed_overrides or the "
-        "bounds."
+        "Its configuration was measured and is not feasible, so correct the bounds, or "
+        f"{new_configuration_step('name')}."
     )
     with pytest.raises(PhaseTrialsInfeasibleError) as aborted:
         run_experiment(

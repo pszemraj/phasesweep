@@ -95,6 +95,29 @@ REJUDGE_BOUNDS_STEP = (
 )
 
 
+def grown_grid_step(n_trials: str) -> str:
+    """Name how a grid whose every cell was measured tries other configurations.
+
+    Validation refuses a grown grid below a target that covers its new cells, and that target
+    is also above any target the phase aborted at, so added values alone never run.
+
+    :param str n_trials: The ``n_trials`` key as the reader sees it, such as ``phases[p].n_trials``.
+    :return str: A lower-case step ending without punctuation.
+    """
+    return f"add values to the search space and raise {n_trials} to cover the new cells"
+
+
+def new_configuration_step(name: str) -> str:
+    """Name how a measured fixed configuration tries another.
+
+    Changed overrides under the phase's own name are refused as a fingerprint mismatch.
+
+    :param str name: The phase's ``name`` key as the reader sees it.
+    :return str: A lower-case step ending without punctuation.
+    """
+    return f"give the phase a new {name} to try a different configuration"
+
+
 def restore_or_new_study(recorded: str) -> str:
     """Offer restoring what changed, or starting a fresh study.
 
