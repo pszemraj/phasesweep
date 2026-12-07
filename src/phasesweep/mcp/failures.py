@@ -1050,8 +1050,14 @@ def diagnose(
         return Diagnosis(tracking_cleanup, persisted, True)
     recorded = persisted
     if persisted is not None and persisted["code"] == "cleanup_uncertain":
-        # The recorded step was recover-run, and cleanup recovery is no longer required.
-        persisted = {**persisted, "remediation": _CLEANUP_SETTLED_REMEDIATION}
+        # The recorded step was recover-run, and cleanup recovery is no longer required, so the
+        # agent's new run is the only step left.
+        persisted = {
+            **persisted,
+            "remediation": _CLEANUP_SETTLED_REMEDIATION,
+            "actor": "agent",
+            "retryable": True,
+        }
     runner_ended_with_boot = (
         observation.terminal_status is None
         and handle.launch_state == "spawned"
@@ -1088,6 +1094,9 @@ def diagnose(
             "cleanup_uncertain" if recovery_required else "result_snapshot_unavailable",
             "cleanup",
             remedy,
+            # Without a recover-run step, the agent's new run is the way out.
+            agent_retries=runner_ended_with_boot
+            or not (observation.runner_heartbeat_stale or recovery_required),
         )
         return Diagnosis(runner_failure, recorded, recovery_required)
     if force_snapshot_unavailable or (
@@ -1099,6 +1108,7 @@ def diagnose(
             "This run's results are unavailable and are not rebuilt from the shared study; "
             f"{run_log_reference(handle.run_id)} holds the cause. A new run of this experiment "
             "keeps its finished trials and reports the winners it publishes.",
+            agent_retries=True,
         )
         return Diagnosis(_with_cause(snapshot_unavailable, persisted), recorded, False)
     # Other recorded diagnoses survive operator recovery; recovery_required says whether

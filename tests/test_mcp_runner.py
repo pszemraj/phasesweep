@@ -346,9 +346,12 @@ def test_damaged_storage_recovery_restores_catalog_capacity(
     assert recovered_status["run"]["state"] == "failed"
     assert recovered_status["run"]["recovery_required"] is False
     recovered_failure = recovered_status["run"]["failure"]
+    # With cleanup settled, the agent's new run is the only step left.
     assert recovered_failure == {
         **status["failure"],
         "remediation": recovered_failure["remediation"],
+        "actor": "agent",
+        "retryable": True,
     }
     assert "settled this run's process cleanup" in recovered_failure["remediation"]
     assert "before another launch" not in recovered_failure["remediation"]

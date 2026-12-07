@@ -45,6 +45,7 @@ from phasesweep.mcp.errors import (
     ExperimentBusyError,
     RunLaunchUnsettledError,
 )
+from phasesweep.mcp.failures import cleanup_uncertain_payload
 from phasesweep.mcp.runs import (
     FRESH_STATE_DIR_STEP,
     RunHandle,
@@ -369,6 +370,9 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
         in unavailable["run"]["failure"]["remediation"]
     )
     assert "settled its process cleanup" in unavailable["run"]["failure"]["remediation"]
+    # Recovery left the agent's own next run as the only step.
+    assert unavailable["run"]["failure"]["actor"] == "agent"
+    assert unavailable["run"]["failure"]["retryable"] is True
     assert unavailable["phases"][0]["trial_data_available"] is False
 
     captured = patch_popen_capture(monkeypatch)
@@ -407,8 +411,8 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
     failure = {
         "code": "result_snapshot_unavailable",
         "stage": "cleanup",
-        "retryable": False,
-        "actor": "operator",
+        "retryable": True,
+        "actor": "agent",
         "remediation": (
             "The runner ended with an earlier host boot, so no recover-run step is needed. "
             f"This run recorded no results; {NEW_RUN_RESUMES}."
@@ -427,6 +431,41 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
     assert winners["failure"] == failure
     assert app.latest_run("srv")["run"]["failure"] == failure
     assert awaited["reason"] == "terminal"
+
+
+def test_a_settled_cleanup_failure_leaves_the_next_run_to_the_agent(tmp_path: Path) -> None:
+    """Once recovery settles a recorded cleanup failure, its replaced step and the missing snapshot both name only the agent's new run."""
+    config, app, registry, store = side_effect_app(tmp_path)
+    run_id = "srv-settled-cleanup"
+    handle = stage_dead_run(store, run_id, config, registry.get("srv").id, cleanup_uncertain=False)
+    write_unsafe_cleanup_status(
+        store,
+        run_id,
+        failure=cleanup_uncertain_payload([], run_id=run_id),
+        result_snapshot_state="failed",
+    )
+    assert app.status(run_id=run_id)["run"]["failure"]["actor"] == "operator"
+    # The record a confirmed recover-run leaves.
+    private_atomic_write_text(
+        store.cleanup_recovery_path(run_id),
+        json.dumps(
+            {
+                "run_id": run_id,
+                "config_sha256": handle.config_sha256,
+                "cleanup_confirmed": True,
+                "reaped_attempt_ids": [],
+                "reaped_attempt_locations": {},
+            }
+        ),
+    )
+
+    failure = app.status(run_id=run_id)["run"]["failure"]
+    assert failure["code"] == "result_snapshot_unavailable"
+    assert (failure["actor"], failure["retryable"]) == ("agent", True)
+    settled = failure["cause"]
+    assert settled["code"] == "cleanup_uncertain"
+    assert "Operator recovery settled this run's process cleanup" in settled["remediation"]
+    assert (settled["actor"], settled["retryable"]) == ("agent", True)
 
 
 def test_operator_recovery_refuses_engine_lock_contention_before_signalling(
