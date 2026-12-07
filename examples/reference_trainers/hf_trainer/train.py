@@ -150,20 +150,25 @@ def parse_args() -> argparse.Namespace:
 
 
 def latest_complete_checkpoint(directory: Path) -> Path | None:
-    """Return the newest checkpoint directory whose ``trainer_state.json`` exists.
+    """Return the newest checkpoint directory with a readable ``trainer_state.json``.
 
-    The Trainer writes ``checkpoint-N`` in place and the trainer state last, so a directory a
-    kill interrupted lacks it, and resuming from one would load weights with ``global_step`` 0.
+    The Trainer writes the state last and in place. A stop during the save can leave the state
+    file absent or incomplete.
 
     :param Path directory: The Trainer's ``output_dir``.
     :return Path | None: The checkpoint with the highest step, or None.
     """
-    found = [
-        path
-        for path in directory.glob(f"{PREFIX_CHECKPOINT_DIR}-*")
-        if (path / "trainer_state.json").is_file()
-    ]
-    return max(found, key=lambda path: int(path.name.rsplit("-", 1)[1]), default=None)
+    for state in sorted(
+        directory.glob(f"{PREFIX_CHECKPOINT_DIR}-*/trainer_state.json"),
+        key=lambda path: int(path.parent.name.rsplit("-", 1)[1]),
+        reverse=True,
+    ):
+        try:
+            TrainerState.load_from_json(str(state))
+        except json.JSONDecodeError:
+            continue
+        return state.parent
+    return None
 
 
 def main() -> int:

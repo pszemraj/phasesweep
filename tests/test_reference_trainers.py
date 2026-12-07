@@ -335,38 +335,52 @@ def test_interrupted_trial_resumes_from_its_checkpoint_in_place(
 
     A config that evaluates during training is stopped past its first evaluation after that
     checkpoint, so the interrupted attempt has logged a point the rerun's restored model must
-    log again.
+    log again. The local Transformers and GRPO configs stop past their second checkpoint, then
+    leave its trainer state truncated so the rerun must use the preceding checkpoint.
     """
     require(trainer)
     clean = clean_sweeps(trainer, config_name)
     sweep = Sweep.of(
         trainer, config_name, tmp_path, mlflow_server, "--set", f"phases[{clean.phase}].n_trials=1"
     )
+    tear_state = trainer in {"hf_trainer", "trl_grpo"} and config_name == "experiment.yaml"
+    stop_after = sweep.save_steps + (sweep.save_steps if tear_state else sweep.eval_steps)
 
-    def past_first_checkpoint() -> bool:
+    def past_checkpoint() -> bool:
         trial_dirs = sweep.trial_dirs()
         if not trial_dirs:
             return False
         checkpoints = trial_dirs[0] / "checkpoints"
         trace_file = trial_dirs[0] / "trace.jsonl"
-        # A row after the first checkpoint's update means that save finished.
+        # A row after a checkpoint's update means that save finished.
         return (
             checkpoints.is_dir()
             and any(checkpoints.iterdir())
             and trace_file.is_file()
-            and trace_file.read_text(encoding="utf-8").count("\n")
-            > sweep.save_steps + sweep.eval_steps
+            and trace_file.read_text(encoding="utf-8").count("\n") > stop_after
         )
 
     runs = PhasesweepRuns(tmp_path)
+    restored_step = None
     try:
         runs.interrupt_when(
             sweep.config,
-            past_first_checkpoint,
+            past_checkpoint,
             signal.SIGINT,
             *sweep.options,
-            waiting_for="the trial passed its first checkpoint",
+            waiting_for=f"the trial passed update {stop_after}",
         )
+        if tear_state:
+            (trial_dir,) = sweep.trial_dirs()
+            newest = max(
+                (trial_dir / "checkpoints").glob("checkpoint-*/trainer_state.json"),
+                key=lambda state: int(state.parent.name.rsplit("-", 1)[1]),
+            )
+            step = int(newest.parent.name.rsplit("-", 1)[1])
+            restored_step = step - sweep.save_steps
+            assert restored_step >= sweep.save_steps
+            # The Trainer writes this file in place after saving the rest of the checkpoint.
+            newest.write_text("{", encoding="utf-8")
         runs.complete(sweep.config, *sweep.options)
     finally:
         runs.kill_survivors()
@@ -383,6 +397,8 @@ def test_interrupted_trial_resumes_from_its_checkpoint_in_place(
     resumed = [row for row in rows if row["attempt"] == attempts[1]]
     first = resumed[0]
     assert first["update"] != 1, "the rerun trained from update 1 instead of its checkpoint"
+    if restored_step is not None:
+        assert first["step"] == restored_step + 1
     assert resumed[-1]["update"] == sweep.max_steps
     expected = {row["update"]: row for row in trace(clean_dir)}[first["update"]]
     assert (first["step"], first["lr"]) == (expected["step"], expected["lr"]), (

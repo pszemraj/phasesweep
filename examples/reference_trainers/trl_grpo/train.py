@@ -223,16 +223,25 @@ class TraceUpdates(TrainerCallback):
 
 
 def latest_complete_checkpoint(directory: Path) -> str | None:
-    """Return the newest checkpoint whose trainer state, the last file the trainer writes, exists.
+    """Return the newest checkpoint with a readable ``trainer_state.json``.
+
+    The Trainer writes the state last and in place. A stop during the save can leave the state
+    file absent or incomplete.
 
     :param Path directory: The trainer's output directory.
     :return str | None: The checkpoint path, or None when there is none.
     """
-    found = sorted(
+    for state in sorted(
         directory.glob(f"{PREFIX_CHECKPOINT_DIR}-*/trainer_state.json"),
-        key=lambda state: int(state.parent.name.rsplit("-", 1)[1]),
-    )
-    return str(found[-1].parent) if found else None
+        key=lambda path: int(path.parent.name.rsplit("-", 1)[1]),
+        reverse=True,
+    ):
+        try:
+            TrainerState.load_from_json(str(state))
+        except json.JSONDecodeError:
+            continue
+        return str(state.parent)
+    return None
 
 
 def main() -> int:
