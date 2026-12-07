@@ -30,9 +30,11 @@ from phasesweep.engine.study_policy import (
     _validate_study_schema,
 )
 from phasesweep.errors import (
+    ForeignPidNamespaceError,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
+    UnsafeProcessCleanupError,
     operator_step,
 )
 
@@ -190,7 +192,9 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     :raises StudyStorageUnavailableError: Every collected refusal is one.
     :raises TrialTargetRefusedError: Every collected refusal is one.
     :raises LaunchEnvironmentError: Every collected refusal is one.
-    :raises ProcessCleanupUncertainError: Every collected refusal is one.
+    :raises ForeignPidNamespaceError: Every collected refusal is one.
+    :raises UnsafeProcessCleanupError: Every collected refusal is one.
+    :raises ProcessCleanupUncertainError: At least one collected refusal is one.
     :raises PhaseSweepError: The collected refusals are expected but of mixed kinds.
     :raises RuntimeError: At least one collected error is an unexpected
         implementation failure that must retain traceback reporting.
@@ -220,12 +224,15 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     if any(error.remediation for error in routed):
         steps = (operator_step(error) for error in routed)
         remediation = " ".join(dict.fromkeys(step[:1].upper() + step[1:] for step in steps))
+    # A shared subclass keeps its routing, such as the outside-sandbox step of a foreign namespace.
     for error_type in (
         StudySchemaMismatchError,
         StudyFingerprintMismatchError,
         StudyStorageUnavailableError,
         TrialTargetRefusedError,
         LaunchEnvironmentError,
+        ForeignPidNamespaceError,
+        UnsafeProcessCleanupError,
     ):
         if all(isinstance(error, error_type) for error in errors):
             raise error_type(message, action=shared, remediation=remediation) from first

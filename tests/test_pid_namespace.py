@@ -382,6 +382,27 @@ def test_a_foreign_namespace_met_after_another_failure_keeps_the_outside_sandbox
         assert "experiment configuration" not in failure["remediation"]
 
 
+def test_foreign_namespace_refusals_collected_together_keep_the_outside_sandbox_step() -> None:
+    """Two studies' foreign-namespace cleanup refusals from one preflight combine into one foreign-namespace refusal: the CLI keeps its step and the MCP failure names the host shell."""
+    collected = [
+        ForeignPidNamespaceError(
+            f"attempt {attempt} recorded elsewhere", remediation=FOREIGN_NAMESPACE_STEP
+        )
+        for attempt in ("a", "b")
+    ]
+
+    with pytest.raises(ForeignPidNamespaceError) as raised:
+        guard_ops._raise_collected_errors(collected)
+
+    assert operator_step(raised.value) == FOREIGN_NAMESPACE_STEP
+    failure = terminal_failure_payload(
+        raised.value, run_id="r0", stage="preflight", cleanup_confirmed=False
+    )
+    assert failure["code"] == "cleanup_uncertain"
+    assert "outside any sandbox" in failure["remediation"]
+    assert "experiment configuration" not in failure["remediation"]
+
+
 def test_foreign_guardian_blocks_absence_without_a_trainer_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
