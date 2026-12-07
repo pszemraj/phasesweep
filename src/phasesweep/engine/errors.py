@@ -108,6 +108,7 @@ class NoFeasibleTrialError(PhaseSweepError):
         abort_policy: str | None = None,
         retiring_raise: RetiringRaise | None = None,
         exhausted_target: ExhaustedTarget | None = None,
+        raised_n_trials: int | None = None,
     ) -> None:
         """Create the failure with the agent-safe facts its MCP remediation names.
 
@@ -120,12 +121,15 @@ class NoFeasibleTrialError(PhaseSweepError):
         :param RetiringRaise | None retiring_raise: The key whose raise retires the abort that
             stopped the phase; ``None`` when none stopped it or no raise buys a trial.
         :param ExhaustedTarget | None exhausted_target: The kind of target already measured in full, if any.
+        :param int | None raised_n_trials: The ``n_trials`` to raise to, as the operator advice
+            names it; ``None`` when any larger target runs trials or no raised ``n_trials`` does.
         """
         super().__init__(*args, action=action, remediation=remediation)
         self.phase = phase
         self.abort_policy = abort_policy
         self.retiring_raise = retiring_raise
         self.exhausted_target = exhausted_target
+        self.raised_n_trials = raised_n_trials
 
 
 class PhaseTrialsFailedError(NoFeasibleTrialError):
@@ -160,6 +164,7 @@ class PhaseAbortRefusedError(PhaseSweepError):
         abort_policy: str | None = None,
         retiring_raise: RetiringRaise | None = None,
         exhausted_target: ExhaustedTarget | None = None,
+        raised_n_trials: int | None = None,
     ) -> None:
         """Create the refusal with the phase its MCP remediation names.
 
@@ -172,12 +177,15 @@ class PhaseAbortRefusedError(PhaseSweepError):
         :param RetiringRaise | None retiring_raise: The key whose raise retires the abort;
             ``None`` when no raise buys a trial.
         :param ExhaustedTarget | None exhausted_target: The kind of target already measured in full, if any.
+        :param int | None raised_n_trials: The ``n_trials`` to raise to, as the operator advice
+            names it; ``None`` when any larger target runs trials or no raised ``n_trials`` does.
         """
         super().__init__(*args, action=action, remediation=remediation)
         self.phase = phase
         self.abort_policy = abort_policy
         self.retiring_raise = retiring_raise
         self.exhausted_target = exhausted_target
+        self.raised_n_trials = raised_n_trials
 
 
 class StudyStorageUnavailableError(PhaseSweepError):

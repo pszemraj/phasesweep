@@ -36,7 +36,6 @@ from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
     _draw_positions,
-    _exhausted_target,
     _grid_axis_kind,
     _trial_count_state,
     _trial_run_state,
@@ -79,10 +78,10 @@ from phasesweep.engine.state import (
 from phasesweep.engine.study_policy import (
     _failure_advice,
     _PhasePolicyState,
+    _raise_answer,
     _raised_target_step,
     _recovery_action,
     _recovery_advice,
-    _retiring_raise,
     _standing_abort,
 )
 from phasesweep.engine.trial_dirs import (
@@ -161,8 +160,7 @@ def _phase_refusal(
         return None
     advice = _recovery_advice(experiment, phase, study, abort)
     trials = study.get_trials(deepcopy=False)
-    retiring = _retiring_raise(phase, trials, abort)
-    exhausted = _exhausted_target(phase, trials)
+    answer = _raise_answer(phase, trials, abort)
     policy = abort["policy"]
     assert isinstance(policy, str)  # an abort, recorded or replayed, names its policy
     if policy_state.abort is None:
@@ -175,8 +173,9 @@ def _phase_refusal(
             remediation=advice,
             phase=phase.name,
             abort_policy=policy,
-            retiring_raise=retiring,
-            exhausted_target=exhausted,
+            retiring_raise=answer.retiring_raise,
+            exhausted_target=answer.exhausted_target,
+            raised_n_trials=answer.raised_n_trials,
         )
     return PhaseAbortRefusedError(
         f"Phase {phase.name!r} previously aborted at its accepted "
@@ -185,8 +184,9 @@ def _phase_refusal(
         remediation=advice,
         phase=phase.name,
         abort_policy=policy,
-        retiring_raise=retiring,
-        exhausted_target=exhausted,
+        retiring_raise=answer.retiring_raise,
+        exhausted_target=answer.exhausted_target,
+        raised_n_trials=answer.raised_n_trials,
     )
 
 
@@ -289,11 +289,15 @@ def select_winner(
                 f"{'was' if incomplete == 1 else 'were'} incomplete."
             )
         failed = any(_trial_run_state(trial) == "FAIL" for trial in trials)
+        answer = None if phase is None else _raise_answer(phase, trials, None)
         raise (PhaseTrialsFailedError if failed else PhaseTrialsInfeasibleError)(
             message + _metric_bounds_note(trials, experiment),
             remediation=_no_feasible_remedy(experiment, trials, phase),
             phase=phase_name,
-            exhausted_target=None if phase is None else _exhausted_target(phase, trials),
+            exhausted_target=None if answer is None else answer.exhausted_target,
+            raised_n_trials=(
+                answer.raised_n_trials if answer is not None and experiment.persistent else None
+            ),
         )
 
     survivors = [trial for trial, _ in ranking.scored]

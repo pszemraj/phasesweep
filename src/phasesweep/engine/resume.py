@@ -601,4 +601,5 @@ def _replay_met_target(
             ),
             phase=phase.name,
             exhausted_target=exc.exhausted_target,
+            raised_n_trials=exc.raised_n_trials,
         ) from exc

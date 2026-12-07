@@ -23,6 +23,7 @@ from phasesweep.config.search import (
 )
 from phasesweep.engine.attempts import _cleanup_uncertain_trials
 from phasesweep.engine.errors import (
+    ExhaustedTarget,
     LaunchEnvironmentError,
     RetiringRaise,
     StudyFingerprintMismatchError,
@@ -43,7 +44,6 @@ from phasesweep.engine.optuna import (
     TargetRaise,
     _counted_outcome,
     _draw_positions,
-    _exhausted_target,
     _measured_draw_positions,
     _retried_attempts,
     _target_raise,
@@ -901,25 +901,43 @@ def _recovery_action(study: optuna.Study, abort: Mapping[str, object]) -> Operat
     return OperatorAction.FIX_CONFIG
 
 
-def _retiring_raise(
-    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], abort: Mapping[str, object]
-) -> RetiringRaise | None:
-    """Name the key whose raise retires ``abort``: the one answer the advice and the MCP wording read.
+class RaiseAnswer(NamedTuple):
+    """What raising a failed phase's targets buys: the facts its failure carries."""
+
+    #: The key whose raise retires the abort; ``None`` without one or when no raise buys a trial.
+    retiring_raise: RetiringRaise | None
+    #: The kind of target every draw of which was measured, so no raise buys a trial.
+    exhausted_target: ExhaustedTarget | None
+    #: The ``n_trials`` to raise to; ``None`` when any larger target runs trials or the raise
+    #: that does is the failure limit.
+    raised_n_trials: int | None
+
+
+def _raise_answer(
+    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], abort: Mapping[str, object] | None
+) -> RaiseAnswer:
+    """Say what a raise buys a failed phase: the one answer the advice and the MCP wording read.
 
     A raised ``n_trials`` retires any abort once it buys a trial. While the current target still
-    leaves trials, a streak abort's own limit is the raise that runs exactly those.
+    leaves trials, a streak abort's own limit is the raise that runs exactly those, and any
+    other abort is retired by the smallest raised ``n_trials``.
 
-    :param Phase phase: Phase that aborted.
+    :param Phase phase: Phase that failed.
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :param Mapping[str, object] abort: The recorded abort.
-    :return RetiringRaise | None: The key, or ``None`` when every draw was measured.
+    :param Mapping[str, object] | None abort: The recorded abort, or ``None`` when none stopped
+        the phase.
+    :return RaiseAnswer: The retiring key, the exhausted kind and the target to raise to.
     """
     raised = _target_raise(phase, trials)
     if isinstance(raised, TargetRaise):
-        return "n_trials"
+        return RaiseAnswer(None if abort is None else "n_trials", None, raised.to)
     if raised is not None:
-        return None
-    return "n_trials" if _tripped_streak(abort) is None else "max_consecutive_failures"
+        return RaiseAnswer(None, raised, None)
+    if abort is None:
+        return RaiseAnswer(None, None, None)
+    if _tripped_streak(abort) is not None:
+        return RaiseAnswer("max_consecutive_failures", None, None)
+    return RaiseAnswer("n_trials", None, phase.n_trials + 1)
 
 
 def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> str | None:
@@ -1013,23 +1031,24 @@ def _recovery_advice(
             else f"Then raise phases[{name}].n_trials above {target}."
         )
         return f"{lead}First confirm the cleanup: {RERUN_CLEANUP_RECOVERY}. {then}"
-    retiring = _retiring_raise(phase, trials, abort)
+    answer = _raise_answer(phase, trials, abort)
+    raise_to = answer.raised_n_trials
     step = _raised_target_step(phase, trials)
     # The current target still leaves trials, so the raise only has to lift the abort over them.
     finished = len(_finished_trials(trials))
-    if step is None and retiring == "max_consecutive_failures":
+    if step is None and answer.retiring_raise == "max_consecutive_failures":
         left = _trial_target(phase, trials) - finished
         step = (
             f"raise phases[{name}].max_consecutive_failures above {_tripped_streak(abort)} and "
             f"rerun to run the {plural(left, 'trial')} still left."
         )
-    elif step is None and retiring == "n_trials":
+    elif step is None and raise_to is not None:
         # A raised target runs what the completion rule gives it, not what the current target
         # leaves: one more trial, or under seeded random repeats a whole group past a lapsed retry.
-        raised = phase.model_copy(update={"n_trials": target + 1})
+        raised = phase.model_copy(update={"n_trials": raise_to})
         runs = _trial_target(raised, trials) - finished
         step = (
-            f"raise phases[{name}].n_trials from {target} to {target + 1} and rerun to run "
+            f"raise phases[{name}].n_trials from {target} to {raise_to} and rerun to run "
             f"{plural(runs, 'more trial')}."
         )
     if step is not None and abort.get("policy") == "unsafe_process_cleanup":
@@ -1037,7 +1056,7 @@ def _recovery_advice(
     if step is not None:
         return f"{lead}Otherwise, {step}" if infeasible else _failure_advice(trials, name, step)
     # No raise retires the abort, so every draw was measured.
-    exhausted = _exhausted_target(phase, trials)
+    exhausted = answer.exhausted_target
     if any(_trial_count_state(trial, experiment) == "COMPLETE" for trial in trials):
         return f"{lead}Nothing is left to run or retry."
     # Corrected bounds replay only a streak; a fatal abort stands under any bounds.

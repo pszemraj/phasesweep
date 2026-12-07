@@ -612,9 +612,11 @@ def test_seeded_random_with_nothing_left_advises_the_target_that_draws_the_next_
         _assert_rejudge_remedy(remedy)
         assert remedy.endswith(step)
         assert error.exhausted_target is None
-        # The MCP names only the raise that retires the abort: the limit runs nothing here.
+        # The MCP names only the raise that retires the abort, at the CLI's value: the limit
+        # runs nothing here, and a raise short of the next group only adds lapsing headroom.
         mcp = _mcp_remedy(error)
-        assert "`phases[p].n_trials`" in mcp
+        assert error.raised_n_trials == 9
+        assert "raise `phases[p].n_trials` to 9" in mcp, mcp
         assert "max_consecutive_failures" not in mcp, mcp
     assert len(calls.read_text().splitlines()) == 6
 

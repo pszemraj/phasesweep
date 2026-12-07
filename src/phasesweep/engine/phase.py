@@ -51,7 +51,6 @@ from phasesweep.engine.fingerprints import (
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.ledger import ClaimedLedger, open_phase_study
 from phasesweep.engine.optuna import (
-    _exhausted_target,
     _measured_trial_count,
     _suggest_all,
     _trial_count_state,
@@ -109,13 +108,13 @@ from phasesweep.engine.study_policy import (
     _next_consecutive_failures,
     _pending_rerun_count,
     _PhasePolicyState,
+    _raise_answer,
     _record_accepted_partial_decision,
     _record_allocation_context,
     _record_recovery_boundary,
     _record_reruns,
     _recovery_action,
     _recovery_advice,
-    _retiring_raise,
     _settled_trial_count,
     _streak_trials_all_infeasible,
     _validate_study_direction,
@@ -979,6 +978,9 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
         abort_error = PhaseTrialsInfeasibleError if all_infeasible else PhaseTrialsFailedError
         policy = abort["policy"]
         assert isinstance(policy, str)  # the outcome reader refuses an abort without a policy
+        # Without storage a rerun starts over, so no raise retires anything.
+        answer = _raise_answer(phase, trials_after, abort)
+        persistent = experiment.persistent
         raise abort_error(
             f"Phase {phase.name!r} aborted: {as_sentence(abort['cause'])} {evidence}",
             action=(
@@ -989,10 +991,9 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             remediation=advice,
             phase=phase.name,
             abort_policy=policy,
-            retiring_raise=(
-                _retiring_raise(phase, trials_after, abort) if experiment.persistent else None
-            ),
-            exhausted_target=_exhausted_target(phase, trials_after),
+            retiring_raise=answer.retiring_raise if persistent else None,
+            exhausted_target=answer.exhausted_target,
+            raised_n_trials=answer.raised_n_trials if persistent else None,
         )
     if incomplete and not timed_out_incomplete:
         interrupted = _pending_rerun_count(study, None)

@@ -534,12 +534,25 @@ def _cleanup_abort_wording(error: PhaseSweepError, effect: str) -> str | None:
     if not awaiting and not settled:
         return None
     named = f"The abort of {_phase_named(error.phase)} for unconfirmed trial cleanup {effect}"
-    raise_target = f"raise {_phase_key(error.phase, 'n_trials')} above the target it aborted at"
     if awaiting:
+        raise_target = _abort_raise(error.phase, None)
         return f"{named}. " + _relaunch(
             f"settle that cleanup with `recover-run` for the run that left it, then {raise_target}"
         )
-    return f"{named}; that cleanup is now settled. " + _relaunch(raise_target)
+    return f"{named}; that cleanup is now settled. " + _relaunch(
+        _abort_raise(error.phase, error.raised_n_trials)
+    )
+
+
+def _abort_raise(phase: str | None, to: int | None) -> str:
+    """Name the raised ``n_trials`` that retires a non-streak abort.
+
+    :param str | None phase: The phase, if the error records it.
+    :param int | None to: The target the operator advice names, if the error carries it.
+    :return str: A lower-case step ending without punctuation.
+    """
+    n_trials = _phase_key(phase, "n_trials")
+    return f"raise {n_trials} to {to}" if to else f"raise {n_trials} above the target it aborted at"
 
 
 _BOUNDS = "`metric.min`, `metric.max` or a constraint bound"
@@ -549,14 +562,18 @@ _BOUNDS = "`metric.min`, `metric.max` or a constraint bound"
 _CORRECTIONS = f"correct {_BOUNDS} to re-judge the trials or the `metric` extractor to re-read them"
 
 
-def _raise_step(phase: str | None, key: RetiringRaise) -> str:
-    """Name the raise that runs more of a phase and what it runs.
+def _raise_step(phase: str | None, key: RetiringRaise, to: int | None) -> str:
+    """Name the raise that runs more of a phase and what it runs, or the value it runs at.
 
     :param str | None phase: The phase, if the error records it.
     :param RetiringRaise key: ``n_trials``, which buys trials past a met target, or
         ``max_consecutive_failures``, which runs the trials the current target still leaves.
+    :param int | None to: The ``n_trials`` the operator advice names; under seeded random with
+        ``repeats`` a smaller raise can run nothing. ``None`` when any larger target runs trials.
     :return str: A lower-case step ending without punctuation.
     """
+    if key == "n_trials" and to:
+        return f"raise {_phase_key(phase, key)} to {to}"
     runs = (
         "to run the trials still left"
         if key == "max_consecutive_failures"
@@ -611,11 +628,11 @@ def _target_wording(error: PhaseSweepError, run_id: str) -> str:
     retiring = error.retiring_raise if isinstance(error, PhaseAbortRefusedError) else None
     exhausted = error.exhausted_target if isinstance(error, PhaseAbortRefusedError) else None
     policy = error.abort_policy if isinstance(error, PhaseAbortRefusedError) else None
+    to = error.raised_n_trials if isinstance(error, PhaseAbortRefusedError) else None
     change_search = _change_search(phase, exhausted)
     if policy != "max_consecutive_failures":
         step = (
-            f"fix that error {_logged(run_id)} and raise {_phase_key(phase, 'n_trials')} above "
-            "the target it aborted at"
+            f"fix that error {_logged(run_id)} and {_abort_raise(phase, to)}"
             if retiring is not None
             else change_search
         )
@@ -623,7 +640,7 @@ def _target_wording(error: PhaseSweepError, run_id: str) -> str:
             _relaunch(step)
         )
     step = (
-        f"{_CORRECTIONS}, or fix the trainer and {_raise_step(phase, retiring)}"
+        f"{_CORRECTIONS}, or fix the trainer and {_raise_step(phase, retiring, to)}"
         if retiring is not None
         else f"{_CORRECTIONS}, or {change_search}"
     )
@@ -667,8 +684,9 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
     phase = error.phase if isinstance(error, NoFeasibleTrialError) else None
     exhausted = error.exhausted_target if isinstance(error, NoFeasibleTrialError) else None
     retiring = error.retiring_raise if isinstance(error, NoFeasibleTrialError) else None
+    to = error.raised_n_trials if isinstance(error, NoFeasibleTrialError) else None
     # An abort names only the raise that retires it; any other phase met its target.
-    more = _raise_step(phase, retiring or "n_trials")
+    more = _raise_step(phase, retiring or "n_trials", to)
     rejudge = f"correct {_BOUNDS} to re-judge the trials"
     change_search = _change_search(phase, exhausted)
     if isinstance(error, ReplayWithoutFeasibleTrialError):

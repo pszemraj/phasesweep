@@ -376,7 +376,7 @@ def test_raised_failure_limit_does_not_retire_a_fatal_abort(
 def test_a_fatal_abort_with_members_left_names_the_raise_and_the_trials_it_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Seeded random with repeats aborted fatally with members left: the advice names the smallest raised target and the trials the completion rule gives it, not those the current target leaves, that raise runs exactly those, and the agent hears of the logged error, not a streak."""
+    """Seeded random with repeats aborted fatally with members left: the advice names the smallest raised target and the trials the completion rule gives it, not those the current target leaves, that raise runs exactly those, and the agent hears of the logged error, not a streak, and of the same raised target."""
     initial, calls = _abort_fatally(
         tmp_path, monkeypatch, n_trials=5, repeats=Repeats(key="seed", values=[1, 2, 3])
     )
@@ -398,7 +398,8 @@ def test_a_fatal_abort_with_members_left_names_the_raise_and_the_trials_it_runs(
     )
     assert agent.startswith("A fatal error recorded in phase `p`"), agent
     assert "streak" not in agent and "`logs/r0.log`" in agent
-    assert "raise `phases[p].n_trials` above the target it aborted at" in agent
+    assert refused.value.raised_n_trials == 6
+    assert "raise `phases[p].n_trials` to 6" in agent, agent
     assert not calls.exists()
 
     run_experiment(initial.model_copy(update={"phases": [raised_phase]}))

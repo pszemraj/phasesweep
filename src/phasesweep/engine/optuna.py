@@ -304,19 +304,6 @@ def _target_raise(
     return "grid" if phase.search_space else "fixed"
 
 
-def _exhausted_target(
-    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
-) -> ExhaustedTarget | None:
-    """Say whether the phase measured every draw it can make, so no raised target buys a trial.
-
-    :param Phase phase: Phase whose future trial capacity is judged.
-    :param Sequence[optuna.trial.FrozenTrial] trials: Current rows of the phase's study.
-    :return ExhaustedTarget | None: The kind of target where no raise can buy another trial.
-    """
-    raised = _target_raise(phase, trials)
-    return None if raised is None or isinstance(raised, TargetRaise) else raised
-
-
 def published_history_issue(
     studies: Sequence[optuna.Study], expected: _TrialRef | None
 ) -> str | None:
