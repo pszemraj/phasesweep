@@ -12,7 +12,7 @@ import pytest
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
-from phasesweep.engine.errors import NoFeasibleTrialError, WinnerIntegrityError
+from phasesweep.engine.errors import NoFeasibleTrialError, PhaseTimeoutError, WinnerIntegrityError
 from phasesweep.engine.paths import _last_successful_generation_path
 from phasesweep.engine.publication import usable_publication
 from phasesweep.engine.read import read_status
@@ -317,6 +317,36 @@ def test_timeout_that_interrupts_the_last_trial_leaves_the_phase_incomplete(
     assert completion["measured_trials"] == 1
     assert completion["finished_trials"] == 1
     assert completion["incomplete"] is True
+
+
+@pytest.mark.parametrize("feasible", [True, False], ids=["feasible", "outside-bound"])
+@pytest.mark.integration
+def test_a_phase_timeout_marks_a_partial_selection_only_when_a_finished_trial_could_win(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feasible: bool
+) -> None:
+    """The timeout offers ``allow_incomplete_on_timeout`` only when a finished trial would win under it; a lone infeasible one would end in the no-feasible-trial timeout instead."""
+    started = tmp_path / "started"
+    trainer = write_trial_zero_trainer(
+        tmp_path, otherwise=f"{announce_start(started)}; time.sleep(30.0)"
+    )
+    exp = make_experiment(
+        experiment="phase_timeout_partial_selection",
+        workdir=tmp_path / "runs",
+        trainer=trainer,
+        n_trials=2,
+        timeout_seconds_per_phase=8.0,
+        sampler=Sampler(type="random", seed=0),
+    )
+    if not feasible:
+        # Trial 0 logs x=1.0, outside this bound.
+        exp = exp.model_copy(update={"metric": exp.metric.model_copy(update={"max": 0.5})})
+    cut = cut_trial_at_phase_deadline(monkeypatch, trial_id=1, started=started)
+
+    with pytest.raises(PhaseTimeoutError, match=r"after 1/2 finished trials") as refused:
+        run_experiment(exp)
+
+    assert killed_while_training(cut)
+    assert refused.value.partial_selection is feasible
 
 
 @pytest.mark.parametrize("clock_elapses", [True, False])

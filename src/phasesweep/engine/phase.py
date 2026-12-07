@@ -76,6 +76,7 @@ from phasesweep.engine.resume import (
     _select_phase_winner,
     _winner_completion,
 )
+from phasesweep.engine.selection import rank_study
 from phasesweep.engine.state import (
     ATTEMPT_ID_ATTR,
     CLEANUP_CONFIRMED_ATTR,
@@ -1036,6 +1037,9 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             f"({completed_after} completed).",
             scope=run.timeout_source,
             experiment=experiment,
+            # The opt-in selects as select_winner ranks; with nothing ranked it ends in the
+            # no-feasible-trial timeout instead, so it is offered only when something ranks.
+            partial_selection=bool(rank_study(study, experiment, phase).members),
         )
     return _select_phase_winner(
         experiment,

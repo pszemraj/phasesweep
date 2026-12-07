@@ -437,6 +437,35 @@ def test_another_configuration_comes_with_the_target_that_runs_it(
     assert "change the search space" not in text, text
 
 
+@pytest.mark.parametrize(
+    ("error", "budgets", "selects"),
+    [
+        (
+            PhaseTimeoutError("m", budget_key="timeout_seconds_per_phase", partial_selection=True),
+            ["`timeout_seconds_per_phase`"],
+            True,
+        ),
+        (
+            PhaseTimeoutError("m", budget_key="timeout_seconds_per_run"),
+            ["`timeout_seconds_per_run`"],
+            False,
+        ),
+        (TimeoutError("m"), ["`timeout_seconds_per_phase`", "`timeout_seconds_per_run`"], False),
+    ],
+    ids=["partial-selection", "no-selection", "bare"],
+)
+def test_a_timeout_offers_the_partial_opt_in_only_where_it_selects_a_winner(
+    error: BaseException, budgets: list[str], selects: bool
+) -> None:
+    """``allow_incomplete_on_timeout`` is offered only for a timeout it turns into a selection; every other timeout names its budget alone."""
+    text = terminal_failure_payload(error, run_id="r0", stage="execution", cleanup_confirmed=True)[
+        "remediation"
+    ]
+
+    assert all(budget in text for budget in budgets), text
+    assert ("allow_incomplete_on_timeout" in text) is selects, text
+
+
 _A = OperatorAction
 _CLEANUP = "unsafe_process_cleanup"
 #: The action, abort policy and retiring raise a phase's failure carries: none for a phase that
@@ -454,6 +483,7 @@ _ABORTS: list[tuple[OperatorAction, str | None, RetiringRaise | None]] = [
 #: raise site passes, with the typed fields its wording reads.
 _RAISED: list[BaseException] = [
     PhaseTimeoutError("m", budget_key="timeout_seconds_per_phase"),
+    PhaseTimeoutError("m", budget_key="timeout_seconds_per_phase", partial_selection=True),
     TimeoutError("m"),
     PhaseSweepShutdown(signal.SIGTERM, ShutdownCleanupReport(signal.SIGTERM, True, ())),
     RuntimeError("m"),

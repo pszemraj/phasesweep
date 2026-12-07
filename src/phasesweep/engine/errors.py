@@ -230,31 +230,44 @@ class PhaseTimeoutError(PhaseSweepError, TimeoutError):
         action: OperatorAction | None = None,
         remediation: str | None = None,
         budget_key: TimeoutBudgetKey | None = None,
+        partial_selection: bool = False,
     ) -> None:
-        """Create the failure with the budget key its MCP remediation names.
+        """Create the failure with the budget key and the opt-in its MCP remediation names.
 
         :param object args: Exception arguments; the first is the message.
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
         :param str | None remediation: Concrete step, defaults to the action's generic step.
         :param TimeoutBudgetKey | None budget_key: The config key of the budget that ran out.
+        :param bool partial_selection: The phase's ``allow_incomplete_on_timeout`` would turn
+            this timeout into a selection from its finished trials, defaults to False.
         """
         super().__init__(*args, action=action, remediation=remediation)
         self.budget_key = budget_key
+        self.partial_selection = partial_selection
 
 
-def phase_timeout(message: str, *, scope: str | None, experiment: Experiment) -> PhaseTimeoutError:
+def phase_timeout(
+    message: str, *, scope: str | None, experiment: Experiment, partial_selection: bool = False
+) -> PhaseTimeoutError:
     """Build a timeout refusal whose step names the budget key and what a rerun keeps.
 
     :param str message: Where the deadline stopped work.
     :param str | None scope: ``run`` for the run budget, otherwise the phase budget.
     :param Experiment experiment: Config whose storage decides what a rerun keeps.
+    :param bool partial_selection: The phase's ``allow_incomplete_on_timeout`` would select a
+        winner from the trials that finished, defaults to False.
     :return PhaseTimeoutError: The refusal.
     """
     key: TimeoutBudgetKey = (
         "timeout_seconds_per_run" if scope == "run" else "timeout_seconds_per_phase"
     )
     kept = PERSISTENT_STUDY_KEEPS_TRIALS if experiment.persistent else STORAGE_NULL_KEEPS_NOTHING
-    return PhaseTimeoutError(message, remediation=f"Raise {key} and rerun; {kept}.", budget_key=key)
+    return PhaseTimeoutError(
+        message,
+        remediation=f"Raise {key} and rerun; {kept}.",
+        budget_key=key,
+        partial_selection=partial_selection,
+    )
 
 
 class TrialTargetRefusedError(PhaseSweepError):

@@ -265,17 +265,24 @@ def _cleanup_wording(error: PhaseSweepError, run_id: str) -> str:
 
 
 def _timeout_wording(error: BaseException, _run_id: str) -> str:
-    """Name the operator's larger budget or partial phase, then the launch that continues.
+    """Name the operator's larger budget, or a partial phase where that selects a winner.
 
-    :param BaseException error: The timeout; a :class:`PhaseTimeoutError` names its budget key.
+    :param BaseException error: The timeout; a :class:`PhaseTimeoutError` names its budget key
+        and whether ``allow_incomplete_on_timeout`` would select from its finished trials.
     :param str _run_id: Unused; the wording names no run.
     :return str: The remediation.
     """
     key = error.budget_key if isinstance(error, PhaseTimeoutError) else None
     budget = f"`{key}`" if key else "`timeout_seconds_per_phase` or `timeout_seconds_per_run`"
+    # Every other deadline stops the phase before or outside the point the opt-in decides at.
+    partial = (
+        ", or set the phase's `allow_incomplete_on_timeout: true` to select from the trials "
+        "that finished"
+        if isinstance(error, PhaseTimeoutError) and error.partial_selection
+        else ""
+    )
     return "The wallclock budget ran out; finished trials are kept. " + _relaunch(
-        f"raise {budget}, or set the phase's `allow_incomplete_on_timeout: true` to select from "
-        "the trials that finished"
+        f"raise {budget}{partial}"
     )
 
 
