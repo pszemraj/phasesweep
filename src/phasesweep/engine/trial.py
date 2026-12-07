@@ -63,7 +63,6 @@ from phasesweep.evidence.models import (
     ObjectiveExtractor,
     compile_wandb_query,
     compose_wandb_environment,
-    is_captured_stream,
 )
 from phasesweep.formats import TRAINER_INPUT_SCHEMA_VERSION
 from phasesweep.runtime.commands import (
@@ -977,9 +976,8 @@ def extract_trial_result(
             source = provenance["source"]
             assert isinstance(source, dict) and isinstance(source["path"], str)
             fields = ("path", "sha256", "size_bytes")
-            if is_captured_stream(source["path"]) or (
-                isinstance(primary_source, dict)
-                and all(primary_source.get(field) == source[field] for field in fields)
+            if isinstance(primary_source, dict) and all(
+                primary_source.get(field) == source[field] for field in fields
             ):
                 continue
             file = {field: source[field] for field in fields}

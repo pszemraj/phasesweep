@@ -35,7 +35,12 @@ from phasesweep.engine.state import (
     TRAINER_INPUT_ATTR,
     _trial_attempt_dir,
 )
-from phasesweep.evidence.models import JsonExtractor, WandbExtractor, WandbSummaryRequiredGate
+from phasesweep.evidence.models import (
+    JsonExtractor,
+    LogRegexExtractor,
+    WandbExtractor,
+    WandbSummaryRequiredGate,
+)
 from tests.conftest import (
     make_experiment,
     phase_trials,
@@ -597,6 +602,45 @@ def test_republishing_refuses_a_winner_whose_objective_bytes_changed(tmp_path: P
         run_experiment(_evidence_experiment(tmp_path))
 
     assert _pointer_bytes(experiment) == pointer_before
+
+
+@pytest.mark.parametrize("damage", ["alter", "delete"])
+def test_republishing_verifies_a_winners_captured_constraint_stream(
+    tmp_path: Path, damage: str
+) -> None:
+    """A winner with a JSON objective also depends on the captured log that supplied its constraint."""
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=write_constant_trainer(tmp_path),
+        metric=Metric(extractor=JsonExtractor(type="json", path="r.json", key="x")),
+        constraints=[
+            Constraint(
+                name="level",
+                max=1,
+                extractor=LogRegexExtractor(type="log_regex", pattern=r"x=(?P<value>\S+)"),
+            )
+        ],
+        n_trials=1,
+    )
+    run_experiment(experiment)
+    pointer = _pointer_bytes(experiment)
+    stream = _captured_stdout(experiment)
+    if damage == "alter":
+        stream.write_bytes(stream.read_bytes().replace(b"0.5", b"0.4"))
+        reason = "now hashes to"
+    else:
+        stream.unlink()
+        reason = "missing or unreadable"
+
+    with pytest.raises(
+        TrialEvidenceMissingError,
+        match=rf"recorded its constraint evidence in 'stdout\.log'.*{reason}",
+    ):
+        run_experiment(experiment)
+
+    provenance = json.loads(phase_trials(experiment)[0].user_attrs[OBJECTIVE_PROVENANCE_ATTR])
+    assert [file["path"] for file in provenance["local_constraint_files"]] == ["stdout.log"]
+    assert _pointer_bytes(experiment) == pointer
 
 
 def test_republishing_refuses_a_winner_whose_constraint_file_changed(tmp_path: Path) -> None:
