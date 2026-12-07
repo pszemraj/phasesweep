@@ -31,7 +31,7 @@ from phasesweep.engine.evidence import (
     _trial_objective_provenance,
     _verify_winner_evidence,
 )
-from phasesweep.engine.fingerprints import _inherited_override_payload
+from phasesweep.engine.fingerprints import _inherited_override_payload, _semantic_phase_dump
 from phasesweep.engine.growth import STANDALONE_PHASE
 from phasesweep.engine.ledger import phase_studies_for
 from phasesweep.engine.optuna import (
@@ -98,7 +98,7 @@ from phasesweep.errors import (
 )
 from phasesweep.evidence.models import MlflowExtractor
 from phasesweep.runtime.commands import compose_trainer_input, flatten_trainer_config
-from phasesweep.runtime.json import canonical_json_sha256, float_or_none, json_map
+from phasesweep.runtime.json import JsonValue, canonical_json_sha256, float_or_none, json_map
 from phasesweep.runtime.terminal import (
     PhaseWarning,
     display_path,
@@ -588,12 +588,23 @@ def _search_further(phase: Phase, grow: Sequence[str], *, persistent: bool, beyo
     return "; or ".join(remedies)
 
 
+def _trial_devices(phase: Phase) -> tuple[str, JsonValue]:
+    """Return what decides the devices one of a phase's trials trains on.
+
+    The GPU policy and a whole node's device count are part of what a trial means, as the phase fingerprint (:func:`phasesweep.engine.fingerprints._semantic_phase_dump`) records them: a trainer spread over two GPUs trains differently from one on a single leased GPU.
+
+    :param Phase phase: The phase.
+    :return tuple[str, JsonValue]: The GPU policy and the whole-node device count, ``None`` for another policy.
+    """
+    return phase.gpu_policy, _semantic_phase_dump(phase).get("whole_node_device_count")
+
+
 def _inherited_advisory(
     experiment: Experiment, phase: Phase, metric: float, inherited: Mapping[str, Winner]
 ) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
-    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats`` and the same ``gates``, in any order: a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects. Without such a parent, a fixed override that changes the input, or a baseline the trainer keeps as its own default, there is nothing to compare and nothing is said.
+    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats`` and the same ``gates``, in any order, on the same devices (:func:`_trial_devices`): a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects, and on other devices it trained differently. Without such a parent, a fixed override that changes the input, or a baseline the trainer keeps as its own default, there is nothing to compare and nothing is said.
 
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
@@ -615,6 +626,7 @@ def _inherited_advisory(
     fmt = experiment.override_format
     phases = {configured.name: configured for configured in experiment.phases}
     gates = sorted(gate.model_dump_json() for gate in phase.gates)
+    devices = _trial_devices(phase)
     try:
         wanted = canonical_json_sha256(
             compose_trainer_input(experiment.trainer_config, started, fmt)
@@ -627,6 +639,7 @@ def _inherited_advisory(
                 and math.isfinite(winner.metric)
                 and phases[name].repeats == phase.repeats
                 and sorted(gate.model_dump_json() for gate in phases[name].gates) == gates
+                and _trial_devices(phases[name]) == devices
                 and canonical_json_sha256(
                     compose_trainer_input(
                         experiment.trainer_config, winner.effective_overrides, fmt

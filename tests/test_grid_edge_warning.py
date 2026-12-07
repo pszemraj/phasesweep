@@ -520,17 +520,17 @@ _CONFIG_SAVED = {"type": "required_file", "path": "config.json"}
 
 
 def _inherited_text(
-    child: dict[str, object], *, parent_gates: list[dict[str, str]] | None = None
+    child: dict[str, object], *, parent: dict[str, object] | None = None
 ) -> str | None:
-    """Judge a winner at 0.6 in ``child``, which inherits a parent whose winner measured 0.5 at the child's start."""
-    parent = _grid("lr", [1, 2], gates=parent_gates or [])
+    """Judge a winner at 0.6 in ``child``, which inherits a parent whose winner measured 0.5 at the child's start; ``parent`` sets the parent phase's other fields."""
+    measuring = _grid("lr", [1, 2], **(parent or {}))
     phase = Phase.model_validate(
         {"name": "save", "inherits": ["lr"], "n_trials": 2, "gpu_policy": "none", **child}
     )
     experiment = make_experiment(
         storage="auto",
         trainer_config={"lr": 1, "save_steps": 20, "tag": "a"},
-        phases=[parent, phase],
+        phases=[measuring, phase],
     )
     measured = Winner(trial_number=0, params={"lr": 1}, effective_overrides={"lr": 1}, metric=0.5)
     advisory = _inherited_advisory(experiment, phase, 0.6, {"lr": measured})
@@ -561,7 +561,39 @@ def test_a_parent_judged_by_other_gates_measured_nothing_for_the_child(
 ) -> None:
     """A parent's winner passed only the parent's gates, so a child that gates its trials differently is not compared with it."""
     text = _inherited_text(
-        {**_save_grid(save_steps=[10, 20]), "gates": child_gates}, parent_gates=parent_gates
+        {**_save_grid(save_steps=[10, 20]), "gates": child_gates}, parent={"gates": parent_gates}
+    )
+    assert (text is not None) is advises
+
+
+@pytest.mark.parametrize(
+    ("child_devices", "parent_devices", "advises"),
+    [
+        (
+            {"gpu_policy": "single_per_trial"},
+            {"gpu_policy": "whole_node", "gpu_ids": [0, 1]},
+            False,
+        ),
+        (
+            {"gpu_policy": "whole_node", "gpu_ids": [0]},
+            {"gpu_policy": "whole_node", "gpu_ids": [0, 1]},
+            False,
+        ),
+        (
+            {"gpu_policy": "whole_node", "gpu_ids": [2, 3]},
+            {"gpu_policy": "whole_node", "gpu_ids": [0, 1]},
+            True,
+        ),
+        ({"gpu_policy": "single_per_trial"}, {"gpu_policy": "single_per_trial"}, True),
+    ],
+    ids=["whole-node-parent", "fewer-devices", "other-devices-same-count", "both-single"],
+)
+def test_a_parent_trained_on_other_devices_measured_nothing_for_the_child(
+    child_devices: dict[str, object], parent_devices: dict[str, object], advises: bool
+) -> None:
+    """A whole-node trainer spread over two GPUs trains differently from one on a single leased GPU, so only a parent on the child's devices is compared."""
+    text = _inherited_text(
+        {**_save_grid(save_steps=[10, 20]), **child_devices}, parent=parent_devices
     )
     assert (text is not None) is advises
 
