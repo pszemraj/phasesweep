@@ -143,6 +143,18 @@ class Sweep:
         """Return the phase's trial directories so far, in trial order."""
         return sorted((self.artifact_root / self.phase).glob("trial_*"))
 
+    def objectives(self) -> dict[int, float]:
+        """Return the objective of each completed trial in the phase's table, by trial number.
+
+        A rerun of an interrupted trial runs in the same directory under a new trial number.
+        """
+        with (self.artifact_root / self.phase / "trials.csv").open(encoding="utf-8") as table:
+            return {
+                int(row["number"]): float(row["value"])
+                for row in csv.DictReader(table)
+                if row["state"] == "COMPLETE"
+            }
+
     def winner(self) -> Path:
         """Return the published winner record of the sweep's one phase."""
         pointer = self.artifact_root / "last_successful_generation.yaml"
@@ -358,3 +370,69 @@ def test_interrupted_trial_resumes_from_its_checkpoint_in_place(
         assert source["run_id"] == sweep.run_id(str(attempts[1]))
         assert source["evaluation"]["progress"] == {"axis": "step", "value": sweep.max_steps}
         assert float(scored["value"]) == rerun[-1][1]
+
+
+@dataclass(frozen=True)
+class FinalWindow:
+    """How a test stops a trainer between its final checkpoint and its objective."""
+
+    #: The file the trainer writes last into its final checkpoint, relative to ``checkpoints/``.
+    last_file: str
+    #: Extra ``run`` arguments that widen the window; torchtitan's own two-second wait needs none.
+    pacing: tuple[str, ...]
+    #: Whether the rerun's objective must equal the clean run's: GRPO's evaluation samples completions.
+    reproducible: bool
+
+
+FINAL_WINDOWS = {
+    "torchtitan": FinalWindow("step-{n}/.metadata", (), True),
+}
+
+
+@pytest.mark.parametrize("trainer", FINAL_WINDOWS)
+def test_trial_stopped_after_its_final_checkpoint_reruns_without_training_and_reports(
+    trainer: str, clean_sweeps: _CleanSweeps, mlflow_server: MlflowServer, tmp_path: Path
+) -> None:
+    """A trial stopped after its final checkpoint reruns on the restored weights, trains no further update and reports an objective.
+
+    torchtitan saves the final checkpoint before its final validation and then waits two seconds
+    before the script reports. A run stopped once the checkpoint is complete holds finished weights and no objective, and
+    its rerun has to produce the objective from them without running another update.
+    """
+    require(trainer)
+    window = FINAL_WINDOWS[trainer]
+    clean = clean_sweeps(trainer, "experiment.yaml")
+    sweep = Sweep.of(
+        trainer,
+        "experiment.yaml",
+        tmp_path,
+        mlflow_server,
+        *("--set", f"phases[{clean.phase}].n_trials=1"),
+        *window.pacing,
+    )
+
+    def final_checkpoint_saved() -> bool:
+        trial_dirs = sweep.trial_dirs()
+        last_file = window.last_file.format(n=sweep.max_steps)
+        return bool(trial_dirs) and (trial_dirs[0] / "checkpoints" / last_file).is_file()
+
+    runs = PhasesweepRuns(tmp_path)
+    try:
+        runs.interrupt_when(
+            sweep.config,
+            final_checkpoint_saved,
+            signal.SIGINT,
+            *sweep.options,
+            waiting_for="the trial saved its final checkpoint",
+        )
+        runs.complete(sweep.config, *sweep.options)
+    finally:
+        runs.kill_survivors()
+
+    (trial_dir,) = sweep.trial_dirs()
+    rows = trace(trial_dir)
+    assert [row["update"] for row in rows] == list(range(1, sweep.max_steps + 1))
+    assert len({row["attempt"] for row in rows}) == 1, "the rerun trained instead of restoring"
+    (rerun,) = sweep.objectives().values()
+    if window.reproducible:
+        assert rerun == pytest.approx(clean.objectives()[0], rel=1e-4)

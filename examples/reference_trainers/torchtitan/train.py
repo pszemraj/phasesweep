@@ -11,7 +11,9 @@ the loop, and a ``MetricsProcessor`` subclass that keeps the validation loss it 
 
 A start that finds a checkpoint in the trial directory resumes from it through torchtitan's own
 path (``Trainer.train`` loads the newest ``step-N`` holding a ``.metadata`` file), so a rerun of an
-interrupted trial continues. torchtitan's training engine selects an accelerator and has no CPU
+interrupted trial continues. A rerun restored at the last step trains nothing and torchtitan
+validates only inside the loop, so the script then runs the trainer's own validator once on the
+restored weights. torchtitan's training engine selects an accelerator and has no CPU
 path, so this trainer runs on the one GPU PhaseSweep leases it, as a single process whose rank
 variables come from the experiment's ``env``.
 """
@@ -280,14 +282,22 @@ def main() -> int:
     # As torchtitan's own entry point does, so its checkpoint and step messages reach the trial log.
     init_logger()
     trainer = build_config(args, trial_dir).build()
+    metrics = trainer.metrics_processor
+    if not isinstance(metrics, ValidationLossKeeper):
+        raise TypeError(f"torchtitan built {type(metrics).__name__} instead of the metrics keeper")
     try:
         trainer.train()
+        if metrics.validation_loss is None:
+            # torchtitan saves the final checkpoint before its final validation, so a rerun of a
+            # trial stopped in between restores the last step, trains nothing and never validates.
+            trainer.validator.validate(
+                trainer.engine.model_parts, trainer.engine.num_completed_steps
+            )
     finally:
         trainer.close()
         if torch.distributed.is_initialized():
             torch.distributed.destroy_process_group()
-    metrics = trainer.metrics_processor
-    if not isinstance(metrics, ValidationLossKeeper) or metrics.validation_loss is None:
+    if metrics.validation_loss is None:
         raise RuntimeError("torchtitan ran no validation pass")
     report_objective(
         metrics.validation_loss,
