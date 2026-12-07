@@ -518,11 +518,11 @@ def _evidence_wording(error: PhaseSweepError, run_id: str) -> str:
     )
 
 
-def _tracking_wording(error: PhaseSweepError, _run_id: str) -> str:
+def _tracking_wording(error: PhaseSweepError, run_id: str) -> str:
     """Separate a silent tracker, which a later launch outlasts, from a refused target.
 
     :param PhaseSweepError error: The tracking failure; ``RETRY`` marks a silent tracker.
-    :param str _run_id: Unused.
+    :param str run_id: Run whose log names the refusal.
     :return str: The remediation.
     """
     if error.action is OperatorAction.RETRY:
@@ -531,8 +531,15 @@ def _tracking_wording(error: PhaseSweepError, _run_id: str) -> str:
             "it answers, or ask the operator to start it or fix its credentials or "
             "`mlflow.tracking_uri`."
         )
-    return "The experiment tracker refused this experiment's target. " + _relaunch(
-        "correct the `mlflow` block, or set a new `experiment` name if the tracker is gone"
+    # The tracker answered, so it is reachable: the MLflow experiment the block names is missing
+    # or deleted, or it resolves to another one than this experiment's tree first recorded. A new
+    # `experiment` name starts a tree with no such record, but resolves the same block.
+    return (
+        "The experiment tracker refused this experiment's target. Ask the operator to create or "
+        f"restore the MLflow experiment the `mlflow` block names, or correct that block "
+        f"{_logged(run_id)}; if this experiment's earlier runs were recorded in an MLflow "
+        "experiment that another has since replaced, also set a new `experiment` name. "
+        "Then launch again."
     )
 
 

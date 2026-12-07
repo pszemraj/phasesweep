@@ -508,6 +508,17 @@ def test_trial_evidence_refusals_name_the_step_their_raise_needs(
     assert not any(step in text for step in absent), text
 
 
+def test_a_tracker_refusal_names_the_mlflow_experiment_and_when_a_new_experiment_helps() -> None:
+    """A tracker that answered with a refusal was reachable: the configured MLflow experiment is missing or deleted, or no longer the one this experiment's runs were recorded in."""
+    text = terminal_failure_payload(
+        TrackingTargetUnavailableError("m"), run_id="r0", stage="preflight", cleanup_confirmed=True
+    )["remediation"]
+
+    assert "create or restore the MLflow experiment the `mlflow` block names" in text, text
+    assert "tracker is gone" not in text, text
+    assert text.index("replaced") < text.index("set a new `experiment` name"), text
+
+
 _A = OperatorAction
 _CLEANUP = "unsafe_process_cleanup"
 #: The action, abort policy and retiring raise a phase's failure carries: none for a phase that
