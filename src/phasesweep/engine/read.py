@@ -361,7 +361,9 @@ def _represented_winners(
     )
     producing_config = cache(partial(_load_generation_experiment, _experiment_dir(experiment)))
     chosen: list[PhaseWinnerView] = []
-    decoded: dict[str, Winner] = {}
+    # A run saves every phase's winner into its generation, replayed parents included, so a
+    # generation's winners are the parents its phases inherited; plan order puts them first.
+    represented: dict[str, Winner] = {}
     for name in phase_names:
         view_generation = represented_generation_id
         if validated is not None and represents_publication:
@@ -374,12 +376,15 @@ def _represented_winners(
                 name,
                 experiment.experiment,
             )
+        generation_winners: Mapping[str, Winner] = represented
         if winner is None and fallback_published and validated is not None:
             winner = validated.winners.get(name)
             view_generation = validated.generation_id
+            generation_winners = validated.winners
         if winner is None:
             continue
-        decoded[name] = winner
+        if view_generation == represented_generation_id:
+            represented[name] = winner
         is_published = validated is not None and view_generation == validated.generation_id
         if is_published and validated is not None:
             config_matches = _recorded_config_matches(
@@ -407,7 +412,7 @@ def _represented_winners(
             config_matches=advice_matches is True,
             ledger=ledger,
             captured=captured,
-            inherited=decoded,
+            inherited=generation_winners,
         )
         cost_status = view.cost_advisory_status
         if advice_matches is not True and cost_status == "not_configured":
@@ -492,7 +497,7 @@ def phase_winner_view(
     :param bool config_matches: Whether ``experiment`` is the producing config.
     :param ValidatedLedger ledger: Ledger the phase's trials are read from.
     :param Mapping[str, Sequence[optuna.Study]] | None captured: Captured studies by phase.
-    :param Mapping[str, Winner] | None inherited: Winners of the same read by phase, which supply the parents' measurements, defaults to None.
+    :param Mapping[str, Winner] | None inherited: The winners of the generation ``winner`` belongs to, by phase, which supply the measurements of the parents it inherited, defaults to None.
     :raises RuntimeError: The winner carries no confound verdicts.
     :return PhaseWinnerView: The view, without generation identity.
     """

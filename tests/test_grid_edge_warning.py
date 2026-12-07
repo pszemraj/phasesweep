@@ -22,7 +22,7 @@ from phasesweep.config.search import (
 from phasesweep.engine.errors import NoFeasibleTrialError
 from phasesweep.engine.ledger import _resolve_storage
 from phasesweep.engine.paths import _generation_winner_path, _last_successful_generation_path
-from phasesweep.engine.read import read_result
+from phasesweep.engine.read import read_result, read_winners
 from phasesweep.engine.repeats import ranked_group, repeat_axis
 from phasesweep.engine.selection import (
     _cost_advisory,
@@ -447,6 +447,62 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
         assert isinstance(phases, list)
         by_phase = {json_object(entry)["phase"]: json_object(entry) for entry in phases}
         assert by_phase["lr"]["inherited_advisory"] == expected
+
+
+@pytest.mark.integration
+def test_a_published_child_is_compared_with_the_parent_it_inherited(tmp_path: Path) -> None:
+    """show-winners compares a published child with its own generation's parent, not with a newer parent winner whose child failed."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse
+        import pathlib
+        import sys
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--depth", default="0")
+        parser.add_argument("--lr", default="0")
+        args, _ = parser.parse_known_args()
+        root = pathlib.Path({str(tmp_path)!r})
+        if float(args.lr) == 3:
+            counter = root / "parent_trials"
+            done = int(counter.read_text()) if counter.exists() else 0
+            counter.write_text(str(done + 1))
+            print(f"x={{[1.0, 0.9, -5.0][done]}}")
+        elif (root / "fail_child").exists():
+            sys.exit(1)
+        else:
+            print(f"x={{0.5 if float(args.lr) == 1 else 0.7}}")
+        """,
+    )
+    depth = Phase(
+        name="depth",
+        n_trials=2,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"depth": IntParam(type="int", low=1, high=1000)},
+    )
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=trainer,
+        trainer_config={"lr": 3},
+        phases=[depth, _grid("lr", [1, 5], inherits=["depth"])],
+    )
+    first = run_experiment(experiment)
+    assert (first["depth"].metric, first["lr"].metric) == (0.9, 0.5)
+    (tmp_path / "fail_child").touch()
+    topped_up = experiment.model_copy(
+        update={"phases": [depth.model_copy(update={"n_trials": 3}), experiment.phases[1]]}
+    )
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(topped_up)
+
+    shown = {phase.name: phase.winner for phase in read_winners(topped_up).phases}
+    parent, child = shown["depth"], shown["lr"]
+    assert parent is not None and child is not None
+    assert parent.metric == -5.0 and child.metric == 0.5
+    assert parent.generation_id != child.generation_id
+    # The child's own parent measured 0.9 at lr=3, which the child's 0.5 beat.
+    assert child.inherited_advisory is None
 
 
 _CHECKPOINT_10 = {"type": "required_file", "path": "checkpoint-10/model.bin"}
