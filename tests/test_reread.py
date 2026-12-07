@@ -701,6 +701,53 @@ def test_a_dry_run_says_it_would_re_read_and_writes_nothing(
 
 
 @pytest.mark.integration
+def test_a_dry_run_counts_the_member_retry_a_failing_re_read_would_owe(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A re-read that may fail a seeded random repeat member owes it a retry from the target's remainder, so the preview gives that launch as conditional rather than promising none."""
+    launches = tmp_path / "launches"
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        f"""
+        import argparse, json
+        from pathlib import Path
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        ap.add_argument("--seed", type=int)
+        args, _ = ap.parse_known_args()
+        with open({str(launches)!r}, "a") as handle:
+            handle.write("launch\\n")
+        result = {{"loss": 1.0}}
+        if args.seed == 1:
+            result["acc"] = 1.0
+        Path(args.out).write_text(json.dumps(result))
+        """,
+    )
+    phase = Phase(
+        name="p",
+        n_trials=3,
+        gpu_policy="none",
+        sampler=Sampler(type="random", seed=0),
+        search_space={"x": IntParam(type="int", low=1, high=9)},
+        repeats=Repeats(key="seed", values=[1, 2]),
+    )
+    run_experiment(_experiment(tmp_path, trainer, _metric("loss"), phases=[phase]))
+    assert _launches(launches) == 2
+    changed = _experiment(tmp_path, trainer, _metric("acc"), phases=[phase])
+    caplog.set_level(logging.INFO)
+
+    run_experiment(changed, dry_run=True)
+
+    assert _launches(launches) == 2
+    lines = plan_lines(caplog)
+    assert "p  launch count unresolved" in lines
+    assert "p  warning: may need to launch up to 1 trial depending on the re-read results" in lines
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(changed)
+    assert _launches(launches) == 3
+
+
+@pytest.mark.integration
 def test_a_fill_killed_part_way_is_finished_by_the_next_run(tmp_path: Path) -> None:
     """A runner killed after one copied trial leaves a fill the next run completes in place."""
     trainer, launches = _counting_trainer(tmp_path)

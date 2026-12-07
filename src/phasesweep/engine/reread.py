@@ -1563,10 +1563,11 @@ def plan_adoption(
         last: Adopt | None = None
         abort: JsonObject | None = None
         # Every slot is adopted or launched, so the launches are the finished trials the target
-        # still needs after the adopted ones, unless a stop comes first.
+        # still needs after the adopted ones, unless a stop comes first. The target is read once
+        # the walk has projected the re-reads, since a re-read that fails a repeat member owes it
+        # a retry the target's remainder pays for.
         launches = 0
-        mirrored = mirror.get_trials(deepcopy=False)
-        unfilled = _trial_target(phase, mirrored) - len(_finished_trials(mirrored))
+        unfilled = -len(_finished_trials(mirror.get_trials(deepcopy=False)))
         stopped = False
         for step in walk(
             experiment,
@@ -1610,7 +1611,9 @@ def plan_adoption(
             )
             stopped = abort is not None and launch_follows
         if not stopped:
-            launches = max(0, unfilled)
+            # The walked target less the rows finished before the walk or adopted in it counts
+            # the launches the walk projected as finished rows and every slot left after them.
+            launches = max(0, _trial_target(phase, mirror.get_trials(deepcopy=False)) + unfilled)
         projections.append((first, adoption, launches, False))
     (complete, adoption, low, partial), (failed, _, high, _) = projections
     return AdoptionPlan(
