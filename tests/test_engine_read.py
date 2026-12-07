@@ -15,6 +15,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Sampler
 from phasesweep.engine.errors import NoFeasibleTrialError, PublishedStudyMissingError
+from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_path,
@@ -27,6 +28,7 @@ from phasesweep.engine.read import (
     read_result,
     read_status,
     read_trial_tables,
+    read_winners,
 )
 from phasesweep.evidence.models import JsonExtractor, LogRegexExtractor
 from phasesweep.runtime.json import JsonObject, json_object
@@ -427,7 +429,7 @@ def test_published_result_keeps_its_own_phase_plan_after_a_rename(tmp_path: Path
 def test_read_status_addresses_child_from_the_validated_parent_winner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A child keeps the captured parent winner's study even as the live parent finishes."""
+    """Winner views and a child's study share parent records captured before the journal."""
 
     def plan(parent_trials: int) -> Experiment:
         return make_experiment(
@@ -466,9 +468,11 @@ def test_read_status_addresses_child_from_the_validated_parent_winner(
     assert status["phases"][1]["trials"] == {"COMPLETE": 1}
     assert _resolve_publication_pointer(experiment).state == "failed"
 
-    live = _generation_winner_path(experiment, "live", "parent")
+    live_id = InvocationGeneration(
+        experiment, requested_id="live", from_phase=None, config_file=None
+    ).claim()
+    live = _generation_winner_path(experiment, live_id, "parent")
     live.parent.mkdir(parents=True)
-    _generation_path(experiment).write_text("generation_id: live\n")
     swapped["effective_overrides"]["x"] = 3 - published_x
     live_winner = yaml.safe_dump(swapped)
     original_capture = engine_read.read_every_phase_study
@@ -487,7 +491,20 @@ def test_read_status_addresses_child_from_the_validated_parent_winner(
     monkeypatch.setattr(engine_read, "read_every_phase_study", capture_then_publish_parent)
     assert read_status(experiment)["phases"][1]["trials"] == {"COMPLETE": 1}
     live.unlink()
-    assert len(read_trial_tables(experiment).phases[1].rows) == 1
+    trial_tables = read_trial_tables(experiment, latest=True)
+    assert len(trial_tables.phases[1].rows) == 1
+    assert trial_tables.winner_generations["parent"] == (generation_id, True)
+    live.unlink()
+    status = experiment_status(experiment)
+    assert status["phases"][0]["winner_generation_id"] == generation_id
+    live.unlink()
+    status, winners = read_result(experiment, generation_id=live_id)
+    assert not status.phases[0].winner_present and winners == []
+    live.unlink()
+    shown = read_winners(experiment).phases[0].winner
+    assert shown is not None and shown.generation_id == generation_id
+    status, (winner,) = read_result(experiment, generation_id=live_id)
+    assert status.phases[0].winner_present and winner.generation_id == live_id
 
 
 def _trial_id_trainer(tmp_path: Path, *, mem: dict[str, str] | None = None) -> Path:
