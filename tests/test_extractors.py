@@ -683,10 +683,13 @@ def test_log_regex_considers_every_numeric_match_per_line(
     cfg = LogRegexExtractor(type="log_regex", pattern=r"loss=(?P<value>[^\s]+)", select=select)
 
     provenance: dict = {}
-    assert run_extractor(make_trial_context(tmp_path), cfg, provenance=provenance) == expected
-    assert len(caplog.messages) == int(select in {"first", "min"})
-    if caplog.messages:
-        assert "capture '0.5,' on line 1" in caplog.messages[0]
+    ctx = make_trial_context(tmp_path)
+    assert run_extractor(ctx, cfg, provenance=provenance) == expected
+    # The extractor hands the notice to the engine, which logs it under the phase.
+    assert caplog.messages == []
+    assert len(ctx.notices) == int(select in {"first", "min"})
+    if ctx.notices:
+        assert "capture '0.5,' on line 1" in ctx.notices[0]
     assert provenance["source"] == {
         "kind": "file",
         "path": "stdout.log",

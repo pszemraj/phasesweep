@@ -212,7 +212,13 @@ def _refresh_recovered_trials_csv(
                 repeats=study_repeat_axis(study, configured.get(phase_name)),
             )
         except Exception as exc:
-            log.warning("Could not refresh trials.csv for study %r: %s", study.study_name, exc)
+            log.warning(
+                phase_warning(
+                    experiment,
+                    phase_name,
+                    f"Could not refresh trials.csv for study {study.study_name!r}: {exc}",
+                )
+            )
 
 
 def _save_winner(

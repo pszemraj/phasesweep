@@ -61,6 +61,8 @@ from phasesweep.engine.progress import (
     _log_reruns,
     _log_trial_start,
     _warn_deferred_extraction,
+    _warn_restarted_rerun,
+    log_gpu_notices,
     log_trial_line,
 )
 from phasesweep.engine.repeats import study_repeat_axis
@@ -591,8 +593,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     trial.set_user_attr(ATTEMPT_ID_ATTR, attempt_id)
     trial.set_user_attr(TRIAL_DIR_ATTR, str(trial_dir))
     if directory.restart_reason is not None:
-        log.warning(
-            "Trial %d reruns trial %s from step 0 with the same parameters in %s because %s.",
+        _warn_restarted_rerun(
+            experiment,
+            phase.name,
             trial.number,
             trial.user_attrs.get(RERUN_OF_ATTR),
             trial_dir,
@@ -720,7 +723,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
         except ProcessCleanupUncertainError as exc:
             raise PhaseSweepShutdown(signum, ShutdownCleanupReport(signum, True, ())) from exc
         if settlement.refused is not None:
-            log.warning(settlement.refused)
+            log.warning(
+                phase_warning(experiment, phase.name, settlement.refused, trial=trial.number)
+            )
         if settlement.state == "EVIDENCE_PENDING":
             raise PhaseSweepShutdown(signum, ShutdownCleanupReport(signum, True, ()))
         if settlement.failure is None:
@@ -749,7 +754,7 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     check_shutdown_after_trainer_exit()
     verdict = result_verdict(result, can_wait=experiment.persistent)
     if verdict is None:
-        _warn_deferred_extraction(attempt_id, phase.name, trial.number, persistent=True)
+        _warn_deferred_extraction(experiment, attempt_id, phase.name, trial.number, persistent=True)
         left_running = _TrialLeftRunning(
             tracker_unreadable(
                 f"Trial {trial.number} in phase {phase.name!r} finished training, but the "
@@ -761,7 +766,9 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     if result.deadline_exhausted:
         run.stop_for_deadline()
         if experiment.persistent and _completed_trainer_duration(trial, None) is not None:
-            _warn_deferred_extraction(attempt_id, phase.name, trial.number, persistent=True)
+            _warn_deferred_extraction(
+                experiment, attempt_id, phase.name, trial.number, persistent=True
+            )
             left_running = _TrialLeftRunning(
                 phase_timeout(
                     f"Phase {phase.name!r} timed out via {run.timeout_source} "
@@ -850,7 +857,11 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
             if settlement.state == "EVIDENCE_PENDING":
                 if isinstance(attempt_id, str) and (recorded is None or not persistent):
                     _warn_deferred_extraction(
-                        attempt_id, run.phase.name, trial.number, persistent=persistent
+                        run.experiment,
+                        attempt_id,
+                        run.phase.name,
+                        trial.number,
+                        persistent=persistent,
                     )
             elif recorded is None:
                 if settlement.failure is not None:
@@ -859,7 +870,14 @@ def _objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
                         trial.set_user_attr(FAILURE_REASON_ATTR, settlement.failure)
                 else:
                     if settlement.refused is not None:
-                        log.warning(settlement.refused)
+                        log.warning(
+                            phase_warning(
+                                run.experiment,
+                                run.phase.name,
+                                settlement.refused,
+                                trial=trial.number,
+                            )
+                        )
                     _record_outcome(run, trial, "interrupted", cause=interruption_cause(exc.signum))
             raise
         except BaseException as exc:
@@ -1150,6 +1168,7 @@ def _run_phase(
         phase,
         cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"),
     )
+    log_gpu_notices(experiment, phase, gpu_pool)
     _require_launch_time(experiment, phase, deadline)
     optimize_deadline = None if deadline is None else deadline.at
     if experiment.mlflow is not None:

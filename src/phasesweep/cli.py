@@ -50,6 +50,7 @@ from phasesweep.engine.paths import (
     _run_log_path,
 )
 from phasesweep.engine.preview import validate_trial_targets
+from phasesweep.engine.progress import log_gpu_notices
 from phasesweep.engine.provenance import CodeRevision
 from phasesweep.engine.publication import (
     raise_for_unusable_publication,
@@ -738,9 +739,10 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
     _require_launch_target(config)
     validate_trial_targets(config)
     for phase in config.phases:
-        GpuPool.for_phase(
+        pool = GpuPool.for_phase(
             phase, cuda_visible_devices=config.env.get("CUDA_VISIBLE_DEVICES"), preview=True
         )
+        log_gpu_notices(config, phase, pool)
     width, color = terminal_width(sys.stdout), use_color(sys.stdout)
     lines = PlanReport(config, "validate").render(width, color=color)
     # Validation never compares the config with a study's recorded identity or the environment

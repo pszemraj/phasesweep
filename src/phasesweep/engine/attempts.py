@@ -24,7 +24,12 @@ from phasesweep.engine.errors import (
     tracker_unreadable,
 )
 from phasesweep.engine.ledger import open_registry_study
-from phasesweep.engine.optuna import _counted_outcome, _trial_target, tpe_feasibility
+from phasesweep.engine.optuna import (
+    _counted_outcome,
+    _study_phase,
+    _trial_target,
+    tpe_feasibility,
+)
 from phasesweep.engine.paths import _attempt_dir, _attempts_dir, _experiment_dir
 from phasesweep.engine.progress import _warn_deferred_extraction, log_trial_line
 from phasesweep.engine.provenance import _load_generation_experiment
@@ -60,6 +65,7 @@ from phasesweep.errors import (
     operator_step,
 )
 from phasesweep.formats import ATTEMPT_REGISTRY_SCHEMA_VERSION, TRACKING_RECEIPT_SCHEMA_VERSION
+from phasesweep.run_report import phase_warning
 from phasesweep.runtime.files import (
     UnsafePrivatePathError,
     journal_file_path,
@@ -638,6 +644,7 @@ def _settle_stale_attempt(
                     None if terminal else partial(_record_recovery_interruption, study, trial)
                 ),
                 inspection_messages=report.inspection_messages,
+                experiment=experiment,
             )
         except ProcessCleanupUncertainError:
             report.uncertain_attempt_ids.add(record.attempt_id)
@@ -773,6 +780,7 @@ def _registry_attempt_fail_stale_trial(
         confirm=confirm,
         before_signal=require_owning_ledger,
         inspection_messages=report.inspection_messages,
+        experiment=experiment,
     )
     if not confirm:
         return "inspected"
@@ -780,9 +788,13 @@ def _registry_attempt_fail_stale_trial(
         return "recovered"
     if unreachable:
         log.warning(
-            "Attempt registry entry %s references storage that cannot be "
-            "read right now; the stale trial will be retried on a later run.",
-            entry_path,
+            phase_warning(
+                experiment,
+                record.phase_name,
+                f"Attempt registry entry {entry_path} references storage that cannot be "
+                "read right now; the stale trial will be retried on a later run.",
+                trial=record.trial_number,
+            )
         )
         return "unreachable"
     if study is None or trial is None:
@@ -874,10 +886,13 @@ def _preflight_active_attempts(
                 except (OSError, UnsafePrivatePathError) as exc:
                     report.unreceipted_attempt_ids.add(attempt_id)
                     log.warning(
-                        "Could not record the cleanup receipt for tracking operation %s: %s. "
-                        "Its registry entry is retained for a later pass.",
-                        attempt_id,
-                        exc,
+                        phase_warning(
+                            experiment,
+                            entry.record.phase_name,
+                            f"Could not record the cleanup receipt for tracking operation "
+                            f"{attempt_id}: {exc}. Its registry entry is retained for a later "
+                            "pass.",
+                        )
                     )
                 else:
                     report.unreceipted_attempt_ids.discard(attempt_id)
@@ -918,10 +933,12 @@ def _resolve_attempt(
     before_signal: Callable[[], None] | None = None,
     before_terminate: Callable[[], None] | None = None,
     inspection_messages: dict[_AttemptRecord, str] | None = None,
+    experiment: Experiment,
 ) -> bool:
     """Inspect or clean one attempt using its durable lifecycle and process identity.
 
     :param _AttemptRecord record: Attempt identity and evidence directory to resolve.
+    :param Experiment experiment: The experiment, for the width of the phase-name column.
     :param str context: Discovery source, including its registry path or study and trial.
     :param OperatorAction evidence_action: Remedy for invalid lifecycle or identity evidence.
     :param bool confirm: Clean the process group; False validates evidence without signalling.
@@ -944,17 +961,29 @@ def _resolve_attempt(
     )
     label = f"Attempt {record.attempt_id} phase={record.phase_name!r} trial={record.trial_number}"
 
-    def report(message: str, *, level: int = logging.WARNING) -> None:
+    def say(level: int, decision: str) -> None:
+        """Log a decision under the attempt's phase and trial, which the console's columns name.
+
+        :param int level: Level it is logged at.
+        :param str decision: Operator-facing process or lifecycle decision.
+        """
+        text = f"Attempt {record.attempt_id}: {decision}"
+        log.log(
+            level,
+            phase_warning(experiment, record.phase_name, text, trial=record.trial_number),
+        )
+
+    def report(decision: str, *, level: int = logging.WARNING) -> None:
         """Defer a preview until all discovery sources have inspected the attempt.
 
-        :param str message: Operator-facing process or lifecycle decision.
+        :param str decision: Operator-facing process or lifecycle decision.
         :param int level: Level a real run logs it at; a settled attempt that needed no signal is
             routine, so only a decision about a live process group warns.
         """
         if inspection_messages is None:
-            log.log(level, message)
+            say(level, decision)
         else:
-            inspection_messages[record] = message
+            inspection_messages[record] = f"{label}: {decision}"
 
     def read_lifecycle() -> AttemptLifecycle | None:
         """Read this attempt's current lifecycle under the discovery source's error policy."""
@@ -970,7 +999,7 @@ def _resolve_attempt(
     resolution = _attempt_process_resolution(record.attempt_dir, lifecycle)
     if resolution == "payload_withheld":
         report(
-            f"{label}: lifecycle=launching with no process identity: no worker received "
+            "lifecycle=launching with no process identity: no worker received "
             "its payload; settles without signalling.",
             level=logging.INFO,
         )
@@ -978,7 +1007,7 @@ def _resolve_attempt(
     if resolution == "allocated" or (resolution == "exited" and not terminal):
         assert lifecycle is not None
         report(
-            f"{label}: lifecycle={lifecycle.state} ended_by={lifecycle.ended_by} "
+            f"lifecycle={lifecycle.state} ended_by={lifecycle.ended_by} "
             f"rc={lifecycle.return_code} confirms cleanup without signalling.",
             level=logging.INFO,
         )
@@ -1011,7 +1040,7 @@ def _resolve_attempt(
                 "to keep its result"
             )
         report(
-            f"{label}: training process group: {decision.reason} "
+            f"training process group: {decision.reason} "
             f"(pid={identity.pid} pgid={identity.pgid}); {action}."
         )
         return decision.action == "terminate"
@@ -1049,21 +1078,23 @@ def _resolve_attempt(
             f"{group_members_command(str(identity.pgid))}, then retry recovery."
         )
     if guardian_settled:
-        log.info("%s: lease guardian confirmed descendant cleanup.", label)
+        say(logging.INFO, "lease guardian confirmed descendant cleanup.")
         return False
     # Recovery cleaned the group itself, with no guardian verdict to keep: it stopped the
     # attempt, or found it already gone without knowing how it ended. Either way it reruns.
-    _record_attempt_exited(record.attempt_dir, attempt_id=record.attempt_id, ended_by="cancelled")
+    if unwritten := _record_attempt_exited(
+        record.attempt_dir, attempt_id=record.attempt_id, ended_by="cancelled"
+    ):
+        say(logging.WARNING, unwritten)
     # Signalling a live group is worth a warning; a group that was already gone is routine.
-    log.log(
-        logging.WARNING if terminated else logging.INFO,
-        "%s: %s (pid=%s pgid=%s).",
-        label,
+    done = (
         "terminated training process group; confirmed process cleanup"
         if terminated
-        else "confirmed process cleanup without signalling",
-        identity.pid,
-        identity.pgid,
+        else "confirmed process cleanup without signalling"
+    )
+    say(
+        logging.WARNING if terminated else logging.INFO,
+        f"{done} (pid={identity.pid} pgid={identity.pgid}).",
     )
     return terminated
 
@@ -1283,6 +1314,7 @@ def _recover_completed_trial(
 
     warn_deferred = partial(
         _warn_deferred_extraction,
+        current,
         record.attempt_id,
         record.phase_name,
         trial.number,
@@ -1343,9 +1375,13 @@ def _recover_completed_trial(
         if report.unreadable_tracker is None:
             report.unreadable_tracker = result.failure_reason
         log.warning(
-            "Completed orphan attempt %s stays pending; its tracker could not be read: %s",
-            record.attempt_id,
-            result.failure_reason,
+            phase_warning(
+                current,
+                record.phase_name,
+                f"Completed orphan attempt {record.attempt_id} stays pending; its tracker could "
+                f"not be read: {result.failure_reason}",
+                trial=trial.number,
+            )
         )
         warn_deferred()
         return False
@@ -1478,7 +1514,12 @@ def _fail_stale_running_trial(
         raise _settlement_error(study, trial, "read its recorded outcome", exc) from exc
     settlement = _stale_trial_settlement(trial, outcome)
     if settlement.refused is not None:
-        log.warning(settlement.refused)
+        owner = _study_phase(study.study_name)
+        log.warning(
+            settlement.refused
+            if owner is None
+            else phase_warning(experiment, owner[1], settlement.refused, trial=trial.number)
+        )
     if outcome is not None and outcome.metric is not None:
         from phasesweep.engine.evidence import _EvidenceVerification
 

@@ -778,6 +778,8 @@ def launch_trial(
             cwd=None if trainer_cwd is None else str(trainer_cwd),
             gpu_lease_fds=gpu_lease_fds,
         )
+    for notice in proc_result.notices:
+        log.warning(phase_warning(experiment, phase_name, notice, trial=trial_id))
 
     ctx = TrialContext(
         phase=phase_name,
@@ -939,6 +941,8 @@ def extract_trial_result(
             result.evidence_unreadable = unreadable
             result.nothing_to_score = isinstance(exc, NothingToScoreError)
             return None
+        finally:
+            _report_notices(experiment, ctx)
         if not math.isfinite(value):
             # The failed trial's ``reason:`` says the same on the console.
             log.info(
@@ -1050,6 +1054,17 @@ def extract_trial_result(
     return result
 
 
+def _report_notices(experiment: Experiment, ctx: TrialContext) -> None:
+    """Log, under the trial's phase, what its extractors found worth a warning, and clear it.
+
+    :param Experiment experiment: Config whose phases size the console's phase column.
+    :param TrialContext ctx: Trial context whose extractors ran.
+    """
+    for notice in ctx.notices:
+        log.warning(phase_warning(experiment, ctx.phase, notice, trial=ctx.trial_id))
+    ctx.notices.clear()
+
+
 def _observe(
     experiment: Experiment, ctx: TrialContext, *, deadline: float | None
 ) -> dict[str, float]:
@@ -1071,6 +1086,8 @@ def _observe(
                 observed[observation.name] = value
                 continue
             cause = f"extractor returned non-finite value {value!r}"
+        finally:
+            _report_notices(experiment, ctx)
         log.warning(
             phase_warning(
                 experiment,

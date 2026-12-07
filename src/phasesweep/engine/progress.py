@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Hashable, Mapping, Sequence
+from pathlib import Path
 
 import optuna
 
@@ -18,6 +19,7 @@ from phasesweep.engine.repeats import repeat_axis
 from phasesweep.engine.state import DURATION_ATTR, RERUN_OF_ATTR
 from phasesweep.evidence.models import compile_wandb_query, is_extremum_key
 from phasesweep.run_report import duration_text, phase_warning, progress_line, report
+from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.terminal import Style, objective_text, param_facts, param_text
 
 # Warnings keep the phase channel that run.log readers match on.
@@ -42,10 +44,16 @@ def _warn_once(logger: logging.Logger, key: Hashable, message: object, *args: ob
 
 
 def _warn_deferred_extraction(
-    attempt_id: str, phase_name: str, trial_number: int, *, persistent: bool
+    experiment: Experiment,
+    attempt_id: str,
+    phase_name: str,
+    trial_number: int,
+    *,
+    persistent: bool,
 ) -> None:
     """Explain once across shutdown and reconciliation what becomes of unextracted training.
 
+    :param Experiment experiment: The experiment, for the width of the phase-name column.
     :param str attempt_id: Attempt whose completed training was not extracted.
     :param str phase_name: Owning phase.
     :param int trial_number: Trial number within that phase.
@@ -53,14 +61,55 @@ def _warn_deferred_extraction(
     """
     if persistent:
         message = (
-            "Trial %d in phase %s finished training; its result is retained. The next run "
-            "extracts it without retraining."
+            "finished training; its result is retained. The next run extracts it without "
+            "retraining."
         )
     else:
-        message = (
-            "Trial %d in phase %s finished training, but its result was not extracted and is lost."
+        message = "finished training, but its result was not extracted and is lost."
+    _warn_once(
+        log,
+        ("deferred-extraction", attempt_id),
+        phase_warning(experiment, phase_name, message, trial=trial_number),
+    )
+
+
+def _warn_restarted_rerun(
+    experiment: Experiment,
+    phase_name: str,
+    trial_number: int,
+    source: object,
+    trial_dir: Path,
+    reason: str,
+) -> None:
+    """Warn that a rerun starts over from step 0 in the directory it reuses.
+
+    :param Experiment experiment: The experiment, for the width of the phase-name column.
+    :param str phase_name: Owning phase.
+    :param int trial_number: The rerunning trial.
+    :param object source: The trial it reruns, as its record names it.
+    :param Path trial_dir: The directory it runs in.
+    :param str reason: Why the trainer cannot continue from the earlier attempt.
+    """
+    log.warning(
+        phase_warning(
+            experiment,
+            phase_name,
+            f"reruns trial {source} from step 0 with the same parameters in {trial_dir} "
+            f"because {reason}.",
+            trial=trial_number,
         )
-    _warn_once(log, ("deferred-extraction", attempt_id), message, trial_number, phase_name)
+    )
+
+
+def log_gpu_notices(experiment: Experiment, phase: Phase, pool: GpuPool) -> None:
+    """Log the warnings a phase's GPU pool found, under the phase.
+
+    :param Experiment experiment: The experiment, for the width of the phase-name column.
+    :param Phase phase: The phase the pool was resolved for.
+    :param GpuPool pool: The phase's resolved pool.
+    """
+    for notice in pool.notices:
+        log.warning(phase_warning(experiment, phase.name, notice))
 
 
 def _configuration_tail(phase: Phase, params: Mapping[str, object]) -> list[str]:

@@ -308,10 +308,11 @@ def _bind_lock_identities(
     return devices
 
 
-def _dedupe_by_lock_identity(devices: list[GpuDevice]) -> list[GpuDevice]:
+def _dedupe_by_lock_identity(devices: list[GpuDevice], notices: list[str]) -> list[GpuDevice]:
     """Drop devices that resolve to a physical GPU an earlier device already claims.
 
     :param list[GpuDevice] devices: Devices with lock identities already resolved.
+    :param list[str] notices: Receives a warning for each device dropped.
     :return list[GpuDevice]: First device per lock identity, in the original order.
     """
     unique: list[GpuDevice] = []
@@ -319,10 +320,9 @@ def _dedupe_by_lock_identity(devices: list[GpuDevice]) -> list[GpuDevice]:
     for device in devices:
         first = seen.get(device.lock_identity)
         if first is not None:
-            log.warning(
-                "CUDA device token %r names the same physical GPU as %r; leasing it once.",
-                device.visible_token,
-                first,
+            notices.append(
+                f"CUDA device token {device.visible_token!r} names the same physical GPU as "
+                f"{first!r}; leasing it once."
             )
             continue
         seen[device.lock_identity] = device.visible_token
@@ -395,6 +395,7 @@ class GpuPool:
         self._condition = threading.Condition()
         self._cancelled = threading.Event()
         self._pinned_visible_devices = pinned_visible_devices
+        self.notices: tuple[str, ...] = ()
         _live_pools.add(self)
 
     @classmethod
@@ -406,7 +407,30 @@ class GpuPool:
         :param Phase phase: Phase supplying isolation policy and requested devices.
         :param str | None cuda_visible_devices: Configured visibility, or None for ambient.
         :param bool preview: Whether ``validate`` or a dry run asks, which may check a config for a host other than this one; macOS then accepts explicit devices that a run on macOS refuses.
-        :return GpuPool: Pool ready for acquisition, after inventory checks and diagnostics.
+        :return GpuPool: Pool ready for acquisition, after inventory checks and diagnostics, with
+            the warnings the checks found in :attr:`notices` for the caller that knows the phase.
+        :raises GpuConfigurationError: The phase's isolation policy cannot be honored.
+        """
+        notices: list[str] = []
+        pool = cls._resolve(phase, cuda_visible_devices, preview, notices)
+        pool.notices = tuple(notices)
+        return pool
+
+    @classmethod
+    def _resolve(
+        cls,
+        phase: Phase,
+        cuda_visible_devices: str | None,
+        preview: bool,
+        notices: list[str],
+    ) -> GpuPool:
+        """Resolve a phase's pool, collecting each warning in ``notices``.
+
+        :param Phase phase: Phase supplying isolation policy and requested devices.
+        :param str | None cuda_visible_devices: Configured visibility, or None for ambient.
+        :param bool preview: Whether a config may be checked for another host.
+        :param list[str] notices: Receives each warning, in the order found.
+        :return GpuPool: Pool ready for acquisition.
         :raises GpuConfigurationError: The phase's isolation policy cannot be honored.
         """
         policy = phase.gpu_policy
@@ -425,7 +449,7 @@ class GpuPool:
                 )
             if platform.machine().lower() in {"arm64", "aarch64"}:
                 devices = [GpuDevice("mps")]
-                _log_pool_size(n_jobs, ["mps"], "discovered")
+                _log_pool_size(n_jobs, ["mps"], "discovered", notices)
                 return cls(devices=devices, whole_node=policy == "whole_node")
             if n_jobs <= 1 or allow_no_gpu:
                 log.info("No GPUs detected on this Intel Mac; phase will run without GPU leases.")
@@ -438,8 +462,10 @@ class GpuPool:
             bound = _bind_lock_identities(requested)
             if policy == "whole_node":
                 _require_distinct_whole_node_devices(requested, bound)
-            devices = _dedupe_by_lock_identity(bound)
-            _log_pool_size(n_jobs, [device.visible_token for device in devices], "configured")
+            devices = _dedupe_by_lock_identity(bound, notices)
+            _log_pool_size(
+                n_jobs, [device.visible_token for device in devices], "configured", notices
+            )
             return cls(devices=devices, whole_node=policy == "whole_node")
 
         user_cvd = (
@@ -457,8 +483,10 @@ class GpuPool:
                     raise GpuConfigurationError(
                         "CUDA_VISIBLE_DEVICES=-1 cannot be mixed with visible device tokens."
                     )
-                _warn_ambient_cvd_unusable(
-                    user_cvd, "mixes the '-1' disable sentinel with device tokens"
+                notices.append(
+                    _ambient_cvd_unusable(
+                        user_cvd, "mixes the '-1' disable sentinel with device tokens"
+                    )
                 )
                 tokens = []
                 user_cvd = ""
@@ -473,17 +501,19 @@ class GpuPool:
                     f"Configured CUDA_VISIBLE_DEVICES value {user_cvd!r} is not the empty "
                     "string, '-1', or a comma-separated device list."
                 )
-            _warn_ambient_cvd_unusable(
-                user_cvd, "does not name a device or a supported disable sentinel"
+            notices.append(
+                _ambient_cvd_unusable(
+                    user_cvd, "does not name a device or a supported disable sentinel"
+                )
             )
             user_cvd = ""
         devices = []
         if visible_tokens:
             try:
                 devices = _dedupe_by_lock_identity(
-                    _bind_lock_identities(visible_tokens, uuid_map=detected_uuid_map)
+                    _bind_lock_identities(visible_tokens, uuid_map=detected_uuid_map), notices
                 )
-            except GpuConfigurationError:
+            except GpuConfigurationError as exc:
                 if not ambient_cvd:
                     raise
                 ambient_inventory_failure = all(
@@ -491,10 +521,11 @@ class GpuPool:
                     for token in visible_tokens
                 )
                 if not ambient_inventory_failure:
-                    _warn_ambient_cvd_unusable(
-                        user_cvd,
-                        "cannot be resolved against the local GPU inventory",
-                        exc_info=True,
+                    notices.append(
+                        _ambient_cvd_unusable(
+                            user_cvd,
+                            f"cannot be resolved against the local GPU inventory ({exc})",
+                        )
                     )
                 user_cvd = ""
         if not devices:
@@ -508,16 +539,15 @@ class GpuPool:
                         f"{_NVIDIA_SMI_BLIND}, so no GPU locks can be derived.",
                         remediation=f"Fix nvidia-smi. {_GPU_HOST_ACCESS_HINT}",
                     )
-                log.warning(
-                    "%s; allow_no_gpu_isolation: true is set, so trials run without GPU host "
-                    "locks %s.",
-                    _NVIDIA_SMI_BLIND,
-                    "and with CUDA_VISIBLE_DEVICES=''" if pinned == "" else "or CUDA isolation",
+                locks = "and with CUDA_VISIBLE_DEVICES=''" if pinned == "" else "or CUDA isolation"
+                notices.append(
+                    f"{_NVIDIA_SMI_BLIND}; allow_no_gpu_isolation: true is set, so trials run "
+                    f"without GPU host locks {locks}."
                 )
                 return cls(devices=[], pinned_visible_devices=pinned)
             if pinned is not None:
                 if ambient_inventory_failure:
-                    log.warning(
+                    notices.append(
                         "Ambient CUDA_VISIBLE_DEVICES cannot be resolved, but the NVIDIA "
                         "driver reports no GPUs; pinning CUDA_VISIBLE_DEVICES='' for trial "
                         "processes."
@@ -532,14 +562,13 @@ class GpuPool:
                 log.info("No GPUs detected; single-job phase will run without CUDA isolation.")
                 return cls(devices=[])
             if allow_no_gpu:
-                log.warning(
-                    "n_jobs=%d, no GPUs detected — running without CUDA_VISIBLE_DEVICES "
-                    "isolation (allow_no_gpu_isolation: true).",
-                    n_jobs,
+                notices.append(
+                    f"n_jobs={n_jobs}, no GPUs detected — running without CUDA_VISIBLE_DEVICES "
+                    "isolation (allow_no_gpu_isolation: true)."
                 )
                 return cls(devices=[])
             raise _no_gpus_parallel(n_jobs)
-        _log_pool_size(n_jobs, [device.visible_token for device in devices], "available")
+        _log_pool_size(n_jobs, [device.visible_token for device in devices], "available", notices)
         return cls(devices=devices, whole_node=policy == "whole_node")
 
     def _remaining_seconds(self, deadline: float | None) -> float | None:
@@ -680,35 +709,28 @@ def _wake_live_pools() -> None:
 register_shutdown_waker(_wake_live_pools)
 
 
-def _warn_ambient_cvd_unusable(value: str | None, reason: str, *, exc_info: bool = False) -> None:
-    """Warn that an ambient ``CUDA_VISIBLE_DEVICES`` is unusable and trials get an empty one.
+def _ambient_cvd_unusable(value: str | None, reason: str) -> str:
+    """Say that an ambient ``CUDA_VISIBLE_DEVICES`` is unusable and trials get an empty one.
 
     :param str | None value: The ambient value.
     :param str reason: Why it cannot be used, as a clause that follows the value.
-    :param bool exc_info: Attach the active exception to the record, defaults to False.
+    :return str: The warning.
     """
-    log.warning(
-        "Ambient CUDA_VISIBLE_DEVICES=%r %s; trials get CUDA_VISIBLE_DEVICES=''.",
-        value,
-        reason,
-        exc_info=exc_info,
-    )
+    return f"Ambient CUDA_VISIBLE_DEVICES={value!r} {reason}; trials get CUDA_VISIBLE_DEVICES=''."
 
 
-def _log_pool_size(n_jobs: int, tokens: list[str], source: str) -> None:
-    """Log whether configured/available CUDA devices cover requested parallelism.
+def _log_pool_size(n_jobs: int, tokens: list[str], source: str, notices: list[str]) -> None:
+    """Note whether configured/available CUDA devices cover requested parallelism.
 
     :param int n_jobs: Requested number of parallel jobs.
     :param list[str] tokens: Configured or detected CUDA device tokens.
     :param str source: Description of the token source included in warnings.
+    :param list[str] notices: Receives the warning when the devices fall short.
     """
     if n_jobs > len(tokens):
-        log.warning(
-            "n_jobs=%d but only %d GPU device(s) %s (%s). Excess trials will queue for a GPU.",
-            n_jobs,
-            len(tokens),
-            source,
-            tokens,
+        notices.append(
+            f"n_jobs={n_jobs} but only {len(tokens)} GPU device(s) {source} ({tokens}). "
+            "Excess trials will queue for a GPU."
         )
     else:
         log.info("GPU pool: %d GPU device(s) for %d parallel job(s).", len(tokens), n_jobs)

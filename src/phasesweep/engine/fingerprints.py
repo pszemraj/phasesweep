@@ -610,12 +610,18 @@ def _verify_fingerprint(
     )
     if verdict.record is not None:
         if verdict.rebound_from is not None:
+            # The run report imports the confound checks, which import this module.
+            from phasesweep.run_report import phase_warning
+
             log.warning(
-                "Rebinding the fingerprint of empty study %s (%s -> %s): no trial "
-                "ever ran under the previous config.",
-                study.study_name,
-                short_digest(verdict.rebound_from),
-                short_digest(verdict.fingerprint),
+                phase_warning(
+                    experiment,
+                    phase.name,
+                    f"Rebinding the fingerprint of empty study {study.study_name} "
+                    f"({short_digest(verdict.rebound_from)} -> "
+                    f"{short_digest(verdict.fingerprint)}): no trial ever ran under the "
+                    "previous config.",
+                )
             )
         if verdict.gained:
             log.info(

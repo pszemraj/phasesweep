@@ -23,7 +23,11 @@ from phasesweep import load_experiment
 from phasesweep.config.models import ExecutionContext, Experiment, Phase
 from phasesweep.config.search import CategoricalParam, IntParam, Repeats, Sampler
 from phasesweep.engine.paths import _phase_dir
-from phasesweep.engine.progress import log_trial_line
+from phasesweep.engine.progress import (
+    _warn_deferred_extraction,
+    _warn_restarted_rerun,
+    log_trial_line,
+)
 from phasesweep.engine.read import read_trial_tables
 from phasesweep.engine.state import (
     DURATION_ATTR,
@@ -33,7 +37,9 @@ from phasesweep.engine.state import (
     PhaseCounts,
     Winner,
 )
-from phasesweep.evidence.models import WandbSummaryRequiredGate
+from phasesweep.engine.trial import _report_notices
+from phasesweep.evidence.evaluation import run_extractor
+from phasesweep.evidence.models import LogRegexExtractor, WandbSummaryRequiredGate
 from phasesweep.plan_report import PlanReport
 from phasesweep.run_report import banner, interrupted_clause, phase_warning, summary
 from phasesweep.runtime.console import ConsoleHandler, held_warnings
@@ -45,6 +51,7 @@ from tests.conftest import (
     invoke_cli,
     invoke_cli_boundary,
     make_experiment,
+    make_trial_context,
     stub_run_command,
     study_name,
     write_constant_trainer,
@@ -362,6 +369,74 @@ def test_a_trial_warning_names_its_trial_and_keeps_a_long_path_whole(
         "                                  is overwritten.",
     ]
     assert str(warning).startswith("[learning_rate/trial_3] Reruns in /runs/lr/")
+
+
+def _rerun_warning(experiment: Experiment, tmp_path: Path) -> None:
+    """Log the warning of a rerun that starts over in a reused directory."""
+    _warn_restarted_rerun(
+        experiment, "depth", 4, 2, tmp_path / "trial_00004", "its checkpoint is unreadable"
+    )
+
+
+def _finished_training_warning(experiment: Experiment, tmp_path: Path) -> None:
+    """Log the warning of a trial whose finished training was not extracted."""
+    _warn_deferred_extraction(experiment, "attempt-column-test", "depth", 3, persistent=True)
+
+
+def _nonnumeric_capture_warning(experiment: Experiment, tmp_path: Path) -> None:
+    """Log the warning of a log pattern that skipped captures which are not numbers."""
+    (tmp_path / "stdout.log").write_text("loss=bad\nloss=0.5\n")
+    ctx = make_trial_context(tmp_path, phase="depth", trial_id=5)
+    pattern = LogRegexExtractor(type="log_regex", pattern=r"loss=(?P<value>\S+)", select="last")
+    assert run_extractor(ctx, pattern) == 0.5
+    _report_notices(experiment, ctx)
+
+
+@pytest.mark.parametrize(
+    ("emit", "trial", "text"),
+    [
+        (
+            _rerun_warning,
+            4,
+            "reruns trial 2 from step 0 with the same parameters in {tmp}/trial_00004 because "
+            "its checkpoint is unreadable.",
+        ),
+        (
+            _finished_training_warning,
+            3,
+            "finished training; its result is retained. The next run extracts it without "
+            "retraining.",
+        ),
+        (
+            _nonnumeric_capture_warning,
+            5,
+            "Pattern 'loss=(?P<value>\\\\S+)' skipped nonnumeric 'value' captures in "
+            "{tmp}/stdout.log. First unparseable capture 'bad' on line 1. Adjust the capture to "
+            "exclude delimiters around the number.",
+        ),
+    ],
+    ids=["rerun", "finished-training", "nonnumeric-capture"],
+)
+def test_a_warning_about_one_trial_prints_in_its_phase_column_and_reads_bracketed_in_the_log(
+    experiment: Experiment,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    emit: Callable[[Experiment, Path], None],
+    trial: int,
+    text: str,
+) -> None:
+    """A trial's warning is one block: the phase column and ``trial N:`` say where, ``run.log`` keeps ``[phase/trial_N]``."""
+    with caplog.at_level(logging.WARNING):
+        emit(experiment, tmp_path)
+    (record,) = [item for item in caplog.records if isinstance(item.msg, ReportBlock)]
+    assert record.levelno == logging.WARNING
+    body = text.format(tmp=tmp_path)
+    assert str(record.msg) == f"[depth/trial_{trial}] {body}"
+    rendered = console(record.msg, 100)
+    assert rendered[0].startswith(f"{STAMP}depth          warning: trial {trial}: ")
+    # The column holds the words whole, so the console shows exactly the log's text.
+    words = " ".join(" ".join(line.split()) for line in rendered)
+    assert words == f"12:00:00 depth warning: trial {trial}: {' '.join(body.split())}"
 
 
 def test_the_console_prints_a_phase_warning_beside_its_phase_and_styles_its_label(

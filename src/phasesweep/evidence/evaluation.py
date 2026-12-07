@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import math
 import re
 import stat
@@ -82,8 +81,6 @@ if TYPE_CHECKING:
         RunBinding,
         RunIdentity,
     )
-
-log = logging.getLogger(__name__)
 
 
 def extractor_config_fingerprint(cfg: ObjectiveExtractor) -> str:
@@ -536,6 +533,9 @@ class TrialContext:
     # Configured value paths read so far from a file an earlier attempt of the trial wrote, and
     # ``wandb:<run id>`` once an earlier attempt's W&B run scored the capture.
     earlier_files: list[str] = field(default_factory=list, compare=False)
+    # What an extractor found worth a warning while it still returned a value, which the engine
+    # reports under the trial's phase.
+    notices: list[str] = field(default_factory=list, compare=False)
     # The baseline of the first later launch in a directory another attempt reused, whose stamps
     # say which shared files are still as this attempt left them, or why there is none to read.
     next_launch: EvidenceBaseline | str | None = field(default=None, compare=False)
@@ -861,11 +861,9 @@ def _extract_log_regex(
                 f"Pattern {cfg.pattern!r} matched in {target}, but no 'value' capture was "
                 f"numeric. {first_unparseable}"
             )
-        log.warning(
-            "Pattern %r skipped nonnumeric 'value' captures in %s. %s",
-            cfg.pattern,
-            target,
-            first_unparseable,
+        ctx.notices.append(
+            f"Pattern {cfg.pattern!r} skipped nonnumeric 'value' captures in {target}. "
+            f"{first_unparseable}"
         )
     if result is None:
         # A resumed trainer that skips finished work prints nothing to its own stream. A

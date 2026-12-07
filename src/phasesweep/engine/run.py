@@ -494,7 +494,11 @@ def _phase_counts(
         for warning in reused_checkpoint_warnings(producers, standing):
             log.warning(phase_warning(experiment, phase.name, warning))
     except (PhaseSweepError, OSError) as exc:
-        log.warning("Could not count phase %r's trials for the run summary: %s", phase.name, exc)
+        log.warning(
+            phase_warning(
+                experiment, phase.name, f"Could not count its trials for the run summary: {exc}"
+            )
+        )
         return None
     trials = [] if study is None else study.get_trials(deepcopy=False)
     states = Counter(_trial_count_state(trial, experiment) for trial in trials)

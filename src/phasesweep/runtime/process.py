@@ -150,6 +150,8 @@ class ProcessResult:
     failure_reason: str | None = None
     cleanup_confirmed: bool = True
     timeout_capped_by_wallclock: bool = False
+    #: What the supervisor found worth a warning, for the caller that knows the trial to report.
+    notices: tuple[str, ...] = ()
 
 
 class _LaunchDeadlineExpired(Exception):
@@ -303,15 +305,19 @@ def read_attempt_lifecycle(
     )
 
 
-def _record_attempt_exited(attempt_dir: Path, *, attempt_id: str, ended_by: AttemptEnd) -> None:
+def _record_attempt_exited(
+    attempt_dir: Path, *, attempt_id: str, ended_by: AttemptEnd
+) -> str | None:
     """Best-effort persistence of confirmed process cleanup.
 
     The guardian's own recorded verdict outranks the controller's inference, which never
-    carries a trainer's code. A write failure is logged so the primary error survives.
+    carries a trainer's code. A write failure is returned as a notice, not raised, so the
+    primary error survives.
 
     :param Path attempt_dir: Attempt directory holding the lifecycle record.
     :param str attempt_id: Immutable attempt identity binding the record.
     :param AttemptEnd ended_by: The controller's account of the ending, used when none is recorded.
+    :return str | None: What to warn when the record could not be written, else ``None``.
     """
     try:
         lifecycle = read_attempt_lifecycle(attempt_dir, expected_attempt_id=attempt_id)
@@ -321,7 +327,7 @@ def _record_attempt_exited(attempt_dir: Path, *, attempt_id: str, ended_by: Atte
             and lifecycle.cleanup_confirmed
             and lifecycle.duration_seconds is not None
         ):
-            return
+            return None
         recorded = (
             lifecycle
             if lifecycle is not None
@@ -339,11 +345,11 @@ def _record_attempt_exited(attempt_dir: Path, *, attempt_id: str, ended_by: Atte
             duration_seconds=None if lifecycle is None else lifecycle.duration_seconds,
         )
     except (OSError, ValueError):
-        log.warning(
-            "Could not persist the 'exited' lifecycle transition for attempt %s; "
-            "recovery will fall back to verifying the retained process identity.",
-            attempt_id,
+        return (
+            f"Could not persist the 'exited' lifecycle transition for attempt {attempt_id}; "
+            "recovery will fall back to verifying the retained process identity."
         )
+    return None
 
 
 def fd_ready(fd: int, *, timeout: float, write: bool = False) -> bool:
@@ -638,13 +644,13 @@ def run_supervised(
             cleanup_confirmed = _kill_group(proc, pgid)
             pid = pgid if pgid is not None else proc.pid
             return_code = _guardian_return_code(proc)
-        if cleanup_confirmed:
-            _record_attempt_exited(attempt_dir, attempt_id=attempt_id, ended_by="not_started")
-        log.warning(
-            "Trial launch deadline expired before the trainer started (pid %d): %s",
-            pid,
-            exc,
-        )
+        expired = [f"launch deadline expired before the trainer started (pid {pid}): {exc}"]
+        if cleanup_confirmed and (
+            unwritten := _record_attempt_exited(
+                attempt_dir, attempt_id=attempt_id, ended_by="not_started"
+            )
+        ):
+            expired.append(unwritten)
         return ProcessResult(
             return_code=return_code,
             timed_out=True,
@@ -653,6 +659,7 @@ def run_supervised(
             failure_reason=f"{timeout_reason} before trainer launch",
             cleanup_confirmed=cleanup_confirmed,
             timeout_capped_by_wallclock=timeout_capped_by_wallclock,
+            notices=tuple(expired),
         )
     except BaseException as exc:
         if ack_write is not None:
@@ -699,9 +706,15 @@ def run_supervised(
             target_pgid,
         )
         cleanup_confirmed = _kill_group(proc, pgid)
-        if cleanup_confirmed:
+        unwritten = (
             _record_attempt_exited(attempt_dir, attempt_id=attempt_id, ended_by="not_started")
+            if cleanup_confirmed
+            else None
+        )
         if control_flow_exception:
+            if unwritten is not None:
+                # No result carries it past the raise below.
+                log.warning(unwritten)
             if not cleanup_confirmed:
                 raise UnsafeProcessCleanupError(
                     f"Trial launch was interrupted after starting process group "
@@ -717,6 +730,7 @@ def run_supervised(
             failure_reason=launch_failure_reason,
             cleanup_confirmed=cleanup_confirmed,
             timeout_capped_by_wallclock=timeout_capped_by_wallclock,
+            notices=() if unwritten is None else (unwritten,),
         )
 
     assert proc is not None
@@ -728,6 +742,7 @@ def run_supervised(
     # The guardian's verdict when it differs from its own exit status, which is the root's.
     verdict_code: int | None = None
     cleanup_confirmed = True
+    notices: list[str] = []
     # How the attempt ended when the guardian left no verdict of its own.
     controller_ending: AttemptEnd = "guardian_lost"
     # The root-exit byte ends the trial's time. The guardian sends it as soon as a root exits
@@ -819,12 +834,9 @@ def run_supervised(
                     f"lease guardian {proc.pid} exited with code {proc.returncode}, "
                     f"but trainer process group {pgid} remained alive"
                 )
-                log.warning(
-                    "Lease guardian PID %d exited with code %s but trainer process group %d "
-                    "remained alive — terminating group",
-                    proc.pid,
-                    proc.returncode,
-                    pgid,
+                notices.append(
+                    f"Lease guardian PID {proc.pid} exited with code {proc.returncode} but "
+                    f"trainer process group {pgid} remained alive — terminating group"
                 )
                 write_attempt_lifecycle(
                     attempt_dir,
@@ -863,7 +875,11 @@ def run_supervised(
                 "cleanup could not be confirmed."
             ) from exc
         try:
-            _record_attempt_exited(attempt_dir, attempt_id=attempt_id, ended_by="cancelled")
+            if unwritten := _record_attempt_exited(
+                attempt_dir, attempt_id=attempt_id, ended_by="cancelled"
+            ):
+                # No result carries it past the raise below.
+                log.warning(unwritten)
         except Exception:
             log.exception(
                 "Trial process group %d was cleaned after an unexpected wait failure, but "
@@ -879,9 +895,13 @@ def run_supervised(
 
     # Retain identity through the Optuna commit crash window. Persist exited only
     # after confirming the whole group is gone.
-    if cleanup_confirmed:
-        # The guardian's own verdict, written before it exited, outranks this account.
-        _record_attempt_exited(attempt_dir, attempt_id=attempt_id, ended_by=controller_ending)
+    # The guardian's own verdict, written before it exited, outranks this account.
+    if cleanup_confirmed and (
+        unwritten := _record_attempt_exited(
+            attempt_dir, attempt_id=attempt_id, ended_by=controller_ending
+        )
+    ):
+        notices.append(unwritten)
 
     duration = (time.monotonic() if root_exited is None else root_exited) - started
     return ProcessResult(
@@ -892,4 +912,5 @@ def run_supervised(
         failure_reason=failure_reason,
         cleanup_confirmed=cleanup_confirmed,
         timeout_capped_by_wallclock=timeout_capped_by_wallclock,
+        notices=tuple(notices),
     )

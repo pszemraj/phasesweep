@@ -54,6 +54,7 @@ from phasesweep.engine.optuna import (
     study_named,
 )
 from phasesweep.engine.paths import _phase_dir
+from phasesweep.engine.progress import log_gpu_notices
 from phasesweep.engine.reread import AdoptionPlan, plan_adoption
 from phasesweep.engine.resume import (
     _judge_recorded_phase,
@@ -111,8 +112,8 @@ class PhasePreview:
 def _check_gpus(experiment: Experiment, phase: Phase, out: PhaseOutlook) -> None:
     """Resolve the phase's GPU pool as a launch would, and keep what it reports for the plan.
 
-    A phase without isolation reports only that, which the plan's table already says. The GPU
-    module's warnings are held with every other and land under the phase being previewed.
+    A phase without isolation reports only that, which the plan's table already says. The pool's
+    warnings are logged as the phase's own, so the hold lands them under it.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase that would launch trials.
@@ -135,11 +136,12 @@ def _check_gpus(experiment: Experiment, phase: Phase, out: PhaseOutlook) -> None
     gpu_log = logging.getLogger(GpuPool.__module__)
     gpu_log.addFilter(keep)
     try:
-        GpuPool.for_phase(
+        pool = GpuPool.for_phase(
             phase, cuda_visible_devices=experiment.env.get("CUDA_VISIBLE_DEVICES"), preview=True
         )
     finally:
         gpu_log.removeFilter(keep)
+    log_gpu_notices(experiment, phase, pool)
     if phase.gpu_policy != "none":
         out.notes.extend(reported)
 
