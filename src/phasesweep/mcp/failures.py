@@ -535,10 +535,14 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
     n_trials = _phase_key(phase, "n_trials")
     bounds = "`metric.min`, `metric.max` or a constraint bound"
     if isinstance(error, ReplayWithoutFeasibleTrialError):
+        step = (
+            f"correct {bounds} to re-judge the trials, or change the search space"
+            if error.grid_exhausted
+            else f"raise {n_trials} so new trials run, or correct {bounds} to re-judge them"
+        )
         return (
             f"The recorded trials of {_phase_named(phase)} already meet its `n_trials` and none "
-            "is feasible. "
-            + _relaunch(f"raise {n_trials} so new trials run, or correct {bounds} to re-judge them")
+            "is feasible. " + _relaunch(step)
         )
     if isinstance(error, PhaseTrialsInfeasibleError):
         return (

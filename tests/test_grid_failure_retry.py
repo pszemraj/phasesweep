@@ -20,7 +20,9 @@ from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
+    PhaseTrialsFailedError,
     PhaseTrialsInfeasibleError,
+    ReplayWithoutFeasibleTrialError,
     TrialTargetRefusedError,
 )
 from phasesweep.engine.optuna import _trial_run_state, _trial_target
@@ -28,6 +30,7 @@ from phasesweep.engine.paths import GENERATION_SUMMARY_FILENAME, _experiment_dir
 from phasesweep.engine.state import PHASE_RECOVERY_ATTR, RERUN_OF_ATTR, TRIAL_OUTCOME_ATTR
 from phasesweep.engine.study_policy import _load_phase_policy_state
 from phasesweep.errors import REJUDGE_BOUNDS_STEP, PhaseSweepError
+from phasesweep.mcp.failures import terminal_failure_payload
 from tests.conftest import (
     bounded_metric,
     invoke_cli_boundary,
@@ -36,6 +39,7 @@ from tests.conftest import (
     phase_trials,
     study_name,
     trial_outcome,
+    write_experiment_config,
     write_flaky_trainer,
     write_trainer,
 )
@@ -91,6 +95,67 @@ def test_partly_failed_grid_retries_the_failed_cell_only(tmp_path: Path, repeats
     assert trials[2].params != trials[1].params
     assert run_experiment(raised)["p"].metric == 1.0
     assert len(calls.read_text().splitlines()) == 3
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "open_slot", [None, "undrawn", "failed"], ids=["measured", "undrawn", "failed"]
+)
+def test_replayed_infeasible_grid_advises_only_available_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    open_slot: str | None,
+) -> None:
+    """A fully measured grid can only rejudge bounds or change its space, while a grid with work left can use a higher target."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=int(open_slot == "failed"), value=2.0)
+    cells = 3 if open_slot == "undrawn" else 2
+    base = _grid(tmp_path, trainer, cells, cells=cells, metric=bounded_metric(max=1.0))
+    phase = base.phases[0].model_copy(
+        update={
+            "n_trials": 2,
+            "allow_partial_grid": open_slot == "undrawn",
+            "max_consecutive_failures": 4,
+        }
+    )
+    original = base.model_copy(update={"phases": [phase]})
+    initial_error = PhaseTrialsFailedError if open_slot == "failed" else PhaseTrialsInfeasibleError
+    with pytest.raises(initial_error, match="No completed trials in phase"):
+        run_experiment(original)
+
+    with pytest.raises(ReplayWithoutFeasibleTrialError, match="launched no trial") as replay:
+        run_experiment(original)
+    assert len(calls.read_text().splitlines()) == 2
+    payload = terminal_failure_payload(
+        replay.value, run_id="replay", stage="preflight", cleanup_confirmed=True
+    )
+    assert payload["code"] == "replay_without_feasible_trial"
+    mcp_remedy = str(payload["remediation"])
+
+    raised = original.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 3})]})
+    if open_slot is not None:
+        assert "raise `phases[p].n_trials`" in mcp_remedy
+        with pytest.raises(NoFeasibleTrialError, match="No completed trials in phase"):
+            run_experiment(raised)
+        assert len(calls.read_text().splitlines()) == 3
+        last = phase_trials(raised)[-1]
+        assert last.user_attrs.get(RERUN_OF_ATTR) == (0 if open_slot == "failed" else None)
+        return
+
+    with pytest.raises(TrialTargetRefusedError, match="exceeds what the grid allows"):
+        run_experiment(raised)
+    assert len(calls.read_text().splitlines()) == 2
+    config = write_experiment_config(tmp_path / "experiment.yaml", original)
+    capsys.readouterr()
+    assert invoke_cli_boundary(["run", str(config)], monkeypatch) != 0
+    cli_error = capsys.readouterr().err
+    assert "launched no trial" in cli_error
+    assert len(calls.read_text().splitlines()) == 2
+
+    assert "raise" not in mcp_remedy
+    for remedy in (cli_error, mcp_remedy):
+        assert "metric.max" in remedy
+        assert "search space" in remedy
 
 
 @pytest.mark.integration

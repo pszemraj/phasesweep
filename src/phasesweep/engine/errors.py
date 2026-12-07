@@ -100,6 +100,7 @@ class NoFeasibleTrialError(PhaseSweepError):
         remediation: str | None = None,
         phase: str | None = None,
         aborted: bool = False,
+        grid_exhausted: bool = False,
     ) -> None:
         """Create the failure with the agent-safe facts its MCP remediation names.
 
@@ -108,10 +109,12 @@ class NoFeasibleTrialError(PhaseSweepError):
         :param str | None remediation: Concrete step, defaults to the action's generic step.
         :param str | None phase: The phase left without a winner, if known.
         :param bool aborted: A failure streak meeting ``max_consecutive_failures`` stopped it.
+        :param bool grid_exhausted: Whether a replayed grid measured every cell, defaults to False.
         """
         super().__init__(*args, action=action, remediation=remediation)
         self.phase = phase
         self.aborted = aborted
+        self.grid_exhausted = grid_exhausted
 
 
 class PhaseTrialsFailedError(NoFeasibleTrialError):
