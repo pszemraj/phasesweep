@@ -89,6 +89,8 @@ class TrialEvidenceMissingError(PhaseSweepError):
 
 
 ExhaustedTarget: TypeAlias = Literal["fixed", "grid"]
+#: The phase key whose raise retires a recorded abort.
+RetiringRaise: TypeAlias = Literal["n_trials", "max_consecutive_failures"]
 
 
 class NoFeasibleTrialError(PhaseSweepError):
@@ -102,7 +104,7 @@ class NoFeasibleTrialError(PhaseSweepError):
         action: OperatorAction | None = None,
         remediation: str | None = None,
         phase: str | None = None,
-        aborted: bool = False,
+        retiring_raise: RetiringRaise | None = None,
         exhausted_target: ExhaustedTarget | None = None,
     ) -> None:
         """Create the failure with the agent-safe facts its MCP remediation names.
@@ -111,12 +113,13 @@ class NoFeasibleTrialError(PhaseSweepError):
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
         :param str | None remediation: Concrete step, defaults to the action's generic step.
         :param str | None phase: The phase left without a winner, if known.
-        :param bool aborted: A failure streak meeting ``max_consecutive_failures`` stopped it.
+        :param RetiringRaise | None retiring_raise: The key whose raise retires the abort that
+            stopped the phase; ``None`` when none stopped it or no raise buys a trial.
         :param ExhaustedTarget | None exhausted_target: The kind of target already measured in full, if any.
         """
         super().__init__(*args, action=action, remediation=remediation)
         self.phase = phase
-        self.aborted = aborted
+        self.retiring_raise = retiring_raise
         self.exhausted_target = exhausted_target
 
 
@@ -149,6 +152,7 @@ class PhaseAbortRefusedError(PhaseSweepError):
         action: OperatorAction | None = None,
         remediation: str | None = None,
         phase: str | None = None,
+        retiring_raise: RetiringRaise | None = None,
         exhausted_target: ExhaustedTarget | None = None,
     ) -> None:
         """Create the refusal with the phase its MCP remediation names.
@@ -157,10 +161,13 @@ class PhaseAbortRefusedError(PhaseSweepError):
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
         :param str | None remediation: Concrete step, defaults to the action's generic step.
         :param str | None phase: The refused phase, if known.
+        :param RetiringRaise | None retiring_raise: The key whose raise retires the abort;
+            ``None`` when no raise buys a trial.
         :param ExhaustedTarget | None exhausted_target: The kind of target already measured in full, if any.
         """
         super().__init__(*args, action=action, remediation=remediation)
         self.phase = phase
+        self.retiring_raise = retiring_raise
         self.exhausted_target = exhausted_target
 
 

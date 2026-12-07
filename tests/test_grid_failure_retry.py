@@ -529,7 +529,10 @@ def test_seeded_random_with_nothing_left_advises_the_target_that_draws_the_next_
         _assert_rejudge_remedy(remedy)
         assert remedy.endswith(step)
         assert error.exhausted_target is None
-    assert "`phases[p].n_trials`" in _mcp_remedy(refused.value)
+        # The MCP names only the raise that retires the abort: the limit runs nothing here.
+        mcp = _mcp_remedy(error)
+        assert "`phases[p].n_trials`" in mcp
+        assert "max_consecutive_failures" not in mcp, mcp
     assert len(calls.read_text().splitlines()) == 6
 
     assert run_experiment(_group_experiment(tmp_path, trainer, 9, limit=limit))["p"].metric == 0.5
@@ -548,6 +551,9 @@ def test_seeded_random_streak_with_trials_left_advises_the_failure_limit(tmp_pat
         "trials still left."
     )
     assert "n_trials from" not in remedy
+    mcp = _mcp_remedy(aborted.value)
+    assert "`phases[p].max_consecutive_failures`" in mcp
+    assert "n_trials" not in mcp, mcp
     assert len(calls.read_text().splitlines()) == 3
 
     assert run_experiment(_group_experiment(tmp_path, trainer, 6, limit=4))["p"].metric == 0.5

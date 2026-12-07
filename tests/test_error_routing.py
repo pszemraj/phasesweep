@@ -247,18 +247,20 @@ def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(
     ("error", "code"),
     [
         (
-            PhaseAbortRefusedError("m", action=OperatorAction.RUN_RECOVER_RUN, phase="p"),
+            PhaseAbortRefusedError(
+                "m", action=OperatorAction.RUN_RECOVER_RUN, phase="p", retiring_raise="n_trials"
+            ),
             "trial_target_refused",
         ),
         (
             PhaseTrialsFailedError(
-                "m", action=OperatorAction.RUN_RECOVER_RUN, phase="p", aborted=True
+                "m", action=OperatorAction.RUN_RECOVER_RUN, phase="p", retiring_raise="n_trials"
             ),
             "trials_failed",
         ),
         (
             PhaseTrialsInfeasibleError(
-                "m", action=OperatorAction.RUN_RECOVER_RUN, phase="p", aborted=True
+                "m", action=OperatorAction.RUN_RECOVER_RUN, phase="p", retiring_raise="n_trials"
             ),
             "trials_infeasible",
         ),
@@ -333,18 +335,22 @@ _RAISED: list[BaseException] = [
     TrackingTargetUnavailableError("m"),
     TrackingTargetUnavailableError("m", action=_A.RETRY),
     TrialTargetRefusedError("m", phase="p", n_trials_at_least=7),
-    PhaseAbortRefusedError("m", phase="p"),
-    PhaseAbortRefusedError("m", action=_A.RUN_RECOVER_RUN, phase="p"),
+    *(
+        PhaseAbortRefusedError("m", phase="p", retiring_raise=retiring)
+        for retiring in (None, "n_trials", "max_consecutive_failures")
+    ),
+    PhaseAbortRefusedError("m", action=_A.RUN_RECOVER_RUN, phase="p", retiring_raise="n_trials"),
     LaunchEnvironmentError("m"),
     GpuConfigurationError("m"),
     *(
-        error_type("m", action=action, phase="p", aborted=aborted)
+        error_type("m", action=action, phase="p", retiring_raise=retiring)
         for error_type in (PhaseTrialsFailedError, PhaseTrialsInfeasibleError)
-        for action, aborted in (
-            (_A.INSPECT_LOGS, False),
-            (_A.INSPECT_LOGS, True),
-            (_A.FIX_CONFIG, True),
-            (_A.RUN_RECOVER_RUN, True),
+        for action, retiring in (
+            (_A.INSPECT_LOGS, None),
+            (_A.FIX_CONFIG, None),
+            (_A.FIX_CONFIG, "n_trials"),
+            (_A.FIX_CONFIG, "max_consecutive_failures"),
+            (_A.RUN_RECOVER_RUN, "n_trials"),
         )
     ),
     # A replay carries the action of the selection refusal it wraps.

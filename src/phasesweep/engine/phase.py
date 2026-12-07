@@ -115,6 +115,7 @@ from phasesweep.engine.study_policy import (
     _record_reruns,
     _recovery_action,
     _recovery_advice,
+    _retiring_raise,
     _settled_trial_count,
     _streak_trials_all_infeasible,
     _validate_study_direction,
@@ -985,7 +986,9 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             ),
             remediation=advice,
             phase=phase.name,
-            aborted=True,
+            retiring_raise=(
+                _retiring_raise(phase, trials_after, abort) if experiment.persistent else None
+            ),
             exhausted_target=_exhausted_target(phase, trials_after),
         )
     if incomplete and not timed_out_incomplete:

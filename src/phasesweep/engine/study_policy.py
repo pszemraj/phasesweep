@@ -24,6 +24,7 @@ from phasesweep.config.search import (
 from phasesweep.engine.attempts import _cleanup_uncertain_trials
 from phasesweep.engine.errors import (
     LaunchEnvironmentError,
+    RetiringRaise,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     TrialTargetRefusedError,
@@ -897,6 +898,27 @@ def _recovery_action(study: optuna.Study, abort: Mapping[str, object]) -> Operat
     return OperatorAction.FIX_CONFIG
 
 
+def _retiring_raise(
+    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial], abort: Mapping[str, object]
+) -> RetiringRaise | None:
+    """Name the key whose raise retires ``abort``: the one answer the advice and the MCP wording read.
+
+    A raised ``n_trials`` retires any abort once it buys a trial. While the current target still
+    leaves trials, a streak abort's own limit is the raise that runs exactly those.
+
+    :param Phase phase: Phase that aborted.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
+    :param Mapping[str, object] abort: The recorded abort.
+    :return RetiringRaise | None: The key, or ``None`` when every draw was measured.
+    """
+    raised = _target_raise(phase, trials)
+    if isinstance(raised, TargetRaise):
+        return "n_trials"
+    if raised is not None:
+        return None
+    return "n_trials" if _tripped_streak(abort) is None else "max_consecutive_failures"
+
+
 def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> str | None:
     """Name the raised ``n_trials`` that retries a phase's failed work or draws its next group, or say none does.
 
@@ -960,14 +982,14 @@ def _failure_advice(
 
 def _recovery_advice(
     experiment: Experiment, phase: Phase, study: optuna.Study, abort: Mapping[str, object]
-) -> str | None:
+) -> str:
     """Say how to continue a phase whose study recorded ``abort``, or that nothing can.
 
     :param Experiment experiment: Config whose bounds judge the recorded trials.
     :param Phase phase: Phase that aborted.
     :param optuna.Study study: The phase's study.
     :param Mapping[str, object] abort: The recorded abort.
-    :return str | None: The advice, or ``None`` when no remedy or explanation applies.
+    :return str: The advice.
     """
     trials = study.get_trials(deepcopy=False)
     infeasible = _streak_trials_all_infeasible(study, _load_phase_policy_state(study, experiment))
@@ -988,20 +1010,20 @@ def _recovery_advice(
             else f"Then raise phases[{name}].n_trials above {target}."
         )
         return f"{lead}First confirm the cleanup: {RERUN_CLEANUP_RECOVERY}. {then}"
-    streak = _tripped_streak(abort)
+    retiring = _retiring_raise(phase, trials, abort)
     step = _raised_target_step(phase, trials)
-    left = _trial_target(phase, trials) - len(_finished_trials(trials))
-    # No raise is named while the current target leaves trials, so the limit step runs them.
-    if step is None and streak is not None and left > 0:
+    # The current target still leaves trials, so the raise only has to lift the abort over them.
+    if step is None and retiring is not None:
+        above = _tripped_streak(abort) if retiring == "max_consecutive_failures" else target
+        left = _trial_target(phase, trials) - len(_finished_trials(trials))
         step = (
-            f"raise phases[{name}].max_consecutive_failures above {streak} and rerun to run the "
+            f"raise phases[{name}].{retiring} above {above} and rerun to run the "
             f"{plural(left, 'trial')} still left."
         )
     if step is not None:
         return f"{lead}Otherwise, {step}" if infeasible else _failure_advice(trials, name, step)
+    # No raise retires the abort, so every draw was measured.
     exhausted = _exhausted_target(phase, trials)
-    if exhausted is None:
-        return None
     if any(_trial_count_state(trial, experiment) == "COMPLETE" for trial in trials):
         return f"{lead}Nothing is left to run or retry."
     if exhausted == "grid":
