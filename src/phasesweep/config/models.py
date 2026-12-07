@@ -303,23 +303,27 @@ def _strings(value: object) -> Iterator[str]:
 
 
 def _baseline_warnings(experiment: Experiment) -> Iterator[str]:
-    """Warn per phase about searched keys whose space excludes the value its inherited phases ran at.
+    """Warn per phase about searched keys whose space excludes a stable value its inherited phases ran at.
 
-    Those phases chose their winners at that value, so a space without it never compares against them.
+    A parent's repeat key took several values even if its winner exports none of them.
 
     :param Experiment experiment: Loaded experiment.
     :return Iterator[str]: One sentence per phase naming every such key.
     """
-    flat = _flat_trainer_config(experiment)
     # Each phase's fixed exports; a sampled export has no value before a run, and validation
     # refuses a later phase that searches it.
     exports: dict[str, JsonObject] = {}
     for phase in experiment.phases:
         layer = parent_layer(phase, exports)
+        repeated = {
+            repeats.key
+            for parent in phase.inherits
+            if (repeats := experiment.phase(parent).repeats) is not None
+        }
         missed = {
             key: value
-            for key, value in inherited_baselines(phase, layer, flat).items()
-            if not space_contains(phase.search_space[key], value)
+            for key, value in inherited_baselines(experiment, phase, layer).items()
+            if key not in repeated and not space_contains(phase.search_space[key], value)
         }
         exports[phase.name] = {
             key: value

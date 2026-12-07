@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
-from phasesweep.runtime.json import JsonObject, JsonValue
+from phasesweep.runtime.commands import flatten_trainer_config, trial_substitutions
+from phasesweep.runtime.json import JsonObject, JsonValue, json_path
 
 if TYPE_CHECKING:
-    from phasesweep.config.models import Phase
+    from phasesweep.config.models import Experiment, Phase
 
 V = TypeVar("V")
 
@@ -56,24 +58,36 @@ def effective_inherited(phase: Phase, layer: Mapping[str, V]) -> dict[str, V]:
 
 
 def inherited_baselines(
-    phase: Phase, layer: Mapping[str, V], trainer_config: Mapping[str, V]
-) -> dict[str, V]:
-    """Return what each searched key's trainer would receive if a phase with ``inherits`` did not search it.
+    experiment: Experiment, phase: Phase, layer: Mapping[str, JsonValue]
+) -> JsonObject:
+    """Return stable values the trainer would receive if an inheriting phase did not search their keys.
 
-    That is the value its inherited phases ran at, so a later phase's space is expected to hold it. A root phase has no such value, and neither has a key both sources lack, whose default lives inside the trainer.
+    CLI formats flatten literal dotted trainer keys. File formats keep them separate from
+    nested overrides. A trainer-config value expanded from a runtime placeholder has no
+    shared fallback across phases. Only scalars can be searched.
 
+    :param Experiment experiment: Trainer base and wire format.
     :param Phase phase: The phase.
-    :param Mapping[str, V] layer: The parent layer.
-    :param Mapping[str, V] trainer_config: ``trainer_config`` flattened to dotted keys.
-    :return dict[str, V]: The parent layer's value, else ``trainer_config``'s, by searched key.
+    :param Mapping[str, JsonValue] layer: The parent layer.
+    :return JsonObject: The parent layer's value, else the trainer base's, by searched key.
     """
     if not phase.inherits:
         return {}
-    return {
-        key: layer[key] if key in layer else trainer_config[key]
-        for key in phase.search_space
-        if key in layer or key in trainer_config
-    }
+    cli = experiment.override_format in ("argparse", "hydra")
+    base = flatten_trainer_config(experiment.trainer_config) if cli else experiment.trainer_config
+    placeholders = trial_substitutions(Path(), 0, "", "")
+    values: JsonObject = {}
+    for key in phase.search_space:
+        path = (key,) if cli else key.split(".")
+        try:
+            value = layer[key] if key in layer else json_path(base, *path)
+        except (KeyError, TypeError):
+            continue
+        if key not in layer and isinstance(value, str) and any(p in value for p in placeholders):
+            continue
+        if value is None or isinstance(value, str | bool | int | float):
+            values[key] = value
+    return values
 
 
 def trial_overrides(phase: Phase, layer: Mapping[str, JsonValue], params: JsonObject) -> JsonObject:

@@ -98,11 +98,7 @@ from phasesweep.errors import (
     unreadable_objective_step,
 )
 from phasesweep.evidence.models import MlflowExtractor
-from phasesweep.runtime.commands import (
-    compose_trainer_input,
-    flatten_trainer_config,
-    trial_substitutions,
-)
+from phasesweep.runtime.commands import compose_trainer_input, trial_substitutions
 from phasesweep.runtime.json import JsonObject, JsonValue, float_or_none, json_map
 from phasesweep.runtime.terminal import (
     PhaseWarning,
@@ -619,14 +615,17 @@ def _comparison_input(experiment: Experiment, phase: str, overrides: JsonObject)
     :return str | None: Comparable input, or None if it can depend on the attempt's identity.
     """
     bindings = trial_substitutions(Path(), 0, phase, "")
-    data = compose_trainer_input(
-        experiment.trainer_config,
-        overrides,
-        experiment.override_format,
-        substitutions={"{phase}": bindings.pop("{phase}")},
+    compose = functools.partial(
+        compose_trainer_input, experiment.trainer_config, overrides, experiment.override_format
     )
-    wire = json.dumps(data, sort_keys=True)
-    return None if any(placeholder in wire for placeholder in bindings) else wire
+    wire = json.dumps(compose(substitutions={"{phase}": phase}), sort_keys=True)
+    # Overrides and mapping keys can contain literal placeholder text.
+    if (
+        any(placeholder in wire for placeholder in bindings if placeholder != "{phase}")
+        and json.dumps(compose(substitutions=bindings), sort_keys=True) != wire
+    ):
+        return None
+    return wire
 
 
 def _inherited_advisory(
@@ -656,10 +655,9 @@ def _inherited_advisory(
         return None
     layer = _inherited_override_payload(phase, inherited)
     try:
-        trainer_config = flatten_trainer_config(experiment.trainer_config)
+        baselines = inherited_baselines(experiment, phase, layer)
     except (TypeError, ValueError):
         return None
-    baselines = inherited_baselines(phase, layer, trainer_config)
     if len(baselines) != len(phase.search_space):
         return None
     # Let trainer_config supply its own fallback so its runtime substitution still applies.

@@ -555,20 +555,22 @@ def test_inherited_advice_requires_the_same_recorded_trainer_environment(
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
-    ("source", "placeholder"),
+    ("source", "placeholder", "advises"),
     [
-        ("trainer_config", "{phase}"),
-        ("trainer_config", "{trial_id}"),
-        ("trainer_config", "{trial_dir}"),
-        ("trainer_config", "{run_name}"),
-        ("trial_command", "{phase}"),
-        ("trial_command", "{trial_dir}"),
+        ("trainer_config", "{phase}", False),
+        ("trainer_config", "{trial_id}", False),
+        ("trainer_config", "{trial_dir}", False),
+        ("trainer_config", "{run_name}", False),
+        ("trial_command", "{phase}", False),
+        ("trial_command", "{trial_dir}", False),
+        ("fixed_overrides", "{trial_dir}", True),
+        ("trainer_config_key", "{trial_dir}", True),
     ],
 )
 def test_inherited_advice_requires_matching_resolved_training_input(
-    tmp_path: Path, source: str, placeholder: str
+    tmp_path: Path, source: str, placeholder: str, advises: bool
 ) -> None:
-    """Different phase bindings or inputs that vary by attempt cannot establish a measured baseline."""
+    """Runtime bindings can change the input, while literal placeholder text is comparable."""
     trainer = write_trainer(
         tmp_path / "trainer.py",
         """
@@ -576,19 +578,22 @@ def test_inherited_advice_requires_matching_resolved_training_input(
 
         parser = argparse.ArgumentParser()
         parser.add_argument("--lr", type=int)
-        parser.add_argument("--dataset", required=True)
-        args = parser.parse_args()
+        parser.add_argument("--dataset")
+        args, _ = parser.parse_known_args()
         print(f"x={0 if args.lr == 3 else args.lr}")
         """,
     )
-    parent = Phase(name="parent", n_trials=1, gpu_policy="none")
+    fixed: dict[str, JsonValue] = {"dataset": placeholder} if source == "fixed_overrides" else {}
+    parent = Phase(name="parent", n_trials=1, gpu_policy="none", fixed_overrides=fixed)
     child = _grid("lr", [1, 2], inherits=["parent"])
     base: dict[str, JsonValue] = {"lr": 3}
     command = f"python {trainer} {{overrides}}"
     if source == "trainer_config":
         base["dataset"] = placeholder
-    else:
+    elif source == "trial_command":
         command += f" --dataset {placeholder}"
+    elif source == "trainer_config_key":
+        base[placeholder] = "literal mapping key"
     experiment = make_experiment(
         persistent=tmp_path, trial_command=command, trainer_config=base, phases=[parent, child]
     )
@@ -598,9 +603,9 @@ def test_inherited_advice_requires_matching_resolved_training_input(
     assert winners["parent"].trainer_env_digest == winners["lr"].trainer_env_digest
     assert winners["parent"].metric == 0.0
     assert winners["lr"].metric == 1.0
-    assert winners["lr"].advisory_facts == ()
+    assert bool(winners["lr"].advisory_facts) is advises
     view = {item.phase: item for item in read_result(experiment)[1]}["lr"]
-    assert view.inherited_advisory is None
+    assert bool(view.inherited_advisory) is advises
 
 
 _CHECKPOINT_10 = {"type": "required_file", "path": "checkpoint-10/model.bin"}

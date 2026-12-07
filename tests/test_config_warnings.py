@@ -1,6 +1,7 @@
 """Check configuration warnings on the launch-preview surfaces."""
 
 import logging
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -153,6 +154,61 @@ def test_no_containment_warning_without_an_excluded_inherited_value(
 ) -> None:
     """A root phase, a key with no configured value, and a space holding the inherited value stay silent."""
     assert _warnings(tmp_path, trainer_config=trainer_config, phases=phases) == []
+
+
+@pytest.mark.parametrize("base", [3, date(2024, 1, 1)], ids=["number", "shadowed-date"])
+def test_a_parents_repeat_values_do_not_get_replaced_by_the_trainer_base(
+    tmp_path: Path, base: int | date
+) -> None:
+    """The parent's repeat values displaced the trainer base, so the base was never measured."""
+    phases = _chained(
+        {"fold": {"type": "categorical", "choices": [1, 2]}},
+        n_trials=2,
+        sampler={"type": "grid"},
+        search_space={},
+        repeats={"key": "fold", "values": [1, 2]},
+    )
+    assert (
+        _warnings(
+            tmp_path,
+            override_format="yaml_file",
+            trial_command="cat {config_path}",
+            trainer_config={"fold": base},
+            phases=phases,
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize("kind", ["yaml_file", "json_file"])
+@pytest.mark.parametrize("nested", [False, True], ids=["literal", "nested"])
+def test_a_file_baseline_follows_the_actual_nested_override_path(
+    tmp_path: Path, kind: str, nested: bool
+) -> None:
+    """A literal dotted file key supplies no fallback for an override of a separate nested key."""
+    trainer_config: dict[str, object] = {"optimizer.lr": 3}
+    if nested:
+        trainer_config["optimizer"] = {"lr": 5}
+    placeholder = "{config_path}" if kind == "yaml_file" else "{overrides_path}"
+    phases = _chained({"optimizer.lr": {"type": "categorical", "choices": [1, 2]}})
+    baseline = _warnings(
+        tmp_path,
+        override_format=kind,
+        trial_command=f"cat {placeholder}",
+        trainer_config=trainer_config,
+        phases=phases,
+    )
+    if nested:
+        assert len(baseline) == 1
+        assert "optimizer.lr does not contain 5" in baseline[0]
+    else:
+        assert baseline == []
+
+
+def test_a_trainer_base_placeholder_is_not_an_inherited_search_value(tmp_path: Path) -> None:
+    """The parent ran at its substituted dataset name and never at the literal placeholder."""
+    phases = _chained({"dataset": {"type": "categorical", "choices": ["a", "b"]}})
+    assert _warnings(tmp_path, trainer_config={"dataset": "{phase}"}, phases=phases) == []
 
 
 _PACKAGED_CONFIGS = sorted(
