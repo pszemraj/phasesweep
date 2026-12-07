@@ -68,7 +68,7 @@ class ConsoleHandler(logging.Handler):
                 body = record.msg.render(room, color=color, phase_width=self.phase_width)
             elif isinstance(record.msg, ReportBlock):
                 body = record.msg.render(room, color=color)
-            elif report_line or record.levelno < logging.WARNING:
+            elif report_line:
                 body = fit_lines(record.getMessage(), room)
             else:
                 # A diagnostic: its styled label, then its message under a hanging indent.

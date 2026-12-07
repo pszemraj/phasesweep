@@ -22,7 +22,7 @@ from phasesweep.config.models import (
     Metric,
     Phase,
 )
-from phasesweep.config.search import CategoricalParam, FloatParam, Sampler
+from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_dir,
@@ -30,6 +30,7 @@ from phasesweep.engine.paths import (
 from phasesweep.errors import OperatorAction, PhaseSweepError
 from phasesweep.evidence.models import JsonEnvelopeExtractor, LogRegexExtractor
 from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
+from phasesweep.runtime.terminal import PhaseWarning
 from tests.conftest import (
     invoke_cli,
     invoke_cli_boundary,
@@ -783,3 +784,35 @@ def test_sync_tracking_with_uploads_still_pending_uses_the_standard_error_format
         "fix: Once those causes are resolved, run this command again:\n"
         f"phasesweep sync-tracking {config}\n"
     )
+
+
+def test_sync_tracking_aligns_a_phase_warning_in_the_phase_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The command loads the experiment, so a phase's warning pads its name like a run's lines."""
+    phases = [
+        Phase(
+            name=name,
+            n_trials=1,
+            gpu_policy="none",
+            sampler=Sampler(type="random", seed=0),
+            search_space={"x": IntParam(type="int", low=0, high=3)},
+        )
+        for name in ("lr", "learning_rate")
+    ]
+    config = write_experiment_config(
+        tmp_path / "sync.yaml", make_experiment(persistent=tmp_path, phases=phases)
+    )
+
+    def sync(*_args: object, **_kwargs: object) -> dict[str, int]:
+        logging.getLogger("phasesweep.tracking.publication").warning(
+            PhaseWarning("lr", "MLflow attempt outcomes are unresolved.")
+        )
+        return {"pending": 0, "delivered": 0}
+
+    monkeypatch.setattr("phasesweep.cli.require_study", lambda _experiment: None)
+    monkeypatch.setattr("phasesweep.tracking.publication.sync_tracking", sync)
+    assert invoke_cli_boundary(["sync-tracking", str(config)], monkeypatch) == 0
+
+    column = f"  {'lr':<13}  warning: MLflow attempt outcomes are unresolved.\n"
+    assert column in capsys.readouterr().err

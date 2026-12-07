@@ -172,7 +172,7 @@ def _console_logging(verbose: bool, *, dry_run: bool = False) -> Iterator[Consol
     """Show a run's report and warnings on stderr, leave the rest to ``run.log``, restore on exit.
 
     :param bool verbose: Record ``DEBUG`` messages in ``run.log``; the console is unchanged.
-    :param bool dry_run: Print the package's INFO lines, part of the launch contract, too.
+    :param bool dry_run: Print lines without the clock stamp, as the report of a plan has none.
     :return Iterator[ConsoleHandler]: Context manager for the command's lifetime, yielding the
         handler so a command that loads an experiment can size the phase column.
     """
@@ -1232,8 +1232,9 @@ def sync_tracking(config_path: Path, generation_id: str | None, settings: tuple[
         *(() if generation_id is None else ("--generation", generation_id)),
     )
     tally = DeliveryTally()
-    with _console_logging(verbose=False):
+    with _console_logging(verbose=False) as console:
         config = _command_config(config_path, settings=settings)
+        console.phase_width = phase_column(config)
         require_study(config)
         # Every creation search starts after this, so a window open now was open at its search.
         started = time.time()
