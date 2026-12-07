@@ -29,6 +29,7 @@ from phasesweep.config.search import (
     SearchParam,
     drawn_cells,
     draws_whole_groups,
+    phase_draws,
     retry_target_ceiling,
     sampler_search_space,
 )
@@ -167,16 +168,6 @@ def _feasibility_constraint(
     return (0.0 if counted == "success" else 1.0,)
 
 
-def _sampler_draws(search_space: Mapping[str, SearchParam], repeats: Repeats | None) -> bool:
-    """Say whether a phase consults its configured sampler: its search space or repeats gives it an axis.
-
-    :param Mapping[str, SearchParam] search_space: The phase's own search space.
-    :param Repeats | None repeats: The phase's repeats block.
-    :return bool: ``False`` for a fixed configuration, whose sampler is never consulted.
-    """
-    return bool(search_space) or repeats is not None
-
-
 def tpe_feasibility(
     phase: Phase, experiment: Experiment, trial: optuna.trial.FrozenTrial
 ) -> dict[str, tuple[float]]:
@@ -190,7 +181,7 @@ def tpe_feasibility(
     :param optuna.trial.FrozenTrial trial: A measured trial whose outcome is recorded.
     :return dict[str, tuple[float]]: The attr for a phase that builds TPE, otherwise empty.
     """
-    if phase.sampler.type != "tpe" or not _sampler_draws(phase.search_space, phase.repeats):
+    if phase.sampler.type != "tpe" or not phase_draws(phase):
         return {}
     return {_CONSTRAINTS_KEY: _feasibility_constraint(experiment, trial)}
 
@@ -794,7 +785,7 @@ def _build_sampler(
     repeats: Repeats | None = None,
     experiment: Experiment | None = None,
 ) -> optuna.samplers.BaseSampler:
-    """Construct the Optuna sampler for a phase from its YAML ``sampler`` block.
+    """Construct the Optuna sampler for a phase that draws, from its YAML ``sampler`` block.
 
     :param Sampler cfg: Parsed sampler config (type, seed, startup-trials, etc.).
     :param dict[str, SearchParam] search_space: The phase's own search space, excluding the repeat axis.
@@ -804,10 +795,8 @@ def _build_sampler(
     :param Experiment | None experiment: Config whose bounds TPE's feasibility judges, so TPE
         ranks a trial outside them behind every one inside; ``None`` leaves TPE unconstrained.
     :return optuna.samplers.BaseSampler: A position-seeded sampler when seeded, Optuna's own
-        when not, and a never-consulted random sampler for an empty search space without repeats.
+        when not.
     """
-    if not _sampler_draws(search_space, repeats):
-        return optuna.samplers.RandomSampler(seed=cfg.seed)
     if cfg.type == "tpe":
         constraints_func = (
             None if experiment is None else functools.partial(_feasibility_constraint, experiment)

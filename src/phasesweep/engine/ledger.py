@@ -20,6 +20,7 @@ from optuna.storages.journal import BaseJournalBackend
 from optuna.storages.journal._file import BaseJournalFileLock
 
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.search import phase_draws
 from phasesweep.engine.artifact_roots import (
     BindingState,
     _check_artifact_root_binding,
@@ -139,12 +140,17 @@ def _build_phase_study(
     :param str study_name: The study's name.
     :return optuna.Study: The study.
     """
-    sampler = _build_sampler(
-        phase.sampler,
-        phase.search_space,
-        n_jobs=phase.n_jobs,
-        repeats=phase.repeats,
-        experiment=experiment,
+    # A fixed configuration never consults its sampler, so it gets no TPE or grid state.
+    sampler = (
+        _build_sampler(
+            phase.sampler,
+            phase.search_space,
+            n_jobs=phase.n_jobs,
+            repeats=phase.repeats,
+            experiment=experiment,
+        )
+        if phase_draws(phase)
+        else optuna.samplers.RandomSampler(seed=phase.sampler.seed)
     )
     pruner = optuna.pruners.NopPruner()
     if storage is not None:
