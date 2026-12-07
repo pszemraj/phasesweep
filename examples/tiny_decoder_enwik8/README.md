@@ -17,7 +17,7 @@ For MCP runs, install the [MCP extra](../../docs/mcp_setup.md#1-install-the-mcp-
 
 See the pinned trainer's [requirements](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/README.md#requirements) and [device and precision support](https://github.com/pszemraj/decoder-pytorch-template/blob/9c90a551ae79061f0ed797e035462539c8a08403/README.md#device-selection--precision) before extending this example. Make trainer changes upstream, then update the submodule pointer here.
 
-Run the commands below from the PhaseSweep repo root. If you copy a config elsewhere, set [`execution.cwd`](../../docs/config.md#trainer-contract) to the repo root so the command can find `run_trial.py`. For [GPU validation and training](../../docs/runtime.md#gpu-isolation) on Linux, use a shell that can see the host GPUs.
+Run the commands below from the PhaseSweep repo root. If you copy a config elsewhere, set [`execution.cwd`](../../docs/config.md#trainer-contract) to the repo root so the command can find `run_trial.py`. For [GPU validation, dry runs and training](../../docs/runtime.md#gpu-isolation) on Linux, use a shell that can see the host GPUs.
 
 ## CLI smoke sweep
 
