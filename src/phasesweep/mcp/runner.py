@@ -34,7 +34,7 @@ from phasesweep.mcp.snapshots import (
     mark_result_snapshot_published,
 )
 from phasesweep.runtime.console import LOG_FORMAT
-from phasesweep.runtime.files import open_private_text
+from phasesweep.runtime.files import UnsafePrivatePathError, open_private_text
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.reaper import read_boot_id, read_pid_namespace, read_proc_starttime
 from phasesweep.runtime.shutdown import (
@@ -74,7 +74,7 @@ _STATUS_WRITE_BACKOFF_SECONDS: tuple[float, ...] = (0.05, 0.25)
 
 
 def _write_status_file_with_retry(status_path: Path, payload: dict[str, object]) -> None:
-    """Write terminal status, retrying only :class:`OSError`.
+    """Write terminal status, retrying I/O errors and refusing unsafe paths immediately.
 
     :param Path status_path: Destination ``status.json`` path for the run.
     :param dict[str, object] payload: JSON-serializable terminal status payload.
@@ -182,8 +182,7 @@ def _write_status(
 ) -> bool:
     """Persist terminal evidence and its snapshot without masking the engine failure.
 
-    A failed final write leaves the durable pending snapshot for operator recovery. Shutdown
-    signals stay deferred until persistence finishes.
+    An I/O error or unsafe path is logged at either write. A failed final write leaves the durable pending snapshot for operator recovery. Shutdown signals stay deferred until persistence finishes.
 
     :param Path status_path: JSON file where terminal cause should be recorded.
     :param dict[str, object] payload: Status payload containing run id, return code, and error class.
@@ -201,9 +200,9 @@ def _write_status(
             terminal["result_snapshot"] = result_snapshot
         try:
             _write_status_file_with_retry(status_path, terminal)
-        except OSError:
+        except (OSError, UnsafePrivatePathError):
             log.exception(
-                "failed to persist terminal status.json after every retry; the sweep's own "
+                "failed to persist terminal status.json; the sweep's own "
                 "outcome is unaffected but this run has no terminal MCP evidence"
             )
             return False
@@ -220,9 +219,9 @@ def _write_status(
             terminal["result_snapshot_state"] = "complete"
         try:
             _write_status_file_with_retry(status_path, terminal)
-        except OSError:
+        except (OSError, UnsafePrivatePathError):
             log.exception(
-                "failed to persist the finalized result snapshot state after every retry; "
+                "failed to persist the finalized result snapshot state; "
                 f"to recover it, {recover_run_step(str(payload['run_id']))}"
             )
         return True

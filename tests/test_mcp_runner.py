@@ -601,6 +601,48 @@ def test_runner_persists_registered_terminal_identity_uncertainty(tmp_path: Path
     )
 
 
+@pytest.mark.parametrize("unsafe_path", ["status_symlink", "logs_mode"])
+def test_unsafe_status_path_is_logged_without_retry(
+    tmp_path: Path, unsafe_path: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unsafe terminal destination leaves no status record and is refused immediately."""
+    path = RunStore(tmp_path / "state").status_path("unsafe-status")
+    if unsafe_path == "status_symlink":
+        path.symlink_to(tmp_path / "target")
+    else:
+        path.parent.chmod(0o777)
+
+    assert not mcp_runner._write_status(
+        path, {"run_id": "unsafe-status"}, result_snapshot=None, result_snapshot_error=None
+    )
+    assert "no terminal MCP evidence" in caplog.text
+    assert "retrying" not in caplog.text
+    assert not path.exists()
+
+
+@pytest.mark.integration
+def test_runner_preserves_engine_failure_when_final_status_path_becomes_unsafe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A mode change after the pending write leaves that record and the original engine error."""
+    store = RunStore(tmp_path / "state")
+    run_id = "unsafe-final-status"
+    write_status = mcp_runner.write_status_file
+
+    def write_then_change_mode(path: Path, payload: dict[str, object]) -> None:
+        write_status(path, payload)
+        path.parent.chmod(0o777)
+
+    engine_error = RuntimeError("engine stopped")
+    monkeypatch.setattr(mcp_runner, "run_experiment", Mock(side_effect=engine_error))
+    monkeypatch.setattr(mcp_runner, "write_status_file", write_then_change_mode)
+    with pytest.raises(RuntimeError, match="engine stopped") as caught:
+        run_claimed_runner(store, run_id, write_srv_config(tmp_path))
+    assert caught.value is engine_error
+    assert "failed to persist the finalized result snapshot state" in caplog.text
+    assert json.loads(store.status_path(run_id).read_text())["result_snapshot_state"] == "pending"
+
+
 @pytest.mark.integration
 def test_runner_exits_nonzero_when_terminal_evidence_cannot_be_persisted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
