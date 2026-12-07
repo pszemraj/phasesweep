@@ -163,7 +163,8 @@ def unreadable_objective_step(*, persistent: bool) -> str:
 
 # A ledger the config names holds every experiment's studies, so a new `experiment` name alone
 # leaves the unsupported study in it, and a new ledger alone leaves the tree bound to the old one.
-OTHER_FORMAT_STEP = "Set a new `experiment` name, and a new ledger if `storage` names one."
+FRESH_FORMAT_STUDY = "set a new `experiment` name, and a new ledger if `storage` names one"
+OTHER_FORMAT_STEP = f"{FRESH_FORMAT_STUDY[0].upper()}{FRESH_FORMAT_STUDY[1:]}."
 
 
 def as_sentence(text: object) -> str:

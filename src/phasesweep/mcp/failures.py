@@ -36,6 +36,7 @@ from phasesweep.engine.errors import (
     WinnerIntegrityError,
 )
 from phasesweep.errors import (
+    FRESH_FORMAT_STUDY,
     OPERATOR_STEPS,
     ForeignPidNamespaceError,
     GpuConfigurationError,
@@ -259,9 +260,9 @@ def _busy_wording(_error: PhaseSweepError, _run_id: str) -> str:
 
 
 def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
-    """Separate an unreadable tree, a concurrent writer and a tree owned by another config.
+    """Name the repair for an unreadable, concurrently modified, unsupported or differently owned tree.
 
-    :param PhaseSweepError error: The conflict; its action tells the three apart.
+    :param PhaseSweepError error: The conflict whose action identifies the repair.
     :param str run_id: Run whose log names the tree's files.
     :return str: The remediation.
     """
@@ -273,9 +274,13 @@ def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
         return "Another process changed the experiment's artifact tree during this launch. " + (
             _relaunch("stop whatever else writes to the experiment's `workdir`")
         )
+    if error.action is OperatorAction.FRESH_NAMESPACE:
+        return "The artifact tree or ledger holds unsupported study state. " + _relaunch(
+            FRESH_FORMAT_STUDY
+        )
     return (
         "The experiment's artifact tree or ledger was created under another `experiment`, "
-        "`storage`, `workdir` or format. "
+        "`storage` or `workdir`. "
         + _relaunch("restore those values, or set a new `experiment` name to start a fresh study")
     )
 
@@ -323,10 +328,7 @@ def _schema_wording(_error: PhaseSweepError, _run_id: str) -> str:
     return (
         "The recorded study holds a record this config cannot use: another PhaseSweep format, "
         "another `metric.goal`, or a damaged entry. "
-        + _relaunch(
-            "restore `metric.goal` or the ledger, or set a new `experiment` name and a new "
-            "ledger if `storage` names one"
-        )
+        + _relaunch(f"restore `metric.goal` or the ledger, or {FRESH_FORMAT_STUDY}")
     )
 
 
