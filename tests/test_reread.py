@@ -573,16 +573,15 @@ def test_older_winner_warns_about_its_reused_checkpoint_directory(
     original = config(1)
     first = run_experiment(original)["p"]
     assert not any("shared checkpoint directory" in message for message in caplog.messages)
-    latest_overrides = read._latest_parent_overrides
+    read_studies = read.read_every_phase_study
 
-    def retry_before_trial_capture(experiment, publication, latest_id):
-        overrides = latest_overrides(experiment, publication, latest_id)
+    def retry_before_trial_capture(ledger, phase_names):
         later = run_experiment(config(2))["p"]
         assert first.trial_dir == later.trial_dir and first.attempt_id != later.attempt_id
-        return overrides
+        return read_studies(ledger, phase_names)
 
     with monkeypatch.context() as patch:
-        patch.setattr(read, "_latest_parent_overrides", retry_before_trial_capture)
+        patch.setattr(read, "read_every_phase_study", retry_before_trial_capture)
         table = read_trial_tables(original).phases[0]
     warning = f"Use a checkpoint saved for winning attempt {first.attempt_id}"
     assert any(warning in message for message in table.checkpoint_warnings)
