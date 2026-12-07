@@ -17,11 +17,17 @@ from types import SimpleNamespace
 
 import pytest
 
+import phasesweep.engine.guards as guard_ops
+import phasesweep.engine.run as run_module
 import phasesweep.mcp.recovery as mcp_recovery
 import phasesweep.mcp.runner as mcp_runner
 import phasesweep.mcp.runs as mcp_runs
 import phasesweep.mcp.tools as mcp_tools
 import phasesweep.runtime.reaper as reaper
+from phasesweep.engine.attempts import _PreflightCleanupReport
+from phasesweep.engine.errors import PhaseTimeoutError
+from phasesweep.engine.generation import InvocationGeneration
+from phasesweep.engine.run import TerminalReport, run_experiment
 from phasesweep.errors import (
     ForeignPidNamespaceError,
     OperatorAction,
@@ -31,6 +37,7 @@ from phasesweep.errors import (
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
 from phasesweep.mcp.audit import AuditLogger
 from phasesweep.mcp.errors import ExperimentBusyError, RunNamespaceMismatchError
+from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.mcp.recovery import RunRecoveryError, recover_run
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runs import RunHandle, RunStore
@@ -40,6 +47,7 @@ from phasesweep.runtime import process as runtime_process
 from phasesweep.runtime.darwin import ProcessInfo
 from phasesweep.runtime.process import _write_process_identity, run_supervised
 from phasesweep.runtime.reaper import (
+    FOREIGN_NAMESPACE_STEP,
     INITIAL_PID_NAMESPACE_LINK,
     PROCESS_IDENTITY_FILE,
     StaleProcessIdentity,
@@ -50,7 +58,7 @@ from phasesweep.runtime.reaper import (
     same_pid_namespace,
 )
 from phasesweep.runtime.time import utc_now_iso
-from tests.conftest import reaped_pid
+from tests.conftest import make_experiment, reaped_pid
 from tests.ledger_fixtures import tree_snapshot
 from tests.mcp_helpers import (
     claim_runner_handle,
@@ -320,6 +328,58 @@ def test_cleanup_stale_trial_process_refuses_foreign_namespace_without_signallin
     assert operator_step(caught.value).startswith(
         "Run the same command from the host's initial PID namespace"
     )
+
+
+def test_a_foreign_namespace_met_after_another_failure_keeps_the_outside_sandbox_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that times out, then meets another namespace's trial in its closing cleanup, sends the operator outside the sandbox.
+
+    The CLI's error keeps the foreign-namespace type and step, and the MCP failure the runner
+    records from the same run names the host shell instead of a configuration change.
+    """
+    foreign = ForeignPidNamespaceError(
+        "trial recorded in another namespace", remediation=FOREIGN_NAMESPACE_STEP
+    )
+    preflight = guard_ops._preflight_existing_studies
+
+    def reconcile(*args: object, after_run: bool = False, **kwargs: object) -> object:
+        report = kwargs["cleanup_report"]
+        if after_run:
+            assert isinstance(report, _PreflightCleanupReport)
+            report.mark_uncertain(foreign)
+            return None
+        return preflight(*args, after_run=after_run, **kwargs)
+
+    def time_out(*_args: object, generation: InvocationGeneration, **_kwargs: object) -> None:
+        generation.claim()
+        raise PhaseTimeoutError("deadline", budget_key="timeout_seconds_per_phase")
+
+    monkeypatch.setattr(guard_ops, "_preflight_existing_studies", reconcile)
+    monkeypatch.setattr(run_module, "_run_experiment_inner", time_out)
+    reports: list[TerminalReport] = []
+
+    with pytest.raises(ForeignPidNamespaceError) as raised:
+        run_experiment(make_experiment(persistent=tmp_path), terminal_callback=reports.append)
+
+    assert operator_step(raised.value) == FOREIGN_NAMESPACE_STEP
+    (report,) = reports
+    assert report.primary_error is not None
+    for failure in (
+        terminal_failure_payload(
+            report.primary_error,
+            run_id="r0",
+            stage=report.failure_stage,
+            cleanup_confirmed=report.cleanup_confirmed,
+            cleanup_error=report.cleanup_error,
+        ),
+        terminal_failure_payload(
+            raised.value, run_id="r0", stage="execution", cleanup_confirmed=False
+        ),
+    ):
+        assert failure["code"] == "cleanup_uncertain"
+        assert "outside any sandbox" in failure["remediation"]
+        assert "experiment configuration" not in failure["remediation"]
 
 
 def test_foreign_guardian_blocks_absence_without_a_trainer_group(

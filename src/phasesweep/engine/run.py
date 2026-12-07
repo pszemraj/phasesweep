@@ -336,7 +336,8 @@ def run_experiment(
                 and control_error is None
             ):
                 if isinstance(cleanup.error, ProcessCleanupUncertainError):
-                    raise ProcessCleanupUncertainError.rewrap(
+                    # The subclass says where cleanup can be proven, such as outside a sandbox.
+                    raise type(cleanup.error).rewrap(
                         cleanup.error,
                         "The run failed and subsequent process cleanup could not be confirmed. "
                         f"{cleanup.error}",

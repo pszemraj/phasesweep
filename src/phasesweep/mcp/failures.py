@@ -129,22 +129,26 @@ def failure_payload(
 
 
 def _cleanup_remediation(
-    actions: Sequence[OperatorAction], *, run_id: str, outside_sandbox: bool = False
+    repairs: Sequence[OperatorAction],
+    *,
+    run_id: str,
+    cleanup_error: BaseException | None = None,
 ) -> str:
     """Compose the repairs a cleanup routes, then recover-run, in the order they happen.
 
-    :param Sequence[OperatorAction] actions: Steps the cleanup routes, in order.
+    :param Sequence[OperatorAction] repairs: Steps that precede the cleanup failure's own, in order.
     :param str run_id: Run whose recover-run step and log the steps name.
-    :param bool outside_sandbox: The processes are in another PID namespace, provable only from outside.
+    :param BaseException | None cleanup_error: The cleanup failure, whose action follows the
+        repairs; one in another PID namespace is provable only from a shell outside it.
     :return str: The remediation, pointing at the run's log when a repair needs its details.
     """
     last = OperatorAction.RUN_RECOVER_RUN
-    # Another namespace's processes need a shell outside it, not a config change.
-    skipped = (
-        OperatorAction.RETRY,
-        last,
-        *((OperatorAction.FIX_CONFIG,) if outside_sandbox else ()),
-    )
+    outside_sandbox = isinstance(cleanup_error, ForeignPidNamespaceError)
+    actions = [*repairs]
+    # Another namespace's processes need a shell outside it, not the config change its class names.
+    if isinstance(cleanup_error, ProcessCleanupUncertainError) and not outside_sandbox:
+        actions.append(cleanup_error.action)
+    skipped = (OperatorAction.RETRY, last)
     steps = [*dict.fromkeys(a for a in actions if a not in skipped), last]
     phrases = [
         recover_run_step(run_id, outside_sandbox=outside_sandbox)
@@ -163,15 +167,23 @@ def _cleanup_remediation(
     return remediation
 
 
-def cleanup_uncertain_payload(actions: Sequence[OperatorAction], *, run_id: str) -> JsonObject:
+def cleanup_uncertain_payload(
+    repairs: Sequence[OperatorAction],
+    *,
+    run_id: str,
+    cleanup_error: BaseException | None = None,
+) -> JsonObject:
     """Build a cleanup-uncertain failure: the routed repairs, then recover-run.
 
-    :param Sequence[OperatorAction] actions: Steps the cleanup routes, in order.
+    :param Sequence[OperatorAction] repairs: Steps that precede the cleanup failure's own, in order.
     :param str run_id: Run whose cleanup is uncertain.
+    :param BaseException | None cleanup_error: The cleanup failure, if one was recorded.
     :return JsonObject: The ``"cleanup_uncertain"`` failure.
     """
     return failure_payload(
-        "cleanup_uncertain", "cleanup", _cleanup_remediation(actions, run_id=run_id)
+        "cleanup_uncertain",
+        "cleanup",
+        _cleanup_remediation(repairs, run_id=run_id, cleanup_error=cleanup_error),
     )
 
 
@@ -225,9 +237,7 @@ def _cleanup_wording(error: PhaseSweepError, run_id: str) -> str:
     :param str run_id: Run whose recover-run step and log the steps name.
     :return str: The remediation.
     """
-    return _cleanup_remediation(
-        [error.action], run_id=run_id, outside_sandbox=isinstance(error, ForeignPidNamespaceError)
-    )
+    return _cleanup_remediation([], run_id=run_id, cleanup_error=error)
 
 
 def _timeout_wording(error: BaseException, _run_id: str) -> str:
@@ -713,17 +723,12 @@ def terminal_failure_payload(
             payload["cause"] = _error_failure(error.__cause__, run_id=run_id, stage=stage)
     else:
         # A storage primary adds the ledger that recover-run must read first.
-        steps = (
+        repairs = (
             [OperatorAction.RESTORE_LEDGER]
             if isinstance(error, StudyStorageUnavailableError)
             else []
         )
-        steps.append(
-            cleanup_error.action
-            if isinstance(cleanup_error, ProcessCleanupUncertainError)
-            else ProcessCleanupUncertainError.default_action
-        )
-        payload = cleanup_uncertain_payload(steps, run_id=run_id)
+        payload = cleanup_uncertain_payload(repairs, run_id=run_id, cleanup_error=cleanup_error)
         payload["cause"] = _error_failure(error, run_id=run_id, stage=stage)
     return FailurePayload.model_validate(payload).model_dump(mode="json", exclude_none=True)
 
