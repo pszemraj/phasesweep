@@ -507,15 +507,22 @@ def _tracking_wording(error: PhaseSweepError, _run_id: str) -> str:
     )
 
 
-def _cleanup_first(error: PhaseSweepError) -> str:
-    """Lead a step with settling cleanup, when the error routes to recover-run.
+def _cleanup_abort_wording(phase: str | None, effect: str) -> str:
+    """Word a phase abort for unconfirmed trial cleanup, which the engine routes to recover-run.
 
-    :param PhaseSweepError error: The failure.
-    :return str: A leading clause, or nothing.
+    Such an abort tripped no failure streak, and once recover-run confirms the cleanup only an
+    ``n_trials`` above the target the phase aborted at retires it.
+
+    :param str | None phase: The aborted phase, if the error records it.
+    :param str effect: What the abort did to the phase, completing "The abort of <phase> ...".
+    :return str: The remediation.
     """
-    if error.action is OperatorAction.RUN_RECOVER_RUN:
-        return "settle the unconfirmed trial cleanup with `recover-run` for the run that left it, then "
-    return ""
+    return f"The abort of {_phase_named(phase)} for unconfirmed trial cleanup {effect}. " + (
+        _relaunch(
+            "settle that cleanup with `recover-run` for the run that left it, then raise "
+            f"{_phase_key(phase, 'n_trials')} above the target it aborted at"
+        )
+    )
 
 
 _BOUNDS = "`metric.min`, `metric.max` or a constraint bound"
@@ -533,9 +540,10 @@ def _change_search(exhausted: ExhaustedTarget | None) -> str:
 
 
 def _target_wording(error: PhaseSweepError, run_id: str) -> str:
-    """Name the ``n_trials`` bound, or the streak keys, a refused phase needs.
+    """Name the ``n_trials`` bound, the cleanup recovery, or the streak keys a refused phase needs.
 
-    :param PhaseSweepError error: A refused target or a standing abort.
+    :param PhaseSweepError error: A refused target, or a standing abort; ``RUN_RECOVER_RUN``
+        marks an abort for unconfirmed trial cleanup.
     :param str run_id: Run whose log names a bound the error does not record.
     :return str: The remediation.
     """
@@ -550,6 +558,8 @@ def _target_wording(error: PhaseSweepError, run_id: str) -> str:
             + _relaunch(f"set {_phase_key(error.phase, 'n_trials')} {bound}")
         )
     phase = error.phase if isinstance(error, PhaseAbortRefusedError) else None
+    if error.action is OperatorAction.RUN_RECOVER_RUN:
+        return _cleanup_abort_wording(phase, "stops it before any trial")
     exhausted = error.exhausted_target if isinstance(error, PhaseAbortRefusedError) else None
     step = (
         f"correct {_BOUNDS} to re-judge the trials, or {_change_search(exhausted)}"
@@ -560,7 +570,7 @@ def _target_wording(error: PhaseSweepError, run_id: str) -> str:
         )
     )
     return f"A recorded failure streak stops {_phase_named(phase)} before any trial. " + (
-        _relaunch(f"{_cleanup_first(error)}{step}")
+        _relaunch(step)
     )
 
 
@@ -592,6 +602,8 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
     :return str: The remediation.
     """
     phase = error.phase if isinstance(error, NoFeasibleTrialError) else None
+    if error.action is OperatorAction.RUN_RECOVER_RUN:
+        return _cleanup_abort_wording(phase, "ended it; finished trials are kept")
     exhausted = error.exhausted_target if isinstance(error, NoFeasibleTrialError) else None
     streak = (
         f", or raise {_phase_key(phase, 'max_consecutive_failures')}"
@@ -615,7 +627,7 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
         return (
             f"Every trial of {_phase_named(phase)} fell outside a metric bound or constraint. "
             + _relaunch(
-                f"{_cleanup_first(error)}correct {_BOUNDS}, which re-judges the recorded trials "
+                f"correct {_BOUNDS}, which re-judges the recorded trials "
                 f"without retraining, or {change_search}{streak}"
             )
         )
@@ -627,7 +639,7 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
     return (
         f"A trial of {_phase_named(phase)} failed (trainer exit, unreadable objective or "
         "non-finite metric) and none finished feasible; finished trials are kept. "
-        + _relaunch(f"{_cleanup_first(error)}{step}")
+        + _relaunch(step)
     )
 
 

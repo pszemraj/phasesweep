@@ -243,6 +243,43 @@ def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(
     assert "`phases[p].n_trials` to at least 7" in target["remediation"]
 
 
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (
+            PhaseAbortRefusedError("m", action=OperatorAction.RUN_RECOVER_RUN, phase="p"),
+            "trial_target_refused",
+        ),
+        (
+            PhaseTrialsFailedError(
+                "m", action=OperatorAction.RUN_RECOVER_RUN, phase="p", aborted=True
+            ),
+            "trials_failed",
+        ),
+        (
+            PhaseTrialsInfeasibleError(
+                "m", action=OperatorAction.RUN_RECOVER_RUN, phase="p", aborted=True
+            ),
+            "trials_infeasible",
+        ),
+    ],
+    ids=["standing", "live-failed", "live-infeasible"],
+)
+def test_a_cleanup_abort_asks_for_recovery_then_a_raised_target(
+    error: PhaseSweepError, code: str
+) -> None:
+    """A phase aborted for unconfirmed trial cleanup tripped no streak: only recovery and a raised ``n_trials`` retire it."""
+    failure = terminal_failure_payload(
+        error, run_id="r0", stage="execution", cleanup_confirmed=True
+    )
+    text = failure["remediation"]
+
+    assert failure["code"] == code
+    assert text.index("`recover-run`") < text.index("`phases[p].n_trials`")
+    for streak_step in ("streak", "max_consecutive_failures", "trainer", "metric"):
+        assert streak_step not in text, text
+
+
 _A = OperatorAction
 #: Every error a run can end with, built as its raise sites build it: each distinct action a
 #: raise site passes, with the typed fields its wording reads.
@@ -302,11 +339,7 @@ _RAISED: list[BaseException] = [
     GpuConfigurationError("m"),
     *(
         error_type("m", action=action, phase="p", aborted=aborted)
-        for error_type in (
-            PhaseTrialsFailedError,
-            PhaseTrialsInfeasibleError,
-            ReplayWithoutFeasibleTrialError,
-        )
+        for error_type in (PhaseTrialsFailedError, PhaseTrialsInfeasibleError)
         for action, aborted in (
             (_A.INSPECT_LOGS, False),
             (_A.INSPECT_LOGS, True),
@@ -314,6 +347,8 @@ _RAISED: list[BaseException] = [
             (_A.RUN_RECOVER_RUN, True),
         )
     ),
+    # A replay carries the action of the selection refusal it wraps.
+    ReplayWithoutFeasibleTrialError("m", action=_A.INSPECT_LOGS, phase="p"),
     *(
         PhaseSweepError("m", action=action)
         for action in (
