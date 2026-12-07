@@ -540,12 +540,18 @@ def _execute_objective(run: _PhaseExecution, trial: optuna.Trial) -> float:
     attempt_id = uuid4().hex
     try:
         trials = {frozen.number: frozen for frozen in run.study.get_trials(deepcopy=False)}
-        attempts = producing_attempts((run.study, *run.other_studies))
+        current = trials[trial.number]
+        # Only a rerun can continue a directory that an earlier attempt opened.
+        attempts = (
+            producing_attempts((run.study, *run.other_studies))
+            if current.user_attrs.get(RERUN_OF_ATTR) is not None
+            else {}
+        )
         directory = _trial_dir_for_attempt(
             experiment,
             phase.name,
             trials,
-            trials[trial.number],
+            current,
             attempt_id=attempt_id,
             recovered=frozenset(_cleanup_recovered_trial_numbers(run.study)),
             attempts=attempts,
