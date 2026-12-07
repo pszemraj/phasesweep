@@ -483,14 +483,16 @@ def test_trial_stopped_after_its_final_checkpoint_reruns_without_training_and_re
             *sweep.options,
             waiting_for="the trial saved its final checkpoint",
         )
+        (trial_dir,) = sweep.trial_dirs()
+        assert not (trial_dir / "result.json").exists(), "trial already reported its objective"
         runs.complete(sweep.config, *sweep.options)
     finally:
         runs.kill_survivors()
 
-    (trial_dir,) = sweep.trial_dirs()
     rows = trace(trial_dir)
     assert [row["update"] for row in rows] == list(range(1, sweep.max_steps + 1))
     assert len({row["attempt"] for row in rows}) == 1, "the rerun trained instead of restoring"
-    (rerun,) = sweep.objectives().values()
+    objectives = sweep.objectives()
+    assert list(objectives) == [1]
     if window.reproducible:
-        assert rerun == pytest.approx(clean.objectives()[0], rel=1e-4)
+        assert objectives[1] == pytest.approx(clean.objectives()[0], rel=1e-4)
