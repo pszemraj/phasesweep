@@ -57,7 +57,7 @@ Changing `tracking_uri`, `experiment_id`, `experiment_name`, or `run_mode` requi
 
 Give the `mlflow` block precedence by leaving `MLFLOW_TRACKING_URI`, `MLFLOW_EXPERIMENT_ID`, and `MLFLOW_EXPERIMENT_NAME` out of `env`. If present, they must match the block, including its choice of experiment selector. HTTP(S) comparison ignores scheme and host case and trailing slashes. Leave `MLFLOW_RUN_ID` to PhaseSweep.
 
-The controller forwards `MLFLOW_DISABLE_TELEMETRY=true` and `DO_NOT_TRACK=true` to its workers. Under `inherit_env: none`, opt the trainer out separately with `env` or `execution.passthrough_env`. Choose before the first run because the configured names affect study identity. See [tracked environment values](config.md#trainer-contract).
+The controller copies `MLFLOW_DISABLE_TELEMETRY` and `DO_NOT_TRACK` to its workers when `phasesweep` runs with them set. Under `inherit_env: none`, opt the trainer out separately with `env` or `execution.passthrough_env`. Choose before the first run because the configured names affect study identity. See [tracked environment values](config.md#trainer-contract).
 
 Controller workers run outside GPU leases. `timeout_seconds` bounds SDK operations including retries. An unconfirmed creation and its immediate lookup share that budget. Phase and run deadlines also cap target resolution, run creation, evidence capture, and the prior-generation delivery pass before the first trial. The phase clock starts before that pass and before re-reading kept evidence. Closeout uploads can follow the deadline. See [phase budgets and cleanup](runtime.md#timeouts-cleanup-and-continuation).
 
