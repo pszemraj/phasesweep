@@ -38,7 +38,7 @@ metric:
 phases:
   - name: learning_rate
     n_trials: 2
-    # One device per trial, named explicitly so the config also validates on a host without it.
+    # One device per trial, named explicitly. The config validates on macOS, or on a host whose nvidia-smi lists device 0.
     gpu_ids: [0]
     timeout_seconds_per_trial: 300
     sampler: {type: random, seed: 0}
