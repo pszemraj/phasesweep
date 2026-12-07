@@ -418,8 +418,7 @@ def drawn_cells(phase: Phase, *, retried: int) -> int | None:
 def retry_target_ceiling(phase: Phase, *, finished: int, measured: int, retried: int) -> int | None:
     """Return the most finished trials a fixed configuration (one retry until COMPLETE), grid or seeded random repeats phase (one per unmeasured draw) can use.
 
-    Seeded random repeats also stop below the next whole group of their configured target, since
-    a target that reaches it draws that group instead of retrying.
+    A lowered target that buys fewer draws than the study has measured leaves zero unmeasured draws. Seeded random repeats also stop below the next whole group, since a target that reaches it draws that group instead of retrying.
 
     :param Phase phase: Phase whose ceiling is computed.
     :param int finished: Finished attempts its study holds, interrupted ones left out.
@@ -432,9 +431,10 @@ def retry_target_ceiling(phase: Phase, *, finished: int, measured: int, retried:
     cells = drawn_cells(phase, retried=retried)
     if cells is None:
         return None
+    unmeasured = max(0, cells - measured)
     if phase.repeats is not None and draws_whole_groups(phase) and phase.search_space:
-        return min(finished + cells - measured, retried + cells + len(phase.repeats.values) - 1)
-    return finished + cells - measured
+        return min(finished + unmeasured, retried + cells + len(phase.repeats.values) - 1)
+    return finished + unmeasured
 
 
 def grid_cardinality(phase: Phase) -> int:

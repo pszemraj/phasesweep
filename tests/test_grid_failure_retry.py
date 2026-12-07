@@ -211,14 +211,23 @@ def test_grid_seed_audit_retries_only_its_failed_repeat(tmp_path: Path) -> None:
     assert len(calls.read_text().splitlines()) == 3
 
 
-def _seeded_random(tmp_path: Path, trainer: Path, target: int) -> Experiment:
-    """Build a persistent seeded random phase with three repeat values."""
+def _seeded_random(
+    tmp_path: Path, trainer: Path, target: int, *, repeat_count: int = 3
+) -> Experiment:
+    """Build a persistent seeded random phase.
+
+    :param Path tmp_path: Directory for the study and artifacts.
+    :param Path trainer: Trainer the phase launches.
+    :param int target: Configured number of trials.
+    :param int repeat_count: Number of members in each repeat group.
+    :return Experiment: Experiment with one seeded random phase.
+    """
     phase = Phase(
         name="p",
         n_trials=target,
         sampler=Sampler(type="random", seed=0),
         search_space={"x": IntParam(type="int", low=1, high=9)},
-        repeats=Repeats(key="seed", values=[1, 2, 3]),
+        repeats=Repeats(key="seed", values=list(range(1, repeat_count + 1))),
     )
     return make_experiment(persistent=tmp_path, trainer=trainer, phases=[phase])
 
@@ -273,17 +282,36 @@ def test_a_member_retry_holds_its_slot_from_the_moment_it_exists(retry: str) -> 
     assert _trial_target(phase, study.get_trials()) == (4 if retry == "FAIL" else 3)
 
 
-def test_a_target_below_the_retries_spent_draws_no_group() -> None:
-    """A seeded random target lowered below the retries its study spent draws no group, never a negative count, so its ceiling stays above that target."""
+@pytest.mark.parametrize(
+    ("repeat_count", "target", "finished", "measured", "retried", "cells", "ceiling"),
+    [
+        pytest.param(4, 4, 9, 4, 5, 0, 8, id="below-spent-retries"),
+        pytest.param(2, 2, 5, 4, 1, 0, 2, id="buys-no-group"),
+        pytest.param(3, 6, 7, 6, 1, 3, 6, id="buys-one-group"),
+    ],
+)
+def test_lowered_target_counts_only_unmeasured_draws(
+    repeat_count: int,
+    target: int,
+    finished: int,
+    measured: int,
+    retried: int,
+    cells: int,
+    ceiling: int,
+) -> None:
+    """When a lowered target buys fewer draws than the study has measured, no draws remain to retry."""
     phase = Phase(
         name="p",
-        n_trials=4,
+        n_trials=target,
         sampler=Sampler(type="random", seed=0),
         search_space={"x": IntParam(type="int", low=1, high=9)},
-        repeats=Repeats(key="seed", values=[1, 2, 3, 4]),
+        repeats=Repeats(key="seed", values=list(range(1, repeat_count + 1))),
     )
-    assert drawn_cells(phase, retried=5) == 0
-    assert retry_target_ceiling(phase, finished=9, measured=4, retried=5) == 5
+    assert drawn_cells(phase, retried=retried) == cells
+    assert (
+        retry_target_ceiling(phase, finished=finished, measured=measured, retried=retried)
+        == ceiling
+    )
 
 
 @pytest.mark.integration
@@ -318,6 +346,31 @@ def test_status_under_a_lowered_target_counts_the_trials_it_holds(
     shown = capsys.readouterr().out
     assert "Phase 'p' has already accepted a target of 5 finished trials" in shown
     assert "\np: 5 of 2 trials, objective" in shown
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("repeat_count", "lowered"), [(2, 2), (3, 6)])
+def test_status_under_a_lowered_target_with_two_measured_groups(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    repeat_count: int,
+    lowered: int,
+) -> None:
+    """Status shows the configured target when two measured groups and one retry exceed it."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=1)
+    finished = 2 * repeat_count + 1
+    with pytest.raises(NoFeasibleTrialError):
+        run_experiment(_seeded_random(tmp_path, trainer, repeat_count, repeat_count=repeat_count))
+    experiment = _seeded_random(tmp_path, trainer, finished, repeat_count=repeat_count)
+    assert run_experiment(experiment)["p"].metric == 1.0
+    assert len(calls.read_text().splitlines()) == finished
+    config = write_experiment_config(tmp_path / "experiment.yaml", experiment)
+
+    capsys.readouterr()
+    argv = ["status", str(config), "--trials", "--set", f"phases[p].n_trials={lowered}"]
+    invoke_cli_boundary(argv, monkeypatch)
+    assert f"\np: {finished} of {lowered} trials, objective" in capsys.readouterr().out
 
 
 @pytest.mark.integration
