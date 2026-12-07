@@ -740,6 +740,19 @@ def test_a_dry_run_counts_the_member_retry_a_failing_re_read_would_owe(
     lines = plan_lines(caplog)
     assert "p  launch count unresolved" in lines
     assert "p  warning: may need to launch up to 1 trial depending on the re-read results" in lines
+
+    caplog.clear()
+    top_up = changed.model_copy(update={"phases": [phase.model_copy(update={"n_trials": 5})]})
+    run_experiment(top_up, dry_run=True)
+    lines = plan_lines(caplog)
+    assert "p  would launch at least 2 trials to fill the target" in lines
+    assert (
+        "p  warning: may need to launch up to 3 trials depending on the re-read results "
+        "and any repeat member failures"
+    ) in lines
+    assert not any("additional rerun" in line for line in lines)
+    assert _launches(launches) == 2
+
     with pytest.raises(NoFeasibleTrialError):
         run_experiment(changed)
     assert _launches(launches) == 3

@@ -18,6 +18,7 @@ from phasesweep.config.composition import (
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import (
     _placeholder_values_for,
+    conditional_member_retries,
     draws_whole_groups,
     retry_target_ceiling,
     trial_target_refusal,
@@ -108,6 +109,8 @@ class PhasePreview:
     reruns: int
     #: Whether the phase would replay an existing result.
     replays: bool = False
+    #: Additional budget for retries if a planned repeat member fails.
+    conditional_reruns: int = 0
 
 
 def _check_gpus(experiment: Experiment, phase: Phase, out: PhaseOutlook) -> None:
@@ -168,6 +171,15 @@ def place_held_warnings(
             warnings.append(text)
 
 
+def _conditional_rerun_clause(reruns: int) -> str:
+    """Describe the additional launch allocation for repeat member failures.
+
+    :param int reruns: Maximum extra reruns the forecast includes.
+    :return str: The clause used in the phase and total lines.
+    """
+    return f"up to {plural(reruns, 'additional rerun')} if repeat members fail"
+
+
 def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
     """Total the launch counts of the previewed phases.
 
@@ -176,6 +188,7 @@ def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
     """
     trials = sum(preview.launches for preview in previews if preview.launches is not None)
     reruns = sum(preview.reruns for preview in previews)
+    conditional = sum(preview.conditional_reruns for preview in previews)
     launching = sum(1 for preview in previews if preview.launches)
     replaying = sum(1 for preview in previews if preview.replays)
     unknown = sum(1 for preview in previews if preview.launches is None)
@@ -189,6 +202,8 @@ def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
         line += f" ({replaying} other {'phase replays' if replaying == 1 else 'phases replay'})"
     if unknown:
         line += f". Launch counts are unresolved for {plural(unknown, 'phase')}"
+    if conditional:
+        line += f". The budget allows {_conditional_rerun_clause(conditional)}"
     return line
 
 
@@ -411,7 +426,8 @@ def _preview_phase(
     trials = () if study is None else study.get_trials(deepcopy=False)
     finished = len(_finished_trials(trials))
     reruns = 0
-    remaining = max(0, _trial_target(phase, trials) - finished)
+    target = _trial_target(phase, trials)
+    remaining = max(0, target - finished)
     resume: _PhaseResume | None = None
     phase_fingerprint = _phase_fingerprint(experiment, phase, inherited_winners)
     if study is not None and trials:
@@ -469,8 +485,7 @@ def _preview_phase(
         )
     if remaining == 0:
         out.verdict = (
-            f"target met ({finished} of {phase.n_trials} trials recorded): "
-            "would replay its existing result"
+            f"target met ({finished} of {target} trials recorded): would replay its existing result"
         )
         if study is None or resume is None or running:
             winner = _placeholder_winner(phase, inherited_winners)
@@ -482,7 +497,16 @@ def _preview_phase(
     if recorded is None or phase.inherits:
         _launch_preflight(experiment, phase.name, study)
     _check_gpus(experiment, phase, out)
-    return _preview_launches(experiment, phase, inherited_winners, remaining, reruns, finished, out)
+    return _preview_launches(
+        experiment,
+        phase,
+        inherited_winners,
+        remaining,
+        reruns,
+        finished,
+        out,
+        conditional_reruns=conditional_member_retries(phase, target, remaining),
+    )
 
 
 def _refusal_over_both_verdicts(
@@ -560,6 +584,11 @@ def _preview_adoption(
     study = plan.complete
     low = min(plan.launches)
     high_or_unknown: int | None = max(plan.launches)
+    upper = max(
+        launches + retries
+        for launches, retries in zip(plan.launches, plan.conditional_reruns, strict=True)
+    )
+    conditional = any(plan.conditional_reruns)
     placeholder = plan.adoption.rereads > 0
     if not plan.partial:
         verdicts: list[_PhaseResume | Winner | PhaseSweepError] = []
@@ -604,6 +633,8 @@ def _preview_adoption(
         elif refusals:
             kept = 1 if isinstance(verdicts[0], PhaseSweepError) else 0
             study = (plan.complete, plan.failed)[kept]
+            upper = plan.launches[kept] + plan.conditional_reruns[kept]
+            conditional = plan.conditional_reruns[kept] > 0
             if kept:
                 low, high_or_unknown = 0, plan.launches[1]
             elif not isinstance(refusals[0], ReplayWithoutFeasibleTrialError):
@@ -625,7 +656,8 @@ def _preview_adoption(
                 log.warning(
                     PhaseWarning(phase.name, f"is refused if every re-read {outcome}: {judged}")
                 )
-    finished = len(_finished_trials(study.get_trials(deepcopy=False)))
+    trials = study.get_trials(deepcopy=False)
+    finished = len(_finished_trials(trials))
     if plan.adoption.carried:
         try:
             _validate_selection_evidence(experiment, {phase.name: plan.failed})
@@ -639,7 +671,7 @@ def _preview_adoption(
         reached = (
             f"accepted a partial result at {finished} of {phase.n_trials} trials"
             if plan.partial
-            else f"target met ({finished} of {phase.n_trials} trials recorded)"
+            else f"target met ({finished} of {_trial_target(phase, trials)} trials recorded)"
         )
         evidence = "re-read" if placeholder else "recorded"
         out.verdict = f"{reached}: would select from the {evidence} evidence"
@@ -652,18 +684,29 @@ def _preview_adoption(
     if low == high_or_unknown:
         out.study = study_name
         reruns = min(low, _pending_rerun_count(study, phase))
-        return _preview_launches(experiment, phase, inherited_winners, low, reruns, finished, out)
+        return _preview_launches(
+            experiment,
+            phase,
+            inherited_winners,
+            low,
+            reruns,
+            finished,
+            out,
+            conditional_reruns=max(0, upper - low),
+        )
     out.verdict = (
         f"would launch at least {plural(low, 'trial')} to fill the target"
         if low > 0
         else "launch count unresolved"
     )
     if high_or_unknown is not None:
+        depends_on = "the re-read results"
+        if conditional:
+            depends_on += " and any repeat member failures"
         log.warning(
             PhaseWarning(
                 phase.name,
-                f"may need to launch up to {plural(high_or_unknown, 'trial')} depending on the "
-                "re-read results",
+                f"may need to launch up to {plural(upper, 'trial')} depending on {depends_on}",
             )
         )
     winner = _preview_trial_command(experiment, phase, inherited_winners, out)
@@ -753,6 +796,8 @@ def _preview_launches(
     reruns: int,
     finished: int,
     out: PhaseOutlook,
+    *,
+    conditional_reruns: int = 0,
 ) -> PhasePreview:
     """Record the phase's launch count and an example command.
 
@@ -763,13 +808,18 @@ def _preview_launches(
     :param int reruns: Required launches that resume or retry an earlier trial.
     :param int finished: Trials that already count toward the target.
     :param PhaseOutlook out: Receives the verdict and the example command.
+    :param int conditional_reruns: Additional budget for repeat member failures, defaults to zero.
     :return PhasePreview: Projected winner and the reported counts.
     """
     of_them = f", {rerun_clause(reruns)}" if reruns else ""
     done = f" ({finished} already finished)" if finished else ""
     out.verdict = f"would launch {plural(launches, 'trial')}{of_them}{done}"
+    if conditional_reruns:
+        out.notes.append(f"budget allows {_conditional_rerun_clause(conditional_reruns)}")
     winner = _preview_trial_command(experiment, phase, inherited_winners, out)
-    return PhasePreview(winner=winner, launches=launches, reruns=reruns)
+    return PhasePreview(
+        winner=winner, launches=launches, reruns=reruns, conditional_reruns=conditional_reruns
+    )
 
 
 def _inherited_placeholder_keys(

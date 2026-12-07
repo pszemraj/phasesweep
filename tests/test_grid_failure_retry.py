@@ -44,7 +44,7 @@ from tests.conftest import (
     write_trainer,
 )
 from tests.experiments import write_experiment
-from tests.plan_helpers import plan_lines
+from tests.plan_helpers import plan_lines, plan_total
 
 
 def _grid(
@@ -310,18 +310,58 @@ def test_an_interrupted_member_retry_keeps_its_slot_when_the_target_rises(
 
 
 @pytest.mark.integration
-def test_seeded_random_target_above_whole_groups_completes_without_failures(
-    tmp_path: Path,
+@pytest.mark.parametrize("failures", [0, 1], ids=["unused-retry", "used-retry"])
+def test_seeded_random_preview_distinguishes_extra_member_retries(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, failures: int
 ) -> None:
-    """A seeded random target's remainder past whole groups lapses when no member failed: the phase publishes at the group."""
-    trainer, calls = write_flaky_trainer(tmp_path, failures=0)
+    """The preview reports the possible retry before launch and the effective target on replay."""
+    trainer, calls = write_flaky_trainer(tmp_path, failures=failures)
     experiment = _seeded_random(tmp_path, trainer, 4)
-    winner = run_experiment(experiment)["p"]
+    caplog.set_level(logging.INFO)
+    run_experiment(experiment, dry_run=True)
+    assert "p  would launch 3 trials" in plan_lines(caplog)
+    retry = "up to 1 additional rerun if repeat members fail"
+    assert f"p  budget allows {retry}" in plan_lines(caplog)
+    assert plan_total(caplog) == f"would launch 3 trials across 1 phase. The budget allows {retry}"
+    assert not calls.exists()
 
-    assert len(phase_trials(experiment)) == 3
-    assert len(calls.read_text().splitlines()) == 3
+    caplog.clear()
+    winner = run_experiment(experiment)["p"]
+    caplog.clear()
+    run_experiment(experiment, dry_run=True)
+
+    effective = 3 + failures
+    assert (
+        f"p  target met ({effective} of {effective} trials recorded): would replay its existing result"
+    ) in plan_lines(caplog)
+    assert plan_total(caplog) == "would launch 0 trials across 0 phases (1 other phase replays)"
+    assert len(phase_trials(experiment)) == effective
+    assert len(calls.read_text().splitlines()) == effective
     assert winner.repeats is not None
     assert len(list(_experiment_dir(experiment).rglob(GENERATION_SUMMARY_FILENAME))) == 1
+
+
+def test_fixed_seeded_random_preview_bounds_retries_by_the_failure_limit(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A large budget for one repeat group cannot spend retries past its failure limit."""
+    phase = Phase(
+        name="p",
+        n_trials=20,
+        gpu_policy="none",
+        max_consecutive_failures=2,
+        sampler=Sampler(type="random", seed=0),
+        repeats=Repeats(key="seed", values=[1, 2]),
+    )
+    experiment = make_experiment(persistent=tmp_path, phases=[phase])
+    caplog.set_level(logging.INFO)
+
+    run_experiment(experiment, dry_run=True)
+
+    assert "p  would launch 2 trials" in plan_lines(caplog)
+    retry = "up to 2 additional reruns if repeat members fail"
+    assert f"p  budget allows {retry}" in plan_lines(caplog)
+    assert plan_total(caplog) == f"would launch 2 trials across 1 phase. The budget allows {retry}"
 
 
 @pytest.mark.integration

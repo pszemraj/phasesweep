@@ -20,7 +20,7 @@ from typing import NamedTuple
 import optuna
 
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import phase_draws, sampler_search_space
+from phasesweep.config.search import conditional_member_retries, phase_draws, sampler_search_space
 from phasesweep.engine.attempts import (
     _pending_evidence_refusal,
     _record_stale_trial_outcome,
@@ -1445,6 +1445,8 @@ class AdoptionPlan:
     failed: optuna.Study
     #: Launches to reach the target when every re-read measures, and when every one fails.
     launches: tuple[int, int]
+    #: Extra retry slots if the projected launches fail, by re-read outcome.
+    conditional_reruns: tuple[int, int]
     #: Whether a compatible study's accepted partial boundary carries over.
     partial: bool
 
@@ -1548,7 +1550,7 @@ def plan_adoption(
                     adoption.count(step)
             left = mirror_study(experiment, phase, mirror, study_name=study_name, upto=asked)
             partial = carry_partial_decision(left, replay)
-            projections.append((left, adoption, 0, partial))
+            projections.append((left, adoption, 0, 0, partial))
             continue
         first: optuna.Study | None = None
         last: Adopt | None = None
@@ -1601,17 +1603,27 @@ def plan_adoption(
                 else mirror_study(experiment, phase, mirror, study_name=study_name)
             )
             stopped = abort is not None and launch_follows
+        conditional = 0
         if not stopped:
             # The walked target less the rows finished before the walk or adopted in it counts
             # the launches the walk projected as finished rows and every slot left after them.
-            launches = max(0, _trial_target(phase, mirror.get_trials(deepcopy=False)) + unfilled)
-        projections.append((first, adoption, launches, False))
-    (complete, adoption, low, partial), (failed, _, high, _) = projections
+            target = _trial_target(phase, mirror.get_trials(deepcopy=False))
+            launches = max(0, target + unfilled)
+            if launches:
+                before_launch = len(_finished_trials(first.get_trials(deepcopy=False)))
+                conditional = conditional_member_retries(
+                    phase, target, max(0, target - before_launch)
+                )
+        projections.append((first, adoption, launches, conditional, False))
+    (complete, adoption, low, low_retries, partial), (failed, _, high, high_retries, _) = (
+        projections
+    )
     return AdoptionPlan(
         adoption=adoption,
         complete=complete,
         failed=failed,
         launches=(low, high),
+        conditional_reruns=(low_retries, high_retries),
         partial=partial,
     )
 

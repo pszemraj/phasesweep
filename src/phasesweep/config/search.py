@@ -371,6 +371,23 @@ def draws_whole_groups(phase: Phase) -> bool:
     return phase.sampler.type == "random" and phase.repeats is not None
 
 
+def conditional_member_retries(phase: Phase, target: int, remaining: int) -> int:
+    """Bound extra retries by the unspent budget and the failure streak limit.
+
+    :param Phase phase: Phase with more trials to launch under its effective target.
+    :param int target: The effective target if those launches measure.
+    :param int remaining: Planned slots from the next launch onward, including later adoption.
+    :return int: Extra retry slots a later member failure could use.
+    """
+    if not draws_whole_groups(phase) or phase.max_consecutive_failures == 1:
+        return 0
+    budget = max(0, phase.n_trials - target)
+    if phase.n_jobs == 1:
+        # Each planned measurement can end a streak. The last can instead end in an abort.
+        return min(budget, remaining * (phase.max_consecutive_failures - 1))
+    return budget
+
+
 def drawn_cells(phase: Phase, *, retried: int) -> int | None:
     """Return the draws a phase's target makes before the rest of it only retries failed draws.
 
