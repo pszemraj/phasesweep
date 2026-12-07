@@ -49,7 +49,7 @@ from phasesweep.engine.paths import (
     _experiment_dir,
     _run_log_path,
 )
-from phasesweep.engine.preview import validate_trial_targets
+from phasesweep.engine.preview import check_gpus, place_held_warnings, validate_trial_targets
 from phasesweep.engine.provenance import CodeRevision
 from phasesweep.engine.publication import (
     raise_for_unusable_publication,
@@ -95,7 +95,7 @@ from phasesweep.next_steps import (
     sync_stopped_text,
     unsaved_tracking_comment,
 )
-from phasesweep.plan_report import PlanReport
+from phasesweep.plan_report import PhaseOutlook, PlanReport
 from phasesweep.reporting import progress_values, report_objective
 from phasesweep.run_report import (
     INTERRUPTED_LABEL,
@@ -104,9 +104,8 @@ from phasesweep.run_report import (
     log_path_lines,
     phase_column,
 )
-from phasesweep.runtime.console import ConsoleHandler
+from phasesweep.runtime.console import ConsoleHandler, held_warnings
 from phasesweep.runtime.files import atomic_create_text, entry_exists, private_atomic_write_text
-from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.json import (
     JsonObject,
     json_object,
@@ -737,15 +736,23 @@ def validate(config_path: Path, settings: tuple[str, ...]) -> None:
         recorded retry ceiling.
     :raises StudyStorageUnavailableError: The ledger cannot be read to check a raised target.
     """
-    config = _command_config(config_path, settings=settings)
-    _require_launch_target(config)
-    validate_trial_targets(config)
-    for phase in config.phases:
-        GpuPool.for_phase(
-            phase, cuda_visible_devices=config.env.get("CUDA_VISIBLE_DEVICES"), preview=True
-        )
+    with _console_logging(verbose=False, dry_run=True) as console:
+        config = _command_config(config_path, settings=settings)
+        console.phase_width = phase_column(config)
+        checked = [PhaseOutlook(phase.name) for phase in config.phases]
+        # The report is the one place a warning of these checks appears; a refusal prints the
+        # ones held before it.
+        with held_warnings() as hold:
+            _require_launch_target(config)
+            validate_trial_targets(config)
+            for phase, found in zip(config.phases, checked, strict=True):
+                check_gpus(config, phase, found)
+        unplaced: list[str] = []
+        place_held_warnings(hold, checked, unplaced)
     width, color = terminal_width(sys.stdout), use_color(sys.stdout)
-    lines = PlanReport(config, "validate").render(width, color=color)
+    lines = PlanReport(config, "validate", checked=checked, checked_warnings=unplaced).render(
+        width, color=color
+    )
     # Validation never compares the config with a study's recorded identity or the environment
     # of its recorded trials, and it leaves a trial program found through PATH to the launch's
     # PATH, so an edit that a recorded study refuses and a program that is not installed both

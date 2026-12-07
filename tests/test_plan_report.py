@@ -14,6 +14,7 @@ from phasesweep.plan_report import PlanReport
 from tests.conftest import (
     bounded_metric,
     invoke_cli,
+    invoke_cli_boundary,
     make_experiment,
     study_name,
     write_constant_trainer,
@@ -44,6 +45,70 @@ def test_plan_keeps_extractor_patterns_verbatim(tmp_path: Path, width: int) -> N
         result = invoke_cli(args, env={"COLUMNS": str(width)})
         assert f'pattern "{metric_pattern}"' in result.output
         assert f'pattern "{observation_pattern}"' in result.output
+
+
+def test_validate_and_the_dry_run_show_the_gpu_pool_s_messages_under_each_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A phase's GPU warning and note print in the report on stdout, and nothing prints raw on stderr."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,-1")
+    monkeypatch.setenv("COLUMNS", "200")
+    config = write_experiment(
+        tmp_path / "experiment.yaml",
+        workdir=str(tmp_path / "runs"),
+        phases=[phase_payload(name="a"), phase_payload(name="b")],
+    )
+    warning = (
+        "warning: Ambient CUDA_VISIBLE_DEVICES='0,-1' mixes the '-1' disable sentinel with "
+        "device tokens; trials get CUDA_VISIBLE_DEVICES=''."
+    )
+    note = (
+        "CUDA_VISIBLE_DEVICES exposes no devices; phase will pin CUDA_VISIBLE_DEVICES='' in "
+        "trial environments without GPU host locks."
+    )
+
+    assert invoke_cli_boundary(["validate", str(config)], monkeypatch) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    lines = [line.strip() for line in captured.out.splitlines()]
+    rows = [i for i, line in enumerate(lines) if line.startswith(("a ", "b "))]
+    assert len(rows) == 2
+    for row, end in zip(rows, [*rows[1:], len(lines)], strict=True):
+        assert lines[row + 1 : end].count(note) == 1
+        assert lines[row + 1 : end].count(warning) == 1
+
+    assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 0
+    dry = capsys.readouterr().err
+    assert dry.count(note) == 2
+    assert dry.count(warning) == 2
+
+
+def test_a_validate_refusal_prints_the_warnings_held_before_it_in_the_phase_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No report comes, so the warning of the phase checked first prints ahead of the refusal."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setattr(
+        "phasesweep.runtime.gpu._detect_gpu_inventory", lambda: ([0], {"0": "GPU-a"})
+    )
+    config = write_experiment(
+        tmp_path / "experiment.yaml",
+        workdir=str(tmp_path / "runs"),
+        phases=[
+            phase_payload(name="a", n_jobs=2, gpu_ids=[0]),
+            phase_payload(name="long_name", gpu_ids=[7]),
+        ],
+    )
+
+    assert invoke_cli_boundary(["validate", str(config)], monkeypatch) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith(
+        "a          warning: n_jobs=2 but only 1 GPU device(s) configured (['0']). "
+        "Excess trials will queue for a GPU.\n"
+    )
 
 
 def _section(lines: list[str], heading: str) -> list[str]:

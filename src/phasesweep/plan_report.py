@@ -158,15 +158,20 @@ def _warning_lines(
     return lines
 
 
-def _phase_lines(experiment: Experiment, width: int, *, color: bool) -> list[str]:
+def _phase_lines(
+    experiment: Experiment, width: int, *, color: bool, found: Sequence[PhaseOutlook] = ()
+) -> list[str]:
     """Draw the phases: one table, and under a phase only what the table does not say.
 
     :param Experiment experiment: The experiment.
     :param int width: Columns available to each line.
     :param bool color: Whether to style the header.
+    :param Sequence[PhaseOutlook] found: What the checks of ``validate`` found per phase, whose notes
+        and warnings hang under the phase's row, defaults to none.
     :return list[str]: The lines, headed by the section's label.
     """
     phases = experiment.phases
+    found_by_phase = {item.name: item for item in found}
     cells = [
         [
             phase.name,
@@ -216,6 +221,9 @@ def _phase_lines(experiment: Experiment, width: int, *, color: bool) -> list[str
         lines.extend(
             _indented([*([] if shared else [capability]), *phase_notes(phase)], width, under)
         )
+        if (item := found_by_phase.get(phase.name)) is not None:
+            lines.extend(_indented(item.notes, width, under))
+            lines.extend(_warning_lines(item.warnings, width, indent=under, color=color))
         # The config's own line breaks are the editor's; each paragraph reflows to the terminal.
         paragraphs = [" ".join(text.split()) for text in re.split(r"\n\s*\n", phase.comment or "")]
         if comment := "\n\n".join(filter(None, paragraphs)):
@@ -274,6 +282,10 @@ class PlanReport(ReportBlock):
     #: ``validate`` or ``run --dry-run``.
     command: str
     outlook: DryRunOutlook | None = None
+    #: What ``validate``'s checks found for each phase; a dry run's outlook holds these instead.
+    checked: Sequence[PhaseOutlook] = ()
+    #: What ``validate``'s checks found that names no phase.
+    checked_warnings: Sequence[str] = ()
 
     def render(self, width: int, *, color: bool) -> list[str]:
         """Draw the plan.
@@ -289,7 +301,11 @@ class PlanReport(ReportBlock):
             Fact("tracker", trackers_text(experiment)),
             *([Fact("", _MLFLOW_UNCHECKED)] if experiment.mlflow is not None else []),
         ]
-        warnings = plan_warnings(experiment) if self.outlook is None else self.outlook.warnings
+        warnings = (
+            [*plan_warnings(experiment), *self.checked_warnings]
+            if self.outlook is None
+            else self.outlook.warnings
+        )
         if self.outlook is None:
             opening = wrap("OK: the config is valid and nothing was launched.", width)
             opening[0] = paint_word(opening[0], "OK:", "winner", color=color)
@@ -297,7 +313,7 @@ class PlanReport(ReportBlock):
             opening = wrap("Dry run: no trial launches and no summary is written.", width)
         sections = [
             _fact_lines(facts, width, color=color),
-            _phase_lines(experiment, width, color=color),
+            _phase_lines(experiment, width, color=color, found=self.checked),
             _warning_lines(warnings, width, indent=INDENT, color=color),
             [] if self.outlook is None else _outlook_lines(self.outlook, width, color=color),
         ]

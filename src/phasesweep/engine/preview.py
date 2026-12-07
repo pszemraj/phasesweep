@@ -113,11 +113,12 @@ class PhasePreview:
     conditional_reruns: int = 0
 
 
-def _check_gpus(experiment: Experiment, phase: Phase, out: PhaseOutlook) -> None:
+def check_gpus(experiment: Experiment, phase: Phase, out: PhaseOutlook) -> None:
     """Resolve the phase's GPU pool as a launch would, and keep what it reports for the plan.
 
     A phase without isolation reports only that, which the plan's table already says. The GPU
     module's warnings name their phase, so the hold lands them under it with every other.
+    ``validate`` runs the same check, so both commands report a phase's GPU pool alike.
 
     :param Experiment experiment: Parsed experiment config.
     :param Phase phase: The phase that would launch trials.
@@ -496,7 +497,7 @@ def _preview_phase(
         return _replayed_phase_preview(phase, inherited_winners, winner)
     if recorded is None or phase.inherits:
         _launch_preflight(experiment, phase.name, study)
-    _check_gpus(experiment, phase, out)
+    check_gpus(experiment, phase, out)
     return _preview_launches(
         experiment,
         phase,
@@ -680,7 +681,7 @@ def _preview_adoption(
     if low > 0:
         if phase.inherits or source is None:
             _launch_preflight(experiment, phase.name, study)
-        _check_gpus(experiment, phase, out)
+        check_gpus(experiment, phase, out)
     if low == high_or_unknown:
         out.study = study_name
         reruns = min(low, _pending_rerun_count(study, phase))
