@@ -107,7 +107,13 @@ class Sweep:
             )
         return cls(
             config=config,
-            options=("--set", f"workdir={workdir}", *options),
+            options=(
+                *("--set", f"workdir={workdir}"),
+                # torchtitan compiles FlexAttention, and Inductor and Triton cache the kernels
+                # under TMPDIR by default; the sweep's own directory keeps the run off shared state.
+                *("--set", f"env.TORCHINDUCTOR_CACHE_DIR={root / 'inductor'}"),
+                *options,
+            ),
             artifact_root=workdir / raw["experiment"],
             phase=phase["name"],
             n_trials=phase["n_trials"],
