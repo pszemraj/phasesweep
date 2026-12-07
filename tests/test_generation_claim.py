@@ -5,6 +5,7 @@ A run publishes unless the publication holds its winners under the current confi
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,7 +14,7 @@ import yaml
 
 import phasesweep.engine.generation as generation_ops
 from phasesweep import load_experiment, run_experiment
-from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload
 from phasesweep.config.search import IntParam, Sampler
 from phasesweep.engine.errors import (
     StudyFingerprintMismatchError,
@@ -24,6 +25,8 @@ from phasesweep.engine.paths import (
     _generation_dir,
     _generation_path,
     _generation_record_path,
+    _generation_summary_path,
+    _generation_winner_path,
     _generations_dir,
     _last_successful_generation_path,
 )
@@ -158,6 +161,74 @@ def test_an_edit_that_keeps_the_winners_publishes_them_under_the_current_config(
 
         run_experiment(config, terminal_callback=reports.append)
         assert reports[-1].replayed_generation_id == republished.generation_id
+
+
+def _renamed_metric(experiment: Experiment) -> Experiment:
+    """Return ``experiment`` with its metric labelled ``eval_loss``, read by the same regex.
+
+    :param Experiment experiment: Experiment from :func:`_two_phases`.
+    :return Experiment: The same experiment under ``metric.name: eval_loss``.
+    """
+    return experiment.model_copy(
+        update={"metric": experiment.metric.model_copy(update={"name": "eval_loss"})}
+    )
+
+
+def _recommented(experiment: Experiment) -> Experiment:
+    """Return ``experiment`` with a new comment on its first phase.
+
+    :param Experiment experiment: Experiment from :func:`_two_phases`.
+    :return Experiment: The same experiment with phase ``a`` commented.
+    """
+    first, *rest = experiment.phases
+    return experiment.model_copy(
+        update={"phases": [first.model_copy(update={"comment": "coarse x"}), *rest]}
+    )
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(_renamed_metric, id="metric-name"),
+        pytest.param(_recommented, id="phase-comment"),
+    ],
+)
+def test_a_relabelled_config_republishes_the_winners_under_its_labels(
+    tmp_path: Path, edit: Callable[[Experiment], Experiment]
+) -> None:
+    """A label the fingerprint leaves out still reaches the published record on disk.
+
+    The edit keeps every study and winner, so the run launches nothing, yet the summary and
+    each ``winner.yaml`` it publishes carry the edited metric name and phase comments.
+    """
+    experiment = _two_phases(tmp_path)
+    reports: list[TerminalReport] = []
+    winners = run_experiment(experiment, terminal_callback=reports.append)
+    first = reports[0].generation_id
+    config = edit(experiment)
+
+    assert run_experiment(config, terminal_callback=reports.append) == winners
+    republished = reports[-1]
+    assert republished.replayed_generation_id is None
+    assert _launched_nothing(republished)
+    assert republished.generation_id != first
+    assert published_generation_id(config) == republished.generation_id
+    summary = yaml.safe_load(
+        _generation_summary_path(config, republished.generation_id).read_text()
+    )
+    assert summary["metric"] == _metric_semantics_payload(config.metric)
+    assert summary["phase_plan"] == [
+        {"name": phase.name, "comment": phase.comment} for phase in config.phases
+    ]
+    for name, winner in winners.items():
+        record = yaml.safe_load(
+            _generation_winner_path(config, republished.generation_id, name).read_text()
+        )
+        assert record["metric"] == {config.metric.name: winner.metric, "goal": config.metric.goal}
+    assert read_status(config)["metric"] == _metric_semantics_payload(config.metric)
+
+    run_experiment(config, terminal_callback=reports.append)
+    assert reports[-1].replayed_generation_id == republished.generation_id
 
 
 def test_an_interrupted_launch_free_publication_is_finished_by_the_next_run(

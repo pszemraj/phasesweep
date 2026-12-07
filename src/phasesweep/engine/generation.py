@@ -18,7 +18,7 @@ import phasesweep.engine.paths as path_ops
 import phasesweep.engine.provenance as provenance_ops
 import phasesweep.engine.publication as publication_ops
 from phasesweep._metadata import __version__
-from phasesweep.config.models import Experiment
+from phasesweep.config.models import Experiment, _metric_semantics_payload
 from phasesweep.engine.errors import (
     PublicationCommitError,
     PublicationIntegrityError,
@@ -184,16 +184,26 @@ def _publication_holds(experiment: Experiment, winners: Mapping[str, Winner]) ->
     :param Experiment experiment: Experiment whose last-success pointer is resolved.
     :param Mapping[str, Winner] winners: Winners an invocation would publish.
     :return str | None: The published generation id when its publication validates, its
-        recorded fingerprint matches ``experiment`` and its winner files hold exactly these
-        phases with these payloads, else ``None``.
+        recorded fingerprint, metric semantics and phase comments match ``experiment`` and its
+        winner files hold exactly these phases with these payloads, else ``None``.
     """
     validated = publication_ops._resolve_publication_pointer(experiment).validated
     if validated is None or set(validated.winners) != set(winners):
         return None
+    phase_count = len(validated.phase_plan)
     if not _recorded_config_matches(
-        experiment,
-        validated.summary.get("config_fingerprint"),
-        phase_count=len(validated.phase_plan),
+        experiment, validated.summary.get("config_fingerprint"), phase_count=phase_count
+    ):
+        return None
+    # The fingerprint leaves out the metric name and phase comments, and a decoded winner
+    # carries neither, so the labels this run would write are compared with the recorded ones.
+    planned = tuple(
+        publication_ops.PlannedPhase(phase.name, phase.comment)
+        for phase in experiment.phases[:phase_count]
+    )
+    if (
+        validated.metric != _metric_semantics_payload(experiment.metric)
+        or validated.phase_plan != planned
     ):
         return None
     for phase_name, winner in winners.items():
