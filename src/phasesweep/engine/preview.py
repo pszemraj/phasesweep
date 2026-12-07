@@ -84,6 +84,8 @@ from phasesweep.runtime.gpu import GpuPool
 from phasesweep.runtime.json import JsonObject
 from phasesweep.runtime.terminal import PhaseWarning, plural, shell_word
 
+log = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True, slots=True)
 class RecordedStudies:
@@ -190,14 +192,11 @@ def _dry_run_total_line(previews: Sequence[PhasePreview]) -> str:
     return line
 
 
-def _read_recorded_phases(
-    experiment: Experiment, *, active: bool, warnings: list[str]
-) -> RecordedStudies | None:
+def _read_recorded_phases(experiment: Experiment, *, active: bool) -> RecordedStudies | None:
     """Read every study of every phase from one write-free ledger capture.
 
     :param Experiment experiment: Parsed experiment being previewed.
     :param bool active: Whether another operation held the experiment lock when probed.
-    :param list[str] warnings: Receives the warning that the ledger could not be inspected.
     :raises ArtifactRootConflictError: The tree is bound to a different owner.
     :raises StudySchemaMismatchError: A ledger study uses an unsupported schema.
     :raises PhaseSweepError: A RUNNING attempt's completed trainer evidence awaits recovery.
@@ -208,8 +207,9 @@ def _read_recorded_phases(
             validate_ledger(experiment), [phase.name for phase in experiment.phases]
         )
     except StudyStorageUnavailableError as exc:
-        warnings.append(
-            f"the ledger could not be inspected, and a real run refuses a ledger it cannot read: {exc}"
+        log.warning(
+            "the ledger could not be inspected, and a real run refuses a ledger it cannot read: %s",
+            exc,
         )
         return None
     recorded: dict[str, Sequence[optuna.Study]] = {}
@@ -264,9 +264,12 @@ def _addressed_study(
         if not siblings:
             return None, None, None
         groups = "; ".join(f"{parent!r} ({', '.join(keys)})" for parent, keys in stand_ins.items())
-        out.warnings.append(
-            f"study and launch count depend on the inherited values selected by {groups}. "
-            "Earlier trials may be reused"
+        log.warning(
+            PhaseWarning(
+                phase.name,
+                f"study and launch count depend on the inherited values selected by {groups}. "
+                "Earlier trials may be reused",
+            )
         )
         return None
 
@@ -335,18 +338,17 @@ def validate_trial_targets(experiment: Experiment) -> None:
 
 
 def _preview_ledger(
-    experiment: Experiment, *, from_phase: str | None, active: bool, warnings: list[str]
+    experiment: Experiment, *, from_phase: str | None, active: bool
 ) -> RecordedStudies | None:
     """Read the ledger and refuse what a launch would refuse over it.
 
     :param Experiment experiment: Parsed experiment being previewed.
     :param str | None from_phase: Optional first phase a launch would execute.
     :param bool active: Whether another operation held the experiment lock when probed.
-    :param list[str] warnings: Receives the warning that the ledger could not be inspected.
     :raises PhaseSweepError: A launch would refuse the recorded studies.
     :return RecordedStudies | None: Each phase's studies and plans, or ``None`` if unreadable.
     """
-    recorded = _read_recorded_phases(experiment, active=active, warnings=warnings)
+    recorded = _read_recorded_phases(experiment, active=active)
     if recorded is None:
         return None
     studies = recorded.studies
@@ -384,7 +386,7 @@ def _preview_phase(
     :param Phase phase: The phase being previewed.
     :param dict[str, Winner] inherited_winners: Winners, or stand-ins, for earlier phases.
     :param RecordedStudies | None recorded: Single study snapshot, or None if unreadable.
-    :param PhaseOutlook out: Receives the verdict, study, notes, warnings and example command.
+    :param PhaseOutlook out: Receives the verdict, study, notes and example command.
     :raises PhaseSweepError: A launch would refuse the phase's recorded state or launch preflight.
     :return PhasePreview: The winner or placeholder, the trials a launch would run, and replay.
     """
@@ -450,14 +452,20 @@ def _preview_phase(
         resume = resumed
     out.study = study_name
     if recorded is None:
-        out.warnings.append(
-            "recorded trials could not be read, so it is previewed as a fresh phase; "
-            "a real run refuses a ledger it cannot read"
+        log.warning(
+            PhaseWarning(
+                phase.name,
+                "recorded trials could not be read, so it is previewed as a fresh phase; "
+                "a real run refuses a ledger it cannot read",
+            )
         )
     elif running:
-        out.warnings.append(
-            f"the phase has {plural(running, 'RUNNING attempt')}; "
-            "the preview projects recovery before planning its trials"
+        log.warning(
+            PhaseWarning(
+                phase.name,
+                f"the phase has {plural(running, 'RUNNING attempt')}; "
+                "the preview projects recovery before planning its trials",
+            )
         )
     if remaining == 0:
         out.verdict = (
@@ -540,7 +548,7 @@ def _preview_adoption(
     :param optuna.Study | None source: The addressed study, if it already exists.
     :param AdoptionPlan plan: Adoption projections for the addressed study.
     :param str study_name: The addressed study's name.
-    :param PhaseOutlook out: Receives the verdict, study, notes, warnings and example command.
+    :param PhaseOutlook out: Receives the verdict, study, notes and example command.
     :raises PhaseSweepError: A launch would refuse the projected study or its launch preflight.
     :return PhasePreview: The winner or a placeholder, and the launches when they are known.
     """
@@ -606,12 +614,17 @@ def _preview_adoption(
             if isinstance(judged, ReplayWithoutFeasibleTrialError) and len(refusals) == 1:
                 continue
             if isinstance(judged, PhaseAbortRefusedError):
-                out.warnings.append(
-                    f"aborts if every re-read {outcome} "
-                    f"(max_consecutive_failures={phase.max_consecutive_failures})"
+                log.warning(
+                    PhaseWarning(
+                        phase.name,
+                        f"aborts if every re-read {outcome} "
+                        f"(max_consecutive_failures={phase.max_consecutive_failures})",
+                    )
                 )
             elif isinstance(judged, PhaseSweepError):
-                out.warnings.append(f"is refused if every re-read {outcome}: {judged}")
+                log.warning(
+                    PhaseWarning(phase.name, f"is refused if every re-read {outcome}: {judged}")
+                )
     finished = len(_finished_trials(study.get_trials(deepcopy=False)))
     if plan.adoption.carried:
         try:
@@ -619,7 +632,7 @@ def _preview_adoption(
         except TrialEvidenceMissingError as exc:
             if not placeholder:
                 raise
-            out.warnings.append(f"is refused if every re-read fails: {exc}")
+            log.warning(PhaseWarning(phase.name, f"is refused if every re-read fails: {exc}"))
     elif source is not None and source.get_trials(deepcopy=False):
         _validate_selection_evidence(experiment, {phase.name: source})
     if plan.partial or high_or_unknown == 0:
@@ -646,9 +659,12 @@ def _preview_adoption(
         else "launch count unresolved"
     )
     if high_or_unknown is not None:
-        out.warnings.append(
-            f"may need to launch up to {plural(high_or_unknown, 'trial')} depending on the "
-            "re-read results"
+        log.warning(
+            PhaseWarning(
+                phase.name,
+                f"may need to launch up to {plural(high_or_unknown, 'trial')} depending on the "
+                "re-read results",
+            )
         )
     winner = _preview_trial_command(experiment, phase, inherited_winners, out)
     return PhasePreview(winner=winner, launches=None, reruns=0)

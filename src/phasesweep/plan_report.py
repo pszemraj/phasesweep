@@ -72,7 +72,7 @@ class DryRunOutlook:
     """What a dry run adds to the config's plan."""
 
     phases: Sequence[PhaseOutlook]
-    #: Warnings that name no phase, such as another operation holding the experiment.
+    #: Config warnings and preview warnings that name no phase.
     warnings: Sequence[str]
     total: str
 
@@ -289,7 +289,7 @@ class PlanReport(ReportBlock):
             Fact("tracker", trackers_text(experiment)),
             *([Fact("", _MLFLOW_UNCHECKED)] if experiment.mlflow is not None else []),
         ]
-        warnings = [*plan_warnings(experiment), *(self.outlook.warnings if self.outlook else ())]
+        warnings = plan_warnings(experiment) if self.outlook is None else self.outlook.warnings
         if self.outlook is None:
             opening = wrap("OK: the config is valid and nothing was launched.", width)
             opening[0] = paint_word(opening[0], "OK:", "winner", color=color)

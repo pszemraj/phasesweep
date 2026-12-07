@@ -25,7 +25,7 @@ import phasesweep.engine.publication as publication_ops
 import phasesweep.engine.resume as resume_ops
 from phasesweep._metadata import __version__
 from phasesweep.config.common import _validate_safe_name
-from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload
+from phasesweep.config.models import Experiment, Phase, _metric_semantics_payload, plan_warnings
 from phasesweep.engine.artifact_roots import _artifact_path_mode
 from phasesweep.engine.errors import (
     IncompleteJournalRecordError,
@@ -174,6 +174,8 @@ def run_experiment(
         raise ValueError(f"Unknown --from-phase value {from_phase!r}.")
     if dry_run:
         with held_warnings() as hold:
+            for warning in plan_warnings(experiment):
+                log.warning("%s", warning)
             return _run_experiment_inner(
                 experiment, from_phase=from_phase, ledger=None, generation=None, hold=hold
             )
@@ -558,25 +560,22 @@ def _run_experiment_inner(
     recorded: RecordedStudies | None = None
     previews: list[PhasePreview] = []
     outlooks: list[PhaseOutlook] = []
-    dry_warnings: list[str] = []
     preview_context = ""
 
     if dry_run:
         try:
             busy = locking_ops.experiment_is_busy(experiment)
         except locking_ops.BUSY_PROBE_ERRORS as exc:
-            dry_warnings.append(f"could not check whether the experiment is active: {exc}")
+            log.warning("could not check whether the experiment is active: %s", exc)
             busy = None
         if busy is not False:
             preview_context = "as a hypothetical restart, "
         if busy:
-            dry_warnings.append(
+            log.warning(
                 "another operation is active. Counts below assume a restart from this "
                 "snapshot. In-flight trials can still finish without a rerun."
             )
-        recorded = _preview_ledger(
-            experiment, from_phase=from_phase, active=busy is True, warnings=dry_warnings
-        )
+        recorded = _preview_ledger(experiment, from_phase=from_phase, active=busy is True)
         preloaded_winners = resume_ops._preflight_skipped_winners(
             experiment, from_phase=from_phase, run_deadline=None
         )
@@ -645,6 +644,7 @@ def _run_experiment_inner(
         winners[phase.name] = winner
 
     if generation is None:
+        dry_warnings: list[str] = []
         if hold is not None:
             place_held_warnings(hold, outlooks, dry_warnings)
         total = f"{preview_context}{_dry_run_total_line(previews)}"

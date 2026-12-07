@@ -58,6 +58,7 @@ from tests.conftest import (
     bounded_metric,
     cli_refusal_text,
     fresh_identity,
+    invoke_cli_boundary,
     make_experiment,
     new_phase_study,
     phase_study,
@@ -69,6 +70,7 @@ from tests.conftest import (
     write_flaky_trainer,
     write_trainer,
 )
+from tests.experiments import phase_payload, write_experiment
 from tests.ledger_fixtures import forbid_file_backed_storage, tree_changes, tree_snapshot
 from tests.plan_helpers import example_commands, plan_lines, plan_warnings
 from tests.recovery_helpers import stamp_artifact_root
@@ -444,6 +446,40 @@ def test_unreadable_trial_data_previews_a_fresh_phase_and_says_so(
         _UNREADABLE.format(name="b"),
     ]
     assert example_commands(caplog)[-1][1] == _PLACEHOLDERS
+
+
+@requires_nonroot
+def test_a_late_preview_refusal_keeps_config_and_ledger_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Print the known config and ledger warnings before reporting a later GPU refusal."""
+    ledger = tmp_path / "unreadable.journal"
+    ledger.touch(mode=0)
+    workdir = tmp_path / "runs"
+    config = write_experiment(
+        tmp_path / "experiment.yaml",
+        storage=f"journal:///{ledger}",
+        workdir=str(workdir),
+        phases=[
+            phase_payload(
+                name="first", gpu_policy="none", fixed_overrides={"disable_tracking": False}
+            ),
+            phase_payload(name="second", gpu_policy="whole_node", gpu_devices=["typo"]),
+        ],
+    )
+    monkeypatch.setenv("COLUMNS", "160")
+
+    assert invoke_cli_boundary(["run", str(config), "--dry-run"], monkeypatch) == 1
+
+    err = capsys.readouterr().err
+    refusal = err.index("phasesweep: CUDA device token 'typo'")
+    assert err.index(_LEDGER_REFUSED) < refusal
+    assert err.count(_LEDGER_REFUSED) == 1
+    assert err.index("argparse renders booleans") < refusal
+    assert err.count("argparse renders booleans") == 1
+    assert "first   warning: recorded trials could not be read" in err
+    assert "total  would launch" not in err
+    assert not workdir.exists()
 
 
 @pytest.mark.integration
