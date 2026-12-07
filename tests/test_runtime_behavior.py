@@ -14,6 +14,7 @@ from typing import Literal, TypedDict
 
 import optuna
 import pytest
+from optuna.samplers._base import _CONSTRAINTS_KEY
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Constraint, ExecutionContext, Experiment, Metric, Phase
@@ -22,6 +23,7 @@ from phasesweep.config.search import (
     Sampler,
 )
 from phasesweep.engine import phase as phase_module
+from phasesweep.engine.cleanup import RecoveryPass
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
@@ -581,6 +583,62 @@ def test_persistent_outcome_write_failure_leaves_trial_running_until_recovery(
         assert not any(RERUN_OF_ATTR in trial.user_attrs for trial in trials)
         assert _load_phase_policy_state(study, exp).max_sequence == 2
         assert launches.read_text().splitlines() == ["0", "1"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("value", "fixed", "feasibility"),
+    [
+        pytest.param(0.5, False, (0.0,), id="inside-bounds"),
+        pytest.param(1.0, False, (1.0,), id="outside-metric-bound"),
+        pytest.param(0.5, True, None, id="fixed"),
+    ],
+)
+def test_tpe_feasibility_is_retained_in_stale_trial_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    value: float,
+    fixed: bool,
+    feasibility: tuple[float] | None,
+) -> None:
+    """Recovery keeps the measured trial's feasibility for TPE when the phase samples a search space.
+
+    :param Path tmp_path: Directory for the trainer, journal and artifacts.
+    :param pytest.MonkeyPatch monkeypatch: Fixture used to interrupt the outcome write.
+    :param float value: Objective reported by the trainer.
+    :param bool fixed: Whether the phase runs a fixed configuration.
+    :param tuple[float] | None feasibility: Expected stored constraint, or None when absent.
+    """
+    experiment = make_experiment(
+        persistent=tmp_path,
+        trainer=write_constant_trainer(tmp_path, value=value),
+        metric=bounded_metric(min=0.25, max=0.75),
+        n_trials=1,
+        sampler={"type": "tpe", "seed": 7},
+        search_space={} if fixed else {"x": IntParam(type="int", low=0, high=10)},
+        fixed_overrides={"x": 0} if fixed else {},
+    )
+    with monkeypatch.context() as interrupted:
+        patch_rejected_trial_user_attr(interrupted, TRIAL_OUTCOME_ATTR, "outcome write stopped")
+        with pytest.raises(StudyStorageUnavailableError, match="The trial stays RUNNING"):
+            run_experiment(experiment)
+
+    (stale,) = phase_trials(experiment)
+    assert stale.state is optuna.trial.TrialState.RUNNING
+    assert _CONSTRAINTS_KEY not in stale.system_attrs
+
+    recovery = RecoveryPass(experiment, confirm=True)
+    recovery.registry()
+
+    assert recovery.report.retained_results == 1
+    (settled,) = phase_trials(experiment)
+    assert settled.number == stale.number
+    assert settled.state is optuna.trial.TrialState.COMPLETE
+    assert settled.value == value
+    if feasibility is None:
+        assert _CONSTRAINTS_KEY not in settled.system_attrs
+    else:
+        assert tuple(settled.system_attrs[_CONSTRAINTS_KEY]) == feasibility
 
 
 def _assert_settled_cleanup_abort(error: PhaseAbortRefusedError, target: int) -> None:
