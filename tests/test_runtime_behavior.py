@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import shlex
 import textwrap
 import threading
@@ -67,6 +68,7 @@ from phasesweep.engine.trial import (
 from phasesweep.errors import (
     PhaseSweepError,
     ProcessCleanupUncertainError,
+    UnsafeProcessCleanupError,
 )
 from phasesweep.evidence.models import (
     Gate,
@@ -834,6 +836,27 @@ def test_metric_outside_bounds_is_complete_and_infeasible(tmp_path: Path) -> Non
     )
     with pytest.raises(NoFeasibleTrialError, match="aborted"):
         run_experiment(always_out)
+
+
+def test_sdk_worker_logs_supervision_notice_before_cleanup_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A supervision warning is visible even when the tracker worker cannot confirm cleanup."""
+    notice = "Lease guardian exited while the process group stayed alive."
+    result = ProcessResult(-1, False, 123, 0.1, cleanup_confirmed=False, notices=(notice,))
+    monkeypatch.setattr(process_module, "run_supervised", lambda *args, **kwargs: result)
+    with pytest.raises(UnsafeProcessCleanupError):
+        run_worker(
+            {},
+            tmp_path / "worker.py",
+            "wandb",
+            statuses=frozenset(),
+            run_id="a",
+            attempt_dir=tmp_path,
+            environment={},
+            deadline=time.monotonic() + 10,
+        )
+    assert ("phasesweep.runtime.remote_worker", logging.WARNING, notice) in caplog.record_tuples
 
 
 @pytest.mark.parametrize("no_user_site", [0, 1])

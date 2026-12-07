@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import shlex
 import sys
@@ -23,6 +24,8 @@ from phasesweep.runtime.json import json_object
 if TYPE_CHECKING:
     from phasesweep.runtime.json import JsonObject
     from phasesweep.runtime.process import ProcessResult
+
+log = logging.getLogger(__name__)
 
 # Workers run SDK clients on the orchestrator's behalf, so its usage-telemetry
 # opt-outs apply even when the composed trainer environment omits them.
@@ -191,6 +194,8 @@ def run_worker(
                 attempt_id=run_id,
                 label=f"{_BACKEND_NAMES.get(backend, backend)} request",
             )
+        for notice in result.notices:
+            log.warning("%s", notice)
         if not result.cleanup_confirmed:
             raise UnsafeProcessCleanupError(
                 f"{backend} worker cleanup is uncertain for attempt {run_id!r}; recover {attempt_dir}."
