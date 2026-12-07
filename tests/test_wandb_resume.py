@@ -29,6 +29,8 @@ from phasesweep.evidence.evaluation import locate_objective_position, run_extrac
 from phasesweep.evidence.models import WandbExtractor, WandbSummaryRequiredGate
 from phasesweep.formats import EVIDENCE_BASELINE_SCHEMA_VERSION
 from tests.conftest import (
+    ClockFactory,
+    addressed_phase_study,
     make_experiment,
     make_trial_context,
     phase_trials,
@@ -575,6 +577,60 @@ def test_an_unlocated_objective_position_warns_in_the_phase_column_and_keeps_the
     assert warning.render(100, color=False) == [
         "p  warning: trial 0: objective position not recorded: cache not writable"
     ]
+
+
+def test_reread_commits_the_accepted_score_when_position_uses_the_remaining_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manual_clock: ClockFactory
+) -> None:
+    """A slow optional position read leaves its score durable and the next required read pending."""
+    from phasesweep.engine import phase, reread, trial
+    from phasesweep.evidence import evaluation, wandb
+    from phasesweep.runtime.time import utc_now_iso
+
+    clock = manual_clock(phase, reread, trial, evaluation, wandb)
+    experiment, launches = wandb_objective_experiment(tmp_path, n_trials=2)
+    positions: list[float] = []
+
+    def poll(**_: object) -> dict[str, object]:
+        return {"values": {"x": 0.5}, "present_keys": ["x"], "retrieved_at": utc_now_iso()}
+
+    def position_worker(
+        request: dict[str, object], *args: object, deadline: float, **kwargs: object
+    ) -> tuple[SimpleNamespace, dict[str, object], None]:
+        assert request["task"] == "position"
+        positions.append(deadline)
+        timed_out = len(positions) == 1
+        if timed_out:
+            clock.now = deadline
+        return SimpleNamespace(timed_out=timed_out), {"status": "position", "value": 7}, None
+
+    monkeypatch.setattr(wandb, "require_wandb_sdk", lambda: None)
+    monkeypatch.setattr(evaluation, "poll_wandb_summary", poll)
+    with monkeypatch.context() as initial:
+        initial.setattr(evaluation, "locate_wandb_position", lambda **_: 7)
+        assert run_experiment(experiment)["p"].metric == 0.5
+
+    extractor = experiment.metric.extractor
+    assert isinstance(extractor, WandbExtractor)
+    changed = experiment.model_copy(
+        update={
+            "metric": Metric(extractor=extractor.model_copy(update={"evaluation_axis": "tokens"})),
+            "phases": [experiment.phases[0].model_copy(update={"timeout_seconds_per_phase": 5.0})],
+        }
+    )
+    monkeypatch.setattr(wandb, "run_worker", position_worker)
+    with pytest.raises(TimeoutError, match="phase deadline while re-reading kept evidence"):
+        run_experiment(changed)
+
+    (kept,) = addressed_phase_study(changed).trials
+    assert kept.value == 0.5
+    provenance = json.loads(kept.user_attrs[OBJECTIVE_PROVENANCE_ATTR])
+    assert provenance["source"]["evaluation"] == {"progress": {"axis": "tokens", "value": None}}
+    assert positions == [5.0]
+    assert run_experiment(changed)["p"].metric == 0.5
+    assert [row.value for row in addressed_phase_study(changed).trials] == [0.5, 0.5]
+    assert positions == [5.0, 10.0]
+    assert launches.read_text().splitlines() == ["launch", "launch"]
 
 
 def _fake_wandb(install_sdk: Callable[[str], None], root: Path) -> SimpleNamespace:

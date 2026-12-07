@@ -18,7 +18,7 @@ import optuna
 import pytest
 
 from phasesweep import run_experiment
-from phasesweep.config.models import Constraint, Experiment, Metric, Observation, Phase
+from phasesweep.config.models import Constraint, Experiment, Metric, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Repeats, Sampler
 from phasesweep.engine import preview as preview_ops
 from phasesweep.engine import reread as reread_ops
@@ -46,8 +46,9 @@ from phasesweep.engine.state import (
     TRIAL_TARGET_ATTR,
     _trial_attempt_dir,
 )
-from phasesweep.evidence.evaluation import TrialContext
+from phasesweep.evidence.evaluation import GateResult, TrialContext
 from phasesweep.evidence.models import (
+    Gate,
     JsonEnvelopeExtractor,
     LogRegexExtractor,
     RequiredFileGate,
@@ -100,15 +101,12 @@ def _stop_after_adopted_rows(rows: int) -> Callable[..., None]:
     write = reread_ops._write_adopted
 
     def write_then_stop(
-        experiment: Experiment,
-        phase: Phase,
         study: optuna.Study,
         step: reread_ops.Adopt,
         *,
         launch_follows: bool,
-        deadline: reread_ops.Deadline | None,
     ) -> None:
-        write(experiment, phase, study, step, launch_follows=launch_follows, deadline=deadline)
+        write(study, step, launch_follows=launch_follows)
         if len(study.get_trials(deepcopy=False)) == rows:
             raise RuntimeError("stop after adopted rows")
 
@@ -812,17 +810,17 @@ def test_reread_keeps_rows_committed_before_its_deadline(
         bounded = changed.model_copy(update={"phases": phases})
     reads: list[int] = []
 
-    def observe(
-        ctx: TrialContext, observations: list[Observation], *, deadline: float | None
-    ) -> dict[str, float]:
+    evaluate = trial_ops.evaluate_gates
+
+    def gates(ctx: TrialContext, gates: list[Gate], *, deadline: float | None) -> list[GateResult]:
         reads.append(ctx.trial_id)
         if len(reads) == 2 and deadline is not None:
             clock.now = deadline - time.monotonic() + 1
-        return {}
+        return evaluate(ctx, gates, deadline=deadline)
 
     with monkeypatch.context() as during_read:
-        clock = install_manual_clock(during_read, reread_ops, base="real", sleep="real")
-        during_read.setattr(trial_ops, "_observe", observe)
+        clock = install_manual_clock(during_read, reread_ops, trial_ops, base="real", sleep="real")
+        during_read.setattr(trial_ops, "evaluate_gates", gates)
         with pytest.raises(PhaseTimeoutError, match=f"{scope} deadline while re-reading kept"):
             run_experiment(bounded)
         assert reads == [0, 1]
@@ -831,7 +829,7 @@ def test_reread_keeps_rows_committed_before_its_deadline(
     assert [trial.number for trial in study.get_trials()] == [0]
     assert PHASE_IDENTITY_ATTR in study.user_attrs
     reads.clear()
-    monkeypatch.setattr(trial_ops, "_observe", observe)
+    monkeypatch.setattr(trial_ops, "evaluate_gates", gates)
     assert run_experiment(changed)["p"].metric == 1
     assert reads == [1, 2]
     assert _launches(launches) == 3

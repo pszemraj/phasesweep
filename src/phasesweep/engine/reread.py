@@ -150,7 +150,7 @@ class Deadline(NamedTuple):
 def _require_reread_time(
     experiment: Experiment, phase: Phase, deadline: Deadline | None, *, exhausted: bool = False
 ) -> None:
-    """Refuse to start or commit a re-read after the invocation's deadline.
+    """Refuse to start another read or accept incomplete evidence after the deadline.
 
     :param Experiment experiment: Current configuration for recovery instructions.
     :param Phase phase: Phase re-reading evidence.
@@ -912,9 +912,9 @@ def _evidence_reader(
         :return optuna.trial.FrozenTrial: Carried content or the result of re-reading.
         """
         trial = candidate.owner.trial
+        _require_reread_time(experiment, phase, deadline)
         if not candidate.rereads:
             return candidate.content
-        _require_reread_time(experiment, phase, deadline)
         log.info(
             "Phase %s re-reading trial %d of study %s.",
             phase.name,
@@ -981,7 +981,10 @@ def _evidence_reader(
                 duration_seconds=seconds,
                 failure_reason=str(exc),
             )
-        _require_reread_time(experiment, phase, deadline, exhausted=result.deadline_exhausted)
+        # Successful extraction checks the deadline after reading required evidence and before
+        # optional position and observation reads. Their cleanup can finish after the deadline.
+        if result.metric is None:
+            _require_reread_time(experiment, phase, deadline, exhausted=result.deadline_exhausted)
         # A re-read launches nothing, so a row whose wanted evidence does not exist fails and owes
         # no rerun; a later retry continues the directory, where the trainer can write it.
         result = replace(result, nothing_to_score=False)
@@ -1006,7 +1009,6 @@ def _evidence_reader(
         )
         row.value = verdict.metric
         row.user_attrs = attrs
-        _require_reread_time(experiment, phase, deadline)
         return row
 
     return read
@@ -1086,28 +1088,20 @@ class Adoption:
 
 
 def _write_adopted(
-    experiment: Experiment,
-    phase: Phase,
     study: optuna.Study,
     step: Adopt,
     *,
     launch_follows: bool,
-    deadline: Deadline | None,
 ) -> None:
     """Append one adopted row to the live study, after settling the queued rerun it fills.
 
     Taking a kept attempt launches nothing, so a row records the abort its streak trips only
     when the next slot needs a launch.
 
-    :param Experiment experiment: Current config.
-    :param Phase phase: The phase.
     :param optuna.Study study: The live study.
     :param Adopt step: The row.
     :param bool launch_follows: Whether the slot after this row needs a launch.
-    :param Deadline | None deadline: The deadline a re-read stops at.
-    :raises PhaseTimeoutError: The deadline passed before the row was written.
     """
-    _require_reread_time(experiment, phase, deadline)
     if study.user_attrs.get(PHASE_DECISION_ATTR) is not None:
         # Adoption only gets a slot after the old decision stops governing the target.
         study.set_user_attr(PHASE_DECISION_ATTR, None)
@@ -1353,20 +1347,17 @@ def adopt_kept_attempts(
             """Write and count any held adoption once the following slot is known.
 
             :param bool launch_follows: Whether a new trial follows this row.
-            :raises PhaseTimeoutError: The deadline passed before the held row was written.
             """
             if held:
                 row = held.pop()
-                _write_adopted(
-                    experiment, phase, study, row, launch_follows=launch_follows, deadline=deadline
-                )
+                _write_adopted(study, row, launch_follows=launch_follows)
                 adoption.count(row)
 
         def read_after_flush(candidate: _Candidate) -> optuna.trial.FrozenTrial:
             """Read the next kept attempt after committing any held adoption.
 
             :param _Candidate candidate: The attempt filling the next slot.
-            :raises PhaseTimeoutError: The invocation deadline stops the write or re-read.
+            :raises PhaseTimeoutError: The invocation deadline stops the next read.
             :raises TrackingTargetUnavailableError: The tracker cannot supply a verdict yet.
             :return optuna.trial.FrozenTrial: The row under the current reading settings.
             """
