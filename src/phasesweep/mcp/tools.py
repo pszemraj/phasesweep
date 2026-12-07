@@ -196,6 +196,8 @@ class _RunRead(NamedTuple):
     status: StatusSnapshot
     winners: Sequence[WinnerSnapshot]
     source: ResultSource
+    # The refusal of this read's own catalog reread; another call can change the shared one.
+    refusal: _CatalogReloadRefusal | None
 
 
 @dataclass(frozen=True)
@@ -521,7 +523,7 @@ class PhaseSweepMCP:
                 handle, read.observation.state, read.observation.terminal_status
             ),
         )
-        result["catalog_status"] = self._catalog_status(self._reload_refusal)
+        result["catalog_status"] = self._catalog_status(read.refusal)
         return result
 
     async def await_run(
@@ -607,11 +609,11 @@ class PhaseSweepMCP:
         :raises RunPersistentStateUnavailableError: The live study read failed.
         :return _RunRead: The read; winners are empty when the publication is not usable.
         """
-        self._refresh_registry()
+        registry, refusal = self._refresh_registry()
         handle = self._require_run_handle(run_id)
         view = self._runs.runner_view(handle)
         try:
-            comparison: Experiment | None = self._registry.get(handle.experiment_id).experiment
+            comparison: Experiment | None = registry.get(handle.experiment_id).experiment
         except UnknownExperimentError:
             comparison = None
         experiment: Experiment | None = None
@@ -662,7 +664,7 @@ class PhaseSweepMCP:
             status = status.model_copy(update={"published_config_matches_current": matches})
         usable = status.publication_integrity not in {"failed", "permission_denied", "unknown"}
         winners = snapshot.winners if usable else []
-        return _RunRead(handle, view, observation, experiment, status, winners, source)
+        return _RunRead(handle, view, observation, experiment, status, winners, source, refusal)
 
     def _load_run_experiment(self, handle: RunHandle) -> Experiment:
         """Load the config snapshot a run was launched with.
@@ -711,7 +713,7 @@ class PhaseSweepMCP:
             force_snapshot_unavailable=read.source == "terminal_snapshot_unavailable",
             publication_integrity=status.publication_integrity,
         )
-        result["catalog_status"] = self._catalog_status(self._reload_refusal)
+        result["catalog_status"] = self._catalog_status(read.refusal)
         return result
 
     @staticmethod

@@ -247,11 +247,18 @@ def test_startup_with_a_failed_entry_serves_the_rest_and_refuses_launch_until_fi
     assert len(_messages(caplog, "reloaded catalog")) == 1
 
 
-def test_catalog_status_reports_the_refusal_its_own_page_was_built_from(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "tool", ["list_experiments", "inspect_experiment", "get_latest_run", "status", "results"]
+)
+def test_catalog_status_reports_the_refusal_its_own_reread_returned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
 ) -> None:
-    """A refusal another call records after this call's reread never makes the page contradict itself."""
-    _config, app, _registry, _store = side_effect_app(tmp_path)
+    """A refusal another call records after this call's reread never reaches this call's response."""
+    config, app, _registry, store = side_effect_app(tmp_path)
+    stage_dead_run(store, "srv-done", config, "srv", cleanup_uncertain=False)
+    write_run_status(
+        store, "srv-done", returncode=1, error_class="RuntimeError", result_snapshot_state="failed"
+    )
     refresh = app._refresh_registry
 
     def refresh_then_other_call_refuses() -> tuple[Registry, _CatalogReloadRefusal | None]:
@@ -260,11 +267,19 @@ def test_catalog_status_reports_the_refusal_its_own_page_was_built_from(
         return result
 
     monkeypatch.setattr(app, "_refresh_registry", refresh_then_other_call_refuses)
+    calls = {
+        "list_experiments": app.list_experiments,
+        "inspect_experiment": lambda: app.validate("srv"),
+        "get_latest_run": lambda: app.latest_run("srv"),
+        "status": lambda: app.status("srv-done"),
+        "results": lambda: app.winners("srv-done"),
+    }
 
-    listed = app.list_experiments()
+    response = calls[tool]()
 
-    assert listed["experiments"][0]["capabilities"]["launch"] is True
-    assert listed["catalog_status"]["stale"] is False
+    assert response["catalog_status"]["stale"] is False
+    if tool == "list_experiments":
+        assert response["experiments"][0]["capabilities"]["launch"] is True
 
 
 def test_changed_state_dir_refuses_launch_and_keeps_the_original_store(tmp_path: Path) -> None:
