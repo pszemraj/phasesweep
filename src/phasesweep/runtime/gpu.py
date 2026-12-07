@@ -207,6 +207,7 @@ def _inventory_unusable(
     return GpuConfigurationError(
         f"{source} reported no usable {kind} inventory to validate {tokens}.",
         remediation=f"Fix nvidia-smi or the configured {settings} value. {_GPU_HOST_ACCESS_HINT}",
+        nvidia_smi_blind=True,
     )
 
 
@@ -241,6 +242,7 @@ def _no_gpus_parallel(n_jobs: int, *, host: str = "") -> GpuConfigurationError:
     return GpuConfigurationError(
         f"n_jobs={n_jobs} but no GPUs detected{host}.",
         remediation="Set allow_no_gpu_isolation: true for a CPU-only parallel sweep.",
+        opt_in_cures=True,
     )
 
 
@@ -529,6 +531,8 @@ class GpuPool:
                     raise GpuConfigurationError(
                         f"{_NVIDIA_SMI_BLIND}, so no GPU locks can be derived.",
                         remediation=f"Fix nvidia-smi. {_GPU_HOST_ACCESS_HINT}",
+                        opt_in_cures=True,
+                        nvidia_smi_blind=True,
                     )
                 locks = "and with CUDA_VISIBLE_DEVICES=''" if pinned == "" else "or CUDA isolation"
                 log.warning(

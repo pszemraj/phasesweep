@@ -588,6 +588,9 @@ _RAISED: list[BaseException] = [
     TrialTargetRefusedError("m", phase="p", n_trials_at_least=7),
     LaunchEnvironmentError("m"),
     GpuConfigurationError("m"),
+    GpuConfigurationError("m", opt_in_cures=True),
+    GpuConfigurationError("m", nvidia_smi_blind=True),
+    GpuConfigurationError("m", opt_in_cures=True, nvidia_smi_blind=True),
     *(
         PhaseAbortRefusedError(
             "m", action=action, phase="p", abort_policy=policy, retiring_raise=retiring

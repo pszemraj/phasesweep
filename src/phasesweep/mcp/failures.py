@@ -685,10 +685,22 @@ def _environment_wording(error: PhaseSweepError, run_id: str) -> str:
     :return str: The remediation.
     """
     if isinstance(error, GpuConfigurationError):
-        return "The configured GPU isolation cannot be honored on this host. " + _relaunch(
-            "fix the phase's `gpu_ids` or `gpu_devices`, `CUDA_VISIBLE_DEVICES` or nvidia-smi, "
-            "or set `allow_no_gpu_isolation: true` for a CPU-only sweep"
-        )
+        devices = f"fix the phase's `gpu_ids` or `gpu_devices` or `CUDA_VISIBLE_DEVICES` {_logged(run_id)}"
+        # The pool consults the CPU-only opt-in only where nothing configures a device.
+        opt_in = "set the phase's `allow_no_gpu_isolation: true` for a CPU-only sweep"
+        if error.nvidia_smi_blind:
+            # A runner sees the GPUs its server sees; a sandbox around the server hides them.
+            return (
+                "nvidia-smi could not list this host's GPUs, as when the MCP server runs inside "
+                "a sandbox. "
+                + _relaunch(
+                    "run the MCP server from a host shell with GPU access, fix nvidia-smi, or "
+                    + (opt_in if error.opt_in_cures else devices)
+                )
+            )
+        if error.opt_in_cures:
+            return "A parallel phase found no GPU on this host. " + _relaunch(opt_in)
+        return "The configured GPU isolation cannot be honored on this host. " + _relaunch(devices)
     return "No trial could start: the trainer's directory, program or environment is unusable. " + (
         _relaunch(
             f"fix `execution.cwd`, `trial_command` or the `env` and PATH it runs with "

@@ -304,3 +304,25 @@ class GpuConfigurationError(PhaseSweepError):
     """Configured GPU isolation cannot be honored."""
 
     default_action: ClassVar[OperatorAction] = OperatorAction.FIX_CONFIG
+
+    def __init__(
+        self,
+        *args: object,
+        action: OperatorAction | None = None,
+        remediation: str | None = None,
+        opt_in_cures: bool = False,
+        nvidia_smi_blind: bool = False,
+    ) -> None:
+        """Create the refusal with the agent-safe facts its MCP remediation names.
+
+        :param object args: Exception arguments; the first is the message.
+        :param OperatorAction | None action: Action for this raise, defaults to the class's.
+        :param str | None remediation: Concrete step, defaults to the action's generic step.
+        :param bool opt_in_cures: ``allow_no_gpu_isolation: true`` admits the phase; the pool
+            consults it only when nothing configures a device, defaults to False.
+        :param bool nvidia_smi_blind: nvidia-smi listed no GPUs the check needs, as in a sandbox
+            that hides them, defaults to False.
+        """
+        super().__init__(*args, action=action, remediation=remediation)
+        self.opt_in_cures = opt_in_cures
+        self.nvidia_smi_blind = nvidia_smi_blind
