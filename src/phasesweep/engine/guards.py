@@ -192,7 +192,7 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     :raises StudyStorageUnavailableError: Every collected refusal is one.
     :raises TrialTargetRefusedError: Every collected refusal is one.
     :raises LaunchEnvironmentError: Every collected refusal is one.
-    :raises ForeignPidNamespaceError: Every collected refusal is one.
+    :raises ForeignPidNamespaceError: At least one collected refusal is one.
     :raises UnsafeProcessCleanupError: Every collected refusal is one.
     :raises ProcessCleanupUncertainError: At least one collected refusal is one.
     :raises PhaseSweepError: The collected refusals are expected but of mixed kinds.
@@ -224,14 +224,22 @@ def _raise_collected_errors(errors: Sequence[Exception]) -> None:
     if any(error.remediation for error in routed):
         steps = (operator_step(error) for error in routed)
         remediation = " ".join(dict.fromkeys(step[:1].upper() + step[1:] for step in steps))
-    # A shared subclass keeps its routing, such as the outside-sandbox step of a foreign namespace.
+    # Another namespace's processes can be proven gone only from a shell outside it, whatever
+    # else was collected, so one such refusal keeps the aggregate's class and its outside-sandbox
+    # step. Its FIX_CONFIG means the shell recovery runs from, while another refusal's means the
+    # config, so beside another kind no single step speaks for both and the log lists each.
+    foreign = next((error for error in errors if isinstance(error, ForeignPidNamespaceError)), None)
+    if foreign is not None:
+        if not all(isinstance(error, ForeignPidNamespaceError) for error in errors):
+            shared = OperatorAction.INSPECT_LOGS
+        raise ForeignPidNamespaceError(message, action=shared, remediation=remediation) from foreign
+    # A shared subclass keeps its routing.
     for error_type in (
         StudySchemaMismatchError,
         StudyFingerprintMismatchError,
         StudyStorageUnavailableError,
         TrialTargetRefusedError,
         LaunchEnvironmentError,
-        ForeignPidNamespaceError,
         UnsafeProcessCleanupError,
     ):
         if all(isinstance(error, error_type) for error in errors):

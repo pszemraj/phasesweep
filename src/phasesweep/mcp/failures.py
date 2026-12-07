@@ -155,14 +155,19 @@ def _cleanup_remediation(
     :param Sequence[OperatorAction] repairs: Steps that precede the cleanup failure's own, in order.
     :param str run_id: Run whose recover-run step and log the steps name.
     :param BaseException | None cleanup_error: The cleanup failure, whose action follows the
-        repairs; one in another PID namespace is provable only from a shell outside it.
+        repairs; one in another PID namespace is provable only from a shell outside it, which
+        its outside-sandbox recover-run step names in place of its environment action.
     :return str: The remediation, pointing at the run's log when a repair needs its details.
     """
     last = OperatorAction.RUN_RECOVER_RUN
     outside_sandbox = isinstance(cleanup_error, ForeignPidNamespaceError)
     actions = [*repairs]
-    # Another namespace's processes need a shell outside it, not the config change its class names.
-    if isinstance(cleanup_error, ProcessCleanupUncertainError) and not outside_sandbox:
+    # A foreign namespace's FIX_CONFIG means the shell recovery runs from, which the outside-sandbox
+    # recover-run step names; any other action, such as reading the log that lists the refusals
+    # collected beside it, still comes first.
+    if isinstance(cleanup_error, ProcessCleanupUncertainError) and not (
+        outside_sandbox and cleanup_error.action is OperatorAction.FIX_CONFIG
+    ):
         actions.append(cleanup_error.action)
     skipped = (OperatorAction.RETRY, last)
     steps = [*dict.fromkeys(a for a in actions if a not in skipped), last]

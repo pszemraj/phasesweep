@@ -25,13 +25,18 @@ import phasesweep.mcp.runs as mcp_runs
 import phasesweep.mcp.tools as mcp_tools
 import phasesweep.runtime.reaper as reaper
 from phasesweep.engine.attempts import _PreflightCleanupReport
-from phasesweep.engine.errors import PhaseTimeoutError
+from phasesweep.engine.errors import (
+    PhaseTimeoutError,
+    StudyFingerprintMismatchError,
+    StudyStorageUnavailableError,
+)
 from phasesweep.engine.generation import InvocationGeneration
 from phasesweep.engine.run import TerminalReport, run_experiment
 from phasesweep.errors import (
     ForeignPidNamespaceError,
     OperatorAction,
     PhaseSweepError,
+    ProcessCleanupUncertainError,
     operator_step,
 )
 from phasesweep.formats import PROCESS_IDENTITY_SCHEMA_VERSION
@@ -58,7 +63,7 @@ from phasesweep.runtime.reaper import (
     same_pid_namespace,
 )
 from phasesweep.runtime.time import utc_now_iso
-from tests.conftest import make_experiment, reaped_pid
+from tests.conftest import cli_refusal_text, make_experiment, reaped_pid
 from tests.ledger_fixtures import tree_snapshot
 from tests.mcp_helpers import (
     claim_runner_handle,
@@ -394,6 +399,7 @@ def test_foreign_namespace_refusals_collected_together_keep_the_outside_sandbox_
     with pytest.raises(ForeignPidNamespaceError) as raised:
         guard_ops._raise_collected_errors(collected)
 
+    assert raised.value.action is OperatorAction.FIX_CONFIG
     assert operator_step(raised.value) == FOREIGN_NAMESPACE_STEP
     failure = terminal_failure_payload(
         raised.value, run_id="r0", stage="preflight", cleanup_confirmed=False
@@ -401,6 +407,50 @@ def test_foreign_namespace_refusals_collected_together_keep_the_outside_sandbox_
     assert failure["code"] == "cleanup_uncertain"
     assert "outside any sandbox" in failure["remediation"]
     assert "experiment configuration" not in failure["remediation"]
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        StudyFingerprintMismatchError(
+            "study b recorded another trainer environment",
+            action=OperatorAction.FIX_CONFIG,
+            remediation="Restore the recorded trainer environment, or start a fresh study.",
+        ),
+        StudyStorageUnavailableError("study b's ledger is unreadable"),
+        ProcessCleanupUncertainError("attempt b's process group could not be proven gone"),
+    ],
+    ids=["fingerprint-fix-config", "storage", "cleanup"],
+)
+def test_a_foreign_namespace_refusal_collected_beside_another_kind_keeps_both_steps(
+    other: PhaseSweepError,
+) -> None:
+    """A foreign-namespace refusal collected beside another kind stays one, routed to the log that lists both: the CLI keeps each step and the MCP failure points at the log, then the host shell, never at a config change."""
+    foreign = ForeignPidNamespaceError(
+        "attempt a recorded elsewhere", remediation=FOREIGN_NAMESPACE_STEP
+    )
+
+    with pytest.raises(ForeignPidNamespaceError) as raised:
+        guard_ops._raise_collected_errors([other, foreign])
+
+    error = raised.value
+    assert error.__cause__ is foreign
+    assert error.action is OperatorAction.INSPECT_LOGS
+    printed = cli_refusal_text(error).lower()
+    for step in (FOREIGN_NAMESPACE_STEP, operator_step(other)):
+        assert step.lower() in operator_step(error).lower()
+        assert step.lower() in printed
+    timeout = PhaseTimeoutError("deadline", budget_key="timeout_seconds_per_phase")
+    for failure in (
+        terminal_failure_payload(error, run_id="r0", stage="preflight", cleanup_confirmed=False),
+        terminal_failure_payload(
+            timeout, run_id="r0", stage="execution", cleanup_confirmed=False, cleanup_error=error
+        ),
+    ):
+        text = failure["remediation"]
+        assert failure["code"] == "cleanup_uncertain"
+        assert text.index("`logs/r0.log`") < text.index("outside any sandbox"), text
+        assert "experiment configuration" not in text, text
 
 
 def test_foreign_guardian_blocks_absence_without_a_trainer_group(
