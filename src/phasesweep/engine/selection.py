@@ -16,7 +16,7 @@ import optuna
 
 from phasesweep.config.composition import inherited_baselines, winner_overrides
 from phasesweep.config.models import Experiment, Phase
-from phasesweep.config.search import CategoricalParam, SearchParam
+from phasesweep.config.search import CategoricalParam, SearchParam, grid_cardinality
 from phasesweep.engine.artifacts import _warn_environment_drift
 from phasesweep.engine.bounds import trial_bound_violations
 from phasesweep.engine.confound import _assess_population, _describe_flagged
@@ -534,38 +534,58 @@ def _edge_advisory(
             f"(tried {param_text(tried[0])}..{param_text(tried[-1])}, {place})"
         )
         if at_end:
-            remedies[_edge_remedy(phase, param, persistent=persistent)] = None
+            remedies[_search_further(phase, [name], persistent=persistent, beyond=True)] = None
     if not clauses:
         return None
     return Advisory("no trial ran " + " or ".join(clauses), tuple(remedies))
 
 
-def _edge_remedy(phase: Phase, param: SearchParam, *, persistent: bool) -> str:
-    """Say how to search beyond the configured end the winner sits on.
+def _search_further(phase: Phase, grow: Sequence[str], *, persistent: bool, beyond: bool) -> str:
+    """Say how to search further in a phase, with new values for the searched keys in ``grow``.
 
-    :param Phase phase: The phase whose winner sits on the end.
-    :param SearchParam param: The parameter at its configured end.
+    The edge and inherited-configuration advisories both take their remedy from here, so they agree on what a study accepts in place: a raised ``n_trials``, new values on a grid's int or float axis, or a wider range for another sampler. Optuna refuses new choices for a categorical axis and a new range under CMA-ES, which take a phase of their own.
+
+    :param Phase phase: The phase to search further.
+    :param Sequence[str] grow: Searched keys that need values ``search_space`` lacks; empty when more trials over the same space are enough.
     :param bool persistent: Whether subsequent runs can keep the finished trials.
+    :param bool beyond: Whether the new values lie beyond a configured bound.
     :return str: The remedy clause.
     """
-    sampler = phase.sampler.type
+    grid = phase.sampler.type == "grid"
+    where = " beyond the bound" if beyond else ""
     if not persistent:
-        target = " and raise n_trials to the new grid size" if sampler == "grid" else ""
-        return (
-            f"extend search_space beyond the bound{target} and rerun; {STORAGE_NULL_KEEPS_NOTHING}"
-        )
+        if not grow:
+            return f"raise n_trials and rerun; {STORAGE_NULL_KEEPS_NOTHING}"
+        target = " and raise n_trials to the new grid size" if grid else ""
+        return f"extend search_space{where}{target} and rerun; {STORAGE_NULL_KEEPS_NOTHING}"
     kept = "; the study keeps its finished trials"
-    if sampler == "grid" and _grid_axis_kind(param) != "categorical":
-        return f"add values beyond the bound to search_space and raise n_trials to cover the enlarged grid{kept}"
-    if sampler == "cmaes":
-        return "add a seeded random or TPE phase over the wider range, " + STANDALONE_PHASE.format(
-            phase=phase.name
+    if not grow:
+        return f"raise n_trials to search further{kept}"
+    standalone = STANDALONE_PHASE.format(phase=phase.name)
+    if phase.sampler.type == "cmaes":
+        return f"add a seeded random or TPE phase over the wider range, {standalone}"
+    in_place = [
+        name
+        for name in grow
+        if (grid and _grid_axis_kind(phase.search_space[name]) != "categorical")
+        or (not grid and not isinstance(phase.search_space[name], CategoricalParam))
+    ]
+    choices = [name for name in grow if name not in in_place]
+    # Name the keys only when the two ways split them.
+    split = bool(in_place and choices)
+    remedies = []
+    if in_place:
+        keys = f" of {', '.join(in_place)}" if split else ""
+        remedies.append(
+            f"add values{keys}{where} to search_space and raise n_trials to cover the enlarged grid{kept}"
+            if grid
+            else f"widen the range in search_space and raise n_trials{kept}"
         )
-    if isinstance(param, CategoricalParam):
-        return "add a phase over values beyond the bound, " + STANDALONE_PHASE.format(
-            phase=phase.name
-        )
-    return f"widen the range in search_space and raise n_trials{kept}"
+    if choices:
+        keys = f" of {', '.join(choices)}" if split else ""
+        values = "values beyond the bound" if beyond else "other values"
+        remedies.append(f"add a phase over {values}{keys}, {standalone}")
+    return "; or ".join(remedies)
 
 
 def _inherited_advisory(
@@ -624,24 +644,19 @@ def _inherited_advisory(
     sign = 1.0 if experiment.metric.goal == "minimize" else -1.0
     if sign * metric < sign * measured.metric:
         return None
-    search = (
-        "add values to search_space and raise n_trials to cover the enlarged grid"
-        if phase.sampler.type == "grid"
-        else "raise n_trials to search further"
-    )
-    kept = (
-        "the study keeps its finished trials"
-        if experiment.persistent
-        else STORAGE_NULL_KEEPS_NOTHING
-    )
+    # A whole grid has tried every value it holds, so searching further needs new ones; a
+    # partial grid still has cells for a raised n_trials.
+    whole_grid = phase.sampler.type == "grid" and phase.n_trials >= grid_cardinality(phase)
+    grow = list(phase.search_space) if whole_grid else []
     name = experiment.metric.name
     return Advisory(
         f"no trial beat the configuration it inherited: winner {name} {objective_text(metric)}, "
         f"{parent} winner trial {measured.trial_number} measured "
         f"{objective_text(measured.metric)} at {' '.join(param_facts(baselines))}",
         (
-            f"{search} ({kept}), or remove {', '.join(phase.search_space)} from search_space so "
-            "later phases keep the inherited value",
+            _search_further(phase, grow, persistent=experiment.persistent, beyond=False),
+            f"or remove {', '.join(phase.search_space)} from search_space so later phases keep "
+            "the inherited value",
         ),
     )
 

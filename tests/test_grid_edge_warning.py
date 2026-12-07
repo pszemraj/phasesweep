@@ -422,8 +422,8 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
     expected = (
         f"no trial beat the configuration it inherited: winner objective {lr.metric:g}, depth "
         f"winner trial {depth.trial_number} measured {depth.metric:g} at lr=3; add values to "
-        "search_space and raise n_trials to cover the enlarged grid (the study keeps its "
-        "finished trials), or remove lr from search_space so later phases keep the inherited "
+        "search_space and raise n_trials to cover the enlarged grid; the study keeps its "
+        "finished trials; or remove lr from search_space so later phases keep the inherited "
         "value"
         if advises
         else None
@@ -564,6 +564,52 @@ def test_a_parent_judged_by_other_gates_measured_nothing_for_the_child(
         {**_save_grid(save_steps=[10, 20]), "gates": child_gates}, parent_gates=parent_gates
     )
     assert (text is not None) is advises
+
+
+_STANDALONE_SAVE = "with no `inherits` and `save`'s other values set in `fixed_overrides`"
+_MORE_TRIALS = "raise n_trials to search further; the study keeps its finished trials"
+
+
+@pytest.mark.parametrize(
+    ("child", "remedy"),
+    [
+        (
+            _save_grid(save_steps=[10, 20]),
+            "add values to search_space and raise n_trials to cover the enlarged grid; "
+            "the study keeps its finished trials",
+        ),
+        (_save_grid(tag=["a", "b"]), f"add a phase over other values, {_STANDALONE_SAVE}"),
+        (
+            {**_save_grid(save_steps=[10, 20], tag=["a", "b"]), "n_trials": 4},
+            "add values of save_steps to search_space and raise n_trials to cover the enlarged "
+            "grid; the study keeps its finished trials; or add a phase over other values of tag, "
+            f"{_STANDALONE_SAVE}",
+        ),
+        (
+            {**_save_grid(tag=["a", "b", "c"]), "allow_partial_grid": True},
+            _MORE_TRIALS,
+        ),
+        (
+            {
+                "sampler": {"type": "random", "seed": 0},
+                "search_space": {"save_steps": {"type": "int", "low": 10, "high": 30}},
+            },
+            _MORE_TRIALS,
+        ),
+    ],
+    ids=["growable-grid", "choices-grid", "mixed-grid", "partial-grid", "random"],
+)
+def test_the_inherited_advisory_names_only_extensions_optuna_accepts(
+    child: dict[str, object], remedy: str
+) -> None:
+    """New choices for a categorical grid axis need a phase of their own, as the edge advisory says, and a partial grid still has cells for more trials."""
+    space = json_object(child["search_space"])
+    start = " ".join(f"{key}={20 if key == 'save_steps' else 'a'}" for key in space)
+    assert _inherited_text(child) == (
+        "no trial beat the configuration it inherited: winner objective 0.6, lr winner trial 0 "
+        f"measured 0.5 at {start}; {remedy}; or remove {', '.join(space)} from search_space so "
+        "later phases keep the inherited value"
+    )
 
 
 @pytest.mark.parametrize(
