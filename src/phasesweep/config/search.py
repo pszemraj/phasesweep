@@ -340,11 +340,11 @@ def _numeric_spellings(text: str) -> str:
 def search_space_warnings(phase: Phase) -> list[str]:
     """Warn about categorical choices that are numeric-looking strings (PyYAML's YAML 1.1 loads ``1e-4`` as text).
 
-    :param Phase phase: Phase whose categorical choices are checked.
-    :return list[str]: One sentence per categorical key with such choices.
+    :param Phase phase: Phase whose search space and repeat values are checked.
+    :return list[str]: One warning per categorical axis with such choices.
     """
     warnings: list[str] = []
-    for key, param in phase.search_space.items():
+    for key, param in sampler_search_space(phase.search_space, phase.repeats).items():
         if not isinstance(param, CategoricalParam):
             continue
         numeric = [choice for choice in param.choices if _is_numeric_string(choice)]
@@ -353,8 +353,13 @@ def search_space_warnings(phase: Phase) -> list[str]:
         shown = [repr(choice) for choice in numeric[:_MAX_REPORTED_CHOICES]]
         if len(numeric) > _MAX_REPORTED_CHOICES:
             shown.append(f"and {len(numeric) - _MAX_REPORTED_CHOICES} more")
+        location = (
+            f"phases[{phase.name}].repeats.values"
+            if phase.repeats is not None and key == phase.repeats.key
+            else f"Phase {phase.name!r}: search_space {key!r}"
+        )
         warnings.append(
-            f"Phase {phase.name!r}: search_space {key!r} has categorical choices that load as "
+            f"{location} has categorical choices that load as "
             f"strings, not numbers: {', '.join(shown)} (YAML 1.1 reads an exponent without a "
             "decimal point and sign as text). Write "
             f"{numeric[0].strip()} as {_numeric_spellings(numeric[0])}, and the rest likewise."

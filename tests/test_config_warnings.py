@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from phasesweep import load_experiment, run_experiment
-from phasesweep.config.models import experiment_warnings
+from phasesweep.config.models import experiment_warnings, plan_warnings
 from tests.conftest import REPO, invoke_cli
 from tests.experiments import json_metric, phase_payload, write_experiment
 from tests.plan_helpers import plan_text
@@ -76,6 +76,28 @@ def test_a_numeric_looking_string_warns_outside_categorical_choices(tmp_path: Pa
     assert any(
         "'decay' in phase 'warm' fixed_overrides is the string '1e-2'" in w for w in warnings
     )
+
+
+def test_numeric_strings_in_repeat_values_warn_once_per_phase(tmp_path: Path) -> None:
+    """Each repeat axis with numeric-looking strings names its values in one warning."""
+    path = write_experiment(
+        tmp_path / "sweep.yaml",
+        phases=[
+            phase_payload(
+                name=name,
+                n_trials=2,
+                sampler={"type": "grid"},
+                search_space={},
+                repeats={"key": "seed", "values": values},
+            )
+            for name, values in [("first", ["0", "1"]), ("second", ["0", "1"]), ("ints", [0, 1])]
+        ],
+    )
+    warnings = plan_warnings(load_experiment(path))
+    assert len(warnings) == 2
+    for name, warning in zip(("first", "second"), warnings, strict=True):
+        assert f"phases[{name}].repeats.values" in warning
+        assert "strings, not numbers: '0', '1'" in warning
 
 
 def test_a_placeholder_outside_trainer_config_warns_that_it_stays_literal(tmp_path: Path) -> None:
