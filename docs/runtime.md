@@ -176,7 +176,7 @@ A fatal objective error logs `FATAL OBJECTIVE ERROR` in `run.log` only, skips th
 | 1 | Failure or refusal that needs action. Read the `fix:` line or OS error. |
 | 2 | Invalid config or command arguments, including an unknown `--from-phase` or refused `init` overwrite. |
 | 70 | Internal error with traceback. |
-| 75 | Retryable refusal, such as a held experiment lock, a tracker that gave no answer, or an active run whose trainer finished but whose result is still unread. See [MLflow delivery](mlflow.md#result-delivery-and-recovery) for `sync-tracking` retries. |
+| 75 | Retryable refusal, such as a held experiment lock, a tracker that gave no answer, an active run whose trainer finished but whose result is still unread, or `sync-tracking` with uploads pending because MLflow gave no answer or a run creation is still inside its `mlflow.timeout_seconds` window. See [MLflow delivery](mlflow.md#result-delivery-and-recovery) for `sync-tracking` retries. |
 | 128 + signal | The controller handled a shutdown signal. See [interrupted trials](#interrupted-trials-rerun). |
 
 A closed pipe or terminal discards further output without changing the outcome. Other write errors, such as a full disk, exit 1. For automatic restarts, see [leaving a sweep unattended](#leaving-a-sweep-unattended). [`mcp call`](mcp.md#calling-a-tool-from-a-shell) uses its own exit statuses.
@@ -246,7 +246,7 @@ optuna trials --study-name '<experiment>::<phase>::<digest>' --storage <ledger_p
 optuna best-trial --study-name '<experiment>::<phase>::<digest>' --storage <ledger_path> --storage-class JournalFileBackend
 ```
 
-Copy `ledger_path` exactly: Optuna creates an empty journal at a path that does not exist yet.
+Copy `ledger_path` exactly: Optuna creates an empty journal at a path that does not exist yet. Optuna lists an `INFEASIBLE` trial as `COMPLETE` and an `INTERRUPTED` one as `FAIL`.
 
 For the web dashboard, install `optuna-dashboard` and serve a copy of the ledger:
 
@@ -391,7 +391,7 @@ A rerun waits for confirmed cleanup of the previous attempt, then uses the same 
 
 An in-place rerun that exits successfully can be scored from [a result an earlier attempt wrote](config.md#objective-evidence-constraints-and-gates), such as when the trainer detects its final checkpoint and exits. Its `reason:` line identifies the earlier result. The [MLflow](mlflow.md#select-metrics-and-require-evidence) and [W&B](config.md#wb-evidence) guides give the corresponding tracker rules. If a successful in-place rerun leaves nothing to score, the trial is interrupted and its rerun starts from step 0 in a fresh directory with no earlier tracker history. A [re-read](#correct-a-reading-setting) with missing evidence fails its read without scheduling this fresh-directory rerun. Failed draws retried after a budget increase follow the same rules as other reruns.
 
-Every trial has a draw position. A trial that is not a rerun takes the next one, 0, 1, 2 and so on, and a rerun takes its source's. Samplers draw by position rather than trial number, so an interruption never repeats or skips a draw; a discrete space can still yield the same configuration twice. Grid and seeded random reproduce an uninterrupted run at any `n_jobs`; seeded TPE and CMA-ES do at `n_jobs: 1`, given the same trial values. [Invariant 29](invariants.md#29-a-seeded-phase-draws-by-position-so-an-interruption-never-repeats-or-skips-a-draw) gives the position contract. Grid shuffles with a fixed seed when none is set, so it reproduces unseeded too. `validate` and the dry run print this per phase as `(resumable, reproducible)` or `(resumable)`; on `storage: null`, where nothing resumes, they print `(reproducible, not resumable: in-memory storage)` or `(not resumable: in-memory storage)`. To have the command rerun by itself after an interruption, see [leaving a sweep unattended](#leaving-a-sweep-unattended).
+Every trial has a draw position. A trial that is not a rerun takes the next one, 0, 1, 2 and so on, and a rerun takes its source's. Samplers draw by position rather than trial number, so an interruption never repeats or skips a draw; a discrete space can still yield the same configuration twice. Grid and seeded random reproduce an uninterrupted run at any `n_jobs`; seeded TPE and CMA-ES do at `n_jobs: 1`, given the same trial values. [Invariant 29](invariants.md#29-a-seeded-phase-draws-by-position-so-an-interruption-never-repeats-or-skips-a-draw) gives the position contract. Grid shuffles with a fixed seed when none is set, so it reproduces unseeded too. `validate` and the dry run print each phase's capability as `resumable, reproducible` or `resumable`; on `storage: null`, where nothing resumes, as `reproducible, not resumable: in-memory storage` or `not resumable: in-memory storage`. When every phase agrees, one line such as `every phase is resumable, reproducible` replaces the per-phase lines. To have the command rerun by itself after an interruption, see [leaving a sweep unattended](#leaving-a-sweep-unattended).
 
 ### Leaving a sweep unattended
 
