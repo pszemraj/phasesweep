@@ -1013,12 +1013,21 @@ def _recovery_advice(
     retiring = _retiring_raise(phase, trials, abort)
     step = _raised_target_step(phase, trials)
     # The current target still leaves trials, so the raise only has to lift the abort over them.
-    if step is None and retiring is not None:
-        above = _tripped_streak(abort) if retiring == "max_consecutive_failures" else target
-        left = _trial_target(phase, trials) - len(_finished_trials(trials))
+    finished = len(_finished_trials(trials))
+    if step is None and retiring == "max_consecutive_failures":
+        left = _trial_target(phase, trials) - finished
         step = (
-            f"raise phases[{name}].{retiring} above {above} and rerun to run the "
-            f"{plural(left, 'trial')} still left."
+            f"raise phases[{name}].max_consecutive_failures above {_tripped_streak(abort)} and "
+            f"rerun to run the {plural(left, 'trial')} still left."
+        )
+    elif step is None and retiring == "n_trials":
+        # A raised target runs what the completion rule gives it, not what the current target
+        # leaves: one more trial, or under seeded random repeats a whole group past a lapsed retry.
+        raised = phase.model_copy(update={"n_trials": target + 1})
+        runs = _trial_target(raised, trials) - finished
+        step = (
+            f"raise phases[{name}].n_trials from {target} to {target + 1} and rerun to run "
+            f"{plural(runs, 'more trial')}."
         )
     if step is not None and abort.get("policy") == "unsafe_process_cleanup":
         return f"{lead}Phase {name} was aborted for unconfirmed trial cleanup, which is now confirmed; {step}"

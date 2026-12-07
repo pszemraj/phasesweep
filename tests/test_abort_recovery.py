@@ -11,12 +11,14 @@ import pytest
 
 from phasesweep import run_experiment
 from phasesweep.config.models import Experiment
+from phasesweep.config.search import Repeats
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
     TrialTargetRefusedError,
 )
 from phasesweep.engine.ledger import _resolve_storage
+from phasesweep.engine.optuna import _trial_target
 from phasesweep.engine.paths import _last_successful_generation_path
 from phasesweep.engine.state import (
     PHASE_RECOVERY_ATTR,
@@ -28,6 +30,7 @@ from phasesweep.engine.study_policy import (
     _load_phase_policy_state,
 )
 from phasesweep.engine.trial import _environment_identity
+from phasesweep.mcp.failures import terminal_failure_payload
 from phasesweep.runtime.gpu import GpuPool
 from tests.conftest import (
     cli_refusal_text,
@@ -301,9 +304,9 @@ def test_raised_failure_limit_retires_a_streak_abort_while_trials_remain(tmp_pat
 def _abort_fatally(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **phase: object
 ) -> tuple[Experiment, Path]:
-    """Run a three-trial phase whose first trial hits an unexpected objective error.
+    """Run a phase, three trials by default, whose first trial hits an unexpected objective error.
 
-    :param object phase: Phase fields that replace the seeded random sampler default.
+    :param object phase: Phase fields that replace the three-trial seeded random default.
     :return tuple[Experiment, Path]: The aborted experiment, and the log that gains a line
         for every trainer launch, which the abort stopped before the first.
     """
@@ -322,10 +325,9 @@ def _abort_fatally(
     experiment = make_experiment(
         persistent=tmp_path,
         trainer=trainer,
-        n_trials=3,
         max_consecutive_failures=2,
         gpu_policy="none",
-        **{"sampler": {"type": "random", "seed": 7}, **phase},
+        **{"n_trials": 3, "sampler": {"type": "random", "seed": 7}, **phase},
     )
 
     def explode(*args: object, **kwargs: object) -> None:
@@ -368,6 +370,39 @@ def test_raised_failure_limit_does_not_retire_a_fatal_abort(
     recovered = roomy.model_copy(update={"phases": [raised_target]})
     assert run_experiment(recovered)["p"].metric == pytest.approx(0.5)
     assert len(calls.read_text().splitlines()) == 3
+
+
+@pytest.mark.integration
+def test_a_fatal_abort_with_members_left_names_the_raise_and_the_trials_it_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seeded random with repeats aborted fatally with members left: the advice names the smallest raised target and the trials the completion rule gives it, not those the current target leaves, that raise runs exactly those, and the agent hears of the logged error, not a streak."""
+    initial, calls = _abort_fatally(
+        tmp_path, monkeypatch, n_trials=5, repeats=Repeats(key="seed", values=[1, 2, 3])
+    )
+    trials = phase_study(initial).get_trials(deepcopy=False)
+    raised_phase = initial.phases[0].model_copy(update={"n_trials": 6})
+    # The fatal trial is the one finished; its group's retry lapses once 6 draws a second group.
+    left, runs = (_trial_target(phase, trials) - 1 for phase in (initial.phases[0], raised_phase))
+    assert (left, runs) == (3, 5)
+
+    with pytest.raises(PhaseAbortRefusedError, match="previously aborted") as refused:
+        run_experiment(initial)
+    assert str(refused.value.remediation).endswith(
+        f"raise phases[p].n_trials from 5 to 6 and rerun to run {runs} more trials."
+    )
+    agent = str(
+        terminal_failure_payload(
+            refused.value, run_id="r0", stage="preflight", cleanup_confirmed=True
+        )["remediation"]
+    )
+    assert agent.startswith("A fatal error recorded in phase `p`"), agent
+    assert "streak" not in agent and "`logs/r0.log`" in agent
+    assert "raise `phases[p].n_trials` above the target it aborted at" in agent
+    assert not calls.exists()
+
+    run_experiment(initial.model_copy(update={"phases": [raised_phase]}))
+    assert len(calls.read_text().splitlines()) == runs
 
 
 @pytest.mark.parametrize(
