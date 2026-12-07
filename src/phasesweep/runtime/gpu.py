@@ -420,12 +420,30 @@ class GpuPool:
             log.info("GPU isolation disabled by gpu_policy='none'.")
             return cls(devices=[])
 
-        if sys.platform == "darwin":
-            if explicit is not None and not preview:
+        macos = sys.platform == "darwin"
+        # Explicit configuration always wins, even at n_jobs==1.
+        if explicit is not None:
+            if macos and not preview:
                 raise GpuConfigurationError(
                     "gpu_ids and gpu_devices are unavailable on macOS.",
                     remediation="Remove gpu_ids and gpu_devices from the phase.",
                 )
+            requested = [str(token) for token in explicit]
+            # A macOS preview has only the tokens. UUID matching is case-insensitive.
+            bound = (
+                [GpuDevice(token, lock_token=token.lower()) for token in requested]
+                if macos
+                else _bind_lock_identities(requested)
+            )
+            if policy == "whole_node":
+                _require_distinct_whole_node_devices(requested, bound)
+            devices = _dedupe_by_lock_identity(bound, phase.name)
+            _log_pool_size(
+                phase.name, n_jobs, [device.visible_token for device in devices], "configured"
+            )
+            return cls(devices=devices, whole_node=policy == "whole_node")
+
+        if macos:
             if platform.machine().lower() in {"arm64", "aarch64"}:
                 devices = [GpuDevice("mps")]
                 _log_pool_size(phase.name, n_jobs, ["mps"], "discovered")
@@ -434,18 +452,6 @@ class GpuPool:
                 log.info("No GPUs detected on this Intel Mac; phase will run without GPU leases.")
                 return cls(devices=[])
             raise _no_gpus_parallel(n_jobs, host=" on this Intel Mac")
-
-        # Explicit configuration always wins, even at n_jobs==1.
-        if explicit is not None:
-            requested = [str(token) for token in explicit]
-            bound = _bind_lock_identities(requested)
-            if policy == "whole_node":
-                _require_distinct_whole_node_devices(requested, bound)
-            devices = _dedupe_by_lock_identity(bound, phase.name)
-            _log_pool_size(
-                phase.name, n_jobs, [device.visible_token for device in devices], "configured"
-            )
-            return cls(devices=devices, whole_node=policy == "whole_node")
 
         user_cvd = (
             os.environ.get("CUDA_VISIBLE_DEVICES")

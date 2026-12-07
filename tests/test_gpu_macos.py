@@ -28,6 +28,7 @@ def apple_silicon(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr("phasesweep.runtime.gpu._detect_gpu_inventory", refuse_cuda_probe)
     monkeypatch.setattr("phasesweep.runtime.gpu._nvidia_driver_reports_gpus", refuse_cuda_probe)
+    monkeypatch.setattr("phasesweep.runtime.gpu._detect_mig_uuid_set", refuse_cuda_probe)
 
 
 @pytest.mark.parametrize("policy", ["single_per_trial", "whole_node"])
@@ -79,6 +80,54 @@ def test_intel_mac_has_no_gpu_pool(monkeypatch: pytest.MonkeyPatch) -> None:
             assert assignment.lease_fds == ()
     with pytest.raises(GpuConfigurationError, match="no GPUs detected on this Intel Mac"):
         GpuPool.for_phase(make_experiment(n_jobs=2).phases[0])
+
+
+@pytest.mark.parametrize("machine", ["x86_64", "arm64"])
+@pytest.mark.parametrize(
+    ("policy", "n_jobs", "gpu_options", "slots"),
+    [
+        pytest.param("single_per_trial", 2, {"gpu_ids": [0, 1]}, [["0"], ["1"]], id="per-trial"),
+        pytest.param(
+            "whole_node",
+            1,
+            {"gpu_devices": ["GPU-one", "GPU-two"]},
+            [["GPU-one", "GPU-two"]],
+            id="whole-node",
+        ),
+    ],
+)
+def test_macos_preview_uses_configured_devices(
+    monkeypatch: pytest.MonkeyPatch,
+    machine: str,
+    policy: GpuPolicy,
+    n_jobs: int,
+    gpu_options: dict[str, object],
+    slots: list[list[str]],
+) -> None:
+    """Preview derives slots from the configured devices on either Mac architecture."""
+    monkeypatch.setattr("phasesweep.runtime.gpu.platform.machine", lambda: machine)
+    phase = make_experiment(gpu_policy=policy, n_jobs=n_jobs, **gpu_options).phases[0]
+
+    with pytest.raises(GpuConfigurationError, match="unavailable on macOS"):
+        GpuPool.for_phase(phase)
+
+    pool = GpuPool.for_phase(phase, preview=True)
+    assert [[device.visible_token for device in slot] for slot in pool._available] == slots
+
+
+@pytest.mark.parametrize(
+    ("tokens", "message"),
+    [
+        pytest.param(["MIG-one", "GPU-two"], "whole_node.*MIG tokens", id="mig"),
+        pytest.param(["GPU-abc", "gpu-ABC"], "same physical GPU", id="uuid-case"),
+    ],
+)
+def test_macos_preview_refuses_invalid_whole_node_devices(tokens: list[str], message: str) -> None:
+    """Preview refuses whole-node assignments the CUDA tokens alone show are invalid."""
+    phase = make_experiment(gpu_policy="whole_node", gpu_devices=tokens).phases[0]
+
+    with pytest.raises(GpuConfigurationError, match=message):
+        GpuPool.for_phase(phase, preview=True)
 
 
 def test_macos_validate_and_dry_run_accept_devices_for_the_host_that_runs_the_sweep(
