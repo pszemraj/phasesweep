@@ -332,6 +332,24 @@ def test_status_reports_the_target_the_engine_completes_at(
     assert (mcp_phase["target_finished_trials"], mcp_phase["remaining_trials"]) == (3, 0)
 
 
+@pytest.mark.integration
+def test_a_phase_without_a_study_reports_the_target_the_engine_completes_at(
+    tmp_path: Path,
+) -> None:
+    """Status and the trial table report a seeded random repeats target the way the run will print it before the phase starts."""
+    trainer = _seed_trainer(tmp_path)
+    first = Phase(name="a", n_trials=1)
+    run_experiment(make_experiment(persistent=tmp_path, trainer=trainer, phases=[first]))
+    experiment = make_experiment(
+        persistent=tmp_path, trainer=trainer, phases=[first, _repeats_phase(n_trials=4)]
+    )
+
+    (_, fresh) = experiment_status(experiment)["phases"]
+    (_, empty) = read_trial_tables(experiment).phases
+
+    assert (fresh["n_trials"], empty.target) == (3, 3)
+
+
 def test_a_recovered_trial_line_counts_against_the_effective_target(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

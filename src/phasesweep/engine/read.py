@@ -1057,10 +1057,12 @@ def _read_status(
             PhaseStatus(
                 phase=phase.name,
                 stats=stats,
+                # Unread trials leave the target at n_trials; a phase with no study yet
+                # completes where a fresh one does.
                 target=(
-                    phase.n_trials
-                    if study is None
-                    else _trial_target(phase, study.get_trials(deepcopy=False))
+                    _trial_target(phase, () if study is None else study.get_trials(deepcopy=False))
+                    if stats.available
+                    else phase.n_trials
                 ),
                 generation_trials=(
                     dict(stats.generation_counts.get(trial_scope_generation_id, {}))
@@ -1459,7 +1461,7 @@ def _trial_table(
         columns=columns,
         rows=tuple(rows),
         finished=len(_finished_trials(trials)),
-        target=phase.n_trials if study is None else _trial_target(phase, trials),
+        target=_trial_target(phase, trials) if available else phase.n_trials,
         uncounted=tuple(
             (state, states_counted[state])
             for state in TRIAL_STATE_NAMES
