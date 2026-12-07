@@ -334,6 +334,7 @@ def select_winner(
     flagged = _describe_flagged(confound, winner_trial=best.number, trials=trials, groups=groups)
     if flagged and emit_advisories:
         log.warning(PhaseWarning(phase_name or study.study_name, "; ".join(flagged)))
+    environment_digest = str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR])
     advisory_facts: list[str] = []
     if phase is not None and emit_advisories:
         params = best.params if winning is None else winning.params
@@ -343,13 +344,14 @@ def select_winner(
             if winning is None or groups is None
             else _cost_advisory(phase, winning, groups, goal=experiment.metric.goal)
         )
-        start = _inherited_advisory(experiment, phase, metric, inherited or {})
+        start = _inherited_advisory(
+            experiment, phase, metric, inherited or {}, trainer_env_digest=environment_digest
+        )
         for advisory in (edge, cost, start):
             if advisory is not None:
                 log.warning(PhaseWarning(phase.name, advisory.text))
                 advisory_facts.append(advisory.fact)
 
-    environment_digest = str(best.user_attrs[TRAINER_ENV_DIGEST_ATTR])
     winner = Winner(
         trial_number=best.number,
         params={
@@ -600,19 +602,29 @@ def _trial_devices(phase: Phase) -> tuple[str, JsonValue]:
 
 
 def _inherited_advisory(
-    experiment: Experiment, phase: Phase, metric: float, inherited: Mapping[str, Winner]
+    experiment: Experiment,
+    phase: Phase,
+    metric: float,
+    inherited: Mapping[str, Winner],
+    *,
+    trainer_env_digest: str | None,
 ) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
-    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats`` and the same ``gates``, in any order, on the same devices (:func:`_trial_devices`): a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects, and on other devices it trained differently. Without such a parent, a fixed override that changes the input, or a baseline the trainer keeps as its own default, there is nothing to compare and nothing is said.
+    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats`` and the same ``gates``, in any order, on the same devices (:func:`_trial_devices`) and under the same recorded trainer environment: a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects, and on other devices it trained differently. Without such a parent, a fixed override that changes the input, or a baseline the trainer keeps as its own default, there is nothing to compare and nothing is said.
 
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
     :param float metric: The winner's metric, its group's reduced value under repeats.
     :param Mapping[str, Winner] inherited: The parents' winners by phase name.
+    :param str | None trainer_env_digest: The selected trial's recorded trainer environment.
     :return Advisory | None: The advisory, or ``None`` when the winner is better or no parent measured the configuration.
     """
-    if not phase.search_space or any(name not in inherited for name in phase.inherits):
+    if (
+        trainer_env_digest is None
+        or not phase.search_space
+        or any(name not in inherited for name in phase.inherits)
+    ):
         return None
     layer = _inherited_override_payload(phase, inherited)
     try:
@@ -637,6 +649,7 @@ def _inherited_advisory(
                 for name in phase.inherits
                 if (winner := inherited[name]).trial_number >= 0
                 and math.isfinite(winner.metric)
+                and winner.trainer_env_digest == trainer_env_digest
                 and phases[name].repeats == phase.repeats
                 and sorted(gate.model_dump_json() for gate in phases[name].gates) == gates
                 and _trial_devices(phases[name]) == devices

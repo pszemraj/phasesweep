@@ -515,6 +515,42 @@ def test_a_published_child_is_compared_with_the_parent_it_inherited(tmp_path: Pa
     assert child.inherited_advisory is None
 
 
+@pytest.mark.integration
+def test_inherited_advice_requires_the_same_recorded_trainer_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A carried parent's measurement from another trainer environment does not judge a child."""
+    trainer = write_trainer(
+        tmp_path / "trainer.py",
+        """
+        import argparse
+        import os
+
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--lr", type=int)
+        args, _ = parser.parse_known_args()
+        baseline = 0 if os.environ["TZ"] == "Europe/Berlin" else 10
+        print(f"x={baseline if args.lr == 3 else args.lr}")
+        """,
+    )
+    parent = Phase(name="parent", fixed_overrides={"depth": 2}, n_trials=1, gpu_policy="none")
+    child = _grid("lr", [1, 2], inherits=["parent"])
+    base = make_experiment(
+        persistent=tmp_path, trainer=trainer, trainer_config={"lr": 3}, phases=[parent]
+    )
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    assert run_experiment(base)["parent"].metric == 0.0
+
+    experiment = base.model_copy(update={"phases": [parent, child]})
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    winners = run_experiment(experiment, from_phase="lr")
+    assert winners["parent"].trainer_env_digest != winners["lr"].trainer_env_digest
+    assert winners["lr"].metric == 1.0
+    assert winners["lr"].advisory_facts == ()
+    view = {item.phase: item for item in read_result(experiment)[1]}["lr"]
+    assert view.inherited_advisory is None
+
+
 _CHECKPOINT_10 = {"type": "required_file", "path": "checkpoint-10/model.bin"}
 _CONFIG_SAVED = {"type": "required_file", "path": "config.json"}
 
@@ -532,8 +568,16 @@ def _inherited_text(
         trainer_config={"lr": 1, "save_steps": 20, "tag": "a"},
         phases=[measuring, phase],
     )
-    measured = Winner(trial_number=0, params={"lr": 1}, effective_overrides={"lr": 1}, metric=0.5)
-    advisory = _inherited_advisory(experiment, phase, 0.6, {"lr": measured})
+    measured = Winner(
+        trial_number=0,
+        params={"lr": 1},
+        effective_overrides={"lr": 1},
+        metric=0.5,
+        trainer_env_digest="a" * 64,
+    )
+    advisory = _inherited_advisory(
+        experiment, phase, 0.6, {"lr": measured}, trainer_env_digest=measured.trainer_env_digest
+    )
     return None if advisory is None else advisory.text
 
 

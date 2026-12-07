@@ -550,7 +550,13 @@ def phase_winner_view(
         )
         edge_status = "not_at_edge" if edge is None else "available"
     start = (
-        _inherited_advisory(experiment, phase, winner.metric, inherited or {})
+        _inherited_advisory(
+            experiment,
+            phase,
+            winner.metric,
+            inherited or {},
+            trainer_env_digest=winner.trainer_env_digest,
+        )
         if config_matches and phase is not None
         else None
     )
