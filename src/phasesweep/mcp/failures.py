@@ -28,6 +28,7 @@ from phasesweep.engine.errors import (
     ReplayWithoutFeasibleTrialError,
     ResumeBoundsChangedError,
     ResumeWinnerMissingError,
+    RetiringRaise,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
     StudyStorageUnavailableError,
@@ -540,24 +541,54 @@ def _cleanup_abort_wording(error: PhaseSweepError, effect: str) -> str | None:
 
 
 _BOUNDS = "`metric.min`, `metric.max` or a constraint bound"
+# Either correction stands alone: the next launch re-judges the recorded trials under corrected
+# bounds, or re-reads their kept evidence under a corrected extractor, and replays the failure
+# streak under the result, without retraining. A fixed trainer runs again only with a raise.
+_CORRECTIONS = f"correct {_BOUNDS} to re-judge the trials or the `metric` extractor to re-read them"
 
 
-def _change_search(exhausted: ExhaustedTarget | None) -> str:
-    """Name a way to try other configurations.
+def _raise_step(phase: str | None, key: RetiringRaise) -> str:
+    """Name the raise that runs more of a phase and what it runs.
 
+    :param str | None phase: The phase, if the error records it.
+    :param RetiringRaise key: ``n_trials``, which buys trials past a met target, or
+        ``max_consecutive_failures``, which runs the trials the current target still leaves.
+    :return str: A lower-case step ending without punctuation.
+    """
+    runs = (
+        "to run the trials still left"
+        if key == "max_consecutive_failures"
+        else "so more trials run"
+    )
+    return f"raise {_phase_key(phase, key)} {runs}"
+
+
+def _change_search(phase: str | None, exhausted: ExhaustedTarget | None) -> str:
+    """Name a way to try other configurations once every draw of a phase was measured.
+
+    A grid that gains values is refused below a target that covers its new cells, and a raised
+    target is also what retires an abort, so the step names both.
+
+    :param str | None phase: The phase, if the error records it.
     :param ExhaustedTarget | None exhausted: The kind of phase with no trial capacity left.
     :return str: A lower-case step ending without punctuation.
     """
     if exhausted == "fixed":
         return "give the phase a new `name` to try a different configuration"
-    return "change the search space"
+    return (
+        f"add values to the search space and raise {_phase_key(phase, 'n_trials')} to cover "
+        "the new cells"
+    )
 
 
 def _target_wording(error: PhaseSweepError, run_id: str) -> str:
-    """Name the ``n_trials`` bound, the cleanup recovery, or the raise that retires a standing abort.
+    """Name the ``n_trials`` bound, the cleanup recovery, or the way past a standing abort.
+
+    A streak abort is replayed under the current bounds and extractor, so a correction alone
+    retires it; any other abort records a fatal error that only a raised ``n_trials`` retires.
 
     :param PhaseSweepError error: A refused target, or a standing abort.
-    :param str run_id: Run whose log names a bound the error does not record.
+    :param str run_id: Run whose log names a bound or fatal error the error does not record.
     :return str: The remediation.
     """
     if isinstance(error, TrialTargetRefusedError):
@@ -575,10 +606,22 @@ def _target_wording(error: PhaseSweepError, run_id: str) -> str:
     phase = error.phase if isinstance(error, PhaseAbortRefusedError) else None
     retiring = error.retiring_raise if isinstance(error, PhaseAbortRefusedError) else None
     exhausted = error.exhausted_target if isinstance(error, PhaseAbortRefusedError) else None
+    policy = error.abort_policy if isinstance(error, PhaseAbortRefusedError) else None
+    change_search = _change_search(phase, exhausted)
+    if policy != "max_consecutive_failures":
+        step = (
+            f"fix that error {_logged(run_id)} and raise {_phase_key(phase, 'n_trials')} above "
+            "the target it aborted at"
+            if retiring is not None
+            else change_search
+        )
+        return f"A fatal error recorded in {_phase_named(phase)} stops it before any trial. " + (
+            _relaunch(step)
+        )
     step = (
-        f"fix the trainer or the metric bounds, or raise {_phase_key(phase, retiring)}"
+        f"{_CORRECTIONS}, or fix the trainer and {_raise_step(phase, retiring)}"
         if retiring is not None
-        else f"correct {_BOUNDS} to re-judge the trials, or {_change_search(exhausted)}"
+        else f"{_CORRECTIONS}, or {change_search}"
     )
     return f"A recorded failure streak stops {_phase_named(phase)} before any trial. " + (
         _relaunch(step)
@@ -608,6 +651,9 @@ def _environment_wording(error: PhaseSweepError, run_id: str) -> str:
 def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
     """Name what gives a phase without a feasible trial one: the trainer, bounds or budget.
 
+    Such a phase either met its target or stopped on a failure streak, never on a fatal error,
+    which ends the run as itself; so without a retiring raise, a raised ``n_trials`` runs more.
+
     :param PhaseSweepError error: A failed, infeasible or replayed phase.
     :param str _run_id: Unused.
     :return str: The remediation.
@@ -617,16 +663,13 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
     phase = error.phase if isinstance(error, NoFeasibleTrialError) else None
     exhausted = error.exhausted_target if isinstance(error, NoFeasibleTrialError) else None
     retiring = error.retiring_raise if isinstance(error, NoFeasibleTrialError) else None
-    # An abort names only the raise that retires it.
-    retire = "" if retiring is None else f", or raise {_phase_key(phase, retiring)}"
-    n_trials = _phase_key(phase, "n_trials")
+    # An abort names only the raise that retires it; any other phase met its target.
+    more = _raise_step(phase, retiring or "n_trials")
     rejudge = f"correct {_BOUNDS} to re-judge the trials"
-    change_search = _change_search(exhausted)
+    change_search = _change_search(phase, exhausted)
     if isinstance(error, ReplayWithoutFeasibleTrialError):
         step = (
-            f"{rejudge}, or {change_search}"
-            if exhausted is not None
-            else f"raise {n_trials} so new trials run, or {rejudge}"
+            f"{rejudge}, or {change_search}" if exhausted is not None else f"{more}, or {rejudge}"
         )
         return (
             f"The recorded trials of {_phase_named(phase)} already meet its `n_trials` and none "
@@ -636,16 +679,14 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
         return (
             f"Every trial of {_phase_named(phase)} fell outside a metric bound or constraint. "
             + _relaunch(
-                f"correct {_BOUNDS}, which re-judges the recorded trials "
-                f"without retraining, or {change_search}{retire}"
+                f"correct {_BOUNDS}, which re-judges the recorded trials without retraining, "
+                f"or {change_search if exhausted is not None else more}"
             )
         )
     if exhausted is not None:
-        step = f"{rejudge}, or {change_search}"
-    elif retiring == "max_consecutive_failures":
-        step = f"fix the trainer or the `metric` settings{retire} to run the trials still left"
+        step = f"{_CORRECTIONS}, or {change_search}"
     else:
-        step = f"fix the trainer or the `metric` settings, or raise {n_trials} to retry the failed configurations"
+        step = f"{_CORRECTIONS}, or fix the trainer and {more}"
     return (
         f"A trial of {_phase_named(phase)} failed (trainer exit, unreadable objective or "
         "non-finite metric) and none finished feasible; finished trials are kept. "

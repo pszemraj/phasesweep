@@ -159,7 +159,9 @@ def test_replayed_infeasible_grid_advises_only_available_work(
     assert "launched no trial" in cli_error
     assert len(calls.read_text().splitlines()) == 2
 
-    assert "raise" not in mcp_remedy
+    # A raised target alone is refused above; it runs only the cells added values make.
+    assert "so more trials run" not in mcp_remedy
+    assert "add values to the search space and raise `phases[p].n_trials`" in mcp_remedy
     for remedy in (cli_error, mcp_remedy):
         assert "metric.max" in remedy
         assert "search space" in remedy

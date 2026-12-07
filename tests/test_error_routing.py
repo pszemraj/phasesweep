@@ -21,6 +21,7 @@ from phasesweep.engine.attempts import (
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     ArtifactRootConflictError,
+    ExhaustedTarget,
     ExperimentLockBusyError,
     IncompleteJournalRecordError,
     LaunchEnvironmentError,
@@ -279,6 +280,131 @@ def test_a_cleanup_abort_asks_for_recovery_then_a_raised_target(
     assert "`phases[p].n_trials` above the target it aborted at" in text
     for streak_step in ("streak", "max_consecutive_failures", "trainer", "metric"):
         assert streak_step not in text, text
+
+
+_STREAK_POLICY = "max_consecutive_failures"
+
+
+@pytest.mark.parametrize(
+    ("policy", "measured"),
+    [
+        ("active_attempt_persistence", False),
+        ("unexpected_objective_exception", False),
+        ("active_attempt_persistence", True),
+        ("unexpected_objective_exception", True),
+        ("unsafe_process_cleanup", True),
+    ],
+)
+def test_a_fatal_abort_names_the_logged_error_then_a_raised_target(
+    policy: str, measured: bool
+) -> None:
+    """A standing abort for a fatal error tripped no streak, and no corrected bound retires it: the operator fixes the error the run's log names, then raises ``n_trials``, or, once every draw was measured, tries another configuration."""
+    error = PhaseAbortRefusedError(
+        "m",
+        phase="p",
+        abort_policy=policy,
+        retiring_raise=None if measured else "n_trials",
+        exhausted_target="fixed" if measured else None,
+    )
+    failure = terminal_failure_payload(
+        error, run_id="r0", stage="preflight", cleanup_confirmed=True
+    )
+    text = failure["remediation"]
+
+    assert failure["code"] == "trial_target_refused"
+    assert text.startswith("A fatal error recorded in phase `p` stops it before any trial."), text
+    if measured:
+        assert "new `name`" in text and "raise" not in text, text
+    else:
+        assert text.index("`logs/r0.log`") < text.index(
+            "raise `phases[p].n_trials` above the target it aborted at"
+        )
+    for streak_step in ("streak", "max_consecutive_failures", "trainer", "metric"):
+        assert streak_step not in text, text
+
+
+@pytest.mark.parametrize(
+    ("error_type", "retiring", "purpose"),
+    [
+        (PhaseAbortRefusedError, "n_trials", "so more trials run"),
+        (PhaseAbortRefusedError, "max_consecutive_failures", "to run the trials still left"),
+        (PhaseTrialsFailedError, "n_trials", "so more trials run"),
+        (PhaseTrialsFailedError, "max_consecutive_failures", "to run the trials still left"),
+        (PhaseTrialsFailedError, None, "so more trials run"),
+    ],
+    ids=["standing", "standing-trials-left", "live", "live-trials-left", "met-target"],
+)
+def test_a_trainer_fix_comes_with_its_raise_and_a_correction_stands_alone(
+    error_type: type[PhaseAbortRefusedError | PhaseTrialsFailedError],
+    retiring: RetiringRaise | None,
+    purpose: str,
+) -> None:
+    """A corrected bound or extractor re-judges or re-reads the recorded trials on its own, while a fixed trainer runs again only with the raise that retires the streak, or, without one, that buys trials past the met target."""
+    error = error_type(
+        "m",
+        phase="p",
+        abort_policy=None if retiring is None else _STREAK_POLICY,
+        retiring_raise=retiring,
+    )
+    text = terminal_failure_payload(error, run_id="r0", stage="execution", cleanup_confirmed=True)[
+        "remediation"
+    ]
+
+    assert (
+        "Ask the operator to correct `metric.min`, `metric.max` or a constraint bound to "
+        "re-judge the trials or the `metric` extractor to re-read them, or fix the trainer and "
+        f"raise `phases[p].{retiring or 'n_trials'}` {purpose}, then launch again."
+    ) in text, text
+    assert "fix the trainer or" not in text and "retry the failed configurations" not in text
+
+
+_GROWN_GRID = "add values to the search space and raise `phases[p].n_trials` to cover the new cells"
+
+
+@pytest.mark.parametrize(
+    ("error_type", "policy", "retiring", "exhausted", "step"),
+    [
+        (
+            PhaseTrialsInfeasibleError,
+            None,
+            None,
+            None,
+            "raise `phases[p].n_trials` so more trials run",
+        ),
+        (
+            PhaseTrialsInfeasibleError,
+            _STREAK_POLICY,
+            "max_consecutive_failures",
+            None,
+            "raise `phases[p].max_consecutive_failures` to run the trials still left",
+        ),
+        (PhaseTrialsInfeasibleError, _STREAK_POLICY, None, "grid", _GROWN_GRID),
+        (ReplayWithoutFeasibleTrialError, None, None, "grid", _GROWN_GRID),
+        (PhaseAbortRefusedError, _STREAK_POLICY, None, "grid", _GROWN_GRID),
+    ],
+    ids=["infeasible", "infeasible-trials-left", "infeasible-grid", "replay-grid", "standing-grid"],
+)
+def test_another_configuration_comes_with_the_target_that_runs_it(
+    error_type: type[NoFeasibleTrialError | PhaseAbortRefusedError],
+    policy: str | None,
+    retiring: RetiringRaise | None,
+    exhausted: ExhaustedTarget | None,
+    step: str,
+) -> None:
+    """A changed search space alone runs nothing at a met target and a grown grid is refused below its new cells, so the way to other configurations names the target that runs them."""
+    error = error_type(
+        "m",
+        phase="p",
+        abort_policy=policy,
+        retiring_raise=retiring,
+        exhausted_target=exhausted,
+    )
+    text = terminal_failure_payload(error, run_id="r0", stage="execution", cleanup_confirmed=True)[
+        "remediation"
+    ]
+
+    assert f"{step}, then launch again." in text, text
+    assert "change the search space" not in text, text
 
 
 _A = OperatorAction
