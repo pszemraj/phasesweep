@@ -5,9 +5,9 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, TypeAlias
+from typing import Literal, NamedTuple, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
@@ -97,8 +97,17 @@ class FailureCausePayload(BaseModel):
 
     code: FailureCode
     stage: FailureStage
-    retryable: bool
-    actor: FailureActor
+    retryable: bool = Field(
+        description=(
+            "Whether launch_run with the same arguments can succeed before anyone changes anything."
+        )
+    )
+    actor: FailureActor = Field(
+        description=(
+            "Who takes the remediation's first step: agent for the agent's own next call, "
+            "operator for a step the agent relays and waits for before launching again."
+        )
+    )
     remediation: str
 
 
@@ -109,21 +118,28 @@ class FailurePayload(FailureCausePayload):
 
 
 def failure_payload(
-    code: FailureCode, stage: FailureStage, remediation: str, *, agent_retries: bool = False
+    code: FailureCode,
+    stage: FailureStage,
+    remediation: str,
+    *,
+    agent_retries: bool = False,
+    agent_acts: bool = False,
 ) -> JsonObject:
-    """Build one failure: the agent's to retry, or else the operator's to clear.
+    """Build one failure: the agent's to retry or to answer with a changed call, else the operator's.
 
     :param FailureCode code: Failure category.
     :param FailureStage stage: Stage the failure is reported at.
     :param str remediation: The step, as the agent reads or relays it.
-    :param bool agent_retries: The agent retries; otherwise only the operator can clear it.
+    :param bool agent_retries: The same launch, repeated unchanged, can succeed.
+    :param bool agent_acts: The agent's own changed call, which the remediation names, is the
+        way out; otherwise, unless the agent retries, only the operator can clear it.
     :return JsonObject: The failure, with no cause.
     """
     return {
         "code": code,
         "stage": stage,
         "retryable": agent_retries,
-        "actor": "agent" if agent_retries else "operator",
+        "actor": "agent" if agent_retries or agent_acts else "operator",
         "remediation": remediation,
     }
 
@@ -241,7 +257,7 @@ def _cleanup_wording(error: PhaseSweepError, run_id: str) -> str:
 
 
 def _timeout_wording(error: BaseException, _run_id: str) -> str:
-    """Offer a continuing launch or a larger budget for a wallclock deadline.
+    """Name the operator's larger budget or partial phase, then the launch that continues.
 
     :param BaseException error: The timeout; a :class:`PhaseTimeoutError` names its budget key.
     :param str _run_id: Unused; the wording names no run.
@@ -249,10 +265,9 @@ def _timeout_wording(error: BaseException, _run_id: str) -> str:
     """
     key = error.budget_key if isinstance(error, PhaseTimeoutError) else None
     budget = f"`{key}`" if key else "`timeout_seconds_per_phase` or `timeout_seconds_per_run`"
-    return (
-        "The wallclock budget ran out; finished trials are kept. Launch again to continue with a "
-        f"fresh budget, or ask the operator to raise {budget} or set the phase's "
-        "`allow_incomplete_on_timeout: true` to select from the trials that finished."
+    return "The wallclock budget ran out; finished trials are kept. " + _relaunch(
+        f"raise {budget}, or set the phase's `allow_incomplete_on_timeout: true` to select from "
+        "the trials that finished"
     )
 
 
@@ -419,14 +434,33 @@ def _commit_wording(_error: PhaseSweepError, run_id: str) -> str:
     )
 
 
+def _skipped_phase(_error: PhaseSweepError) -> bool:
+    """Say that a refusal concerns a phase the launch's own ``from_phase`` skipped.
+
+    :param PhaseSweepError _error: Unused; every such refusal is answered by the next launch.
+    :return bool: Always true.
+    """
+    return True
+
+
+def _partial_skipped_winner(error: PhaseSweepError) -> bool:
+    """Say whether a winner failure is a skipped phase's partial winner, not an unreadable record.
+
+    :param PhaseSweepError error: The winner failure; its only ``FIX_CONFIG`` raise is the
+        partial winner of a phase ``from_phase`` skipped.
+    :return bool: Whether the next launch's ``from_phase`` is the way out.
+    """
+    return error.action is OperatorAction.FIX_CONFIG
+
+
 def _winner_wording(error: PhaseSweepError, run_id: str) -> str:
     """Separate a partial winner a resume cannot reuse from an unreadable winner record.
 
-    :param PhaseSweepError error: The winner failure; ``FIX_CONFIG`` marks a partial winner.
+    :param PhaseSweepError error: The winner failure.
     :param str run_id: Run whose log names the unreadable record.
     :return str: The remediation.
     """
-    if error.action is OperatorAction.FIX_CONFIG:
+    if _partial_skipped_winner(error):
         return (
             "A skipped phase's winner came from a phase its timeout left partial. Launch again "
             "with from_phase at that phase to finish its interrupted trials, or ask the operator "
@@ -613,48 +647,59 @@ def _logged_action_wording(error: PhaseSweepError, run_id: str) -> str:
     return _relaunch(f"{OPERATOR_STEPS[error.action]} {_logged(run_id)}")
 
 
+class _Route(NamedTuple):
+    """How one error type reaches the agent: its code, its wording, and who acts first."""
+
+    error_type: type[PhaseSweepError]
+    code: FailureCode
+    wording: Wording
+    # Whether the agent's own changed call is the way out, as when its from_phase skipped a
+    # phase it cannot skip; a RETRY action makes the agent act without this.
+    agent_acts: Callable[[PhaseSweepError], bool] | None = None
+
+
 # First matching exception type determines the durable failure code and its wording. Every
 # PhaseSweepError subclass a run, launch, read or recovery can raise has its own row, so a new
 # class is mapped on purpose; the last row words the base class's direct raises.
-_FAILURE_CODES: tuple[tuple[type[PhaseSweepError], FailureCode, Wording], ...] = (
-    (PhaseTimeoutError, "timeout", _timeout_wording),
-    (ForeignPidNamespaceError, "cleanup_uncertain", _cleanup_wording),
-    (UnsafeProcessCleanupError, "cleanup_uncertain", _cleanup_wording),
-    (ProcessCleanupUncertainError, "cleanup_uncertain", _cleanup_wording),
-    (ExperimentLockBusyError, "experiment_busy", _busy_wording),
-    (ArtifactRootConflictError, "artifact_root_conflict", _artifact_root_wording),
-    (ResumeBoundsChangedError, "resume_refused", _resume_wording),
-    (ResumeWinnerMissingError, "resume_refused", _resume_wording),
-    (StudyFingerprintMismatchError, "fingerprint_mismatch", _fingerprint_wording),
-    (StudySchemaMismatchError, "study_schema_mismatch", _schema_wording),
-    (PublishedStudyMissingError, "published_study_missing", _published_study_wording),
-    (IncompleteJournalRecordError, "storage_unavailable", _storage_wording),
-    (StudyStorageUnavailableError, "storage_unavailable", _storage_wording),
-    (UnsafeLockPathError, "storage_unavailable", _storage_wording),
-    (UnsafePrivatePathError, "storage_unavailable", _storage_wording),
-    (ActiveAttemptPersistenceError, "storage_unavailable", _storage_wording),
-    (
+_FAILURE_CODES: tuple[_Route, ...] = (
+    _Route(PhaseTimeoutError, "timeout", _timeout_wording),
+    _Route(ForeignPidNamespaceError, "cleanup_uncertain", _cleanup_wording),
+    _Route(UnsafeProcessCleanupError, "cleanup_uncertain", _cleanup_wording),
+    _Route(ProcessCleanupUncertainError, "cleanup_uncertain", _cleanup_wording),
+    _Route(ExperimentLockBusyError, "experiment_busy", _busy_wording),
+    _Route(ArtifactRootConflictError, "artifact_root_conflict", _artifact_root_wording),
+    _Route(ResumeBoundsChangedError, "resume_refused", _resume_wording, _skipped_phase),
+    _Route(ResumeWinnerMissingError, "resume_refused", _resume_wording, _skipped_phase),
+    _Route(StudyFingerprintMismatchError, "fingerprint_mismatch", _fingerprint_wording),
+    _Route(StudySchemaMismatchError, "study_schema_mismatch", _schema_wording),
+    _Route(PublishedStudyMissingError, "published_study_missing", _published_study_wording),
+    _Route(IncompleteJournalRecordError, "storage_unavailable", _storage_wording),
+    _Route(StudyStorageUnavailableError, "storage_unavailable", _storage_wording),
+    _Route(UnsafeLockPathError, "storage_unavailable", _storage_wording),
+    _Route(UnsafePrivatePathError, "storage_unavailable", _storage_wording),
+    _Route(ActiveAttemptPersistenceError, "storage_unavailable", _storage_wording),
+    _Route(
         PublicationIntegrityError,
         "publication_corrupt",
         lambda _e, _r: _publication_wording("failed"),
     ),
-    (
+    _Route(
         PublicationAccessError,
         "publication_unreadable",
         lambda _e, _r: _publication_wording("permission_denied"),
     ),
-    (PublicationCommitError, "publication_not_committed", _commit_wording),
-    (WinnerIntegrityError, "winner_unusable", _winner_wording),
-    (TrialEvidenceMissingError, "trial_evidence_missing", _evidence_wording),
-    (TrackingTargetUnavailableError, "tracking_unavailable", _tracking_wording),
-    (TrialTargetRefusedError, "trial_target_refused", _target_wording),
-    (PhaseAbortRefusedError, "trial_target_refused", _target_wording),
-    (LaunchEnvironmentError, "launch_environment_invalid", _environment_wording),
-    (GpuConfigurationError, "launch_environment_invalid", _environment_wording),
-    (PhaseTrialsFailedError, "trials_failed", _no_feasible_wording),
-    (PhaseTrialsInfeasibleError, "trials_infeasible", _no_feasible_wording),
-    (ReplayWithoutFeasibleTrialError, "replay_without_feasible_trial", _no_feasible_wording),
-    (PhaseSweepError, "run_stopped", _logged_action_wording),
+    _Route(PublicationCommitError, "publication_not_committed", _commit_wording),
+    _Route(WinnerIntegrityError, "winner_unusable", _winner_wording, _partial_skipped_winner),
+    _Route(TrialEvidenceMissingError, "trial_evidence_missing", _evidence_wording),
+    _Route(TrackingTargetUnavailableError, "tracking_unavailable", _tracking_wording),
+    _Route(TrialTargetRefusedError, "trial_target_refused", _target_wording),
+    _Route(PhaseAbortRefusedError, "trial_target_refused", _target_wording),
+    _Route(LaunchEnvironmentError, "launch_environment_invalid", _environment_wording),
+    _Route(GpuConfigurationError, "launch_environment_invalid", _environment_wording),
+    _Route(PhaseTrialsFailedError, "trials_failed", _no_feasible_wording),
+    _Route(PhaseTrialsInfeasibleError, "trials_infeasible", _no_feasible_wording),
+    _Route(ReplayWithoutFeasibleTrialError, "replay_without_feasible_trial", _no_feasible_wording),
+    _Route(PhaseSweepError, "run_stopped", _logged_action_wording),
 )
 
 
@@ -684,17 +729,14 @@ def _error_failure(error: BaseException, *, run_id: str, stage: str | None) -> J
             failure_stage,
             _relaunch(f"read {run_log_reference(run_id)}, which names the cause"),
         )
-    code, wording = next(
-        (code, wording)
-        for error_type, code, wording in _FAILURE_CODES
-        if isinstance(error, error_type)
-    )
-    cleanup = code == "cleanup_uncertain"
+    route = next(route for route in _FAILURE_CODES if isinstance(error, route.error_type))
+    cleanup = route.code == "cleanup_uncertain"
     return failure_payload(
-        code,
+        route.code,
         "cleanup" if cleanup else failure_stage,
-        wording(error, run_id),
+        route.wording(error, run_id),
         agent_retries=not cleanup and error.action is OperatorAction.RETRY,
+        agent_acts=route.agent_acts is not None and route.agent_acts(error),
     )
 
 

@@ -3,7 +3,9 @@
 import importlib
 import pkgutil
 import re
+import signal
 from pathlib import Path
+from typing import get_args
 
 import pytest
 
@@ -17,25 +19,52 @@ from phasesweep.engine.attempts import (
     _register_active_attempt,
 )
 from phasesweep.engine.errors import (
+    ActiveAttemptPersistenceError,
+    ArtifactRootConflictError,
+    ExperimentLockBusyError,
+    IncompleteJournalRecordError,
+    LaunchEnvironmentError,
     NoFeasibleTrialError,
     PhaseAbortRefusedError,
     PhaseTimeoutError,
+    PhaseTrialsFailedError,
+    PhaseTrialsInfeasibleError,
+    PublicationAccessError,
+    PublicationCommitError,
+    PublicationIntegrityError,
+    PublishedStudyMissingError,
+    ReplayWithoutFeasibleTrialError,
+    ResumeBoundsChangedError,
+    ResumeWinnerMissingError,
     RunRequestError,
+    StudyFingerprintMismatchError,
+    StudySchemaMismatchError,
     StudyStorageUnavailableError,
     TrackingSyncRefusedError,
+    TrackingTargetUnavailableError,
+    TrialEvidenceMissingError,
     TrialTargetRefusedError,
+    WinnerIntegrityError,
 )
 from phasesweep.engine.guards import _raise_collected_errors
 from phasesweep.engine.paths import _attempts_dir
 from phasesweep.engine.prune import PruneRefusedError
 from phasesweep.errors import (
+    ForeignPidNamespaceError,
+    GpuConfigurationError,
     OperatorAction,
     PhaseSweepError,
     ProcessCleanupUncertainError,
+    UnsafeProcessCleanupError,
 )
-from phasesweep.mcp.failures import _FAILURE_CODES, terminal_failure_payload
+from phasesweep.mcp.failures import _FAILURE_CODES, FailureCode, terminal_failure_payload
 from phasesweep.mcp.recovery import RunRecoveryError
-from phasesweep.runtime.files import PlatformCapabilityError
+from phasesweep.runtime.files import (
+    PlatformCapabilityError,
+    UnsafeLockPathError,
+    UnsafePrivatePathError,
+)
+from phasesweep.runtime.shutdown import PhaseSweepShutdown, ShutdownCleanupReport
 from tests.conftest import cli_refusal_text, make_experiment
 
 
@@ -167,7 +196,7 @@ def test_every_phasesweep_error_has_a_failure_code_or_a_reason_it_cannot_reach_m
     """A new error class is mapped on purpose instead of reading as the base class's code."""
     for module in pkgutil.walk_packages(phasesweep.__path__, "phasesweep."):
         importlib.import_module(module.name)
-    mapped = {error_type for error_type, _code, _wording in _FAILURE_CODES}
+    mapped = {route.error_type for route in _FAILURE_CODES}
     ours = {cls for cls in _subclasses(PhaseSweepError) if cls.__module__.startswith("phasesweep.")}
 
     assert ours - mapped - _UNREACHABLE_FROM_MCP.keys() == set()
@@ -187,7 +216,7 @@ def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(
         PhaseTimeoutError: {"budget_key": "timeout_seconds_per_run"},
     }
     remediations: dict[str, set[str]] = {}
-    for error_type, code, _wording in _FAILURE_CODES:
+    for error_type, code, *_ in _FAILURE_CODES:
         kwargs = typed.get(
             error_type, {"phase": "p"} if issubclass(error_type, NoFeasibleTrialError) else {}
         )
@@ -212,3 +241,115 @@ def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(
         cleanup_confirmed=True,
     )
     assert "`phases[p].n_trials` to at least 7" in target["remediation"]
+
+
+_A = OperatorAction
+#: Every error a run can end with, built as its raise sites build it: each distinct action a
+#: raise site passes, with the typed fields its wording reads.
+_RAISED: list[BaseException] = [
+    PhaseTimeoutError("m", budget_key="timeout_seconds_per_phase"),
+    TimeoutError("m"),
+    PhaseSweepShutdown(signal.SIGTERM, ShutdownCleanupReport(signal.SIGTERM, True, ())),
+    RuntimeError("m"),
+    ForeignPidNamespaceError("m"),
+    UnsafeProcessCleanupError("m"),
+    *(
+        ProcessCleanupUncertainError("m", action=action)
+        for action in (
+            _A.RUN_RECOVER_RUN,
+            _A.RESTORE_TREE,
+            _A.RESTORE_LEDGER,
+            _A.INSPECT_LOGS,
+        )
+    ),
+    ExperimentLockBusyError("m"),
+    *(
+        ArtifactRootConflictError("m", action=action)
+        for action in (_A.FRESH_NAMESPACE, _A.FIX_CONFIG, _A.RESTORE_TREE, _A.INSPECT_LOGS)
+    ),
+    ResumeBoundsChangedError("m"),
+    ResumeWinnerMissingError("m"),
+    StudyFingerprintMismatchError("m"),
+    StudyFingerprintMismatchError("m", action=_A.FIX_CONFIG),
+    StudySchemaMismatchError("m"),
+    PublishedStudyMissingError("m"),
+    IncompleteJournalRecordError("m"),
+    IncompleteJournalRecordError("m", action=_A.RETRY),
+    *(
+        StudyStorageUnavailableError("m", action=action)
+        for action in (_A.RESTORE_LEDGER, _A.INSPECT_LOGS, _A.FIX_CONFIG)
+    ),
+    *(
+        UnsafeLockPathError("m", action=action)
+        for action in (None, _A.FIX_CONFIG, _A.PROVISION_LOCK_DIR)
+    ),
+    UnsafePrivatePathError("m"),
+    UnsafePrivatePathError("m", action=_A.FIX_CONFIG),
+    ActiveAttemptPersistenceError("m"),
+    PublicationIntegrityError("m"),
+    PublicationAccessError("m"),
+    PublicationCommitError("m", action=_A.RETRY),
+    WinnerIntegrityError("m"),
+    WinnerIntegrityError("m", action=_A.FIX_CONFIG),
+    TrialEvidenceMissingError("m"),
+    TrialEvidenceMissingError("m", action=_A.FRESH_NAMESPACE),
+    TrackingTargetUnavailableError("m"),
+    TrackingTargetUnavailableError("m", action=_A.RETRY),
+    TrialTargetRefusedError("m", phase="p", n_trials_at_least=7),
+    PhaseAbortRefusedError("m", phase="p"),
+    PhaseAbortRefusedError("m", action=_A.RUN_RECOVER_RUN, phase="p"),
+    LaunchEnvironmentError("m"),
+    GpuConfigurationError("m"),
+    *(
+        error_type("m", action=action, phase="p", aborted=aborted)
+        for error_type in (
+            PhaseTrialsFailedError,
+            PhaseTrialsInfeasibleError,
+            ReplayWithoutFeasibleTrialError,
+        )
+        for action, aborted in (
+            (_A.INSPECT_LOGS, False),
+            (_A.INSPECT_LOGS, True),
+            (_A.FIX_CONFIG, True),
+            (_A.RUN_RECOVER_RUN, True),
+        )
+    ),
+    *(
+        PhaseSweepError("m", action=action)
+        for action in (
+            _A.INSPECT_LOGS,
+            _A.RETRY,
+            _A.FIX_CONFIG,
+            _A.RESTORE_TREE,
+            _A.RUN_RECOVER_RUN,
+        )
+    ),
+]
+
+#: Who the first instruction in a remediation addresses, by its wording.
+_INSTRUCTIONS = {"ask the operator": "operator", "launch again": "agent", "a new run": "agent"}
+
+
+@pytest.mark.contract
+def test_every_failure_actor_is_who_its_remediation_first_addresses() -> None:
+    """``actor`` names who takes the remediation's first step, and only the agent's step can be ``retryable``.
+
+    An agent failure that is not retryable, a launch whose ``from_phase`` skipped a phase it
+    cannot skip, names the changed call. Every code a run's error can carry is covered;
+    ``result_snapshot_unavailable`` comes only from a read of the run's durable state.
+    """
+    codes: set[str] = set()
+    for error in _RAISED:
+        failure = terminal_failure_payload(
+            error, run_id="r0", stage="execution", cleanup_confirmed=True
+        )
+        text = failure["remediation"]
+        first = re.search("|".join(_INSTRUCTIONS), text, re.IGNORECASE)
+        assert first is not None, text
+        assert failure["actor"] == _INSTRUCTIONS[first[0].lower()], (repr(error), text)
+        if failure["retryable"]:
+            assert failure["actor"] == "agent", text
+        elif failure["actor"] == "agent":
+            assert "from_phase" in text, text
+        codes.add(failure["code"])
+    assert codes == set(get_args(FailureCode)) - {"result_snapshot_unavailable"}
