@@ -11,7 +11,9 @@ import yaml
 import phasesweep.cli as cli_module
 import phasesweep.engine.read as read_module
 from phasesweep import load_experiment, run_experiment
+from phasesweep.config.io import load_yaml_mapping
 from phasesweep.config.models import Experiment, Phase
+from phasesweep.config.run_overrides import apply_set
 from phasesweep.engine.errors import (
     NoFeasibleTrialError,
     StudyFingerprintMismatchError,
@@ -545,6 +547,73 @@ def test_set_addresses_a_phase_by_dotted_index_bracket_index_or_name(
 
     assert [phase.n_trials for phase in experiment.phases] == [1, 3]
     assert [phase.name for phase in experiment.phases] == ["lr", "wd"]
+
+
+def test_set_edits_only_the_addressed_phase_with_an_aliased_mapping() -> None:
+    """An assignment through one phase leaves the other phase's anchored map alone."""
+    payload = load_yaml_mapping(
+        """
+        phases:
+          - name: warm
+            fixed_overrides: &rates {learning_rate: 0.001}
+          - name: fine
+            fixed_overrides: *rates
+        """,
+        "sweep.yaml",
+    )
+
+    apply_set(payload, "phases[warm].fixed_overrides.learning_rate=0.004")
+
+    assert payload["phases"] == [
+        {"name": "warm", "fixed_overrides": {"learning_rate": 0.004}},
+        {"name": "fine", "fixed_overrides": {"learning_rate": 0.001}},
+    ]
+
+
+def test_set_edits_only_the_addressed_phase_with_an_aliased_list() -> None:
+    """An indexed assignment changes only the selected nested list under one phase."""
+    payload = load_yaml_mapping(
+        """
+        phases:
+          - name: warm
+            fixed_overrides: {schedule: &stages [[1, 2], [3, 4]]}
+          - name: fine
+            fixed_overrides: {schedule: *stages}
+        """,
+        "sweep.yaml",
+    )
+
+    apply_set(payload, "phases[warm].fixed_overrides.schedule[0][1]=9")
+
+    assert payload["phases"] == [
+        {"name": "warm", "fixed_overrides": {"schedule": [[1, 9], [3, 4]]}},
+        {"name": "fine", "fixed_overrides": {"schedule": [[1, 2], [3, 4]]}},
+    ]
+
+
+def test_dry_run_renders_distinct_commands_after_setting_aliased_override(tmp_path: Path) -> None:
+    """The two example commands reflect the override and the unchanged alias separately."""
+    shared_overrides = {"learning_rate": 0.001}
+    path = write_experiment(
+        tmp_path / "sweep.yaml",
+        workdir="runs",
+        phases=[
+            phase_payload(
+                name=name, gpu_policy="none", search_space={}, fixed_overrides=shared_overrides
+            )
+            for name in ("warm", "fine")
+        ],
+    )
+    result = invoke_cli(
+        ["run", str(path), "--dry-run", "--set", "phases[warm].fixed_overrides.learning_rate=0.004"]
+    )
+    commands = [
+        line.strip()
+        for line in result.output.splitlines()
+        if line.lstrip().startswith("echo --learning_rate=")
+    ]
+
+    assert commands == ["echo --learning_rate=0.004", "echo --learning_rate=0.001"]
 
 
 def test_set_bracket_addresses_a_search_space_key_that_contains_dots(
