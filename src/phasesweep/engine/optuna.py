@@ -167,6 +167,16 @@ def _feasibility_constraint(
     return (0.0 if counted == "success" else 1.0,)
 
 
+def _sampler_draws(search_space: Mapping[str, SearchParam], repeats: Repeats | None) -> bool:
+    """Say whether a phase consults its configured sampler: its search space or repeats gives it an axis.
+
+    :param Mapping[str, SearchParam] search_space: The phase's own search space.
+    :param Repeats | None repeats: The phase's repeats block.
+    :return bool: ``False`` for a fixed configuration, whose sampler is never consulted.
+    """
+    return bool(search_space) or repeats is not None
+
+
 def tpe_feasibility(
     phase: Phase, experiment: Experiment, trial: optuna.trial.FrozenTrial
 ) -> dict[str, tuple[float]]:
@@ -178,9 +188,9 @@ def tpe_feasibility(
     :param Phase phase: Phase whose sampler decides whether the attr exists.
     :param Experiment experiment: Config whose bounds judge the measurement.
     :param optuna.trial.FrozenTrial trial: A measured trial whose outcome is recorded.
-    :return dict[str, tuple[float]]: The attr for a TPE phase, otherwise empty.
+    :return dict[str, tuple[float]]: The attr for a phase that builds TPE, otherwise empty.
     """
-    if phase.sampler.type != "tpe":
+    if phase.sampler.type != "tpe" or not _sampler_draws(phase.search_space, phase.repeats):
         return {}
     return {_CONSTRAINTS_KEY: _feasibility_constraint(experiment, trial)}
 
@@ -796,7 +806,7 @@ def _build_sampler(
     :return optuna.samplers.BaseSampler: A position-seeded sampler when seeded, Optuna's own
         when not, and a never-consulted random sampler for an empty search space without repeats.
     """
-    if not search_space and repeats is None:
+    if not _sampler_draws(search_space, repeats):
         return optuna.samplers.RandomSampler(seed=cfg.seed)
     if cfg.type == "tpe":
         constraints_func = (
