@@ -128,9 +128,9 @@ def mlflow_http_server(tmp_path, store):
             stdout=log,
             stderr=log,
             env={**os.environ, **MLFLOW_SERVER_ENV},
-            # The server stops its uvicorn and job-runner children on SIGTERM, so a killed
-            # xdist worker leaves none of the three behind.
-            preexec_fn=_die_with_parent,
+            # On Linux a killed xdist worker triggers SIGTERM, which also lets the server stop its children.
+            # On macOS the context manager's finally block is the only cleanup.
+            preexec_fn=_die_with_parent if sys.platform == "linux" else None,
         )
         try:
             stop = time.monotonic() + 45

@@ -6,8 +6,10 @@ import dataclasses
 import os
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
@@ -27,6 +29,7 @@ from phasesweep.tracking.mlflow import (
     _find,
 )
 from phasesweep.tracking.models import MlflowSettings
+from tests import tracking_helpers
 from tests.tracking_helpers import (
     attempt_identity,
     bind_mlflow_attempt,
@@ -37,6 +40,39 @@ from tests.tracking_helpers import (
     resolve_creations,
     run_mlflow_worker_in_process,
 )
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_mlflow_http_server_uses_parent_death_hook_only_on_linux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    """Start the server with the host's available launch hook and always clean up on exit."""
+    store = tmp_path / "migrated.db"
+    store.touch()
+    process = Mock()
+    popen = Mock(return_value=process)
+    sock = Mock()
+    sock.getsockname.return_value = ("127.0.0.1", 5000)
+    monkeypatch.setitem(sys.modules, "mlflow", SimpleNamespace(MlflowClient=Mock()))
+    monkeypatch.setattr(tracking_helpers, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(tracking_helpers, "subprocess", SimpleNamespace(Popen=popen))
+    monkeypatch.setattr(
+        tracking_helpers, "socket", SimpleNamespace(socket=lambda: nullcontext(sock))
+    )
+    urlopen = Mock(return_value=nullcontext(SimpleNamespace(status=200)))
+    monkeypatch.setattr(
+        tracking_helpers, "urllib", SimpleNamespace(request=SimpleNamespace(urlopen=urlopen))
+    )
+    monkeypatch.setattr(tracking_helpers, "console_script", lambda name: tmp_path / name)
+
+    with tracking_helpers.mlflow_http_server(tmp_path, store):
+        pass
+
+    process.terminate.assert_called_once_with()
+    process.wait.assert_called_once_with(timeout=15)
+    popen.assert_called_once()
+    hook = tracking_helpers._die_with_parent if platform == "linux" else None
+    assert popen.call_args.kwargs.get("preexec_fn") is hook
 
 
 def spec(selection="last", **kwargs):
