@@ -14,7 +14,7 @@ The reference links to development docs. `phasesweep explain`, MCP `explain_conf
 
 ## Templates
 
-`phasesweep init --template NAME` writes `NAME.yaml`. Use `-o PATH` to choose a file or directory. An existing directory or a path ending in `/` receives `NAME.yaml`. Existing files are never overwritten. `phasesweep init --list` lists the templates. Most run as written with `phasesweep run NAME.yaml` on the packaged CPU trainer. The `mlflow` template needs a [tracking server and an experiment](mlflow.md#run-the-cpu-example-locally). Replace the command, trainer keys, and extractor for your trainer. Templates set `execution.cwd: .` to anchor the trainer working directory to the YAML file.
+`phasesweep init --template NAME` writes `NAME.yaml`. Use `-o PATH` to choose a file or directory. An existing directory or a path ending in `/` receives `NAME.yaml`; missing directories are created. Existing files are never overwritten. `phasesweep init --list` lists the templates. Most run as written with `phasesweep run NAME.yaml` on the packaged CPU trainer. The `mlflow` template needs a [tracking server and an experiment](mlflow.md#run-the-cpu-example-locally). Replace the command, trainer keys, and extractor for your trainer. Templates set `execution.cwd: .` to anchor the trainer working directory to the YAML file.
 
 | Template | Purpose | Command |
 | --- | --- | --- |
@@ -158,7 +158,7 @@ Paths inside `--set` retain the YAML file's directory as their base, including `
 `search_space` maps dotted trainer-config paths to `float`, `int`, or `categorical` parameter objects. A key whose last dotted component is `seed`, `data_seed` or `random_state` is refused: a searched seed lets seed noise win as if it were a configuration. Fix it in `fixed_overrides` or `trainer_config`. To compare finalists across seeds, use [repeats](#repeats).
 
 > [!IMPORTANT]
-> YAML determines the types of `trainer_config`, `fixed_overrides` and categorical `choices`. Bare `1e-3` and `1.0e3` are strings. Write `0.001` or `1.0e-3` for a float. Quote strings such as `"yes"`, `"off"` and `"~"` to keep their types. Numeric schema fields such as `low`, `high` and `step` accept `1e-5`. `validate` and dry runs flag strings that parse as finite numbers and suggest a numeric spelling, even for deliberately quoted strings. Quote text containing a colon followed by a space. Parse errors name the file and line.
+> YAML determines the types of `trainer_config`, `fixed_overrides`, categorical `choices` and `repeats.values`. Bare `1e-3` and `1.0e3` are strings. Write `0.001` or `1.0e-3` for a float. Quote strings such as `"yes"`, `"off"` and `"~"` to keep their types. Numeric schema fields such as `low`, `high` and `step` accept `1e-5`. `validate` and dry runs flag strings that parse as finite numbers and suggest a numeric spelling, even for deliberately quoted strings. Quote text containing a colon followed by a space. Parse errors name the file and line.
 
 Use `grid` to cover every cell. Its seeded shuffle spreads even a partial run across the space. The plan explains the ordering rule. `random` draws with replacement, so three draws over three equally likely categories cover all three only about 2 times in 9.
 
@@ -228,7 +228,7 @@ When one run's metric moves with the seed, or a trial is expensive enough that a
 
 Add a value while the promising region, its slope or curvature, or an interaction between parameters is unresolved. Add a seed when run-to-run noise or instability limits a choice between credible candidates. Compare what the same runs would show as new values. Reading a trend across values assumes the objective changes smoothly between neighbors and the noise is similar across them. State these assumptions when a conclusion rests on them. For an independent estimate of the selected configuration's performance, retrain on seeds outside the search.
 
-[Hertel, Baldi and Gillen (2020)](https://arxiv.org/abs/2007.14604) illustrate the trade on small reinforcement-learning tasks. In their 100-run PPO2 Cartpole search, selecting from one run per configuration gave mean reward 139.1 on 20 fresh seeds, compared with 123.0 for three runs per configuration and 105.7 for five. Other comparisons in the study favored repetition. The results do not cover language-model training.
+[Hertel, Baldi and Gillen (2020)](https://arxiv.org/abs/2007.14604) illustrate the trade on small reinforcement-learning tasks. In their 100-run PPO2 Cartpole search, selecting from one run per configuration gave mean reward 139.1 on 20 fresh seeds, compared with 123.0 for three runs per configuration and 105.7 for five. Some other comparisons in the study favored repetition. The results do not cover language-model training.
 
 - **Read the trend across distinct values.** Ten learning rates with one trial each can expose a peak that two rates with five seeds cannot locate. Look for worse values on both sides of the promising region. See the [numeric-edge advisory](runtime.md#retry-fixed-configurations-and-grids).
 
@@ -339,17 +339,17 @@ The metric is a finite scalar extracted after the trainer exits successfully. Us
 
 All local evidence paths are relative to the trial directory and stored normalized, so `./stdout.log` is `stdout.log`. An absolute path or one with a `..` part fails config load. The names `stdout.log` and `stderr.log` always refer to the attempt's captured streams in `<phase>/attempts/<attempt-id>/`. A `json` metric at `stdout.log` can read one JSON document the trainer printed. A `json_envelope` needs a path the trainer can write.
 
-Write local result files only when their values are final. A checkpoint retry may exit 0 and be scored from an earlier attempt's file in the reused directory. If a file parses but lacks the requested key, the trial fails and a corrected key can re-read it. See [retry evidence and missing results](runtime.md#interrupted-trials-rerun).
+Write local result files only when their values are final. A checkpoint retry may exit 0 and be scored from an earlier attempt's file in the reused directory. If a file parses but lacks the requested key, the trial fails and a corrected key can re-read it. A retry that exits 0 in the reused directory leaves nothing to score when its value file is missing, an earlier attempt's value file does not parse, or its own `stdout.log` or `stderr.log` has no `log_regex` match; it is then interrupted, not failed. See [retry evidence and missing results](runtime.md#interrupted-trials-rerun).
 
-PhaseSweep uses each launch's evidence baseline to attribute shared files and measured directories. A change in size or modification time marks a file as new. An inode change also counts if its hard-link count stays the same. See [evidence in a reused directory](runtime.md#correct-a-reading-setting) for re-reads. A log appended across attempts is scored from every line. Truncate it when starting over. Captured streams always belong to their own attempt.
+PhaseSweep uses each launch's evidence baseline to attribute shared files and measured directories. A change in size or modification time marks a file as new, and so does a change in its inode change time (ctime) while its hard-link count is unchanged. See [evidence in a reused directory](runtime.md#correct-a-reading-setting) for re-reads. A log appended across attempts is scored from every line. Truncate it when starting over. Captured streams always belong to their own attempt.
 
-Local evidence must resolve inside its owning directory. A link such as `latest -> checkpoint-500` can point inside the trial directory. Readers and gates name a broken or wrong-kind link and its target. Presence and size gates follow links. File and directory gates can test artifacts an earlier attempt left in the trial directory.
+Value files and `sha256` inputs must resolve inside their owning directory. A link such as `latest -> checkpoint-500` can point inside the trial directory. Readers and gates name a broken or wrong-kind link and its target. Presence and size gates follow links, including out of the trial directory. File and directory gates can test artifacts an earlier attempt left in the trial directory.
 
 `metric.goal` ranks the scalar each trial's extractor selected.
 
 For envelope and W&B objectives, `evaluation_axis` names the training-progress axis used by the [`evaluation_point` check](runtime.md#confound-verdicts). Changing it, `checkpoint` or `expected_step` addresses a different reading study and can [re-read kept evidence](runtime.md#correct-a-reading-setting). Constraint extractors may not set `evaluation_axis`. For `json_envelope`, it defaults to the envelope's `step`. Report any other axis in `evaluation.progress` using `report_objective(..., progress={...})`. For W&B, it defaults to the run's history `_step`.
 
-For a fixed-token batch-size sweep, compare `evaluation_axis: tokens` instead of optimizer steps. For a checkpoint scored after reload, report the progress at that checkpoint. The [evaluation-position check](runtime.md#confound-verdicts) documents its tolerance and when the position is unavailable.
+For a fixed-token batch-size sweep, compare `evaluation_axis: tokens` instead of optimizer steps. For a trainer that scores its best or a reloaded checkpoint, report how far it trained on a declared axis, such as `progress={"trained_steps": total_steps}` with `evaluation_axis: trained_steps`. The [evaluation-position check](runtime.md#confound-verdicts) documents its tolerance and when the position is unavailable.
 
 The plan names the reader, path or key, reduction and bounds where applicable, and whether an evaluation-position check is available.
 
@@ -440,7 +440,7 @@ A first attempt uses its own run. A checkpoint retry may use runs from earlier l
 
 - **The retry logged its objective.** A settled summary holding every required key can score on its own. At the polling deadline, a missing constraint can use the newest earlier run with that key. A missing key across every settled run fails the read. Presence gates use the captured summaries without extending polling by themselves.
 - **The key uses `merge_attempts: true`.** Use it on a `.min` or `.max` key and agree across extractors sharing that key. With a trainer `evaluation_axis`, the reader reduces the retained base series. Each later attempt replaces positions at and above its lowest logged position in that series, including non-finite measurements at the cutoff. A missing series leaves earlier history intact. Rows use the axis at the same step or the latest prior axis, falling back to the first axis before it appears. A measured series with no axis or no finite retained value fails. With `_step` or a local objective the reader reduces attempt summaries. With only one scoring run it uses that run's summary.
-- **The retry logged nothing.** A missing run or settled run without rows or user summary keys can use the newest earlier run with data. That run must be closed and its settled summary must hold the objective. An inconsistent closed run leaves the read pending. Invalid or missing evidence in that earlier run leaves nothing to score.
+- **The retry logged nothing.** A missing run or settled run without rows or user summary keys can use the newest earlier run with data. That run must be closed (`finished`, `failed`, `killed` or `preempted`) and its settled summary must hold the objective. An inconsistent closed run leaves the read pending. Invalid or missing evidence in that earlier run leaves nothing to score.
 - **The retry logged data without the objective.** Its settled run leaves nothing to score, even if an older run has the key. A first attempt missing the objective fails.
 
 A checkpoint retry with nothing to score [reruns once in a fresh directory](runtime.md#interrupted-trials-rerun). See [polling and deadline rules](runtime.md#trial-execution-and-evidence).
@@ -457,7 +457,7 @@ The reader uses the [trainer's composed environment](#trainer-contract). Put rot
 
 PhaseSweep sets `PHASESWEEP_TRIAL_DIR`, `PHASESWEEP_TRIAL_ID`, `PHASESWEEP_PHASE`, `PHASESWEEP_RUN_NAME`, `PHASESWEEP_GENERATION_ID`, `PHASESWEEP_ATTEMPT_ID`, `PHASESWEEP_OVERRIDES_SHA256`, the managed objective path when applicable, and leased GPU variables. These per-attempt PhaseSweep names cannot be set in `env`. The generation ID is the MCP run ID for a detached run. In-place retries retain the trial directory and its original trial ID and receive a new attempt ID. Write evidence and any resumable checkpoint in the trial directory.
 
-The trainer must wait for its children, including data loaders and helpers. Start services that must outlive the trial outside its command. See [process cleanup](runtime.md#timeouts-cleanup-and-continuation).
+The trainer must wait for its children, including data loaders and helpers. A helper still running 10 seconds after the trainer root exits is terminated, and the trial fails even if the root exited 0. Start services that must outlive the trial outside its command. See [process cleanup](runtime.md#timeouts-cleanup-and-continuation).
 
 The plan shows the trainer directory and environment contract. [Inspection commands](runtime.md#inspection-commands) describes when PhaseSweep checks trainer executables. A replay that only reads retained results needs no trainer.
 
@@ -523,7 +523,7 @@ The arguments:
 - `name`, `split` and `policy` are required keywords. They must equal the extractor's `objective_name`, `split` and `policy`; a mismatch fails the trial.
 - `checkpoint` is a required nonempty string naming the evaluated checkpoint. It must equal the extractor's `checkpoint` when that is set.
 - `step` is a required non-negative integer, equal to the extractor's `expected_step` when that is set.
-- `progress` maps names such as `tokens` to finite non-negative numbers. The envelope already supplies `step`, so it cannot be a key here. Supply the configured axis when `evaluation_axis` selects one of these names.
+- `progress` is optional and maps names such as `tokens` to finite non-negative numbers. The envelope already supplies `step`, so it cannot be a key here. Supply the configured axis when `evaluation_axis` selects one of these names.
 - `extra` is optional: more top-level fields for the file, as described below.
 
 The helper writes atomically to `PHASESWEEP_OBJECTIVE_PATH`, set only for a `json_envelope` metric and defaulting to `result.json` within the trial directory. It embeds the managed generation ID, attempt ID, and input digest. The digest covers the exact generated trainer configuration or the resolved CLI input record. A later call replaces the envelope. A path edit changes new attempts' destination, and a re-read uses each producing attempt's original path.
