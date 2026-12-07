@@ -26,6 +26,8 @@ from phasesweep.runtime.terminal import (
 # its own clock-time layout.
 LOG_FORMAT = "%(asctime)s %(levelname).1s %(name)s %(message)s"
 
+_PACKAGE_LOGGER = "phasesweep"
+
 
 class ConsoleHandler(logging.Handler):
     """Print a run's report lines and its warnings on stderr, and drop every other record.
@@ -96,13 +98,15 @@ class WarningHold(logging.Handler):
             self.held.append(record)
 
 
-def _not_a_warning(record: logging.LogRecord) -> bool:
+def _not_held(record: logging.LogRecord) -> bool:
     """Tell a console handler to skip the records a hold keeps.
 
     :param logging.LogRecord record: The record about to be printed.
-    :return bool: ``False`` for a WARNING record.
+    :return bool: ``False`` for a WARNING record of the ``phasesweep`` logger tree; another
+        library's warning has no place in the plan and prints as it is logged.
     """
-    return record.levelno != logging.WARNING
+    in_package = record.name == _PACKAGE_LOGGER or record.name.startswith(f"{_PACKAGE_LOGGER}.")
+    return not (in_package and record.levelno == logging.WARNING)
 
 
 @contextlib.contextmanager
@@ -114,17 +118,17 @@ def held_warnings() -> Iterator[WarningHold]:
 
     :return Iterator[WarningHold]: The hold the records collect in.
     """
-    package = logging.getLogger("phasesweep")
+    package = logging.getLogger(_PACKAGE_LOGGER)
     consoles = [h for h in logging.getLogger().handlers if isinstance(h, ConsoleHandler)]
     hold = WarningHold()
     package.addHandler(hold)
     for console in consoles:
-        console.addFilter(_not_a_warning)
+        console.addFilter(_not_held)
     try:
         yield hold
     except BaseException:
         for console in consoles:
-            console.removeFilter(_not_a_warning)
+            console.removeFilter(_not_held)
         for record in hold.held:
             for console in consoles:
                 console.handle(record)
@@ -132,4 +136,4 @@ def held_warnings() -> Iterator[WarningHold]:
     finally:
         package.removeHandler(hold)
         for console in consoles:
-            console.removeFilter(_not_a_warning)
+            console.removeFilter(_not_held)

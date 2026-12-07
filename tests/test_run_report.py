@@ -741,6 +741,24 @@ def test_a_preview_that_ends_in_a_refusal_prints_the_warnings_it_held(
     assert stderr.getvalue() == "warning: held\n"
 
 
+def test_a_warning_from_another_library_prints_while_a_preview_holds_the_package_warnings(
+    redirect_stderr: Callable[..., FakeStderr],
+) -> None:
+    """The hold keeps only the records of the ``phasesweep`` logger tree; a library's warning prints live."""
+    stderr = redirect_stderr()
+    handler = ConsoleHandler(dry_run=True)
+    logging.getLogger().addHandler(handler)
+    try:
+        with held_warnings() as hold:
+            logging.getLogger("urllib3.connectionpool").warning("retrying")
+            logging.getLogger("phasesweep.engine.preview").warning("held")
+            assert stderr.getvalue() == "warning: retrying\n"
+    finally:
+        logging.getLogger().removeHandler(handler)
+    assert [record.getMessage() for record in hold.held] == ["held"]
+    assert stderr.getvalue() == "warning: retrying\n"
+
+
 def test_banner_names_wandb_when_its_only_reader_is_a_phase_gate() -> None:
     """The tracker row comes from each phase's W&B query, which a summary gate alone creates."""
     gate = WandbSummaryRequiredGate(
