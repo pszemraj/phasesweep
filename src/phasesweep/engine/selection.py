@@ -163,6 +163,8 @@ def _phase_refusal(
     trials = study.get_trials(deepcopy=False)
     retiring = _retiring_raise(phase, trials, abort)
     exhausted = _exhausted_target(phase, trials)
+    policy = abort["policy"]
+    assert isinstance(policy, str)  # an abort, recorded or replayed, names its policy
     if policy_state.abort is None:
         # A replayed streak meets the current limit and awaits no cleanup: a config change retires it.
         return PhaseAbortRefusedError(
@@ -172,6 +174,7 @@ def _phase_refusal(
             action=OperatorAction.FIX_CONFIG,
             remediation=advice,
             phase=phase.name,
+            abort_policy=policy,
             retiring_raise=retiring,
             exhausted_target=exhausted,
         )
@@ -181,6 +184,7 @@ def _phase_refusal(
         action=_recovery_action(study, abort),
         remediation=advice,
         phase=phase.name,
+        abort_policy=policy,
         retiring_raise=retiring,
         exhausted_target=exhausted,
     )

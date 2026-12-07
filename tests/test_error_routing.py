@@ -36,6 +36,7 @@ from phasesweep.engine.errors import (
     ReplayWithoutFeasibleTrialError,
     ResumeBoundsChangedError,
     ResumeWinnerMissingError,
+    RetiringRaise,
     RunRequestError,
     StudyFingerprintMismatchError,
     StudySchemaMismatchError,
@@ -244,45 +245,55 @@ def test_every_failure_code_names_its_ways_out_without_paths_or_sampled_names(
 
 
 @pytest.mark.parametrize(
-    ("error", "code"),
+    ("error_type", "code"),
     [
-        (
-            PhaseAbortRefusedError(
-                "m", action=OperatorAction.RUN_RECOVER_RUN, phase="p", retiring_raise="n_trials"
-            ),
-            "trial_target_refused",
-        ),
-        (
-            PhaseTrialsFailedError(
-                "m", action=OperatorAction.RUN_RECOVER_RUN, phase="p", retiring_raise="n_trials"
-            ),
-            "trials_failed",
-        ),
-        (
-            PhaseTrialsInfeasibleError(
-                "m", action=OperatorAction.RUN_RECOVER_RUN, phase="p", retiring_raise="n_trials"
-            ),
-            "trials_infeasible",
-        ),
+        (PhaseAbortRefusedError, "trial_target_refused"),
+        (PhaseTrialsFailedError, "trials_failed"),
+        (PhaseTrialsInfeasibleError, "trials_infeasible"),
     ],
     ids=["standing", "live-failed", "live-infeasible"],
 )
+@pytest.mark.parametrize("settled", [False, True], ids=["awaiting", "settled"])
 def test_a_cleanup_abort_asks_for_recovery_then_a_raised_target(
-    error: PhaseSweepError, code: str
+    error_type: type[PhaseAbortRefusedError | NoFeasibleTrialError], code: str, settled: bool
 ) -> None:
-    """A phase aborted for unconfirmed trial cleanup tripped no streak: only recovery and a raised ``n_trials`` retire it."""
+    """A phase aborted for unconfirmed trial cleanup tripped no streak: recovery while that cleanup awaits it, then only a raised ``n_trials`` retires the abort."""
+    error = error_type(
+        "m",
+        action=OperatorAction.FIX_CONFIG if settled else OperatorAction.RUN_RECOVER_RUN,
+        phase="p",
+        abort_policy="unsafe_process_cleanup",
+        retiring_raise="n_trials",
+    )
     failure = terminal_failure_payload(
         error, run_id="r0", stage="execution", cleanup_confirmed=True
     )
     text = failure["remediation"]
 
     assert failure["code"] == code
-    assert text.index("`recover-run`") < text.index("`phases[p].n_trials`")
+    assert "unconfirmed trial cleanup" in text
+    if settled:
+        assert "`recover-run`" not in text and "now settled" in text, text
+    else:
+        assert text.index("`recover-run`") < text.index("`phases[p].n_trials`")
+    assert "`phases[p].n_trials` above the target it aborted at" in text
     for streak_step in ("streak", "max_consecutive_failures", "trainer", "metric"):
         assert streak_step not in text, text
 
 
 _A = OperatorAction
+_CLEANUP = "unsafe_process_cleanup"
+#: The action, abort policy and retiring raise a phase's failure carries: none for a phase that
+#: ended without an abort or without storage, then each streak and cleanup state.
+_ABORTS: list[tuple[OperatorAction, str | None, RetiringRaise | None]] = [
+    (_A.INSPECT_LOGS, None, None),
+    (_A.FIX_CONFIG, "max_consecutive_failures", None),
+    (_A.FIX_CONFIG, "max_consecutive_failures", "n_trials"),
+    (_A.FIX_CONFIG, "max_consecutive_failures", "max_consecutive_failures"),
+    (_A.FIX_CONFIG, _CLEANUP, None),
+    (_A.FIX_CONFIG, _CLEANUP, "n_trials"),
+    (_A.RUN_RECOVER_RUN, _CLEANUP, "n_trials"),
+]
 #: Every error a run can end with, built as its raise sites build it: each distinct action a
 #: raise site passes, with the typed fields its wording reads.
 _RAISED: list[BaseException] = [
@@ -335,23 +346,19 @@ _RAISED: list[BaseException] = [
     TrackingTargetUnavailableError("m"),
     TrackingTargetUnavailableError("m", action=_A.RETRY),
     TrialTargetRefusedError("m", phase="p", n_trials_at_least=7),
-    *(
-        PhaseAbortRefusedError("m", phase="p", retiring_raise=retiring)
-        for retiring in (None, "n_trials", "max_consecutive_failures")
-    ),
-    PhaseAbortRefusedError("m", action=_A.RUN_RECOVER_RUN, phase="p", retiring_raise="n_trials"),
     LaunchEnvironmentError("m"),
     GpuConfigurationError("m"),
     *(
-        error_type("m", action=action, phase="p", retiring_raise=retiring)
-        for error_type in (PhaseTrialsFailedError, PhaseTrialsInfeasibleError)
-        for action, retiring in (
-            (_A.INSPECT_LOGS, None),
-            (_A.FIX_CONFIG, None),
-            (_A.FIX_CONFIG, "n_trials"),
-            (_A.FIX_CONFIG, "max_consecutive_failures"),
-            (_A.RUN_RECOVER_RUN, "n_trials"),
+        PhaseAbortRefusedError(
+            "m", action=action, phase="p", abort_policy=policy, retiring_raise=retiring
         )
+        for action, policy, retiring in _ABORTS
+        if action is not _A.INSPECT_LOGS
+    ),
+    *(
+        error_type("m", action=action, phase="p", abort_policy=policy, retiring_raise=retiring)
+        for error_type in (PhaseTrialsFailedError, PhaseTrialsInfeasibleError)
+        for action, policy, retiring in _ABORTS
     ),
     # A replay carries the action of the selection refusal it wraps.
     ReplayWithoutFeasibleTrialError("m", action=_A.INSPECT_LOGS, phase="p"),

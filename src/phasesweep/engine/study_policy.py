@@ -1020,6 +1020,8 @@ def _recovery_advice(
             f"raise phases[{name}].{retiring} above {above} and rerun to run the "
             f"{plural(left, 'trial')} still left."
         )
+    if step is not None and abort.get("policy") == "unsafe_process_cleanup":
+        return f"{lead}Phase {name} was aborted for unconfirmed trial cleanup, which is now confirmed; {step}"
     if step is not None:
         return f"{lead}Otherwise, {step}" if infeasible else _failure_advice(trials, name, step)
     # No raise retires the abort, so every draw was measured.

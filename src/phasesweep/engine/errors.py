@@ -104,6 +104,7 @@ class NoFeasibleTrialError(PhaseSweepError):
         action: OperatorAction | None = None,
         remediation: str | None = None,
         phase: str | None = None,
+        abort_policy: str | None = None,
         retiring_raise: RetiringRaise | None = None,
         exhausted_target: ExhaustedTarget | None = None,
     ) -> None:
@@ -113,12 +114,15 @@ class NoFeasibleTrialError(PhaseSweepError):
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
         :param str | None remediation: Concrete step, defaults to the action's generic step.
         :param str | None phase: The phase left without a winner, if known.
+        :param str | None abort_policy: The recorded policy of the abort that stopped the phase,
+            such as ``"unsafe_process_cleanup"``; ``None`` when none stopped it.
         :param RetiringRaise | None retiring_raise: The key whose raise retires the abort that
             stopped the phase; ``None`` when none stopped it or no raise buys a trial.
         :param ExhaustedTarget | None exhausted_target: The kind of target already measured in full, if any.
         """
         super().__init__(*args, action=action, remediation=remediation)
         self.phase = phase
+        self.abort_policy = abort_policy
         self.retiring_raise = retiring_raise
         self.exhausted_target = exhausted_target
 
@@ -152,6 +156,7 @@ class PhaseAbortRefusedError(PhaseSweepError):
         action: OperatorAction | None = None,
         remediation: str | None = None,
         phase: str | None = None,
+        abort_policy: str | None = None,
         retiring_raise: RetiringRaise | None = None,
         exhausted_target: ExhaustedTarget | None = None,
     ) -> None:
@@ -161,12 +166,15 @@ class PhaseAbortRefusedError(PhaseSweepError):
         :param OperatorAction | None action: Action for this raise, defaults to the class's.
         :param str | None remediation: Concrete step, defaults to the action's generic step.
         :param str | None phase: The refused phase, if known.
+        :param str | None abort_policy: The recorded abort's policy, such as
+            ``"unsafe_process_cleanup"``, if known.
         :param RetiringRaise | None retiring_raise: The key whose raise retires the abort;
             ``None`` when no raise buys a trial.
         :param ExhaustedTarget | None exhausted_target: The kind of target already measured in full, if any.
         """
         super().__init__(*args, action=action, remediation=remediation)
         self.phase = phase
+        self.abort_policy = abort_policy
         self.retiring_raise = retiring_raise
         self.exhausted_target = exhausted_target
 

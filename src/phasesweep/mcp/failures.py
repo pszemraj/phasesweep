@@ -507,22 +507,31 @@ def _tracking_wording(error: PhaseSweepError, _run_id: str) -> str:
     )
 
 
-def _cleanup_abort_wording(phase: str | None, effect: str) -> str:
-    """Word a phase abort for unconfirmed trial cleanup, which the engine routes to recover-run.
+def _cleanup_abort_wording(error: PhaseSweepError, effect: str) -> str | None:
+    """Word a phase abort for unconfirmed trial cleanup: recover-run while it awaits one, then a raised target.
 
     Such an abort tripped no failure streak, and once recover-run confirms the cleanup only an
     ``n_trials`` above the target the phase aborted at retires it.
 
-    :param str | None phase: The aborted phase, if the error records it.
+    :param PhaseSweepError error: A live or standing phase abort; ``RUN_RECOVER_RUN`` marks one
+        that still awaits cleanup recovery.
     :param str effect: What the abort did to the phase, completing "The abort of <phase> ...".
-    :return str: The remediation.
+    :return str | None: The remediation, or ``None`` for any other abort, or a settled cleanup
+        abort that no raised target retires.
     """
-    return f"The abort of {_phase_named(phase)} for unconfirmed trial cleanup {effect}. " + (
-        _relaunch(
-            "settle that cleanup with `recover-run` for the run that left it, then raise "
-            f"{_phase_key(phase, 'n_trials')} above the target it aborted at"
+    if not isinstance(error, NoFeasibleTrialError | PhaseAbortRefusedError):
+        return None
+    awaiting = error.action is OperatorAction.RUN_RECOVER_RUN
+    settled = error.abort_policy == "unsafe_process_cleanup" and error.retiring_raise is not None
+    if not awaiting and not settled:
+        return None
+    named = f"The abort of {_phase_named(error.phase)} for unconfirmed trial cleanup {effect}"
+    raise_target = f"raise {_phase_key(error.phase, 'n_trials')} above the target it aborted at"
+    if awaiting:
+        return f"{named}. " + _relaunch(
+            f"settle that cleanup with `recover-run` for the run that left it, then {raise_target}"
         )
-    )
+    return f"{named}; that cleanup is now settled. " + _relaunch(raise_target)
 
 
 _BOUNDS = "`metric.min`, `metric.max` or a constraint bound"
@@ -542,8 +551,7 @@ def _change_search(exhausted: ExhaustedTarget | None) -> str:
 def _target_wording(error: PhaseSweepError, run_id: str) -> str:
     """Name the ``n_trials`` bound, the cleanup recovery, or the raise that retires a standing abort.
 
-    :param PhaseSweepError error: A refused target, or a standing abort; ``RUN_RECOVER_RUN``
-        marks an abort for unconfirmed trial cleanup.
+    :param PhaseSweepError error: A refused target, or a standing abort.
     :param str run_id: Run whose log names a bound the error does not record.
     :return str: The remediation.
     """
@@ -557,9 +565,9 @@ def _target_wording(error: PhaseSweepError, run_id: str) -> str:
             f"The `n_trials` of {_phase_named(error.phase)} contradicts its recorded study. "
             + _relaunch(f"set {_phase_key(error.phase, 'n_trials')} {bound}")
         )
+    if (cleanup := _cleanup_abort_wording(error, "stops it before any trial")) is not None:
+        return cleanup
     phase = error.phase if isinstance(error, PhaseAbortRefusedError) else None
-    if error.action is OperatorAction.RUN_RECOVER_RUN:
-        return _cleanup_abort_wording(phase, "stops it before any trial")
     retiring = error.retiring_raise if isinstance(error, PhaseAbortRefusedError) else None
     exhausted = error.exhausted_target if isinstance(error, PhaseAbortRefusedError) else None
     step = (
@@ -599,9 +607,9 @@ def _no_feasible_wording(error: PhaseSweepError, _run_id: str) -> str:
     :param str _run_id: Unused.
     :return str: The remediation.
     """
+    if (cleanup := _cleanup_abort_wording(error, "ended it; finished trials are kept")) is not None:
+        return cleanup
     phase = error.phase if isinstance(error, NoFeasibleTrialError) else None
-    if error.action is OperatorAction.RUN_RECOVER_RUN:
-        return _cleanup_abort_wording(phase, "ended it; finished trials are kept")
     exhausted = error.exhausted_target if isinstance(error, NoFeasibleTrialError) else None
     retiring = error.retiring_raise if isinstance(error, NoFeasibleTrialError) else None
     # An abort names only the raise that retires it.

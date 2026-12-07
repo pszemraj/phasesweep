@@ -977,6 +977,8 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             else f"Inspect {_phase_dir(experiment, phase.name) / 'attempts'} for stderr logs."
         )
         abort_error = PhaseTrialsInfeasibleError if all_infeasible else PhaseTrialsFailedError
+        policy = abort["policy"]
+        assert isinstance(policy, str)  # the outcome reader refuses an abort without a policy
         raise abort_error(
             f"Phase {phase.name!r} aborted: {as_sentence(abort['cause'])} {evidence}",
             action=(
@@ -986,6 +988,7 @@ def _finish_phase(run: _PhaseExecution, *, phase_fingerprint: str) -> Winner:
             ),
             remediation=advice,
             phase=phase.name,
+            abort_policy=policy,
             retiring_raise=(
                 _retiring_raise(phase, trials_after, abort) if experiment.persistent else None
             ),
