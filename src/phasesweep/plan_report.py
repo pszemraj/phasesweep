@@ -24,6 +24,7 @@ from phasesweep.runtime.terminal import (
     MIN_TEXT_WIDTH,
     Fact,
     ReportBlock,
+    ReportFields,
     fit_lines,
     hang,
     pack,
@@ -116,7 +117,9 @@ def _fact_lines(facts: Sequence[Fact], width: int, *, color: bool) -> list[str]:
     for fact in facts:
         label = paint(fact.label, "label", color=color) + " " * (label_width - len(fact.label))
         lead = INDENT + label + GAP
-        if fact.is_path:
+        if isinstance(fact.text, ReportFields):
+            lines.extend(hang(lead, fact.text.render(room, color=color), visible=column))
+        elif fact.is_path:
             lines.extend(
                 path_lines(lead, fact.text, width, visible=column, under=INDENT, color=color)
             )

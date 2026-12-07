@@ -82,7 +82,7 @@ from phasesweep.runtime.files import (
     local_storage_url,
 )
 from phasesweep.runtime.json import JsonObject, float_or_none
-from phasesweep.runtime.terminal import Fact, param_text
+from phasesweep.runtime.terminal import Fact, ReportFields, param_text
 from phasesweep.tracking.models import MlflowSettings
 
 OverrideFormat = Literal["yaml_file", "argparse", "hydra", "json_file"]
@@ -156,11 +156,11 @@ def _metric_semantics_payload(metric: Metric) -> JsonObject:
     }
 
 
-def _extractor_text(extractor: _Frozen) -> str:
+def _extractor_fields(extractor: _Frozen) -> tuple[str, ...]:
     """Describe an extractor as its kind and its set fields.
 
     :param _Frozen extractor: A configured metric or observation extractor.
-    :return str: The kind, then ``key value`` fields in declaration order; a string is quoted when empty or holding whitespace or a double quote, and escaped when it spans lines.
+    :return tuple[str, ...]: The kind, then whole ``key value`` fields in declaration order; a string is quoted when empty or holding whitespace or a double quote, and escaped when it spans lines.
     """
     fields = extractor.model_dump(mode="json", exclude_none=True)
     kind = fields.pop("type")
@@ -177,7 +177,9 @@ def _extractor_text(extractor: _Frozen) -> str:
         else:
             text = '"' + value.replace('"', '\\"') + '"'
         shown.append(f"{key} {text}")
-    return f"{kind}: {', '.join(shown)}" if shown else str(kind)
+    if not shown:
+        return (str(kind),)
+    return (f"{kind}:", *(f"{field}," for field in shown[:-1]), shown[-1])
 
 
 def experiment_facts(experiment: Experiment) -> list[Fact]:
@@ -194,10 +196,15 @@ def experiment_facts(experiment: Experiment) -> list[Fact]:
             "objective",
             ", ".join([metric.name, metric.goal, *(f"{k} {v}" for k, v in bounds.items())]),
         ),
-        Fact("", f"read by {_extractor_text(metric.extractor)}"),
+        Fact("", ReportFields(("read by", *_extractor_fields(metric.extractor)))),
         Fact("", _evaluation_point_line(metric)),
         *(
-            Fact("", f"observe {item.name} (report-only): {_extractor_text(item.extractor)}")
+            Fact(
+                "",
+                ReportFields(
+                    (f"observe {item.name} (report-only):", *_extractor_fields(item.extractor))
+                ),
+            )
             for item in experiment.observe
         ),
         *_environment_facts(experiment),

@@ -11,8 +11,39 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.config.search import CategoricalParam, FloatParam, IntParam, Sampler
 from phasesweep.plan_report import PlanReport
-from tests.conftest import bounded_metric, make_experiment, study_name, write_constant_trainer
+from tests.conftest import (
+    bounded_metric,
+    invoke_cli,
+    make_experiment,
+    study_name,
+    write_constant_trainer,
+)
+from tests.experiments import phase_payload, write_experiment
 from tests.plan_helpers import example_commands, logged_plan
+
+
+@pytest.mark.parametrize("width", [50, 160])
+def test_plan_keeps_extractor_patterns_verbatim(tmp_path: Path, width: int) -> None:
+    """Validation and the dry run display whole patterns, including significant spaces."""
+    metric_pattern = r"validation loss  (?P<value>[0-9.]+)"
+    observation_pattern = r"held out loss  (?P<value>[0-9.]+)"
+    config = write_experiment(
+        tmp_path / "experiment.yaml",
+        workdir=str(tmp_path / "runs"),
+        metric={"extractor": {"type": "log_regex", "pattern": metric_pattern}},
+        observe=[
+            {
+                "name": "held_out",
+                "extractor": {"type": "log_regex", "pattern": observation_pattern},
+            }
+        ],
+        phases=[phase_payload(gpu_policy="none")],
+    )
+
+    for args in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+        result = invoke_cli(args, env={"COLUMNS": str(width)})
+        assert f'pattern "{metric_pattern}"' in result.output
+        assert f'pattern "{observation_pattern}"' in result.output
 
 
 def _section(lines: list[str], heading: str) -> list[str]:

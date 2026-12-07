@@ -430,9 +430,9 @@ class PhaseWarning(ReportBlock):
 
 @dataclass(frozen=True)
 class Fact:
-    """One line of a labelled block: prose that wraps, or a path that stays whole."""
+    """One line of a labelled block: prose, whole fields, or a path that stays whole."""
 
     #: The label, or empty for a line that continues the fact above it.
     label: str
-    text: str
+    text: str | ReportFields
     is_path: bool = False
