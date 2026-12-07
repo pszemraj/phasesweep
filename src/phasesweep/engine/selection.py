@@ -573,7 +573,7 @@ def _inherited_advisory(
 ) -> Advisory | None:
     """Say when a phase's winner is no better than the configuration it inherited, as a parent measured it.
 
-    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats``. Without such a parent, a fixed override that changes the input, or a baseline the trainer keeps as its own default, there is nothing to compare and nothing is said.
+    A parent's winner measured that configuration when it trained on exactly the input the phase's trials receive with every searched key at its baseline (:func:`phasesweep.config.composition.inherited_baselines`) under the same ``repeats`` and the same ``gates``, in any order: a parent's winner passed only its own phase's gates, so under other gates it may be a configuration the phase rejects. Without such a parent, a fixed override that changes the input, or a baseline the trainer keeps as its own default, there is nothing to compare and nothing is said.
 
     :param Experiment experiment: The winner's producing config.
     :param Phase phase: The phase whose winner is judged.
@@ -594,6 +594,7 @@ def _inherited_advisory(
     started = winner_overrides(phase, layer, phase.fixed_overrides, baselines)
     fmt = experiment.override_format
     phases = {configured.name: configured for configured in experiment.phases}
+    gates = sorted(gate.model_dump_json() for gate in phase.gates)
     try:
         wanted = canonical_json_sha256(
             compose_trainer_input(experiment.trainer_config, started, fmt)
@@ -605,6 +606,7 @@ def _inherited_advisory(
                 if (winner := inherited[name]).trial_number >= 0
                 and math.isfinite(winner.metric)
                 and phases[name].repeats == phase.repeats
+                and sorted(gate.model_dump_json() for gate in phases[name].gates) == gates
                 and canonical_json_sha256(
                     compose_trainer_input(
                         experiment.trainer_config, winner.effective_overrides, fmt

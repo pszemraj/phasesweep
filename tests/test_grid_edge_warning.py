@@ -26,11 +26,13 @@ from phasesweep.engine.read import read_result
 from phasesweep.engine.repeats import ranked_group, repeat_axis
 from phasesweep.engine.selection import (
     _cost_advisory,
+    _inherited_advisory,
     _rank_groups,
     select_winner,
 )
 from phasesweep.engine.state import (
     TRIAL_OUTCOME_ATTR,
+    Winner,
 )
 from phasesweep.evidence.models import JsonEnvelopeExtractor
 from phasesweep.formats import RESULT_SNAPSHOT_SCHEMA_VERSION
@@ -445,6 +447,57 @@ def test_a_winner_no_better_than_its_inherited_configuration_is_reported(
         assert isinstance(phases, list)
         by_phase = {json_object(entry)["phase"]: json_object(entry) for entry in phases}
         assert by_phase["lr"]["inherited_advisory"] == expected
+
+
+_CHECKPOINT_10 = {"type": "required_file", "path": "checkpoint-10/model.bin"}
+_CONFIG_SAVED = {"type": "required_file", "path": "config.json"}
+
+
+def _inherited_text(
+    child: dict[str, object], *, parent_gates: list[dict[str, str]] | None = None
+) -> str | None:
+    """Judge a winner at 0.6 in ``child``, which inherits a parent whose winner measured 0.5 at the child's start."""
+    parent = _grid("lr", [1, 2], gates=parent_gates or [])
+    phase = Phase.model_validate(
+        {"name": "save", "inherits": ["lr"], "n_trials": 2, "gpu_policy": "none", **child}
+    )
+    experiment = make_experiment(
+        storage="auto",
+        trainer_config={"lr": 1, "save_steps": 20, "tag": "a"},
+        phases=[parent, phase],
+    )
+    measured = Winner(trial_number=0, params={"lr": 1}, effective_overrides={"lr": 1}, metric=0.5)
+    advisory = _inherited_advisory(experiment, phase, 0.6, {"lr": measured})
+    return None if advisory is None else advisory.text
+
+
+def _save_grid(**space: list[JsonValue]) -> dict[str, object]:
+    """Build a grid search space of categorical choices."""
+    return {
+        "sampler": {"type": "grid"},
+        "search_space": {
+            key: {"type": "categorical", "choices": choices} for key, choices in space.items()
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("child_gates", "parent_gates", "advises"),
+    [
+        ([_CHECKPOINT_10], [], False),
+        ([_CHECKPOINT_10, _CONFIG_SAVED], [_CONFIG_SAVED, _CHECKPOINT_10], True),
+        ([], [], True),
+    ],
+    ids=["child-gate", "same-gates-reordered", "no-gates"],
+)
+def test_a_parent_judged_by_other_gates_measured_nothing_for_the_child(
+    child_gates: list[dict[str, str]], parent_gates: list[dict[str, str]], advises: bool
+) -> None:
+    """A parent's winner passed only the parent's gates, so a child that gates its trials differently is not compared with it."""
+    text = _inherited_text(
+        {**_save_grid(save_steps=[10, 20]), "gates": child_gates}, parent_gates=parent_gates
+    )
+    assert (text is not None) is advises
 
 
 @pytest.mark.parametrize(
