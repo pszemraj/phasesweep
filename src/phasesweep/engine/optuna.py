@@ -27,6 +27,7 @@ from phasesweep.config.search import (
     Repeats,
     Sampler,
     SearchParam,
+    drawn_cells,
     draws_whole_groups,
     retry_target_ceiling,
     sampler_search_space,
@@ -258,26 +259,61 @@ def _trial_target(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> i
     return min(phase.n_trials, ceiling)
 
 
+@dataclass(frozen=True)
+class TargetRaise:
+    """A raised ``n_trials`` that buys a phase's study more trials."""
+
+    #: The target to raise to, or ``None`` when any larger target draws new configurations.
+    to: int | None
+    #: Members of the new repeat group the raise draws, or 0 when it retries or finishes draws.
+    group: int = 0
+
+
+def _target_raise(
+    phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
+) -> TargetRaise | ExhaustedTarget | None:
+    """Say what raising the phase's ``n_trials`` buys and to what value: the one answer every advice reads.
+
+    Seeded random with ``repeats`` and a search space is never exhausted: once nothing is left
+    under its target, the next whole group's target draws a new group, while a smaller raise only
+    adds retry headroom that lapses.
+
+    :param Phase phase: Phase whose configured ``n_trials`` is raised.
+    :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
+    :return TargetRaise | ExhaustedTarget | None: The raise; the kind of target every draw of
+        which was measured, so no raise buys a trial; or ``None`` while the current target still
+        leaves trials to run or retry.
+    """
+    finished = len(_finished_trials(trials))
+    retried = _retried_attempts(trials)
+    ceiling = retry_target_ceiling(
+        phase, finished=finished, measured=len(_measured_draw_positions(trials)), retried=retried
+    )
+    if ceiling is None:
+        return TargetRaise(None)
+    if ceiling > phase.n_trials:
+        return TargetRaise(ceiling)
+    if ceiling > finished:
+        return None
+    if phase.repeats is not None and draws_whole_groups(phase) and phase.search_space:
+        drawn = drawn_cells(phase, retried=retried)
+        assert drawn is not None  # seeded random with repeats draws whole groups
+        count = len(phase.repeats.values)
+        return TargetRaise(retried + drawn + count, group=count)
+    return "grid" if phase.search_space else "fixed"
+
+
 def _exhausted_target(
     phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]
 ) -> ExhaustedTarget | None:
-    """Say whether the phase measured every draw it can make under its search space.
-
-    Seeded random search can draw another whole repeat group when given a larger target.
+    """Say whether the phase measured every draw it can make, so no raised target buys a trial.
 
     :param Phase phase: Phase whose future trial capacity is judged.
     :param Sequence[optuna.trial.FrozenTrial] trials: Current rows of the phase's study.
     :return ExhaustedTarget | None: The kind of target where no raise can buy another trial.
     """
-    if draws_whole_groups(phase) and phase.search_space:
-        return None
-    finished = len(_finished_trials(trials))
-    ceiling = retry_target_ceiling(
-        phase, finished=finished, measured=len(_measured_draw_positions(trials)), retried=0
-    )
-    if ceiling != finished:
-        return None
-    return "grid" if phase.search_space else "fixed"
+    raised = _target_raise(phase, trials)
+    return None if raised is None or isinstance(raised, TargetRaise) else raised
 
 
 def published_history_issue(

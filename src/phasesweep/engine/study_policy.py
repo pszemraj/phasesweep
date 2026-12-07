@@ -19,7 +19,6 @@ from phasesweep.config.search import (
     draws_whole_groups,
     grid_cardinality,
     phase_draws,
-    retry_target_ceiling,
     trial_target_refusal,
 )
 from phasesweep.engine.attempts import _cleanup_uncertain_trials
@@ -39,10 +38,13 @@ from phasesweep.engine.fingerprints import (
 )
 from phasesweep.engine.ledger import refuse_unsupported_schemas
 from phasesweep.engine.optuna import (
+    TargetRaise,
     _counted_outcome,
     _draw_positions,
+    _exhausted_target,
     _measured_draw_positions,
     _retried_attempts,
+    _target_raise,
     _trial_count_state,
     _trial_run_state,
     _trial_target,
@@ -896,38 +898,36 @@ def _recovery_action(study: optuna.Study, abort: Mapping[str, object]) -> Operat
 
 
 def _raised_target_step(phase: Phase, trials: Sequence[optuna.trial.FrozenTrial]) -> str | None:
-    """Name the raised ``n_trials`` that retries a phase's failed work, or say none does.
+    """Name the raised ``n_trials`` that retries a phase's failed work or draws its next group, or say none does.
 
     :param Phase phase: Phase whose configured ``n_trials`` the step raises.
     :param Sequence[optuna.trial.FrozenTrial] trials: Every trial of the phase's study.
-    :return str | None: The step, lower case and period-ended; ``None`` at the retry ceiling.
+    :return str | None: The step, lower case and period-ended; ``None`` when no raise buys a
+        trial, because the current target still leaves some or every draw was measured.
     """
-    name, target = phase.name, phase.n_trials
-    finished = len(_finished_trials(trials))
-    ceiling = retry_target_ceiling(
-        phase,
-        finished=finished,
-        measured=len(_measured_draw_positions(trials)),
-        retried=_retried_attempts(trials),
-    )
-    if ceiling is None:
-        return f"raise phases[{name}].n_trials above {target} and rerun."
-    if ceiling <= target:
+    raised = _target_raise(phase, trials)
+    if not isinstance(raised, TargetRaise):
         return None
-    raise_to = f"raise phases[{name}].n_trials from {target} to {ceiling} and rerun to"
+    name, target = phase.name, phase.n_trials
+    if raised.to is None:
+        return f"raise phases[{name}].n_trials above {target} and rerun."
+    raise_to = f"raise phases[{name}].n_trials from {target} to {raised.to} and rerun to"
+    if raised.group:
+        return f"{raise_to} draw a new group of {plural(raised.group, 'member')}."
     if not phase_draws(phase):
         return f"{raise_to} retry its failed attempt."
+    finished = len(_finished_trials(trials))
     failed = len(_failed_draws(trials))
     # Seeded random repeats retry fewer than count members per raise, or the raise draws a group.
-    retries = min(failed, ceiling - finished - _undrawn_cells(phase, trials))
-    remaining = ceiling - finished - retries
+    retries = min(failed, raised.to - finished - _undrawn_cells(phase, trials))
+    remaining = raised.to - finished - retries
     unit = "member" if draws_whole_groups(phase) else "cell"
     actions = []
     if retries:
         of = f"{retries} of its {failed}" if retries < failed else f"its {failed}"
         actions.append(f"retry {of} failed {unit}{'s' if failed != 1 else ''}")
     if remaining:
-        actions.append(f"run its {plural(remaining, 'remaining cell')}")
+        actions.append(f"run its {plural(remaining, f'remaining {unit}')}")
     return f"{raise_to} {' and '.join(actions)}."
 
 
@@ -988,16 +988,10 @@ def _recovery_advice(
             else f"Then raise phases[{name}].n_trials above {target}."
         )
         return f"{lead}First confirm the cleanup: {RERUN_CLEANUP_RECOVERY}. {then}"
-    finished = len(_finished_trials(trials))
-    ceiling = retry_target_ceiling(
-        phase,
-        finished=finished,
-        measured=len(_measured_draw_positions(trials)),
-        retried=_retried_attempts(trials),
-    )
     streak = _tripped_streak(abort)
     step = _raised_target_step(phase, trials)
-    left = _trial_target(phase, trials) - finished
+    left = _trial_target(phase, trials) - len(_finished_trials(trials))
+    # No raise is named while the current target leaves trials, so the limit step runs them.
     if step is None and streak is not None and left > 0:
         step = (
             f"raise phases[{name}].max_consecutive_failures above {streak} and rerun to run the "
@@ -1005,11 +999,12 @@ def _recovery_advice(
         )
     if step is not None:
         return f"{lead}Otherwise, {step}" if infeasible else _failure_advice(trials, name, step)
-    if ceiling is None or ceiling > finished:
+    exhausted = _exhausted_target(phase, trials)
+    if exhausted is None:
         return None
     if any(_trial_count_state(trial, experiment) == "COMPLETE" for trial in trials):
         return f"{lead}Nothing is left to run or retry."
-    if phase_draws(phase):
+    if exhausted == "grid":
         return (
             f"{lead}Every cell was measured and none is feasible, so change the search space "
             "or bounds."
