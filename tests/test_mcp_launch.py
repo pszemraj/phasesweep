@@ -24,7 +24,7 @@ import phasesweep.mcp.tools as mcp_tools
 from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Phase
 from phasesweep.config.search import FloatParam, IntParam, Sampler
-from phasesweep.engine.locking import _experiment_lock
+from phasesweep.engine.locking import _experiment_lock, sweep_marker
 from phasesweep.engine.paths import (
     _last_successful_generation_path,
     _phase_dir,
@@ -38,6 +38,7 @@ from phasesweep.mcp.errors import (
     ResumePublicationUnusableError,
     RunCapacityUnknownError,
     RunnerExitedBeforeReceiptError,
+    SweepsRunningError,
 )
 from phasesweep.mcp.registry import Registry
 from phasesweep.mcp.runner import RUNNER_SCRIPT_PATH
@@ -193,6 +194,27 @@ def test_launch_refuses_before_spawn_what_the_runner_preflight_would_fail_on(
             app.launch("srv")
 
     assert str(tmp_path) not in str(refusal.value)
+    assert store.launch_inventory()[0] == []
+
+
+def test_launch_refuses_beside_another_sweep_before_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another sweep's marker refuses the launch before a spawn, path-free, with both ways out."""
+    _config, app, registry, store = side_effect_app(tmp_path)
+    monkeypatch.setattr(mcp_tools.subprocess, "Popen", _fail_popen)
+    other = registry.get("srv").experiment.model_copy(
+        update={"experiment": "other", "workdir": str(tmp_path / "other")}
+    )
+
+    with sweep_marker(other, generation_id=None), pytest.raises(SweepsRunningError) as refusal:
+        app.launch("srv")
+
+    message = str(refusal.value)
+    assert message.startswith("Another sweep is running on this machine: experiment 'other';")
+    assert "ask the operator to set `allow_concurrent_sweeps: true`" in message
+    assert "never edit the config yourself" in message
+    assert str(tmp_path) not in message
     assert store.launch_inventory()[0] == []
 
 

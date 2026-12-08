@@ -35,7 +35,7 @@ from phasesweep.engine.errors import (
     WinnerIntegrityError,
 )
 from phasesweep.engine.fingerprints import _recorded_config_matches
-from phasesweep.engine.locking import BUSY_PROBE_ERRORS, probe_launch_locks
+from phasesweep.engine.locking import BUSY_PROBE_ERRORS, probe_launch_locks, running_sweeps
 from phasesweep.engine.read import read_result
 from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
 from phasesweep.mcp.errors import (
@@ -62,6 +62,7 @@ from phasesweep.mcp.errors import (
     RunPersistentStateUnavailableError,
     RunSnapshotUnavailableError,
     StateDirChangedError,
+    SweepsRunningError,
     UnknownExperimentError,
     UnknownRunError,
     foreign_runner_step,
@@ -747,6 +748,36 @@ class PhaseSweepMCP:
                 return snapshot, "frozen_run_snapshot"
         return None, "current_shared_study" if live else "terminal_snapshot_unavailable"
 
+    def _sweeps_running(self, reg: RegisteredExperiment) -> SweepsRunningError | None:
+        """Refuse, before a spawn, a launch the sweep guard would refuse in the runner.
+
+        :param RegisteredExperiment reg: The experiment to launch; only its config's setting counts.
+        :raises McpToolError: The lock directory cannot be read.
+        :return SweepsRunningError | None: The refusal, naming this state's MCP runs by run id,
+            or ``None`` when the launch may start.
+        """
+        if reg.experiment.allow_concurrent_sweeps:
+            return None
+        try:
+            sweeps = running_sweeps()
+        except BUSY_PROBE_ERRORS as exc:
+            log.info("sweep marker probe failed for experiment=%s: %s", reg.id, exc)
+            raise McpToolError(LOCK_DIR_UNUSABLE) from None
+        if not sweeps:
+            return None
+        return SweepsRunningError(
+            [
+                (
+                    sweep.generation_id
+                    if sweep.generation_id is not None
+                    and self._runs.get(sweep.generation_id) is not None
+                    else None,
+                    sweep.experiment,
+                )
+                for sweep in sweeps
+            ]
+        )
+
     def launch(self, experiment_id: str, from_phase: str | None = None) -> JsonObject:
         """Start an experiment as a detached run.
 
@@ -765,6 +796,8 @@ class PhaseSweepMCP:
         :raises McpToolError: The lock directory is unusable or the experiment's lock file
             unreadable, so the runner would fail its preflight.
         :raises ConcurrencyLimitError: The server is at ``max_concurrent_runs``.
+        :raises SweepsRunningError: Another sweep runs on this machine and the experiment's
+            config does not set ``allow_concurrent_sweeps``.
         :raises RunCapacityUnknownError: A run record is unreadable.
         :raises ConfigChangedError: The config changed after this call's reread.
         :raises RunnerExitedBeforeReceiptError: The runner exited before its launch receipt.
@@ -847,6 +880,10 @@ class PhaseSweepMCP:
                     blocking_run_ids,
                     recovery_required_run_ids=recovery_required_run_ids,
                 )
+            # The runner's own marker would refuse it at preflight; the operator alone opts in.
+            sweeps_running = self._sweeps_running(reg)
+            if sweeps_running is not None:
+                raise sweeps_running
             config_bytes = self._current_config_bytes(reg, refusal)
             # Persisted before the spawn, with no process identity yet.
             pending = RunHandle(

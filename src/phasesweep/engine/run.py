@@ -163,6 +163,8 @@ def run_experiment(
     :raises PhaseSweepShutdown: A shutdown arrived during the run or its MLflow mirroring.
     :raises TrialEvidenceMissingError: A candidate's evidence or objective source changed.
     :raises RunRequestError: The supplied generation id already exists.
+    :raises ConcurrentSweepError: Another sweep runs on this machine and the config does not
+        set ``allow_concurrent_sweeps``.
     :raises PhaseSweepError: Preflight, storage, publication, or recovery refused the run.
     :raises RuntimeError: An engine invariant failed.
     :raises ValueError: The generation ID is unsafe or too long for MLflow, or the resume
@@ -199,9 +201,12 @@ def run_experiment(
         raise ValueError(
             f"MLflow generation IDs can have at most {MLFLOW_GENERATION_ID_MAX_LENGTH} characters."
         )
+    # The experiment lock comes first, so a second run of the same experiment is refused as
+    # busy before the sweep guard could name the experiment as the sweep it competes with.
     with (
         signal_handler_scope(),
         locking_ops._experiment_lock(experiment),
+        locking_ops.sweep_marker(experiment, generation_id=requested_generation_id),
         contextlib.ExitStack() as run_stack,
     ):
         try:

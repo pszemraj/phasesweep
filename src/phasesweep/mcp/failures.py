@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from phasesweep.engine.errors import (
     ActiveAttemptPersistenceError,
     ArtifactRootConflictError,
+    ConcurrentSweepError,
     ExhaustedTarget,
     ExperimentLockBusyError,
     IncompleteJournalRecordError,
@@ -55,6 +56,7 @@ from phasesweep.mcp.errors import (
     PUBLICATION_STEPS,
     recover_run_step,
     run_log_reference,
+    sweeps_running_text,
 )
 from phasesweep.mcp.runs import DamagedStateError, RunHandle, RunnerView, RunObservation, RunStore
 from phasesweep.mcp.snapshots import McpPublicationState, parse_result_snapshot
@@ -301,6 +303,17 @@ def _timeout_wording(error: BaseException, _run_id: str) -> str:
     return "The wallclock budget ran out; finished trials are kept. " + _relaunch(
         f"raise {budget}{partial}"
     )
+
+
+def _sweeps_running_wording(error: PhaseSweepError, _run_id: str) -> str:
+    """Name the sweeps the run would have competed with and the two ways out.
+
+    :param PhaseSweepError error: The guard's refusal, which names the running experiments.
+    :param str _run_id: Unused.
+    :return str: The remediation.
+    """
+    experiments = error.experiments if isinstance(error, ConcurrentSweepError) else ()
+    return sweeps_running_text([(None, name) for name in experiments])
 
 
 def _busy_wording(_error: PhaseSweepError, _run_id: str) -> str:
@@ -800,6 +813,7 @@ _FAILURE_CODES: tuple[_Route, ...] = (
     _Route(UnsafeProcessCleanupError, "cleanup_uncertain", _cleanup_wording),
     _Route(ProcessCleanupUncertainError, "cleanup_uncertain", _cleanup_wording),
     _Route(ExperimentLockBusyError, "experiment_busy", _busy_wording),
+    _Route(ConcurrentSweepError, "experiment_busy", _sweeps_running_wording),
     _Route(ArtifactRootConflictError, "artifact_root_conflict", _artifact_root_wording),
     _Route(ResumeBoundsChangedError, "resume_refused", _resume_wording, _skipped_phase),
     _Route(ResumeWinnerMissingError, "resume_refused", _resume_wording, _skipped_phase),

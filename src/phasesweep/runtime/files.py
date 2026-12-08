@@ -316,17 +316,19 @@ def try_lock_file(path: Path) -> IO[str] | None:
     return None
 
 
-def try_flock(handle: IO[str]) -> bool:
-    """Take an exclusive nonblocking flock on an already-open file.
+def try_flock(handle: IO[str], *, shared: bool = False) -> bool:
+    """Take a nonblocking flock on an already-open file, exclusive unless ``shared``.
 
     :param IO[str] handle: File descriptor whose inode all contenders open.
+    :param bool shared: Take a shared lock, which other shared holders never block, defaults
+        to False.
     :return bool: Whether the lock was acquired; the caller owns the handle.
     """
     require_supported_runtime()
     import fcntl
 
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
     except BlockingIOError:
         return False
     return True

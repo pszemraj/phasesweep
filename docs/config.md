@@ -66,6 +66,8 @@ Use `storage: auto` to keep a local journal at `<workdir>/<experiment>/study.jou
 
 Persistent storage requires a nonempty `provenance` mapping. Update it whenever an input outside the YAML changes, such as the dataset revision or a dependency version. The generation records the trainer's [git commit](runtime.md#output-layout). The study compares `provenance` on continuation. See [storage and locks](runtime.md#storage-and-locks) for starting a fresh study and the [`code_revision` verdict](runtime.md#confound-verdicts) for comparisons across commits.
 
+One sweep runs on a machine at a time: a run refuses to start while another sweep runs, because two sweeps compete for the same GPUs and memory. Set `allow_concurrent_sweeps: true` in a config that should start beside a running sweep, and give each sweep its own `gpu_ids`. Only the starting sweep's setting counts, and changing it keeps the study. See [storage and locks](runtime.md#storage-and-locks) for what the guard covers.
+
 ## Phase composition
 
 Phases run in declaration order. `inherits` names earlier phases whose winning override values become inputs to the child. Without it a phase is independent. The trainer owns initialization and checkpoint loading.

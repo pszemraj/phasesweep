@@ -13,7 +13,7 @@
 # Numeric keys accept numeric strings, reject booleans and must be finite. Bounds are inclusive, and a lower bound may not exceed its upper bound.
 # Values passed to the trainer unchanged (trainer_config, fixed_overrides, choices, repeats.values) keep their YAML type, so quote what must stay a string.
 # Each phase's effective inherited values and reading settings (metric.goal, metric.extractor, constraint names and extractors, and that phase's gates) select its study. A changed reading reuses eligible attempts up to the target. Returning to a reading resumes its study: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#correct-a-reading-setting.
-# Metric and constraint bounds re-judge recorded values in the same study. Metric labels, tracker polling and timeout settings, observe, execution.record_env, timeout_seconds_per_run and the run controls listed under Phases are outside the study fingerprint. Storage and workdir locate the ledger and artifact tree.
+# Metric and constraint bounds re-judge recorded values in the same study. Metric labels, tracker polling and timeout settings, observe, execution.record_env, timeout_seconds_per_run, allow_concurrent_sweeps and the run controls listed under Phases are outside the study fingerprint. Storage and workdir locate the ledger and artifact tree.
 # Notation: a `| null = null` key may be omitted, which turns its feature off unless an Unset: line says otherwise. TitleCase types are shared blocks.
 # Environment variables PhaseSweep reads: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#environment-variables. The MCP catalog is a separate file: https://github.com/pszemraj/phasesweep/blob/main/docs/mcp.md#the-catalog.
 
@@ -528,6 +528,15 @@ execution: object = {}
 # It also caps W&B evidence reads and MLflow resolution, run creation and capture, but not MLflow result uploads.
 # See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#timeouts-cleanup-and-continuation
 timeout_seconds_per_run: float | null = null
+
+# ---------- Other sweeps ----------
+
+# Start this sweep while another sweep runs on the machine. By default a run, CLI or MCP, refuses to start while another sweep holds its marker in the lock directory, because two sweeps compete for the same GPUs and memory.
+# Only the starting sweep's setting counts. validate and run --dry-run report a launch the guard would refuse, MCP launch_run refuses it before spawning, and status, prune, sync-tracking, recover-run, show-winners and MCP reads never meet it.
+# Changing it continues a populated study.
+# Recommended: with true, give each sweep its own gpu_ids.
+# See: https://github.com/pszemraj/phasesweep/blob/main/docs/runtime.md#storage-and-locks
+allow_concurrent_sweeps: bool = false
 
 # ---------- Shared blocks ----------
 

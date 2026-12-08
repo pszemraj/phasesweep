@@ -21,6 +21,30 @@ CatalogReloadRefusal: TypeAlias = Literal["invalid", "state_dir_changed"]
 
 #: What the next launch does with an experiment whose run ended early, for a run that stopped.
 NEW_RUN_RESUMES = "a new run of this experiment keeps its finished trials"
+
+
+def sweeps_running_text(blockers: Sequence[tuple[str | None, str]]) -> str:
+    """Name the sweeps a launch would compete with and the two ways out, for the agent.
+
+    :param Sequence[tuple[str | None, str]] blockers: Each running sweep's MCP run id, if it is
+        one of this state's runs, and its experiment.
+    :return str: The refusal.
+    """
+    named = ", ".join(
+        f"experiment {experiment!r}" if run_id is None else f"run_id {run_id!r} ({experiment!r})"
+        for run_id, experiment in blockers
+    )
+    one = len(blockers) <= 1
+    follow = " await_run follows a run_id." if any(run_id for run_id, _ in blockers) else ""
+    return (
+        f"Another sweep is running on this machine{f': {named}' if named else ''}; two sweeps "
+        "compete for the same "
+        f"GPUs and memory. Launch again once {'it ends' if one else 'they end'}.{follow} Or ask "
+        "the operator to set `allow_concurrent_sweeps: true` in this experiment's config and "
+        "give each sweep its own `gpu_ids`; never edit the config yourself."
+    )
+
+
 #: The operator-side refusal when the launch lock is held: ``mcp check`` and recover-run.
 LAUNCH_LOCK_BUSY = "another MCP launch or recovery holds the launch lock"
 #: The agent's way out of an experiment lock another process holds, which the launch's probe and
@@ -406,6 +430,18 @@ class ExperimentBusyError(McpToolError):
         super().__init__(
             f"experiment {experiment_id!r} already has a running sweep (run_id {run_id!r}){advice}"
         )
+
+
+class SweepsRunningError(McpToolError):
+    """Raised when a launch would start beside another sweep and its config does not opt in."""
+
+    def __init__(self, blockers: Sequence[tuple[str | None, str]]) -> None:
+        """Name the running sweeps and the two ways out.
+
+        :param Sequence[tuple[str | None, str]] blockers: Each running sweep's MCP run id, if
+            it is one of this state's runs, and its experiment.
+        """
+        super().__init__(sweeps_running_text(blockers))
 
 
 class ConcurrencyLimitError(McpToolError):

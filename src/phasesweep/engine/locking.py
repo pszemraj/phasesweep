@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import secrets
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
 from phasesweep.config.models import Experiment
 from phasesweep.engine.errors import (
     ArtifactRootConflictError,
+    ConcurrentSweepError,
     ExperimentLockBusyError,
     StudyStorageUnavailableError,
 )
@@ -23,12 +26,18 @@ from phasesweep.runtime.files import (
     UnsafeLockPathError,
     ensure_artifact_dir,
     journal_file_path,
+    lock_dir,
     require_writable_lock_dir,
     try_flock,
     try_lock_file,
     unlock_file,
 )
-from phasesweep.runtime.json import canonical_json_sha256
+from phasesweep.runtime.json import (
+    JsonValue,
+    canonical_json_sha256,
+    json_text,
+    strict_json_loads,
+)
 
 log = logging.getLogger("phasesweep.engine.locking")
 
@@ -126,21 +135,148 @@ def probe_launch_locks(experiment: Experiment) -> bool:
 
 
 def preview_busy(experiment: Experiment) -> bool | None:
-    """Probe an experiment's locks for a preview, warning instead of refusing when the probe cannot run.
+    """Probe an experiment's locks and the sweep guard for a preview, warning instead of refusing.
 
     An unusable lock directory refuses every launch, so ``validate`` and a dry run both report it
-    with the step the launch's own refusal would print.
+    with the step the launch's own refusal would print; they report a launch the sweep guard
+    would refuse the same way.
 
     :param Experiment experiment: Experiment whose locks are probed.
     :return bool | None: Whether another process holds either lock, ``None`` when the probe
         could not run.
     """
     try:
-        return probe_launch_locks(experiment)
+        busy = probe_launch_locks(experiment)
+        # A busy experiment's own refusal comes first, so the sweep guard is reported only
+        # for a launch that would reach it.
+        refusal = None if busy else concurrent_sweep_refusal(experiment)
     except BUSY_PROBE_ERRORS as exc:
         step = operator_step(exc) if isinstance(exc, PhaseSweepError) else None
         log.warning("%s", with_fix(BUSY_PROBE_FAILED % exc, step))
         return None
+    if refusal is not None:
+        log.warning("%s", with_fix(f"a launch would be refused: {refusal}", operator_step(refusal)))
+    return busy
+
+
+#: A sweep's marker in the lock directory, named after a token no other sweep shares.
+_SWEEP_MARKER_PREFIX = "sweep-"
+_SWEEP_MARKER_SUFFIX = ".lock"
+
+
+@dataclass(frozen=True)
+class RunningSweep:
+    """A sweep whose marker another process holds."""
+
+    #: The experiment the marker names.
+    experiment: str
+    #: The generation the sweep asked for, which an MCP run sets to its run id.
+    generation_id: str | None
+
+
+def _read_marker(handle: IO[str]) -> RunningSweep:
+    """Read what a held marker records, naming a marker that records nothing usable.
+
+    :param IO[str] handle: The marker, open for reading.
+    :return RunningSweep: The sweep it names.
+    """
+    record: JsonValue = None
+    with contextlib.suppress(OSError, ValueError):
+        record = strict_json_loads(handle.read())
+    if isinstance(record, dict):
+        experiment, generation = record.get("experiment"), record.get("generation_id")
+        if isinstance(experiment, str):
+            return RunningSweep(experiment, generation if isinstance(generation, str) else None)
+    return RunningSweep("<unnamed>", None)
+
+
+def running_sweeps(*, own: Path | None = None, remove_stale: bool = False) -> list[RunningSweep]:
+    """List the sweeps that hold their markers in the lock directory, creating nothing.
+
+    Each marker is probed with a shared lock, which only its sweep's exclusive lock refuses,
+    so two probers never take each other for a sweep.
+
+    :param Path | None own: The caller's own marker, left out.
+    :param bool remove_stale: Remove markers no process holds, which only a sweep that died
+        without removing its own leaves; reads leave them for the next sweep.
+    :raises UnsafeLockPathError: The lock directory is unusable.
+    :raises OSError: The lock directory or a marker cannot be read.
+    :return list[RunningSweep]: The running sweeps, in marker-name order.
+    """
+    found: list[RunningSweep] = []
+    directory = lock_dir(create=False)
+    for path in sorted(directory.glob(f"{_SWEEP_MARKER_PREFIX}*{_SWEEP_MARKER_SUFFIX}")):
+        if path == own:
+            continue
+        try:
+            handle = path.open(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        with handle:
+            if not try_flock(handle, shared=True):
+                found.append(_read_marker(handle))
+            elif remove_stale:
+                path.unlink(missing_ok=True)
+    return found
+
+
+def concurrent_sweep_refusal(
+    experiment: Experiment, *, own: Path | None = None, remove_stale: bool = False
+) -> ConcurrentSweepError | None:
+    """Decide whether the sweep guard refuses this experiment's launch now.
+
+    :param Experiment experiment: The experiment to launch; only its own setting counts.
+    :param Path | None own: The caller's own marker, left out.
+    :param bool remove_stale: Remove markers no process holds.
+    :raises UnsafeLockPathError: The lock directory is unusable.
+    :raises OSError: The lock directory or a marker cannot be read.
+    :return ConcurrentSweepError | None: The refusal, or ``None`` when the launch may start.
+    """
+    if experiment.allow_concurrent_sweeps:
+        return None
+    sweeps = running_sweeps(own=own, remove_stale=remove_stale)
+    if not sweeps:
+        return None
+    return ConcurrentSweepError.naming(tuple(dict.fromkeys(sweep.experiment for sweep in sweeps)))
+
+
+@contextlib.contextmanager
+def sweep_marker(experiment: Experiment, *, generation_id: str | None) -> Iterator[None]:
+    """Hold this sweep's marker in the lock directory for its whole life, refused by the guard.
+
+    The marker is complete and locked before its name enters the directory, so a prober never
+    reads a half-written one or mistakes it for a stale one. It is taken before the other
+    markers are probed, so two sweeps starting in the same instant may both refuse, and never
+    both start.
+
+    :param Experiment experiment: The experiment the sweep runs.
+    :param str | None generation_id: The generation the sweep asked for, if any.
+    :raises ConcurrentSweepError: Another sweep holds its marker and the config does not opt in.
+    :raises UnsafeLockPathError: The lock directory is unusable.
+    :return Iterator[None]: Context holding the marker.
+    """
+    directory = lock_dir()
+    token = secrets.token_hex(8)
+    marker = directory / f"{_SWEEP_MARKER_PREFIX}{token}{_SWEEP_MARKER_SUFFIX}"
+    staged = directory / f".{marker.name}.tmp"
+    handle = try_lock_file(staged)
+    if handle is None:
+        raise UnsafeLockPathError(f"Sweep marker {staged} is held by another process.")
+    try:
+        handle.write(
+            json_text({"experiment": experiment.experiment, "generation_id": generation_id})
+        )
+        handle.flush()
+        staged.rename(marker)
+        refusal = concurrent_sweep_refusal(experiment, own=marker, remove_stale=True)
+        if refusal is not None:
+            raise refusal
+        yield
+    finally:
+        # Removed before it is released, so a visible marker that is free is always stale.
+        staged.unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
+        unlock_file(handle)
 
 
 def _take_lock_file(path: Path, root: Path) -> IO[str] | None:
