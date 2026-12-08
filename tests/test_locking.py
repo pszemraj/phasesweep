@@ -229,6 +229,9 @@ def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(
         result = invoke_cli(argv)
         assert result.exit_code == 0, result.output
         assert problem in " ".join(result.output.split())
+        assert f"fix: Create it with `mkdir -p -m 700 {override}`" in " ".join(
+            result.output.split()
+        )
 
     catalog = write_mcp_config_catalog(
         tmp_path, {"exp": mcp_experiment_config_text(tmp_path)}, allow={"launch": True}
@@ -255,6 +258,7 @@ def test_validate_dry_run_and_mcp_check_report_an_unusable_lock_directory(
                 result = invoke_cli(argv)
                 assert result.exit_code == 0, result.output
                 assert problem in " ".join(result.output.split())
+                assert "fix: point PHASESWEEP_LOCK_DIR at" in " ".join(result.output.split())
             (entry,) = check_catalog(catalog).entries
             assert problem in (entry.error or "")
             assert "point PHASESWEEP_LOCK_DIR at" in (entry.suggestion or "")

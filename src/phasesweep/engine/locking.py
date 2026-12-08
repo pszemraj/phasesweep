@@ -14,6 +14,7 @@ from phasesweep.engine.errors import (
     ExperimentLockBusyError,
 )
 from phasesweep.engine.paths import _artifact_root_identity
+from phasesweep.errors import PhaseSweepError, operator_step, with_fix
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
     UnsafeLockPathError,
@@ -122,7 +123,8 @@ def probe_launch_locks(experiment: Experiment) -> bool:
 def preview_busy(experiment: Experiment) -> bool | None:
     """Probe an experiment's locks for a preview, warning instead of refusing when the probe cannot run.
 
-    An unusable lock directory refuses every launch, so ``validate`` and a dry run both report it.
+    An unusable lock directory refuses every launch, so ``validate`` and a dry run both report it
+    with the step the launch's own refusal would print.
 
     :param Experiment experiment: Experiment whose locks are probed.
     :return bool | None: Whether another process holds either lock, ``None`` when the probe
@@ -131,7 +133,8 @@ def preview_busy(experiment: Experiment) -> bool | None:
     try:
         return probe_launch_locks(experiment)
     except BUSY_PROBE_ERRORS as exc:
-        log.warning(BUSY_PROBE_FAILED, exc)
+        step = operator_step(exc) if isinstance(exc, PhaseSweepError) else None
+        log.warning("%s", with_fix(BUSY_PROBE_FAILED % exc, step))
         return None
 
 
