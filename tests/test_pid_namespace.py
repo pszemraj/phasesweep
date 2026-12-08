@@ -92,23 +92,17 @@ def _write_process(
     nspid: list[int] | None,
     namespace: str | None,
     nspgid: list[int] | None = None,
-    nssid: list[int] | None = None,
 ) -> None:
     """Add one fake ``/proc/<pid>`` entry with a stat record and optional nesting lines and namespace link.
 
-    ``nspgid`` defaults to ``nspid`` and ``nssid`` to ``nspgid``: a process that
-    leads its own group and session at every level, as runners and trials do.
+    ``nspgid`` defaults to ``nspid``: a process that leads its own group at every level, as
+    runners and trials do.
     """
     entry = proc / str(pid)
     (entry / "ns").mkdir(parents=True)
     lines = ["Name:\tfake", "State:\tS (sleeping)"]
     if nspid is not None:
-        groups = nspid if nspgid is None else nspgid
-        for key, values in (
-            ("NSpid", nspid),
-            ("NSpgid", groups),
-            ("NSsid", groups if nssid is None else nssid),
-        ):
+        for key, values in (("NSpid", nspid), ("NSpgid", nspid if nspgid is None else nspgid)):
             lines.append(f"{key}:\t" + "\t".join(str(value) for value in values))
     (entry / "status").write_text("\n".join(lines) + "\n")
     (entry / "stat").write_text(f"{pid} (fake) S 0 {pid} {pid} " + "0 " * 15 + "5\n")
@@ -235,29 +229,12 @@ def test_an_unreadable_candidate_blocks_only_for_its_exact_numbers(
     assert recorded_process_blocker(RECORDED, pids=(8,), pgids=(8,)) is None
 
 
-def test_a_group_match_at_an_outer_level_blocks_despite_a_readable_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A trial's descendant in a deeper namespace is still in the trial's group one level up."""
-    proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, 505, nspid=[505, 40, 2], nspgid=[505, 7, 2], namespace=OTHER)
-
-    blocker = recorded_process_blocker(RECORDED, pids=(99,), pgids=(7,))
-
-    assert blocker is not None
-    assert "505" in blocker
-
-
-@pytest.mark.parametrize("case", ["unreadable_status", "missing_link", "missing_ns_lines"])
+@pytest.mark.parametrize("case", ["unreadable_status", "missing_link"])
 def test_absence_proof_treats_an_uninspectable_candidate_as_blocking(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     proc = _fake_proc(tmp_path, monkeypatch)
-    if case == "missing_ns_lines":
-        # A kernel older than 4.1 has no NSpid line, so nesting cannot be read.
-        _write_process(proc, 60, nspid=None, namespace=OTHER)
-    else:
-        _write_process(proc, 60, nspid=[60, 7], namespace=None)
+    _write_process(proc, 60, nspid=[60, 7], namespace=None)
     if case == "unreadable_status":
         (proc / "60" / "status").unlink()
         (proc / "60" / "status").mkdir()

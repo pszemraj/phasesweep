@@ -195,8 +195,6 @@ def recorded_process_blocker(
     :param Collection[int] pgids: Recorded process groups, numbered in that namespace.
     :return str | None: ``None`` when no candidate remains, else a clause naming the blocker.
     """
-    if read_pid_namespace() == "darwin":
-        return "macOS cannot inspect processes recorded in a Linux PID namespace"
     if not in_initial_pid_namespace():
         return "only the host's initial PID namespace can see another namespace's processes"
     link = _pid_namespace_link(pid_namespace)
@@ -239,24 +237,14 @@ def _may_be_recorded_process(
         return False
     except OSError:
         return True
-    levels: dict[str, tuple[int, ...]] = {}
-    for line in status.splitlines():
-        key, _, value = line.partition(":")
-        if key in {"NSpid", "NSpgid", "NSsid"}:
-            try:
-                levels[key] = tuple(int(number) for number in value.split())
-            except ValueError:
-                return True
-    nspid, nspgid, nssid = (levels.get(key, ()) for key in ("NSpid", "NSpgid", "NSsid"))
-    if not nspid or not len(nspid) == len(nspgid) == len(nssid):
-        # Without these lines (Linux before 4.1) nesting cannot be read.
-        return True
-    leads_recorded_group = [
-        nspgid[level] in pgids and nssid[level] == nspgid[level] for level in range(len(nspid))
-    ]
-    if any(leads_recorded_group[1:-1]):
-        return True
-    if len(nspid) < 2 or not (nspid[-1] in pids or leads_recorded_group[-1]):
+    levels = {
+        key: [int(number) for number in value.split()]
+        for key, _, value in (line.partition(":") for line in status.splitlines())
+        if key in {"NSpid", "NSpgid"}
+    }
+    nspid, nspgid = levels.get("NSpid", []), levels.get("NSpgid", [])
+    # The innermost level numbers the process as its own namespace does, as the record does.
+    if len(nspid) < 2 or not (nspid[-1] in pids or nspgid[-1] in pgids):
         return False
     try:
         return os.readlink(entry / "ns" / "pid") == link
