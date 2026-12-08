@@ -183,15 +183,18 @@ def recorded_process_check(identity_location: str, entry: str = "the entry file"
 
 
 def recorded_process_blocker(
-    pid_namespace: str, *, pids: Collection[int], pgids: Collection[int]
+    pid_namespace: str, *, processes: Mapping[int, int | None], pgids: Collection[int]
 ) -> str | None:
     """Explain why recorded processes in another PID namespace cannot be proven gone.
 
-    Only the host's initial PID namespace can make this proof, and start times are not
-    compared across time namespaces. Processes that escaped their recorded group stay unseen.
+    Only the host's initial PID namespace can make this proof. A candidate whose namespace
+    link is hidden, as a browser sandbox's is, is told apart from a recorded process by its
+    start time; one that matches only a recorded group has none to compare and still blocks.
+    Processes that escaped their recorded group stay unseen.
 
     :param str pid_namespace: Namespace the processes were recorded in.
-    :param Collection[int] pids: Recorded PIDs, numbered in that namespace.
+    :param Mapping[int, int | None] processes: Recorded PIDs, numbered in that namespace, each
+        with its recorded start time, or ``None`` when none was recorded.
     :param Collection[int] pgids: Recorded process groups, numbered in that namespace.
     :return str | None: ``None`` when no candidate remains, else a clause naming the blocker.
     """
@@ -209,7 +212,7 @@ def recorded_process_blocker(
     blockers = [
         entry.name
         for entry in entries
-        if entry.name.isdigit() and _may_be_recorded_process(entry, link, pids, pgids)
+        if entry.name.isdigit() and _may_be_recorded_process(entry, link, processes, pgids)
     ]
     if not blockers:
         return None
@@ -221,15 +224,17 @@ def recorded_process_blocker(
 
 
 def _may_be_recorded_process(
-    entry: Path, link: str, pids: Collection[int], pgids: Collection[int]
+    entry: Path, link: str, processes: Mapping[int, int | None], pgids: Collection[int]
 ) -> bool:
     """Return whether one ``/proc`` entry may be a recorded process of another namespace.
 
     :param Path entry: ``/proc/<pid>`` directory of the initial namespace's procfs.
     :param str link: ``ns/pid`` link text of the recorded namespace.
-    :param Collection[int] pids: Recorded PIDs, numbered in that namespace.
+    :param Mapping[int, int | None] processes: Recorded PIDs, numbered in that namespace, with
+        their recorded start times.
     :param Collection[int] pgids: Recorded process groups, numbered in that namespace.
-    :return bool: Whether the entry is a candidate its namespace link cannot rule out.
+    :return bool: Whether the entry is a candidate neither its start time nor its namespace
+        link rules out.
     """
     try:
         status = (entry / "status").read_text(encoding="utf-8", errors="replace")
@@ -243,8 +248,16 @@ def _may_be_recorded_process(
         if key in {"NSpid", "NSpgid"}
     }
     nspid, nspgid = levels.get("NSpid", []), levels.get("NSpgid", [])
+    if len(nspid) < 2:
+        return False
     # The innermost level numbers the process as its own namespace does, as the record does.
-    if len(nspid) < 2 or not (nspid[-1] in pids or nspgid[-1] in pgids):
+    number, group = nspid[-1], nspgid[-1]
+    # A recorded start time tells a process that only shares the recorded number apart; a
+    # recorded group has no start time to compare, so a member of that number still blocks.
+    same_process = number in processes and (
+        processes[number] is None or _entry_starttime(entry) in (None, processes[number])
+    )
+    if not (same_process or group in pgids):
         return False
     try:
         return os.readlink(entry / "ns" / "pid") == link
@@ -252,6 +265,19 @@ def _may_be_recorded_process(
         return entry.exists()
     except OSError:
         return True
+
+
+def _entry_starttime(entry: Path) -> int | None:
+    """Read one ``/proc`` entry's start time, which ``stat`` shows even for a hidden namespace.
+
+    :param Path entry: ``/proc/<pid>`` directory of the initial namespace's procfs.
+    :return int | None: Clock ticks since boot, or ``None`` when unreadable.
+    """
+    try:
+        data = (entry / "stat").read_bytes()
+        return int(data[data.rfind(b")") + 2 :].split()[19])
+    except (IndexError, OSError, ValueError):
+        return None
 
 
 def foreign_pid_namespace_reason(pid_namespace: str, blocker: str) -> str:
@@ -430,7 +456,10 @@ def stale_trial_process_decision(identity: StaleProcessIdentity) -> StaleProcess
     if not same_pid_namespace(identity.pid_namespace):
         blocker = recorded_process_blocker(
             identity.pid_namespace,
-            pids=(identity.pid, identity.guardian_pid),
+            processes={
+                identity.pid: identity.proc_starttime,
+                identity.guardian_pid: identity.guardian_starttime,
+            },
             pgids=(identity.pgid, identity.guardian_pid),
         )
         if blocker is None:

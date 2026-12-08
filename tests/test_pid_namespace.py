@@ -92,11 +92,12 @@ def _write_process(
     nspid: list[int] | None,
     namespace: str | None,
     nspgid: list[int] | None = None,
+    starttime: int = 5,
 ) -> None:
     """Add one fake ``/proc/<pid>`` entry with a stat record and optional nesting lines and namespace link.
 
     ``nspgid`` defaults to ``nspid``: a process that leads its own group at every level, as
-    runners and trials do.
+    runners and trials do. ``starttime`` is its start time in clock ticks.
     """
     entry = proc / str(pid)
     (entry / "ns").mkdir(parents=True)
@@ -105,7 +106,7 @@ def _write_process(
         for key, values in (("NSpid", nspid), ("NSpgid", nspid if nspgid is None else nspgid)):
             lines.append(f"{key}:\t" + "\t".join(str(value) for value in values))
     (entry / "status").write_text("\n".join(lines) + "\n")
-    (entry / "stat").write_text(f"{pid} (fake) S 0 {pid} {pid} " + "0 " * 15 + "5\n")
+    (entry / "stat").write_text(f"{pid} (fake) S 0 {pid} {pid} " + "0 " * 15 + f"{starttime}\n")
     if namespace is not None:
         (entry / "ns" / "pid").symlink_to(_link(namespace))
 
@@ -202,16 +203,16 @@ def test_absence_proof_needs_the_initial_namespace(
 
     # A reader inside a nested namespace sees only its own subtree of /proc, so
     # an absent entry proves nothing there.
-    blocker = recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,))
+    blocker = recorded_process_blocker(RECORDED, processes={7: None}, pgids=(7,))
     assert blocker is not None
     assert "initial PID namespace" in blocker
 
     monkeypatch.setattr(reaper, "read_pid_namespace", lambda: INITIAL_READER)
-    assert recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,)) is None
+    assert recorded_process_blocker(RECORDED, processes={7: None}, pgids=(7,)) is None
     # The initial namespace is never freed: a differing PID 1 start time is a
     # different clock, and its processes may still run.
     other_clock = f"{INITIAL_PID_NAMESPACE_LINK}@9"
-    assert recorded_process_blocker(other_clock, pids=(7,), pgids=(7,)) is not None
+    assert recorded_process_blocker(other_clock, processes={7: None}, pgids=(7,)) is not None
 
 
 def test_an_unreadable_candidate_blocks_only_for_its_exact_numbers(
@@ -222,11 +223,35 @@ def test_an_unreadable_candidate_blocks_only_for_its_exact_numbers(
     _write_process(proc, 503, nspid=[503, 7], namespace=None)
     _hide_namespace(proc, 503)
 
-    for pids, pgids in (((7,), (7,)), ((7,), (8,)), ((8,), (7,))):
-        blocker = recorded_process_blocker(RECORDED, pids=pids, pgids=pgids)
+    for processes, pgids in (({7: None}, (7,)), ({7: None}, (8,)), ({8: None}, (7,))):
+        blocker = recorded_process_blocker(RECORDED, processes=processes, pgids=pgids)
         assert blocker is not None
         assert "503" in blocker
-    assert recorded_process_blocker(RECORDED, pids=(8,), pgids=(8,)) is None
+    assert recorded_process_blocker(RECORDED, processes={8: None}, pgids=(8,)) is None
+
+
+def test_a_hidden_candidate_born_at_another_time_never_blocks_the_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A browser renderer whose small sandbox PID collides with a recorded one is not that process.
+
+    Its namespace link is hidden, but its start time is not, so only a start time equal to
+    the recorded one, or a match on a recorded group alone, still blocks.
+    """
+    proc = _fake_proc(tmp_path, monkeypatch)
+    # Renderers' groups lie outside their namespace, which the kernel shows as group 0.
+    _write_process(proc, 503, nspid=[503, 7], nspgid=[503, 0], namespace=None)
+    _write_process(proc, 504, nspid=[504, 12], nspgid=[504, 9], namespace=None)
+    for pid in (503, 504):
+        _hide_namespace(proc, pid)
+
+    # Every fake entry started at tick 5.
+    assert recorded_process_blocker(RECORDED, processes={7: 111}, pgids=(7,)) is None
+    same_birth = recorded_process_blocker(RECORDED, processes={7: 5}, pgids=(7,))
+    assert same_birth is not None and "503" in same_birth
+    # A member of a recorded group has no recorded start time to compare.
+    group_only = recorded_process_blocker(RECORDED, processes={8: 111}, pgids=(9,))
+    assert group_only is not None and "504" in group_only
 
 
 @pytest.mark.parametrize("case", ["unreadable_status", "missing_link"])
@@ -239,7 +264,7 @@ def test_absence_proof_treats_an_uninspectable_candidate_as_blocking(
         (proc / "60" / "status").unlink()
         (proc / "60" / "status").mkdir()
 
-    blocker = recorded_process_blocker(RECORDED, pids=(7,), pgids=(7,))
+    blocker = recorded_process_blocker(RECORDED, processes={7: None}, pgids=(7,))
 
     assert blocker is not None
     assert "60" in blocker
@@ -433,7 +458,7 @@ def test_foreign_guardian_blocks_absence_without_a_trainer_group(
 ) -> None:
     """A foreign guardian can retain escaped helpers even after its trainer group exits."""
     proc = _fake_proc(tmp_path, monkeypatch)
-    _write_process(proc, 701, nspid=[701, 65], namespace=RECORDED)
+    _write_process(proc, 701, nspid=[701, 65], namespace=RECORDED, starttime=111)
     identity = replace(_identity(pid_namespace=RECORDED), guardian_pid=65, guardian_starttime=111)
     monkeypatch.setattr(reaper, "read_boot_id", lambda: identity.boot_id)
     monkeypatch.setattr(
@@ -467,10 +492,11 @@ def test_a_live_guardian_without_its_birth_identity_blocks_group_fallback(
     assert cleanup_stale_trial_process(identity) is False
 
 
-#: Prints the namespace's link, its PID 1's start time, and the holder's own
-#: PID there, then leads a session of its own, as runners and trials do.
+#: Prints the namespace's link, its PID 1's start time, and the holder's own PID
+#: there and start time, then leads a session of its own, as runners and trials do.
 _HOLD_NAMESPACE = (
-    'readlink /proc/self/ns/pid; cut -d" " -f22 /proc/1/stat; echo $$; exec setsid sleep 120'
+    'readlink /proc/self/ns/pid; cut -d" " -f22 /proc/1/stat; echo $$; '
+    'cut -d" " -f22 /proc/$$/stat; exec setsid sleep 120'
 )
 
 #: Ways to start a process in a fresh PID namespace with its own procfs. The first
@@ -482,8 +508,8 @@ _NAMESPACE_LAUNCHERS = (
 )
 
 
-def _start_namespace_holder() -> tuple[subprocess.Popen[str], str, int]:
-    """Start a process in a new PID namespace; return it, that namespace, and its PID there."""
+def _start_namespace_holder() -> tuple[subprocess.Popen[str], str, dict[int, int | None]]:
+    """Start a process in a new PID namespace; return it, that namespace, and its PID there with its start time."""
     refusals: list[str] = []
     for launcher in _NAMESPACE_LAUNCHERS:
         executable = shutil.which(launcher[0])
@@ -500,7 +526,8 @@ def _start_namespace_holder() -> tuple[subprocess.Popen[str], str, int]:
         link = child.stdout.readline().strip()
         namespace = f"{link}@{child.stdout.readline().strip()}"
         if reaper.is_pid_namespace(namespace):
-            return child, namespace, int(child.stdout.readline())
+            pid = int(child.stdout.readline())
+            return child, namespace, {pid: int(child.stdout.readline())}
         child.kill()
         refusals.append(f"{launcher[0]}: {child.stderr.read().strip()}")
         child.wait(timeout=10)
@@ -514,27 +541,29 @@ def test_absence_proof_tracks_a_real_child_pid_namespace() -> None:
     current = read_pid_namespace()
     if current is None or _link(current) != INITIAL_PID_NAMESPACE_LINK:
         pytest.skip("the absence proof needs the initial PID namespace")
-    child, namespace, pid = _start_namespace_holder()
+    child, namespace, processes = _start_namespace_holder()
     try:
         assert same_pid_namespace(current)
         assert not same_pid_namespace(namespace)
-        assert recorded_process_blocker(namespace, pids=(pid,), pgids=(pid,)) is not None
+        assert recorded_process_blocker(namespace, processes=processes, pgids=processes) is not None
 
         child.kill()
         child.wait(timeout=10)
-        # Inode 1 is never a namespace, so whatever blocks it is an unrelated
-        # process that collides on these numbers and hides its namespace from
-        # this user (a browser sandbox is not dumpable).
-        unrelated = recorded_process_blocker("pid:[1]@0", pids=(pid,), pgids=(pid,))
+        # Inode 1 is never a namespace, so whatever blocks it is an unrelated process
+        # that hides its namespace from this user (a browser sandbox is not dumpable)
+        # and that its start time cannot rule out: one born on the same tick, or one
+        # in a group of the recorded number.
+        unrelated = recorded_process_blocker("pid:[1]@0", processes=processes, pgids=processes)
         if unrelated is not None:
-            pytest.skip(f"an unrelated process collides on PID {pid} here: {unrelated}")
+            pytest.skip(f"an unrelated process collides on {processes} here: {unrelated}")
         deadline = time.monotonic() + 10
         while (
             time.monotonic() < deadline
-            and recorded_process_blocker(namespace, pids=(pid,), pgids=(pid,)) is not None
+            and recorded_process_blocker(namespace, processes=processes, pgids=processes)
+            is not None
         ):
             time.sleep(0.05)
-        assert recorded_process_blocker(namespace, pids=(pid,), pgids=(pid,)) is None
+        assert recorded_process_blocker(namespace, processes=processes, pgids=processes) is None
     finally:
         child.kill()
         child.wait(timeout=10)
@@ -598,9 +627,11 @@ def _stage_absent_run(
 
 
 def _add_runner_blocker(proc: Path, handle: RunHandle) -> None:
-    """Add a non-dumpable process in another sandbox that collides on the runner's numbers."""
-    assert handle.pid is not None
-    _write_process(proc, 900, nspid=[900, handle.pid], namespace=None)
+    """Add the runner as the host sees it in a live sandbox: its numbers and start time, its namespace hidden."""
+    assert handle.pid is not None and handle.pid_starttime is not None
+    _write_process(
+        proc, 900, nspid=[900, handle.pid], namespace=None, starttime=handle.pid_starttime
+    )
     _hide_namespace(proc, 900)
 
 

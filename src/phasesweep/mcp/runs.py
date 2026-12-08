@@ -1049,7 +1049,7 @@ class RunStore:
             return RunnerView("observable")
         blocker = recorded_process_blocker(
             namespace,
-            pids=(identity.pid,),
+            processes={identity.pid: identity.pid_starttime},
             pgids=() if identity.pgid is None else (identity.pgid,),
         )
         if blocker is None:
