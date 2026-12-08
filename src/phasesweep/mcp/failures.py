@@ -50,6 +50,7 @@ from phasesweep.errors import (
     new_configuration_step,
 )
 from phasesweep.mcp.errors import (
+    EXPERIMENT_LOCK_HELD,
     NEW_RUN_RESUMES,
     PUBLICATION_STEPS,
     recover_run_step,
@@ -230,6 +231,13 @@ def _relaunch(step: str) -> str:
     return f"Ask the operator to {step}, then launch again."
 
 
+#: The way out of a lock directory a launch cannot use, which a run's preflight failure and a
+#: launch refused before its spawn both give.
+LOCK_DIR_UNUSABLE = "The host's PhaseSweep lock directory is missing or not writable. " + _relaunch(
+    OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]
+)
+
+
 def _logged(run_id: str) -> str:
     """Point at the run's log for the detail a step leaves to the operator.
 
@@ -297,11 +305,7 @@ def _busy_wording(_error: PhaseSweepError, _run_id: str) -> str:
     :param str _run_id: Unused.
     :return str: The remediation.
     """
-    return (
-        "Another process holds this experiment's lock. Launch again once it ends: "
-        "get_latest_run finds it, whether an MCP run or a sweep started outside MCP, and "
-        "await_run follows it; MCP cannot cancel a CLI operation."
-    )
+    return EXPERIMENT_LOCK_HELD
 
 
 def _artifact_root_wording(error: PhaseSweepError, run_id: str) -> str:
@@ -400,9 +404,7 @@ def _storage_wording(error: PhaseSweepError, run_id: str) -> str:
     if isinstance(error, StudyStorageUnavailableError) and error.action is OperatorAction.RETRY:
         return "The study ledger was busy or replaced while this run opened it. Launch again."
     if isinstance(error, UnsafeLockPathError):
-        return "The host's PhaseSweep lock directory is missing or not writable. " + (
-            _relaunch(OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR])
-        )
+        return LOCK_DIR_UNUSABLE
     if isinstance(error, DamagedStateError):
         return "The MCP state directory is missing a part or its format marker is unreadable. " + (
             _relaunch(f"restore the state directory {_logged(run_id)}")

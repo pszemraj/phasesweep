@@ -35,6 +35,7 @@ from phasesweep.engine.errors import (
     WinnerIntegrityError,
 )
 from phasesweep.engine.fingerprints import _recorded_config_matches
+from phasesweep.engine.locking import BUSY_PROBE_ERRORS, probe_launch_locks
 from phasesweep.engine.read import read_result
 from phasesweep.engine.resume import _preflight_skipped_winners, bounds_restart, resume_start
 from phasesweep.mcp.errors import (
@@ -69,6 +70,7 @@ from phasesweep.mcp.errors import (
     runner_stop_step,
 )
 from phasesweep.mcp.failures import (
+    LOCK_DIR_UNUSABLE,
     cleanup_uncertain_payload,
     diagnose,
     failure_payload,
@@ -746,7 +748,10 @@ class PhaseSweepMCP:
         :raises ResumePublicationUnusableError: The publication does not validate or cannot
             be read.
         :raises LaunchInProgressError: Another launch holds the launch lock.
-        :raises ExperimentBusyError: The experiment already has a live run.
+        :raises ExperimentBusyError: The experiment already has a live run, or another process
+            holds its lock.
+        :raises McpToolError: The lock directory is unusable, so the runner would fail its
+            preflight.
         :raises ConcurrencyLimitError: The server is at ``max_concurrent_runs``.
         :raises RunCapacityUnknownError: A run record is unreadable.
         :raises ConfigChangedError: The config changed after this call's reread.
@@ -804,6 +809,16 @@ class PhaseSweepMCP:
                     busy.run_id,
                     recovery_required=busy.run_id in recovery_required_run_ids,
                 )
+            # A CLI sweep or a lock directory the runner cannot use would fail the runner at
+            # preflight after this call reported it running; the runner's own acquisition
+            # still covers a lock taken between this probe and its start.
+            try:
+                lock_held = probe_launch_locks(reg.experiment)
+            except BUSY_PROBE_ERRORS as exc:
+                log.info("lock probe failed for experiment=%s: %s", experiment_id, exc)
+                raise McpToolError(LOCK_DIR_UNUSABLE) from None
+            if lock_held:
+                raise ExperimentBusyError(experiment_id, None)
             if len(live) >= registry.max_concurrent_runs:
                 blocking_run_ids = [
                     handle.run_id

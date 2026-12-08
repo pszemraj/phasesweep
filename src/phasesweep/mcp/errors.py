@@ -23,6 +23,13 @@ CatalogReloadRefusal: TypeAlias = Literal["invalid", "state_dir_changed"]
 NEW_RUN_RESUMES = "a new run of this experiment keeps its finished trials"
 #: The operator-side refusal when the launch lock is held: ``mcp check`` and recover-run.
 LAUNCH_LOCK_BUSY = "another MCP launch or recovery holds the launch lock"
+#: The agent's way out of an experiment lock another process holds, which the launch's probe and
+#: the runner's own acquisition both report.
+EXPERIMENT_LOCK_HELD = (
+    "Another process holds this experiment's lock. Launch again once it ends: get_latest_run "
+    "finds it, whether an MCP run or a sweep started outside MCP, and await_run follows it; MCP "
+    "cannot cancel a CLI operation."
+)
 
 #: The operator's step for a published result an agent cannot use, by ``publication_integrity``
 #: verdict, after "ask the operator to".
@@ -367,21 +374,25 @@ class RunPersistentStateUnavailableError(McpToolError):
 
 
 class ExperimentBusyError(McpToolError):
-    """Raised when a second launch is attempted while a run is already live."""
+    """Raised when a launch is attempted while a run is live or another process holds the lock."""
 
     def __init__(
         self,
         experiment_id: str,
-        run_id: str,
+        run_id: str | None,
         *,
         recovery_required: bool = False,
     ) -> None:
         """Create an experiment-busy tool error.
 
         :param str experiment_id: Catalog id that already has a live run.
-        :param str run_id: Existing live run id blocking a new launch.
+        :param str | None run_id: Existing live MCP run id blocking a new launch, or ``None``
+            when no MCP run of this server holds the experiment's lock, such as a CLI sweep.
         :param bool recovery_required: Whether the blocker requires operator recovery.
         """
+        if run_id is None:
+            super().__init__(f"experiment {experiment_id!r} is busy. {EXPERIMENT_LOCK_HELD}")
+            return
         if recovery_required:
             advice = (
                 f" that needs operator recovery: ask the operator to {recover_run_step(run_id)}."

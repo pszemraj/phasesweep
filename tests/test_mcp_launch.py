@@ -24,12 +24,14 @@ import phasesweep.mcp.tools as mcp_tools
 from phasesweep.cli import cli as cli_main
 from phasesweep.config.models import Phase
 from phasesweep.config.search import FloatParam, IntParam, Sampler
+from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _last_successful_generation_path,
     _phase_dir,
 )
 from phasesweep.engine.run import run_experiment
 from phasesweep.mcp.errors import (
+    ExperimentBusyError,
     McpToolError,
     PermissionDeniedError,
     ResumeNotReadyError,
@@ -165,6 +167,31 @@ def test_launch_permission_denied_before_spawn(
 
     with pytest.raises(PermissionDeniedError, match=f"action '{action}' is not permitted"):
         app.launch("srv", **kwargs)
+
+
+@pytest.mark.parametrize("blocker", ["held_lock", "unusable_lock_dir"])
+def test_launch_refuses_before_spawn_what_the_runner_preflight_would_fail_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocker: str
+) -> None:
+    """A lock another process holds, or a lock directory the runner cannot use, refuses the launch.
+
+    Both would otherwise be reported ``running`` and fail the runner at its preflight.
+    """
+    _config, app, registry, store = side_effect_app(tmp_path)
+    monkeypatch.setattr(mcp_tools.subprocess, "Popen", _fail_popen)
+    with contextlib.ExitStack() as stack:
+        if blocker == "held_lock":
+            stack.enter_context(_experiment_lock(registry.get("srv").experiment))
+            expected: type[McpToolError] = ExperimentBusyError
+            message = "Another process holds this experiment's lock.*get_latest_run"
+        else:
+            monkeypatch.setenv("PHASESWEEP_LOCK_DIR", str(tmp_path / "missing-locks"))
+            expected, message = McpToolError, "lock directory is missing or not writable"
+        with pytest.raises(expected, match=message) as refusal:
+            app.launch("srv")
+
+    assert str(tmp_path) not in str(refusal.value)
+    assert store.launch_inventory()[0] == []
 
 
 @pytest.mark.parametrize(
