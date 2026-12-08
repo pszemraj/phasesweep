@@ -298,9 +298,9 @@ def _busy_wording(_error: PhaseSweepError, _run_id: str) -> str:
     :return str: The remediation.
     """
     return (
-        "Another process holds this experiment's lock. Launch again once it ends: await_run "
-        "follows an MCP run of this experiment (get_latest_run finds it), and MCP cannot "
-        "cancel a CLI operation."
+        "Another process holds this experiment's lock. Launch again once it ends: "
+        "get_latest_run finds it, whether an MCP run or a sweep started outside MCP, and "
+        "await_run follows it; MCP cannot cancel a CLI operation."
     )
 
 
