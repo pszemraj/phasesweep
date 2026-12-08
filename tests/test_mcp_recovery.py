@@ -366,6 +366,10 @@ def test_operator_recovery_clears_no_status_cleanup_uncertainty(
         in unavailable["run"]["failure"]["remediation"]
     )
     assert "settled its process cleanup" in unavailable["run"]["failure"]["remediation"]
+    assert (
+        "get_run_status or get_run_results with run_id 'srv', the experiment id, shows them."
+        in unavailable["run"]["failure"]["remediation"]
+    )
     # Recovery left the agent's own next run as the only step.
     assert unavailable["run"]["failure"]["actor"] == "agent"
     assert unavailable["run"]["failure"]["retryable"] is True
@@ -412,7 +416,8 @@ def test_earlier_boot_runner_without_status_never_reads_later_shared_results(
         "remediation": (
             "The runner ended with an earlier host boot, so no recover-run step is needed. "
             "The run ended before it published a result snapshot; the trials it finished are "
-            "kept, and a new run of this experiment resumes from them."
+            "kept, and a new run of this experiment resumes from them. get_run_status or "
+            "get_run_results with run_id 'srv', the experiment id, shows them."
         ),
     }
     for payload in (status, awaited):

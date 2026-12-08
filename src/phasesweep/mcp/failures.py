@@ -1133,10 +1133,12 @@ def diagnose(
     )
     if runner_exited or runner_ended_with_boot:
         recovery_required = observation.recovery_required
-        # The trials it finished are in the shared study; only its own result snapshot is missing.
+        # The trials it finished are in the shared study; only its own result snapshot is missing,
+        # so a read of this run id shows none of them while the experiment id's read does.
         unpublished = (
             "The run ended before it published a result snapshot; the trials it finished are "
-            "kept, and a new run of this experiment resumes from them."
+            "kept, and a new run of this experiment resumes from them. get_run_status or "
+            f"get_run_results with run_id {handle.experiment_id!r}, the experiment id, shows them."
         )
         if runner_ended_with_boot:
             remedy = (
