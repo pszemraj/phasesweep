@@ -546,6 +546,9 @@ class TrialContext:
     earlier_attempts: tuple[tuple[str, str], ...] = ()
     # Reading a terminal attempt uses a separately registered worker process.
     worker_process: tuple[str, Path] | None = None
+    # Artifact gates of an attempt whose trial directory is gone, with the verdict its
+    # measurement reached while the artifact existed (``engine.attempts.artifact_gate_verdicts``).
+    measured_gates: tuple[tuple[Gate, GateResult], ...] = field(default=(), compare=False)
 
     @property
     def process_slot(self) -> tuple[str, Path]:
@@ -1541,6 +1544,9 @@ def evaluate_gates(
 ) -> list[GateResult]:
     """Evaluate gates in order against a finished attempt.
 
+    A gate in :attr:`TrialContext.measured_gates` keeps the verdict the attempt was measured
+    with, since the artifact it tests is gone with the trial directory.
+
     :param TrialContext ctx: The attempt being read.
     :param list[Gate] gates: Gate configs.
     :param float | None deadline: Absolute ``time.monotonic()`` deadline; once past, each
@@ -1549,6 +1555,7 @@ def evaluate_gates(
     """
     results: list[GateResult] = []
     for gate in gates:
+        measured = next((result for judged, result in ctx.measured_gates if judged == gate), None)
         if deadline is not None and not (deadline > time.monotonic()):
             results.append(
                 GateResult(
@@ -1558,6 +1565,8 @@ def evaluate_gates(
                     deadline_exhausted=True,
                 )
             )
+        elif measured is not None:
+            results.append(measured)
         elif isinstance(gate, RequiredFileGate | Sha256Gate) or (
             isinstance(gate, ArtifactSizeGate) and gate.source != "json"
         ):

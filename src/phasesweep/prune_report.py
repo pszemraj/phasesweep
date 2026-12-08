@@ -38,7 +38,8 @@ _ACTION_WIDTH = len("delete")
 _KEEPS = (
     "Each deleted trial keeps its recorded value, rank and attempt records, and a copy of the files its "
     "metric, constraints, observations and JSON gates read, so a changed reading setting can "
-    "re-read it."
+    "re-read it. Its gates on other trainer files keep the verdict they reached when it was "
+    "measured; such a gate added or changed later cannot be applied to it and fails it."
 )
 
 

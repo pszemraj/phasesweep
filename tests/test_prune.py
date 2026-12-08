@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 import stat
 import uuid
@@ -18,7 +19,7 @@ from phasesweep import run_experiment
 from phasesweep.config.models import Experiment, Metric, Observation, Phase
 from phasesweep.config.search import IntParam, Repeats, Sampler
 from phasesweep.engine import phase as phase_ops
-from phasesweep.engine.errors import TrialEvidenceMissingError
+from phasesweep.engine.errors import TrialEvidenceMissingError, TrialTargetRefusedError
 from phasesweep.engine.ledger import validate_ledger
 from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
@@ -36,6 +37,7 @@ from phasesweep.engine.state import (
 )
 from phasesweep.errors import PhaseSweepError
 from phasesweep.evidence.models import (
+    ArtifactSizeGate,
     JsonEqualsGate,
     JsonExtractor,
     RequiredFileGate,
@@ -54,6 +56,7 @@ from tests.conftest import (
     write_trainer,
 )
 from tests.ledger_fixtures import tree_changes, tree_snapshot
+from tests.plan_helpers import plan_lines
 
 pytestmark = pytest.mark.integration
 
@@ -527,14 +530,24 @@ def test_a_snapshot_the_current_config_model_rejects_refuses_by_generation(
     assert f"Generation {generation!r} config snapshot" in str(refused.value)
 
 
-def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Path) -> None:
+def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """After a prune the replay launches nothing and later readings use the copied files.
 
-    A changed JSON key scores the pruned trials from their copies with no launch, a
-    ``required_file`` gate fails them with the reader's reason, and a bound that selects one
-    refuses with its path.
+    A changed JSON key scores the pruned trials from their copies with no launch, and the
+    ``required_file`` gate they were measured with keeps its verdict, so a raised ``n_trials``
+    retrains no measured cell. A changed artifact gate has no artifact left to test: the dry run
+    says how many trials it fails, and the run fails them with the reader's reason. A bound that
+    selects a pruned trial refuses with its path.
     """
-    experiment = _experiment(tmp_path)
+    ckpt = RequiredFileGate(type="required_file", path="ckpt.bin")
+    grid = {
+        "gates": [ckpt],
+        "search_space": {"x": IntParam(type="int", low=0, high=3)},
+        "sampler": Sampler(type="grid", seed=0),
+    }
+    experiment = _experiment(tmp_path, **grid)
     losers = _losers(experiment)
     winner = run_experiment(experiment)["p"].trial_number
 
@@ -548,13 +561,23 @@ def test_a_pruned_trial_keeps_its_rank_and_rereads_from_its_copies(tmp_path: Pat
     assert run_experiment(experiment)["p"].trial_number == winner
     assert len(_rows(experiment)) == 4
 
-    rekeyed = _experiment(tmp_path, key="aux.double")
+    rekeyed = _experiment(tmp_path, key="aux.double", **grid)
     assert run_experiment(rekeyed)["p"].trial_number == winner
     assert {trial.number: trial.value for trial in _rows(rekeyed)} == {
         trial.number: 2 * float(trial.value or 0) for trial in _rows(experiment)
     }
+    with pytest.raises(TrialTargetRefusedError, match="exceeds what the grid allows"):
+        run_experiment(_experiment(tmp_path, key="aux.double", **{**grid, "n_trials": 5}))
 
-    gated = _experiment(tmp_path, gates=[RequiredFileGate(type="required_file", path="ckpt.bin")])
+    sized = ArtifactSizeGate(type="artifact_size", source="file", path="ckpt.bin", min_bytes=1)
+    gated = _experiment(tmp_path, **{**grid, "gates": [sized]})
+    caplog.set_level(logging.INFO)
+    run_experiment(gated, dry_run=True)
+    notice = (
+        "would re-read 4 kept trials from other reading studies (3 cannot pass artifact_size "
+        "ckpt.bin: their trial directories are gone); no kept trial would retrain"
+    )
+    assert any(line.endswith(notice) for line in plan_lines(caplog))
     run_experiment(gated)
     failed = {
         trial.number: trial.user_attrs[FAILURE_REASON_ATTR]
