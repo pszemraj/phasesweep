@@ -89,9 +89,16 @@ def _exec_trainer(tmp_path: Path, body: str, **phase: object) -> Experiment:
         pytest.param("exit 75", {}, None, None, False, "trainer", 75, id="trainer-exits-75"),
         pytest.param("kill -9 $$", {}, None, None, False, "trainer", -9, id="own-sigkill"),
         pytest.param("true", {}, "/nonexistent", None, False, "not_started", None, id="bad-cwd"),
-        # One environment string past MAX_ARG_STRLEN makes ``execve`` fail with E2BIG.
+        # Exceed the host's aggregate exec limit so the trainer's execve fails with E2BIG.
         pytest.param(
-            "true", {"BIG": "x" * 200_000}, None, None, False, "not_started", None, id="execve"
+            "true",
+            {"BIG": "x" * (os.sysconf("SC_ARG_MAX") + 1)},
+            None,
+            None,
+            False,
+            "not_started",
+            None,
+            id="execve",
         ),
         pytest.param("exec sleep 30", {}, None, 0.5, False, "timed_out", None, id="timeout"),
         pytest.param("exec sleep 30", {}, None, 0.5, True, "cancelled", None, id="deadline-cap"),
