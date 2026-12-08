@@ -72,7 +72,7 @@ from phasesweep.run_report import (
     winner_line,
 )
 from phasesweep.runtime.console import WarningHold, held_warnings
-from phasesweep.runtime.files import require_supported_runtime
+from phasesweep.runtime.files import lock_dir_override_notice, require_supported_runtime
 from phasesweep.runtime.shutdown import (
     PhaseSweepShutdown,
     service_pending_shutdown,
@@ -240,6 +240,9 @@ def run_experiment(
             os.getpid(),
             "" if from_phase is None else f", from phase {from_phase}",
         )
+        override = lock_dir_override_notice()
+        if override is not None:
+            log.info("Run uses %s", override)
         generation = generation_ops.InvocationGeneration(
             experiment,
             requested_id=requested_generation_id,

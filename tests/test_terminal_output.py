@@ -77,6 +77,9 @@ _STARTER_DRY_RUN_AT_80 = [
     "  artifact root TMP/runs/phasesweep_starter",
     "  storage TMP/runs/phasesweep_starter/study.journal",
     "  tracker        none",
+    "  lock dir TMP/phasesweep-locks",
+    f"{_PAD}PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another lock",
+    f"{_PAD}directory are not seen from here",
     "",
     "  phases",
     "    phase          trials  sampler  at a time  gpu   inherits",
@@ -122,7 +125,9 @@ def _paths_beside_labels(text: str, root: str) -> list[str]:
     :return list[str]: The lines.
     """
     plain = re.sub(r"\x1b\[[0-9;]*m", "", text).replace(root, "TMP")
-    return re.sub(r"(trainer cwd|artifact root|storage)\s+(?=TMP)", r"\1 ", plain).split("\n")
+    return re.sub(r"(trainer cwd|artifact root|storage|lock dir)\s+(?=TMP)", r"\1 ", plain).split(
+        "\n"
+    )
 
 
 def _refuse(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> int:

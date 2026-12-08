@@ -18,6 +18,7 @@ from phasesweep.config.models import (
 )
 from phasesweep.config.search import phase_capability, phase_draws
 from phasesweep.run_report import storage_text, trackers_text
+from phasesweep.runtime.files import LOCK_DIR_OVERRIDE_HIDES, lock_dir_override
 from phasesweep.runtime.terminal import (
     GAP,
     INDENT,
@@ -293,11 +294,17 @@ class PlanReport(ReportBlock):
         :return list[str]: The lines, without a trailing blank line.
         """
         experiment = self.experiment
+        override = lock_dir_override()
         facts = [
             *experiment_facts(experiment),
             Fact("storage", storage_text(experiment), is_path=experiment.persistent),
             Fact("tracker", trackers_text(experiment)),
             *([Fact("", _MLFLOW_UNCHECKED)] if experiment.mlflow is not None else []),
+            *(
+                [Fact("lock dir", override, is_path=True), Fact("", LOCK_DIR_OVERRIDE_HIDES)]
+                if override is not None
+                else []
+            ),
         ]
         warnings = (
             [*plan_warnings(experiment), *self.checked_warnings]

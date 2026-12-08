@@ -171,6 +171,30 @@ def phasesweep_home() -> Path | None:
     return path
 
 
+#: What a relocated lock directory hides: sweep markers and GPU leases are only as wide as the
+#: lock directory, so a process that relocates it, as tests and sandboxes do, sees no other.
+LOCK_DIR_OVERRIDE_HIDES = (
+    f"{_LOCK_DIR_ENV}: sweeps and GPU leases under another lock directory are not seen from here"
+)
+
+
+def lock_dir_override() -> str | None:
+    """Return the lock directory ``PHASESWEEP_LOCK_DIR`` selects, as written, for launch contracts.
+
+    :return str | None: The override, or ``None`` when the variable is unset or empty.
+    """
+    return os.environ.get(_LOCK_DIR_ENV) or None
+
+
+def lock_dir_override_notice() -> str | None:
+    """Say which lock directory an override selects and what it hides, on one line.
+
+    :return str | None: The notice, or ``None`` when ``PHASESWEEP_LOCK_DIR`` is unset.
+    """
+    override = lock_dir_override()
+    return None if override is None else f"lock directory {override}; {LOCK_DIR_OVERRIDE_HIDES}"
+
+
 def lock_dir(*, create: bool = True) -> Path:
     """Return the same-host phasesweep lock directory.
 

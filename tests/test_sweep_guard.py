@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ from tests.conftest import (
     write_constant_trainer,
     write_experiment_config,
 )
+from tests.mcp_helpers import write_srv_catalog, write_srv_config
 
 
 def _markers() -> list[Path]:
@@ -121,6 +123,30 @@ def test_probers_never_take_each_other_for_a_sweep_and_a_dead_sweeps_marker_is_s
         (marker,) = _markers()
         assert '"generation_id": "gen"' in marker.read_text()
     assert _markers() == []
+
+
+def test_a_relocated_lock_directory_is_named_with_what_it_hides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With ``PHASESWEEP_LOCK_DIR`` set, the previews and a real run say which sweeps they cannot see; unset, they say nothing."""
+    trainer = write_constant_trainer(tmp_path)
+    experiment = make_experiment(persistent=tmp_path / "b", trainer=trainer, n_trials=1)
+    config = write_experiment_config(tmp_path / "exp.yaml", experiment)
+    locks = os.environ["PHASESWEEP_LOCK_DIR"]
+    hides = "PHASESWEEP_LOCK_DIR: sweeps and GPU leases under another lock directory are not seen from here"
+
+    for argv in (["validate", str(config)], ["run", str(config), "--dry-run"]):
+        text = " ".join(invoke_cli(argv).output.split())
+        assert f"lock dir {locks} {hides}" in text, argv
+    catalog = write_srv_catalog(tmp_path, write_srv_config(tmp_path))
+    checked = " ".join(invoke_cli(["mcp", "check", "--catalog", str(catalog)]).output.split())
+    assert f"this server's lock directory {locks}; {hides}" in checked
+    with caplog.at_level("INFO", logger="phasesweep.engine.run"):
+        run_experiment(experiment)
+    assert f"Run uses lock directory {locks}; {hides}" in caplog.text
+
+    monkeypatch.delenv("PHASESWEEP_LOCK_DIR")
+    assert runtime_files.lock_dir_override_notice() is None
 
 
 def test_toggling_the_opt_in_continues_the_same_study(tmp_path: Path) -> None:

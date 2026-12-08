@@ -105,7 +105,12 @@ from phasesweep.run_report import (
     phase_column,
 )
 from phasesweep.runtime.console import ConsoleHandler, held_warnings
-from phasesweep.runtime.files import atomic_create_text, entry_exists, private_atomic_write_text
+from phasesweep.runtime.files import (
+    atomic_create_text,
+    entry_exists,
+    lock_dir_override_notice,
+    private_atomic_write_text,
+)
 from phasesweep.runtime.json import (
     JsonObject,
     json_object,
@@ -1459,6 +1464,9 @@ def mcp_check(ctx: click.Context, catalog: Path) -> None:
     except CatalogError as exc:
         _refuse("mcp check", with_fix(exc, exc.suggestion))
     _echo_catalog_report(report)
+    override = lock_dir_override_notice()
+    if override is not None:
+        click.echo(f"this server's {override}")
     if not report.ok:
         ctx.exit(2)
 
