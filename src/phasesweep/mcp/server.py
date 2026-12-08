@@ -86,7 +86,10 @@ ExperimentId = Annotated[
 RunId = Annotated[
     str,
     Field(
-        description=f"MCP run id returned by {TOOL_LAUNCH_RUN} or {TOOL_GET_LATEST_RUN}.",
+        description=(
+            f"Run id returned by {TOOL_LAUNCH_RUN} or {TOOL_GET_LATEST_RUN}; an experiment id "
+            "names that experiment's sweep on disk, such as one started with `phasesweep run`."
+        ),
         pattern=SAFE_NAME_JSON_PATTERN,
     ),
 ]
@@ -139,8 +142,9 @@ ResultSourceField = Annotated[
     ResultSource,
     Field(
         description=(
-            "Where these facts came from: current_shared_study is the live shared study while "
-            "the run runs; frozen_run_snapshot is the run's immutable terminal snapshot; "
+            "Where these facts came from: current_shared_study is the live shared study, read "
+            "while an MCP run runs and for every read of an experiment's sweep on disk; "
+            "frozen_run_snapshot is the run's immutable terminal snapshot; "
             "terminal_snapshot_unavailable is a placeholder whose counts and winners are unknown."
         )
     ),
@@ -162,7 +166,8 @@ RunWroteGeneration = Annotated[
         description=(
             "Whether the queried run has written its own generation, which it does when it "
             "launches a trial or publishes. False for a run that replayed the published winners "
-            "or was refused before its first trial; null for an unavailable placeholder."
+            "or was refused before its first trial; null for an unavailable placeholder. For an "
+            "experiment's sweep on disk, whether it has a current generation."
         )
     ),
 ]
@@ -343,7 +348,12 @@ class RunPayload(_ToolPayload):
 
     run_id: RunId
     state: RunState
-    started_at: str = Field(description="UTC ISO-8601 launch timestamp.")
+    started_at: str | None = Field(
+        description=(
+            "UTC ISO-8601 launch timestamp; null for an experiment's sweep on disk, whose start "
+            "nothing records."
+        )
+    )
     recovery_required: bool = Field(
         description=(
             "True when the run needs operator recovery: an unresolved launch, uncertain "
@@ -359,7 +369,11 @@ class GetLatestRunResult(_ToolPayload):
 
     experiment_id: ExperimentId
     catalog_status: CatalogStatusPayload
-    found: bool = Field(description="Whether any MCP run is recorded for this experiment.")
+    found: bool = Field(
+        description=(
+            "Whether this experiment has a recorded MCP run or a sweep on disk started outside MCP."
+        )
+    )
     run: RunPayload | None
 
 
@@ -843,9 +857,11 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
     @tool(
         TOOL_GET_LATEST_RUN,
         "Get Latest Run",
-        "Return the most recently launched run for one experiment. Call only to recover a lost "
-        "run_id; then use run.run_id with await_run, get_run_status, or get_run_results. "
-        "Read-only: when found is false, stop; it never authorizes launching a replacement.",
+        "Return the newest run for one experiment: its newest MCP run, or, when a sweep "
+        "started outside MCP (such as with `phasesweep run`) is newer, that sweep with the "
+        "experiment id as its run_id. Call to recover a lost run_id or to find such a sweep; "
+        "then use run.run_id with await_run, get_run_status, or get_run_results. Read-only: "
+        "when found is false, stop; it never authorizes launching a replacement.",
     )
     async def get_latest_run(experiment_id: ExperimentId) -> GetLatestRunResult:
         """Return an experiment's newest run.
@@ -944,7 +960,9 @@ def build_server(app: PhaseSweepMCP) -> FastMCP:
         "Cancel Run",
         "Request bounded cancellation of one launched run. Call only when the user explicitly "
         "asks; next read get_run_results if cancellation finishes cleanly. Never cancel "
-        "automatically, and stop for operator recovery when recovery_required is true.",
+        "automatically, and stop for operator recovery when recovery_required is true. A sweep "
+        "started outside MCP, whose run_id is its experiment id, is refused: only its own "
+        "shell stops it.",
         read_only=False,
     )
     async def cancel_run(run_id: RunId) -> CancelRunResult:

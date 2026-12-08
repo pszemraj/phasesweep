@@ -43,6 +43,7 @@ from phasesweep.mcp.runs import (
     DamagedStateError,
     RunStore,
     UnsupportedStateFormatError,
+    ends_like_minted_run_id,
 )
 from phasesweep.runtime.files import (
     PlatformCapabilityError,
@@ -129,14 +130,20 @@ class _Entry(_CatalogModel):
 
         :param str value: Operator-authored catalog id.
         :return str: The validated id.
-        :raises ValueError: If the id is not ``[A-Za-z0-9_-]+`` or the run ids minted from it
-            would be longer than a run id may be.
+        :raises ValueError: If the id is not ``[A-Za-z0-9_-]+``, the run ids minted from it
+            would be longer than a run id may be, or it ends like a minted run id.
         """
         limit = _MAX_RUN_ID_LENGTH - len(RunStore.new_run_id(""))
         if len(_validate_safe_name("catalog id", value)) > limit:
             raise ValueError(
                 f"catalog id {value!r} has {len(value)} characters, but at most {limit} fit in "
                 "the run ids minted from it; shorten the id"
+            )
+        if ends_like_minted_run_id(value):
+            # Tools read a reference equal to a catalog id as that experiment's sweep on disk.
+            raise ValueError(
+                f"catalog id {value!r} ends in '-' and 32 hex digits, as the run ids minted "
+                "for every entry do, so a tool could not tell it from a run id; rename it"
             )
         return value
 

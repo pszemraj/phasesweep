@@ -111,6 +111,19 @@ def _is_run_id(value: str) -> bool:
     return len(value) <= _MAX_RUN_ID_LENGTH and SAFE_NAME_PATTERN.fullmatch(value) is not None
 
 
+def ends_like_minted_run_id(value: str) -> bool:
+    """Return whether ``value`` ends as every minted run id does: ``-`` and 32 lowercase hex digits.
+
+    The catalog refuses such ids, so a catalog id never equals a run id minted for any entry,
+    and a tool reference that is a catalog id can only name that experiment.
+
+    :param str value: Candidate catalog id.
+    :return bool: Whether it has the suffix :meth:`RunStore.new_run_id` appends.
+    """
+    _head, dash, tail = value.rpartition("-")
+    return bool(dash) and len(tail) == 32 and all(char in "0123456789abcdef" for char in tail)
+
+
 #: The operator's step for a state directory in another format, which nothing migrates.
 FRESH_STATE_DIR_STEP = "Point the catalog's `state_dir` at a new directory."
 _STATE_FORMAT_MARKER_NAME = ".phasesweep-format.json"
@@ -481,7 +494,7 @@ class RunStore:
         """Mint a fresh, collision-resistant run id prefixed with the experiment id.
 
         :param str experiment_id: Catalog id to include in the run id prefix.
-        :return str: Newly generated safe run id.
+        :return str: Newly generated safe run id, which :func:`ends_like_minted_run_id`.
         """
         return f"{experiment_id}-{uuid4().hex}"
 

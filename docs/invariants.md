@@ -404,9 +404,17 @@ Every number an MCP state file or tool result holds is finite: a trial whose met
 
 `visible_params` governs sampled values only. Text that MCP carries is held to it when its values are sampled ones (`cost_advisory`, `edge_advisory`, `tie_groups`), and carries no values otherwise. The inherited-configuration advisory compares at a parent's fixed value or a `trainer_config` value, never a sampled one, so under every policy the result snapshot stores, and `get_run_results` returns, one value-free sentence in its place; the operator's `show-winners` keeps the full text. A new advisory or text field whose values are not all sampled follows the same rule.
 
-**Held by:** `mcp.snapshots.run_result_snapshot`, the one projection of engine winner views that live reads (`mcp.tools.PhaseSweepMCP._read_result`) and frozen snapshots (`mcp.snapshots.capture_result_snapshot`) both go through, which keeps an inherited advisory only as `mcp.snapshots.INHERITED_ADVISORY_NOTE`; `mcp.redaction.winners_payload`, which redacts the sampled-value text under the policy and returns the stored sentence as it is
+**Held by:** `mcp.snapshots.run_result_snapshot`, the one projection of engine winner views that live reads (`mcp.tools.PhaseSweepMCP._read_result`, and `mcp.outside_sweeps._read_outside_sweep` for an experiment's sweep on disk) and frozen snapshots (`mcp.snapshots.capture_result_snapshot`) both go through, which keeps an inherited advisory only as `mcp.snapshots.INHERITED_ADVISORY_NOTE`; `mcp.redaction.winners_payload`, which redacts the sampled-value text under the policy and returns the stored sentence as it is
 
 **Tests:** `tests/test_mcp_redaction.py::test_winners_payload_applies_visible_params_policy`, `tests/test_grid_edge_warning.py::test_a_winner_no_better_than_its_inherited_configuration_is_reported`
+
+#### 44. A run reference names a run or an experiment's sweep on disk, never both
+
+A tool's `run_id` that equals a catalog experiment ID names that experiment's sweep on disk, such as one started with `phasesweep run`; any other reference is a run ID. Every minted run ID is a catalog ID, `-` and 32 lowercase hex digits, and the catalog refuses an ID that ends that way, so no catalog ID can equal a run ID minted for any entry. A change to the run ID's shape or to the catalog ID rule must keep the two apart.
+
+**Held by:** `mcp.outside_sweeps.outside_sweep_entry`, the one resolution, called by `mcp.tools.PhaseSweepMCP.status`, `winners` and `cancel`; `mcp.runs.RunStore.new_run_id` and `mcp.runs.ends_like_minted_run_id`, which `mcp.registry._Entry._safe_id` refuses.
+
+**Tests:** `tests/test_mcp_read_tools.py::test_cancel_refuses_a_cli_sweep_and_a_catalog_id_never_reads_as_a_run_id`
 
 ### Local evidence
 

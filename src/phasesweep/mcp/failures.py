@@ -60,6 +60,7 @@ from phasesweep.mcp.snapshots import McpPublicationState, parse_result_snapshot
 from phasesweep.runtime.files import UnsafeLockPathError
 from phasesweep.runtime.json import JsonObject, json_object
 from phasesweep.runtime.shutdown import PhaseSweepShutdown
+from phasesweep.runtime.terminal import command_line
 from phasesweep.tracking.session import SYNC_TRACKING_STEP
 
 FailureCode: TypeAlias = Literal[
@@ -90,6 +91,9 @@ FailureCode: TypeAlias = Literal[
 ]
 
 FailureStage: TypeAlias = Literal["preflight", "execution", "cleanup"]
+#: Where a sweep no MCP run describes stands: running, published, or stopped by a shutdown
+#: signal, by a recorded error, or with no outcome recorded.
+OutsideSweepOutcome: TypeAlias = Literal["running", "published", "signal", "error", "no_outcome"]
 FailureActor: TypeAlias = Literal["agent", "operator"]
 
 
@@ -931,6 +935,52 @@ _PUBLICATION_FAILURES: dict[str, JsonObject] = {
         "publication_unreadable", "preflight", _publication_wording("permission_denied")
     ),
 }
+
+
+#: The operator's way back into a sweep started outside MCP: the same command resumes it.
+_RERUN_OUTSIDE_SWEEP = (
+    f"rerun the same `{command_line('run')}` command, which resumes it and keeps its finished "
+    "trials"
+)
+
+
+def outside_sweep_failure(
+    outcome: OutsideSweepOutcome, publication_integrity: McpPublicationState | None
+) -> JsonObject | None:
+    """Word how a sweep no MCP run describes, such as one started with ``phasesweep run``, stopped.
+
+    This server did not start that sweep and cannot restart it, so every way out is the
+    operator's command in their own shell.
+
+    :param OutsideSweepOutcome outcome: What its lock and current-generation pointer say.
+    :param McpPublicationState | None publication_integrity: The read's publication verdict,
+        which a published sweep reports when unusable, or ``None`` when the response has none.
+    :return JsonObject | None: The failure, or ``None`` when there is none.
+    """
+    if outcome == "running":
+        return None
+    if outcome == "signal":
+        return failure_payload(
+            "cancelled",
+            "execution",
+            "The sweep was stopped by a signal (Ctrl-C, SIGTERM or SIGHUP). Ask the operator to "
+            f"{_RERUN_OUTSIDE_SWEEP}.",
+        )
+    if outcome != "published":
+        how = (
+            "stopped on an error"
+            if outcome == "error"
+            else "ended without recording an outcome, as when its process is killed"
+        )
+        return failure_payload(
+            "run_stopped",
+            "execution",
+            f"The sweep {how}. Ask the operator to check `{command_line('status', 'CONFIG')}` "
+            f"and the sweep's own output, then {_RERUN_OUTSIDE_SWEEP}.",
+        )
+    return (
+        None if publication_integrity is None else _PUBLICATION_FAILURES.get(publication_integrity)
+    )
 
 
 def response_failure(

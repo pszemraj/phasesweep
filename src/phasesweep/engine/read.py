@@ -669,6 +669,11 @@ class GenerationSelection(typing.NamedTuple):
     #: The pinned generation, else the latest for a latest read, else the published one.
     represented_id: str | None
     publication: PublicationPointer
+    #: The current pointer's lifecycle state (``running``, ``published``, ``publication_failed``
+    #: or ``failed``), ``None`` with no readable one.
+    current_state: str | None
+    #: The exception class the current pointer records for a failed state, else ``None``.
+    current_error_class: str | None
 
 
 def _read_generation_selection(
@@ -683,9 +688,12 @@ def _read_generation_selection(
     :return GenerationSelection: The pointers and the chosen generations.
     """
     pointer = read_yaml_or_none(_generation_path(experiment))
-    current_id = pointer.get("generation_id") if isinstance(pointer, Mapping) else None
+    fields: Mapping[object, object] = pointer if isinstance(pointer, Mapping) else {}
+    current_id = fields.get("generation_id")
     if not isinstance(current_id, str) or not SAFE_NAME_PATTERN.fullmatch(current_id):
         current_id = None
+    current_state = fields.get("state") if current_id is not None else None
+    current_error_class = fields.get("error_class") if current_id is not None else None
     publication = _resolve_publication_pointer(experiment)
     published_id = publication.generation_id if publication.state == "ok" else None
     latest_id = (
@@ -699,7 +707,14 @@ def _read_generation_selection(
         represented_id: str | None = _validate_safe_name("generation", generation_id)
     else:
         represented_id = latest_id if latest else published_id
-    return GenerationSelection(current_id, latest_id, represented_id, publication)
+    return GenerationSelection(
+        current_id,
+        latest_id,
+        represented_id,
+        publication,
+        current_state if isinstance(current_state, str) else None,
+        current_error_class if isinstance(current_error_class, str) else None,
+    )
 
 
 def read_status(

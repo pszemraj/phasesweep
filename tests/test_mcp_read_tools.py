@@ -16,6 +16,8 @@ import pytest
 from phasesweep.config.io import load_experiment
 from phasesweep.config.models import Experiment, Phase
 from phasesweep.engine.fingerprints import _recorded_config_matches
+from phasesweep.engine.generation import _write_generation_state
+from phasesweep.engine.locking import _experiment_lock
 from phasesweep.engine.paths import (
     _experiment_dir,
     _generation_config_snapshot_path,
@@ -29,11 +31,13 @@ from phasesweep.engine.state import (
 )
 from phasesweep.formats import STUDY_SCHEMA_VERSION
 from phasesweep.mcp.errors import (
+    CatalogError,
+    OutsideSweepCancelRefusedError,
     RunPersistentStateUnavailableError,
     RunSnapshotUnavailableError,
 )
 from phasesweep.mcp.registry import Registry
-from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus
+from phasesweep.mcp.runs import RunHandle, RunStore, TerminalStatus, ends_like_minted_run_id
 from phasesweep.mcp.server import (
     AwaitRunResult,
     GetRunResultsResult,
@@ -52,6 +56,7 @@ from tests.conftest import (
 )
 from tests.ledger_fixtures import readonly_tree
 from tests.mcp_helpers import (
+    ALLOW_SIDE_EFFECTS,
     call_mcp_tool,
     drift_experiment,
     make_mcp_app,
@@ -871,3 +876,137 @@ def test_explain_config_returns_entries_and_closest(tmp_path: Path) -> None:
     missing = app.explain_config("inherit_env")
     assert not missing["found"]
     assert missing["closest"] == ["execution.inherit_env"]
+
+
+def _cli_sweep(tmp_path: Path, **changes: object) -> tuple[PhaseSweepMCP, Experiment]:
+    """Publish ``srv`` as ``phasesweep run`` does, with no MCP run record, and serve its catalog.
+
+    :param Path tmp_path: Directory receiving the trainer, config, ledger and state.
+    :param object changes: Fields the sweep ran with that the cataloged config lacks.
+    :return tuple[PhaseSweepMCP, Experiment]: The server and the cataloged experiment.
+    """
+    experiment = drift_experiment(tmp_path, write_constant_trainer(tmp_path))
+    config = write_experiment_config(tmp_path / "srv.yaml", experiment)
+    run_experiment(experiment.model_copy(update=changes))
+    app, _registry, _store = make_mcp_app(
+        write_srv_catalog(tmp_path, config, allow=ALLOW_SIDE_EFFECTS)
+    )
+    return app, experiment
+
+
+def test_a_published_cli_sweep_reads_as_its_experiment_ids_run(tmp_path: Path) -> None:
+    """The newest activity is a CLI sweep, so its experiment id is the run id, and it reads as published."""
+    app, _experiment = _cli_sweep(tmp_path)
+
+    latest = app.latest_run("srv")
+    status = GetRunStatusResult.model_validate(app.status(run_id="srv"))
+    results = GetRunResultsResult.model_validate(app.winners(run_id="srv"))
+
+    assert latest["found"] is True
+    assert latest["run"] == {
+        "run_id": "srv",
+        "state": "succeeded",
+        "started_at": None,
+        "recovery_required": False,
+        "failure": None,
+    }
+    assert (status.run.state, status.run_wrote_generation, status.is_published) == (
+        "succeeded",
+        True,
+        True,
+    )
+    assert status.phases[0].finished_trials_total == 1
+    assert results.all_phases_have_winners and results.published_config_matches_current is True
+    assert results.failure is None
+
+
+def test_a_running_cli_sweep_reads_as_running_and_await_run_follows_it(tmp_path: Path) -> None:
+    """A held experiment lock is a running sweep, as CLI status reads it."""
+    app, experiment = _cli_sweep(tmp_path)
+
+    with _experiment_lock(experiment):
+        latest = app.latest_run("srv")
+        waited = AwaitRunResult.model_validate(asyncio.run(app.await_run("srv", timeout_seconds=0)))
+
+    assert latest["run"]["run_id"] == "srv" and latest["run"]["state"] == "running"
+    assert (waited.run.state, waited.reason, waited.run.failure) == ("running", "timeout", None)
+
+
+@pytest.mark.parametrize(
+    ("pointer_state", "error_class", "run_state", "code", "step"),
+    [
+        ("failed", "PhaseSweepShutdown", "cancelled", "cancelled", "phasesweep run"),
+        ("failed", "PhaseTrialsFailedError", "failed", "run_stopped", "phasesweep status CONFIG"),
+        ("running", None, "failed", "run_stopped", "phasesweep status CONFIG"),
+    ],
+    ids=["signal", "error", "killed"],
+)
+def test_a_stopped_cli_sweep_names_the_operators_rerun(
+    tmp_path: Path,
+    pointer_state: str,
+    error_class: str | None,
+    run_state: str,
+    code: str,
+    step: str,
+) -> None:
+    """A signal reads cancelled, any other stop or a kill reads failed, and each names the rerun."""
+    app, experiment = _cli_sweep(tmp_path)
+    generation_id = app.status(run_id="srv")["current_generation_id"]
+    assert isinstance(generation_id, str)
+    _write_generation_state(
+        experiment,
+        generation_id=generation_id,
+        state=pointer_state,
+        from_phase=None,
+        publish_current=True,
+        error_class=error_class,
+        write_record=False,
+    )
+
+    run = GetRunStatusResult.model_validate(app.status(run_id="srv")).run
+
+    assert run.state == run_state and run.failure is not None
+    assert (run.failure.code, run.failure.actor, run.failure.retryable) == (code, "operator", False)
+    assert step in run.failure.remediation
+    assert "same `phasesweep run` command" in run.failure.remediation
+
+
+def test_a_cli_sweep_with_overrides_reports_its_own_results_as_historical(tmp_path: Path) -> None:
+    """A sweep run with a setting the catalog lacks reads its own study, labeled as not matching."""
+    app, _experiment = _cli_sweep(tmp_path, env={"EXTRA": "1"})
+
+    results = GetRunResultsResult.model_validate(app.winners(run_id="srv"))
+
+    assert results.all_phases_have_winners
+    assert results.published_config_matches_current is False
+
+
+def test_a_cli_sweep_after_an_mcp_run_is_the_latest_and_the_run_keeps_its_snapshot(
+    tmp_path: Path,
+) -> None:
+    """Once a CLI sweep claims a generation after an MCP run ended, the experiment id is the newest."""
+    run_id, trainer, _config, catalog = _record_published_run_snapshot(tmp_path)
+    more = drift_experiment(tmp_path, trainer)
+    run_experiment(
+        more.model_copy(update={"phases": [more.phases[0].model_copy(update={"n_trials": 2})]})
+    )
+    app, _registry, _store = make_mcp_app(catalog)
+
+    assert app.latest_run("srv")["run"]["run_id"] == "srv"
+    assert app.status(run_id=run_id)["result_source"] == "frozen_run_snapshot"
+
+
+def test_cancel_refuses_a_cli_sweep_and_a_catalog_id_never_reads_as_a_run_id(
+    tmp_path: Path,
+) -> None:
+    """The server cannot stop a sweep it did not start, and no catalog id can equal a minted run id."""
+    app, _experiment = _cli_sweep(tmp_path)
+
+    with pytest.raises(OutsideSweepCancelRefusedError, match="did not start and cannot stop"):
+        app.cancel("srv")
+    assert ends_like_minted_run_id(RunStore.new_run_id("srv"))
+    lookalike = write_mcp_catalog(
+        tmp_path, {f"srv-{'0' * 32}": tmp_path / "srv.yaml"}, filename="lookalike.yaml"
+    )
+    with pytest.raises(CatalogError, match="32 hex digits"):
+        Registry.load(lookalike)

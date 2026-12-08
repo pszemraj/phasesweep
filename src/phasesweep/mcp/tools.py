@@ -49,6 +49,7 @@ from phasesweep.mcp.errors import (
     InvalidPhaseError,
     LaunchInProgressError,
     McpToolError,
+    OutsideSweepCancelRefusedError,
     PermissionDeniedError,
     ResumeNotReadyError,
     ResumePublicationUnusableError,
@@ -73,6 +74,12 @@ from phasesweep.mcp.failures import (
     failure_payload,
     response_failure,
     stop_for_recovery,
+)
+from phasesweep.mcp.outside_sweeps import (
+    newest_outside_sweep,
+    outside_status,
+    outside_sweep_entry,
+    outside_winners,
 )
 from phasesweep.mcp.redaction import (
     ResultSource,
@@ -402,18 +409,26 @@ class PhaseSweepMCP:
         }
 
     def latest_run(self, experiment_id: str) -> JsonObject:
-        """Return an experiment's newest recorded run.
+        """Return an experiment's newest activity: its newest MCP run, or its sweep on disk.
 
         :param str experiment_id: Catalog experiment id.
         :raises UnknownExperimentError: The id is not cataloged.
+        :raises LockProbeUnavailableError: Telling the two apart needs a lock probe that
+            cannot run.
         :return JsonObject: The run, or ``found=false``.
         """
         # An entry that failed to load still has runs to report.
         registry, refusal = self._refresh_registry()
+        entry: RegisteredExperiment | None = None
         with contextlib.suppress(CatalogEntryInvalidError):
-            registry.get(experiment_id)
+            entry = registry.get(experiment_id)
         handle = self._runs.latest_run_for(experiment_id)
-        run = self._run_payload(handle) if handle is not None else None
+        outside = None if entry is None else newest_outside_sweep(self._runs, handle, entry)
+        run: JsonObject | None
+        if outside is not None:
+            run = outside.run_payload(None)
+        else:
+            run = self._run_payload(handle) if handle is not None else None
         return {
             "experiment_id": experiment_id,
             "found": run is not None,
@@ -459,10 +474,15 @@ class PhaseSweepMCP:
     def status(self, run_id: str) -> JsonObject:
         """Return one run's per-phase progress, winner presence and process state.
 
-        :param str run_id: Run id.
+        :param str run_id: Run id, or a catalog experiment id for its sweep on disk.
         :return JsonObject: The path-free status payload.
         """
-        read = self._read_result(run_id)
+        registry, refusal = self._refresh_registry()
+        if (entry := outside_sweep_entry(registry, run_id)) is not None:
+            result = outside_status(entry)
+            result["catalog_status"] = self._catalog_status(refusal)
+            return result
+        read = self._read_result(run_id, registry, refusal)
         handle = read.handle
         # The observation that chose the result source also gives the run's state.
         run = self._run_payload(handle, read)
@@ -504,7 +524,7 @@ class PhaseSweepMCP:
 
         A read already running when the deadline passes is not interrupted.
 
-        :param str run_id: Run id.
+        :param str run_id: Run id, or a catalog experiment id for its sweep on disk.
         :param int timeout_seconds: Longest wait; the tool's input schema bounds it to the
             ``AWAIT_*`` range.
         :return JsonObject: The status payload plus ``changed`` and ``reason``.
@@ -567,10 +587,14 @@ class PhaseSweepMCP:
             raise UnknownRunError(run_id)
         return handle
 
-    def _read_result(self, run_id: str) -> _RunRead:
+    def _read_result(
+        self, run_id: str, registry: Registry, refusal: _CatalogReloadRefusal | None
+    ) -> _RunRead:
         """Read one run's status and winners from its frozen snapshot or one live study read.
 
         :param str run_id: Run id.
+        :param Registry registry: The catalog this call's reread serves.
+        :param _CatalogReloadRefusal | None refusal: That reread's refusal, if any.
         :raises UnknownRunError: The run has no records.
         :raises McpToolError: The run has no readable handle.
         :raises RunSnapshotUnavailableError: The read needs the run's config snapshot and it
@@ -578,7 +602,6 @@ class PhaseSweepMCP:
         :raises RunPersistentStateUnavailableError: The live study read failed.
         :return _RunRead: The read; winners are empty when the publication is not usable.
         """
-        registry, refusal = self._refresh_registry()
         handle = self._require_run_handle(run_id)
         view = self._runs.runner_view(handle)
         try:
@@ -652,10 +675,15 @@ class PhaseSweepMCP:
     def winners(self, run_id: str) -> JsonObject:
         """Return a run's phase winners under its parameter visibility policy.
 
-        :param str run_id: Run id.
+        :param str run_id: Run id, or a catalog experiment id for its sweep on disk.
         :return JsonObject: The path-free winners payload.
         """
-        read = self._read_result(run_id)
+        registry, refusal = self._refresh_registry()
+        if (entry := outside_sweep_entry(registry, run_id)) is not None:
+            result = outside_winners(entry)
+            result["catalog_status"] = self._catalog_status(refusal)
+            return result
+        read = self._read_result(run_id, registry, refusal)
         status = read.status
         # A concurrent catalog reload can tighten the policy while the result is being read.
         try:
@@ -824,10 +852,15 @@ class PhaseSweepMCP:
         :raises RunLaunchUnsettledError: The launch has no process identity yet.
         :raises RunNamespaceMismatchError: The runner lives in another PID namespace.
         :raises McpToolError: Cleanup needs operator recovery.
+        :raises OutsideSweepCancelRefusedError: The id names an experiment's sweep on disk,
+            which this server did not start.
         :return JsonObject: The final state, cleanup confirmation and recovery flag.
         """
         # A refused reread keeps the last valid catalog, so a typo cannot strand a live run.
-        self._refresh_registry()
+        registry, _refusal = self._refresh_registry()
+        with contextlib.suppress(CatalogEntryInvalidError):
+            if outside_sweep_entry(registry, run_id) is not None:
+                raise OutsideSweepCancelRefusedError(run_id)
         handle = self._require_run_handle(run_id)
         # A decataloged run keeps its launch-time permission; an entry that failed to load
         # grants it only while every entry with that id declares allow.cancel.

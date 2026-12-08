@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from typing import Literal, TypeAlias
 
-from phasesweep.errors import recover_run_command
+from phasesweep.errors import OPERATOR_STEPS, OperatorAction, recover_run_command
 from phasesweep.mcp.runs import UnreadableRecord
 from phasesweep.runtime.reaper import in_initial_pid_namespace
 from phasesweep.runtime.terminal import command_line, plural
@@ -192,6 +192,36 @@ class UnknownRunError(McpToolError):
         super().__init__(
             f"unknown run id {run_id!r}; use the run_id launch_run returned, or call "
             "get_latest_run with the experiment id if it was lost."
+        )
+
+
+class OutsideSweepCancelRefusedError(McpToolError):
+    """Raised when cancellation names an experiment's sweep on disk, which no MCP run started."""
+
+    def __init__(self, experiment_id: str) -> None:
+        """Refuse to stop a sweep this server did not start.
+
+        :param str experiment_id: Catalog id passed as the run id.
+        """
+        super().__init__(
+            f"{experiment_id!r} names the experiment's sweep on disk, which this server did not "
+            "start and cannot stop; the operator stops it in the shell that runs it. Nothing "
+            "was signalled; do not retry."
+        )
+
+
+class LockProbeUnavailableError(McpToolError):
+    """Raised when a read cannot probe whether a sweep outside MCP holds an experiment's lock."""
+
+    def __init__(self, experiment_id: str) -> None:
+        """Name the lock directory both the server and the CLI must share.
+
+        :param str experiment_id: Catalog id whose lock could not be probed.
+        """
+        super().__init__(
+            f"cannot tell whether experiment {experiment_id!r} has a sweep running outside MCP: "
+            "this server cannot read the PhaseSweep lock directory. Ask the operator to "
+            f"{OPERATOR_STEPS[OperatorAction.PROVISION_LOCK_DIR]}; do not retry until they do."
         )
 
 
